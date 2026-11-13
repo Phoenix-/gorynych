@@ -7,7 +7,7 @@ using Gorynych.Service;
 namespace Gorynych.Tests;
 
 [TestClass]
-public sealed class ConductorTests
+public sealed partial class ConductorTests
 {
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
 

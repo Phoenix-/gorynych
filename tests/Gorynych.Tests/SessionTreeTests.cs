@@ -153,6 +153,32 @@ public sealed class SessionTreeTests
         await Until(() => zed.Snapshot().Any(u => (string?)u["sessionUpdate"] == "tool_call_update" && (string?)u["status"] == "failed"), "the failed spawn card");
     }
 
+    /// <summary>The service's own question, as an agent's: every client of the calling session has it, the first answer settles it.</summary>
+    [TestMethod]
+    public async Task Spawn_IsAskedOfEveryClientOfTheCaller_TheFirstAnswerSettlesIt()
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(null, claude.Adapter, kimi.Adapter);
+        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(zed, "claude", "Coordinate the release");
+        await using var other = await TestClient.ConnectAsync(conductor, "other");
+        await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, AcpJson.ToNode(new ResumeSessionRequest { SessionId = parent, Cwd = Path.GetTempPath() }));
+        zed.Approve = _ => new TaskCompletionSource<RequestPermissionOutcome>().Task; // its person looks away
+        other.Approve = r => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome
+        {
+            OptionId = r.Options.Single(o => o.Kind == PermissionOptionKind.RejectOnce).OptionId,
+        });
+
+        var declined = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+            SpawnAsync(zed, claude.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "Fix the flaky test" }));
+
+        StringAssert.Contains(declined.Message, "declined");
+        lock (zed.Approvals) Assert.AreEqual(1, zed.Approvals.Count, "Zed had it too");
+        await Until(() => zed.Withdrawn == 1, "and its copy is withdrawn");
+        Assert.AreEqual(0, kimi.Adapter.Starts);
+    }
+
     [TestMethod]
     public async Task Spawn_RejectsUnknownCallersAgentsAndFolders()
     {

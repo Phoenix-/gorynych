@@ -1153,9 +1153,10 @@ public sealed class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Relays a request from an agent (an approval, an elicitation) to a client attached to
-    /// its session. With no client attached it waits for one; if the client goes away before
-    /// answering, the request goes to the next one.
+    /// Relays a request from an agent (an approval, an elicitation) to every client attached to its session that takes
+    /// requests, and answers it with the first answer; the others' copies are withdrawn (<see cref="SessionFeed.AskClientsAsync"/>).
+    /// A form goes to the clients that show forms, and to one that does not only while none that does is attached. With
+    /// no client attached it waits for one.
     /// </summary>
     internal async Task<JsonNode?> OnAgentRequestAsync(AgentHost host, JsonRpcRequest request, CancellationToken ct)
     {
@@ -1187,20 +1188,11 @@ public sealed class Conductor : IAsyncDisposable
         finally { feed.LifeGate.Release(); }
         try
         {
-            while (true)
-            {
-                var client = await feed.WaitForClientAsync(c => c.Accepts(request.Method), ct);
-                try
-                {
-                    if (request.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(request.Method))
-                        return await FormFallback.AskAsync(client, request, ct);
-                    return await client.Rpc.SendRequestAsync(request.Method, request.Params?.DeepClone(), ct);
-                }
-                catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
-                {
-                    feed.Detach(client);
-                }
-            }
+            return await feed.AskClientsAsync((client, withdrawn) =>
+                request.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(request.Method)
+                    ? FormFallback.AskAsync(client, request, withdrawn)
+                    : client.Rpc.SendRequestAsync(request.Method, request.Params?.DeepClone(), withdrawn),
+                c => c.Accepts(request.Method), ct);
         }
         finally
         {
@@ -2581,8 +2573,8 @@ public sealed class Conductor : IAsyncDisposable
     /// <summary>
     /// Shows something the service does for a session's agent as a tool call in that session's
     /// thread, and asks the person there with <c>session/request_permission</c> (allow once or
-    /// reject, never always). Waits for a client if none is attached, and asks the next one if a
-    /// client goes away before answering.
+    /// reject, never always), as an agent's request is asked: of every client that takes requests, the first answer
+    /// taken (<see cref="SessionFeed.AskClientsAsync"/>). Waits for a client if none is attached.
     /// </summary>
     async Task<RequestPermissionOutcome> AskPersonAsync(SessionFeed feed, SessionRecord caller, string callId, string what, JsonObject input, string text,
         PermissionOption allow, PermissionOption decline, CancellationToken ct)
@@ -2603,20 +2595,10 @@ public sealed class Conductor : IAsyncDisposable
             ToolCall = new ToolCallUpdate { ToolCallId = callId, Title = what, Kind = ToolKind.Other, Status = ToolCallStatus.Pending, RawInput = input },
             Options = [allow, decline],
         };
-        while (true)
-        {
-            var client = await feed.WaitForClientAsync(_ => true, ct);
-            try
-            {
-                // A withdrawn request (ct) sends the client $/cancel_request for this request.
-                var answer = await client.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(AcpMethods.Client.SessionRequestPermission, ask, ct);
-                return answer.Outcome;
-            }
-            catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
-            {
-                feed.Detach(client); // gone before answering: ask the next one
-            }
-        }
+        // A withdrawn request (ct) sends each client $/cancel_request for its copy.
+        var answer = await feed.AskClientsAsync((client, withdrawn) =>
+            client.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, AcpJson.ToNode(ask), withdrawn), prefer: null, ct);
+        return (AcpJson.FromNode<RequestPermissionResponse>(answer) ?? throw new JsonRpcException(JsonRpcException.InternalError, "An empty answer to an approval")).Outcome;
     }
 
     /// <summary>

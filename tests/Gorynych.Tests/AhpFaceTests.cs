@@ -517,12 +517,12 @@ public sealed partial class AhpFaceTests
     }
 
     /// <summary>
-    /// A client that says <c>gorynych/requests: false</c> gets no approval, though it attached last: the one that
-    /// takes them does.
+    /// A client that says <c>gorynych/requests: false</c> gets no approval, though it is attached when the agent asks:
+    /// the one that takes them does.
     /// </summary>
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task AClientThatTakesNoRequests_GetsNoApproval_ThoughItAttachedLast()
+    public async Task AClientThatTakesNoRequests_GetsNoApproval_ThoughItIsAttached()
     {
         var claude = new LifecycleAgent("claude", canDelete: false);
         await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "requests-test" }, [claude.Adapter]);
@@ -543,7 +543,7 @@ public sealed partial class AhpFaceTests
         });
         await LinkHarness.Until(() => claude.Prompts.Count == 1, "the turn runs");
 
-        // A client like the face opens the session during the turn: the one attached last.
+        // A client like the face opens the session during the turn, before the agent asks.
         var link = new DuplexLink();
         var (si, so) = link.AgentEnd;
         _ = service.ServeClientAsync(si, so, "face-like");

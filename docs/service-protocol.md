@@ -197,20 +197,33 @@ differ (Kimi may report `C:/Users/x` for the folder Zed calls `C:\Users\x`), and
 that compares folders as text would see two projects. Other casing is kept as the agent gave
 it.
 
-Agent → client requests go to the most recently attached client of the session that takes
-them (a client whose `initialize` `_meta` says `gorynych/requests: false` takes none, and a request
-waits for another client as if none were attached):
-`session/request_permission` (an approval) to any client; `elicitation/create` (a form,
-such as Claude's questions) preferably to a client that declared
-`clientCapabilities.elicitation.form`. A client without forms gets each choice field as a
-`session/request_permission` with the answers as options plus `Skip`; a form with free text
-is declined for it. Toward its adapters the service declares form elicitation, since it
-relays or translates them. If none is attached the request waits; if
-the client disconnects before answering it goes to the next one. So an approval raised
-while the GUI is closed appears when the GUI loads the session again, right after the
-replay; meanwhile the session stays loaded in its agent
-([Unloading idle sessions](#unloading-idle-sessions)). When the agent withdraws the request
-(`$/cancel_request`), it is withdrawn from the client too.
+**Agent requests.** An agent → client request goes to every client attached to the session that
+takes requests (a client whose `initialize` `_meta` says `gorynych/requests: false` takes none), each
+under a request ID of its own: two Zed windows on one session both show an approval, and Zed next to
+the AHP face, whose clients see it as chat state. The first answer settles it and goes to the agent;
+every other client's copy is withdrawn with ACP's `$/cancel_request` (stable since 29 June 2026; the
+withdrawn request is answered `-32800`), and an answer that comes after it is dropped. A client that
+ignores `$/cancel_request` keeps its card, and its answer changes nothing.
+
+- `session/request_permission` (an approval) goes to every such client. `elicitation/create` (a form,
+  such as Claude's questions) goes to every one that declared `clientCapabilities.elicitation.form`;
+  only while none is attached does a client without forms get it, as each choice field as a
+  `session/request_permission` with the answers as options plus `Skip` (a form with free text is
+  declined for it). Toward its adapters the service declares form elicitation, since it relays or
+  translates them.
+- A client that attaches while a request waits (`session/load`, `session/resume`, or the face opening
+  the session) gets it too, after its replay. One that detaches or disconnects loses its copy; with
+  none left the request waits for the next client, as when none was attached. So an approval raised
+  while the GUI is closed appears when the GUI loads the session again, right after the replay;
+  meanwhile the session stays loaded in its agent ([Unloading idle sessions](#unloading-idle-sessions)).
+- When the agent withdraws its request (`$/cancel_request`), every client's copy is withdrawn.
+- A client that cancels its turn (`session/cancel`) answers the requests it holds as cancelled, as ACP
+  has a client do; the first such answer settles the request like any, and the other copies are
+  withdrawn.
+- A client that answers with an error gives no answer of its person's: the others may still answer.
+  Only when every client asked has answered so does the agent get the last error.
+- The service's own questions (a spawn's approval on the calling session, the question before asking
+  a session in full access) go the same way.
 
 A client that stops reading for 15 seconds is disconnected, so one stuck GUI cannot stall
 the agent whose updates it is not taking. Notifications that belong to no session
@@ -1539,9 +1552,9 @@ draft.
   on its `user_message_chunk`, the prompt the agent gets and the mark of its end; a client on the
   link drops the marks of prompts it did not send. A client that shows turns (the AHP face) so
   sees the end of each turn it saw begin.
-- **Questions asked again.** An approval or a form waiting for a client goes to the next one
-  that attaches ([Standard methods](#standard-methods)), so a client that resumes the session is
-  asked again, under a new request ID.
+- **Questions asked again.** An approval or a form waiting for an answer goes to every client that
+  attaches ([Agent requests](#standard-methods)), so each client that resumes the session is asked
+  again, under a new request ID, and the first answer settles it.
 
 **Restart.** `_gorynych/restart {wait?, timeoutSeconds?, force?}`, which the `restart` command
 sends. An update must not break a turn, so a restart that turns outlast is called off, unless it

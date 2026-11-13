@@ -386,8 +386,9 @@ Small additions to the ACP side, each in [service-protocol.md](service-protocol.
   makes (`session/set_config_option`, `session/set_mode`) reaches its other clients as a
   `config_option_update` (`current_mode_update`), not journaled: the agent answers only the client that
   asked, so Zed showed the old value of a change made in VS Code.
-- **Step 3.** An approval or form goes to every attached client; the first answer wins and the
-  others get `$/cancel_request`.
+- **Step 3** (built). An approval or form goes to every attached client that takes requests; the
+  first answer wins and the others get `$/cancel_request` ([service-protocol.md](service-protocol.md#standard-methods),
+  "Agent requests").
 - **Step 4.** The spawn's tool call ID recorded with the child (`gorynych/parentToolCallId`)
   where the conductor can tell it.
 
@@ -582,13 +583,12 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
     arrives, on the internal connection's read loop and in the order of its stream (`RequestArrived`), not
     when its handler runs on the thread pool: it belongs to the turn it came in. The face does not close a
     session whose agent waits for an answer here.
-  - Routing, until step 3: a request goes, as the conductor routes any, to the client attached to the
-    session last: VS Code only when the face opened (or created) the session after any ACP client did,
-    else Zed. Neither sees the other's approvals.
+  - Routing: in step 2 a request went to the client attached to the session last, so VS Code and Zed
+    never both saw one; from [step 3](#step-3-one-approval-for-both-faces) every client gets it.
 - **Chats** are `full`, except a child's (until step 4) and a session's its agent opened for reading
   only ([Chats](#chats)). `multipleChats` stays: the step-1 check showed children vanish without it.
 - **The terminal**: one that says the host has no shell ([Root channel](#root-channel)).
-- **Limits of this step.** A request goes to the client attached last (step 3). A diff is still text.
+- **Limits of this step.** A diff is still text.
   - An approved tool call leaves VS Code's chat once it completes (L2). The window gives a tool call
     that waits for confirmation `presentation: "hiddenAfterComplete"` (its bundle's `rue`), and on
     completion clears it only for content it renders itself: a terminal, file edits (`fileEdit`), a
@@ -633,9 +633,45 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
 
 ### Step 3: one approval for both faces
 
-The conductor's step-3 addition, and its AHP side: an approval stays one piece of state that
-every AHP client sees, and the ACP clients get it too; the first answer from either face settles
-it. The same change lets two Zed windows on one session both see an approval.
+Built on 13 November 2026; its live check is to come.
+
+An approval stays one piece of state that every AHP client sees, and the ACP clients get it too; the
+first answer from either face settles it. The same change lets two Zed windows on one session both
+see an approval. It is the conductor's change; the face needed none.
+
+- **The conductor** ([service-protocol.md](service-protocol.md#standard-methods), "Agent requests") puts
+  an agent's request to every client attached to the session that takes requests, each under a
+  request ID of its own, and answers the agent with the first answer. Every other copy is withdrawn
+  with ACP's `$/cancel_request` (stable since 29 June 2026), and an answer that comes after is dropped
+  by the connection that sent the copy. The face is one of these clients for a session it has open, so
+  its AHP clients all see the request; a form goes only to clients that show forms while one is there.
+- **Who gets it.** Every client attached when the agent asks; one that attaches later (a load, a
+  resume, the face opening the session) after its replay; not one that says `gorynych/requests: false`.
+  A client that detaches or disconnects loses its copy; with none left the request waits for the next.
+  The service's own questions (a spawn's approval, the question before asking a session in full
+  access) and the questions a host asks again after a restart go the same way.
+- **Withdrawn.** The agent's `$/cancel_request` withdraws every copy. A client that cancels its turn
+  answers its copies cancelled, as ACP has a client do; that answer settles the request like any.
+- **The face's side.** An ACP client answers first: the face's copy is withdrawn, and the face takes
+  the request out of its chat and `inputNeeded` as it did when an agent withdrew one (step 2). An AHP
+  client answers first: the face answers the conductor, which withdraws Zed's copy; Zed drops its
+  card (its ACP client runs the permission request under the request's cancellation and cancels it on
+  `$/cancel_request`; forms likewise: Zed's source, read 13 November 2026). A client that ignores
+  `$/cancel_request` keeps its card, and its answer changes nothing.
+- **An error is no answer.** A client that answers with an error gave no answer of its person's; the
+  others may still answer, and only when every client asked has answered so does the agent get the
+  last error. A session deleted while a client's person decides still takes that answer; no other
+  client is asked.
+- **Tests.** The conductor with two and three ACP clients (`ConductorTests`): each gets an approval,
+  the first answer wins, the others get `$/cancel_request`, a late answer changes nothing; one the
+  agent withdraws is withdrawn from both; a client that goes loses its copy and another answers; one
+  that attaches while it waits gets it after its replay and answers; a form goes to both form clients
+  and not to one without forms. A spawn's approval with two clients (`SessionTreeTests`). Zed next to
+  the face over a WebSocket (`AhpFaceTests`), answered from each side. Not tested here: a question a
+  host asks again after a restart (it takes the same path as any request; the restart tests are
+  another session's work).
+- **Live check.** An approval in front of VS Code and an ACP client at once, answered from each side;
+  the card goes from the other.
 
 ### Step 4: children
 

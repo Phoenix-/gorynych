@@ -31,7 +31,10 @@ terminal) and by the live `PlainClient_ThroughTheBridge_…` test against real C
 - The feed is standard `session/update`: message and thought chunks, `tool_call`,
   `tool_call_update`, `plan`, `usage_update`, `session_info_update`. Gorynych's own
   `_meta` keys can be ignored.
-- Approvals are `session/request_permission`.
+- Approvals are `session/request_permission`. Every client attached to the session gets each one
+  (two Zed windows, Zed next to VS Code); the first answer settles it, and the others get
+  `$/cancel_request` for theirs, so their card goes
+  ([service-protocol.md](service-protocol.md#standard-methods), "Agent requests").
 - With the TUI transport (`--claude-transport tui`) only: once, before the first Claude launch that would load Gorynych's channel, the person is asked
   on that session whether Gorynych may start Claude Code with development channels (a Claude
   Code research preview) and confirm the notice Claude shows for them on each launch
@@ -66,9 +69,10 @@ terminal) and by the live `PlainClient_ThroughTheBridge_…` test against real C
   a `session/request_permission` on the parent session, unless the user asked for it in their
   own turn
   ([service-protocol.md](service-protocol.md#child-sessions)). If the spawn is withdrawn
-  first, the service sends `$/cancel_request` for that question; a client that ignores it
-  keeps the card, and its answer changes nothing. Whether Zed handles `$/cancel_request` for
-  an agent's request is not confirmed.
+  first, or another client answers it first, the service sends `$/cancel_request` for that
+  question; a client that ignores it keeps the card, and its answer changes nothing. Zed drops the
+  card: its ACP client cancels a permission request (and a form) on `$/cancel_request` (Zed's source,
+  read 13 November 2026).
 - Folders in `session/list` are spelled one way (on Windows: backslashes, no trailing
   separator), whatever spelling the agent used.
 - `_gorynych/sessions_changed` tells a client that a session appeared, changed or went

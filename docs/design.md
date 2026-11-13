@@ -845,8 +845,8 @@ What an AHP face would take, checked on 10 November 2026:
   - browsing the host's files (`resourceList`, `defaultDirectory`, and `environment.pathStyle`
     for Windows paths): what ACP lacks to pick a folder on another machine.
 - **Different, not missing.** An approval is a piece of state that every client sees, and the
-  first answer wins. The service gives it to the session's most recently attached client and
-  moves it on if that client leaves.
+  first answer wins. The service gives it to every client of the session that takes requests, and
+  withdraws the other copies with `$/cancel_request` once one answers (since the AHP face's step 3).
 - **Ours either way.** Questions and child sessions between agents (`_gorynych/opinion`,
   `_gorynych/spawn`, the `gorynych` MCP server): AHP leaves agent-to-agent talk out. Managing
   the service (`_gorynych/restart` and the like), for which AHP reserves an `x-` prefix on
@@ -888,14 +888,14 @@ client's side, and which wins is unclear; ACP stays below the service either way
 adapters do not change.
 - **At once, by default** once the face can do the work; off by default while it is built.
   Several clients already watch one session through the conductor,
-  which is AHP's model. Where the faces meet is an approval: open to every AHP client and to
-  the ACP client it went to, the first answer withdraws it from the rest, as `$/cancel_request`
-  already withdraws one.
+  which is AHP's model. Where the faces meet is an approval: open to every AHP client and every
+  ACP client of the session, the first answer withdraws it from the rest with `$/cancel_request`.
 - **A setting turns the AHP face off.** It costs little next to the face, and it is the
   fallback should the faces conflict.
-- **The specification** and the steps it is built in are in [ahp-face.md](ahp-face.md). Step 1,
-  reading, is built (13 November 2026), off by default (`--ahp on`), its live check in VS Code to
-  come.
+- **The specification** and the steps it is built in are in [ahp-face.md](ahp-face.md). Steps 1
+  (reading) and 2 (working in sessions) are built, checked live in VS Code and merged (13 November
+  2026); the face is off by default (`--ahp on`). Step 3, one approval for both faces, is built, its
+  live check to come; children (step 4) and another machine (step 5) are next.
 
 ## Stage one and what comes next
 

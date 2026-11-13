@@ -14,7 +14,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     readonly SemaphoreSlim gate = new(1, 1);
     readonly Lock clientsGate = new();
     readonly List<ClientConnection> clients = [];
-    TaskCompletionSource clientAttached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    TaskCompletionSource clientsChanged = new(TaskCreationOptions.RunContinuationsAsynchronously); // a client attached, detached, or the session went
     int pendingRequests;
 
     static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(15);
@@ -312,7 +312,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             retired = true;
             clients.Clear();
             unanswered.Clear();
-            signal = clientAttached;
+            signal = clientsChanged;
         }
         signal.TrySetResult();
         StopIdle();
@@ -528,7 +528,10 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         lock (clientsGate) return clients.Where(c => !c.Rpc.IsClosed).ToArray();
     }
 
-    /// <summary>Attaches a client; it becomes the first choice for the session's requests, and holds the session.</summary>
+    /// <summary>
+    /// Attaches a client, after its replay where it has one; it holds the session, and gets the agent's requests that
+    /// wait for an answer (<see cref="AskClientsAsync"/>).
+    /// </summary>
     public void Attach(ClientConnection client)
     {
         TaskCompletionSource signal;
@@ -537,8 +540,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (retired) return;
             clients.Remove(client);
             clients.Add(client);
-            signal = clientAttached;
-            clientAttached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            signal = clientsChanged;
+            clientsChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         client.Hold(SessionId);
         StopIdle();
@@ -551,43 +554,122 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     public bool Detach(ClientConnection client, bool notify = true)
     {
         bool detached, none;
+        TaskCompletionSource? signal = null;
         lock (clientsGate)
         {
             detached = clients.Remove(client);
             unanswered.Remove(client);
             none = !clients.Any(c => !c.Rpc.IsClosed);
+            if (detached)
+            {
+                signal = clientsChanged;
+                clientsChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
+        signal?.TrySetResult(); // its copies of what the agent asks are withdrawn (AskClientsAsync)
         if (detached && none && notify) LastClientLeft?.Invoke();
         return detached;
     }
 
     /// <summary>
-    /// Returns the most recently attached client, preferring one that <paramref name="prefer"/>s
-    /// the request, waiting for one if none is attached.
+    /// Puts a request to every client attached to the session that takes requests (docs/service-protocol.md, "Agent
+    /// requests"), and returns the first answer. Each client gets its own copy, sent by <paramref name="ask"/>; once one
+    /// answers, the others' copies are withdrawn (their connection sends <c>$/cancel_request</c>), and an answer that
+    /// comes after is dropped by their connection. A client that attaches while it waits (after its replay) gets a copy
+    /// too; one that detaches, or whose connection fails, loses its copy; with none left it waits for the next client.
+    /// <paramref name="ct"/> withdraws every copy (the agent withdrew its request, or the service stops).
     /// </summary>
-    public async Task<ClientConnection> WaitForClientAsync(Func<ClientConnection, bool> prefer, CancellationToken ct)
+    /// <param name="prefer">
+    /// When some attached clients are preferred (a form goes to clients that show forms), only those get it; the
+    /// others get it only while none is attached.
+    /// </param>
+    /// <exception cref="JsonRpcException">Every copy failed with an error from its client: the last one.</exception>
+    public async Task<JsonNode?> AskClientsAsync(Func<ClientConnection, CancellationToken, Task<JsonNode?>> ask, Func<ClientConnection, bool>? prefer,
+        CancellationToken ct)
     {
-        Interlocked.Increment(ref pendingRequests);
+        var answered = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var settled = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var copies = new Dictionary<ClientConnection, (CancellationTokenSource Withdraw, Task Answer)>();
+        var refused = new HashSet<ClientConnection>(); // answered with an error: not asked again
+        JsonRpcException? lastError = null;
+        var waiting = false;
         try
         {
             while (true)
             {
-                Task wait;
+                Task changed;
+                List<ClientConnection> eligible;
                 lock (clientsGate)
                 {
-                    if (retired) throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Session {SessionId} was deleted");
-                    // A client that takes no requests (gorynych/requests: false) is as none.
-                    var open = clients.Where(c => !c.Rpc.IsClosed && c.TakesRequests).ToList();
-                    var live = open.LastOrDefault(prefer) ?? open.LastOrDefault();
-                    if (live is not null) return live;
-                    wait = clientAttached.Task;
+                    if (retired)
+                    {
+                        // Deleted: no client is asked now, but the copies out still take an answer (one deleted while
+                        // its person decided is told so by its caller).
+                        if (copies.Count == 0) throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Session {SessionId} was deleted");
+                        eligible = [.. copies.Keys];
+                    }
+                    else
+                    {
+                        // A client that takes no requests (gorynych/requests: false) is as none.
+                        var open = clients.Where(c => !c.Rpc.IsClosed && c.TakesRequests).ToList();
+                        var preferred = prefer is null ? open : open.Where(prefer).ToList();
+                        eligible = preferred.Count > 0 ? preferred : open;
+                    }
+                    changed = clientsChanged.Task;
                 }
-                await wait.WaitAsync(ct);
+                // Copies of clients that went (or are no longer the ones to ask) are withdrawn; new ones get theirs.
+                foreach (var (client, copy) in copies.Where(c => !eligible.Contains(c.Key)).ToList())
+                {
+                    copies.Remove(client);
+                    copy.Withdraw.Cancel();
+                    copy.Withdraw.Dispose();
+                }
+                foreach (var client in eligible.Where(c => !copies.ContainsKey(c) && !refused.Contains(c)))
+                {
+                    var withdraw = CancellationTokenSource.CreateLinkedTokenSource(settled.Token);
+                    copies[client] = (withdraw, AnswerAsync(client, withdraw.Token));
+                }
+                // While no client has it, it waits for one, counted for the service's status.
+                if (copies.Count == 0 != waiting)
+                {
+                    waiting = copies.Count == 0;
+                    Interlocked.Add(ref pendingRequests, waiting ? 1 : -1);
+                }
+                if (copies.Count == 0 && lastError is not null && eligible.Count > 0) throw lastError;
+                await Task.WhenAny([answered.Task, changed, .. copies.Values.Select(c => c.Answer)]).WaitAsync(ct);
+                if (answered.Task.IsCompleted) return await answered.Task;
+                // A copy that ended without an answer: its client went (detached already) or refused it.
+                foreach (var (client, copy) in copies.Where(c => c.Value.Answer.IsCompleted).ToList())
+                {
+                    copies.Remove(client);
+                    copy.Withdraw.Dispose();
+                }
             }
         }
         finally
         {
-            Interlocked.Decrement(ref pendingRequests);
+            if (waiting) Interlocked.Decrement(ref pendingRequests);
+            settled.Cancel(); // the copies still out are withdrawn: each client gets $/cancel_request for its own
+            foreach (var copy in copies.Values) copy.Withdraw.Dispose();
+        }
+
+        async Task AnswerAsync(ClientConnection client, CancellationToken withdrawn)
+        {
+            try
+            {
+                answered.TrySetResult(await ask(client, withdrawn));
+            }
+            catch (OperationCanceledException) when (withdrawn.IsCancellationRequested) { } // settled, withdrawn, or the client went
+            catch (JsonRpcException e)
+            {
+                // The client answered with an error: not an answer of the person's. Others may still answer.
+                refused.Add(client);
+                lastError = e;
+            }
+            catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException)
+            {
+                Detach(client); // gone before answering
+            }
         }
     }
 

@@ -141,6 +141,8 @@ public sealed partial class AhpFaceTests
         var answer = await outcome.Task.WaitAsync(Wait);
         Assert.AreEqual("selected", (string?)answer?["outcome"]?["outcome"]);
         Assert.AreEqual("yes", (string?)answer?["outcome"]?["optionId"]);
+        // The echo comes over the WebSocket, the answer to the agent in process: either may be first.
+        await LinkHarness.Until(() => vscode.Actions(chatUri).Any(a => a.Action.Value is ChatToolCallConfirmedAction), "the confirmation echoed");
         Assert.IsNull(vscode.Actions(chatUri).Single(a => a.Action.Value is ChatToolCallConfirmedAction).RejectionReason);
         await LinkHarness.Until(() => vscode.Of<SessionInputNeededRemovedAction>(sessionUri).Length == 1, "the answered approval left inputNeeded");
 
