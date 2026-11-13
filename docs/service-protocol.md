@@ -212,8 +212,9 @@ ignores `$/cancel_request` keeps its card, and its answer changes nothing.
   declined for it). Toward its adapters the service declares form elicitation, since it relays or
   translates them.
 - A client that attaches while a request waits (`session/load`, `session/resume`, or the face opening
-  the session) gets it too, after its replay. One that detaches or disconnects loses its copy; with
-  none left the request waits for the next client, as when none was attached. So an approval raised
+  the session) gets it too, after its replay. One that disconnects loses its copy (one that only
+  leaves the session keeps it, and its answer still counts); with none left the request waits for the
+  next client, as when none was attached. So an approval raised
   while the GUI is closed appears when the GUI loads the session again, right after the replay;
   meanwhile the session stays loaded in its agent ([Unloading idle sessions](#unloading-idle-sessions)).
 - When the agent withdraws its request (`$/cancel_request`), every client's copy is withdrawn.

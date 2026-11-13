@@ -647,7 +647,8 @@ see an approval. It is the conductor's change; the face needed none.
   its AHP clients all see the request; a form goes only to clients that show forms while one is there.
 - **Who gets it.** Every client attached when the agent asks; one that attaches later (a load, a
   resume, the face opening the session) after its replay; not one that says `gorynych/requests: false`.
-  A client that detaches or disconnects loses its copy; with none left the request waits for the next.
+  A client that disconnects loses its copy (one that only leaves the session keeps it); with none left
+  the request waits for the next.
   The service's own questions (a spawn's approval, the question before asking a session in full
   access) and the questions a host asks again after a restart go the same way.
 - **Withdrawn.** The agent's `$/cancel_request` withdraws every copy. A client that cancels its turn

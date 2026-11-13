@@ -576,7 +576,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// requests"), and returns the first answer. Each client gets its own copy, sent by <paramref name="ask"/>; once one
     /// answers, the others' copies are withdrawn (their connection sends <c>$/cancel_request</c>), and an answer that
     /// comes after is dropped by their connection. A client that attaches while it waits (after its replay) gets a copy
-    /// too; one that detaches, or whose connection fails, loses its copy; with none left it waits for the next client.
+    /// too; one whose connection fails loses its copy (one that only leaves the session keeps it); with none left it
+    /// waits for the next client.
     /// <paramref name="ct"/> withdraws every copy (the agent withdrew its request, or the service stops).
     /// </summary>
     /// <param name="prefer">
@@ -598,7 +599,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             while (true)
             {
                 Task changed;
-                List<ClientConnection> eligible;
+                List<ClientConnection> eligible, attached;
                 lock (clientsGate)
                 {
                     if (retired)
@@ -606,7 +607,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                         // Deleted: no client is asked now, but the copies out still take an answer (one deleted while
                         // its person decided is told so by its caller).
                         if (copies.Count == 0) throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Session {SessionId} was deleted");
-                        eligible = [.. copies.Keys];
+                        eligible = attached = [.. copies.Keys];
                     }
                     else
                     {
@@ -614,11 +615,15 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                         var open = clients.Where(c => !c.Rpc.IsClosed && c.TakesRequests).ToList();
                         var preferred = prefer is null ? open : open.Where(prefer).ToList();
                         eligible = preferred.Count > 0 ? preferred : open;
+                        attached = open;
                     }
                     changed = clientsChanged.Task;
                 }
-                // Copies of clients that went (or are no longer the ones to ask) are withdrawn; new ones get theirs.
-                foreach (var (client, copy) in copies.Where(c => !eligible.Contains(c.Key)).ToList())
+                // Copies of clients whose connection went, or that are attached but no longer the ones to ask (a client
+                // without forms, once one with forms is there), are withdrawn; a client that only detached keeps its copy
+                // (a session being deleted detaches its clients before it is gone, and the answer may already come).
+                // New clients get theirs.
+                foreach (var (client, copy) in copies.Where(c => c.Key.Rpc.IsClosed || (attached.Contains(c.Key) && !eligible.Contains(c.Key))).ToList())
                 {
                     copies.Remove(client);
                     copy.Withdraw.Cancel();

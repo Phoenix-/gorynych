@@ -197,4 +197,29 @@ public sealed partial class ConductorTests
         await Until(() => first.Withdrawn == 1, "the other copy withdrawn");
         filled.SetResult();
     }
+
+    [TestMethod]
+    public async Task AClientThatLeavesTheSessionButStaysConnected_KeepsItsCopy_AndItsAnswerCounts()
+    {
+        var answered = new TaskCompletionSource<RequestPermissionOutcome>();
+        var asked = new TaskCompletionSource();
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), Asking(answered, asked));
+        await using var first = await TestClient.ConnectAsync(conductor, "first");
+        await using var second = await TestClient.ConnectAsync(conductor, "second");
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.Approve = _ => decision.Task;
+        second.Approve = _ => new TaskCompletionSource<RequestPermissionOutcome>().Task;
+        var sessionId = await NewSessionAsync(first);
+        await ResumeAsync(second, sessionId);
+        _ = second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(Prompt(sessionId, "go")));
+        await Until(() => ApprovalsOf(first) == 1 && ApprovalsOf(second) == 1, "both have it");
+
+        // The first leaves the session (as a session being deleted detaches its clients) but is still connected.
+        try { await first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = sessionId }).WaitAsync(Wait); }
+        catch (JsonRpcException) { } // the agent may not close sessions: the client is detached all the same
+        await Task.Delay(100);
+        Assert.AreEqual(0, first.Withdrawn, "its card stays");
+        decision.SetResult(new SelectedPermissionOutcome { OptionId = "yes" });
+        Assert.AreEqual("yes", ((SelectedPermissionOutcome)await answered.Task.WaitAsync(Wait)).OptionId, "and its answer counts");
+    }
 }
