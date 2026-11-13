@@ -598,6 +598,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         {
             while (true)
             {
+                // An answer that came as the last turn of the loop ended (its copy taken for one without) is the answer.
+                if (answered.Task.IsCompleted) return await answered.Task;
                 Task changed;
                 List<ClientConnection> eligible, attached;
                 lock (clientsGate)
