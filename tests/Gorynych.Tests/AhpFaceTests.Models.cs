@@ -24,6 +24,27 @@ public sealed partial class AhpFaceTests
             AcpJson.ToNode(new SessionConfigSelectOption { Value = "full", Name = "Full access" })),
     };
 
+    /// <summary>
+    /// Creates a session as <see cref="CreateAsync"/> does, but the face takes its session/new answer only once the window
+    /// has subscribed to its chat, so the window sees each action the answer and what came after it bring.
+    /// </summary>
+    /// <param name="alsoAfter">What else the face waits for before it takes the answer.</param>
+    static async Task<(string Session, string Chat, string Id)> CreateHeldAsync(Rig rig, Peer vscode, string agent, Task? alsoAfter = null)
+    {
+        var subscribed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Face.NewAnswered = () => Task.WhenAll(subscribed.Task, alsoAfter ?? Task.CompletedTask);
+        var sessionUri = $"ahp-session:/{Guid.NewGuid()}";
+        await vscode.Client.RequestAsync<CreateSessionParams, ListSessionsResult>("createSession",
+            new CreateSessionParams { Channel = sessionUri, Provider = agent }, CancellationToken.None).WaitAsync(Wait);
+        var state = (await vscode.SubscribeAsync(sessionUri)).State.Session!;
+        var chatUri = AhpNames.ChatOf(sessionUri);
+        await vscode.SubscribeAsync(chatUri);
+        subscribed.SetResult();
+        await LinkHarness.Until(() => state.Lifecycle == SessionLifecycle.Ready || vscode.Of<SessionReadyAction>(sessionUri).Length > 0, "the session is ready");
+        rig.Face.NewAnswered = null;
+        return (sessionUri, chatUri, rig.Service.Store.All().Single(r => r.AhpUri == sessionUri).SessionId);
+    }
+
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
     public async Task AnAgentTheFaceNeverSaw_HasItsDefaultAsItsOneModel_WhichIsNeverSet()
@@ -76,6 +97,7 @@ public sealed partial class AhpFaceTests
         rig.Kimi.ReportsModes = true;
         rig.Kimi.ReportsModels = true;
         // Right after its answer the agent says its real model (as Claude's adapter does), before the face takes the answer.
+        var said = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         rig.Kimi.BeforeNew = id =>
         {
             _ = Task.Run(async () =>
@@ -83,12 +105,13 @@ public sealed partial class AhpFaceTests
                 await Task.Delay(50);
                 lock (rig.Kimi.ModelsChosen) rig.Kimi.ModelsChosen[id] = "large";
                 await rig.Kimi.Adapter.Current!.Update(id, new ConfigOptionUpdate { ConfigOptions = [ModelOption("large"), ModeOption("ask")] });
+                await Task.Delay(300); // through the conductor to the face, which holds the answer meanwhile
+                said.TrySetResult();
             });
             return Task.CompletedTask;
         };
-        rig.Face.NewAnswered = () => Task.Delay(500);
         await using var vscode = await rig.ConnectAsync();
-        var (_, chatUri, _) = await CreateAsync(rig, vscode, "kimi");
+        var (_, chatUri, _) = await CreateHeldAsync(rig, vscode, "kimi", said.Task);
         string? Drafted() => vscode.Of<ChatDraftChangedAction>(chatUri).LastOrDefault()?.Draft?.Model?.Id;
         await LinkHarness.Until(() => Drafted() == "large", "the model said after the answer");
         await Task.Delay(300);
@@ -188,10 +211,8 @@ public sealed partial class AhpFaceTests
             });
             return Task.CompletedTask;
         };
-        // The face takes the answer once the window has subscribed to the chat, so the window sees the new offer come.
-        rig.Face.NewAnswered = () => Task.Delay(500);
         await using var vscode = await rig.ConnectAsync();
-        var (_, chatUri, id) = await CreateAsync(rig, vscode, "kimi");
+        var (_, chatUri, id) = await CreateHeldAsync(rig, vscode, "kimi");
         Message? Draft() => vscode.Of<ChatDraftChangedAction>(chatUri).LastOrDefault()?.Draft;
         await LinkHarness.Until(() => Draft()?.Model?.Id == "large", "the model reported");
 

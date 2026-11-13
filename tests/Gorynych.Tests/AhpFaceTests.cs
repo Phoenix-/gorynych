@@ -387,10 +387,12 @@ public sealed partial class AhpFaceTests
         Assert.IsTrue(rig.Face.HasOpen(id), "kept open while its turn runs");
         hold.SetResult();
         await LinkHarness.Until(() => !rig.Service.Feed(id).TurnRunning, "the turn's end");
-        await Task.Delay(200);
-        rig.Face.Sweep();
-
-        Assert.IsFalse(rig.Face.HasOpen(id), "closed once no turn runs and nobody looks");
+        // The face closes it once it has seen the turn's end too, which comes after the conductor's.
+        await LinkHarness.Until(() =>
+        {
+            rig.Face.Sweep();
+            return !rig.Face.HasOpen(id);
+        }, "closed once no turn runs and nobody looks");
         var mark = rig.Service.Feed(id).Journal.ReadAll().OfType<JsonObject>()
             .Last(u => (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended");
         Assert.AreEqual("end_turn", (string?)mark["_meta"]![GorynychProtocol.MetaStopReason], "the turn ran to its end, not cancelled by a close");
