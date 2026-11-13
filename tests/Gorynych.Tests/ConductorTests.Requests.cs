@@ -45,6 +45,7 @@ public sealed partial class ConductorTests
     static int ApprovalsOf(TestClient client) { lock (client.Approvals) return client.Approvals.Count; }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     [DataRow(2)]
     [DataRow(3)]
     public async Task AnApproval_GoesToEveryClient_TheFirstAnswerWins_TheOthersAreWithdrawn_AndALateAnswerIsIgnored(int count)
@@ -88,6 +89,7 @@ public sealed partial class ConductorTests
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task AnApprovalTheAgentWithdraws_IsWithdrawnFromEveryClient()
     {
         var answered = new TaskCompletionSource<RequestPermissionOutcome>();
@@ -107,6 +109,7 @@ public sealed partial class ConductorTests
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task AClientThatGoes_LosesItsCopy_AndTheOtherAnswers()
     {
         var answered = new TaskCompletionSource<RequestPermissionOutcome>();
@@ -130,6 +133,7 @@ public sealed partial class ConductorTests
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task AClientThatAttachesWhileAnApprovalWaits_GetsIt_AfterItsReplay_AndMayAnswerIt()
     {
         var answered = new TaskCompletionSource<RequestPermissionOutcome>();
@@ -157,6 +161,7 @@ public sealed partial class ConductorTests
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task AFormGoesToEveryClientThatShowsForms_NotToOneThatDoesNot_AndTheFirstAnswerWins()
     {
         var content = new TaskCompletionSource<string>();
@@ -199,6 +204,7 @@ public sealed partial class ConductorTests
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task AClientThatLeavesTheSessionButStaysConnected_KeepsItsCopy_AndItsAnswerCounts()
     {
         var answered = new TaskCompletionSource<RequestPermissionOutcome>();
