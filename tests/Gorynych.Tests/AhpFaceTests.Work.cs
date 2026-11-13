@@ -369,8 +369,9 @@ public sealed partial class AhpFaceTests
 
         var (sessionUri, _, id) = await CreateAsync(rig, vscode, "kimi", config: new() { ["mode"] = AhpNames.Element(JsonValue.Create("full")) });
         lock (rig.Kimi.Modes) Assert.AreEqual("full", rig.Kimi.Modes[id], "set before ready");
-        await LinkHarness.Until(() => vscode.Of<SessionConfigChangedAction>(sessionUri).LastOrDefault(c => c.Config.ContainsKey("mode")) is { } last
-            && last.Config["mode"].GetString() == "full", "the session's config says it");
+        // The session's config says it (in a snapshot: the window may subscribe after the change).
+        await using var probe = await rig.ConnectAsync("probe");
+        Assert.AreEqual("full", (await probe.SubscribeAsync(sessionUri)).State.Session!.Config!.Values["mode"].GetString(), "the session's config says it");
     }
 
     [TestMethod]

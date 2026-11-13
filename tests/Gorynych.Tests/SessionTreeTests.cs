@@ -165,16 +165,17 @@ public sealed class SessionTreeTests
         await using var other = await TestClient.ConnectAsync(conductor, "other");
         await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, AcpJson.ToNode(new ResumeSessionRequest { SessionId = parent, Cwd = Path.GetTempPath() }));
         zed.Approve = _ => new TaskCompletionSource<RequestPermissionOutcome>().Task; // its person looks away
-        other.Approve = r => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome
+        // The other client's person declines once both show it.
+        other.Approve = async r =>
         {
-            OptionId = r.Options.Single(o => o.Kind == PermissionOptionKind.RejectOnce).OptionId,
-        });
+            await Until(() => { lock (zed.Approvals) return zed.Approvals.Count == 1; }, "Zed has it too");
+            return new SelectedPermissionOutcome { OptionId = r.Options.Single(o => o.Kind == PermissionOptionKind.RejectOnce).OptionId };
+        };
 
         var declined = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
             SpawnAsync(zed, claude.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "Fix the flaky test" }));
 
         StringAssert.Contains(declined.Message, "declined");
-        lock (zed.Approvals) Assert.AreEqual(1, zed.Approvals.Count, "Zed had it too");
         await Until(() => zed.Withdrawn == 1, "and its copy is withdrawn");
         Assert.AreEqual(0, kimi.Adapter.Starts);
     }

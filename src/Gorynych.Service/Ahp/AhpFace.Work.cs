@@ -144,6 +144,13 @@ internal sealed partial class AhpFace
             Resolve(ask, ask.Cancelled());
             return;
         }
+        // A user message the face still holds for the rest of its chunks begins the turn the agent asks in: it starts
+        // that turn now, or the ask would open a turn of its own, which the message would then end, its ask with it.
+        if (model.Holding)
+        {
+            model.Flush(live: true);
+            Sync(chat.Session);
+        }
         ask.Chat = chat;
         SessionInputRequest needed;
         if (ask.Form)

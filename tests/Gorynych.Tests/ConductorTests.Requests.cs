@@ -179,7 +179,12 @@ public sealed partial class ConductorTests
         await using var plain = await TestClient.ConnectAsync(conductor, "plain", forms: false);
         var filled = new TaskCompletionSource();
         first.Fill = form => { filled.Task.Wait(Wait); return new ElicitationAcceptAction { Content = new() { ["q1"] = "Red" } }; };
-        second.Fill = _ => new ElicitationAcceptAction { Content = new() { ["q1"] = "Blue" } };
+        second.Fill = _ =>
+        {
+            // Filled once the first client shows it too.
+            SpinWait.SpinUntil(() => { lock (first.Forms) return first.Forms.Count == 1; }, Wait);
+            return new ElicitationAcceptAction { Content = new() { ["q1"] = "Blue" } };
+        };
         var sessionId = await NewSessionAsync(first);
         await ResumeAsync(second, sessionId);
         await ResumeAsync(plain, sessionId);

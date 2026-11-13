@@ -61,4 +61,41 @@ public sealed partial class AhpFaceTests
         }
         await prompting;
     }
+
+    /// <summary>
+    /// An approval that comes while the face still holds the turn's user message for the rest of its chunks belongs to
+    /// that turn: answered from VS Code, it reaches the agent.
+    /// </summary>
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AnApprovalThatComesWhileTheUsersMessageIsHeld_IsInItsTurn_AndAnswered()
+    {
+        await using var rig = await Rig.StartAsync(new AhpFaceOptions { HoldFor = TimeSpan.FromSeconds(3) });
+        var id = await rig.NewPromptedAsync("claude", "Port the parser");
+        await using var vscode = await rig.ConnectAsync();
+        await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Count == 1, "listed");
+        var sessionUri = AhpNames.SessionUri(id);
+        var chatUri = AhpNames.ChatUri(id);
+        await vscode.SubscribeAsync(sessionUri);
+        await vscode.SubscribeAsync(chatUri);
+        rig.Zed.Approve = _ => new TaskCompletionSource<RequestPermissionOutcome>().Task; // Zed's person looks away
+        var outcome = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Claude.DuringPrompt = async (agent, sid) => outcome.TrySetResult(await agent.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission,
+            AcpJson.ToNode(new RequestPermissionRequest
+            {
+                SessionId = sid, ToolCall = new ToolCallUpdate { ToolCallId = "w1", Title = "Write notes.md" },
+                Options = [new PermissionOption { OptionId = "yes", Name = "Allow", Kind = PermissionOptionKind.AllowOnce }],
+            })));
+
+        var prompting = rig.PromptAsync(id, "Write the notes");
+        await LinkHarness.Until(() => vscode.Of<SessionInputNeededSetAction>(sessionUri).Length == 1, "VS Code has it");
+        var turn = ((SessionToolConfirmationRequest)vscode.Of<SessionInputNeededSetAction>(sessionUri)[0].Request.Value!).TurnId;
+        Assert.AreEqual("zed-2", turn, "the turn of Zed's prompt, not one of the agent's own");
+        await vscode.Client.DispatchAsync(chatUri, new StateAction(new ChatToolCallConfirmedAction
+        {
+            TurnId = turn, ToolCallId = "w1", Approved = true, Confirmed = ToolCallConfirmationReason.UserAction,
+        }), null, CancellationToken.None);
+        Assert.AreEqual("yes", (string?)(await outcome.Task.WaitAsync(Wait))?["outcome"]?["optionId"]);
+        await prompting;
+    }
 }
