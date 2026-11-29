@@ -1410,7 +1410,7 @@ public sealed class AdapterHost
                 if (message["params"] is not JsonObject initParams) message["params"] = initParams = new JsonObject();
                 if (initParams["_meta"] is not JsonObject initMeta) initParams["_meta"] = initMeta = new JsonObject();
                 initMeta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
-                if (options.PeerTerminal && options.ReportStore is not null && options.Adapter == "claude")
+                if (options.PeerTerminal && options.ReportStore is not null && (options.Adapter is "claude" or "codex"))
                     initMeta[GorynychProtocol.CapPeerTerminalReceiver] = true;
                 var acceptsCompletionGuarded = options.CompletionHostLedger is not null && initMeta[GorynychProtocol.CapHostCompletionGuarded] is JsonValue testValue && testValue.TryGetValue<bool>(out var testAccepted) && testAccepted;
                 initMeta.Remove(GorynychProtocol.CapHostCompletionGuarded);
@@ -1541,7 +1541,7 @@ public sealed class AdapterHost
                     // not proof that this reservation was never handed off.
                     provenUnstarted = false;
                     capture = options.ReportStore.OpenReservedCapture(reportId, session, prompt);
-                    if (options.PeerTerminal && options.Adapter == "claude" &&
+                    if (options.PeerTerminal && (options.Adapter is "claude" or "codex") &&
                         initialize?["_meta"]?[GorynychProtocol.CapPeerTerminalAdapter] is JsonValue capability &&
                         capability.TryGetValue<bool>(out var supported) && supported)
                     {
@@ -1826,7 +1826,7 @@ public sealed class AdapterHost
         meta.Remove(GorynychProtocol.CapPeerTerminalAdapter);
         meta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
         meta.Remove(GorynychProtocol.CapHostPeerTerminal);
-        if (options.PeerTerminal && options.Adapter == "claude" && options.ReportStore is not null && peerAdapter)
+        if (options.PeerTerminal && (options.Adapter is "claude" or "codex") && options.ReportStore is not null && peerAdapter)
             meta[GorynychProtocol.CapHostPeerTerminal] = true;
         meta.Remove(GorynychProtocol.CapHostCompletionGuarded);
         var guardedAdapter = meta[GorynychProtocol.CapCompletionGuardedAdapter] is JsonValue tv && tv.TryGetValue<bool>(out var ts) && ts;

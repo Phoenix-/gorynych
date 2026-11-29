@@ -44,6 +44,8 @@ sealed class CodexThread
     long ingressRevision;
     string? peerPromptId;
     readonly Dictionary<string, (string TurnId, long Epoch, string Trigger)> peerReplyCalls = new(StringComparer.Ordinal);
+    readonly List<CodexPeerReplyWitness> peerReplies = [];
+    bool peerIncomplete;
     bool stopAsked;
     long cancelledAt;
 
@@ -232,6 +234,7 @@ sealed class CodexThread
             turnId = null;
             peerPromptId = promptId is { Length: > 0 and <= 256 } ? promptId : null;
             peerReplyCalls.Clear();
+            peerReplies.Clear(); peerIncomplete = false;
             earlyIdleTurn = null;
             earlyIdleCompleted = null;
             pendingIdleWitness = null;
@@ -277,8 +280,34 @@ sealed class CodexThread
                 turnId != nativeTurn || call.Server != "gorynych" || call.Tool != "reply_message" ||
                 call.Id is not { Length: > 0 and <= 256 } || peerReplyCalls.Count >= 64 ||
                 call.Arguments is not JsonObject args || PeerText(args["message_id"]) is not { } trigger ||
-                string.IsNullOrWhiteSpace(trigger) || trigger.Length > 256) return;
-            peerReplyCalls.TryAdd(call.Id, (nativeTurn, turnEpoch, trigger));
+                string.IsNullOrWhiteSpace(trigger) || trigger.Length > 256)
+            {
+                if (call.Server == "gorynych" && call.Tool == "reply_message" && turn is not null) peerIncomplete = true;
+                return;
+            }
+            if (!peerReplyCalls.TryAdd(call.Id, (nativeTurn, turnEpoch, trigger))) peerIncomplete = true;
+        }
+    }
+
+    internal void ObservePeerCompletion(string nativeTurn, McpToolCallThreadItem call)
+    {
+        if (call.Server != "gorynych" || call.Tool != "reply_message") return;
+        var witness = CompletePeerReplyEvidence(nativeTurn, call);
+        lock (gate)
+        {
+            if (witness is null || peerReplies.Count >= 64) peerIncomplete = true;
+            else peerReplies.Add(witness);
+        }
+    }
+
+    internal (bool Complete, string? Accepted) PeerTerminal(TaskCompletionSource<Turn> expected, string nativeTurn, string source)
+    {
+        lock (gate)
+        {
+            if (turn != expected || !Loaded || stopAsked || turnId != nativeTurn || peerIncomplete || peerReplyCalls.Count != 0)
+                return (false, null);
+            var ids = peerReplies.Where(w => w.TriggerMessageId == source).Select(w => w.AcceptedMessageId).Distinct(StringComparer.Ordinal).ToArray();
+            return ids.Length <= 1 ? (true, ids.SingleOrDefault()) : (false, null);
         }
     }
 
@@ -654,6 +683,8 @@ sealed partial class CodexAgent : IAsyncDisposable
     int disposed;
     int backgroundUnsupported;
     bool clientSubagents;
+    bool negotiatedPeerTerminal;
+    readonly string peerStream = Guid.NewGuid().ToString("N");
     bool negotiatedIdleEvidence;
     bool EmitIdleEvidence => negotiatedIdleEvidence || options.EmitProvisionalIdleForTests;
     bool markSubagentLiveState;
@@ -805,6 +836,7 @@ sealed partial class CodexAgent : IAsyncDisposable
         switch (request.Method)
         {
             case AcpMethods.Agent.Initialize:
+                negotiatedPeerTerminal = options.HostedPeerTerminal && request.Params?["_meta"]?[GorynychProtocol.CapPeerTerminalReceiver] is JsonValue pt && pt.TryGetValue<bool>(out var pe) && pe;
                 negotiatedIdleEvidence = options.HostedIdleEvidence && request.Params?["_meta"]?[GorynychProtocol.CapCodexIdleHostReceiver] is JsonValue hostCap && hostCap.TryGetValue<bool>(out var hostEnabled) && hostEnabled;
                 clientSubagents = request.Params?["clientCapabilities"] is JsonObject capabilities && capabilities["subagents"] is JsonObject;
                 markSubagentLiveState = request.Params?["_meta"]?[GorynychProtocol.MetaSubagentLiveState] is JsonValue live && live.TryGetValue<bool>(out var enabled) && enabled;
@@ -843,7 +875,7 @@ sealed partial class CodexAgent : IAsyncDisposable
                     },
                     AuthMethods = [],
                     // The shared steering extension, at the top level as its agreed wire shape says.
-                    Meta = new JsonObject { [GorynychProtocol.MetaSteering] = new JsonObject { ["supported"] = true }, [GorynychProtocol.CapCodexIdleAdapter] = negotiatedIdleEvidence },
+                    Meta = new JsonObject { [GorynychProtocol.MetaSteering] = new JsonObject { ["supported"] = true }, [GorynychProtocol.CapCodexIdleAdapter] = negotiatedIdleEvidence, [GorynychProtocol.CapPeerTerminalAdapter] = negotiatedPeerTerminal },
                 });
             case AcpMethods.Agent.SessionNew:
                 return await NewAsync(request.ParamsAs<NewSessionRequest>(), ct);
@@ -1540,7 +1572,17 @@ sealed partial class CodexAgent : IAsyncDisposable
                 }));
             // The private producer is enabled only by a hosted adapter handshake.
             // The turn is the thread's newest: the journal now holds the thread up to it.
-            return AcpJson.ToNode(new PromptResponse { StopReason = reason, Meta = new JsonObject { [GorynychProtocol.MetaHistoryMark] = started.Turn.Id } });
+            var resultMeta = new JsonObject { [GorynychProtocol.MetaHistoryMark] = started.Turn.Id };
+            if (negotiatedPeerTerminal && reason == StopReason.EndTurn && promptId is { Length: > 0 and <= 256 } &&
+                p.Meta?[GorynychProtocol.MetaPeerTerminal] is JsonObject requested && requested.Count == 1 &&
+                requested["sourceMessageId"] is JsonValue sv && sv.TryGetValue<string>(out var source) && source is { Length: > 0 and <= 256 })
+            {
+                var proof = t.PeerTerminal(done, started.Turn.Id, source);
+                if (proof.Complete) resultMeta[GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sessionId"] = t.Id,
+                    ["promptId"] = promptId, ["sourceMessageId"] = source, ["nativeUuid"] = started.Turn.Id,
+                    ["stream"] = peerStream, ["acceptedMessageId"] = proof.Accepted };
+            }
+            return AcpJson.ToNode(new PromptResponse { StopReason = reason, Meta = resultMeta });
         }
         finally
         {
@@ -2170,7 +2212,7 @@ sealed partial class CodexAgent : IAsyncDisposable
                 var n = From(p, ctx.ItemStartedNotification);
                 if (n.Item is SubAgentActivityThreadItem activity && activity.Kind.Value == "started")
                     await AnnounceNativeChildAsync(n.ThreadId, activity.AgentThreadId, activity.AgentPath, CancellationToken.None);
-                if (options.PeerReplyWitnessForTests is not null && n.Item is McpToolCallThreadItem peerCall && !nativeChildren.ContainsKey(n.ThreadId))
+                if ((negotiatedPeerTerminal || options.PeerReplyWitnessForTests is not null) && n.Item is McpToolCallThreadItem peerCall && !nativeChildren.ContainsKey(n.ThreadId))
                     Thread(n.ThreadId)?.BeginPeerReplyEvidence(n.TurnId, peerCall);
                 if (ToolCallOf(n.Item, done: false) is { } call)
                 {
@@ -2183,9 +2225,12 @@ sealed partial class CodexAgent : IAsyncDisposable
             {
                 var n = From(p, ctx.ItemCompletedNotification);
                 var t = Thread(n.ThreadId);
-                if (options.PeerReplyWitnessForTests is { } observe && n.Item is McpToolCallThreadItem peerCall &&
-                    !nativeChildren.ContainsKey(n.ThreadId) && t?.CompletePeerReplyEvidence(n.TurnId, peerCall) is { } peerWitness)
-                    observe(peerWitness);
+                if (n.Item is McpToolCallThreadItem peerCall && !nativeChildren.ContainsKey(n.ThreadId))
+                {
+                    if (negotiatedPeerTerminal) t?.ObservePeerCompletion(n.TurnId, peerCall);
+                    else if (options.PeerReplyWitnessForTests is { } observe && t?.CompletePeerReplyEvidence(n.TurnId, peerCall) is { } peerWitness)
+                        observe(peerWitness);
+                }
                 if (n.Item is CollabAgentToolCallThreadItem collaboration)
                     await NativeCollaborationAsync(n.ThreadId, collaboration, CancellationToken.None);
                 switch (n.Item)

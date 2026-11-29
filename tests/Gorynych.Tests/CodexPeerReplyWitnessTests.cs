@@ -21,6 +21,44 @@ public sealed class CodexPeerReplyWitnessTests
     };
 
     [TestMethod]
+    public void TerminalEvidenceRequiresCompleteMatchingEdges()
+    {
+        var t = Thread(); var done = t.Begin(1, "prompt")!; t.Named("native");
+        Assert.AreEqual((true, (string?)null), t.PeerTerminal(done, "native", "request"));
+        t.BeginPeerReplyEvidence("native", Call());
+        Assert.IsFalse(t.PeerTerminal(done, "native", "request").Complete);
+        t.ObservePeerCompletion("native", Call());
+        Assert.AreEqual((true, (string?)Accepted), t.PeerTerminal(done, "native", "request"));
+        Assert.AreEqual((true, (string?)null), t.PeerTerminal(done, "native", "other"));
+        t.ObservePeerCompletion("native", Call());
+        Assert.IsFalse(t.PeerTerminal(done, "native", "request").Complete);
+        t.End(done);
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task FakeAppServerEmitsNegotiatedTerminalEvidence()
+    {
+        var fake = new FakeAppServer();
+        var options = new CodexAdapterOptions { Launch = fake.StartAsync, ClientVersion = "test", HostedPeerTerminal = true,
+            FindHolders = _ => new Dictionary<string, string>(), LocksDirectory = Path.Combine(TestDirs.New(), "locks") };
+        await using var agent = await new CodexAdapter(options).StartAsync(CancellationToken.None);
+        await using var rpc = new JsonRpcConnection(agent.Input, agent.Output, "peer-terminal-test") { NotificationHandler = (_, _) => Task.CompletedTask };
+        rpc.Start();
+        var init = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1,
+            ["clientCapabilities"] = new JsonObject(), ["_meta"] = new JsonObject { [GorynychProtocol.CapPeerTerminalReceiver] = true } });
+        Assert.IsTrue((bool?)init?["_meta"]?[GorynychProtocol.CapPeerTerminalAdapter] == true);
+        var session = (string)(await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }))!["sessionId"]!;
+        var result = await rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = session,
+            ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "peer-receipt" }),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "exact-prompt",
+                [GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sourceMessageId"] = "request" } } });
+        var proof = result?["_meta"]?[GorynychProtocol.MetaPeerTerminal];
+        Assert.AreEqual(Accepted, (string?)proof?["acceptedMessageId"]);
+        Assert.AreEqual(fake.LastTurnId, (string?)proof?["nativeUuid"]);
+    }
+
+    [TestMethod]
     [Timeout(30000, CooperativeCancellation = true)]
     public async Task LiveFakeAppServerMcpEventsKeepExactPromptAndNativeTurn()
     {

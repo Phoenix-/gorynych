@@ -244,7 +244,7 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
         Log = ServiceLog.Info,
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
-    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted }),
+    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
     new DshAdapter(new DshAdapterOptions
     {
         DataDirectory = Path.Combine(dataDirectory, "dsh"),
@@ -262,10 +262,11 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
     (string[] Values, string[] Flags) mine = adapter switch
     {
         "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel", "--peer-turn-replies"]),
+        "codex" => ([], ["--peer-turn-replies"]),
         "dsh" => ([], ["--no-peers"]),
         _ => ([], []),
     };
-    if (adapter == "claude" && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
+    if ((adapter is "claude" or "codex") && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
     foreach (var name in mine.Values)
         if (line.Value(name) is { } value) args.AddRange([name, value]);
     foreach (var flag in mine.Flags)
