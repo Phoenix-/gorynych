@@ -686,7 +686,7 @@ public sealed class OutsideTests
                 Assert.AreEqual("complete", (string?)discover!["resultType"]);
                 Assert.AreEqual(OutsideTools.ServerName, (string?)discover["_meta"]![OutsideTools.MetaServerInfo]!["name"]);
                 var tools = await modern.Host.SendRequestAsync("tools/list", new JsonObject { ["_meta"] = Modern() });
-                Assert.AreEqual(5, tools!["tools"]!.AsArray().Count);
+                Assert.AreEqual(6, tools!["tools"]!.AsArray().Count);
                 var listed = await modern.Host.SendRequestAsync("tools/call", ModernCall("list_sessions", []));
                 Assert.AreEqual("complete", (string?)listed!["resultType"]);
                 StringAssert.Contains((string?)listed["content"]![0]!["text"], target);
