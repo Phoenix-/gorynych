@@ -402,7 +402,7 @@ public sealed class SessionTreeTests
         foreach (var (id, count) in countsBefore)
             Assert.AreEqual(count, Prompts(agent, id).Length, "rejected delegation must not dispatch a prompt");
         var receipt = await Delegate(agent.Tokens[parent], child, "assignment-test");
-        Assert.AreEqual(assignmentId, (string?)receipt!["assignmentId"]);
+        Assert.AreEqual("assignment-test", (string?)receipt!["assignmentId"]);
         await Until(() => Prompts(agent, child).Any(p => p.Contains("assignment-test", StringComparison.Ordinal)), "delegation");
         var envelope = Prompts(agent, child).Single(p => p.Contains("assignment-test", StringComparison.Ordinal));
         StringAssert.Contains(envelope, "already authorized assignment");

@@ -91,7 +91,7 @@ public sealed partial class Conductor
         if (sender == target || store.Get(target) is not { Deleted: false } child || child.ParentSessionId != sender)
             throw new JsonRpcException(JsonRpcException.InvalidParams,
                 "Delegation is only available to your immediate child. Use send_message for ordinary peers.");
-        return await AcceptMailboxAsync(sender, target, text, requestId, false, ct, delegation: true, spawnContinuation: true);
+        return await AcceptMailboxAsync(sender, target, text, requestId, false, ct, delegation: true);
     }
 
     // Outside callers are authenticated by their private shim's bearer identity, never by
