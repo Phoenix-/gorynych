@@ -70,6 +70,7 @@ public sealed class AssignmentApiTests
         using (var capture = service.ReportStorage.OpenCapture(legacy)) { capture.Append("legacy remains readable"); capture.Seal("ended"); service.ReportStorage.Commit(legacy, capture); }
         var good = service.ReportStorage.Reserve(new ReportIdentity("right-cause", otherChild, otherParent, ReportCause.Delegation, AssignmentId: "shared-id", AssignmentGeneration: delegationGeneration)).ReportId;
         using (var capture = service.ReportStorage.OpenCapture(good)) { capture.Append("saved result"); capture.Seal("ended"); service.ReportStorage.Commit(good, capture); }
+        Assert.AreEqual(good, (string?)(await Call(GorynychProtocol.MethodReadAssignment, Args(otherParent, "delegation", "shared-id")))!["latestReportId"], "published report is visible before producer ACK");
         JsonObject Update(string who, string report) { var q = Args(who, "delegation", "shared-id"); q["generation"] = delegationGeneration; q["expectedRevision"] = 1; q["operationId"] = "complete-op"; q["outcome"] = "completed"; q["summary"] = "done"; q["reportId"] = report; return q; }
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, wrongCause)));
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, legacy)));

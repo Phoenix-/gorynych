@@ -180,6 +180,14 @@ public sealed partial class SessionStore
             .Select(a => SpawnView(a!)).ToArray();
     }
 
+    internal long? SpawnOperationRevision(string child, string id, string actor, string operationId)
+    {
+        lock (gate)
+            return records.TryGetValue(child, out var record) && record.SpawnAssignment is JsonObject item &&
+                (string?)item["assignmentId"] == id && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
+                ? (long?)item["operations"]?[operationId]?["expectedRevision"] : null;
+    }
+
     internal JsonObject? RetrySpawnTransition(string child, string id, string actor, long revision,
         string operationId, string outcome, string summary, string? reportId, string generation)
     {

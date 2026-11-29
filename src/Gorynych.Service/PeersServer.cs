@@ -289,16 +289,54 @@ public static class PeersServer
                     var list = tool == "list_assignments"; var update = tool == "update_assignment";
                     foreach (var property in args)
                         if (!(list ? property.Key is "cursor" or "limit" : update
-                            ? property.Key is "source" or "assignment_id" or "assignmentId" or "status" or "expected_revision" or "operation_id" or "outcome" or "summary" or "report_id" or "generation"
-                            : property.Key is "source" or "assignment_id" or "assignmentId")) return Text("Unknown assignment argument: " + property.Key, error: true);
+                            ? property.Key is "source" or "session_id" or "assignment_id" or "assignmentId" or "status" or "expected_revision" or "operation_id" or "outcome" or "summary" or "report_id" or "generation"
+                            : property.Key is "source" or "session_id" or "assignment_id" or "assignmentId")) return Text("Unknown assignment argument: " + property.Key, error: true);
                     if (args.ContainsKey("assignment_id") && args.ContainsKey("assignmentId") || args.ContainsKey("outcome") && args.ContainsKey("status"))
                         return Text("Specify only one spelling of each assignment argument", error: true);
                     var query = new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } };
                     foreach (var property in args)
                     {
-                        var key = property.Key switch { "status" => "outcome", "assignment_id" => "assignmentId", "expected_revision" => "expectedRevision",
+                        var key = property.Key switch { "status" => "outcome", "session_id" => "sessionId", "assignment_id" => "assignmentId", "expected_revision" => "expectedRevision",
                             "operation_id" => "operationId", "report_id" => "reportId", _ => property.Key };
                         query[key] = property.Value?.DeepClone();
+                    }
+                    if (!list)
+                    {
+                        var assignmentId = (string?)query["assignmentId"];
+                        var sessionId = (string?)query["sessionId"];
+                        if (string.IsNullOrWhiteSpace(assignmentId) == string.IsNullOrWhiteSpace(sessionId))
+                            return Text("Specify exactly one of assignment_id or session_id", error: true);
+                        var matches = new List<JsonObject>();
+                        string? cursor = null;
+                        do
+                        {
+                            var pageQuery = new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token }, ["limit"] = 100 };
+                            if (cursor is not null) pageQuery["cursor"] = cursor;
+                            var page = await RequestAsync(route!, GorynychProtocol.MethodListAssignments, pageQuery, ct);
+                            foreach (var node in page!["items"]!.AsArray())
+                            {
+                                var item = node!.AsObject();
+                                if (query["source"] is not null && (string?)query["source"] != (string?)item["source"]) continue;
+                                if (assignmentId is not null ? (string?)item["assignmentId"] == assignmentId : (string?)item["child"] == sessionId)
+                                    matches.Add(item);
+                            }
+                            cursor = (string?)page["nextCursor"];
+                        } while (cursor is not null);
+                        if (sessionId is not null && matches.Count > 1)
+                        {
+                            var open = matches.Where(item => (string?)item["status"] is "open" or "blocked").ToList();
+                            if (open.Count == 1) matches = open;
+                        }
+                        if (matches.Count != 1) return Text("Assignment unavailable or ambiguous; specify source and assignment_id", error: true);
+                        var selected = matches[0];
+                        query.Remove("sessionId");
+                        query["source"] = selected["source"]!.DeepClone();
+                        query["assignmentId"] = selected["assignmentId"]!.DeepClone();
+                        if (update)
+                        {
+                            if (!query.ContainsKey("generation")) query["generation"] = selected["generation"]!.DeepClone();
+                            if (!query.ContainsKey("operationId")) query["operationId"] = Guid.NewGuid().ToString("N");
+                        }
                     }
                     var method = list ? GorynychProtocol.MethodListAssignments : update ? GorynychProtocol.MethodUpdateAssignment : GorynychProtocol.MethodReadAssignment;
                     var result = await RequestAsync(route!, method, query, ct, retryLost: update);
@@ -770,9 +808,9 @@ public static class PeersServer
         var listAssignments = AssignmentTool("list_assignments", "List bounded assignment records and passive diagnostics where you are parent or child. Follow nextCursor.",
             new JsonObject { ["cursor"] = new JsonObject { ["type"] = "string" }, ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 100 } }, new JsonArray());
         JsonObject IdentityProperties() => new() { ["source"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("spawn", "delegation") },
-            ["assignment_id"] = new JsonObject { ["type"] = "string" }, ["assignmentId"] = new JsonObject { ["type"] = "string", ["description"] = "alias for assignment_id" } };
-        var readAssignment = AssignmentTool("read_assignment", "Read one retained assignment and passive diagnostic by source and assignment_id. A turn ending does not complete it.",
-            IdentityProperties(), new JsonArray("source"));
+            ["session_id"] = new JsonObject { ["type"] = "string", ["description"] = "child session ID" }, ["assignment_id"] = new JsonObject { ["type"] = "string" }, ["assignmentId"] = new JsonObject { ["type"] = "string", ["description"] = "alias for assignment_id" } };
+        var readAssignment = AssignmentTool("read_assignment", "Read one retained assignment and its diagnostic by session_id or assignment_id (assignmentId is also accepted). Supply source if the identity is ambiguous. A turn ending does not complete it.",
+            IdentityProperties(), new JsonArray());
         var updateProperties = IdentityProperties();
         updateProperties["generation"] = new JsonObject { ["type"] = "string", ["description"] = "exact generation returned by read_assignment or list_assignments" };
         updateProperties["expected_revision"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1 };
@@ -781,8 +819,8 @@ public static class PeersServer
         updateProperties["status"] = updateProperties["outcome"]!.DeepClone();
         updateProperties["summary"] = new JsonObject { ["type"] = "string", ["description"] = "short outcome or blocker; required except when clearing a blocker with open" };
         updateProperties["report_id"] = new JsonObject { ["type"] = "string", ["description"] = "optional retained report for this assignment, only with completed" };
-        var updateAssignment = AssignmentTool("update_assignment", "The child records completed, blocked, failed or open; the parent may complete or cancel. Use assignment_id or assignmentId, and outcome or status. Pass the exact generation from the assignment and reuse operation_id for retries.",
-            updateProperties, new JsonArray("source", "generation", "expected_revision", "operation_id"));
+        var updateAssignment = AssignmentTool("update_assignment", "The child records completed, blocked, failed or open; the parent may complete or cancel. Identify the assignment by session_id or assignment_id, and use outcome or status. Generation, expected_revision and operation_id are optional; pass them for an explicit retry identity.",
+            updateProperties, new JsonArray());
         return [list, send, delegateTask, spawn, archive, restore, replyMessage, readReport, listReports,
             listAssignments, readAssignment, updateAssignment];
     }

@@ -21,8 +21,8 @@ public sealed partial class Conductor
         if (includeDiagnostic)
         {
             result["diagnostic"] = AssignmentDiagnostic(state, continuation);
-            result["latestReportId"] = VisibleCoordinatorReport((string?)state["latestReportId"], (string?)state["assignmentId"],
-                (string?)state["generation"], (string?)state["parent"], (string?)state["child"]);
+            result["latestReportId"] = reports.LatestAssignmentReport((string)state["assignmentId"]!, (string)state["generation"]!,
+                (string)state["parent"]!, (string)state["child"]!, (string)state["source"]!);
             if (state["coordinatorNotice"] is JsonObject notice)
                 result["outcomeNotification"] = new JsonObject {
                     ["kind"] = notice["kind"]?.DeepClone(),
@@ -344,7 +344,16 @@ public sealed partial class Conductor
         if (!Guid.TryParseExact(generation, "N", out _)) throw new JsonRpcException(JsonRpcException.InvalidParams, "generation must be the exact assignment generation");
         if (operation.Length > 256 || outcome is not ("completed" or "blocked" or "failed" or "open" or "cancelled"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid assignment operation");
-        if (args["expectedRevision"] is not JsonValue rev || !(rev.TryGetValue<long>(out var revision) ||
+        var itemForRevision = AssignmentFor(source, id, actor) ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Assignment unavailable or not accessible");
+        long revision;
+        if (!args.ContainsKey("expectedRevision"))
+        {
+            var prior = source == "spawn"
+                ? store.SpawnOperationRevision((string)itemForRevision["child"]!, id, actor, operation)
+                : mailbox.AssignmentOperationRevision(id, actor, operation);
+            revision = prior ?? (long)itemForRevision["revision"]!;
+        }
+        else if (args["expectedRevision"] is not JsonValue rev || !(rev.TryGetValue<long>(out revision) ||
             rev.TryGetValue<int>(out var small) && (revision = small) >= 0) || revision < 1)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "expectedRevision must be a positive integer");
         var summary = "";

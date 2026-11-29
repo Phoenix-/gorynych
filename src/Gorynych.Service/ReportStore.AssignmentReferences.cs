@@ -6,6 +6,21 @@ namespace Gorynych.Service;
 
 internal sealed partial class ReportStore
 {
+    // Return only published reports with the exact retained assignment identity.
+    internal string? LatestAssignmentReport(string assignmentId, string generation, string parent, string child, string source)
+    {
+        lock (gate) using (SharedFileLock.Acquire(manifest))
+        {
+            return Load().OfType<JsonObject>().Select(Info)
+                .Where(r => r.Status != "reserved" && !r.Identity.LegacyCapture &&
+                    r.Identity.AssignmentId == assignmentId && r.Identity.AssignmentGeneration == generation &&
+                    r.Identity.Parent == parent && r.Identity.Child == child &&
+                    (r.Identity.Cause == (source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation) ||
+                     r.Identity.Cause is ReportCause.User or ReportCause.Peer or ReportCause.Reply))
+                .OrderBy(r => r.ReportId, StringComparer.Ordinal).LastOrDefault()?.ReportId;
+        }
+    }
+
     // Hold the same cross-process manifest lock used for eviction until the assignment
     // transition has durably committed. No assignment-store code acquires this lock.
     internal T WithAssignmentReport<T>(string id, string actor, string parent, string child,

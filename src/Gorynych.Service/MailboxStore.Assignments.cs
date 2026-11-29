@@ -172,6 +172,13 @@ internal sealed partial class MailboxStore
             .Select(p => AssignmentView(p.Key, p.Value!.AsObject())).ToArray();
     }
 
+    internal long? AssignmentOperationRevision(string id, string actor, string operationId)
+    {
+        lock (gate)
+            return assignments[id] is JsonObject item && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
+                ? (long?)item["operations"]?[operationId]?["expectedRevision"] : null;
+    }
+
     internal JsonObject? RetryAssignmentTransition(string id, string actor, long revision, string operationId,
         string outcome, string summary, string? reportId, string generation)
     {
