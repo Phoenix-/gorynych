@@ -78,6 +78,7 @@ internal sealed class SessionDefaults
     static readonly IReadOnlyList<SessionConfigChoice> None = [];
 
     readonly Dictionary<string, IReadOnlyList<SessionConfigChoice>> agents;
+    readonly Dictionary<string, string> childModes = new(StringComparer.Ordinal);
 
     SessionDefaults(Dictionary<string, IReadOnlyList<SessionConfigChoice>> agents) => this.agents = agents;
 
@@ -86,6 +87,8 @@ internal sealed class SessionDefaults
 
     /// <summary>The defaults for an adapter, or none.</summary>
     public IReadOnlyList<SessionConfigChoice> For(string agent) => agents.GetValueOrDefault(agent) ?? None;
+
+    public string? ChildModeFor(string agent) => childModes.GetValueOrDefault(agent);
 
     /// <summary>Reads the defaults file in <paramref name="dataDirectory"/>; a missing file is none.</summary>
     /// <exception cref="InvalidDataException">The file cannot be read, or is not valid for this shape.</exception>
@@ -132,16 +135,23 @@ internal sealed class SessionDefaults
         if (file["agents"] is not JsonObject agents)
             throw new InvalidDataException($"{source}: \"agents\" must be an object keyed by adapter name.");
         var parsed = new Dictionary<string, IReadOnlyList<SessionConfigChoice>>(StringComparer.Ordinal);
+        var modes = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (agent, value) in agents)
         {
             var where = $"{source}: agents.{agent}";
             if (string.IsNullOrWhiteSpace(agent))
                 throw new InvalidDataException($"{source}: an adapter name must not be empty.");
             if (value is not JsonObject entry)
-                throw new InvalidDataException($"{where} must be an object with \"configOptions\".");
+                throw new InvalidDataException($"{where} must be an object with \"configOptions\" or \"childMode\".");
             foreach (var (key, _) in entry)
-                if (key != "configOptions")
-                    throw new InvalidDataException($"{where}: unknown key \"{key}\"; only \"configOptions\" is allowed.");
+                if (key is not ("configOptions" or "childMode"))
+                    throw new InvalidDataException($"{where}: unknown key \"{key}\".");
+            if (entry.ContainsKey("childMode"))
+            {
+                if (entry["childMode"] is not JsonValue v || !v.TryGetValue<string>(out var mode) || string.IsNullOrWhiteSpace(mode))
+                    throw new InvalidDataException($"{where}.childMode must be a non-empty string.");
+                modes[agent] = mode;
+            }
             if (entry["configOptions"] is null)
             {
                 parsed[agent] = None;
@@ -156,6 +166,8 @@ internal sealed class SessionDefaults
                 throw new InvalidDataException(e.Message, e);
             }
         }
-        return new SessionDefaults(parsed);
+        var defaults = new SessionDefaults(parsed);
+        foreach (var (agent, mode) in modes) defaults.childModes[agent] = mode;
+        return defaults;
     }
 }

@@ -191,6 +191,11 @@ public sealed class PeersTests
         StringAssert.Contains(Description("spawn_session"), "assignment_id");
         StringAssert.Contains(Description("spawn_session"), "Use send_message for further already user-authorized work with this child");
         var configOptions = tools["spawn_session"]["inputSchema"]!["properties"]!["config_options"]!;
+        var modeDescription = (string)tools["spawn_session"]["inputSchema"]!["properties"]!["mode"]!["description"]!;
+        StringAssert.Contains(modeDescription, "auto-review for work reading outside cwd or using network");
+        StringAssert.Contains(modeDescription, "full-access for builds");
+        StringAssert.Contains(modeDescription, "requires user confirmation");
+        StringAssert.Contains(modeDescription, "Kimi: use its advertised native modes");
         Assert.AreEqual("object", (string?)configOptions["type"]);
         Assert.AreEqual("string", (string?)configOptions["additionalProperties"]!["type"]);
         StringAssert.Contains((string?)configOptions["description"], "permission modes are the separate mode argument");

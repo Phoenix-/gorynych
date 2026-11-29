@@ -47,9 +47,10 @@ approval card, one session list, without reading terminals.
   Everything goes through per-launch options and the agents' own protocols, so starting or
   removing Gorynych changes nothing in how the agents behave on their own.
 - **Defaults for new sessions belong to Gorynych** (decided with the session-defaults work).
-  Per-agent model and model-related choices live in the service's own data folder
-  (`session-defaults.json`) and are applied through ACP `session/set_config_option` when a
-  session is created, never on load or resume. An explicit GUI or spawn choice wins; the native
+  Per-agent model and model-related choices and optional spawned-child permission modes live in the service's own data folder
+  (`session-defaults.json`) and are applied through ACP when a session is created, never on
+  load or resume. Child permission modes use the same checks as explicit spawn modes.
+  An explicit GUI or spawn choice wins; the native
   harness's own choice is the fallback. The GUI's client-only defaults remain useful but are no
   longer the only place a starting model is set
   ([service-protocol.md](service-protocol.md#default-session-configuration)).

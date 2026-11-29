@@ -219,7 +219,7 @@ public sealed class ConductorReportTests
     [TestMethod]
     public async Task NativeCancellationIsImportedBeforeResponse()
     {
-        var (service, _, agent, client, _, child) = await Rig();
+        var (service, _, agent, client, parent, child) = await Rig();
         await using (service) await using (client)
         {
             agent.Hold = true;
@@ -230,7 +230,14 @@ public sealed class ConductorReportTests
             Assert.AreEqual("cancelled", (string?)response?["stopReason"]);
             var info = service.ReportStorage.List(child).Items.Single();
             Assert.IsTrue(info.ProducerAck);
-            Assert.AreEqual("cancelled", service.ReportStorage.Read(info.ReportId, child).Outcome);
+            var page = service.ReportStorage.Read(info.ReportId, child);
+            Assert.AreEqual("cancelled", page.Outcome);
+            StringAssert.Contains(service.ReportEnvelope(info.ReportId, parent), "cancelReason: " + page.CancelReason);
+            var read = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadReport, new JsonObject
+            {
+                ["reportId"] = info.ReportId, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(parent)!.PeerToken },
+            });
+            Assert.AreEqual(page.CancelReason, (string?)read!["cancelReason"]);
         }
     }
 
