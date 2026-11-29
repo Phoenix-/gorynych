@@ -93,6 +93,13 @@ public sealed class CodexPeerEndToEndTests
                 await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find(replyId)?["delivered"] == true &&
                     fake.All("turn/start").Any(p => (string?)p["threadId"] == sender), "sender received reply").WaitAsync(TimeSpan.FromSeconds(30));
                 Assert.IsNull(service.ReplyMailbox.Find(replyId)?["peerTurn"], "reply does not start another automatic chain");
+                if (parentChild)
+                {
+                    var reports = service.ReportStorage.List(recipient).Items.Where(r => r.Identity.MessageId == id).ToArray();
+                    Assert.AreEqual(1, reports.Length, "the child turn publishes one report");
+                    Assert.AreEqual(1, fake.All("turn/start").Count(p => (string?)p["threadId"] == sender &&
+                        p.ToJsonString().Contains("report_id", StringComparison.Ordinal)), "the parent receives one report turn");
+                }
             }
         }
     }
