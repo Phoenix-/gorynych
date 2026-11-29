@@ -43,7 +43,7 @@ sealed class CodexThread
     long turnEpoch;
     long ingressRevision;
     string? peerPromptId;
-    readonly Dictionary<string, (string TurnId, long Epoch, string Trigger)> peerReplyCalls = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (string TurnId, long Epoch, string Trigger, bool EmptyText)> peerReplyCalls = new(StringComparer.Ordinal);
     readonly List<CodexPeerReplyWitness> peerReplies = [];
     bool peerIncomplete;
     bool stopAsked;
@@ -285,16 +285,18 @@ sealed class CodexThread
                 if (call.Server == "gorynych" && call.Tool == "reply_message" && turn is not null) peerIncomplete = true;
                 return;
             }
-            if (!peerReplyCalls.TryAdd(call.Id, (nativeTurn, turnEpoch, trigger))) peerIncomplete = true;
+            var emptyText = PeerText(args["text"]) is { } text && string.IsNullOrWhiteSpace(text);
+            if (!peerReplyCalls.TryAdd(call.Id, (nativeTurn, turnEpoch, trigger, emptyText))) peerIncomplete = true;
         }
     }
 
     internal void ObservePeerCompletion(string nativeTurn, McpToolCallThreadItem call)
     {
         if (call.Server != "gorynych" || call.Tool != "reply_message") return;
-        var witness = CompletePeerReplyEvidence(nativeTurn, call);
+        var witness = CompletePeerReplyEvidence(nativeTurn, call, out var refused);
         lock (gate)
         {
+            if (refused) return;
             if (witness is null || peerReplies.Count >= 64) peerIncomplete = true;
             else peerReplies.Add(witness);
         }
@@ -311,18 +313,44 @@ sealed class CodexThread
         }
     }
 
-    internal CodexPeerReplyWitness? CompletePeerReplyEvidence(string nativeTurn, McpToolCallThreadItem call)
+    internal CodexPeerReplyWitness? CompletePeerReplyEvidence(string nativeTurn, McpToolCallThreadItem call) =>
+        CompletePeerReplyEvidence(nativeTurn, call, out _);
+
+    static bool IsExactPeerRefusal(JsonNode? node, string trigger) =>
+        node is JsonObject obj && obj.Count == 5 && PeerText(obj["kind"]) == "gorynych.reply.pre_accept_refusal" &&
+        obj["version"] is JsonValue version && version.TryGetValue<int>(out var n) && n == 1 &&
+        PeerText(obj["messageId"]) == trigger && PeerText(obj["reason"]) == "text_required" &&
+        PeerText(obj["error"]) == "message_id and text are required";
+
+    static bool IsExactPeerRefusalText(string? text, string trigger)
     {
+        if (text is not { Length: > 0 and <= 4096 }) return false;
+        try { return IsExactPeerRefusal(JsonNode.Parse(text), trigger); }
+        catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException or ArgumentException) { return false; }
+    }
+
+    internal CodexPeerReplyWitness? CompletePeerReplyEvidence(string nativeTurn, McpToolCallThreadItem call, out bool refused)
+    {
+        refused = false;
         lock (gate)
         {
             if (call.Id is not { Length: > 0 and <= 256 } || !peerReplyCalls.Remove(call.Id, out var started) || !Loaded || turn is null || turn.Task.IsCompleted || stopAsked ||
                 peerPromptId is null || turnId != nativeTurn || started.TurnId != nativeTurn || started.Epoch != turnEpoch ||
-                call.Server != "gorynych" || call.Tool != "reply_message" || call.Status.Value != "completed" || call.Error is not null ||
-                call.Arguments is not JsonObject args || PeerText(args["message_id"]) is not { } trigger || trigger != started.Trigger ||
-                call.Result?.Content is not { Count: 1 } contents || contents[0] is not JsonObject content ||
-                PeerText(content["type"]) != "text" || PeerText(content["text"]) is not { } json || json.Length > 4096) return null;
+                call.Server != "gorynych" || call.Tool != "reply_message" ||
+                call.Arguments is not JsonObject args || PeerText(args["message_id"]) is not { } trigger || trigger != started.Trigger) return null;
             try
             {
+                var contents = call.Result?.Content;
+                var json = contents is { Count: 1 } && contents[0] is JsonObject content && PeerText(content["type"]) == "text"
+                    ? PeerText(content["text"]) : null;
+                if (started.EmptyText && PeerText(args["text"]) is { } finalText && string.IsNullOrWhiteSpace(finalText) &&
+                    Guid.TryParseExact(trigger, "N", out _) && trigger == trigger.ToLowerInvariant() &&
+                    call.Status.Value is "completed" or "failed" &&
+                    (call.Error is null || IsExactPeerRefusalText(call.Error.Message, trigger)) &&
+                    (IsExactPeerRefusal(call.Result?.StructuredContent, trigger) ||
+                     IsExactPeerRefusalText(json, trigger) || IsExactPeerRefusalText(call.Error?.Message, trigger)))
+                { refused = true; return null; }
+                if (call.Status.Value != "completed" || call.Error is not null || json is not { Length: > 0 and <= 4096 }) return null;
                 if (JsonNode.Parse(json) is not JsonObject receipt || receipt.Count != 2 || PeerText(receipt["status"]) != "accepted" ||
                     PeerText(receipt["messageId"]) is not { } accepted || !Guid.TryParseExact(accepted, "N", out _) ||
                     accepted != accepted.ToLowerInvariant()) return null;

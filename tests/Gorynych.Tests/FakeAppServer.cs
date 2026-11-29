@@ -611,13 +611,15 @@ sealed class FakeAppServer
         if (text.Contains("peer-live-reply", StringComparison.Ordinal) && PeerReplyForTests is { } reply && PeerTriggerForTests is { } trigger)
         {
             var itemId = $"peer-{turnId}";
+            var emptyReply = text.Contains("peer-live-reply-refused", StringComparison.Ordinal);
             JsonObject Call(string status, JsonObject? receipt) => new() { ["type"] = "mcpToolCall", ["id"] = itemId,
-                ["server"] = "gorynych", ["tool"] = "reply_message", ["arguments"] = new JsonObject { ["message_id"] = trigger, ["text"] = "explicit answer" },
+                ["server"] = "gorynych", ["tool"] = "reply_message", ["arguments"] = new JsonObject { ["message_id"] = trigger, ["text"] = emptyReply ? "" : "explicit answer" },
                 ["status"] = status, ["result"] = receipt };
             await Notify("item/started", new JsonObject { ["threadId"] = t.Id, ["turnId"] = turnId, ["item"] = Call("inProgress", null), ["startedAtMs"] = 1 });
             var result = await reply(t.Id);
             await Notify("item/completed", new JsonObject { ["threadId"] = t.Id, ["turnId"] = turnId, ["completedAtMs"] = 2,
-                ["item"] = Call("completed", new JsonObject { ["content"] = result["content"]!.DeepClone() }) });
+                ["item"] = Call(emptyReply ? "failed" : "completed", new JsonObject { ["content"] = result["content"]!.DeepClone(),
+                    ["structuredContent"] = result["structuredContent"]?.DeepClone() }) });
         }
         if (text.Contains("peer-receipt", StringComparison.Ordinal))
         {

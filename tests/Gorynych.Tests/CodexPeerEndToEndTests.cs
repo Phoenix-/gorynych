@@ -13,6 +13,7 @@ public sealed class CodexPeerEndToEndTests
     [TestMethod]
     [DataRow("automatic", false)]
     [DataRow("explicit", false)]
+    [DataRow("refused", false)]
     [DataRow("empty", false)]
     [DataRow("automatic", true)]
     [Timeout(60000, CooperativeCancellation = true)]
@@ -39,9 +40,9 @@ public sealed class CodexPeerEndToEndTests
             var route = new PeersServer.ServiceRoute(async _ => (await TestClient.ConnectAsync(service)).Rpc, "fixture");
             using var http = new HttpClient();
             return (JsonObject)await PeersServer.CallAsync(http, route, service.Store.Get(session)!.PeerToken, null, "reply_message",
-                new JsonObject { ["message_id"] = id, ["text"] = "explicit answer" }, CancellationToken.None, peerTurnReplies: true);
+                new JsonObject { ["message_id"] = id, ["text"] = scenario == "refused" ? "" : "explicit answer" }, CancellationToken.None, peerTurnReplies: true);
         };
-        var body = scenario == "explicit" ? "peer-live-reply" : scenario == "empty" ? "peer-empty" : "ordinary";
+        var body = scenario == "explicit" ? "peer-live-reply" : scenario == "refused" ? "peer-live-reply-refused" : scenario == "empty" ? "peer-empty" : "ordinary";
         if (outside)
         {
             var accepted = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodMcpMessage, new JsonObject {

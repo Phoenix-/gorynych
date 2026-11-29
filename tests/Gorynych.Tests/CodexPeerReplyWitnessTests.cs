@@ -36,6 +36,32 @@ public sealed class CodexPeerReplyWitnessTests
     }
 
     [TestMethod]
+    public void OnlyExactEmptyReplyRefusalKeepsEvidenceComplete()
+    {
+        var trigger = Guid.NewGuid().ToString("N");
+        var proof = new JsonObject { ["kind"] = "gorynych.reply.pre_accept_refusal", ["version"] = 1,
+            ["messageId"] = trigger, ["reason"] = "text_required", ["error"] = "message_id and text are required" };
+        foreach (var variant in new[] { "exact", "structured", "error-proof", "wrong-id", "wrong-version", "nonempty", "malformed", "extra", "other-error" })
+        {
+            var t = Thread(); var done = t.Begin(1, "prompt")!; t.Named("native");
+            var call = Call(trigger: trigger); call.Arguments["text"] = variant == "nonempty" ? "hello" : "";
+            t.BeginPeerReplyEvidence("native", call);
+            var response = proof.DeepClone().AsObject();
+            if (variant == "wrong-id") response["messageId"] = Guid.NewGuid().ToString("N");
+            if (variant == "wrong-version") response["version"] = 2;
+            if (variant == "extra") response["extra"] = true;
+            call.Status = McpToolCallStatus.Failed;
+            if (variant == "other-error") call.Error = new McpToolCallError { Message = "transport failed" };
+            call.Result!.Content[0]!["text"] = variant == "malformed" ? "not-json" : response.ToJsonString();
+            if (variant == "structured") { call.Result.StructuredContent = response; call.Result.Content.Clear(); }
+            if (variant == "error-proof") { call.Error = new McpToolCallError { Message = response.ToJsonString() }; call.Result = null; }
+            t.ObservePeerCompletion("native", call);
+            Assert.AreEqual(variant is "exact" or "structured" or "error-proof", t.PeerTerminal(done, "native", trigger).Complete, variant);
+            t.End(done);
+        }
+    }
+
+    [TestMethod]
     [Timeout(30000, CooperativeCancellation = true)]
     public async Task FakeAppServerEmitsNegotiatedTerminalEvidence()
     {
