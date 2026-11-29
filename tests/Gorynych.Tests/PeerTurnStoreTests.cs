@@ -21,6 +21,26 @@ public sealed class PeerTurnStoreTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void OutsideMailboxReceivesAutomaticReplyOrExactExplicitReply(bool explicitReply)
+    {
+        var box = new MailboxStore(System.IO.Path.Combine(TestDirs.New(), "mailbox.json"));
+        var outside = "outside:" + Guid.NewGuid().ToString("N");
+        var item = box.Accept("trigger", outside, "worker", "question");
+        var turn = new PeerTurnIdentity("trigger", (long)item["sequence"]!, outside, "worker", "prompt");
+        Assert.IsTrue(box.TryMarkStarted("trigger", "worker", turn.Sequence, turn));
+        box.MarkDelivered("trigger", "worker");
+        if (explicitReply) box.Accept("explicit", "worker", outside, "answer", replyTo: "trigger");
+        var state = Settle(box, turn, "ended", "final", explicitReply ? "explicit" : null);
+        Assert.AreEqual(explicitReply ? "explicit_reply_accepted" : "automatic_reply_accepted", (string?)state["state"]);
+        var received = box.Read(outside, 0, 20);
+        Assert.AreEqual(1, received.Count);
+        Assert.AreEqual(explicitReply ? "answer" : "final", (string?)received[0]["text"]);
+        Assert.AreEqual("trigger", (string?)received[0]["replyTo"]);
+    }
+
+    [TestMethod]
     public void ExactExplicitReplySuppressesOnlyThatTurn()
     {
         var (box, turn, path) = Start();

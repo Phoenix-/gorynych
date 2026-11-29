@@ -24,7 +24,7 @@ internal sealed partial class MailboxStore
         if ((string?)item["id"] != turn.MessageId || (long?)item["sequence"] != turn.Sequence ||
             (string?)item["sender"] != turn.Sender || (string?)item["recipient"] != turn.Recipient ||
             string.IsNullOrWhiteSpace(turn.PromptId) || turn.PromptId.Length > 512 ||
-            turn.Sender.StartsWith("outside:", StringComparison.Ordinal) || turn.Sender == "service" ||
+            turn.Sender == "service" ||
             turn.Recipient.StartsWith("outside:", StringComparison.Ordinal) ||
             (bool?)item["delegation"] == true || (bool?)item["expectReply"] == true ||
             (bool?)item["peerAutoReply"] == true || item["replyTo"] is not null || item["peerTurn"] is not null) return false;
@@ -203,7 +203,7 @@ internal sealed partial class MailboxStore
                 var replyId = "peer-answer-" + Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                 if (copy.OfType<JsonObject>().Any(e => (string?)e["id"] == replyId)) throw new InvalidOperationException("Automatic reply identity collision");
                 copy.Add((JsonNode)new JsonObject { ["id"] = replyId, ["sequence"] = ++sequence, ["sender"] = turn.Recipient,
-                    ["recipient"] = turn.Sender, ["text"] = truncated ? preview + "\n\n[Response truncated.]" : preview, ["replyTo"] = turn.MessageId,
+                    ["recipient"] = turn.Sender, ["text"] = truncated ? preview + (reportId is not null && !turn.Sender.StartsWith("outside:", StringComparison.Ordinal) ? $"\n\n[Response truncated. Use read_report with report_id {reportId}.]" : "\n\n[Response truncated.]") : preview, ["replyTo"] = turn.MessageId,
                     ["peerAutoReply"] = true, ["approvedFullAccess"] = false, ["delivered"] = false });
                 state["state"] = "automatic_reply_accepted"; state["automaticReplyId"] = replyId;
             }
