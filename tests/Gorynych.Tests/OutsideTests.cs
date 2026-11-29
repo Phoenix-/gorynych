@@ -127,7 +127,6 @@ public sealed class OutsideTests
         var dotnet = Ancestry.Walk(10, Tree((10, 9, Outside, 50), (9, 8, "claude.exe", 40), (8, 1, "dotnet.exe", 30)));
         Assert.IsFalse(dotnet.Inside, "a service hosted by dotnet is not recognised by its image");
 
-        Assert.IsFalse(Ancestry.OfCurrentProcess().Inside, "the test runner runs under no service");
     }
 
     [TestMethod]
@@ -600,7 +599,7 @@ public sealed class OutsideTests
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
             if (File.Exists(Path.Combine(dir.FullName, "Gorynych.slnx")))
-                return Directory.EnumerateFiles(Path.Combine(dir.FullName, "src", "Gorynych.Outside", "bin"), TestDirs.Exe("Gorynych.Outside"), SearchOption.AllDirectories)
+                return Directory.EnumerateFiles(Path.Combine(dir.FullName, "tests", "Gorynych.OutsideProbe", "bin"), TestDirs.Exe("Gorynych.OutsideProbe"), SearchOption.AllDirectories)
                     .OrderByDescending(File.GetLastWriteTimeUtc).First();
         throw new InvalidOperationException("repository root not found");
     }

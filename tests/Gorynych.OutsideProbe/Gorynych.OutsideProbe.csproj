@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Gorynych.Outside</RootNamespace>
+    <DefineConstants>$(DefineConstants);OUTSIDE_TEST_PROBE</DefineConstants>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Gorynych.Acp\Gorynych.Acp.csproj" />
+    <Compile Include="..\..\src\Gorynych.Outside\*.cs" LinkBase="Outside" />
+    <Compile Include="..\..\src\Shared\*.cs" LinkBase="Shared" />
+  </ItemGroup>
+</Project>

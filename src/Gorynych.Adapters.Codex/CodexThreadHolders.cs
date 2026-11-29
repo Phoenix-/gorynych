@@ -17,7 +17,8 @@ namespace Gorynych.Adapters.Codex;
 /// </summary>
 /// <param name="locksDirectory">Codex's <c>thread-writer-locks</c> folder; null knows nothing.</param>
 /// <param name="ownProcesses">Processes whose locks do not count, nor their descendants': this adapter's own app-server.</param>
-internal sealed partial class CodexThreadHolders(string? locksDirectory, Func<IReadOnlyCollection<int>> ownProcesses)
+internal sealed partial class CodexThreadHolders(string? locksDirectory, Func<IReadOnlyCollection<int>> ownProcesses,
+    Func<string?, bool>? isGorynychImage = null)
 {
     /// <summary><c>$CODEX_HOME/thread-writer-locks</c>, or <c>~/.codex/thread-writer-locks</c>.</summary>
     public static string DefaultDirectory() => Path.Combine(
@@ -58,7 +59,7 @@ internal sealed partial class CodexThreadHolders(string? locksDirectory, Func<IR
                     if (Windows.DescendsFrom(pid, process, own)) continue;
                     // The app-server of another adapter host of Gorynych's: another service's, or the one an
                     // update leaves running while its sessions move.
-                    if (Windows.Ancestor(process, a => IsGorynychImage(a.Image)) is { } host)
+                    if (Windows.Ancestor(process, a => (isGorynychImage ?? IsGorynychImage)(a.Image)) is { } host)
                     {
                         held[id] = GorynychHost(host.Pid);
                         break;

@@ -68,7 +68,7 @@ public sealed class CodexThreadHoldersTests
         var holder = await HoldAsync(Path.Combine(dir, Held + ".lock"));
         try
         {
-            var holders = new CodexThreadHolders(dir, () => []);
+            var holders = new CodexThreadHolders(dir, () => [], _ => false);
 
             var found = holders.Find([Held, Free, NoFile]);
 
@@ -126,7 +126,7 @@ public sealed class CodexThreadHoldersTests
         var other = await HoldAsync(Path.Combine(dir, Held + ".lock"), PowerShell);
         try
         {
-            Assert.AreEqual(0, new CodexThreadHolders(dir, () => []).Find([Held]).Count, "app-server decides");
+            Assert.AreEqual(0, new CodexThreadHolders(dir, () => [], _ => false).Find([Held]).Count, "app-server decides");
         }
         finally
         {
