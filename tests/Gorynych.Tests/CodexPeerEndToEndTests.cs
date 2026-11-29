@@ -37,7 +37,7 @@ public sealed class CodexPeerEndToEndTests
         service.Store.Update(recipient, "codex", r => { r.Draft = false; r.ReportToParent = false; }, durable: true);
         if (parentChild)
         {
-            service.Store.Update(recipient, "codex", r => r.ParentSessionId = sender, durable: true);
+            service.Store.Update(recipient, "codex", r => { r.ParentSessionId = sender; r.ReportToParent = true; }, durable: true);
             service.Store.CommitSpawnAssignment(recipient, "parent-child-assignment");
         }
         var id = Guid.NewGuid().ToString("N"); fake.PeerTriggerForTests = id;
@@ -68,6 +68,8 @@ public sealed class CodexPeerEndToEndTests
         {
             await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find(id)?["delivered"] == true, "parent-to-child turn delivered").WaitAsync(TimeSpan.FromSeconds(30));
             Assert.IsNull(service.ReplyMailbox.Find(id)?["peerTurn"], "spawn delegation is excluded from peer-turn settlement");
+            await LinkHarness.Until(() => service.ReportStorage.List(recipient).Items.Any(r => r.Identity.MessageId == id && r.Status != "reserved"), "separate child report published").WaitAsync(TimeSpan.FromSeconds(30));
+            await LinkHarness.Until(() => fake.All("turn/start").Any(p => (string?)p["threadId"] == sender && p.ToJsonString().Contains("report_id", StringComparison.Ordinal)), "separate child report reaches parent").WaitAsync(TimeSpan.FromSeconds(30));
         }
         else await LinkHarness.Until(() => (string?)service.ReplyMailbox.Find(id)?["peerTurn"]?["state"] == expected, "peer turn settled").WaitAsync(TimeSpan.FromSeconds(30));
         if (outside)

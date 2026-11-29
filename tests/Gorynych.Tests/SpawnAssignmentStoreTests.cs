@@ -73,7 +73,13 @@ public sealed class SpawnAssignmentStoreTests
         var first = mailbox.Find("first")!; store.WriteFile = writer;
         var second = store.AcceptSpawnContinuation("child", "parent", a => mailbox.Accept("second", "parent", "child", "two", delegation: true, spawnAssignment: a));
         Assert.AreEqual((string?)first["assignmentGeneration"], (string?)second["assignmentGeneration"]);
+        CollectionAssert.AreEqual(new[] { "first", "second" }, mailbox.Read("child", 0, 10, true).Select(row => (string)row["id"]!).ToArray());
         Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)first["assignmentGeneration"]!, () => mailbox.TryMarkStarted("first", "child"), (string?)first["previousAssignmentGeneration"]));
+        mailbox.MarkDelivered("first", "child");
+        Assert.AreEqual("second", (string?)mailbox.Read("child", 0, 10, true).Single()["id"]);
+        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)second["assignmentGeneration"]!, () => mailbox.TryMarkStarted("second", "child"), (string?)second["previousAssignmentGeneration"]));
+        mailbox.MarkDelivered("second", "child");
+        Assert.AreEqual(0, mailbox.Read("child", 0, 10, true).Count);
     }
 
     [TestMethod]
