@@ -37,7 +37,7 @@ public sealed class SpawnAssignmentStoreTests
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RetrySpawnTransition("child", "assignment", "intruder", 1, "op", "completed", "done", null, generation));
     }
     [TestMethod]
-    public void ContinuationClaimRejectsCancellationButRetainsOlderQueuedWork()
+    public void ContinuationClaimRejectsOldCancelledGenerationAfterReopen()
     {
         var (store, _) = New();
         var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
@@ -47,8 +47,8 @@ public sealed class SpawnAssignmentStoreTests
         Assert.IsFalse(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => { calls++; return true; }));
         var reopened = store.ContinueSpawnAssignment("child", "parent");
         Assert.AreNotEqual(generation, (string?)reopened["generation"]);
-        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => { calls++; return true; }));
-        Assert.AreEqual(2, calls);
+        Assert.IsFalse(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => { calls++; return true; }));
+        Assert.AreEqual(1, calls);
     }
 
     [TestMethod]
@@ -58,8 +58,12 @@ public sealed class SpawnAssignmentStoreTests
         var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
         store.AcceptSpawnContinuation("child", "parent", a => mailbox.Accept("queued", "parent", "child", "work", delegation: true, spawnAssignment: a));
         store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "done", "completed", "done", generation: generation);
-        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => mailbox.TryMarkStarted("queued", "child")));
+        var prepared = store.PrepareSpawnContinuation("child", "parent", "assignment", (long)mailbox.Find("queued")!["sequence"]!)!;
+        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)prepared["generation"]!, () => mailbox.TryMarkStarted("queued", "child")));
         mailbox.MarkDelivered("queued", "child"); Assert.AreEqual(true, (bool?)mailbox.Find("queued")!["delivered"]);
+        var bound = store.FindSpawnAssignment("assignment", "child")!;
+        Assert.AreEqual("open", (string?)bound["status"], "the delivered continuation must run under an open assignment");
+        Assert.AreNotEqual(generation, (string?)bound["generation"]);
     }
 
     [TestMethod]
@@ -74,10 +78,10 @@ public sealed class SpawnAssignmentStoreTests
         var second = store.AcceptSpawnContinuation("child", "parent", a => mailbox.Accept("second", "parent", "child", "two", delegation: true, spawnAssignment: a));
         Assert.AreEqual((string?)first["assignmentGeneration"], (string?)second["assignmentGeneration"]);
         CollectionAssert.AreEqual(new[] { "first", "second" }, mailbox.Read("child", 0, 10, true).Select(row => (string)row["id"]!).ToArray());
-        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)first["assignmentGeneration"]!, () => mailbox.TryMarkStarted("first", "child"), (string?)first["previousAssignmentGeneration"]));
+        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)first["assignmentGeneration"]!, () => mailbox.TryMarkStarted("first", "child"), (long)first["sequence"]!));
         mailbox.MarkDelivered("first", "child");
         Assert.AreEqual("second", (string?)mailbox.Read("child", 0, 10, true).Single()["id"]);
-        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)second["assignmentGeneration"]!, () => mailbox.TryMarkStarted("second", "child"), (string?)second["previousAssignmentGeneration"]));
+        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", (string)second["assignmentGeneration"]!, () => mailbox.TryMarkStarted("second", "child"), (long)second["sequence"]!));
         mailbox.MarkDelivered("second", "child");
         Assert.AreEqual(0, mailbox.Read("child", 0, 10, true).Count);
     }
@@ -98,8 +102,10 @@ public sealed class SpawnAssignmentStoreTests
         Assert.AreEqual("cancelled", (string?)store.FindSpawnAssignment("assignment", "parent")!["status"]);
         var resumedGeneration = (string)accepted["assignmentGeneration"]!;
         store.WriteFile = writer;
+        var prepared = store.PrepareSpawnContinuation("child", "parent", "assignment", (long)accepted["sequence"]!)!;
+        Assert.AreEqual(resumedGeneration, (string?)prepared["generation"]);
         Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", resumedGeneration,
-            () => mailbox.TryMarkStarted("accepted", "child"), (string?)accepted["previousAssignmentGeneration"]));
+            () => mailbox.TryMarkStarted("accepted", "child"), (long)accepted["sequence"]!));
         Assert.AreEqual("open", (string?)store.FindSpawnAssignment("assignment", "parent")!["status"]);
         Assert.AreEqual(resumedGeneration, (string?)store.FindSpawnAssignment("assignment", "parent")!["generation"]);
     }

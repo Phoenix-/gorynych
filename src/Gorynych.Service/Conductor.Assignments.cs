@@ -379,7 +379,7 @@ public sealed partial class Conductor
                 if (source == "delegation") Track(Task.Run(() => QueueMailbox(parent)));
                 return PublicAssignment(retry);
             }
-            JsonObject Commit() => source == "spawn" ? store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation)
+            JsonObject Commit() => source == "spawn" ? store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation, outcome == "cancelled" ? mailbox.LastSequence : null)
                 : mailbox.TransitionAssignment(id, actor, revision, operation, outcome, summary, reportId, generation);
             var result = reportId is null ? Commit() : reports.WithAssignmentReport(reportId, actor, parent, child, id,
                 generation, source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation, Commit);

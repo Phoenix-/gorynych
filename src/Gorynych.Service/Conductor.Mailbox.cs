@@ -392,6 +392,19 @@ public sealed partial class Conductor
             try
             {
                 if (feed.Retired || store.Get(recipient) is not { Deleted: false }) throw NotFound(recipient);
+            RetrySpawnAdmission:
+                ct.ThrowIfCancellationRequested();
+                if ((bool?)item["spawnAssignment"] == true)
+                {
+                    var bound = store.PrepareSpawnContinuation(recipient, sender, (string)item["assignmentId"]!, sequence);
+                    if (bound is null)
+                    {
+                        mailbox.MarkFailed(id, recipient, "Cancelled by the parent before delivery.", notify: sender, expectedSequence: sequence, cancelled: true);
+                        QueueMailbox(sender);
+                        return;
+                    }
+                    assignmentGeneration = (string)bound["generation"]!;
+                }
                 var cause = (bool?)item["delegation"] == true ? ReportCause.Delegation :
                     item["replyTo"] is not null ? ReportCause.Reply : ReportCause.Peer;
                 var turnKey = peerRoute is not null ? $"peer:{sequence}:{id}" : batchCommit ? "mailbox-batch:" + (long)item["sequence"]! :
@@ -416,12 +429,18 @@ public sealed partial class Conductor
                 bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch, resume, use.Record.ParentSessionId)
                     : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute);
                 var claimed = (bool?)item["spawnAssignment"] == true
-                    ? store.ClaimSpawnContinuation(recipient, sender, (string)item["assignmentId"]!, assignmentGeneration!, Claim, (string?)item["previousAssignmentGeneration"])
+                    ? store.ClaimSpawnContinuation(recipient, sender, (string)item["assignmentId"]!, assignmentGeneration!, Claim, sequence)
                     : Claim();
                 if (!claimed)
                 {
-                    if ((bool?)item["spawnAssignment"] == true)
-                        mailbox.MarkFailed(id, recipient, "The child assignment is no longer open for this message generation.");
+                    // An outcome may race report reservation. Retry with its current
+                    // generation, or observe the cancellation boundary on the next pass.
+                    var retained = (bool?)item["spawnAssignment"] == true ? mailbox.Find(id) : null;
+                    if (retained is not null && (bool?)retained["started"] != true && (bool?)retained["delivered"] != true)
+                    {
+                        AbandonUnstarted(report); ForgetAdmission(report); report = null;
+                        goto RetrySpawnAdmission;
+                    }
                     return;
                 }
                 if (isDelegation || batchCommit)

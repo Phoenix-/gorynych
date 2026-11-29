@@ -206,6 +206,8 @@ internal sealed partial class MailboxStore
         lock (gate) return entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id)?.DeepClone().AsObject();
     }
 
+    internal long LastSequence { get { lock (gate) return next; } }
+
     internal long TrimmedThrough { get { lock (gate) return trimmedThrough; } }
 
     // Advancing a cursor acknowledges the caller's previous page. Merely generating or
@@ -259,7 +261,7 @@ internal sealed partial class MailboxStore
     internal void MarkDelivered(string id, string recipient)
         => SetFlag(id, recipient, "delivered");
 
-    internal bool MarkFailed(string id, string recipient, string reason, string? notify = null, bool uncertain = false, long? expectedSequence = null)
+    internal bool MarkFailed(string id, string recipient, string reason, string? notify = null, bool uncertain = false, long? expectedSequence = null, bool cancelled = false)
     {
         if (reason.Length > MaxTextLength - 1500) reason = reason[..(MaxTextLength - 1500)] + "...";
         lock (gate)
@@ -271,6 +273,7 @@ internal sealed partial class MailboxStore
             // A cancellation that suppressed this queued input won the admission race.
             if ((string?)assignments[id]?["delivery"] == "suppressed") return false;
             item["error"] = reason;
+            if (cancelled) item["cancelled"] = true;
             item["delivered"] = true;
             var sequence = next;
             var trimmed = trimmedThrough;

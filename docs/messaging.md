@@ -4,7 +4,7 @@ Managed sessions use `send_message {session_id,text}` and `reply_message {messag
 Both return after durable acceptance, not delivery or a response. `ask_agent` remains available
 for synchronous opinions. Messages wait for an occupied recipient and wake it when idle.
 
-A message to the sender's stored immediate child continues its spawn assignment. The service
+A message to the sender's stored immediate child continues its spawn assignment. A message admitted concurrently with a parent cancellation may fall on either side of the recorded mailbox sequence boundary. The service
 uses a trusted parent envelope and links the turn to that assignment; a terminal assignment
 reopens with a new generation. An old child without a retained assignment gets a parent envelope
 without an assignment link. Other messages are ordinary peer messages. Restrictions, mode and
