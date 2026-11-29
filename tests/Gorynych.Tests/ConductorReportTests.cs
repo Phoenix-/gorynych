@@ -58,6 +58,28 @@ public sealed class ConductorReportTests
     }
 
     [TestMethod]
+    public async Task UserPromptLinksOnlyTheOpenStoredSpawnAssignment()
+    {
+        var (service, _, _, client, parent, child) = await Rig();
+        await using (service) await using (client)
+        {
+            service.Store.Update(child, "turns", r => r.SpawnAssignmentId = null);
+            service.Store.CommitSpawnAssignment(child, "spawn-assignment");
+            var assignment = service.Store.FindSpawnAssignment("spawn-assignment", parent)!;
+            var generation = (string)assignment["generation"]!;
+            await Prompt(client, child).WaitAsync(Wait);
+            var first = service.ReportStorage.List(child).Items.Single();
+            Assert.AreEqual("spawn-assignment", first.Identity.AssignmentId);
+            Assert.AreEqual(generation, first.Identity.AssignmentGeneration);
+            service.Store.TransitionSpawnAssignment(child, "spawn-assignment", parent, 1, "complete", "completed", "done", generation: generation);
+            await Prompt(client, child).WaitAsync(Wait);
+            var reports = service.ReportStorage.List(child).Items;
+            Assert.AreEqual(2, reports.Count);
+            Assert.IsNull(reports.Last().Identity.AssignmentId);
+        }
+    }
+
+    [TestMethod]
     public async Task ImportFaultReturnsPersistenceErrorAndRetainsSealedSpoolWithoutDuplicatePrompt()
     {
         var (service, _, agent, client, _, child) = await Rig();

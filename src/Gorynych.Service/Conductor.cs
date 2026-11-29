@@ -3421,7 +3421,13 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (handedSignal is not null) ct.ThrowIfCancellationRequested();
                 if (client.CancelledAfter(record.SessionId, request.Sequence)) return Cancelled();
-                report = AdmitReport(record, rpc, promptId!, "user:" + messageId, ReportCause.User, null, messageId);
+                // Read the trusted stored assignment at admission, after the turn gates.
+                var assignment = store.Get(record.SessionId)?.SpawnAssignment;
+                var openAssignment = (string?)assignment?["status"] == "open" &&
+                    (string?)assignment?["child"] == record.SessionId && (string?)assignment?["parent"] == record.ParentSessionId;
+                report = AdmitReport(record, rpc, promptId!, "user:" + messageId, ReportCause.User,
+                    openAssignment ? (string?)assignment?["assignmentId"] : null, messageId,
+                    openAssignment ? (string?)assignment?["generation"] : null);
                 var forwarded = WithReport(WithMessageId(request.Params, messageId), report);
                 feed.BeginReminderActivityEpoch();
                 startAttempted = true;
