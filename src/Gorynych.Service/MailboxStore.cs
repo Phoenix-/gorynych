@@ -72,7 +72,7 @@ internal sealed partial class MailboxStore
     // cannot be reused with different contents, including a different sender or recipient.
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
-        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null)
+        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -113,8 +113,13 @@ internal sealed partial class MailboxStore
                 item["delegation"] = true;
                 item["assignmentId"] = spawnAssignment?["assignmentId"]?.DeepClone() ?? JsonValue.Create(requestId);
                 item["assignmentGeneration"] = spawnAssignment?["generation"]?.DeepClone() ?? JsonValue.Create(Guid.NewGuid().ToString("N"));
-                if (spawnAssignment is not null) item["spawnAssignment"] = true;
+                if (spawnAssignment is not null)
+                {
+                    item["spawnAssignment"] = true;
+                    if (spawnAssignment["previousGeneration"] is not null) item["previousAssignmentGeneration"] = spawnAssignment["previousGeneration"]!.DeepClone();
+                }
             }
+            if (parentMessage) item["parentMessage"] = true;
             if (expectReply) item["expectReply"] = true;
             replacement.Add((JsonNode)item);
             var peerAcceptance = RecordPeerAcceptance(replacement, requestId, sender, recipient, replyTo, next + 1);

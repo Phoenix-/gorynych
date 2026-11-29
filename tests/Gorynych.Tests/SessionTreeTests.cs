@@ -429,6 +429,12 @@ public sealed class SessionTreeTests
         var continuationRow = conductor.ReplyMailbox.Find("continue-message")!;
         Assert.AreEqual(assignmentId, (string?)continuationRow["assignmentId"]);
         Assert.AreEqual((string?)reopened["generation"], (string?)continuationRow["assignmentGeneration"]);
+        await Send(agent.Tokens[child], grandchild, "legacy-child-message");
+        await Until(() => Prompts(agent, grandchild).Any(p => p.Contains("legacy-child-message", StringComparison.Ordinal)), "legacy child prompt");
+        var legacyPrompt = Prompts(agent, grandchild).Single(p => p.Contains("legacy-child-message", StringComparison.Ordinal));
+        StringAssert.Contains(legacyPrompt, $"from parent session_id {child}");
+        StringAssert.Contains(legacyPrompt, "already authorized work");
+        Assert.IsNull(conductor.ReplyMailbox.Find("legacy-child-message")!["assignmentId"]);
         await Send(agent.Tokens[parent], peer, "ordinary-message");
         await Until(() => Prompts(agent, peer).Any(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "ordinary peer prompt");
         StringAssert.Contains(Prompts(agent, peer).Single(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "not from the user");

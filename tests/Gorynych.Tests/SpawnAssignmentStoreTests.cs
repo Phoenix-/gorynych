@@ -38,6 +38,28 @@ public sealed class SpawnAssignmentStoreTests
     }
 
     [TestMethod]
+    public void FailedReopenLeavesAcceptedMailboxEntryAndRecoversOnClaim()
+    {
+        var (store, _) = New();
+        var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
+        store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "cancel", "cancelled", "stop", generation: generation);
+        var writer = store.WriteFile;
+        store.WriteFile = (_, _, _) => throw new IOException("reopen fault");
+        Assert.ThrowsExactly<IOException>(() => store.AcceptSpawnContinuation("child", "parent", assignment =>
+            mailbox.Accept("accepted", "parent", "child", "work", delegation: true, spawnAssignment: assignment)));
+        var accepted = mailbox.Find("accepted")!;
+        Assert.IsNotNull(accepted);
+        Assert.AreEqual("cancelled", (string?)store.FindSpawnAssignment("assignment", "parent")!["status"]);
+        var resumedGeneration = (string)accepted["assignmentGeneration"]!;
+        store.WriteFile = writer;
+        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", resumedGeneration,
+            () => mailbox.TryMarkStarted("accepted", "child"), (string?)accepted["previousAssignmentGeneration"]));
+        Assert.AreEqual("open", (string?)store.FindSpawnAssignment("assignment", "parent")!["status"]);
+        Assert.AreEqual(resumedGeneration, (string?)store.FindSpawnAssignment("assignment", "parent")!["generation"]);
+    }
+
+    [TestMethod]
     public void AdmissionClaimAndOutcomeWritesAreCopyOnWrite()
     {
         var (store, path) = New(); var saved = store.WriteFile;

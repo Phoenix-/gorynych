@@ -68,14 +68,48 @@ public sealed partial class SessionStore
         return (true, SpawnView(state));
     });
 
+    // The durable mailbox write happens before publishing a reopened generation.
+    internal JsonObject AcceptSpawnContinuation(string child, string parent, Func<JsonObject, JsonObject> accept) => ChangeSpawn(child, (record, state) =>
+    {
+        if (record.Deleted || record.ParentSessionId != parent || (string?)state["parent"] != parent || (string?)state["child"] != child)
+            throw new InvalidOperationException("The child assignment is unavailable");
+        var terminal = (string?)state["status"] is "completed" or "cancelled" or "failed";
+        var previousGeneration = (string)state["generation"]!;
+        if (terminal)
+        {
+            state["generation"] = Guid.NewGuid().ToString("N"); state["status"] = "open";
+            state["revision"] = 1L; state["operations"] = new JsonObject();
+            state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
+        }
+        var reference = SpawnView(state);
+        if (terminal) reference["previousGeneration"] = previousGeneration;
+        var accepted = accept(reference);
+        if (terminal)
+        {
+            if ((string?)accepted["previousAssignmentGeneration"] != previousGeneration ||
+                accepted["assignmentGeneration"] is not JsonValue acceptedGeneration || !acceptedGeneration.TryGetValue<string>(out var generation))
+                throw new InvalidOperationException("The accepted message refers to a different assignment generation");
+            state["generation"] = generation;
+        }
+        return (terminal, accepted);
+    });
+
     // Serialize the mailbox claim with outcome changes and generation replacement.
-    internal bool ClaimSpawnContinuation(string child, string parent, string id, string generation, Func<bool> claim)
+    internal bool ClaimSpawnContinuation(string child, string parent, string id, string generation, Func<bool> claim, string? previousGeneration = null)
     {
         lock (writeGate) lock (gate)
         {
             if (!records.TryGetValue(child, out var record) || record.Deleted || record.ParentSessionId != parent ||
-                record.SpawnAssignment is not JsonObject state || (string?)state["assignmentId"] != id ||
-                (string?)state["generation"] != generation || (string?)state["status"] is not ("open" or "blocked")) return false;
+                record.SpawnAssignment is not JsonObject state || (string?)state["assignmentId"] != id) return false;
+            if ((string?)state["generation"] != generation && previousGeneration is not null &&
+                (string?)state["generation"] == previousGeneration && (string?)state["status"] is "completed" or "cancelled" or "failed")
+            {
+                var candidate = Clone(record); var resumed = candidate.SpawnAssignment!;
+                resumed["generation"] = generation; resumed["status"] = "open"; resumed["revision"] = 1L;
+                resumed["operations"] = new JsonObject(); resumed.Remove("summary"); resumed.Remove("outcomeReportId"); resumed.Remove("continuation");
+                CommitSpawnChange(child, record, candidate); state = resumed;
+            }
+            if ((string?)state["generation"] != generation || (string?)state["status"] is not ("open" or "blocked")) return false;
             return claim();
         }
     }
