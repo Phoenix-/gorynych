@@ -255,7 +255,7 @@ public sealed class PeersTests
             Assert.IsNotNull(init!["capabilities"]!["tools"]);
             StringAssert.Contains((string?)init["instructions"], "Use delegate_task to continue already user-authorized work with your immediate child");
             var tools = await mcp.SendRequestAsync("tools/list", new JsonObject());
-            CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "delegate_task", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "request_reply", "list_reply_waits", "cancel_reply_wait", "list_assignments", "read_assignment", "update_assignment" },
+            CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "delegate_task", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "list_assignments", "read_assignment", "update_assignment" },
                 tools!["tools"]!.AsArray().Select(t => (string)t!["name"]!).ToArray());
 
             StringAssert.Contains((string?)init["instructions"], "list_assignments");
@@ -276,20 +276,6 @@ public sealed class PeersTests
             var spoof = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "read_assignment", ["arguments"] = new JsonObject
             { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment", ["actor"] = "answering" } });
             Assert.AreEqual(true, (bool?)spoof!["isError"]);
-
-            var malformedWait = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_reply_waits", ["arguments"] = new JsonArray() });
-            Assert.AreEqual(true, (bool?)malformedWait!["isError"]);
-            var requested = await mcp.SendRequestAsync("tools/call", new JsonObject
-            {
-                ["name"] = "request_reply", ["arguments"] = new JsonObject { ["session_id"] = "answering", ["text"] = "Please reply" },
-            });
-            Assert.AreEqual(false, (bool?)requested!["isError"]);
-            var requestId = (string)JsonNode.Parse((string)requested["content"]![0]!["text"]!)!["messageId"]!;
-            var waits = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_reply_waits", ["arguments"] = new JsonObject() });
-            Assert.IsTrue(JsonNode.Parse((string)waits!["content"]![0]!["text"]!)!["items"]!.AsArray().Any(w => (string?)w?["messageId"] == requestId));
-            var cancelled = await mcp.SendRequestAsync("tools/call", new JsonObject
-            { ["name"] = "cancel_reply_wait", ["arguments"] = new JsonObject { ["message_id"] = requestId } });
-            Assert.AreEqual("cancelled", (string?)JsonNode.Parse((string)cancelled!["content"]![0]!["text"]!)!["state"]);
 
             StringAssert.Contains((string?)init["instructions"], "read_report");
             var wrongArgs = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_reports", ["arguments"] = new JsonArray() });
