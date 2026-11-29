@@ -1,0 +1,85 @@
+﻿using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Adapters.Codex;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class CodexPeerEndToEndTests
+{
+    [TestMethod]
+    [DataRow("automatic", false)]
+    [DataRow("explicit", false)]
+    [DataRow("empty", false)]
+    [DataRow("automatic", true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostedCodexReturnsPeerTurnToSender(string scenario, bool outside)
+    {
+        var fake = new FakeAppServer { PeerTurnGuids = true };
+        var adapter = new CodexAdapter(new CodexAdapterOptions { Launch = fake.StartAsync, ClientVersion = "test", HostedPeerTerminal = true,
+            FindHolders = _ => new Dictionary<string, string>(), LocksDirectory = Path.Combine(TestDirs.New(), "locks") });
+        var hosts = new InProcessHosts(_ => adapter) { PeerTerminalForTests = true, Generations = true };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "codex-peer-e2e",
+            Hosts = hosts, HostToken = InProcessHosts.Token, PeerTurnReplies = true,
+            PeerServerCommand = ["fixture", "peers", "--peer-turn-replies"] }, [adapter]);
+        hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "codex" } })).SessionId;
+        var sender = outside ? "outside:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : await New();
+        var recipient = await New();
+        if (!outside) service.Store.Update(sender, "codex", r => { r.Draft = false; r.ReportToParent = false; }, durable: true);
+        service.Store.Update(recipient, "codex", r => { r.Draft = false; r.ReportToParent = false; }, durable: true);
+        var id = Guid.NewGuid().ToString("N"); fake.PeerTriggerForTests = id;
+        fake.PeerReplyForTests = async session =>
+        {
+            var route = new PeersServer.ServiceRoute(async _ => (await TestClient.ConnectAsync(service)).Rpc, "fixture");
+            using var http = new HttpClient();
+            return (JsonObject)await PeersServer.CallAsync(http, route, service.Store.Get(session)!.PeerToken, null, "reply_message",
+                new JsonObject { ["message_id"] = id, ["text"] = "explicit answer" }, CancellationToken.None, peerTurnReplies: true);
+        };
+        var body = scenario == "explicit" ? "peer-live-reply" : scenario == "empty" ? "peer-empty" : "ordinary";
+        if (outside)
+        {
+            var accepted = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodMcpMessage, new JsonObject {
+                ["serverId"] = "gorynych-outside", ["requestId"] = Guid.NewGuid().ToString("N"), ["method"] = "tools/call",
+                ["params"] = new JsonObject { ["name"] = "send_message", ["arguments"] = new JsonObject { ["session_id"] = recipient, ["text"] = body } },
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaOutsideMailbox] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [GorynychProtocol.MetaMessageRequestId] = id } });
+            Assert.IsFalse((bool?)accepted?["result"]?["isError"] == true);
+        }
+        else
+        {
+            var accepted = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject { ["sessionId"] = recipient, ["text"] = body,
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(sender)!.PeerToken, [GorynychProtocol.MetaMessageRequestId] = id } });
+            Assert.AreEqual("accepted", (string?)accepted?["status"]);
+        }
+        var expected = scenario == "explicit" ? "explicit_reply_accepted" : scenario == "empty" ? "ended_without_text" : "automatic_reply_accepted";
+        await LinkHarness.Until(() => (string?)service.ReplyMailbox.Find(id)?["peerTurn"]?["state"] == expected, "peer turn settled").WaitAsync(TimeSpan.FromSeconds(30));
+        if (outside)
+        {
+            var request = new JsonObject { ["serverId"] = "gorynych-outside", ["requestId"] = Guid.NewGuid().ToString("N"), ["method"] = "tools/call",
+                ["params"] = new JsonObject { ["name"] = "receive_messages", ["arguments"] = new JsonObject() },
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaOutsideMailbox] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } };
+            var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodMcpMessage, request);
+            var payload = JsonNode.Parse((string)result!["result"]!["content"]![0]!["text"]!)!;
+            var entry = payload["messages"]!.AsArray().Single();
+            Assert.AreEqual("ok", (string?)entry!["text"]); Assert.AreEqual(id, (string?)entry["replyTo"]);
+        }
+        else
+        {
+            var replies = service.ReplyMailbox.Read(sender, 0, 100, false).Where(row => (string?)row["replyTo"] == id).ToArray();
+            Assert.AreEqual(scenario == "empty" ? 0 : 1, replies.Length);
+            if (replies.Length != 0)
+            {
+                Assert.AreEqual(scenario == "explicit" ? "explicit answer" : "ok", (string?)replies[0]["text"]);
+                var replyId = (string)replies[0]["id"]!;
+                await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find(replyId)?["delivered"] == true &&
+                    fake.All("turn/start").Any(p => (string?)p["threadId"] == sender), "sender received reply").WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.IsNull(service.ReplyMailbox.Find(replyId)?["peerTurn"], "reply does not start another automatic chain");
+            }
+        }
+    }
+}

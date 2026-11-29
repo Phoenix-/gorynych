@@ -155,6 +155,9 @@ sealed class FakeAppServer
 
     /// <summary>The ID of the turn <c>turn/start</c> started last.</summary>
     public string? LastTurnId { get; private set; }
+    public bool PeerTurnGuids { get; set; }
+    public string? PeerTriggerForTests { get; set; }
+    public Func<string, Task<JsonObject>>? PeerReplyForTests { get; set; }
 
     /// <summary>A thread made earlier in Codex itself, with a turn of history.</summary>
     public FakeThread Existing(string id, string cwd, string? name = null, bool archived = false, bool openElsewhere = false, JsonObject? settings = null)
@@ -340,7 +343,7 @@ sealed class FakeAppServer
                 var t = Threads[(string)p["threadId"]!];
                 if (!t.Loaded) throw new JsonRpcException(-32600, $"thread not found: {t.Id}");
                 if ((string?)p["model"] == "gpt-hidden") throw new JsonRpcException(-32600, "model gpt-hidden is not available to this account");
-                var turnId = $"turn-{Interlocked.Increment(ref next)}";
+                var turnId = PeerTurnGuids ? Guid.NewGuid().ToString("D") : $"turn-{Interlocked.Increment(ref next)}";
                 LastTurnId = turnId;
                 active[t.Id] = turnId;
                 interrupts[turnId] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -521,6 +524,7 @@ sealed class FakeAppServer
             ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = shown }),
         });
         var answer = "ok";
+        if (text.Contains("peer-empty", StringComparison.Ordinal)) answer = "";
         if (text.Contains("think"))
         {
             var id = $"rs-{turnId}";
@@ -603,6 +607,17 @@ sealed class FakeAppServer
             {
                 ["threadId"] = t.Id, ["turnId"] = turnId, ["completedAtMs"] = 2, ["item"] = Change(decision is "accept" or "acceptForSession" ? "completed" : "declined"),
             });
+        }
+        if (text.Contains("peer-live-reply", StringComparison.Ordinal) && PeerReplyForTests is { } reply && PeerTriggerForTests is { } trigger)
+        {
+            var itemId = $"peer-{turnId}";
+            JsonObject Call(string status, JsonObject? receipt) => new() { ["type"] = "mcpToolCall", ["id"] = itemId,
+                ["server"] = "gorynych", ["tool"] = "reply_message", ["arguments"] = new JsonObject { ["message_id"] = trigger, ["text"] = "explicit answer" },
+                ["status"] = status, ["result"] = receipt };
+            await Notify("item/started", new JsonObject { ["threadId"] = t.Id, ["turnId"] = turnId, ["item"] = Call("inProgress", null), ["startedAtMs"] = 1 });
+            var result = await reply(t.Id);
+            await Notify("item/completed", new JsonObject { ["threadId"] = t.Id, ["turnId"] = turnId, ["completedAtMs"] = 2,
+                ["item"] = Call("completed", new JsonObject { ["content"] = result["content"]!.DeepClone() }) });
         }
         if (text.Contains("peer-receipt", StringComparison.Ordinal))
         {

@@ -582,7 +582,7 @@ public sealed class OutsideTests
         Assert.AreEqual(OutsideTools.ModernVersion, (string?)unsupported["data"]!["supported"]![0]);
         Assert.AreEqual(-32601, (int?)(await McpAsync(zed, "resources/list", null))!["error"]!["code"]);
         Assert.AreEqual(-32602, (int?)(await McpAsync(zed, "tools/call", Call("spawn_session", [])))!["error"]!["code"], "an unknown tool");
-        Assert.AreEqual(-32602, (int?)(await McpAsync(zed, "tools/call", Call("read_report", [])))!["error"]!["code"]);
+        Assert.AreEqual(true, (bool?)(await McpAsync(zed, "tools/call", Call("read_report", [])))!["result"]!["isError"]);
         Assert.AreEqual(-32602, (int?)(await McpAsync(zed, "tools/call", Call("list_reports", [])))!["error"]!["code"]);
 
 
