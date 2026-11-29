@@ -24,6 +24,9 @@ public sealed class HostReportCaptureTests
         public readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> Responses = new();
         public readonly ConcurrentQueue<string> HistoryCalls = new();
         public readonly TaskCompletionSource HistoryRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource SteeringEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<JsonNode?> SteeringRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource TerminalDeferred = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool HoldHistory;
         public Harness(ReportStore? store, Action<ReportCapture>? opened = null, int buffer = 2)
         {
@@ -49,6 +52,11 @@ public sealed class HostReportCaptureTests
                     Responses[(string)p["sessionId"]!] = completion;
                     return await completion.Task;
                 }
+                if (req.Method == GorynychProtocol.MethodSteering)
+                {
+                    SteeringEntered.TrySetResult();
+                    return await SteeringRelease.Task;
+                }
                 return new JsonObject();
             };
             Agent.Start();
@@ -58,7 +66,8 @@ public sealed class HostReportCaptureTests
             Conductor.NotificationHandler = (method, p) => { if (method == GorynychProtocol.MethodTurnEnded) Ends.Enqueue(p!.DeepClone().AsObject()); return Task.CompletedTask; };
             Conductor.Start();
             Host = new AdapterHost(instance, _ => Task.FromResult<(Stream, Stream)>((link.ClientEnd.Input, link.ClientEnd.Output)),
-                new AdapterHostOptions { Adapter = "fake", Token = "test", ReportStore = store, CaptureOpened = opened, BufferLimit = buffer });
+                new AdapterHostOptions { Adapter = "fake", Token = "test", ReportStore = store, CaptureOpened = opened, BufferLimit = buffer,
+                    TerminalDeferredForTests = () => TerminalDeferred.TrySetResult() });
             Run = Host.RunAsync();
         }
         public async Task<JsonNode?> Initialize()
@@ -81,6 +90,41 @@ public sealed class HostReportCaptureTests
     }
     static ReportIdentity Identity(string child, string prompt) => new(prompt, child, "parent", ReportCause.User, prompt);
     static Task Until(Func<bool> condition, string why) => LinkHarness.Until(condition, why).WaitAsync(Wait);
+
+    [TestMethod]
+    [DataRow(false, "unknown")]
+    [DataRow(true, "client")]
+    public async Task LateCancelCannotChangeEvidenceAfterDeferredTerminal(bool earlyCancel, string expected)
+    {
+        var store = new ReportStore(TestDirs.New());
+        var id = store.Reserve(Identity("s", "p")).ReportId;
+        await using var h = new Harness(store); await h.Initialize();
+        var prompt = h.Prompt("s", "p", id);
+        await Until(() => h.Responses.ContainsKey("s"), "native prompt");
+        async Task Cancel(string origin)
+        {
+            await h.Conductor.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
+            {
+                ["sessionId"] = "s", ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = origin },
+            });
+            // The host reads conductor messages in order, so this response follows the cancel write.
+            await h.Conductor.SendRequestAsync("test/barrier", new JsonObject()).WaitAsync(Wait);
+        }
+        if (earlyCancel) await Cancel("client");
+        var steer = h.Conductor.SendRequestAsync(GorynychProtocol.MethodSteering, new JsonObject { ["sessionId"] = "s" });
+        await h.SteeringEntered.Task.WaitAsync(Wait);
+        h.Responses["s"].SetResult(new JsonObject { ["stopReason"] = "cancelled" });
+        await h.TerminalDeferred.Task.WaitAsync(Wait);
+        Assert.IsFalse(prompt.IsCompleted);
+        await Cancel("service");
+        h.SteeringRelease.SetResult(new JsonObject { ["outcome"] = "injected" });
+        await steer.WaitAsync(Wait);
+        await prompt.WaitAsync(Wait);
+        using (var capture = store.OpenCapture(id)) store.Commit(id, capture);
+        var page = store.Read(id, "parent");
+        Assert.AreEqual("cancelled", page.Outcome);
+        Assert.AreEqual(expected, page.CancelReason);
+    }
 
     [TestMethod]
     [DataRow("client", "cancelled", "client")]

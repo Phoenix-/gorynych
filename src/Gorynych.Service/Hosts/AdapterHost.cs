@@ -60,6 +60,7 @@ public sealed class AdapterHostOptions
     internal Action<string>? AfterCompletionHandlerFinallyForTests { get; init; }
     internal Action<ReportCapture>? CaptureOpened { get; init; }
     internal Action? BeforeProducerEvidence { get; init; }
+    internal Action? TerminalDeferredForTests { get; init; }
     internal bool PeerTerminal { get; init; }
     // Isolated protocol tests only. Production remains disabled until conductor integration.
     internal bool FilterCodexIdleForTests { get; init; }
@@ -224,6 +225,7 @@ public sealed class AdapterHost
                 throw new IOException("The host's pending terminal buffer overflowed while awaiting steering outcomes.");
             deferredTerminals.Add(new(message, response, dependencies, bytes));
             deferredTerminalBytes += bytes;
+            options.TerminalDeferredForTests?.Invoke();
             return true;
         }
     }
@@ -250,6 +252,10 @@ public sealed class AdapterHost
     async Task AgentAnsweredAsync(JsonNode? id, JsonObject message, bool released = false)
     {
         if (!TryId(id, out var key)) return;
+        if (!released)
+            lock (state)
+                if (forwarded.TryGetValue(key, out var arriving) && arriving.Method == AcpMethods.Agent.SessionPrompt)
+                    arriving.TerminalReceived = true;
         Forwarded? request;
         await sendGate.WaitAsync();
         try
@@ -1694,7 +1700,7 @@ public sealed class AdapterHost
     void MarkCancel(Forwarded? turn, string origin)
     {
         lock (state)
-            if (turn is not null && forwarded.Values.Contains(turn))
+            if (turn is not null && !turn.TerminalReceived && forwarded.Values.Contains(turn))
                 turn.CancelOrigin = turn.CancelOrigin is null || turn.CancelOrigin == origin ? origin : "unknown";
     }
 
@@ -2059,6 +2065,7 @@ public sealed class AdapterHost
         public ReportCapture? Capture { get; set; }
         public string? CaptureFailure { get; set; }
         public string? CancelOrigin { get; set; }
+        public bool TerminalReceived { get; set; }
         public string? ModeId { get; init; }
         public string? ModelId { get; init; }
 
