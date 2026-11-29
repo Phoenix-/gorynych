@@ -16,6 +16,14 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class SessionDefaultsTests
 {
+    [TestMethod]
+    public void ChildModeDefaultsArePerAgentAndValidated()
+    {
+        var defaults = SessionDefaults.Parse("""{"agents":{"codex":{"childMode":"auto-review"}}}""");
+        Assert.AreEqual("auto-review", defaults.ChildModeFor("codex"));
+        Assert.IsNull(defaults.ChildModeFor("claude"));
+        Assert.ThrowsExactly<InvalidDataException>(() => SessionDefaults.Parse("""{"agents":{"codex":{"childMode":""}}}"""));
+    }
     static readonly string Cwd = Path.GetTempPath();
 
     static SessionDefaults DefaultsFor(string agent, params (string Id, string Value)[] choices)
@@ -325,6 +333,26 @@ public sealed class SessionDefaultsTests
         Assert.ThrowsExactly<InvalidDataException>(() => SessionDefaults.Parse("""{"agents":[],"typo":{}}""", "bad"));
         Assert.ThrowsExactly<InvalidDataException>(() => SessionDefaults.Parse("not json", "bad"));
         Assert.AreEqual(0, SessionDefaults.Load(TestDirs.New()).For("dsh").Count, "a missing file means no defaults");
+    }
+
+    [TestMethod]
+    public async Task Spawn_UsesChildModeDefaultAndExplicitModeWins()
+    {
+        var agent = new ConfigAgent();
+        var defaults = SessionDefaults.Parse("""{"agents":{"agent":{"childMode":"missing"}}}""");
+        await using var conductor = ConductorFor(TestDirs.New(), agent, defaults, peers: true);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var parent = (string)(await NewAsync(client))!["sessionId"]!;
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => SpawnAsync(client, agent, parent, new JsonObject
+        {
+            ["agent"] = "agent", ["prompt"] = "review"
+        }));
+        var spawned = await SpawnAsync(client, agent, parent, new JsonObject
+        {
+            ["agent"] = "agent", ["prompt"] = "review", ["mode"] = "ask"
+        });
+        var child = (string)spawned!["sessionId"]!;
+        Assert.IsTrue(agent.Sets(child).Any(s => s.Id == "mode" && s.Value == "ask"));
     }
 
     [TestMethod]

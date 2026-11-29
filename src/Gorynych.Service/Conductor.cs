@@ -4129,6 +4129,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (spawnParams["mode"] is not JsonValue modeValue || !modeValue.TryGetValue<string>(out mode) || string.IsNullOrWhiteSpace(mode))
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "mode must be a non-empty native permission mode ID, or omitted for the agent's defaults.");
         }
+        mode ??= options.SessionDefaults?.ChildModeFor(host.Name);
         // model and model-related native options only: shape is checked here, availability against
         // the child's own advertised options after session/new. An explicit choice beats the
         // service's per-agent default for the same option.

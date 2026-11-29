@@ -364,9 +364,14 @@ nothing changes the native configuration of any agent.
   agent on its own choices.
 - **Scope.** Only model and model-related options may be set: ACP config option categories
   `model`, `model_config` and `thought_level`, of type `select` (string values). Permission modes
-  are not part of this feature; they keep the separate `mode` surface of a spawn and the
-  service's existing full-access checks. A `mode` here is refused, so a model default cannot
+  use the separate `childMode` and spawn `mode` surfaces and the service's existing full-access
+  checks. A mode in `configOptions` is refused, so a model default cannot
   smuggle a permission change.
+- **Child mode.** An optional per-agent `childMode` string in the same file supplies the native
+  permission mode for spawned children when `mode` is omitted. An explicit `mode` wins; without
+  either, the native default remains. The selected mode is validated and confirmed before the
+  first prompt, with the same full-access confirmation as an explicit mode. GUI sessions and
+  resumed sessions are unaffected. For example: `{"agents":{"codex":{"childMode":"auto-review"}}}`.
 - **Precedence.** An explicit choice (a client's `_meta["gorynych/configOptions"]` on
   `session/new`, or a spawn's `config_options`) beats the service's per-agent default for the
   same option; the per-agent default beats the harness's own choice. A client that changes an
@@ -673,7 +678,7 @@ explicitly asked the agent to start it; otherwise `proposal`, the default.
 inherited or translated from the caller. For example, a DSH coder can request `full-access`;
 its default `read-only` permits approved file edits but no builds or tests. The tool schema
 describes the built-in adapters' modes; an unsupported value fails with the available IDs.
-Omitting `mode` keeps the agent's own defaults and the creation flow below.
+Omitting `mode` uses the service's per-agent `childMode`, if configured, otherwise the agent's own default.
 
 `config_options` is an optional object of native config option IDs to string values, applied to
 the new child before its first prompt. It is the spawn's explicit choice, so it beats Gorynych's
@@ -688,7 +693,7 @@ model is one JSON-encoded string, for example
 confirmed effective values are returned as `config_options` in the MCP result (`config` in
 `_gorynych/spawn`), alongside `session_id` and an optional `note`.
 
-With an explicit `mode`, the service first prepares an unpublished draft with `session/new`,
+With an explicit `mode` or configured `childMode`, the service first prepares an unpublished draft with `session/new`,
 reads its native choices (a select config option of category `mode`, including grouped values,
 or legacy `modes`), and applies the choice through `session/set_config_option` using its actual
 config ID, or `session/set_mode`. The config-option response must confirm the selected value;
@@ -703,7 +708,7 @@ On refusal, cancellation, unsupported mode or switch failure the prepared child 
 deleted when supported, otherwise hidden, without running its task. Only after confirmation
 and verification that the caller still exists is the child published and prompted, as below.
 
-Without an explicit mode, the service
+Without an explicit or configured child mode, the service
 
 1. decides whether to ask the person. A `user_asked` spawn starts unasked when the calling
    session's turn began with a client's `session/prompt` (the user's own, from the GUI) and no

@@ -391,16 +391,25 @@ public sealed class SpawnInitiationTests
     // ---------------------------------------------------------------- the child's mode
 
     [TestMethod]
-    [DataRow("user_asked", "ask", false, 0)]
-    [DataRow("user_asked", "full", false, 1)]
-    [DataRow("user_asked", "full", true, 0)]
-    [DataRow("proposal", "full", false, 1)]
-    [DataRow("proposal", "full", true, 1)]
-    public async Task ExplicitMode_IsAppliedBeforeWork_AndFullAccessIsConfirmedOnce(string initiation, string mode, bool parentFull, int approvals)
+    [DataRow("user_asked", "ask", false, 0, false)]
+    [DataRow("user_asked", "full", false, 1, false)]
+    [DataRow("user_asked", "full", true, 0, false)]
+    [DataRow("proposal", "full", false, 1, false)]
+    [DataRow("proposal", "full", true, 1, false)]
+    [DataRow("user_asked", "ask", false, 0, true)]
+    [DataRow("user_asked", "full", false, 1, true)]
+    public async Task SelectedMode_IsAppliedBeforeWork_AndFullAccessIsConfirmedOnce(string initiation, string mode, bool parentFull, int approvals, bool useDefault)
     {
         var claude = new LifecycleAgent("claude", canDelete: false) { ReportsModes = true, HasChannel = true };
         var kimi = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
-        await using var conductor = Conductor(claude.Adapter, kimi.Adapter);
+        await using var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "t", PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
+            SessionDefaults = useDefault ? SessionDefaults.Parse(new JsonObject
+            {
+                ["agents"] = new JsonObject { ["kimi"] = new JsonObject { ["childMode"] = mode } },
+            }.ToJsonString()) : null,
+        }, [claude.Adapter, kimi.Adapter]);
         await using var zed = await TestClient.ConnectAsync(conductor, "zed");
         var parent = await NewPromptedAsync(zed, "claude", "Coordinate the release");
         if (parentFull)
@@ -424,7 +433,7 @@ public sealed class SpawnInitiationTests
         {
             if (id != parent || Interlocked.Exchange(ref armed, 0) == 0) return;
             Interlocked.Increment(ref spawnCalls);
-            spawned = await SpawnAsync(zed, claude.Tokens[parent], initiation, mode);
+            spawned = await SpawnAsync(zed, claude.Tokens[parent], initiation, useDefault ? null : mode);
         };
 
         await PromptAsync(zed, parent, "Start a Kimi coder");
