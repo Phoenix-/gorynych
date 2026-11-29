@@ -71,7 +71,8 @@ internal sealed class CommandLine
           --completion-project <key> --completion-group <id> --completion-instance <uuid>
                                                 one explicit manual completion reminder scope; all three required
           --completion-auto                    opt in to automatic completion reminders for the selected group
-          --peer-turn-replies                  opt in to sender-addressed peer turn results for hosted headless Claude
+          --peer-turn-replies                  enable peer turn results (the default; retained for compatibility)
+          --no-peer-turn-replies               disable peer turn results
           --no-channel  --no-peers
           --console                             also log to the console (not for acp and task install)
 
@@ -88,7 +89,7 @@ internal sealed class CommandLine
 
     /// <summary>The adapters a host runs, as the service names them.</summary>
     public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh"];
-    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies"];
+    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies"];
 
     readonly List<(string Name, string? Value)> options = [];
 

@@ -58,7 +58,7 @@ public sealed partial class ClaudeHeadlessTests
         var pipe = "peer-exec-" + Guid.NewGuid().ToString("N");
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "--data", data, "--pipe", pipe, "--hosts", "on", "--no-channel" }) start.ArgumentList.Add(arg);
-        if (enabled) start.ArgumentList.Add("--peer-turn-replies");
+        if (!enabled) start.ArgumentList.Add("--no-peer-turn-replies");
         start.Environment["PATH"] = bin + Path.PathSeparator + start.Environment["PATH"];
         using var process = Process.Start(start)!;
         await using var stream = new System.IO.Pipes.NamedPipeClientStream(".", pipe, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
@@ -137,7 +137,7 @@ public sealed partial class ClaudeHeadlessTests
         var pipe = "peer-launch-" + Guid.NewGuid().ToString("N");
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "--data", data, "--pipe", pipe, "--hosts", "on", "--no-channel" }) start.ArgumentList.Add(arg);
-        if (enabled) start.ArgumentList.Add("--peer-turn-replies");
+        start.ArgumentList.Add(enabled ? "--peer-turn-replies" : "--no-peer-turn-replies");
         using var process = Process.Start(start)!;
         await using var stream = new System.IO.Pipes.NamedPipeClientStream(".", pipe, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
         await stream.ConnectAsync(15000);
