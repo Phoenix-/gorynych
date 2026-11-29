@@ -713,3 +713,6 @@ DSH speaks ACP, and its adapter is a thin proxy.
 - **IDs for agents that send none.** Kimi 2.5.2 sends no `messageId`. The service's IDs group
   its chunks as a client would, so two of its messages with nothing between them stay one.
   Whether Kimi keeps message IDs of its own that it could send is not known.
+
+
+A peer terminal producer must identify the exact prompt and turn, account for all relevant tool-call edges and supply an accepted reply receipt only when native evidence proves it. Missing or ambiguous evidence settles unknown. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).

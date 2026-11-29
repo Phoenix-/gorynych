@@ -216,3 +216,6 @@ Managed child and intended-parent sessions can use `list_reports` to discover re
 report metadata and `read_report` with a report ID and continuation cursor to read exact bounded
 UTF-8 pages. A report does not complete an assignment. Current automatic delivery still uses the
 legacy route; reliable delivery receipts and the new bounded preview envelope are not yet wired.
+
+
+Peer-turn replies are enabled by default for negotiated hosted Codex and headless Claude turns. Successful direct messages receive a bounded result unless the exact reply was explicitly accepted; empty turns and automatic answers do not generate another answer. Use `--no-peer-turn-replies` to disable new captures. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
