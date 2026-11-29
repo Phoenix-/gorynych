@@ -266,12 +266,12 @@ public sealed class PeersTests
             var assignmentPage = JsonNode.Parse((string)assignmentList!["content"]![0]!["text"]!)!;
             Assert.AreEqual("mcp-assignment", (string?)assignmentPage["items"]![0]!["assignmentId"]);
             var assignmentRead = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "read_assignment", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment" } });
+            { ["source"] = "delegation", ["assignmentId"] = "mcp-assignment" } });
             var assignmentBody = JsonNode.Parse((string)assignmentRead!["content"]![0]!["text"]!)!;
             Assert.AreEqual("open", (string?)assignmentBody["status"]);
             var assignmentGeneration = (string)assignmentBody["generation"]!;
             var assignmentCancel = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_assignment", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment", ["generation"] = assignmentGeneration, ["expected_revision"] = 1, ["operation_id"] = "cancel-1", ["outcome"] = "cancelled", ["summary"] = "stop" } });
+            { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment", ["generation"] = assignmentGeneration, ["expected_revision"] = 1, ["operation_id"] = "cancel-1", ["status"] = "cancelled", ["summary"] = "stop" } });
             Assert.AreEqual("cancelled", (string?)JsonNode.Parse((string)assignmentCancel!["content"]![0]!["text"]!)!["status"]);
             var spoof = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "read_assignment", ["arguments"] = new JsonObject
             { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment", ["actor"] = "answering" } });

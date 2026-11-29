@@ -14,6 +14,15 @@ public sealed class SpawnAssignmentStoreTests
     }
 
     [TestMethod]
+    public void ParentCanCompleteAndRetry()
+    {
+        var (store, _) = New();
+        var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
+        Assert.AreEqual("completed", (string?)store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "op", "completed", "done", generation: generation)["status"]);
+        Assert.AreEqual("completed", (string?)store.RetrySpawnTransition("child", "assignment", "parent", 1, "op", "completed", "done", null, generation)!["status"]);
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.RetrySpawnTransition("child", "assignment", "intruder", 1, "op", "completed", "done", null, generation));
+    }
+    [TestMethod]
     public void AdmissionClaimAndOutcomeWritesAreCopyOnWrite()
     {
         var (store, path) = New(); var saved = store.WriteFile;

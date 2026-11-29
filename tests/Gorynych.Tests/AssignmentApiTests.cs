@@ -79,7 +79,7 @@ public sealed class AssignmentApiTests
         var staleGeneration = Update(otherChild, good); staleGeneration["generation"] = spawnGeneration;
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, staleGeneration));
         Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("shared-id", otherChild)!["status"]);
-        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherParent, good)));
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(parent, good)));
         var assignmentWriter = service.ReplyMailbox.WriteFile;
         service.ReplyMailbox.WriteFile = (_, _) => throw new IOException("assignment write fault");
         try { await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, good))); }

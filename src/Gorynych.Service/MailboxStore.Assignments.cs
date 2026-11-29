@@ -71,7 +71,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             if (assignments[id] is not JsonObject current ||
-                (outcome == "cancelled" ? (string?)current["parent"] != actor : (string?)current["child"] != actor))
+                (outcome == "cancelled" ? (string?)current["parent"] != actor : outcome == "completed" ? (string?)current["parent"] != actor && (string?)current["child"] != actor : (string?)current["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if (generation is null || (string?)current["generation"] != generation)
                 throw new InvalidOperationException("Assignment generation conflict");
@@ -178,7 +178,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             if (assignments[id] is not JsonObject current ||
-                (outcome == "cancelled" ? (string?)current["parent"] != actor : (string?)current["child"] != actor))
+                (outcome == "cancelled" ? (string?)current["parent"] != actor : outcome == "completed" ? (string?)current["parent"] != actor && (string?)current["child"] != actor : (string?)current["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if ((string?)current["generation"] != generation) throw new InvalidOperationException("Assignment generation conflict");
             if (current["operations"]?[operationId] is not JsonObject receipt) return null;

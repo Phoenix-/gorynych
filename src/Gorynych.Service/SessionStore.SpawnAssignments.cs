@@ -115,7 +115,7 @@ public sealed partial class SessionStore
         var fingerprint = Convert.ToHexString(SHA256.HashData(new UTF8Encoding(false, true).GetBytes(summary)));
         return ChangeSpawn(child, (_, state) =>
         {
-            if ((string?)state["assignmentId"] != id || (outcome == "cancelled" ? (string?)state["parent"] != actor : (string?)state["child"] != actor))
+            if ((string?)state["assignmentId"] != id || (outcome == "cancelled" ? (string?)state["parent"] != actor : outcome == "completed" ? (string?)state["parent"] != actor && (string?)state["child"] != actor : (string?)state["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if (generation is null || (string?)state["generation"] != generation)
                 throw new InvalidOperationException("Assignment generation conflict");
@@ -187,7 +187,7 @@ public sealed partial class SessionStore
         {
             if (!records.TryGetValue(child, out var record) || record.SpawnAssignment is not JsonObject state ||
                 (string?)state["assignmentId"] != id ||
-                (outcome == "cancelled" ? (string?)state["parent"] != actor : (string?)state["child"] != actor))
+                (outcome == "cancelled" ? (string?)state["parent"] != actor : outcome == "completed" ? (string?)state["parent"] != actor && (string?)state["child"] != actor : (string?)state["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if ((string?)state["generation"] != generation) throw new InvalidOperationException("Assignment generation conflict");
             if (state["operations"]?[operationId] is not JsonObject prior) return null;

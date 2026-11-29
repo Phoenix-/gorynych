@@ -36,7 +36,7 @@ public sealed class MailboxAssignmentTests
         store.Accept("two", "parent", "child", "work 2", delegation: true);
         Assert.IsNull(store.FindAssignment("one", "intruder"));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("one", "child", 1, "bad", "cancelled", "stop", generation: (string)store.FindAssignment("one", "child")!["generation"]!));
-        Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("one", "parent", 1, "bad", "completed", "done", generation: (string)store.FindAssignment("one", "parent")!["generation"]!));
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("one", "intruder", 1, "bad", "completed", "done", generation: (string)store.FindAssignment("one", "parent")!["generation"]!));
         var blocked = store.TransitionAssignment("one", "child", 1, "block", "blocked", "waiting", generation: (string)store.FindAssignment("one", "child")!["generation"]!);
         Assert.AreEqual(2L, (long)blocked["revision"]!);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("one", "child", 1, "stale", "failed", "failure", generation: (string)store.FindAssignment("one", "child")!["generation"]!));
@@ -57,6 +57,15 @@ public sealed class MailboxAssignmentTests
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("two", "child", 2, "late", "completed", "done", generation: (string)store.FindAssignment("two", "child")!["generation"]!));
     }
 
+    [TestMethod]
+    public void ParentCanCompleteAndRetry()
+    {
+        var store = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        store.Accept("task", "parent", "child", "work", delegation: true);
+        var generation = (string)store.FindAssignment("task", "parent")!["generation"]!;
+        Assert.AreEqual("completed", (string?)store.TransitionAssignment("task", "parent", 1, "op", "completed", "done", generation: generation)["status"]);
+        Assert.AreEqual("completed", (string?)store.RetryAssignmentTransition("task", "parent", 1, "op", "completed", "done", null, generation)!["status"]);
+    }
     [TestMethod]
     public void FailedTransitionAndClaimPublishNothing()
     {

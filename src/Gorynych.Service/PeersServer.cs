@@ -289,12 +289,14 @@ public static class PeersServer
                     var list = tool == "list_assignments"; var update = tool == "update_assignment";
                     foreach (var property in args)
                         if (!(list ? property.Key is "cursor" or "limit" : update
-                            ? property.Key is "source" or "assignment_id" or "expected_revision" or "operation_id" or "outcome" or "summary" or "report_id" or "generation"
-                            : property.Key is "source" or "assignment_id")) return Text("Unknown assignment argument: " + property.Key, error: true);
+                            ? property.Key is "source" or "assignment_id" or "assignmentId" or "status" or "expected_revision" or "operation_id" or "outcome" or "summary" or "report_id" or "generation"
+                            : property.Key is "source" or "assignment_id" or "assignmentId")) return Text("Unknown assignment argument: " + property.Key, error: true);
+                    if (args.ContainsKey("assignment_id") && args.ContainsKey("assignmentId") || args.ContainsKey("outcome") && args.ContainsKey("status"))
+                        return Text("Specify only one spelling of each assignment argument", error: true);
                     var query = new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } };
                     foreach (var property in args)
                     {
-                        var key = property.Key switch { "assignment_id" => "assignmentId", "expected_revision" => "expectedRevision",
+                        var key = property.Key switch { "status" => "outcome", "assignment_id" => "assignmentId", "expected_revision" => "expectedRevision",
                             "operation_id" => "operationId", "report_id" => "reportId", _ => property.Key };
                         query[key] = property.Value?.DeepClone();
                     }
@@ -768,18 +770,19 @@ public static class PeersServer
         var listAssignments = AssignmentTool("list_assignments", "List bounded assignment records and passive diagnostics where you are parent or child. Follow nextCursor.",
             new JsonObject { ["cursor"] = new JsonObject { ["type"] = "string" }, ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 100 } }, new JsonArray());
         JsonObject IdentityProperties() => new() { ["source"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("spawn", "delegation") },
-            ["assignment_id"] = new JsonObject { ["type"] = "string" } };
+            ["assignment_id"] = new JsonObject { ["type"] = "string" }, ["assignmentId"] = new JsonObject { ["type"] = "string", ["description"] = "alias for assignment_id" } };
         var readAssignment = AssignmentTool("read_assignment", "Read one retained assignment and passive diagnostic by source and assignment_id. A turn ending does not complete it.",
-            IdentityProperties(), new JsonArray("source", "assignment_id"));
+            IdentityProperties(), new JsonArray("source"));
         var updateProperties = IdentityProperties();
         updateProperties["generation"] = new JsonObject { ["type"] = "string", ["description"] = "exact generation returned by read_assignment or list_assignments" };
         updateProperties["expected_revision"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1 };
         updateProperties["operation_id"] = new JsonObject { ["type"] = "string", ["description"] = "stable unique ID; reuse the same ID and arguments for a retry" };
         updateProperties["outcome"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("completed", "blocked", "failed", "open", "cancelled") };
+        updateProperties["status"] = updateProperties["outcome"]!.DeepClone();
         updateProperties["summary"] = new JsonObject { ["type"] = "string", ["description"] = "short outcome or blocker; required except when clearing a blocker with open" };
         updateProperties["report_id"] = new JsonObject { ["type"] = "string", ["description"] = "optional retained report for this assignment, only with completed" };
-        var updateAssignment = AssignmentTool("update_assignment", "The child records completed, blocked, failed or open; the parent may cancel. Pass the exact generation from the assignment and reuse operation_id for retries.",
-            updateProperties, new JsonArray("source", "assignment_id", "generation", "expected_revision", "operation_id", "outcome"));
+        var updateAssignment = AssignmentTool("update_assignment", "The child records completed, blocked, failed or open; the parent may complete or cancel. Use assignment_id or assignmentId, and outcome or status. Pass the exact generation from the assignment and reuse operation_id for retries.",
+            updateProperties, new JsonArray("source", "generation", "expected_revision", "operation_id"));
         return [list, send, delegateTask, spawn, archive, restore, replyMessage, readReport, listReports,
             listAssignments, readAssignment, updateAssignment];
     }
