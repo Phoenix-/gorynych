@@ -442,3 +442,6 @@ Code (an entry in `~/.kimi-code/mcp.json`), and how to undo each, are in
 The service reports aggregate running, waiting, and idle state through the optional
 [ACP v1 session activity extension](session-activity.md), including work started by
 other clients or the service and activity in sessions a client has not opened.
+
+
+Outside senders receive automatic peer turn results through `receive_messages` for supported hosted recipients. A truncated result references `read_report`; the outside shim uses its private mailbox identity to read only reports addressed to it.

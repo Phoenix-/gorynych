@@ -1349,3 +1349,6 @@ while input write/flush is only adapter-side admission. This process-local bound
 conductor reconnect to the same adapter, but it is not a durable outbox or an assignment lifecycle.
 TUI and unsupported transports refuse before report-note handoff so a future conductor can choose
 its queued fallback. Current report delivery is unchanged pending C3.
+
+
+Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kimi, DSH and Claude TUI remain on the existing path: a complete correlated accepted MCP receipt has not been established for their tool updates. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).

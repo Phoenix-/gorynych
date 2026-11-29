@@ -78,6 +78,7 @@ public sealed class CodexAdapterOptions
 
     /// <summary>Permit negotiation of private idle evidence on the enclosing host link.</summary>
     public bool HostedIdleEvidence { get; init; }
+    public bool HostedPeerTerminal { get; init; }
     internal bool EmitProvisionalIdleForTests { get; init; }
     internal Func<Stream, Stream>? AdapterOutputForTests { get; init; }
     internal Func<string, string?, Task>? BeforeNativeEventForTests { get; init; }

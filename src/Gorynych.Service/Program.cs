@@ -153,13 +153,13 @@ await using var conductor = new Conductor(new ConductorOptions
         line.Value("--completion-observe-group") is { } observeGroup && line.Value("--completion-observe-instance") is { } observeInstance
         ? (observeProject, observeGroup, observeInstance) : null,
     CompletionAuto = line.Flag("--completion-auto"),
-    PeerTurnReplies = line.Flag("--peer-turn-replies"),
+    PeerTurnReplies = !line.Flag("--no-peer-turn-replies"),
     CompletionConfiguration = line.Value("--completion-project") is { } completionProject &&
         line.Value("--completion-group") is { } completionGroup && line.Value("--completion-instance") is { } completionInstance
         ? (completionProject, completionGroup, completionInstance) : null,
     SessionDefaults = sessionDefaults,
     UnloadAfter = UnloadAfter(line.Value("--unload-after")),
-    PeerServerCommand = line.Flag("--no-peers") ? null : line.Flag("--peer-turn-replies")
+    PeerServerCommand = line.Flag("--no-peers") ? null : !line.Flag("--no-peer-turn-replies")
         ? [Environment.ProcessPath!, "peers", "--pipe", pipeName, "--peer-turn-replies"] : [Environment.ProcessPath!, "peers", "--pipe", pipeName],
     Hosts = hosts,
     HostToken = hostToken,
@@ -244,7 +244,7 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
         Log = ServiceLog.Info,
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
-    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted }),
+    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
     new DshAdapter(new DshAdapterOptions
     {
         DataDirectory = Path.Combine(dataDirectory, "dsh"),
@@ -262,13 +262,15 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
     (string[] Values, string[] Flags) mine = adapter switch
     {
         "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel", "--peer-turn-replies"]),
+        "codex" => ([], ["--peer-turn-replies"]),
         "dsh" => ([], ["--no-peers"]),
         _ => ([], []),
     };
+    if ((adapter is "claude" or "codex") && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
     foreach (var name in mine.Values)
         if (line.Value(name) is { } value) args.AddRange([name, value]);
     foreach (var flag in mine.Flags)
-        if (line.Flag(flag)) args.Add(flag);
+        if (line.Flag(flag) && !args.Contains(flag) && !(flag == "--peer-turn-replies" && line.Flag("--no-peer-turn-replies"))) args.Add(flag);
     return args;
 }
 

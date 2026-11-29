@@ -75,7 +75,7 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
     {
         var name = (string?)call?["name"];
         var args = call?["arguments"] as JsonObject ?? [];
-        if (name is not ("list_sessions" or "read_session" or "ask_agent" or "send_message" or "reply_message" or "receive_messages"))
+        if (name is not ("list_sessions" or "read_session" or "ask_agent" or "send_message" or "reply_message" or "receive_messages" or "read_report"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown tool: {name}");
         try
         {
@@ -111,7 +111,23 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
             throw new ToolInputException("A valid outside mailbox identity is required from the Gorynych shim.");
         var sender = "outside:" + token;
         JsonNode? result;
-        if (name == "receive_messages")
+        if (name == "read_report")
+        {
+            var id = Text(args, "report_id") ?? throw new ToolInputException("report_id is required.");
+            var cursor = Text(args, "cursor");
+            int limit = 4096;
+            if (args.ContainsKey("limit") && (args["limit"] is not JsonValue l || !l.TryGetValue<int>(out limit) || limit is < 4 or > 16384))
+                throw new ToolInputException("limit must be an integer from 4 to 16384.");
+            try
+            {
+                var page = conductor.ReportStorage.Read(id, sender, cursor, limit);
+                result = new JsonObject { ["reportId"] = page.ReportId, ["text"] = page.Text, ["nextCursor"] = page.NextCursor,
+                    ["totalBytes"] = page.TotalBytes, ["outcome"] = page.Outcome, ["incompleteReason"] = page.IncompleteReason };
+            }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException or UnauthorizedAccessException or IOException or KeyNotFoundException)
+            { throw new ToolInputException("Report unavailable, expired, not accessible, or invalid page."); }
+        }
+        else if (name == "receive_messages")
         {
             long after = 0;
             int limit = 50, wait = 0;

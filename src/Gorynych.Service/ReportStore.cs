@@ -98,7 +98,7 @@ internal sealed partial class ReportStore
         if (i.PeerRoute is { } peer && (i.Cause != ReportCause.Peer || i.LegacyCapture || peer.Sequence <= 0 ||
             peer.Sender == peer.Recipient || peer.Recipient != i.Child || peer.PromptId != i.PromptId || peer.MessageId != i.MessageId ||
             string.IsNullOrWhiteSpace(peer.Sender) || string.IsNullOrWhiteSpace(peer.Recipient) || string.IsNullOrWhiteSpace(peer.MessageId) ||
-            peer.Sender.StartsWith("outside:", StringComparison.Ordinal) || peer.Recipient.StartsWith("outside:", StringComparison.Ordinal) ||
+            peer.Recipient.StartsWith("outside:", StringComparison.Ordinal) ||
             peer.Sender == "service" || peer.MessageId.Length > 256 || peer.Sender.Length > 512 || peer.Recipient.Length > 512 ||
             i.TurnKey != $"peer:{peer.Sequence}:{peer.MessageId}" || i.PromptId != $"service-peer-{peer.Sequence}-{peer.MessageId}"))
             throw new ArgumentException("Invalid exact peer report route");

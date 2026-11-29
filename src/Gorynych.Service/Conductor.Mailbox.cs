@@ -349,8 +349,8 @@ public sealed partial class Conductor
             var sequence = (long)item["sequence"]!;
             var peerEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !suppliedGates && !batchCommit && assignmentGeneration is null &&
                 (bool?)item["expectReply"] != true && item["replyTo"] is null && (bool?)item["peerAutoReply"] != true &&
-                sender != recipient && sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal) &&
-                !recipient.StartsWith("outside:", StringComparison.Ordinal) && use.Record.Agent == "claude" && ManagedPeerRoute(recipient, rpc) &&
+                sender != recipient && sender != "service" &&
+                !recipient.StartsWith("outside:", StringComparison.Ordinal) && (use.Record.Agent is "claude" or "codex") && ManagedPeerRoute(recipient, rpc) &&
                 HostOf(use.Record).RouteOf(recipient) is { } peerLink && peerLink.Rpc == rpc && !rpc.IsClosed &&
                 peerLink.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue peerCap &&
                 peerCap.TryGetValue<bool>(out var peerSupported) && peerSupported;
