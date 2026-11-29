@@ -19,6 +19,10 @@ OutsideLog.Init(Arg("--log") ?? Path.Combine(Environment.GetFolderPath(Environme
 var version = typeof(OutsideServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0.1.0";
 // Decided once: a process's ancestors are fixed when it starts.
 var ancestry = Ancestry.OfCurrentProcess();
+#if OUTSIDE_TEST_PROBE
+// The separately built test probe exercises the real server as an outside host.
+ancestry = ancestry with { Inside = false };
+#endif
 OutsideLog.Info($"pid {Environment.ProcessId}, pipe {pipe}, folder {Environment.CurrentDirectory}: " +
     (ancestry.Inside ? "inside Gorynych, no tools" : "outside Gorynych") + $" ({ancestry.Why}; ancestors: {string.Join(" < ", ancestry.Chain)})");
 

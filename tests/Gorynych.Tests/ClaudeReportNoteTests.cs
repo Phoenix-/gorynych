@@ -793,7 +793,9 @@ public sealed partial class ClaudeHeadlessTests
             string? uuid = null;
             await LinkHarness.Until(() =>
             {
-                uuid = (string?)store.ReadNoteReceipt(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["nativeMessageId"];
+                // The note claim is visible before the host has durably accepted the handoff.
+                try { uuid = (string?)store.ReadNoteReceipt(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["nativeMessageId"]; }
+                catch (InvalidOperationException) { return false; }
                 return uuid is not null && InputCount(parent, uuid) == 1;
             }, "native report input observed during user turn").WaitAsync(TimeSpan.FromSeconds(15));
             Assert.IsFalse(prompt.IsCompleted, "native input did not wait for the active user turn");
