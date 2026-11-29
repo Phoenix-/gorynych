@@ -33,9 +33,26 @@ public sealed class OutsideMailboxTests
         foreach (var modern in new[] { false, true })
         {
             var tools = OutsideTools.ToolsList(modern, false)["tools"]!.AsArray().Select(t => (string)t!["name"]!).ToArray();
-            CollectionAssert.AreEquivalent(new[] { "list_sessions", "read_session", "send_message", "reply_message", "receive_messages" }, tools);
+            CollectionAssert.AreEquivalent(new[] { "list_sessions", "read_session", "send_message", "reply_message", "receive_messages", "read_report" }, tools);
             Assert.AreEqual(modern ? "complete" : null, (string?)OutsideTools.ToolsList(modern, false)["resultType"]);
         }
+    }
+
+    [TestMethod]
+    public async Task OutsideReportUsesPrivateMailboxIdentity()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "outside-report" }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var route = new PeerTurnIdentity("trigger", 1, "outside:" + A, "worker", "service-peer-1-trigger");
+        var id = conductor.ReportStorage.Reserve(new ReportIdentity("peer:1:trigger", "worker", null, ReportCause.Peer,
+            route.PromptId, null, route.MessageId, PeerRoute: route)).ReportId;
+        using (var capture = conductor.ReportStorage.OpenCapture(id))
+        { capture.Append("retained result"); capture.Seal("ended"); conductor.ReportStorage.Commit(id, capture); }
+        var page = Payload(await Call(client, A, "read_report", new JsonObject { ["report_id"] = id }));
+        Assert.AreEqual("retained result", (string?)page["text"]);
+        var stolen = await Call(client, B, "read_report", new JsonObject { ["report_id"] = id });
+        Assert.AreEqual(true, (bool?)stolen!["result"]!["isError"]);
     }
 
     [TestMethod]

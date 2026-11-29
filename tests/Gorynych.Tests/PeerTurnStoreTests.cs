@@ -41,6 +41,30 @@ public sealed class PeerTurnStoreTests
     }
 
     [TestMethod]
+    public void OutsideReportCanOnlyBeReadByItsExactMailbox()
+    {
+        var reports = new ReportStore(TestDirs.New());
+        var outside = "outside:" + Guid.NewGuid().ToString("N");
+        var route = new PeerTurnIdentity("trigger", 1, outside, "worker", "service-peer-1-trigger");
+        var identity = new ReportIdentity("peer:1:trigger", "worker", null, ReportCause.Peer, route.PromptId, null, route.MessageId,
+            PeerRoute: route);
+        var id = reports.Reserve(identity).ReportId;
+        using (var capture = reports.OpenCapture(id)) { capture.Append("retained answer"); capture.Seal("ended"); reports.Commit(id, capture); }
+        Assert.AreEqual("retained answer", reports.Read(id, outside).Text);
+        Assert.ThrowsExactly<UnauthorizedAccessException>(() => reports.Read(id, "outside:" + Guid.NewGuid().ToString("N")));
+    }
+
+    [TestMethod]
+    public void TruncatedPeerResultReferencesRetainedReport()
+    {
+        var (box, turn, _) = Start();
+        var id = Guid.NewGuid().ToString("N");
+        var state = Settle(box, turn, "ended", new string('x', 2100), reportId: id);
+        var reply = box.Read("sender", 0, 20, false).Single(x => (string?)x["id"] == (string?)state["automaticReplyId"]);
+        StringAssert.Contains((string?)reply["text"], $"read_report with report_id {id}");
+    }
+
+    [TestMethod]
     public void ExactExplicitReplySuppressesOnlyThatTurn()
     {
         var (box, turn, path) = Start();

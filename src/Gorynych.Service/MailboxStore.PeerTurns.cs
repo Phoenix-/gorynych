@@ -203,7 +203,7 @@ internal sealed partial class MailboxStore
                 var replyId = "peer-answer-" + Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                 if (copy.OfType<JsonObject>().Any(e => (string?)e["id"] == replyId)) throw new InvalidOperationException("Automatic reply identity collision");
                 copy.Add((JsonNode)new JsonObject { ["id"] = replyId, ["sequence"] = ++sequence, ["sender"] = turn.Recipient,
-                    ["recipient"] = turn.Sender, ["text"] = truncated ? preview + (reportId is not null && !turn.Sender.StartsWith("outside:", StringComparison.Ordinal) ? $"\n\n[Response truncated. Use read_report with report_id {reportId}.]" : "\n\n[Response truncated.]") : preview, ["replyTo"] = turn.MessageId,
+                    ["recipient"] = turn.Sender, ["text"] = truncated ? preview + (reportId is not null ? $"\n\n[Response truncated. Use read_report with report_id {reportId}.]" : "\n\n[Response truncated.]") : preview, ["replyTo"] = turn.MessageId,
                     ["peerAutoReply"] = true, ["approvedFullAccess"] = false, ["delivered"] = false });
                 state["state"] = "automatic_reply_accepted"; state["automaticReplyId"] = replyId;
             }

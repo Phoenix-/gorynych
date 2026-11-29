@@ -187,6 +187,17 @@ internal static class OutsideTools
                 ["wait_ms"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 60000, ["default"] = 0 },
             } },
         },
+        new JsonObject
+        {
+            ["name"] = "read_report",
+            ["description"] = "Read a retained peer turn report addressed to this outside mailbox. Follow nextCursor for further pages.",
+            ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject
+            {
+                ["report_id"] = new JsonObject { ["type"] = "string" },
+                ["cursor"] = new JsonObject { ["type"] = "string" },
+                ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 4, ["maximum"] = 16384 },
+            }, ["required"] = new JsonArray("report_id") },
+        },
     ];
 
     static string Sentence(string text)

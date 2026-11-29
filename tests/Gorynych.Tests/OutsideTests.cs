@@ -573,7 +573,7 @@ public sealed class OutsideTests
         Assert.AreEqual(OutsideTools.Instructions, (string?)discover["instructions"]);
         var tools = (await McpAsync(zed, "tools/list", modern.DeepClone().AsObject()))!["result"]!;
         Assert.AreEqual("complete", (string?)tools["resultType"]);
-        CollectionAssert.AreEqual(new[] { "list_sessions", "read_session", "send_message", "reply_message", "receive_messages" }, tools["tools"]!.AsArray().Select(t => (string?)t!["name"]).ToArray());
+        CollectionAssert.AreEqual(new[] { "list_sessions", "read_session", "send_message", "reply_message", "receive_messages", "read_report" }, tools["tools"]!.AsArray().Select(t => (string?)t!["name"]).ToArray());
         Assert.IsNull((await McpAsync(zed, "tools/list", null))!["result"]!["resultType"], "a legacy result has no resultType");
 
         var old = new JsonObject { ["_meta"] = new JsonObject { [OutsideTools.MetaProtocolVersion] = "1900-01-01" } };
@@ -827,7 +827,7 @@ public sealed class OutsideTests
         await using var shim = new Shim(pipe);
 
         var tools = await shim.Host.SendRequestAsync("tools/list", new JsonObject { ["_meta"] = Modern() });
-        CollectionAssert.AreEqual(new[] { "list_sessions", "read_session", "send_message", "reply_message", "receive_messages" }, tools!["tools"]!.AsArray().Select(t => (string?)t!["name"]).ToArray());
+        CollectionAssert.AreEqual(new[] { "list_sessions", "read_session", "send_message", "reply_message", "receive_messages", "read_report" }, tools!["tools"]!.AsArray().Select(t => (string?)t!["name"]).ToArray());
         var down = await shim.Host.SendRequestAsync("tools/call", ModernCall("list_sessions", []));
         Assert.AreEqual(true, (bool?)down!["isError"]);
         // From an ssh login or session 0 (a CI runner may run there) it starts nothing, and says why.
