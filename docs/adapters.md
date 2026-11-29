@@ -1157,8 +1157,8 @@ with Codex's IDs and names, so a client draws one selector for both:
   ([Full access](#full-access)). An explicit choice per session.
 
 `spawn_session` can select either mode with its `mode` argument before the child's first
-prompt. A coder that must build or test needs `full-access`; without `mode`, a child keeps
-the `read-only` default. The service combines the spawn and permission confirmation into one
+prompt. A coder that must build or test needs `full-access`; without `mode` or a configured
+`childMode`, a child keeps the `read-only` default. The service combines the spawn and permission confirmation into one
 card when required ([Child sessions](service-protocol.md#child-sessions)).
 
 DSH has no auto mode that is safe on Windows: its `workspace-write` sandbox edits the

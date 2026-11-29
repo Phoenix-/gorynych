@@ -721,6 +721,13 @@ On refusal, cancellation, unsupported mode or switch failure the prepared child 
 deleted when supported, otherwise hidden, without running its task. Only after confirmation
 and verification that the caller still exists is the child published and prompted, as below.
 
+After a child is idle, the person can open it in an ACP client and change its advertised mode
+using `session/set_config_option` (or legacy `session/set_mode`); the service forwards the
+change and updates connected clients. Adapter restrictions still apply: DSH refuses a switch
+during a turn, and Codex applies a mode to its next turn. The managed peers tools expose no
+operation for a parent to change an existing child's mode. The parent can ask the person to
+change it in the client; sending another message does not change it.
+
 Without an explicit or configured child mode, the service
 
 1. decides whether to ask the person. A `user_asked` spawn starts unasked when the calling

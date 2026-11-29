@@ -391,6 +391,20 @@ public sealed class SpawnInitiationTests
     // ---------------------------------------------------------------- the child's mode
 
     [TestMethod]
+    public async Task ClientCanChangeIdleSessionModeBetweenTurns()
+    {
+        var kimi = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
+        await using var conductor = Conductor(kimi.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var id = await NewPromptedAsync(client, "kimi", "review");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+            new JsonObject { ["sessionId"] = id, ["configId"] = "mode", ["value"] = "full" });
+        Assert.AreEqual("full", kimi.Modes[id]);
+        kimi.BeforePrompt = sid => { Assert.AreEqual("full", kimi.Modes[sid]); return Task.CompletedTask; };
+        await PromptAsync(client, id, "continue");
+    }
+
+    [TestMethod]
     [DataRow("user_asked", "ask", false, 0, false)]
     [DataRow("user_asked", "full", false, 1, false)]
     [DataRow("user_asked", "full", true, 0, false)]
