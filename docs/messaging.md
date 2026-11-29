@@ -137,3 +137,5 @@ legacy route; reliable delivery receipts and the new bounded preview envelope ar
 
 
 Peer-turn replies are enabled by default for negotiated hosted Codex and headless Claude turns. Successful direct messages receive a bounded result unless the exact reply was explicitly accepted; empty turns and automatic answers do not generate another answer. Use `--no-peer-turn-replies` to disable new captures. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
+
+A parent-to-child message with a spawn assignment currently uses the delegation report path, not peer-turn settlement; an explicit reply does not invoke peer-turn suppression for that message.

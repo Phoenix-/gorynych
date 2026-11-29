@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
@@ -11,13 +11,14 @@ namespace Gorynych.Tests;
 public sealed class CodexPeerEndToEndTests
 {
     [TestMethod]
-    [DataRow("automatic", false)]
-    [DataRow("explicit", false)]
-    [DataRow("refused", false)]
-    [DataRow("empty", false)]
-    [DataRow("automatic", true)]
+    [DataRow("automatic", false, false)]
+    [DataRow("explicit", false, false)]
+    [DataRow("explicit", false, true)]
+    [DataRow("refused", false, false)]
+    [DataRow("empty", false, false)]
+    [DataRow("automatic", true, false)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedCodexReturnsPeerTurnToSender(string scenario, bool outside)
+    public async Task HostedCodexReturnsPeerTurnToSender(string scenario, bool outside, bool parentChild)
     {
         var fake = new FakeAppServer { PeerTurnGuids = true };
         var adapter = new CodexAdapter(new CodexAdapterOptions { Launch = fake.StartAsync, ClientVersion = "test", HostedPeerTerminal = true,
@@ -34,6 +35,11 @@ public sealed class CodexPeerEndToEndTests
         var recipient = await New();
         if (!outside) service.Store.Update(sender, "codex", r => { r.Draft = false; r.ReportToParent = false; }, durable: true);
         service.Store.Update(recipient, "codex", r => { r.Draft = false; r.ReportToParent = false; }, durable: true);
+        if (parentChild)
+        {
+            service.Store.Update(recipient, "codex", r => r.ParentSessionId = sender, durable: true);
+            service.Store.CommitSpawnAssignment(recipient, "parent-child-assignment");
+        }
         var id = Guid.NewGuid().ToString("N"); fake.PeerTriggerForTests = id;
         fake.PeerReplyForTests = async session =>
         {
@@ -58,7 +64,12 @@ public sealed class CodexPeerEndToEndTests
             Assert.AreEqual("accepted", (string?)accepted?["status"]);
         }
         var expected = scenario == "explicit" ? "explicit_reply_accepted" : scenario == "empty" ? "ended_without_text" : "automatic_reply_accepted";
-        await LinkHarness.Until(() => (string?)service.ReplyMailbox.Find(id)?["peerTurn"]?["state"] == expected, "peer turn settled").WaitAsync(TimeSpan.FromSeconds(30));
+        if (parentChild)
+        {
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find(id)?["delivered"] == true, "parent-to-child turn delivered").WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.IsNull(service.ReplyMailbox.Find(id)?["peerTurn"], "spawn delegation is excluded from peer-turn settlement");
+        }
+        else await LinkHarness.Until(() => (string?)service.ReplyMailbox.Find(id)?["peerTurn"]?["state"] == expected, "peer turn settled").WaitAsync(TimeSpan.FromSeconds(30));
         if (outside)
         {
             var request = new JsonObject { ["serverId"] = "gorynych-outside", ["requestId"] = Guid.NewGuid().ToString("N"), ["method"] = "tools/call",

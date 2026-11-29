@@ -59,6 +59,32 @@ public sealed class MailboxDeliveryTests
         });
 
     [TestMethod]
+    public async Task QueuedChildMessageIsDeliveredAfterAssignmentCompletes()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta");
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = false; });
+        service.Store.CommitSpawnAssignment(child.Id, "spawn-task");
+        var generation = (string)service.Store.FindSpawnAssignment("spawn-task", parent.Id)!["generation"]!;
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await Send(client, parent, child.Id, "queued after busy", "queued-child").WaitAsync(Wait);
+            service.Store.TransitionSpawnAssignment(child.Id, "spawn-task", parent.Id, 1, "complete", "completed", "done", generation: generation);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => child.Prompts.Any(p => p.Contains("queued after busy", StringComparison.Ordinal)), "queued child message delivered").WaitAsync(Wait);
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("queued-child")?["delivered"] == true, "mailbox receipt delivered").WaitAsync(Wait);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     public async Task DelegationWaitsForBusyTurnWithoutCancellingIt()
     {
         var parent = new Peer("alpha"); var child = new Peer("beta");
