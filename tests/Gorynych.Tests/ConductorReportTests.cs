@@ -151,7 +151,7 @@ public sealed class ConductorReportTests
         await Message(GorynychProtocol.MethodSendMessage, agent.Tokens[parent], "sessionId", child, "peer-id").WaitAsync(Wait);
         await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.MessageId == "peer-id" && x.ProducerAck), "peer report").WaitAsync(Wait);
         var peer = service.ReportStorage.List(child).Items.Single(x => x.Identity.MessageId == "peer-id");
-        Assert.AreEqual(ReportCause.Peer, peer.Identity.Cause); Assert.IsNull(peer.Identity.AssignmentId);
+        Assert.AreEqual(ReportCause.Delegation, peer.Identity.Cause); Assert.AreEqual(assignment, peer.Identity.AssignmentId);
         await Message(GorynychProtocol.MethodSendMessage, agent.Tokens[child], "sessionId", parent, "original-id").WaitAsync(Wait);
         await Message(GorynychProtocol.MethodReplyMessage, agent.Tokens[parent], "messageId", "original-id", "reply-id").WaitAsync(Wait);
         await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.MessageId == "reply-id" && x.ProducerAck), "reply report").WaitAsync(Wait);

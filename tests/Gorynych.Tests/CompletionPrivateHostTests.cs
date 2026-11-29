@@ -12,6 +12,14 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClaudeHeadlessTests
 {
+    static async Task<JsonNode?> CompletionApi(TestClient client, string token, string assignment, string generation)
+    {
+        var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRequestCompletionReminder,
+            new JsonObject { ["assignmentId"] = assignment, ["generation"] = generation,
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
+        return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["text"] = result!.ToJsonString() }) };
+    }
+
     sealed class CompletionProcessHost(string cwd, string ledger, string fake, bool native = false, bool peer = false) : IHostLauncher, IAsyncDisposable
     {
         readonly string pipe = "gorynych-completion-" + Guid.NewGuid().ToString("N");
@@ -221,8 +229,7 @@ public sealed partial class ClaudeHeadlessTests
             peer = Process.Start(psi)!; mcp = new JsonRpcConnection(peer.StandardOutput.BaseStream, peer.StandardInput.BaseStream, "completion-mcp"); mcp.Start();
             await mcp.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = "2025-06-18", ["capabilities"] = new JsonObject() });
             clock.Advance(TimeSpan.FromSeconds(5));
-            var stale = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "request_completion_reminder",
-                ["arguments"] = new JsonObject { ["assignment_id"] = "owner-assignment", ["generation"] = Guid.NewGuid().ToString("N") } });
+            var stale = await CompletionApi(client, service.Store.Get(parent)!.PeerToken!, "owner-assignment", Guid.NewGuid().ToString("N"));
             var staleBody = JsonNode.Parse((string)stale!["content"]![0]!["text"]!)!;
             Assert.AreEqual("deferred", (string?)staleBody["state"]);
             Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation));
@@ -253,8 +260,7 @@ public sealed partial class ClaudeHeadlessTests
                     Assert.IsFalse(service.CompletionPendingOnRoute(child, foreignRoute, out _), "other hosts do not inherit the veto");
                 }
             }
-            var result = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "request_completion_reminder",
-                ["arguments"] = new JsonObject { ["assignment_id"] = "owner-assignment", ["generation"] = generation } });
+            var result = await CompletionApi(client, service.Store.Get(parent)!.PeerToken!, "owner-assignment", generation);
             var body = JsonNode.Parse((string)result!["content"]![0]!["text"]!)!;
             if (oldGroupPending)
             {
@@ -293,8 +299,7 @@ public sealed partial class ClaudeHeadlessTests
             }
             Assert.AreEqual("settled", (string?)body["state"], body.ToJsonString());
             Assert.AreEqual("native_ended", (string?)body["disposition"]);
-            var retry = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "request_completion_reminder",
-                ["arguments"] = new JsonObject { ["assignment_id"] = "owner-assignment", ["generation"] = generation } });
+            var retry = await CompletionApi(client, service.Store.Get(parent)!.PeerToken!, "owner-assignment", generation);
             var retryBody = JsonNode.Parse((string)retry!["content"]![0]!["text"]!)!;
             Assert.AreEqual("deferred", (string?)retryBody["state"], retryBody.ToJsonString());
             Assert.AreEqual(2, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
@@ -524,8 +529,7 @@ public sealed partial class ClaudeHeadlessTests
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             if (mutation == "committed") File.WriteAllText(Path.Combine(dir, "hold-completion-result"), "");
             else service.AfterCompletionOwnerClaimForTests = () => { entered.TrySetResult(); return release.Task; };
-            var pending = mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "request_completion_reminder",
-                ["arguments"] = new JsonObject { ["assignment_id"] = "owner-assignment", ["generation"] = generation } });
+            var pending = CompletionApi(client, service.Store.Get(parent)!.PeerToken!, "owner-assignment", generation);
             if (mutation == "committed") await LinkHarness.Until(() =>
             {
                 var claim = service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation);
@@ -1055,8 +1059,7 @@ public sealed partial class ClaudeHeadlessTests
             peer = Process.Start(psi)!; mcp = new JsonRpcConnection(peer.StandardOutput.BaseStream, peer.StandardInput.BaseStream, "late-mcp"); mcp.Start();
             await mcp.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = "2025-06-18", ["capabilities"] = new JsonObject() });
             clock.Advance(TimeSpan.FromSeconds(5)); File.WriteAllText(Path.Combine(dir, "hold-completion-result"), "");
-            var initial = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "request_completion_reminder",
-                ["arguments"] = new JsonObject { ["assignment_id"] = "late-assignment", ["generation"] = generation } });
+            var initial = await CompletionApi(client, service.Store.Get(parent)!.PeerToken!, "late-assignment", generation);
             var initialBody = JsonNode.Parse((string)initial!["content"]![0]!["text"]!)!;
             Assert.AreEqual("uncertain", (string?)initialBody["state"], initialBody.ToJsonString());
             Assert.AreEqual(true, (bool?)initialBody["nativeTaken"], initialBody.ToJsonString());
