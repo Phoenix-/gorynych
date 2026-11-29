@@ -119,7 +119,10 @@ public sealed class OutsideMailboxTests
                 for (var i = 0; i < 3; i++)
                 {
                     var index = i;
-                    using var stream = new NamedPipeServerStream(pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                    // A disposed instance lives on until the shim closes its end too; a limit of one
+                    // made the next listener fail with "All pipe instances are busy" when it won that race.
+                    using var stream = new NamedPipeServerStream(pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
                     events.Enqueue($"listener {index} ready");
                     ready[index].TrySetResult();
                     await stream.WaitForConnectionAsync(stop.Token);

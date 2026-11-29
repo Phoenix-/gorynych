@@ -85,6 +85,8 @@ public sealed partial class ClaudeHeadlessTests
         Assert.AreEqual(uuid, (string?)upper["nativeMessageId"], "GUID spellings identify the same attempt");
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rig.Send(report, attempt, "changed"));
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rig.Send(NewReportId(), attempt, "receipt-hold-after-echo"));
+        // writeCompleted is the adapter's side; the fake logs the input it read a moment later.
+        await Until(() => InputCount(rig.Session, uuid) >= 1);
         Assert.AreEqual(1, InputCount(rig.Session, uuid));
         await slow;
         var taken = await WaitStatus(rig, report, attempt, s => (bool?)s["taken"] == true);
