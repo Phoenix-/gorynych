@@ -208,8 +208,6 @@ internal sealed class ClientConnection
                 return await conductor.CompletionAssignmentMutationAsync(request, false, ct);
             case GorynychProtocol.MethodUpdateContinuation:
                 return await conductor.CompletionAssignmentMutationAsync(request, true, ct);
-            case GorynychProtocol.MethodListBackgroundTasks:
-                return conductor.ListBackgroundTasks(request);
             case GorynychProtocol.MethodListReplyWaits:
                 return conductor.ListReplyWaits(request);
             case GorynychProtocol.MethodCancelReplyWait:
@@ -308,7 +306,6 @@ internal sealed class ClientConnection
         flags[GorynychProtocol.CapCompletionOwnerRecovery] = true;
         flags[GorynychProtocol.CapAssignmentContinuations] = true;
         flags[GorynychProtocol.CapAssignmentDiagnostics] = true;
-        flags[GorynychProtocol.CapAssignmentBackgroundContinuations] = true;
         flags[GorynychProtocol.CapLink] = GorynychProtocol.LinkVersion;
         flags[GorynychProtocol.MetaSessionState] = 1;
         return flags;

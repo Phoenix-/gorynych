@@ -151,8 +151,6 @@ public static class GorynychProtocol
     public const string MethodUpdateContinuation = "_gorynych/update_continuation";
     public const string CapAssignmentContinuations = "gorynych/assignmentContinuations";
     public const string CapAssignmentDiagnostics = "gorynych/assignmentDiagnostics";
-    public const string MethodListBackgroundTasks = "_gorynych/list_background_tasks";
-    public const string CapAssignmentBackgroundContinuations = "gorynych/assignmentBackgroundContinuations";
     public const string MethodListReplyWaits = "_gorynych/list_reply_waits";
     public const string MethodCancelReplyWait = "_gorynych/cancel_reply_wait";
     public const string CapReplyWaits = "gorynych/replyWaits";
