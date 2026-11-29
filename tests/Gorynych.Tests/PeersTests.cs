@@ -160,7 +160,7 @@ public sealed class PeersTests
     [TestMethod]
     public void ReportInstructions_ContinueTheUsersTask_WithoutGrantingNewAuthority()
     {
-        StringAssert.Contains(PeersServer.SystemPrompt, "Use delegate_task to continue already user-authorized work with your immediate child");
+        StringAssert.Contains(PeersServer.SystemPrompt, "Use send_message to continue already user-authorized work with your immediate child");
         foreach (var prompt in new[] { PeersServer.SystemPrompt, Gorynych.Adapters.Claude.ChannelHost.LiveSystemPrompt })
         {
             StringAssert.Contains(prompt, "No reply to the child is required.");
@@ -178,7 +178,7 @@ public sealed class PeersTests
         string Description(string tool) => (string)tools[tool]["description"]!;
 
         StringAssert.Contains(Description("send_message"), "durable acceptance");
-        StringAssert.Contains(Description("send_message"), "Use delegate_task to continue already user-authorized work with your immediate child");
+        StringAssert.Contains(Description("send_message"), "Use send_message to continue already user-authorized work with your immediate child");
         StringAssert.Contains(Description("send_message"), "Use reply_message to reply to a received message_id.");
         StringAssert.Contains(Description("send_message"),
             "If the recipient has full access and you do not, the user approves first.");
@@ -189,7 +189,7 @@ public sealed class PeersTests
         StringAssert.Contains(Description("spawn_session"), "The user approves each spawn first, unless they asked for it themselves in this turn (initiation user_asked)");
         StringAssert.Contains(Description("spawn_session"), "config_options holds the native model-related values the child actually runs with");
         StringAssert.Contains(Description("spawn_session"), "assignment_id");
-        StringAssert.Contains(Description("spawn_session"), "Use delegate_task for further already user-authorized work with this child");
+        StringAssert.Contains(Description("spawn_session"), "Use send_message for further already user-authorized work with this child");
         var configOptions = tools["spawn_session"]["inputSchema"]!["properties"]!["config_options"]!;
         Assert.AreEqual("object", (string?)configOptions["type"]);
         Assert.AreEqual("string", (string?)configOptions["additionalProperties"]!["type"]);
@@ -253,9 +253,9 @@ public sealed class PeersTests
             mcp.Start();
             var init = await mcp.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = "2025-06-18", ["capabilities"] = new JsonObject() });
             Assert.IsNotNull(init!["capabilities"]!["tools"]);
-            StringAssert.Contains((string?)init["instructions"], "Use delegate_task to continue already user-authorized work with your immediate child");
+            StringAssert.Contains((string?)init["instructions"], "Use send_message to continue already user-authorized work with your immediate child");
             var tools = await mcp.SendRequestAsync("tools/list", new JsonObject());
-            CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "delegate_task", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "list_assignments", "read_assignment", "update_assignment" },
+            CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "list_assignments", "read_assignment", "update_assignment" },
                 tools!["tools"]!.AsArray().Select(t => (string)t!["name"]!).ToArray());
 
             StringAssert.Contains((string?)init["instructions"], "list_assignments");

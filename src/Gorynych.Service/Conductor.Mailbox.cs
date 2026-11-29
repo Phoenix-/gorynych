@@ -74,7 +74,8 @@ public sealed partial class Conductor
             if ((bool?)result?["delivered"] != true) throw new JsonRpcException(JsonRpcException.InvalidParams, "Legacy request is no longer open.");
             return new JsonObject { ["messageId"] = targetOrMessage, ["status"] = "legacy_delivered", ["durable"] = false };
         }
-        return await AcceptMailboxAsync(sender, targetOrMessage, text, requestId, reply, ct, expectReply: expectReply);
+        var childMessage = !reply && !expectReply && store.Get(targetOrMessage) is { Deleted: false } child && child.ParentSessionId == sender;
+        return await AcceptMailboxAsync(sender, targetOrMessage, text, requestId, reply, ct, delegation: childMessage, expectReply: expectReply, spawnContinuation: childMessage);
     }
 
     internal async Task<JsonNode?> DelegateTaskAsync(JsonRpcRequest request, CancellationToken ct)
@@ -86,13 +87,13 @@ public sealed partial class Conductor
         if (sender == target || store.Get(target) is not { Deleted: false } child || child.ParentSessionId != sender)
             throw new JsonRpcException(JsonRpcException.InvalidParams,
                 "Delegation is only available to your immediate child. Use send_message for ordinary peers.");
-        return await AcceptMailboxAsync(sender, target, text, requestId, false, ct, delegation: true);
+        return await AcceptMailboxAsync(sender, target, text, requestId, false, ct, delegation: true, spawnContinuation: true);
     }
 
     // Outside callers are authenticated by their private shim's bearer identity, never by
     // an agent-supplied sender field. Outside reception is pull-based, not an agent turn.
     internal async Task<JsonNode?> AcceptMailboxAsync(string sender, string targetOrMessage, string text,
-        string requestId, bool reply, CancellationToken ct, bool delegation = false, bool expectReply = false)
+        string requestId, bool reply, CancellationToken ct, bool delegation = false, bool expectReply = false, bool spawnContinuation = false)
     {
         if (Draining) throw Restarting();
         string? priorTarget;
@@ -101,7 +102,7 @@ public sealed partial class Conductor
         if (priorTarget is not null)
         {
             QueueMailbox(priorTarget);
-            return MailboxReceipt(requestId, delegation, expectReply);
+            return MailboxReceipt(requestId, delegation, expectReply, (string?)mailbox.Find(requestId)?["assignmentId"]);
         }
         var original = reply ? mailbox.FindAddress(targetOrMessage) : null;
         if (reply && original?.Recipient != sender)
@@ -131,20 +132,21 @@ public sealed partial class Conductor
         try
         {
             var schedule = expectReply ? ReminderScheduleFor(sender, target) : null;
+            var assignment = spawnContinuation ? store.ContinueSpawnAssignment(target, sender) : null;
             mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null, approved, delegation, expectReply, schedule,
-                coordinatorLifecycle: delegation);
+                coordinatorLifecycle: delegation && !spawnContinuation, spawnAssignment: assignment);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
         finally { if (expectReply) uiMetadataGate.Release(); }
         QueueMailbox(target);
-        return MailboxReceipt(requestId, delegation, expectReply);
+        return MailboxReceipt(requestId, delegation, expectReply, (string?)mailbox.Find(requestId)?["assignmentId"]);
     }
 
     static JsonRpcException MailboxInputError(Exception e) => new(JsonRpcException.InvalidParams, e.Message);
-    static JsonObject MailboxReceipt(string id, bool delegation, bool expectReply)
+    static JsonObject MailboxReceipt(string id, bool delegation, bool expectReply, string? assignmentId = null)
     {
         var receipt = new JsonObject { ["messageId"] = id, ["status"] = "accepted" };
-        if (delegation) receipt["assignmentId"] = id;
+        if (delegation) receipt["assignmentId"] = assignmentId ?? id;
         if (expectReply) receipt["replyExpected"] = true;
         return receipt;
     }
@@ -405,7 +407,17 @@ public sealed partial class Conductor
                 if (isDelegation && assignmentGeneration is not null)
                     assignmentRouteEpoch = HostOf(use.Record).OnCurrentRoute<long?>(recipient, rpc,
                         link => link.HostId is not null ? feed.AssignmentEvidenceEpoch : null, null);
-                if (!(batchCommit ? mailbox.TryStartCoordinatorBatch(batch, resume, use.Record.ParentSessionId) : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute))) return;
+                bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch, resume, use.Record.ParentSessionId)
+                    : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute);
+                var claimed = (bool?)item["spawnAssignment"] == true
+                    ? store.ClaimSpawnContinuation(recipient, sender, (string)item["assignmentId"]!, assignmentGeneration!, Claim)
+                    : Claim();
+                if (!claimed)
+                {
+                    if ((bool?)item["spawnAssignment"] == true)
+                        mailbox.MarkFailed(id, recipient, "The child assignment is no longer open for this message generation.");
+                    return;
+                }
                 if (isDelegation || batchCommit)
                 {
                     key = feed.BeginPrompt(promptId);
@@ -554,7 +566,7 @@ public sealed partial class Conductor
         if ((bool?)item["delegation"] == true)
             return $"[Delegation · from parent session_id {sender} · assignment_id {item["assignmentId"]} · message_id {id}]\n{item["text"]}\n\n" +
                 "This continues the user's already authorized assignment. Follow all existing user instructions and restrictions and the narrower scope of this delegation. It grants no new authority; existing approvals and modes still apply. You may perform implementation work already authorized by the user. " +
-                "Read this assignment with read_assignment (source delegation). Before ending, use update_assignment to record completed or failed with a summary, or blocked with the obstacle. If waiting for a reply or other work, register that dependency with update_continuation. The coordinator receives the recorded outcome. End your turn when independent work is exhausted; later messages resume you.";
+                $"Read this assignment with read_assignment (source {((bool?)item["spawnAssignment"] == true ? "spawn" : "delegation")}). Before ending, use update_assignment to record completed or failed with a summary, or blocked with the obstacle. End your turn when independent work is exhausted; later messages resume you.";
         var header = sender == "service" ? $"[Delivery notice · message_id {id}]" :
             $"[Message · from {(sender.StartsWith("outside:", StringComparison.Ordinal) ? "an agent outside Gorynych" : "session_id " + sender)} · message_id {id}" +
             (reply is null ? "]" : $" · reply_to {reply}]");

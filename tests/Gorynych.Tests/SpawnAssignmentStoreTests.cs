@@ -23,6 +23,21 @@ public sealed class SpawnAssignmentStoreTests
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RetrySpawnTransition("child", "assignment", "intruder", 1, "op", "completed", "done", null, generation));
     }
     [TestMethod]
+    public void ContinuationClaimRejectsCancelledAndOldGeneration()
+    {
+        var (store, _) = New();
+        var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
+        var calls = 0;
+        Assert.IsTrue(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => { calls++; return true; }));
+        store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "cancel", "cancelled", "stop", generation: generation);
+        Assert.IsFalse(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => { calls++; return true; }));
+        var reopened = store.ContinueSpawnAssignment("child", "parent");
+        Assert.AreNotEqual(generation, (string?)reopened["generation"]);
+        Assert.IsFalse(store.ClaimSpawnContinuation("child", "parent", "assignment", generation, () => { calls++; return true; }));
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
     public void AdmissionClaimAndOutcomeWritesAreCopyOnWrite()
     {
         var (store, path) = New(); var saved = store.WriteFile;

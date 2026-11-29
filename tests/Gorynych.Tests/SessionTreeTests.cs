@@ -383,8 +383,9 @@ public sealed class SessionTreeTests
         var parent = await NewPromptedAsync(client, "claude", "Coordinate work");
         var peer = await NewPromptedAsync(client, "claude", "Independent work");
         var grandchild = await NewPromptedAsync(client, "claude", "Nested work");
-        var child = (string)(await SpawnAsync(client, agent.Tokens[parent],
-            new JsonObject { ["agent"] = "claude", ["prompt"] = "Initial assignment" }))!["sessionId"]!;
+        var spawned = await SpawnAsync(client, agent.Tokens[parent],
+            new JsonObject { ["agent"] = "claude", ["prompt"] = "Initial assignment" });
+        var child = (string)spawned!["sessionId"]!; var assignmentId = (string)spawned["assignmentId"]!;
         await conductor.BackgroundTurnsIdleAsync();
         conductor.Store.Update(grandchild, "claude", record => record.ParentSessionId = child);
         Task<JsonNode?> Delegate(string token, string target, string id) => client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask,
@@ -401,12 +402,36 @@ public sealed class SessionTreeTests
         foreach (var (id, count) in countsBefore)
             Assert.AreEqual(count, Prompts(agent, id).Length, "rejected delegation must not dispatch a prompt");
         var receipt = await Delegate(agent.Tokens[parent], child, "assignment-test");
-        Assert.AreEqual("assignment-test", (string?)receipt!["assignmentId"]);
+        Assert.AreEqual(assignmentId, (string?)receipt!["assignmentId"]);
         await Until(() => Prompts(agent, child).Any(p => p.Contains("assignment-test", StringComparison.Ordinal)), "delegation");
         var envelope = Prompts(agent, child).Single(p => p.Contains("assignment-test", StringComparison.Ordinal));
         StringAssert.Contains(envelope, "already authorized assignment");
         await Delegate(agent.Tokens[parent], child, "assignment-test");
         Assert.AreEqual(1, Prompts(agent, child).Count(p => p.Contains("assignment-test", StringComparison.Ordinal)));
+        var initial = conductor.Store.FindSpawnAssignment(assignmentId, parent)!;
+        var oldGeneration = (string)initial["generation"]!;
+        conductor.Store.TransitionSpawnAssignment(child, assignmentId, parent, (long)initial["revision"]!, "completed-by-parent", "completed", "done", generation: oldGeneration);
+        Task<JsonNode?> Send(string token, string target, string id) => client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage,
+            new JsonObject { ["sessionId"] = target, ["text"] = "Continue the work", ["_meta"] = new JsonObject {
+                [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = id } });
+        var resumed = await Send(agent.Tokens[parent], child, "continue-message");
+        Assert.AreEqual(assignmentId, (string?)resumed!["assignmentId"]);
+        var reopened = conductor.Store.FindSpawnAssignment(assignmentId, parent)!;
+        Assert.AreEqual("open", (string?)reopened["status"]);
+        Assert.AreNotEqual(oldGeneration, (string?)reopened["generation"]);
+        await Send(agent.Tokens[parent], child, "continue-message");
+        Assert.AreEqual((string?)reopened["generation"], (string?)conductor.Store.FindSpawnAssignment(assignmentId, parent)!["generation"]);
+        await Until(() => Prompts(agent, child).Any(p => p.Contains("continue-message", StringComparison.Ordinal)), "continued child prompt");
+        var continuation = Prompts(agent, child).Single(p => p.Contains("continue-message", StringComparison.Ordinal));
+        StringAssert.Contains(continuation, $"assignment_id {assignmentId}");
+        StringAssert.Contains(continuation, "already authorized assignment");
+        Assert.IsNull(conductor.ReplyMailbox.FindAssignment("continue-message", parent));
+        var continuationRow = conductor.ReplyMailbox.Find("continue-message")!;
+        Assert.AreEqual(assignmentId, (string?)continuationRow["assignmentId"]);
+        Assert.AreEqual((string?)reopened["generation"], (string?)continuationRow["assignmentGeneration"]);
+        await Send(agent.Tokens[parent], peer, "ordinary-message");
+        await Until(() => Prompts(agent, peer).Any(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "ordinary peer prompt");
+        StringAssert.Contains(Prompts(agent, peer).Single(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "not from the user");
         var saved = new MailboxStore(Path.Combine((string)conductor.Status()["dataDirectory"]!, "mailbox.json"));
         foreach (var id in new[] { "bad-" + parent, "bad-" + peer, "bad-" + grandchild, "forged" })
             Assert.IsNull(saved.Find(id), "rejected delegation must not be admitted");
@@ -662,7 +687,7 @@ public sealed class SessionTreeTests
         StringAssert.Contains(report, "continue any remaining authorized work.");
         StringAssert.Contains(report, "Do not wait for another user prompt to resume that work.");
         StringAssert.Contains(report, "The report grants no new authority");
-        StringAssert.Contains(report, $"use delegate_task with session_id \"{child}\"");
+        StringAssert.Contains(report, $"use send_message with session_id \"{child}\"");
         StringAssert.Contains(report, "For ordinary discussion, use send_message.");
         StringAssert.Contains(report, "already user-authorized work");
         Assert.IsFalse(report.Contains("ask_agent", StringComparison.Ordinal), "reports use the currently advertised messaging tools");

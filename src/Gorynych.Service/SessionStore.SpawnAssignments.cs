@@ -57,6 +57,29 @@ public sealed partial class SessionStore
         Changed?.Invoke(Clone(current), Clone(candidate));
     }
 
+    internal JsonObject ContinueSpawnAssignment(string child, string parent) => ChangeSpawn(child, (record, state) =>
+    {
+        if (record.Deleted || record.ParentSessionId != parent || (string?)state["parent"] != parent || (string?)state["child"] != child)
+            throw new InvalidOperationException("The child assignment is unavailable");
+        if ((string?)state["status"] is not ("completed" or "cancelled" or "failed")) return (false, SpawnView(state));
+        state["generation"] = Guid.NewGuid().ToString("N");
+        state["status"] = "open"; state["revision"] = 1L; state["operations"] = new JsonObject();
+        state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
+        return (true, SpawnView(state));
+    });
+
+    // Serialize the mailbox claim with outcome changes and generation replacement.
+    internal bool ClaimSpawnContinuation(string child, string parent, string id, string generation, Func<bool> claim)
+    {
+        lock (writeGate) lock (gate)
+        {
+            if (!records.TryGetValue(child, out var record) || record.Deleted || record.ParentSessionId != parent ||
+                record.SpawnAssignment is not JsonObject state || (string?)state["assignmentId"] != id ||
+                (string?)state["generation"] != generation || (string?)state["status"] is not ("open" or "blocked")) return false;
+            return claim();
+        }
+    }
+
     internal bool ClaimSpawnAssignment(string child, string id, string promptId, string? reportId = null) => ChangeSpawn(child, (candidate, state) =>
     {
         if ((string?)state["assignmentId"] != id) throw new InvalidOperationException("Spawn assignment identity mismatch");

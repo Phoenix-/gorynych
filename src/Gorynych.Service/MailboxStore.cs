@@ -72,7 +72,7 @@ internal sealed partial class MailboxStore
     // cannot be reused with different contents, including a different sender or recipient.
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
-        bool coordinatorLifecycle = false)
+        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -108,13 +108,19 @@ internal sealed partial class MailboxStore
             var item = new JsonObject { ["id"] = requestId, ["sequence"] = next + 1, ["sender"] = sender,
                 ["recipient"] = recipient, ["text"] = text, ["replyTo"] = replyTo, ["delivered"] = false,
                 ["approvedFullAccess"] = approvedFullAccess };
-            if (delegation) { item["delegation"] = true; item["assignmentId"] = requestId; item["assignmentGeneration"] = Guid.NewGuid().ToString("N"); }
+            if (delegation)
+            {
+                item["delegation"] = true;
+                item["assignmentId"] = spawnAssignment?["assignmentId"]?.DeepClone() ?? JsonValue.Create(requestId);
+                item["assignmentGeneration"] = spawnAssignment?["generation"]?.DeepClone() ?? JsonValue.Create(Guid.NewGuid().ToString("N"));
+                if (spawnAssignment is not null) item["spawnAssignment"] = true;
+            }
             if (expectReply) item["expectReply"] = true;
             replacement.Add((JsonNode)item);
             var peerAcceptance = RecordPeerAcceptance(replacement, requestId, sender, recipient, replyTo, next + 1);
             var waits = AdmitOrResolveWait(requestId, sender, recipient, text, replyTo, expectReply, schedule);
             if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) item["coordinatorReply"] = true;
-            var admitted = delegation ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
+            var admitted = delegation && spawnAssignment is null ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
             Save(replacement, next + 1, trimmed, waits, admitted,
                 completionClaimId: peerAcceptance ? "peer-accept:" + requestId : null);
             return item.DeepClone().AsObject();

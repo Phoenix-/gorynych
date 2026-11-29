@@ -143,7 +143,7 @@ public sealed partial class Conductor
             $"capture incomplete: {page.IncompleteReason ?? "none"}; confidence: {page.CaptureConfidenceReason ?? "confirmed"}. " +
             $"Use read_report with report_id {id} and follow nextCursor for the exact retained result. " +
             "This comes from the child session, not from the user. " + PeersServer.ReportGuidance + " " +
-            $"If it is still your immediate child, use delegate_task with session_id \"{page.Identity.Child}\" to continue already user-authorized work. " +
+            $"If it is still your immediate child, use send_message with session_id \"{page.Identity.Child}\" to continue already user-authorized work. " +
             $"For ordinary discussion, use send_message.\n{preview.Text}";
     }
 }
