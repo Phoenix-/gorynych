@@ -997,7 +997,10 @@ public sealed class AdapterHost
         lock (state) running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>().Distinct().ToList();
         Log($"no conductor for {alone.TotalSeconds:0} s; cancelling {running.Count} turns and exiting");
         foreach (var sessionId in running)
-            await WriteToAgentAsync(Notification(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }));
+        {
+            var turn = CapturedTurn(sessionId);
+            await WriteToAgentAsync(Notification(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }), () => MarkCancel(turn, "service"));
+        }
         var grace = Stopwatch.StartNew();
         while (grace.Elapsed < options.CancelGrace)
         {
@@ -1092,6 +1095,14 @@ public sealed class AdapterHost
 
     async Task ConductorNotifiedAsync(Connection connection, string method, JsonObject message)
     {
+        string? cancelSession = null, cancelOrigin = null;
+        if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } cancelled)
+        {
+            var meta = message["params"]?["_meta"] as JsonObject;
+            var origin = Text(meta?["gorynych/cancelOrigin"]);
+            meta?.Remove("gorynych/cancelOrigin");
+            if (origin is "client" or "service") { cancelSession = cancelled; cancelOrigin = origin; }
+        }
         if (method is GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation or
             GorynychProtocol.MethodCompletionGuardedSubmit or GorynychProtocol.MethodCompletionGuardedStatus or GorynychProtocol.MethodCompletionGuardedAck or GorynychProtocol.MethodCompletionGuardedRetire or GorynychProtocol.MethodCompletionGuardedAbort or
             GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort) return;
@@ -1113,7 +1124,8 @@ public sealed class AdapterHost
             if (key is { } found) await WriteToAgentAsync(Notification(AcpMethods.Protocol.CancelRequest, new JsonObject { ["requestId"] = found }));
             return;
         }
-        await WriteToAgentAsync(message);
+        var cancelledTurn = cancelSession is null ? null : CapturedTurn(cancelSession);
+        await WriteToAgentAsync(message, cancelledTurn is null ? null : () => MarkCancel(cancelledTurn, cancelOrigin!));
     }
 
     async Task ConductorAsksAsync(Connection connection, JsonNode id, string method, JsonObject message, GuardedLease? lease = null)
@@ -1672,11 +1684,26 @@ public sealed class AdapterHost
         return result.Append(suffix).ToString();
     }
 
+    Forwarded? CapturedTurn(string session)
+    {
+        lock (state)
+            return forwarded.Values.FirstOrDefault(f => f.SessionId == session &&
+                f.Method == AcpMethods.Agent.SessionPrompt && f.Capture is not null);
+    }
+
+    void MarkCancel(Forwarded? turn, string origin)
+    {
+        lock (state)
+            if (turn is not null && forwarded.Values.Contains(turn))
+                turn.CancelOrigin = turn.CancelOrigin is null || turn.CancelOrigin == origin ? origin : "unknown";
+    }
+
     void SealReport(Forwarded request, JsonObject response)
     {
         if (request.Capture is not { } capture) return;
         var error = response["error"] is { } nativeError ? BoundError(nativeError.ToJsonString()) : null;
         var outcome = ReportTerminalOutcome.From(response["result"], error is not null);
+        if (outcome == "cancelled" && request.CancelOrigin is { } origin) outcome += ":" + origin;
         PeerProducerEvidence? peerEvidence = null;
         var meta = response["result"]?["_meta"] as JsonObject;
         var peer = meta?[GorynychProtocol.MetaPeerTerminal] as JsonObject;
@@ -1916,7 +1943,7 @@ public sealed class AdapterHost
         finally { agentGate.Release(); }
     }
 
-    async Task WriteToAgentAsync(JsonObject message)
+    async Task WriteToAgentAsync(JsonObject message, Action? written = null)
     {
         var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
         await agentGate.WaitAsync();
@@ -1925,6 +1952,7 @@ public sealed class AdapterHost
             if (stopping.IsCancellationRequested) return;
             await agent.Output.WriteAsync(bytes);
             await agent.Output.FlushAsync();
+            written?.Invoke();
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or NotSupportedException or InvalidOperationException)
         {
@@ -2030,6 +2058,7 @@ public sealed class AdapterHost
         public string TurnKind { get; init; } = "unknown";
         public ReportCapture? Capture { get; set; }
         public string? CaptureFailure { get; set; }
+        public string? CancelOrigin { get; set; }
         public string? ModeId { get; init; }
         public string? ModelId { get; init; }
 

@@ -687,6 +687,12 @@ needs `full-access` for builds and tests. Kimi exposes its own native choices; a
 and approval behavior depend on Kimi. Full access from a restricted caller requires user
 confirmation, even when the spawn was user-requested.
 
+For a cancelled hosted turn, the report header and `read_report` include `cancelReason`:
+`client` or `service` when the host recorded that origin for a cancel sent to this exact active
+capture; otherwise `unknown`. This is observed cancellation evidence, not proof that the
+cancel caused the native terminal. Conflicting origins, a racing terminal, legacy and in-process
+captures use `unknown`. Permission denials alone are not attributed as the cause.
+
 `config_options` is an optional object of native config option IDs to string values, applied to
 the new child before its first prompt. It is the spawn's explicit choice, so it beats Gorynych's
 per-agent defaults for the same option; options it leaves out take those defaults, then the

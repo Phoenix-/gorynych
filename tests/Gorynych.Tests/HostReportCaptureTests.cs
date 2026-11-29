@@ -20,6 +20,7 @@ public sealed class HostReportCaptureTests
         public readonly Task<int> Run;
         public readonly ConcurrentQueue<JsonObject> Prompts = new();
         public readonly ConcurrentQueue<JsonObject> Ends = new();
+        public readonly ConcurrentQueue<JsonNode?> Cancels = new();
         public readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> Responses = new();
         public readonly ConcurrentQueue<string> HistoryCalls = new();
         public readonly TaskCompletionSource HistoryRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -28,6 +29,7 @@ public sealed class HostReportCaptureTests
         {
             var wire = new DuplexLink();
             Agent = new JsonRpcConnection(wire.AgentEnd.Input, wire.AgentEnd.Output, "capture-agent");
+            Agent.NotificationHandler = (method, p) => { if (method == AcpMethods.Agent.SessionCancel) Cancels.Enqueue(p?.DeepClone()); return Task.CompletedTask; };
             Agent.RequestHandler = async (req, _) =>
             {
                 if (req.Method == AcpMethods.Agent.Initialize) return new JsonObject { ["protocolVersion"] = 1, ["agentCapabilities"] = new JsonObject() };
@@ -79,6 +81,33 @@ public sealed class HostReportCaptureTests
     }
     static ReportIdentity Identity(string child, string prompt) => new(prompt, child, "parent", ReportCause.User, prompt);
     static Task Until(Func<bool> condition, string why) => LinkHarness.Until(condition, why).WaitAsync(Wait);
+
+    [TestMethod]
+    [DataRow("client", "cancelled", "client")]
+    [DataRow("service", "cancelled", "service")]
+    [DataRow("client", "end_turn", "unknown")]
+    [DataRow("untrusted", "cancelled", "unknown")]
+    public async Task CancelOriginIsRetainedOnlyForCancelledTurn(string origin, string stop, string expected)
+    {
+        var store = new ReportStore(TestDirs.New());
+        var id = store.Reserve(Identity("s", "p")).ReportId;
+        await using var h = new Harness(store); await h.Initialize();
+        var pending = h.Prompt("s", "p", id);
+        await Until(() => h.Responses.ContainsKey("s"), "native prompt");
+        await h.Conductor.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
+        {
+            ["sessionId"] = "s", ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = origin },
+        });
+        await Until(() => !h.Cancels.IsEmpty, "forwarded cancel");
+        Assert.IsNull(h.Cancels.Single()?["_meta"]?["gorynych/cancelOrigin"]);
+        await Task.Delay(100);
+        h.Responses["s"].SetResult(new JsonObject { ["stopReason"] = stop });
+        await pending.WaitAsync(Wait);
+        using (var capture = store.OpenCapture(id)) store.Commit(id, capture);
+        var page = store.Read(id, "parent");
+        Assert.AreEqual(stop == "cancelled" ? "cancelled" : "ended", page.NativeOutcome);
+        Assert.AreEqual(expected, page.CancelReason);
+    }
 
     [TestMethod]
     public async Task LiveCaptureSurvivesReplayEvictionAndCanBeImported()

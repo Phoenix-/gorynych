@@ -55,7 +55,8 @@ public sealed partial class Conductor
             {
                 ["reportId"] = page.ReportId, ["identity"] = ReportIdentityJson(page.Identity),
                 ["text"] = page.Text, ["nextCursor"] = page.NextCursor, ["totalBytes"] = page.TotalBytes,
-                ["hasText"] = page.HasText, ["outcome"] = page.Outcome, ["error"] = page.Error,
+                ["hasText"] = page.HasText, ["outcome"] = page.NativeOutcome, ["error"] = page.Error,
+                ["cancelReason"] = page.NativeOutcome == "cancelled" ? page.CancelReason : null,
                 ["incompleteReason"] = page.IncompleteReason, ["captureConfidenceReason"] = page.CaptureConfidenceReason,
                 ["deliveryStatus"] = page.Status, ["deliveryReason"] = page.DispositionReason, ["delivery"] = ReportDeliveryJson(page.Delivery),
             };
@@ -138,7 +139,8 @@ public sealed partial class Conductor
         var preview = reports.Preview(id, peer);
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " +
             $"Per-turn result; not assignment completion. Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +
-            $"message: {page.Identity.MessageId ?? "unknown"}; native outcome: {page.Outcome}; native error: {page.Error ?? "none"}. " +
+            $"message: {page.Identity.MessageId ?? "unknown"}; native outcome: {page.NativeOutcome}; " +
+            (page.NativeOutcome == "cancelled" ? $"cancelReason: {page.CancelReason}; " : "") + $"native error: {page.Error ?? "none"}. " +
             $"Has text: {preview.HasText}; preview truncated: {preview.Truncated}; " +
             $"capture incomplete: {page.IncompleteReason ?? "none"}; confidence: {page.CaptureConfidenceReason ?? "confirmed"}. " +
             $"Use read_report with report_id {id} and follow nextCursor for the exact retained result. " +

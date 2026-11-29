@@ -22,7 +22,10 @@ internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, 
 internal sealed record ReportReceipt(string ReportId, string Status, bool Created = false);
 internal sealed record ReportPage(string ReportId, ReportIdentity Identity, string Text, string? NextCursor, string Status,
     string? DispositionReason, string Outcome, string? Error, bool HasText, string? IncompleteReason, long TotalBytes,
-    string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null);
+    string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null, string CancelReason = "unknown")
+{
+    internal string NativeOutcome => Outcome;
+}
 internal sealed record ReportInfo(string ReportId, ReportIdentity Identity, string Status, string? DispositionReason, bool ProducerAck,
     string? ProducerEvidence = null, string? ProducerFailure = null, string? ProducerOutcome = null, string? ProducerError = null,
     bool EndJournaled = false, string? Outcome = null, string? Error = null, bool? HasText = null,
@@ -35,6 +38,11 @@ internal sealed record ReportPreview(string Text, bool Truncated, bool HasText, 
 // Shared by supporting hosts and legacy-terminal import. Never replace a known stop with success.
 internal static class ReportTerminalOutcome
 {
+    internal static string? Normalize(string? outcome) => outcome is "cancelled:client" or "cancelled:service" or "cancelled:unknown" ? "cancelled" : outcome;
+    internal static string CancelReason(string? outcome) => outcome switch
+    {
+        "cancelled:client" => "client", "cancelled:service" => "service", _ => "unknown",
+    };
     internal static string From(JsonNode? result, bool failed)
     {
         if (failed) return "failed";
@@ -146,7 +154,7 @@ internal sealed partial class ReportStore
     static ReportInfo Info(JsonObject item) => new((string)item["id"]!, IdentityFrom(item["identity"]),
         (string)item["status"]!, (string?)item["reason"], (bool?)item["producerAck"] == true,
         (string?)item["producerEvidence"], (string?)item["producerFailure"], (string?)item["producerOutcome"], (string?)item["producerError"],
-        (bool?)item["endJournaled"] == true, (string?)item["outcome"], (string?)item["error"], (bool?)item["hasText"],
+        (bool?)item["endJournaled"] == true, ReportTerminalOutcome.Normalize((string?)item["outcome"]), (string?)item["error"], (bool?)item["hasText"],
         (string?)item["incompleteReason"], (string?)item["captureConfidenceReason"], (long?)item["bodyBytes"], DeliveryFrom(item["delivery"], (string?)item["identity"]?["parent"]), PeerEvidenceFrom(item["producerPeerEvidence"]),
         (string?)item["peerMailboxIncarnation"], (bool?)item["peerMailboxAck"] == true, (bool?)item["exactProducerExit"] == true);
     static PeerProducerEvidence? PeerEvidenceFrom(JsonNode? node)
@@ -850,8 +858,8 @@ internal sealed partial class ReportStore
             var end = Math.Min(data.Length, offset + limit);
             while (end < data.Length && (data[end] & 0xC0) == 0x80) end--;
             return new(id, IdentityFrom(item["identity"]), Utf8.GetString(data, offset, end - offset), end < data.Length ? $"{id}:{end}" : null,
-                (string)item["status"]!, (string?)item["reason"], (string)item["outcome"]!, (string?)item["error"], (bool)item["hasText"]!, (string?)item["incompleteReason"], data.Length,
-                (string?)item["captureConfidenceReason"], DeliveryFrom(item["delivery"], (string)item["identity"]!["parent"]!));
+                (string)item["status"]!, (string?)item["reason"], ReportTerminalOutcome.Normalize((string)item["outcome"]!)!, (string?)item["error"], (bool)item["hasText"]!, (string?)item["incompleteReason"], data.Length,
+                (string?)item["captureConfidenceReason"], DeliveryFrom(item["delivery"], (string)item["identity"]!["parent"]!), ReportTerminalOutcome.CancelReason((string?)item["outcome"]));
         }
     }
 }

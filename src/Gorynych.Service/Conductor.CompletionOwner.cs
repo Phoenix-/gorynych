@@ -171,7 +171,7 @@ public sealed partial class Conductor
         try
         {
             // Deliver user cancellation before waiting on the independent completion abort.
-            await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, session);
+            await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, session, "client");
             if (fenced && saved is not null)
             {
                 if (BeforeCompletionPolicyAbortForTests is { } barrier) await barrier();

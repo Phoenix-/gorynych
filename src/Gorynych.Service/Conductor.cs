@@ -3630,14 +3630,23 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { if (pilot.Fenced) EndCompletionMembershipMutation(pilotApplied); }
     }
 
-    internal async Task ForwardNotificationAsync(string method, JsonNode? @params, string sessionId)
+    internal async Task ForwardNotificationAsync(string method, JsonNode? @params, string sessionId, string cancelOrigin = "service")
     {
         if (store.Get(sessionId) is not { } record) return;
         var host = HostOf(record);
         if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
         var feed = Feed(sessionId);
         await feed.ForwardGate.WaitAsync();
-        try { await rpc.SendNotificationAsync(method, @params?.DeepClone()); }
+        try
+        {
+            var forwarded = @params?.DeepClone();
+            if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
+            {
+                if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
+                meta["gorynych/cancelOrigin"] = cancelOrigin;
+            }
+            await rpc.SendNotificationAsync(method, forwarded);
+        }
         finally { feed.ForwardGate.Release(); }
     }
 
