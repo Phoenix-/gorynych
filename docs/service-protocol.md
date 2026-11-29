@@ -679,6 +679,13 @@ inherited or translated from the caller. For example, a DSH coder can request `f
 its default `read-only` permits approved file edits but no builds or tests. The tool schema
 describes the built-in adapters' modes; an unsupported value fails with the available IDs.
 Omitting `mode` uses the service's per-agent `childMode`, if configured, otherwise the agent's own default.
+For a review, use Codex `read-only`, Claude `plan`, or DSH `read-only`. For coding in the
+folder, Codex `auto` or Claude `acceptEdits` permits edits while retaining native approval
+behavior. For reads outside the folder or network work, Codex `auto-review` sends approval
+requests to Codex's automatic reviewer; Claude `auto`, when supported, may still ask. DSH
+needs `full-access` for builds and tests. Kimi exposes its own native choices; availability
+and approval behavior depend on Kimi. Full access from a restricted caller requires user
+confirmation, even when the spawn was user-requested.
 
 `config_options` is an optional object of native config option IDs to string values, applied to
 the new child before its first prompt. It is the spawn's explicit choice, so it beats Gorynych's
