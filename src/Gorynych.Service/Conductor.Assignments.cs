@@ -1,6 +1,4 @@
 using System.Text;
-using System.Security.Cryptography;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
@@ -23,8 +21,8 @@ public sealed partial class Conductor
         if (includeDiagnostic)
         {
             result["diagnostic"] = AssignmentDiagnostic(state, continuation);
-            result["latestReportId"] = VisibleCoordinatorReport((string?)state["latestReportId"], (string?)state["assignmentId"],
-                (string?)state["generation"], (string?)state["parent"], (string?)state["child"]);
+            result["latestReportId"] = reports.LatestAssignmentReport((string)state["assignmentId"]!, (string)state["generation"]!,
+                (string)state["parent"]!, (string)state["child"]!, (string)state["source"]!);
             if (state["coordinatorNotice"] is JsonObject notice)
                 result["outcomeNotification"] = new JsonObject {
                     ["kind"] = notice["kind"]?.DeepClone(),
@@ -183,51 +181,13 @@ public sealed partial class Conductor
             ["generation"] = generation, ["state"] = childState, ["delivery"] = delivery, ["reason"] = reason };
     }
 
-    static readonly UTF8Encoding BackgroundReferenceUtf8 = new(false, true);
-    const int BackgroundReferenceLimit = 8192;
-    sealed record BackgroundSelection(string Host, string Stream, long Revision, string TaskId);
-
-    static string BackgroundReference(string actor, string host, string stream, long revision, string taskId)
-    {
-        var actorHash = Convert.ToHexString(SHA256.HashData(BackgroundReferenceUtf8.GetBytes(actor)));
-        var encoded = new JsonObject { ["actorHash"] = actorHash, ["host"] = host, ["stream"] = stream,
-            ["revision"] = revision, ["taskId"] = taskId }.ToJsonString();
-        return Convert.ToBase64String(BackgroundReferenceUtf8.GetBytes(encoded));
-    }
-
-    static BackgroundSelection ParseBackgroundReference(string actor, string token)
-    {
-        try
-        {
-            if (token.Length is < 1 or > BackgroundReferenceLimit) throw new FormatException();
-            var value = JsonNode.Parse(BackgroundReferenceUtf8.GetString(Convert.FromBase64String(token))) as JsonObject ?? throw new FormatException();
-            if (value.Count != 5 || value["host"] is not JsonValue h || !h.TryGetValue<string>(out var host) ||
-                string.IsNullOrWhiteSpace(host) || host.Length > 256 || value["stream"] is not JsonValue s || !s.TryGetValue<string>(out var stream) ||
-                !Guid.TryParseExact(stream, "N", out _) || value["revision"] is not JsonValue v || !v.TryGetValue<long>(out var revision) || revision < 1 ||
-                value["taskId"] is not JsonValue t || !t.TryGetValue<string>(out var task) || string.IsNullOrWhiteSpace(task) || task.Length > 256 ||
-                token != BackgroundReference(actor, host, stream, revision, task)) throw new FormatException();
-            return new BackgroundSelection(host, stream, revision, task);
-        }
-        catch (Exception e) when (e is FormatException or JsonException or DecoderFallbackException or EncoderFallbackException or InvalidOperationException)
-        { throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid background reference"); }
-    }
-
-    internal JsonObject ListBackgroundTasks(JsonRpcRequest request)
-    {
-        var actor = MailboxPeer(request); AssignmentParams(request);
-        var evidence = CurrentBackgroundEvidence(actor);
-        return new JsonObject { ["state"] = evidence is null ? "unknown" : "available",
-            ["items"] = new JsonArray((evidence?.Items ?? []).Select(id => (JsonNode)new JsonObject { ["nativeType"] = "_claude_task", ["taskId"] = id,
-                ["reference"] = BackgroundReference(actor, evidence!.HostId, evidence.Stream, evidence.Revision, id) }).ToArray()) };
-    }
-
     internal Action? ContinuationAfterLookupForTests { get; set; }
 
     internal JsonObject UpdateContinuation(JsonRpcRequest request)
     {
         if (Draining) throw Restarting();
         var actor = MailboxPeer(request);
-        var args = AssignmentParams(request, "source", "assignmentId", "generation", "expectedRevision", "operationId", "action", "messageId", "targetSource", "targetAssignmentId", "targetGeneration", "backgroundRef");
+        var args = AssignmentParams(request, "source", "assignmentId", "generation", "expectedRevision", "operationId", "action", "messageId", "targetSource", "targetAssignmentId", "targetGeneration");
         var (source, id) = AssignmentIdentity(args);
         var generation = RequiredMailboxText(args, "generation"); var operation = RequiredMailboxText(args, "operationId");
         var action = RequiredMailboxText(args, "action");
@@ -237,21 +197,14 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid continuation operation");
         var hasMessage = args.ContainsKey("messageId");
         var hasChild = args.ContainsKey("targetSource") || args.ContainsKey("targetAssignmentId") || args.ContainsKey("targetGeneration");
-        var hasBackground = args.ContainsKey("backgroundRef");
-        if (action == "withdraw" && (hasMessage || hasChild || hasBackground) ||
-            action == "register" && (Convert.ToInt32(hasMessage) + Convert.ToInt32(hasChild) + Convert.ToInt32(hasBackground) != 1))
+        if (action == "withdraw" && (hasMessage || hasChild) ||
+            action == "register" && (Convert.ToInt32(hasMessage) + Convert.ToInt32(hasChild) != 1))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Register requires one target; withdraw accepts none");
-        string? message = null, childSource = null, childId = null, childGeneration = null, backgroundRef = null;
-        BackgroundSelection? selected = null;
+        string? message = null, childSource = null, childId = null, childGeneration = null;
         if (action == "register" && hasMessage)
         {
             message = RequiredMailboxText(args, "messageId");
             if (message.Length > 256) throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid message ID");
-        }
-        else if (action == "register" && hasBackground)
-        {
-            backgroundRef = RequiredMailboxText(args, "backgroundRef");
-            selected = ParseBackgroundReference(actor, backgroundRef);
         }
         else if (action == "register")
         {
@@ -270,15 +223,6 @@ public sealed partial class Conductor
                 target = mailbox.ContinuationWait(message, actor) ?? new JsonObject { ["messageId"] = message };
                 target["kind"] = "reply_wait"; target["confirmed"] = target["sequence"] is not null;
                 target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-            }
-            else if (selected is not null)
-            {
-                var evidence = CurrentBackgroundEvidence(actor);
-                var matches = evidence is not null && evidence.HostId == selected.Host && evidence.Stream == selected.Stream &&
-                    evidence.Revision == selected.Revision && evidence.Items.Contains(selected.TaskId, StringComparer.Ordinal);
-                target = new JsonObject { ["kind"] = "background_task", ["nativeType"] = "_claude_task", ["taskId"] = selected.TaskId,
-                    ["hostId"] = matches ? evidence!.HostId : null, ["stream"] = matches ? evidence!.Stream : null,
-                    ["revision"] = matches ? evidence!.Revision : null, ["selector"] = backgroundRef, ["confirmed"] = matches };
             }
             else if (childId is not null)
             {
@@ -396,11 +340,23 @@ public sealed partial class Conductor
         var args = AssignmentParams(request, "source", "assignmentId", "expectedRevision", "operationId", "outcome", "summary", "reportId", "generation");
         var (source, id) = AssignmentIdentity(args);
         var operation = RequiredMailboxText(args, "operationId"); var outcome = RequiredMailboxText(args, "outcome");
-        var generation = RequiredMailboxText(args, "generation");
+        var itemForRevision = AssignmentFor(source, id, actor) ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Assignment unavailable or not accessible");
+        var generation = args.ContainsKey("generation") ? RequiredMailboxText(args, "generation") :
+            source == "spawn" ? store.SpawnOperationGeneration((string)itemForRevision["child"]!, id, actor, operation) ?? (string)itemForRevision["generation"]! :
+            (string)itemForRevision["generation"]!;
         if (!Guid.TryParseExact(generation, "N", out _)) throw new JsonRpcException(JsonRpcException.InvalidParams, "generation must be the exact assignment generation");
         if (operation.Length > 256 || outcome is not ("completed" or "blocked" or "failed" or "open" or "cancelled"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid assignment operation");
-        if (args["expectedRevision"] is not JsonValue rev || !(rev.TryGetValue<long>(out var revision) ||
+
+        long revision;
+        if (!args.ContainsKey("expectedRevision"))
+        {
+            var prior = source == "spawn"
+                ? store.SpawnOperationRevision((string)itemForRevision["child"]!, id, actor, operation)
+                : mailbox.AssignmentOperationRevision(id, actor, operation);
+            revision = prior ?? (long)itemForRevision["revision"]!;
+        }
+        else if (args["expectedRevision"] is not JsonValue rev || !(rev.TryGetValue<long>(out revision) ||
             rev.TryGetValue<int>(out var small) && (revision = small) >= 0) || revision < 1)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "expectedRevision must be a positive integer");
         var summary = "";
@@ -423,7 +379,7 @@ public sealed partial class Conductor
                 if (source == "delegation") Track(Task.Run(() => QueueMailbox(parent)));
                 return PublicAssignment(retry);
             }
-            JsonObject Commit() => source == "spawn" ? store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation)
+            JsonObject Commit() => source == "spawn" ? store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation, outcome == "cancelled" ? mailbox.LastSequence : null)
                 : mailbox.TransitionAssignment(id, actor, revision, operation, outcome, summary, reportId, generation);
             var result = reportId is null ? Commit() : reports.WithAssignmentReport(reportId, actor, parent, child, id,
                 generation, source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation, Commit);

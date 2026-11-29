@@ -1,111 +1,31 @@
 # Inter-session messages
 
-New managed sessions use `send_message {session_id,text}` to start an exchange and
-`reply_message {message_id,text}` to reply. Reviews, clarifications and notifications share
-this interface. There is no separate opinion tool, mandatory acknowledgement or internal
-waiting tool. `list_agents`, spawn, archive and restore remain available.
+Managed sessions use `send_message {session_id,text}` and `reply_message {message_id,text}`.
+Both return after durable acceptance, not delivery or a response. `ask_agent` remains available
+for synchronous opinions. Messages wait for an occupied recipient and wake it when idle.
 
-`delegate_task {session_id,text}` continues an existing user-authorized assignment with an
-immediate child. The service authenticates the caller and checks the stored parent link before
-opening or delivering to the recipient. Other relationships use `send_message`. The child gets
-a service-generated delegation envelope and remains bound by user restrictions and existing
-approval and mode checks. Each accepted call returns `messageId`, `assignmentId`, and `status`;
-the first two currently have the same opaque value. Spawn returns `assignment_id` as well;
-its first prompt and journal identify the same assignment. An assignment ID is not itself
-completion, a wait, or permission to exceed the user's assignment. Each new explicit
-delegation has its own ID; calls cannot attach to an existing assignment.
-
-New delegation and spawn admissions retain bounded assignment records independently of
-ordinary message history. Pending and uncertain deliveries and open assignments are pinned;
-terminal resolved records can be evicted. Retry identity lasts while the message or assignment
-record is retained, and cross-kind reuse is rejected. No historical assignments are inferred.
+A message to the sender's stored immediate child continues its spawn assignment. A message admitted concurrently with a parent cancellation may fall on either side of the recorded mailbox sequence boundary. The service
+uses a trusted parent envelope and links the turn to that assignment; a terminal assignment
+reopens with a new generation. An old child without a retained assignment gets a parent envelope
+without an assignment link. Other messages are ordinary peer messages. Restrictions, mode and
+approval checks continue to apply. The old `_gorynych/delegate_task` service method is retained
+for existing clients; managed sessions no longer discover a separate `delegate_task` tool.
 
 ## Explicit assignment outcomes
 
-`list_assignments {cursor?,limit?}` lists records where the calling session is parent or child;
-`read_assignment {source,assignment_id}` reads one. Source is required and is `spawn` or
-`delegation`: the same ID may occur in both stores, and a call never falls back to the other.
-The listing uses an opaque participant-scoped keyset cursor, a default limit of 50 and maximum
-100. Inserts before the cursor are not included in later pages; eviction does not invalidate it.
+Participants use `list_assignments`, `read_assignment` and `update_assignment`. The latter two
+accept `session_id` of the child or `assignment_id` (`assignmentId` is an alias); `status` is an
+alias for `outcome`. An ambiguous identity requires `source` or an exact ID. Generation,
+expected revision and operation ID are optional; provide an operation ID and original revision
+for a repeatable explicit retry. A child records `completed`, `blocked`, `failed` or `open`; a
+parent may record `completed` or `cancelled`. Outcomes other than `open` require a summary.
+A turn or report alone does not complete an assignment. The latest published report matching
+its exact identity is exposed as `latestReportId`, independently of an outcome.
 
-`update_assignment {source,assignment_id,generation,expected_revision,operation_id,outcome,summary?,report_id?}`
-records an explicit outcome. The child may use `completed`, `blocked`, `failed`, or `open`
-(to clear a blocker); the parent may use `cancelled`. A bounded summary is required except
-for `open`. Reuse the same operation ID and arguments for a retry. Each record retains the
-latest 64 receipts; an evicted retry with an old revision is rejected. A completion can reference
-a published retained report for exactly this source, assignment and participants. The summary
-is sufficient without a report, and later report eviction does not undo the outcome.
-Pass the exact service-generated `generation` returned by list or read: if an expired ID is
-later reused, an old generation cannot mutate the new assignment or attach its old report.
-Reports without matching generation, including historical reports, cannot be attached. A turn
-ending or a report arriving does not complete an assignment. Cancellation before the durable
-handoff claim suppresses that start; cancellation after claim never sends `session/cancel` and
-does not erase delivery uncertainty.
-
-Only authenticated session participants can use these methods. Parent cancellation is available;
-there is currently no separate trusted user-control cancellation path. Absence of a peer token,
-client-supplied role fields, or client identity strings do not grant that authority.
-
-Send and reply return `{"messageId":"...","status":"accepted"}` after durable service
-acceptance, without waiting for recipient work. Opening an unloaded recipient and required
-full-access consent precede acceptance, so these steps can still take time or fail. After
-acceptance, cancelling the sending call does not withdraw its message. A lost response is
-uncertain; the shim retries with the same transport-generated request ID.
-
-## Explicit reply expectations
-
-Managed peers can use `request_reply {session_id,text}` when they explicitly need a
-correlated response. Acceptance atomically records the ordinary message and a wait keyed
-by its `messageId`; it does not wait for delivery or a response. The recipient replies with
-`reply_message` and the first accepted reply atomically resolves an open wait. If already
-cancelled, the wait stays cancelled while retaining the first reply identity for retries. `list_reply_waits
-{cursor?,limit?}` pages metadata for either participant; `cancel_reply_wait {message_id}`
-lets only the waiter cancel an open expectation. Cancellation does not retract the message
-or prevent later ordinary replies. The states `waiting`, `replied` and `cancelled` describe
-the expectation, separately from request and reply delivery disposition. An uncertain
-handoff is not replayed merely because a wait remains open.
-
-The mailbox retains at most 1000 wait records independently of its message history.
-Open waits are never evicted; admission fails when all slots are open. Oldest terminal
-waits are evicted first. While retained, the wait preserves retry fingerprints and reply
-correlation even if message bodies expire. A retry after its wait has expired is rejected
-if the original message is still retained; it does not recreate the expectation. Existing mailbox stores load without implicit
-waits. These tools neither grant authority nor change mode or approval checks. Outside
-agents cannot create or inspect waits; no scheduling or task-completion inference is implied.
-
-## Targeted reply reminders
-
-Automatic reminders are disabled unless the service data directory contains a valid
-`reply-reminders.json` identifying one existing UI group with `projectKey` and `groupId`.
-Optional integer `delaySeconds`, `overdueSeconds` and `sweepSeconds` default to 120,
-600 and 30. The accepted ranges are 1–86400, 1–604800 and 1–3600 respectively.
-The file is read at service startup; changing or removing it takes effect after a service
-restart. Invalid or missing configuration and a missing group are shown in service status.
-Only newly admitted waits whose two participants belong to the group receive a schedule;
-older waits stay passive. Group membership is checked again before a delivery claim.
-
-The review deadline starts at confirmed original delivery; overdue is measured from
-admission. At most one reminder and one escalation notice are claimed per wait. Their
-stable service message IDs and native delivery dispositions are retained with the wait.
-A reply or cancellation before claim suppresses delivery; an already claimed turn can
-finish. A started claim without a confirmed result is uncertain and is never replayed.
-Overdue metadata remains visible to the two wait participants even when no notice can be
-delivered, and a direct reciprocal open wait is escalated at review without alternating reminders.
-
-Automatic delivery only uses a current already-open route, positive idle evidence from a
-completed native response and live activity observed on that route, a known-empty complete
-native background change stream confirmed by the current adapter via its opaque
-`gorynych/backgroundCompleteStream` ID, no known nonempty partial background snapshot,
-and a known recipient permission mode. Unknown
-or stale activity, busy turns, pending approvals, read-only, archive,
-maintenance and the existing full-access boundary defer delivery. While a claimed reminder
-turn is running, target mode/config changes wait for its native response. If the target is
-in full access, the source must have confirmed current-route evidence of full access and its
-mode/config changes also wait to preserve the authority check;
-ordinary mailbox acceptance and session cancellation remain available. Waits on older hosts
-without the stream marker, or adapters exposing only partial background observations, remain
-visible but are not auto-woken by this policy. A reminder is a service notice, not a user instruction, and the recipient
-replies to the original message ID. Ordinary mailbox messages and reports are unchanged.
+The managed completion, continuation, background-list and reply-wait tools have been removed.
+Legacy ACP endpoints and internal state for completion, continuations and reply waits remain
+pending separate review; session activity reporting remains. See
+[delegation and assignment lifecycle](delegation-and-task-lifecycle.md).
 
 ## Delivery and authority
 
@@ -115,9 +35,7 @@ they never cancel a tool or turn. Idle recipients are opened and started automat
 Replies are new correlated messages and wake their original sender in the same way.
 The message names its sender and ID, and a reply also names the original ID.
 
-Fresh child reports direct the parent to `delegate_task` for further already authorized work
-with that immediate child and to `send_message` for ordinary discussion. A child contacting its
-parent continues to use `send_message`.
+Fresh child reports direct the parent to `send_message` for further authorized work or discussion.
 
 A peer message is not from the user and grants no new authority. Existing user constraints
 and narrower message restrictions apply. A review request permits read-only investigation,
@@ -181,7 +99,7 @@ ACP remains v1. Peer methods `_gorynych/send_message {sessionId,text,_meta}` and
 `gorynych/messageRequestId` in `_meta`. Prompt updates use `gorynych/mailboxMessage`.
 Outside tools retain `_gorynych/mcp_message`, with private `gorynych/outsideMailbox` and
 write request IDs in its outer `_meta`. New custom data stays in ACP extension points.
-`_gorynych/delegate_task` uses the same input and transport request ID as send; the service
+`_gorynych/delegate_task` is a legacy service method that retains its per-call delegation record. It uses the same input and transport request ID as send; the service
 adds `gorynych/assignmentId` to its prompt metadata. Existing mailbox delivery claims and
 uncertain handoff behavior also apply to delegation.
 
@@ -219,3 +137,5 @@ legacy route; reliable delivery receipts and the new bounded preview envelope ar
 
 
 Peer-turn replies are enabled by default for negotiated hosted Codex and headless Claude turns. Successful direct messages receive a bounded result unless the exact reply was explicitly accepted; empty turns and automatic answers do not generate another answer. Use `--no-peer-turn-replies` to disable new captures. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
+
+A parent-to-own-child message is a delegation whose result reaches the parent through one ordinary child report; an explicit reply may also be sent, while peer-turn settlement applies to non-parent peers.

@@ -4,6 +4,11 @@ The production conductor and configured adapter hosts use these internal primiti
 trusted service/host state and authenticate a session before `Read`, `List` or `Preview`.
 `Recoverable` is a trusted service-side inventory, not a peer API.
 
+Assignment reads expose the most recently reserved published, non-legacy report with the exact
+assignment ID, generation, parent and child, including direct user turns linked to an open
+spawn assignment. A reserved but unpublished report is not returned. This projection does not
+complete an assignment or require producer acknowledgement.
+
 `Reserve` durably records a turn identity and allocates a report ID. An identical retained
 turn key and identity return the same ID; a conflict fails. Identity includes child, intended
 parent, typed cause, prompt ID and optional assignment/message IDs. The producer must retain

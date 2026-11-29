@@ -72,7 +72,7 @@ internal sealed partial class MailboxStore
     // cannot be reused with different contents, including a different sender or recipient.
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
-        bool coordinatorLifecycle = false)
+        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -108,13 +108,24 @@ internal sealed partial class MailboxStore
             var item = new JsonObject { ["id"] = requestId, ["sequence"] = next + 1, ["sender"] = sender,
                 ["recipient"] = recipient, ["text"] = text, ["replyTo"] = replyTo, ["delivered"] = false,
                 ["approvedFullAccess"] = approvedFullAccess };
-            if (delegation) { item["delegation"] = true; item["assignmentId"] = requestId; item["assignmentGeneration"] = Guid.NewGuid().ToString("N"); }
+            if (delegation)
+            {
+                item["delegation"] = true;
+                item["assignmentId"] = spawnAssignment?["assignmentId"]?.DeepClone() ?? JsonValue.Create(requestId);
+                item["assignmentGeneration"] = spawnAssignment?["generation"]?.DeepClone() ?? JsonValue.Create(Guid.NewGuid().ToString("N"));
+                if (spawnAssignment is not null)
+                {
+                    item["spawnAssignment"] = true;
+                    if (spawnAssignment["previousGeneration"] is not null) item["previousAssignmentGeneration"] = spawnAssignment["previousGeneration"]!.DeepClone();
+                }
+            }
+            if (parentMessage) item["parentMessage"] = true;
             if (expectReply) item["expectReply"] = true;
             replacement.Add((JsonNode)item);
             var peerAcceptance = RecordPeerAcceptance(replacement, requestId, sender, recipient, replyTo, next + 1);
             var waits = AdmitOrResolveWait(requestId, sender, recipient, text, replyTo, expectReply, schedule);
             if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) item["coordinatorReply"] = true;
-            var admitted = delegation ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
+            var admitted = delegation && spawnAssignment is null ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
             Save(replacement, next + 1, trimmed, waits, admitted,
                 completionClaimId: peerAcceptance ? "peer-accept:" + requestId : null);
             return item.DeepClone().AsObject();
@@ -195,6 +206,8 @@ internal sealed partial class MailboxStore
         lock (gate) return entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id)?.DeepClone().AsObject();
     }
 
+    internal long LastSequence { get { lock (gate) return next; } }
+
     internal long TrimmedThrough { get { lock (gate) return trimmedThrough; } }
 
     // Advancing a cursor acknowledges the caller's previous page. Merely generating or
@@ -248,7 +261,7 @@ internal sealed partial class MailboxStore
     internal void MarkDelivered(string id, string recipient)
         => SetFlag(id, recipient, "delivered");
 
-    internal bool MarkFailed(string id, string recipient, string reason, string? notify = null, bool uncertain = false, long? expectedSequence = null)
+    internal bool MarkFailed(string id, string recipient, string reason, string? notify = null, bool uncertain = false, long? expectedSequence = null, bool cancelled = false)
     {
         if (reason.Length > MaxTextLength - 1500) reason = reason[..(MaxTextLength - 1500)] + "...";
         lock (gate)
@@ -260,6 +273,7 @@ internal sealed partial class MailboxStore
             // A cancellation that suppressed this queued input won the admission race.
             if ((string?)assignments[id]?["delivery"] == "suppressed") return false;
             item["error"] = reason;
+            if (cancelled) item["cancelled"] = true;
             item["delivered"] = true;
             var sequence = next;
             var trimmed = trimmedThrough;

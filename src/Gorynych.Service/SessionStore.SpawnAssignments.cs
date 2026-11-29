@@ -57,6 +57,84 @@ public sealed partial class SessionStore
         Changed?.Invoke(Clone(current), Clone(candidate));
     }
 
+    static string NextSpawnGeneration(string id, string generation) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("spawn-continuation:" + id + ":" + generation)))[..32].ToLowerInvariant();
+
+    static void PreserveSpawnOperations(JsonObject state)
+    {
+        if (state["operations"] is not JsonObject operations) return;
+        foreach (var operation in operations.Select(x => x.Value).OfType<JsonObject>())
+            if (operation["generation"] is null)
+                operation["generation"] = operation["result"]?["generation"]?.DeepClone() ?? state["generation"]?.DeepClone();
+    }
+
+    internal JsonObject ContinueSpawnAssignment(string child, string parent) => ChangeSpawn(child, (record, state) =>
+    {
+        if (record.Deleted || record.ParentSessionId != parent || (string?)state["parent"] != parent || (string?)state["child"] != child)
+            throw new InvalidOperationException("The child assignment is unavailable");
+        if ((string?)state["status"] is not ("completed" or "cancelled" or "failed")) return (false, SpawnView(state));
+        PreserveSpawnOperations(state);
+        state["generation"] = NextSpawnGeneration((string)state["assignmentId"]!, (string)state["generation"]!);
+        state["status"] = "open"; state["revision"] = 1L;
+        state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
+        return (true, SpawnView(state));
+    });
+
+    // The durable mailbox write happens before publishing a reopened generation.
+    internal JsonObject AcceptSpawnContinuation(string child, string parent, Func<JsonObject, JsonObject> accept) => ChangeSpawn(child, (record, state) =>
+    {
+        if (record.Deleted || record.ParentSessionId != parent || (string?)state["parent"] != parent || (string?)state["child"] != child)
+            throw new InvalidOperationException("The child assignment is unavailable");
+        var terminal = (string?)state["status"] is "completed" or "cancelled" or "failed";
+        var previousGeneration = (string)state["generation"]!;
+        if (terminal)
+        {
+            PreserveSpawnOperations(state);
+            state["generation"] = NextSpawnGeneration((string)state["assignmentId"]!, previousGeneration); state["status"] = "open";
+            state["revision"] = 1L;
+            state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
+        }
+        var reference = SpawnView(state);
+        if (terminal) reference["previousGeneration"] = previousGeneration;
+        var accepted = accept(reference);
+        if (terminal)
+        {
+            if ((string?)accepted["previousAssignmentGeneration"] != previousGeneration ||
+                accepted["assignmentGeneration"] is not JsonValue acceptedGeneration || !acceptedGeneration.TryGetValue<string>(out var generation))
+                throw new InvalidOperationException("The accepted message refers to a different assignment generation");
+            state["generation"] = generation;
+        }
+        return (terminal, accepted);
+    });
+
+    // Resolve the assignment at dispatch; the queue sequence also survives generation changes.
+    internal JsonObject? PrepareSpawnContinuation(string child, string parent, string id, long sequence) => ChangeSpawn<JsonObject?>(child, (record, state) =>
+    {
+        if (record.Deleted || record.ParentSessionId != parent || (string?)state["assignmentId"] != id)
+            throw new InvalidOperationException("The child assignment is unavailable");
+        if (sequence <= ((long?)state["cancelledAtSequence"] ?? 0)) return (false, null);
+        if ((string?)state["status"] is not ("completed" or "cancelled" or "failed")) return (false, SpawnView(state));
+        PreserveSpawnOperations(state);
+        state["generation"] = NextSpawnGeneration(id, (string)state["generation"]!);
+        state["status"] = "open"; state["revision"] = 1L;
+        state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
+        return (true, SpawnView(state));
+    });
+
+    // Serialize the mailbox claim with assignment outcomes.
+    internal bool ClaimSpawnContinuation(string child, string parent, string id, string generation, Func<bool> claim, long? sequence = null)
+    {
+        lock (writeGate) lock (gate)
+        {
+            if (!records.TryGetValue(child, out var record) || record.Deleted || record.ParentSessionId != parent ||
+                record.SpawnAssignment is not JsonObject state || (string?)state["assignmentId"] != id ||
+                (sequence is not null && sequence <= ((long?)state["cancelledAtSequence"] ?? 0)) ||
+                (sequence is null && (string?)state["cancelledGeneration"] == generation)) return false;
+            if ((string?)state["generation"] != generation || (string?)state["status"] is not ("open" or "blocked")) return false;
+            return claim();
+        }
+    }
+
     internal bool ClaimSpawnAssignment(string child, string id, string promptId, string? reportId = null) => ChangeSpawn(child, (candidate, state) =>
     {
         if ((string?)state["assignmentId"] != id) throw new InvalidOperationException("Spawn assignment identity mismatch");
@@ -104,7 +182,7 @@ public sealed partial class SessionStore
     }
 
     internal JsonObject TransitionSpawnAssignment(string child, string id, string actor, long expectedRevision,
-        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null)
+        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null, long? cancelledAtSequence = null)
     {
         if (string.IsNullOrWhiteSpace(operationId) || operationId.Length > 256 || summary.Length > 4096)
             throw new ArgumentException("Invalid operation ID or summary");
@@ -115,7 +193,7 @@ public sealed partial class SessionStore
         var fingerprint = Convert.ToHexString(SHA256.HashData(new UTF8Encoding(false, true).GetBytes(summary)));
         return ChangeSpawn(child, (_, state) =>
         {
-            if ((string?)state["assignmentId"] != id || (outcome == "cancelled" ? (string?)state["parent"] != actor : (string?)state["child"] != actor))
+            if ((string?)state["assignmentId"] != id || (outcome == "cancelled" ? (string?)state["parent"] != actor : outcome == "completed" ? (string?)state["parent"] != actor && (string?)state["child"] != actor : (string?)state["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if (generation is null || (string?)state["generation"] != generation)
                 throw new InvalidOperationException("Assignment generation conflict");
@@ -132,6 +210,11 @@ public sealed partial class SessionStore
             var status = (string?)state["status"];
             if (status is "completed" or "cancelled" or "failed") throw new InvalidOperationException("Assignment is already terminal");
             if (outcome == "open" && status != "blocked") throw new InvalidOperationException("Only a blocked assignment can be reopened");
+            if (outcome == "cancelled")
+            {
+                state["cancelledGeneration"] = generation;
+                if (cancelledAtSequence is not null) state["cancelledAtSequence"] = cancelledAtSequence;
+            }
             state["status"] = outcome; state["summary"] = summary; state["revision"] = expectedRevision + 1;
             if (outcome is "completed" or "failed" or "cancelled") state.Remove("continuation");
             if (outcomeReportId is not null) state["outcomeReportId"] = outcomeReportId;
@@ -139,7 +222,7 @@ public sealed partial class SessionStore
             var result = SpawnView(state);
             while (ops.Count >= SpawnOperationCapacity)
                 ops.Remove(ops.OrderBy(p => (long)p.Value!["expectedRevision"]!).ThenBy(p => p.Key, StringComparer.Ordinal).First().Key);
-            ops[operationId] = new JsonObject { ["actor"] = actor, ["outcome"] = outcome, ["summaryFingerprint"] = fingerprint,
+            ops[operationId] = new JsonObject { ["actor"] = actor, ["generation"] = generation, ["outcome"] = outcome, ["summaryFingerprint"] = fingerprint,
                 ["outcomeReportId"] = outcomeReportId, ["expectedRevision"] = expectedRevision, ["result"] = result.DeepClone() };
             return (true, result);
         });
@@ -180,6 +263,22 @@ public sealed partial class SessionStore
             .Select(a => SpawnView(a!)).ToArray();
     }
 
+    internal string? SpawnOperationGeneration(string child, string id, string actor, string operationId)
+    {
+        lock (gate)
+            return records.TryGetValue(child, out var record) && record.SpawnAssignment is JsonObject item &&
+                (string?)item["assignmentId"] == id && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
+                ? (string?)item["operations"]?[operationId]?["generation"] ?? (string?)item["operations"]?[operationId]?["result"]?["generation"] : null;
+    }
+
+    internal long? SpawnOperationRevision(string child, string id, string actor, string operationId)
+    {
+        lock (gate)
+            return records.TryGetValue(child, out var record) && record.SpawnAssignment is JsonObject item &&
+                (string?)item["assignmentId"] == id && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
+                ? (long?)item["operations"]?[operationId]?["expectedRevision"] : null;
+    }
+
     internal JsonObject? RetrySpawnTransition(string child, string id, string actor, long revision,
         string operationId, string outcome, string summary, string? reportId, string generation)
     {
@@ -187,7 +286,7 @@ public sealed partial class SessionStore
         {
             if (!records.TryGetValue(child, out var record) || record.SpawnAssignment is not JsonObject state ||
                 (string?)state["assignmentId"] != id ||
-                (outcome == "cancelled" ? (string?)state["parent"] != actor : (string?)state["child"] != actor))
+                (outcome == "cancelled" ? (string?)state["parent"] != actor : outcome == "completed" ? (string?)state["parent"] != actor && (string?)state["child"] != actor : (string?)state["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if ((string?)state["generation"] != generation) throw new InvalidOperationException("Assignment generation conflict");
             if (state["operations"]?[operationId] is not JsonObject prior) return null;

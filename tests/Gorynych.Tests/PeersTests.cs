@@ -160,7 +160,7 @@ public sealed class PeersTests
     [TestMethod]
     public void ReportInstructions_ContinueTheUsersTask_WithoutGrantingNewAuthority()
     {
-        StringAssert.Contains(PeersServer.SystemPrompt, "Use delegate_task to continue already user-authorized work with your immediate child");
+        StringAssert.Contains(PeersServer.SystemPrompt, "Use send_message to continue already user-authorized work with your immediate child");
         foreach (var prompt in new[] { PeersServer.SystemPrompt, Gorynych.Adapters.Claude.ChannelHost.LiveSystemPrompt })
         {
             StringAssert.Contains(prompt, "No reply to the child is required.");
@@ -178,7 +178,7 @@ public sealed class PeersTests
         string Description(string tool) => (string)tools[tool]["description"]!;
 
         StringAssert.Contains(Description("send_message"), "durable acceptance");
-        StringAssert.Contains(Description("send_message"), "Use delegate_task to continue already user-authorized work with your immediate child");
+        StringAssert.Contains(Description("send_message"), "Use send_message to continue already user-authorized work with your immediate child");
         StringAssert.Contains(Description("send_message"), "Use reply_message to reply to a received message_id.");
         StringAssert.Contains(Description("send_message"),
             "If the recipient has full access and you do not, the user approves first.");
@@ -189,7 +189,7 @@ public sealed class PeersTests
         StringAssert.Contains(Description("spawn_session"), "The user approves each spawn first, unless they asked for it themselves in this turn (initiation user_asked)");
         StringAssert.Contains(Description("spawn_session"), "config_options holds the native model-related values the child actually runs with");
         StringAssert.Contains(Description("spawn_session"), "assignment_id");
-        StringAssert.Contains(Description("spawn_session"), "Use delegate_task for further already user-authorized work with this child");
+        StringAssert.Contains(Description("spawn_session"), "Use send_message for further already user-authorized work with this child");
         var configOptions = tools["spawn_session"]["inputSchema"]!["properties"]!["config_options"]!;
         Assert.AreEqual("object", (string?)configOptions["type"]);
         Assert.AreEqual("string", (string?)configOptions["additionalProperties"]!["type"]);
@@ -253,9 +253,9 @@ public sealed class PeersTests
             mcp.Start();
             var init = await mcp.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = "2025-06-18", ["capabilities"] = new JsonObject() });
             Assert.IsNotNull(init!["capabilities"]!["tools"]);
-            StringAssert.Contains((string?)init["instructions"], "Use delegate_task to continue already user-authorized work with your immediate child");
+            StringAssert.Contains((string?)init["instructions"], "Use send_message to continue already user-authorized work with your immediate child");
             var tools = await mcp.SendRequestAsync("tools/list", new JsonObject());
-            CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "delegate_task", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "request_reply", "list_reply_waits", "cancel_reply_wait", "observe_completion_group", "recover_completion_reminder", "request_completion_reminder", "list_completion_notices", "ack_completion_notice", "list_assignments", "read_assignment", "update_assignment", "update_continuation", "list_background_tasks" },
+            CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "list_assignments", "read_assignment", "update_assignment" },
                 tools!["tools"]!.AsArray().Select(t => (string)t!["name"]!).ToArray());
 
             StringAssert.Contains((string?)init["instructions"], "list_assignments");
@@ -266,61 +266,24 @@ public sealed class PeersTests
             var assignmentPage = JsonNode.Parse((string)assignmentList!["content"]![0]!["text"]!)!;
             Assert.AreEqual("mcp-assignment", (string?)assignmentPage["items"]![0]!["assignmentId"]);
             var assignmentRead = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "read_assignment", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment" } });
+            { ["session_id"] = "answering" } });
             var assignmentBody = JsonNode.Parse((string)assignmentRead!["content"]![0]!["text"]!)!;
             Assert.AreEqual("open", (string?)assignmentBody["status"]);
-            var assignmentGeneration = (string)assignmentBody["generation"]!;
-            conductor.ReplyMailbox.Accept("mcp-child-task", "answering", "asking", "work", delegation: true);
-            conductor.ReplyMailbox.Accept("mcp-child-wait", "asking", "answering", "question", expectReply: true);
-            var childGeneration = (string)conductor.ReplyMailbox.FindAssignment("mcp-child-task", "asking")!["generation"]!;
-            var continuation = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_continuation", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-child-task", ["generation"] = childGeneration, ["expected_revision"] = 1,
-                ["operation_id"] = "register", ["action"] = "register", ["message_id"] = "mcp-child-wait" } });
-            Assert.AreEqual("waiting", (string?)JsonNode.Parse((string)continuation!["content"]![0]!["text"]!)!["continuation"]!["state"]);
-            var withdrawal = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_continuation", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-child-task", ["generation"] = childGeneration, ["expected_revision"] = 2,
-                ["operation_id"] = "withdraw", ["action"] = "withdraw" } });
-            Assert.IsNull(JsonNode.Parse((string)withdrawal!["content"]![0]!["text"]!)!["continuation"]);
-            var childWait = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_continuation", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-child-task", ["generation"] = childGeneration, ["expected_revision"] = 3,
-                ["operation_id"] = "child-register", ["action"] = "register", ["target_source"] = "delegation", ["target_assignment_id"] = "mcp-assignment",
-                ["target_generation"] = assignmentGeneration } });
-            Assert.AreEqual("waiting", (string?)JsonNode.Parse((string)childWait!["content"]![0]!["text"]!)!["continuation"]!["state"]);
+            var aliasRead = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "read_assignment", ["arguments"] = new JsonObject
+            { ["assignmentId"] = "mcp-assignment" } });
+            Assert.AreEqual("mcp-assignment", (string?)JsonNode.Parse((string)aliasRead!["content"]![0]!["text"]!)!["assignmentId"]);
             var assignmentCancel = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_assignment", ["arguments"] = new JsonObject
-            { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment", ["generation"] = assignmentGeneration, ["expected_revision"] = 1, ["operation_id"] = "cancel-1", ["outcome"] = "cancelled", ["summary"] = "stop" } });
+            { ["session_id"] = "answering", ["status"] = "cancelled", ["summary"] = "stop" } });
             Assert.AreEqual("cancelled", (string?)JsonNode.Parse((string)assignmentCancel!["content"]![0]!["text"]!)!["status"]);
+            conductor.ReplyMailbox.Accept("mcp-retry", "asking", "answering", "work", delegation: true);
+            var retryArgs = new JsonObject { ["assignment_id"] = "mcp-retry", ["operation_id"] = "stable-retry", ["outcome"] = "cancelled", ["summary"] = "stop" };
+            var firstUpdate = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_assignment", ["arguments"] = retryArgs.DeepClone() });
+            var retriedUpdate = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "update_assignment", ["arguments"] = retryArgs.DeepClone() });
+            Assert.AreEqual(false, (bool?)firstUpdate!["isError"]);
+            Assert.AreEqual((string?)firstUpdate["content"]![0]!["text"], (string?)retriedUpdate!["content"]![0]!["text"]);
             var spoof = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "read_assignment", ["arguments"] = new JsonObject
             { ["source"] = "delegation", ["assignment_id"] = "mcp-assignment", ["actor"] = "answering" } });
             Assert.AreEqual(true, (bool?)spoof!["isError"]);
-
-            conductor.ReplyMailbox.Accept("mcp-notice", "asking", "answering", "work", delegation: true);
-            conductor.ReplyMailbox.MarkStarted("mcp-notice", "answering");
-            conductor.ReplyMailbox.MarkDelivered("mcp-notice", "answering");
-            var noticeGeneration = (string)conductor.ReplyMailbox.FindAssignment("mcp-notice", "asking")!["generation"]!;
-            var noticeAttempt = Guid.NewGuid().ToString("N");
-            Assert.IsTrue(conductor.ReplyMailbox.ClaimCompletionReminder("delegation", "mcp-notice", "asking", "answering", noticeGeneration, 1, noticeAttempt, new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt", Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null)).Acquired);
-            Assert.IsTrue(conductor.ReplyMailbox.CloseCompletionReminderUnknown("delegation", "mcp-notice", "asking", "answering", noticeGeneration, 1, noticeAttempt));
-            var noticeList = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_completion_notices", ["arguments"] = new JsonObject() });
-            Assert.AreEqual(1, JsonNode.Parse((string)noticeList!["content"]![0]!["text"]!)!["items"]!.AsArray().Count);
-            var noticeAck = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "ack_completion_notice", ["arguments"] = new JsonObject
-            { ["assignment_id"] = "mcp-notice", ["assignee"] = "answering", ["generation"] = noticeGeneration, ["revision"] = 1, ["attempt_id"] = noticeAttempt } });
-            Assert.AreEqual(true, (bool?)JsonNode.Parse((string)noticeAck!["content"]![0]!["text"]!)!["acknowledged"]);
-            var badNotice = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_completion_notices", ["arguments"] = new JsonArray() });
-            Assert.AreEqual(true, (bool?)badNotice!["isError"]);
-
-            var malformedWait = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_reply_waits", ["arguments"] = new JsonArray() });
-            Assert.AreEqual(true, (bool?)malformedWait!["isError"]);
-            var requested = await mcp.SendRequestAsync("tools/call", new JsonObject
-            {
-                ["name"] = "request_reply", ["arguments"] = new JsonObject { ["session_id"] = "answering", ["text"] = "Please reply" },
-            });
-            Assert.AreEqual(false, (bool?)requested!["isError"]);
-            var requestId = (string)JsonNode.Parse((string)requested["content"]![0]!["text"]!)!["messageId"]!;
-            var waits = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_reply_waits", ["arguments"] = new JsonObject() });
-            Assert.IsTrue(JsonNode.Parse((string)waits!["content"]![0]!["text"]!)!["items"]!.AsArray().Any(w => (string?)w?["messageId"] == requestId));
-            var cancelled = await mcp.SendRequestAsync("tools/call", new JsonObject
-            { ["name"] = "cancel_reply_wait", ["arguments"] = new JsonObject { ["message_id"] = requestId } });
-            Assert.AreEqual("cancelled", (string?)JsonNode.Parse((string)cancelled!["content"]![0]!["text"]!)!["state"]);
 
             StringAssert.Contains((string?)init["instructions"], "read_report");
             var wrongArgs = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "list_reports", ["arguments"] = new JsonArray() });

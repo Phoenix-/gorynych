@@ -70,6 +70,7 @@ public sealed class AssignmentApiTests
         using (var capture = service.ReportStorage.OpenCapture(legacy)) { capture.Append("legacy remains readable"); capture.Seal("ended"); service.ReportStorage.Commit(legacy, capture); }
         var good = service.ReportStorage.Reserve(new ReportIdentity("right-cause", otherChild, otherParent, ReportCause.Delegation, AssignmentId: "shared-id", AssignmentGeneration: delegationGeneration)).ReportId;
         using (var capture = service.ReportStorage.OpenCapture(good)) { capture.Append("saved result"); capture.Seal("ended"); service.ReportStorage.Commit(good, capture); }
+        Assert.AreEqual(good, (string?)(await Call(GorynychProtocol.MethodReadAssignment, Args(otherParent, "delegation", "shared-id")))!["latestReportId"], "published report is visible before producer ACK");
         JsonObject Update(string who, string report) { var q = Args(who, "delegation", "shared-id"); q["generation"] = delegationGeneration; q["expectedRevision"] = 1; q["operationId"] = "complete-op"; q["outcome"] = "completed"; q["summary"] = "done"; q["reportId"] = report; return q; }
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, wrongCause)));
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, legacy)));
@@ -79,7 +80,7 @@ public sealed class AssignmentApiTests
         var staleGeneration = Update(otherChild, good); staleGeneration["generation"] = spawnGeneration;
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, staleGeneration));
         Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("shared-id", otherChild)!["status"]);
-        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherParent, good)));
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(parent, good)));
         var assignmentWriter = service.ReplyMailbox.WriteFile;
         service.ReplyMailbox.WriteFile = (_, _) => throw new IOException("assignment write fault");
         try { await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, good))); }
@@ -100,6 +101,26 @@ public sealed class AssignmentApiTests
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodReadAssignment, Args(otherChild, "delegation", "shared-id")));
         Assert.AreEqual("completed", (string?)(await Call(GorynychProtocol.MethodReadAssignment, Args(otherParent, "delegation", "shared-id")))!["status"]);
     }
+    [TestMethod]
+    public async Task RetryWithoutGenerationCannotCompleteReopenedAssignment()
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "retry-generation",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        var parent = await New(); var child = await New();
+        service.Store.Update(child, "kimi", r => r.ParentSessionId = parent);
+        service.Store.CommitSpawnAssignment(child, "task");
+        var request = new JsonObject { ["source"] = "spawn", ["assignmentId"] = "task", ["operationId"] = "retry",
+            ["outcome"] = "completed", ["summary"] = "done", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent] } };
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, request.DeepClone());
+        service.Store.ContinueSpawnAssignment(child, parent);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, request.DeepClone()));
+        Assert.AreEqual("open", (string?)service.Store.FindSpawnAssignment("task", parent)!["status"]);
+    }
+
     [TestMethod]
     public async Task AssignmentCursorSurvivesEvictionOfPriorPage()
     {

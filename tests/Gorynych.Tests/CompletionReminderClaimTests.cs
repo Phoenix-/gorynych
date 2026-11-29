@@ -22,6 +22,25 @@ public sealed class CompletionReminderClaimTests
         Guid.NewGuid().ToString("N"), 17, new string('A', 64), "host", "generation", 123, "2026-01-01T00:00:00.0000000Z");
 
     [TestMethod]
+    public void LegacyStoreWithAssignmentsWaitsContinuationsAndCompletionRecordsLoads()
+    {
+        var (store, path, generation) = Ready();
+        var attempt = Attempt();
+        Assert.IsTrue(Claim(store, generation, attempt).Acquired);
+        store.Accept("second-task", "parent", "child", "other work", delegation: true);
+        store.Accept("wait", "child", "peer", "question", expectReply: true);
+        var secondGeneration = (string)store.FindAssignment("second-task", "child")!["generation"]!;
+        var target = store.ContinuationWait("wait", "child")!;
+        target["kind"] = "reply_wait"; target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
+        store.UpdateContinuation("second-task", "child", secondGeneration, 1, "continue", "register", target);
+        var loaded = new MailboxStore(path);
+        Assert.IsNotNull(loaded.FindAssignment("task", "parent"));
+        Assert.IsNotNull(loaded.ReadCompletionRecovery("task", "parent", "child", generation, attempt));
+        Assert.IsNotNull(loaded.ContinuationWait("wait", "child"));
+        Assert.AreEqual("reply_wait", (string?)loaded.FindAssignment("second-task", "child")!["continuation"]!["kind"]);
+    }
+
+    [TestMethod]
     public void ClaimWithoutExactBindingIsRejected()
     {
         var (store, _, generation) = Ready();

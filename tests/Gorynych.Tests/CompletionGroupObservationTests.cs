@@ -91,8 +91,8 @@ public sealed partial class ClaudeHeadlessTests
             do
             {
                 var args = new JsonObject { ["limit"] = 2 }; if (cursor is not null) args["cursor"] = cursor;
-                var result = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "observe_completion_group", ["arguments"] = args });
-                var body = JsonNode.Parse((string)result!["content"]![0]!["text"]!)!;
+                args["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(parent)!.PeerToken };
+                var body = (await client.Rpc.SendRequestAsync(GorynychProtocol.MethodObserveCompletionGroup, args))!;
                 Assert.AreEqual("observed", (string?)body["state"], body.ToJsonString());
                 collected.AddRange(body["items"]!.AsArray().Select(x => x!.DeepClone()));
                 cursor = (string?)body["nextCursor"];

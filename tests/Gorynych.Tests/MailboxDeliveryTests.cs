@@ -59,6 +59,100 @@ public sealed class MailboxDeliveryTests
         });
 
     [TestMethod]
+    public async Task ParentCancellationWithdrawsEarlierQueuedMessageButNotLaterMessage()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta");
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = false; });
+        service.Store.CommitSpawnAssignment(child.Id, "spawn-task");
+        var generation = (string)service.Store.FindSpawnAssignment("spawn-task", parent.Id)!["generation"]!;
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await Send(client, parent, child.Id, "old work", "old-child").WaitAsync(Wait);
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+                ["source"] = "spawn", ["assignmentId"] = "spawn-task", ["generation"] = generation,
+                ["expectedRevision"] = 1, ["operationId"] = "cancel", ["outcome"] = "cancelled", ["summary"] = "stop",
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token } }).WaitAsync(Wait);
+            await Send(client, parent, child.Id, "new work", "new-child").WaitAsync(Wait);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => child.Prompts.Any(p => p.Contains("new work", StringComparison.Ordinal)), "new message delivered").WaitAsync(Wait);
+            await LinkHarness.Until(() => parent.Prompts.Any(p => p.Contains("old-child", StringComparison.Ordinal) && p.Contains("Cancelled", StringComparison.Ordinal)), "cancellation notice delivered").WaitAsync(Wait);
+            Assert.IsFalse(child.Prompts.Any(p => p.Contains("old work", StringComparison.Ordinal)));
+            StringAssert.Contains((string?)service.ReplyMailbox.Find("old-child")!["error"], "Cancelled");
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("old-child")!["cancelled"]);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    public async Task CompletionRacingReportAdmissionRebindsTheQueuedTurn()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta");
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = true; });
+        service.Store.CommitSpawnAssignment(child.Id, "spawn-task");
+        var generation = (string)service.Store.FindSpawnAssignment("spawn-task", parent.Id)!["generation"]!;
+        using var entered = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
+        service.BeforeMailboxMarkStarted = () => { entered.Set(); if (!release.Wait(Wait)) throw new IOException("claim barrier timed out"); };
+        try
+        {
+            await Send(client, parent, child.Id, "queued work", "raced-child").WaitAsync(Wait);
+            Assert.IsTrue(await Task.Run(() => entered.Wait(Wait)));
+            service.Store.TransitionSpawnAssignment(child.Id, "spawn-task", parent.Id, 1, "complete", "completed", "done", generation: generation);
+            service.BeforeMailboxMarkStarted = null; release.Set();
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("raced-child")?["delivered"] == true, "raced continuation delivered").WaitAsync(Wait);
+            var current = service.Store.FindSpawnAssignment("spawn-task", child.Id)!;
+            Assert.AreEqual("open", (string?)current["status"]); Assert.AreNotEqual(generation, (string?)current["generation"]);
+            var report = service.ReportStorage.List(child.Id).Items.Single(r => r.Identity.MessageId == "raced-child");
+            Assert.AreEqual((string?)current["generation"], report.Identity.AssignmentGeneration);
+            Assert.AreEqual(1, child.Prompts.Count(p => p.Contains("queued work", StringComparison.Ordinal)));
+        }
+        finally { service.BeforeMailboxMarkStarted = null; release.Set(); }
+    }
+
+    [TestMethod]
+    public async Task QueuedChildMessageIsDeliveredAfterAssignmentCompletes()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta");
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = true; });
+        service.Store.CommitSpawnAssignment(child.Id, "spawn-task");
+        var generation = (string)service.Store.FindSpawnAssignment("spawn-task", parent.Id)!["generation"]!;
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await Send(client, parent, child.Id, "queued after busy", "queued-child").WaitAsync(Wait);
+            service.Store.TransitionSpawnAssignment(child.Id, "spawn-task", parent.Id, 1, "complete", "completed", "done", generation: generation);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => child.Prompts.Any(p => p.Contains("queued after busy", StringComparison.Ordinal)), "queued child message delivered").WaitAsync(Wait);
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("queued-child")?["delivered"] == true, "mailbox receipt delivered").WaitAsync(Wait);
+            var current = service.Store.FindSpawnAssignment("spawn-task", child.Id)!;
+            Assert.AreEqual("open", (string?)current["status"]);
+            Assert.AreNotEqual(generation, (string?)current["generation"]);
+            await LinkHarness.Until(() => service.ReportStorage.List(child.Id).Items.Any(r => r.Identity.MessageId == "queued-child" && r.Status != "reserved"), "continuation report captured").WaitAsync(Wait);
+            var report = service.ReportStorage.List(child.Id).Items.Single(r => r.Identity.MessageId == "queued-child");
+            Assert.AreEqual((string?)current["generation"], report.Identity.AssignmentGeneration);
+            var blocked = service.Store.TransitionSpawnAssignment(child.Id, "spawn-task", child.Id, 1, "blocked", "blocked", "waiting", generation: (string)current["generation"]!);
+            Assert.AreEqual("blocked", (string?)blocked["status"]);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     public async Task DelegationWaitsForBusyTurnWithoutCancellingIt()
     {
         var parent = new Peer("alpha"); var child = new Peer("beta");

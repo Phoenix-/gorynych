@@ -31,7 +31,7 @@ public sealed class DirectReportDeliveryTests
         Assert.AreEqual(assignment, spawn.Identity.AssignmentId); Assert.IsNull(spawn.Identity.HostId);
         await HostTests.Prompt(client, child, "user work");
         var user = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.User);
-        Assert.IsNull(user.Identity.AssignmentId); Assert.IsNull(user.Identity.HostId);
+        Assert.AreEqual(assignment, user.Identity.AssignmentId); Assert.IsNull(user.Identity.HostId);
         var userPage = service.ReportStorage.Read(user.ReportId, child);
         Assert.AreEqual("ended", userPage.Outcome); StringAssert.Contains(userPage.IncompleteReason, "In-process");
         Task<JsonNode?> Message(string method, string token, string key, string target, string id) => client.Rpc.SendRequestAsync(method,
@@ -44,7 +44,7 @@ public sealed class DirectReportDeliveryTests
         await Message(GorynychProtocol.MethodSendMessage, agent.Tokens[parent], "sessionId", child, "direct-peer").WaitAsync(Wait);
         await Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.MessageId == "direct-peer" && x.ProducerAck), "direct peer result");
         var peer = service.ReportStorage.List(child).Items.Single(x => x.Identity.MessageId == "direct-peer");
-        Assert.AreEqual(ReportCause.Peer, peer.Identity.Cause); Assert.IsNull(peer.Identity.AssignmentId);
+        Assert.AreEqual(ReportCause.Delegation, peer.Identity.Cause); Assert.AreEqual(assignment, peer.Identity.AssignmentId);
         await Message(GorynychProtocol.MethodSendMessage, agent.Tokens[child], "sessionId", parent, "direct-original").WaitAsync(Wait);
         await Message(GorynychProtocol.MethodReplyMessage, agent.Tokens[parent], "messageId", "direct-original", "direct-reply").WaitAsync(Wait);
         await Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.MessageId == "direct-reply" && x.ProducerAck), "direct reply result");

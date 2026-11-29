@@ -71,7 +71,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             if (assignments[id] is not JsonObject current ||
-                (outcome == "cancelled" ? (string?)current["parent"] != actor : (string?)current["child"] != actor))
+                (outcome == "cancelled" ? (string?)current["parent"] != actor : outcome == "completed" ? (string?)current["parent"] != actor && (string?)current["child"] != actor : (string?)current["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if (generation is null || (string?)current["generation"] != generation)
                 throw new InvalidOperationException("Assignment generation conflict");
@@ -172,13 +172,20 @@ internal sealed partial class MailboxStore
             .Select(p => AssignmentView(p.Key, p.Value!.AsObject())).ToArray();
     }
 
+    internal long? AssignmentOperationRevision(string id, string actor, string operationId)
+    {
+        lock (gate)
+            return assignments[id] is JsonObject item && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
+                ? (long?)item["operations"]?[operationId]?["expectedRevision"] : null;
+    }
+
     internal JsonObject? RetryAssignmentTransition(string id, string actor, long revision, string operationId,
         string outcome, string summary, string? reportId, string generation)
     {
         lock (gate)
         {
             if (assignments[id] is not JsonObject current ||
-                (outcome == "cancelled" ? (string?)current["parent"] != actor : (string?)current["child"] != actor))
+                (outcome == "cancelled" ? (string?)current["parent"] != actor : outcome == "completed" ? (string?)current["parent"] != actor && (string?)current["child"] != actor : (string?)current["child"] != actor))
                 throw new InvalidOperationException("Assignment not found or actor is not authorized for this outcome");
             if ((string?)current["generation"] != generation) throw new InvalidOperationException("Assignment generation conflict");
             if (current["operations"]?[operationId] is not JsonObject receipt) return null;
