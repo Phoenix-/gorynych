@@ -57,13 +57,25 @@ public sealed partial class SessionStore
         Changed?.Invoke(Clone(current), Clone(candidate));
     }
 
+    static string NextSpawnGeneration(string id, string generation) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("spawn-continuation:" + id + ":" + generation)))[..32].ToLowerInvariant();
+
+    static void PreserveSpawnOperations(JsonObject state)
+    {
+        if (state["operations"] is not JsonObject operations) return;
+        foreach (var operation in operations.Select(x => x.Value).OfType<JsonObject>())
+            if (operation["generation"] is null)
+                operation["generation"] = operation["result"]?["generation"]?.DeepClone() ?? state["generation"]?.DeepClone();
+    }
+
     internal JsonObject ContinueSpawnAssignment(string child, string parent) => ChangeSpawn(child, (record, state) =>
     {
         if (record.Deleted || record.ParentSessionId != parent || (string?)state["parent"] != parent || (string?)state["child"] != child)
             throw new InvalidOperationException("The child assignment is unavailable");
         if ((string?)state["status"] is not ("completed" or "cancelled" or "failed")) return (false, SpawnView(state));
-        state["generation"] = Guid.NewGuid().ToString("N");
-        state["status"] = "open"; state["revision"] = 1L; state["operations"] = new JsonObject();
+        PreserveSpawnOperations(state);
+        state["generation"] = NextSpawnGeneration((string)state["assignmentId"]!, (string)state["generation"]!);
+        state["status"] = "open"; state["revision"] = 1L;
         state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
         return (true, SpawnView(state));
     });
@@ -77,8 +89,9 @@ public sealed partial class SessionStore
         var previousGeneration = (string)state["generation"]!;
         if (terminal)
         {
-            state["generation"] = Guid.NewGuid().ToString("N"); state["status"] = "open";
-            state["revision"] = 1L; state["operations"] = new JsonObject();
+            PreserveSpawnOperations(state);
+            state["generation"] = NextSpawnGeneration((string)state["assignmentId"]!, previousGeneration); state["status"] = "open";
+            state["revision"] = 1L;
             state.Remove("summary"); state.Remove("outcomeReportId"); state.Remove("continuation");
         }
         var reference = SpawnView(state);
@@ -105,11 +118,12 @@ public sealed partial class SessionStore
                 (string?)state["generation"] == previousGeneration && (string?)state["status"] is "completed" or "cancelled" or "failed")
             {
                 var candidate = Clone(record); var resumed = candidate.SpawnAssignment!;
+                PreserveSpawnOperations(resumed);
                 resumed["generation"] = generation; resumed["status"] = "open"; resumed["revision"] = 1L;
-                resumed["operations"] = new JsonObject(); resumed.Remove("summary"); resumed.Remove("outcomeReportId"); resumed.Remove("continuation");
+                resumed.Remove("summary"); resumed.Remove("outcomeReportId"); resumed.Remove("continuation");
                 CommitSpawnChange(child, record, candidate); state = resumed;
             }
-            if ((string?)state["generation"] != generation || (string?)state["status"] is not ("open" or "blocked")) return false;
+            if ((string?)state["status"] == "cancelled") return false;
             return claim();
         }
     }
@@ -196,7 +210,7 @@ public sealed partial class SessionStore
             var result = SpawnView(state);
             while (ops.Count >= SpawnOperationCapacity)
                 ops.Remove(ops.OrderBy(p => (long)p.Value!["expectedRevision"]!).ThenBy(p => p.Key, StringComparer.Ordinal).First().Key);
-            ops[operationId] = new JsonObject { ["actor"] = actor, ["outcome"] = outcome, ["summaryFingerprint"] = fingerprint,
+            ops[operationId] = new JsonObject { ["actor"] = actor, ["generation"] = generation, ["outcome"] = outcome, ["summaryFingerprint"] = fingerprint,
                 ["outcomeReportId"] = outcomeReportId, ["expectedRevision"] = expectedRevision, ["result"] = result.DeepClone() };
             return (true, result);
         });
@@ -235,6 +249,14 @@ public sealed partial class SessionStore
         lock (gate) return records.Values.Select(r => r.SpawnAssignment).Where(a => a is not null &&
                 ((string?)a["parent"] == participant || (string?)a["child"] == participant))
             .Select(a => SpawnView(a!)).ToArray();
+    }
+
+    internal string? SpawnOperationGeneration(string child, string id, string actor, string operationId)
+    {
+        lock (gate)
+            return records.TryGetValue(child, out var record) && record.SpawnAssignment is JsonObject item &&
+                (string?)item["assignmentId"] == id && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
+                ? (string?)item["operations"]?[operationId]?["generation"] ?? (string?)item["operations"]?[operationId]?["result"]?["generation"] : null;
     }
 
     internal long? SpawnOperationRevision(string child, string id, string actor, string operationId)

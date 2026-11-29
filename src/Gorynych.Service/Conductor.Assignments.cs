@@ -340,11 +340,14 @@ public sealed partial class Conductor
         var args = AssignmentParams(request, "source", "assignmentId", "expectedRevision", "operationId", "outcome", "summary", "reportId", "generation");
         var (source, id) = AssignmentIdentity(args);
         var operation = RequiredMailboxText(args, "operationId"); var outcome = RequiredMailboxText(args, "outcome");
-        var generation = RequiredMailboxText(args, "generation");
+        var itemForRevision = AssignmentFor(source, id, actor) ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Assignment unavailable or not accessible");
+        var generation = args.ContainsKey("generation") ? RequiredMailboxText(args, "generation") :
+            source == "spawn" ? store.SpawnOperationGeneration((string)itemForRevision["child"]!, id, actor, operation) ?? (string)itemForRevision["generation"]! :
+            (string)itemForRevision["generation"]!;
         if (!Guid.TryParseExact(generation, "N", out _)) throw new JsonRpcException(JsonRpcException.InvalidParams, "generation must be the exact assignment generation");
         if (operation.Length > 256 || outcome is not ("completed" or "blocked" or "failed" or "open" or "cancelled"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid assignment operation");
-        var itemForRevision = AssignmentFor(source, id, actor) ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Assignment unavailable or not accessible");
+
         long revision;
         if (!args.ContainsKey("expectedRevision"))
         {

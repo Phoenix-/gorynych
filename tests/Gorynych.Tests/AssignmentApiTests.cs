@@ -102,6 +102,26 @@ public sealed class AssignmentApiTests
         Assert.AreEqual("completed", (string?)(await Call(GorynychProtocol.MethodReadAssignment, Args(otherParent, "delegation", "shared-id")))!["status"]);
     }
     [TestMethod]
+    public async Task RetryWithoutGenerationCannotCompleteReopenedAssignment()
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "retry-generation",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        var parent = await New(); var child = await New();
+        service.Store.Update(child, "kimi", r => r.ParentSessionId = parent);
+        service.Store.CommitSpawnAssignment(child, "task");
+        var request = new JsonObject { ["source"] = "spawn", ["assignmentId"] = "task", ["operationId"] = "retry",
+            ["outcome"] = "completed", ["summary"] = "done", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent] } };
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, request.DeepClone());
+        service.Store.ContinueSpawnAssignment(child, parent);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, request.DeepClone()));
+        Assert.AreEqual("open", (string?)service.Store.FindSpawnAssignment("task", parent)!["status"]);
+    }
+
+    [TestMethod]
     public async Task AssignmentCursorSurvivesEvictionOfPriorPage()
     {
         var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);

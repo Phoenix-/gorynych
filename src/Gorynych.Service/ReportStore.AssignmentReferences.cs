@@ -32,7 +32,8 @@ internal sealed partial class ReportStore
             var item = Find(Load(), id);
             var identity = IdentityFrom(item["identity"]);
             if ((actor != identity.Child && actor != identity.Parent) || identity.Parent != parent || identity.Child != child ||
-                identity.AssignmentId != assignmentId || identity.AssignmentGeneration != generation || identity.Cause != cause || (string?)item["status"] == "reserved")
+                identity.AssignmentId != assignmentId || identity.AssignmentGeneration != generation ||
+                !(identity.Cause == cause || cause == ReportCause.Spawn && identity.Cause is (ReportCause.User or ReportCause.Delegation)) || (string?)item["status"] == "reserved")
                 throw new InvalidOperationException("Report is not a published result for this assignment and its participants");
             using var body = new FileStream(BodyPath(id), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             var length = (long?)item["bodyBytes"] ?? throw new InvalidDataException("Missing report body size");

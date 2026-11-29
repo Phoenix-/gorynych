@@ -334,7 +334,7 @@ public static class PeersServer
                         query["assignmentId"] = selected["assignmentId"]!.DeepClone();
                         if (update)
                         {
-                            if (!query.ContainsKey("generation")) query["generation"] = selected["generation"]!.DeepClone();
+                            if (!query.ContainsKey("generation") && (string?)selected["source"] != "spawn") query["generation"] = selected["generation"]!.DeepClone();
                             if (!query.ContainsKey("operationId")) query["operationId"] = Guid.NewGuid().ToString("N");
                         }
                     }
