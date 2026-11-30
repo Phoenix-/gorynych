@@ -18,10 +18,10 @@ public sealed class ClaudeTranscriptHistoryTests
     sealed record Got(bool FromMark, string? Mark, long BytesRead, List<SessionUpdate> Updates, bool TasksPrimed);
 
     /// <summary>The replay with the updates it sent, or null when the transcript could not be read.</summary>
-    static Got? Read(string path, string? mark, long maxBytes = TranscriptHistory.MaxBytes)
+    static Got? Read(string path, string? mark, long maxBytes = TranscriptHistory.MaxBytes, TranscriptHistory.ReplayState? state = null)
     {
         var updates = new List<SessionUpdate>();
-        var replay = TranscriptHistory.ReadAsync(path, mark, u => { updates.Add(u); return Task.CompletedTask; }, maxBytes: maxBytes).GetAwaiter().GetResult();
+        var replay = TranscriptHistory.ReadAsync(path, mark, u => { updates.Add(u); return Task.CompletedTask; }, maxBytes: maxBytes, replayState: state).GetAwaiter().GetResult();
         return replay is null ? null : new Got(replay.FromMark, replay.Mark, replay.BytesRead, updates, replay.TasksPrimed);
     }
 
@@ -102,16 +102,22 @@ public sealed class ClaudeTranscriptHistoryTests
     public void ShellResultAfterMark_KeepsDescriptionFromThePreviousRead()
     {
         var path = NewTranscript();
-        Add(path, User("u1", null, "Run"), ToolUse("a1", "u1", "shell", "Bash",
+        Add(path, User("u1", null, "Run"),
+            ToolUse("bad", "u1", "bad-tool", "Bash", new JsonObject { ["command"] = 42 }),
+            ToolUse("a1", "bad", "shell", "Bash",
             new JsonObject { ["command"] = "echo hi", ["command_description"] = "Say hello" }));
-        var first = Read(path, null)!;
+        var state = new TranscriptHistory.ReplayState();
+        var first = Read(path, null, state: state)!;
         Assert.AreEqual("Say hello", ((TextContent)((Content)first.Updates.OfType<ToolCall>().Single().Content![0]).ContentValue).Text);
         Add(path, ToolResult("r1", "a1", "shell", "hi", new JsonObject { ["stdout"] = "hi" }));
-        var second = Read(path, first.Mark)!;
+        var second = Read(path, first.Mark, state: state)!;
         Assert.IsTrue(second.FromMark);
         var result = second.Updates.OfType<SessionUpdateToolCallUpdate>().Single();
         Assert.AreEqual("Say hello", ((TextContent)((Content)result.Content![0]).ContentValue).Text);
         Assert.AreEqual("hi", ((TextContent)((Content)result.Content![1]).ContentValue).Text);
+        var fresh = Read(path, first.Mark, state: new TranscriptHistory.ReplayState())!;
+        var afterRestart = fresh.Updates.OfType<SessionUpdateToolCallUpdate>().Single();
+        Assert.AreEqual("hi", ((TextContent)((Content)afterRestart.Content!.Single()).ContentValue).Text);
     }
 
     [TestMethod]

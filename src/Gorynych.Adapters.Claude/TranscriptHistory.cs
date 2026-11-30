@@ -33,6 +33,31 @@ internal static class TranscriptHistory
     /// </summary>
     public sealed record Replay(bool FromMark, string? Mark, long BytesRead, int Sent, bool TasksPrimed = false);
 
+    /// <summary>Pending shell calls for the replay mark, retained only in this service process.</summary>
+    public sealed class ReplayState
+    {
+        string? mark;
+        readonly Dictionary<string, (string Tool, string? Description)> pending = new(StringComparer.Ordinal);
+
+        internal void Begin(string? from, Dictionary<string, string> tools, Dictionary<string, string> descriptions)
+        {
+            if (from is null || from != mark) return;
+            foreach (var (id, call) in pending)
+            {
+                tools[id] = call.Tool;
+                if (call.Description is not null) descriptions[id] = call.Description;
+            }
+        }
+
+        internal void Save(string? at, Dictionary<string, string> tools, Dictionary<string, string> descriptions)
+        {
+            pending.Clear();
+            foreach (var (id, tool) in tools)
+                if (tool is "Bash" or "PowerShell") pending[id] = (tool, descriptions.GetValueOrDefault(id));
+            mark = at;
+        }
+    }
+
     /// <summary>
     /// The most a catch-up reads of a transcript in one pass (from the mark on, or the whole file)
     /// before it gives up (fails open).
@@ -125,7 +150,7 @@ internal static class TranscriptHistory
     /// then keeps its journal as it is.
     /// </summary>
     public static async Task<Replay?> ReadAsync(string path, string? mark, Func<SessionUpdate, Task> send, Action<string>? log = null,
-        long maxBytes = MaxBytes, ClaudeTaskPlan? taskState = null, Func<JsonObject, Task>? observe = null)
+        long maxBytes = MaxBytes, ClaudeTaskPlan? taskState = null, Func<JsonObject, Task>? observe = null, ReplayState? replayState = null)
     {
         try
         {
@@ -133,36 +158,57 @@ internal static class TranscriptHistory
             long read = 0;
             var parsed = Parse(mark);
             var markUuid = parsed?.Uuid;
+            var tools = new Dictionary<string, string>(StringComparer.Ordinal);
+            var descriptions = new Dictionary<string, string>(StringComparer.Ordinal);
+            replayState?.Begin(mark, tools, descriptions);
             if (parsed is { } at && Continuation(file, at.Uuid, at.Offset, ref read, maxBytes, log) is { } next)
             {
-                if (next.After.Count == 0) return new Replay(true, mark, read, 0);
+                if (next.After.Count == 0)
+                {
+                    replayState?.Save(mark, tools, descriptions);
+                    return new Replay(true, mark, read, 0);
+                }
                 var (tasks, primed) = TaskPlanFor(file, null, next.After, at.Uuid, at.Offset, maxBytes, log);
-                var sent = await SendAsync(file, next.After, send, log, tasks, observe, at.Uuid, at.Offset, null, maxBytes);
+                var sent = await SendAsync(file, next.After, send, log, tools, descriptions, tasks, observe);
                 if (primed) taskState?.CopyFrom(tasks!);
-                return new Replay(true, MarkOf(next.Last), read, sent, primed);
+                var nextMark = MarkOf(next.Last);
+                replayState?.Save(nextMark, tools, descriptions);
+                return new Replay(true, nextMark, read, sent, primed);
             }
             var all = Entries(file, 0, ref read, maxBytes);
             if (LastEntry(all, whole: true).Last is not { } last)
             {
                 taskState?.Reset();
+                replayState?.Save(null, new(StringComparer.Ordinal), new(StringComparer.Ordinal));
                 return new Replay(false, null, read, 0, TasksPrimed: true);
             }
             if (markUuid is not null)
             {
-                if (last.Uuid == markUuid) return new Replay(true, MarkOf(last), read, 0);
+                if (last.Uuid == markUuid)
+                {
+                    var sameMark = MarkOf(last);
+                    replayState?.Save(sameMark, tools, descriptions);
+                    return new Replay(true, sameMark, read, 0);
+                }
                 if (ChainBack(last, all, until: markUuid) is { } chain)
                 {
                     var (tasks, primed) = TaskPlanFor(file, all, chain, markUuid, parsed?.Offset ?? 0, maxBytes, log);
-                    var sent = await SendAsync(file, chain, send, log, tasks, observe, markUuid, parsed?.Offset ?? 0, all, maxBytes);
+                    var sent = await SendAsync(file, chain, send, log, tools, descriptions, tasks, observe);
                     if (primed) taskState?.CopyFrom(tasks!);
-                    return new Replay(true, MarkOf(last), read, sent, primed);
+                    var nextMark = MarkOf(last);
+                    replayState?.Save(nextMark, tools, descriptions);
+                    return new Replay(true, nextMark, read, sent, primed);
                 }
                 log?.Invoke("the conversation does not reach the mark: replaying all of it");
             }
             var full = new ClaudeTaskPlan();
-            var replayed = await SendAsync(file, ChainBack(last, all, until: null)!, send, log, full, observe);
+            tools.Clear();
+            descriptions.Clear();
+            var replayed = await SendAsync(file, ChainBack(last, all, until: null)!, send, log, tools, descriptions, full, observe);
             taskState?.CopyFrom(full);
-            return new Replay(false, MarkOf(last), read, replayed, TasksPrimed: true);
+            var fullMark = MarkOf(last);
+            replayState?.Save(fullMark, tools, descriptions);
+            return new Replay(false, fullMark, read, replayed, TasksPrimed: true);
         }
         catch (TooLarge e)
         {
@@ -693,51 +739,11 @@ internal static class TranscriptHistory
         return null;
     }
 
-    static JsonObject? ReadEntry(FileStream file, Entry entry)
-    {
-        try
-        {
-            var bytes = new byte[entry.Length];
-            file.Position = entry.Start;
-            file.ReadExactly(bytes);
-            return JsonNode.Parse(bytes) as JsonObject;
-        }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException) { return null; }
-    }
-
-    // Only scan the earlier chain if this slice contains a result for a call before the mark.
-    static bool HasUnmatchedResult(FileStream file, List<Entry> chain)
-    {
-        var calls = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in chain)
-        {
-            if (ReadEntry(file, entry) is not { } json) continue;
-            if (Str(json["type"]) == "assistant")
-                foreach (var (call, _, _) in StreamJson.ToolUses(json)) calls.Add(call.ToolCallId);
-            else if (Str(json["type"]) == "user")
-                foreach (var detail in StreamJson.ToolResultDetails(json, _ => null))
-                    if (!calls.Remove(detail.ToolCallId)) return true;
-        }
-        return false;
-    }
-
     /// <summary>Parses each entry of the chain in turn and sends its updates; an entry of an unexpected shape is left out.</summary>
     static async Task<int> SendAsync(FileStream file, List<Entry> chain, Func<SessionUpdate, Task> send, Action<string>? log,
-        ClaudeTaskPlan? tasks = null, Func<JsonObject, Task>? observe = null, string? markUuid = null, long markOffset = 0,
-        List<Entry>? all = null, long maxBytes = MaxBytes)
+        Dictionary<string, string> tools, Dictionary<string, string> descriptions,
+        ClaudeTaskPlan? tasks = null, Func<JsonObject, Task>? observe = null)
     {
-        var descriptions = new Dictionary<string, string>(StringComparer.Ordinal);
-        var tools = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (markUuid is not null && HasUnmatchedResult(file, chain))
-        {
-            long read = 0;
-            all ??= Entries(file, 0, ref read, maxBytes);
-            var mark = all.FirstOrDefault(e => e.Uuid == markUuid && e.Start == markOffset);
-            if (mark.Uuid is null) mark = all.LastOrDefault(e => e.Uuid == markUuid);
-            if (mark.Uuid is not null && ChainBack(mark, all, until: null) is { } before)
-                foreach (var entry in before)
-                    if (ReadEntry(file, entry) is { } prior) UpdatesOf(prior, entry.Uuid!, tools, descriptions);
-        }
         var sent = 0;
         var odd = 0;
         foreach (var entry in chain)

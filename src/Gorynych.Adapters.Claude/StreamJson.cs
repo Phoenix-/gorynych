@@ -170,7 +170,9 @@ public static class StreamJson
     public static SessionUpdateToolCallUpdate ToolResultUpdate(ToolResultDetail detail, string? description = null) =>
         ClaudeHooks.ToolCallFinished(new JsonObject
         {
-            ["tool_name"] = detail.Tool,
+            // A replay after a restart may not have seen the call, but shell results carry stdout/stderr.
+            ["tool_name"] = detail.Tool == "tool" && detail.Structured is JsonObject output &&
+                (output["stdout"] is not null || output["stderr"] is not null) ? "Bash" : detail.Tool,
             ["tool_input"] = description is null ? null : new JsonObject { ["description"] = description },
             ["tool_use_id"] = detail.ToolCallId,
             ["tool_response"] = detail.Failed ? null : (detail.Structured ?? (detail.Text is null ? null : JsonValue.Create(detail.Text))),
