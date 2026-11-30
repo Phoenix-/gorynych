@@ -53,6 +53,7 @@ internal static class PeerCommand
             if (DataFolder.Protect(directory) is { Failed: true } protection)
                 throw new IOException(protection.Said);
             PeerConfiguration.Write(path, entries);
+            Console.WriteLine("Peer configuration changed. Restart Gorynych.Service to apply it.");
             return 0;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or ArgumentException)

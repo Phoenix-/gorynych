@@ -562,6 +562,17 @@ public static class PeersServer
         else
             text.Append(empty);
         if ((int?)peers?["hiddenArchived"] is int hidden and > 0) text.Append('\n').Append(ArchivedNotShown(hidden));
+        if (peers?["remoteMachines"] is JsonArray { Count: > 0 } remote)
+        {
+            text.Append("\nRemote sessions (send_message support is planned and not available yet):");
+            foreach (var machine in remote.OfType<JsonObject>())
+            {
+                text.Append("\nMachine ").Append((string?)machine["machine"]).Append(": ")
+                    .Append((bool?)machine["connected"] == true ? "connected" : "unreachable since " + (string?)machine["since"])
+                    .Append((bool?)machine["stale"] == true ? " (stale)" : "").Append('\n');
+                text.Append((machine["sessions"] as JsonArray ?? []).ToJsonString(AcpJson.IndentedTextOptions));
+            }
+        }
         return text.ToString();
     }
 

@@ -138,6 +138,61 @@ public sealed class MachinePeerTests
         finally { stop.Cancel(); await listener; }
     }
 
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task BothDirectoriesRefreshPageAndKeepStaleSnapshotAfterDrop()
+    {
+        var adapter = new ScriptedAdapter("fake", (agent, req, ct) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
+        await using var remote = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "remote", MachineName = "work", ListPageSize = 1 }, [adapter]);
+        remote.Store.Update("work-1", "fake", r => { r.Title = "work one"; r.Cwd = "C:/work"; });
+        remote.Store.Update("work-2", "fake", r => { r.Title = "work two"; r.Cwd = "C:/work"; });
+        remote.Store.Update("work-hidden", "fake", r => { r.Title = "archived"; r.Archived = true; });
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource();
+        var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
+        var dir = TestDirs.New();
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        var local = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "local", MachineName = "home", ListPageSize = 1 }, [adapter]);
+        try
+        {
+            local.Store.Update("home-1", "fake", r => { r.Title = "home one"; r.Cwd = "C:/home"; });
+            var work = await WaitDirectory(local, "work", d => (bool?)d["stale"] == false && ((JsonArray)d["sessions"]!).Count == 2);
+            CollectionAssert.AreEquivalent(new[] { "work-1", "work-2" }, ((JsonArray)work["sessions"]!).Select(s => (string)s!["session_id"]!).ToArray());
+            var home = await WaitDirectory(remote, "home", d => (bool?)d["stale"] == false && ((JsonArray)d["sessions"]!).Count == 1);
+            Assert.AreEqual("home-1", (string?)home["sessions"]?[0]?["session_id"]);
+            remote.Store.Update("work-2", "fake", r => r.Archived = true);
+            remote.Store.Update("work-1", "fake", r => r.Title = "changed");
+            work = await WaitDirectory(local, "work", d => (bool?)d["stale"] == false && ((JsonArray)d["sessions"]!).Count == 1 && (string?)d["sessions"]?[0]?["title"] == "changed");
+            Assert.AreEqual("work", (string?)work["sessions"]?[0]?["machine"]);
+            var list = await local.PeerListAsync(null, true, CancellationToken.None);
+            var rendered = PeersServer.ListAgentsText(list);
+            StringAssert.Contains(rendered, "Remote sessions");
+            StringAssert.Contains(rendered, "work-1");
+            StringAssert.Contains(rendered, "not available yet");
+            Assert.IsFalse(rendered.Contains("work-hidden", StringComparison.Ordinal));
+            Assert.IsFalse(rendered.Contains("work-2", StringComparison.Ordinal));
+            await local.DisposeAsync();
+            home = await WaitDirectory(remote, "home", d => (bool?)d["connected"] == false && (bool?)d["stale"] == true);
+            Assert.AreEqual("home-1", (string?)home["sessions"]?[0]?["session_id"]);
+            rendered = PeersServer.ListAgentsText(await remote.PeerListAsync(null, false, CancellationToken.None));
+            StringAssert.Contains(rendered, "unreachable since");
+            StringAssert.Contains(rendered, "stale");
+        }
+        finally { await local.DisposeAsync(); stop.Cancel(); await listener; }
+    }
+
+    static async Task<JsonObject> WaitDirectory(Conductor conductor, string machine, Func<JsonObject, bool> predicate)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (true)
+        {
+            var list = await conductor.PeerListAsync(null, false, timeout.Token);
+            var row = ((JsonArray)list["remoteMachines"]!).OfType<JsonObject>().FirstOrDefault(d => (string?)d["machine"] == machine && predicate(d));
+            if (row is not null) return row;
+            await Task.Delay(50, timeout.Token);
+        }
+    }
+
     static async Task<JsonObject> WaitPeer(Conductor conductor, Func<JsonObject, bool> predicate)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));

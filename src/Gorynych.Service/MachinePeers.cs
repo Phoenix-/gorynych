@@ -12,6 +12,9 @@ internal sealed class MachinePeers : IAsyncDisposable
     readonly Dictionary<string, Incoming> incoming = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, Outgoing> outgoing = new(StringComparer.OrdinalIgnoreCase);
     readonly CancellationTokenSource stopping = new();
+    readonly Func<JsonNode?, JsonObject> localSessions;
+    readonly Dictionary<string, PeerDirectory> directories = new(StringComparer.OrdinalIgnoreCase);
+    int localNoticePending;
     bool disposed;
 
     sealed class Incoming(string name, ClientConnection connection)
@@ -21,10 +24,16 @@ internal sealed class MachinePeers : IAsyncDisposable
         public DateTimeOffset Since = DateTimeOffset.UtcNow;
     }
 
-    public MachinePeers(string machine, IEnumerable<PeerEntry> entries)
+    public MachinePeers(string machine, IEnumerable<PeerEntry> entries, Func<JsonNode?, JsonObject> localSessions)
     {
         this.machine = machine;
-        foreach (var entry in entries) outgoing.Add(entry.Name, new Outgoing(entry, machine, stopping.Token));
+        this.localSessions = localSessions;
+        foreach (var entry in entries)
+        {
+            var directory = new PeerDirectory(entry.Name, stopping.Token);
+            directories.Add(entry.Name, directory);
+            outgoing.Add(entry.Name, new Outgoing(entry, machine, stopping.Token, directory, localSessions));
+        }
     }
 
     public void Start() { foreach (var peer in outgoing.Values) peer.Start(); }
@@ -41,6 +50,8 @@ internal sealed class MachinePeers : IAsyncDisposable
             if (outgoing.ContainsKey(name)) return $"Peer machine '{name}' is configured for outgoing dialing here; configure only one side to dial";
             previous = incoming.TryGetValue(name, out var old) ? old.Connection : null;
             incoming[name] = new Incoming(name, connection);
+            if (!directories.ContainsKey(name)) directories.Add(name, new PeerDirectory(name, stopping.Token));
+            if (previous is not null) directories[name].Unbind(previous.Rpc);
         }
         if (previous is not null)
         {
@@ -54,7 +65,41 @@ internal sealed class MachinePeers : IAsyncDisposable
     {
         lock (gate)
             if (incoming.TryGetValue(name, out var row) && ReferenceEquals(row.Connection, connection))
-            { row.Connection = null; row.Since = DateTimeOffset.UtcNow; }
+            { row.Connection = null; row.Since = DateTimeOffset.UtcNow; directories[name].Unbind(connection.Rpc); }
+    }
+
+    public void BindIncoming(string name, JsonRpcConnection rpc)
+    {
+        lock (gate)
+            if (!rpc.IsClosed && incoming.TryGetValue(name, out var row) && ReferenceEquals(row.Connection?.Rpc, rpc)) directories[name].Bind(rpc);
+    }
+
+    public void DirectoryChanged(string name, JsonRpcConnection rpc)
+    {
+        lock (gate) if (directories.TryGetValue(name, out var directory)) directory.Changed(rpc);
+    }
+
+    public JsonArray Directories()
+    {
+        lock (gate) return new JsonArray(directories.Values.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(d => (JsonNode)d.Snapshot()).ToArray());
+    }
+
+    public void LocalChanged()
+    {
+        CancellationToken token;
+        try { token = stopping.Token; } catch (ObjectDisposedException) { return; }
+        if (token.IsCancellationRequested) return;
+        if (Interlocked.Exchange(ref localNoticePending, 1) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(1), token); }
+            catch (OperationCanceledException) { return; }
+            Interlocked.Exchange(ref localNoticePending, 0);
+            PeerDirectory[] snapshot;
+            lock (gate) snapshot = directories.Values.ToArray();
+            await Task.WhenAll(snapshot.Select(d => d.NotifyAsync()));
+        });
     }
 
     public JsonArray Status()
@@ -80,7 +125,7 @@ internal sealed class MachinePeers : IAsyncDisposable
         stopping.Dispose();
     }
 
-    sealed class Outgoing(PeerEntry entry, string machine, CancellationToken stopping)
+    sealed class Outgoing(PeerEntry entry, string machine, CancellationToken stopping, PeerDirectory directory, Func<JsonNode?, JsonObject> localSessions)
     {
         readonly object gate = new();
         bool connected;
@@ -123,7 +168,11 @@ internal sealed class MachinePeers : IAsyncDisposable
                     try
                     {
                         await using var rpc = new JsonRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, $"peer {Name}");
-                        rpc.RequestHandler = (request, _) => throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
+                        var authenticated = 0;
+                        rpc.RequestHandler = (request, _) => Volatile.Read(ref authenticated) == 1 && request.Method == "_gorynych/peer/sessions"
+                            ? Task.FromResult<JsonNode?>(localSessions(request.Params))
+                            : throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
+                        rpc.NotificationHandler = (method, _) => { if (method == "_gorynych/peer/sessions_changed") directory.Changed(rpc); return Task.CompletedTask; };
                         rpc.Start();
                         var answer = await rpc.SendRequestAsync("initialize", new JsonObject
                         {
@@ -134,10 +183,13 @@ internal sealed class MachinePeers : IAsyncDisposable
                         var meta = answer?["_meta"];
                         if ((bool?)meta?["gorynych/peer"] != true || !string.Equals((string?)meta?["gorynych/machine"], Name, StringComparison.OrdinalIgnoreCase))
                             throw new IOException($"Peer identity mismatch: expected '{Name}', received '{(string?)meta?["gorynych/machine"] ?? "missing"}'");
+                        Volatile.Write(ref authenticated, 1);
                         connectedAt = DateTimeOffset.UtcNow;
                         State(true, null, process.Id);
+                        directory.Bind(rpc);
                         ServiceLog.Info($"peer {Name}: connected");
-                        await rpc.Completion.WaitAsync(stopping);
+                        try { await rpc.Completion.WaitAsync(stopping); }
+                        finally { directory.Unbind(rpc); }
                         throw new IOException("Connection closed");
                     }
                     finally

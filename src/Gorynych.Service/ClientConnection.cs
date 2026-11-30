@@ -125,10 +125,13 @@ internal sealed class ClientConnection
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "Machine name requires peer connection");
                 Init = init;
                 if (PeerMachine is not null)
+                {
+                    request.AfterResult(() => { conductor.PeerConnected(PeerMachine, Rpc); return Task.CompletedTask; });
                     return new JsonObject { ["protocolVersion"] = AcpMethods.ProtocolVersion,
                         ["agentInfo"] = new JsonObject { ["name"] = "gorynych", ["version"] = AgentHost.Version },
                         ["agentCapabilities"] = new JsonObject(), ["authMethods"] = new JsonArray(),
                         ["_meta"] = new JsonObject { ["gorynych/peer"] = true, ["gorynych/machine"] = conductor.MachineName } };
+                }
                 if (AgentScope is { } scope && !conductor.Agents.ContainsKey(scope))
                 {
                     Init = null;
@@ -139,6 +142,7 @@ internal sealed class ClientConnection
                 return AcpJson.ToNode(Initialize());
             }
         }
+        if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null || request.Method.StartsWith("_gorynych/peer/", StringComparison.Ordinal))
             throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
         if (request.Params?["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId)
@@ -278,7 +282,12 @@ internal sealed class ClientConnection
 
     async Task OnNotificationAsync(string method, JsonNode? @params)
     {
-        if (PeerMachine is not null || method.StartsWith("_gorynych/peer/", StringComparison.Ordinal)) return;
+        if (PeerMachine is not null)
+        {
+            if (method == "_gorynych/peer/sessions_changed") conductor.PeerDirectoryChanged(PeerMachine, Rpc);
+            return;
+        }
+        if (method.StartsWith("_gorynych/peer/", StringComparison.Ordinal)) return;
         if (method is GorynychProtocol.MethodHostState or GorynychProtocol.MethodReportNote or GorynychProtocol.MethodReportNoteStatus or GorynychProtocol.MethodReportNoteAck or
             GorynychProtocol.MethodHostReportNote or GorynychProtocol.MethodHostReportNoteStatus or GorynychProtocol.MethodHostReportNoteAck or GorynychProtocol.MethodHostReportNoteReceipt or
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or

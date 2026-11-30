@@ -176,11 +176,14 @@ public sealed partial class Conductor : IAsyncDisposable
     internal string MachineName => options.MachineName;
     internal string? AddMachinePeer(string name, ClientConnection connection) => machinePeers.Accept(name, connection);
     internal void RemoveMachinePeer(string name, ClientConnection connection) => machinePeers.Disconnected(name, connection);
+    internal void PeerConnected(string name, JsonRpcConnection rpc) => machinePeers.BindIncoming(name, rpc);
+    internal void PeerDirectoryChanged(string name, JsonRpcConnection rpc) => machinePeers.DirectoryChanged(name, rpc);
     readonly string activityEpoch = Guid.NewGuid().ToString("N");
 
     void ActivityChanged(string sessionId, JsonObject snapshot)
     {
         if (removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
+        machinePeers?.LocalChanged();
         foreach (var client in clients.Keys)
         {
             if (client.Init is null || (client.AgentScope is { } scope && scope != record.Agent)) continue;
@@ -262,7 +265,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
         reports = new ReportStore(Path.Combine(options.DataDirectory, "reports"));
         InitializeMailbox();
-        machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)));
+        machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions);
         machinePeers.Start();
         StartReminderSweep();
         StartCompletionAutoSweep();
@@ -5031,7 +5034,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!listed && after.Listed) AnnounceList(after.SessionId, after.Agent, "added");
         else if (listed && !after.Listed) AnnounceList(after.SessionId, after.Agent, "removed");
         else if (!after.Listed) return;
-        else if (before!.Title != after.Title || before.ParentSessionId != after.ParentSessionId || before.Archived != after.Archived)
+        else if (before!.Title != after.Title || before.Cwd != after.Cwd || before.ParentSessionId != after.ParentSessionId || before.Archived != after.Archived)
             AnnounceList(after.SessionId, after.Agent, "updated");
         else if (before.UpdatedAt != after.UpdatedAt) AnnounceActivity(after.SessionId, after.Agent);
     }
@@ -5058,6 +5061,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <param name="activity">Counts for <see cref="AnnounceActivity"/>'s interval; a change that is not about the session's work does not.</param>
     void AnnounceList(string sessionId, string agent, string change, bool activity = true)
     {
+        machinePeers?.LocalChanged();
         if (change == "removed") lastUpdateNotice.TryRemove(sessionId, out _);
         else if (activity) lastUpdateNotice[sessionId] = options.Time.GetTimestamp(); // "added" is news enough for the interval
         foreach (var client in clients.Keys)
@@ -5978,6 +5982,7 @@ public sealed partial class Conductor : IAsyncDisposable
             sessions.Add((JsonNode)entry);
         }
         var result = new JsonObject { ["sessions"] = sessions };
+        result["remoteMachines"] = machinePeers.Directories();
         if (self is not null && store.Get(self) is { } caller)
         {
             result["caller"] = Who(caller);
@@ -5986,6 +5991,22 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (!includeArchived) result["hiddenArchived"] = Askable(self, includeArchived: true).Count(c => c.Record.Archived);
         return result;
+    }
+
+    internal JsonObject PeerSessions(JsonNode? parameters)
+    {
+        var cursor = (string?)parameters?["cursor"];
+        var offset = DecodeCursor(cursor);
+        var entries = store.All().Where(r => r.Listed && !r.Archived)
+            .Select(r => (Record: r, Live: agents.TryGetValue(r.Agent, out var host) && host.IsLive(r.SessionId)))
+            .OrderByDescending(r => r.Live).ThenByDescending(r => r.Record.UpdatedAt)
+            .ThenBy(r => r.Record.SessionId, StringComparer.Ordinal).ToList();
+        var rows = new JsonArray();
+        foreach (var (record, live) in entries.Skip(offset).Take(options.ListPageSize))
+            rows.Add((JsonNode)new JsonObject { ["session_id"] = record.SessionId, ["agent"] = record.Agent,
+                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = live ? "open" : "saved",
+                ["updated_at"] = record.UpdatedAt.ToString("O", CultureInfo.InvariantCulture), ["parent"] = record.ParentSessionId });
+        return new JsonObject { ["sessions"] = rows, ["nextCursor"] = offset + rows.Count < entries.Count ? EncodeCursor(offset + rows.Count) : null };
     }
 
     /// <summary>What a session list tells an agent about a session another app has open.</summary>

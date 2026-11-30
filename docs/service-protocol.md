@@ -435,7 +435,7 @@ second to at most 60 seconds; a connection stable for a minute resets the backof
 logs child stderr with rate limiting and stops its own child on shutdown. `status` shows each
 incoming and outgoing peer, direction, state, time of that state and the last error. stdout carries only
 newline-delimited JSON-RPC, diagnostics go to stderr. Neither endpoint exposes a listener to
-the network. Configuration removal closes its link; names must be unique locally.
+the network. Configuration removal closes its link at the next start; names must be unique locally.
 
 The initiator sends ACP v1 `initialize` first. The implemented acceptor takes request `_meta`
 with `gorynych/peer: true` and `gorynych/machine: <remote machine name>` and responds with the
@@ -452,16 +452,25 @@ methods are refused on ordinary client connections. After initialization each si
 same methods and can issue requests concurrently over this connection. A reconnect repeats the
 handshake and refreshes the directory; no transitive forwarding is allowed.
 
-The following directory and messaging methods and tool behavior are **planned**:
-
 * `_gorynych/peer/sessions {cursor?} → {sessions, nextCursor?}` pages the sending service's
   local, non-archived sessions only, using opaque cursors as in `session/list`. Each entry has
   `session_id`, `agent`, `title`, `cwd`, `status`, `updated_at`, and `parent` (nullable when
   absent). A `_gorynych/peer/sessions_changed {}` notification invalidates the directory;
   the receiver refetches all pages. Changes during a fetch require another refresh. On a drop,
-  retain the last directory as stale for addressing and mark the peer unreachable; never treat
-  stale entries as evidence that a session is still available. The receiver checks archive and
-  deletion again at delivery, regardless of cached directory state.
+  retain the last directory as stale and mark the peer unreachable; never treat stale entries as
+  evidence that a session is still available. Refresh is bounded to 200 pages and 10,000 entries;
+  a failed or invalid refresh retains the previous snapshot as stale and retries. Notifications
+  are coalesced for one second. The directory includes the service's listed local sessions; it does
+  not export outside mailboxes, drafts, deleted or archived sessions.
+
+`list_agents` and the outside server's `list_sessions` add a separate remote block with a
+`machine` field per entry and a reachability line per machine. The local portion and its archived
+option are unchanged. Remote snapshots never include entries that were archived when fetched;
+an offline stale snapshot can of course predate a later archive. Remote `send_message` is not
+implemented yet: the text says so, and a remote ID still follows local not-found behavior.
+
+The following message delivery is **planned**:
+
 * `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine},
   inReplyTo?, _meta: {"gorynych/idempotencyKey": <key>}} → {messageId}` accepts a message
   into the target's durable local delivery queue or journal before responding, not when the
@@ -484,9 +493,6 @@ is 30 seconds from loss of an in-flight request and must fit within retention. O
 a key cannot prevent duplication: no automatic retry occurs after that window. ACP v1 carries
 the key in `_meta`; the v2 draft makes `idempotencyKey` a standard field.
 
-`list_agents` preserves its local list and paging; it adds a separate remote block with a
-`machine` field per entry, including reachability and stale status when disconnected. Remote
-archived sessions are never listed, even when local `include_archived` is requested.
 `send_message {session_id, text, machine?}` resolves the exact ID across local and known remote
 directories. A unique ID needs no machine; a collision requires `machine`, including for a
 local match. The optional machine selects that exact machine, never a fallback. A remote message
