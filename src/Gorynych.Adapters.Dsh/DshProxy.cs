@@ -308,8 +308,16 @@ internal sealed class DshProxy
                     lock (gate) tools[(sessionId, callId)] = tool;
                     Describe(update, tool);
                     break;
-                case "tool_call_update" when Str(update["toolCallId"]) is { } callId && Str(update["status"]) is "completed" or "failed":
-                    lock (gate) tools.Remove((sessionId, callId));
+                case "tool_call_update" when Str(update["toolCallId"]) is { } callId:
+                    DshTool? existing;
+                    var finished = Str(update["status"]) is "completed" or "failed";
+                    lock (gate)
+                    {
+                        existing = tools.GetValueOrDefault((sessionId, callId));
+                        if (finished) tools.Remove((sessionId, callId));
+                    }
+                    if (existing is not null && update["content"] is JsonArray) AddDescription(update, existing);
+                    if (!finished) break;
                     // DSH ends a call whose question it dropped (a cancel) without withdrawing the question.
                     await WithdrawAsync(q => q.Session == sessionId && q.Call == callId);
                     break;
@@ -320,7 +328,7 @@ internal sealed class DshProxy
 
     /// <summary>
     /// Adds what DSH leaves out of a tool call: a kind (where DSH says only <c>other</c>), locations and a
-    /// diff (where DSH sent none), and a readable title in place of the bare tool name.
+    /// diff (where DSH sent none), shell description, and a readable title in place of the bare tool name.
     /// </summary>
     static void Describe(JsonObject call, DshTool tool)
     {
@@ -328,6 +336,15 @@ internal sealed class DshProxy
         call["title"] = DshMap.TitleOf(tool.Name, tool.Input);
         if (call["locations"] is null && DshMap.LocationsOf(tool.Name, tool.Input, tool.Cwd) is { } locations) call["locations"] = locations;
         if (call["content"] is null && DshMap.DiffOf(tool.Name, tool.Input, tool.Cwd) is { } diff) call["content"] = new JsonArray(diff);
+        AddDescription(call, tool);
+    }
+
+    static void AddDescription(JsonObject call, DshTool tool)
+    {
+        if (DshMap.DescriptionOf(tool) is not { } description) return;
+        if (call["content"] is not JsonArray content) call["content"] = content = [];
+        if (content.Count > 0 && JsonNode.DeepEquals(content[0], description)) return;
+        content.Insert(0, description);
     }
 
     /// <summary>

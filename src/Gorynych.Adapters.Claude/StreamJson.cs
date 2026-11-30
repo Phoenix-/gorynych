@@ -164,13 +164,16 @@ public static class StreamJson
     /// <c>rawOutput</c>; <paramref name="toolOf"/> names the tool of a <c>tool_use_id</c>.
     /// </summary>
     public static IEnumerable<SessionUpdateToolCallUpdate> ToolResults(JsonObject user, Func<string, string?> toolOf) =>
-        ToolResultDetails(user, toolOf).Select(ToolResultUpdate);
+        ToolResultDetails(user, toolOf).Select(detail => ToolResultUpdate(detail));
 
     /// <summary>One tool result as its ACP update, with the structured output or the error text.</summary>
-    public static SessionUpdateToolCallUpdate ToolResultUpdate(ToolResultDetail detail) =>
+    public static SessionUpdateToolCallUpdate ToolResultUpdate(ToolResultDetail detail, string? description = null) =>
         ClaudeHooks.ToolCallFinished(new JsonObject
         {
-            ["tool_name"] = detail.Tool,
+            // A replay after a restart may not have seen the call, but shell results carry stdout/stderr.
+            ["tool_name"] = detail.Tool == "tool" && detail.Structured is JsonObject output &&
+                (output["stdout"] is not null || output["stderr"] is not null) ? "Bash" : detail.Tool,
+            ["tool_input"] = description is null ? null : new JsonObject { ["description"] = description },
             ["tool_use_id"] = detail.ToolCallId,
             ["tool_response"] = detail.Failed ? null : (detail.Structured ?? (detail.Text is null ? null : JsonValue.Create(detail.Text))),
             ["error"] = detail.Failed ? detail.Text ?? (string?)detail.Structured : null,

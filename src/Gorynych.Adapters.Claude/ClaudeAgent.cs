@@ -223,6 +223,7 @@ internal sealed class ClaudeAgent : IAsyncDisposable
     readonly ConcurrentDictionary<string, long> cancelledAt = new(StringComparer.Ordinal);
     /// <summary>Each open session's last transcript mark (a catch-up's or a turn end's): the next turn end reads on from it.</summary>
     readonly ConcurrentDictionary<string, string> marks = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, TranscriptHistory.ReplayState> replayStates = new(StringComparer.Ordinal);
     readonly ChannelConsentStore consent;
     readonly ClaudeTrust trust;
     readonly ClaudeCatalogStore catalogStore;
@@ -611,6 +612,7 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 var id = (string?)request.Params?["sessionId"] ?? "";
                 if (sessions.TryRemove(id, out var s)) await s.DisposeAsync();
                 marks.TryRemove(id, out _);
+                replayStates.TryRemove(id, out _);
                 taskPrimes.TryRemove(id, out _);
                 return new JsonObject();
             }
@@ -702,7 +704,8 @@ internal sealed class ClaudeAgent : IAsyncDisposable
         var path = TranscriptOf(session);
         var nativeHistory = ClientHasSubagents && Headless ? new ClaudeSubagentHistory(session.Id, path, EmitAsync, Log) : null;
         var replay = await TranscriptHistory.ReadAsync(path, mark, update => rpc.SendUpdateAsync(session.Id, update),
-            m => Log($"claude {session.Id}: {m}"), taskState: session.TaskPlan);
+            m => Log($"claude {session.Id}: {m}"), taskState: session.TaskPlan,
+            replayState: replayStates.GetOrAdd(session.Id, _ => new TranscriptHistory.ReplayState()));
         if (replay is null)
         {
             Log($"claude {session.Id}: no readable transcript at {path}; the service's journal is not caught up");

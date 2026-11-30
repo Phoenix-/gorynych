@@ -339,8 +339,9 @@ public sealed partial class DshAdapterTests
         Assert.AreEqual("m1", (string?)updates[1]["messageId"]);
         var pwsh = Last(service, "c1");
         Assert.AreEqual("execute", (string?)pwsh["kind"]);
-        Assert.AreEqual("List files", (string?)pwsh["title"]);
+        Assert.AreEqual("Get-ChildItem", (string?)pwsh["title"]);
         Assert.AreEqual("Get-ChildItem", (string?)pwsh["rawInput"]!["command"]);
+        Assert.AreEqual("List files", (string?)pwsh["content"]![0]!["content"]!["text"]);
         Assert.AreEqual(Path.GetFullPath(Work), (string?)pwsh["locations"]![0]!["path"]);
         var write = Last(service, "c2");
         Assert.AreEqual("edit", (string?)write["kind"]);
@@ -358,6 +359,36 @@ public sealed partial class DshAdapterTests
         Assert.AreEqual("grep TODO", (string?)Last(service, "c5")["title"]);
         Assert.AreEqual("other", (string?)Last(service, "c6")["kind"]);
         Assert.AreEqual("something_new", (string?)Last(service, "c6")["title"]);
+    }
+
+    [TestMethod]
+    public async Task ShellDescriptions_SurviveContentReplacementAndRefusal()
+    {
+        var (service, dsh, _) = await StartAsync();
+        await using var _ = service;
+        var id = await NewAsync(service, Work);
+        JsonNode? answer = null;
+        dsh.OnPrompt = async s =>
+        {
+            await dsh.Update(s, """{"sessionUpdate":"tool_call","toolCallId":"a","title":"bash","rawInput":{"command":"ls","description":"List directory"},"content":[{"type":"content","content":{"type":"text","text":"initial"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"partial"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","content":[{"type":"content","content":{"type":"text","text":"output"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call","toolCallId":"b","title":"pwsh","rawInput":{"command":"test","description":"Run tests"}}""");
+            answer = await (await dsh.AskAsync(s, "b")).WaitAsync(Bound);
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"failed","content":[{"type":"content","content":{"type":"text","text":"denied"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call","toolCallId":"c","title":"bash","rawInput":{"command":"true"}}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ok"}}]}""");
+        };
+        await PromptAsync(service, id);
+        JsonObject[] updates;
+        lock (service.Updates) updates = [.. service.Updates];
+        var a = updates.Where(u => (string?)u["toolCallId"] == "a").ToArray();
+        CollectionAssert.AreEqual(new[] { "initial", "partial", "output" }, a.Select(u => (string?)u["content"]![1]!["content"]!["text"]).ToArray());
+        Assert.IsTrue(a.All(u => (string?)u["content"]![0]!["content"]!["text"] == "List directory"));
+        Assert.AreEqual("reject-once", (string?)answer?["outcome"]?["optionId"]);
+        Assert.AreEqual("Run tests", (string?)Last(service, "b")["content"]![0]!["content"]!["text"]);
+        Assert.AreEqual("denied", (string?)Last(service, "b")["content"]![1]!["content"]!["text"]);
+        Assert.AreEqual("ok", (string?)Last(service, "c")["content"]![0]!["content"]!["text"]);
     }
 
     [TestMethod]
