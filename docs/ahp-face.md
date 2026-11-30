@@ -396,6 +396,18 @@ Small additions to the ACP side, each in [service-protocol.md](service-protocol.
 Each step is a branch, reviewed and checked live in an isolated VS Code (`--user-data-dir`, the
 face on its own port and data folder) before the next one starts.
 
+**Status (30 November 2026): steps 1 and 2 are built and shipped; step 3 is parked.** Step 3 was
+started on 13 November and left unfinished. The work is kept on the branch
+`claude/ahp-face-step3`: six commits and a final WIP commit with the uncommitted rest. It covers:
+- the approval fan-out to both faces, first answer wins;
+- held user messages;
+- the agent-request fan-out;
+- several step-2 test races.
+
+`main` has moved a long way since then (adapter hosts, reports, messaging), so a restart means
+re-implementing step 3 on current `main` with that branch as a reference, not rebasing it. Steps
+4 and 5 wait for step 3. Until then a request still goes to the client attached last.
+
 ### Step 1: reading
 
 - **Scope.** The endpoint, the token and `ahp address`; `initialize`, `reconnect`, `ping`;
