@@ -517,7 +517,27 @@ design as built. Instead:
 - **Following that machine's sessions** from a local window is a Zed entry that runs the bridge
   there over ssh.
 
-Questions and child sessions between machines (step 7) are postponed.
+**Step 7, planned: messages between machines.** Each service keeps its own sessions. Home
+connects to R-PC-167 over VPN and `ssh -T`; work cannot dial home, but both services can send
+over the resulting bidirectional link. Agents use `list_agents`, `send_message` and
+`reply_message`, and turn results returned to the sender. Spawned-child reports stay local.
+The peer directory contains
+only non-archived sessions. This does not restore the hub: no remote session is exported to an
+ACP client or AHP, and client lists are not merged. Remote spawn, code or filesystem access,
+and cross-machine approvals are out of scope. The old hub's config shape, ssh reconnect and
+two-service tests are useful references, not its session routing. The wire contract is in
+[service-protocol.md](service-protocol.md#machine-peers-planned).
+
+**Standards.** ACP has no agent-to-agent messaging; its
+[proxy-chains RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/proxy-chains.mdx)
+only sketches a `peer` field. We borrow insertion-as-acceptance from the
+[v2 prompt lifecycle draft](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/prompt.mdx)
+and retry semantics from [v2 idempotency keys](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/idempotency-keys.mdx).
+[MCP-over-ACP](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/mcp-over-acp.mdx)
+is a later alignment direction: it is a draft, session-scoped and uses MCP 2026-07-28 only.
+[A2A 1.0.x](https://a2a-protocol.org/v1.0.0/specification/) was considered: its HTTP
+endpoints and webhook callbacks require a reachable receiver, which home is not from work;
+adding a second protocol for a few methods is not warranted.
 
 **Why removed** (the user and the coordinator, 12 November 2026). The experiment answered its
 question: the way to another machine is Zed's remote project, not a chain of services.
@@ -1012,7 +1032,8 @@ Next, in order (**planned**):
    **Built** on 12 November 2026, tested with two services on one machine and live with
    R-PC-167, then parked and **removed** the same day ([why](#several-machines)); the tag
    `hub-parked` keeps it.
-7. Questions and child sessions between machines: **postponed**.
+7. Messages between sessions on two machines over a symmetric peer link: **planned**;
+   remote child sessions remain out of scope ([Several machines](#several-machines)).
 
 ## Probe results
 
