@@ -33,7 +33,7 @@ public sealed class DisconnectTests
         DataDirectory = TestDirs.New(),
         ServiceId = "t",
         PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
-        UnloadAfter = time is null ? TimeSpan.Zero : Idle,
+        UnloadAfter = time is null ? TimeSpan.Zero : Idle, CleanupQuietPeriod = TimeSpan.Zero,
         Time = (TimeProvider?)time ?? TimeProvider.System,
         // Activity is announced at once, so the clock's only timers are the idle ones these tests count.
         ActivityNoticeInterval = TimeSpan.Zero,
@@ -139,6 +139,33 @@ public sealed class DisconnectTests
     }
 
     // ---------------------------------------------------------------- a client goes away
+
+    [TestMethod]
+    public async Task ZeroUnloadWaitsForQuietAndAgentOutputRestartsIt()
+    {
+        var time = new ManualTime();
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "quiet-unload", Time = time,
+            UnloadAfter = TimeSpan.Zero, ActivityNoticeInterval = TimeSpan.Zero,
+        }, [kimi.Adapter]);
+        var client = await TestClient.ConnectAsync(conductor);
+        var id = await NewPromptedAsync(client, "kimi", "hello");
+        await QuitAsync(conductor, client);
+        await AdvanceAsync(conductor, time, TimeSpan.FromSeconds(59));
+        Assert.AreNotEqual(Close, kimi.CallsFor(id).Last());
+        await kimi.Adapter.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+            new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject
+            {
+                ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "late output" },
+            } });
+        await Until(() => conductor.Feed(id).LastCleanupActivity == time.GetUtcNow(), "late output observed");
+        await AdvanceAsync(conductor, time, TimeSpan.FromSeconds(59));
+        Assert.AreNotEqual(Close, kimi.CallsFor(id).Last());
+        await AdvanceAsync(conductor, time, TimeSpan.FromSeconds(1));
+        Assert.AreEqual(Close, kimi.CallsFor(id).Last());
+    }
 
     [TestMethod]
     public async Task Quit_UnloadsTheSessionsAfterTheIdleTime_AndTheListsShowThemSaved()

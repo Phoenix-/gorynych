@@ -1091,7 +1091,7 @@ public sealed partial class ClaudeHeadlessTests
             await client.DisposeAsync(); await service.DisposeAsync();
             var reopened = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "live-recovery", Time = clock,
                 Hosts = launcher, HostToken = InProcessHosts.Token, TestCompletionLedgerPath = ledgerPath,
-                HostGeneration = staleBuild ? _ => new HostGeneration("build-2", []) : null }, [adapter]);
+                HostGeneration = staleBuild ? _ => new HostGeneration("build-2", []) : null, CleanupQuietPeriod = TimeSpan.Zero }, [adapter]);
             // Make the transient Wait path deterministic: the stale route may
             // reattach while an owner turn still has its gate.
             var parentGateHeld = false; TestClient? after = null;

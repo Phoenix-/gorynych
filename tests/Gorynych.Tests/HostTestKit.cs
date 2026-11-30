@@ -50,6 +50,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     public Conductor? Service { get; set; }
 
     public TimeSpan OrphanIdle { get; set; } = TimeSpan.FromMinutes(2);
+    public TimeSpan OrphanQuietPeriod { get; set; } = TimeSpan.Zero;
     public TimeSpan OrphanBusy { get; set; } = TimeSpan.FromMinutes(10);
     public TimeSpan CancelGrace { get; set; } = TimeSpan.FromSeconds(10);
     public long BufferBytes { get; set; } = 32 << 20;
@@ -106,7 +107,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
         {
             Adapter = adapter, Token = Token, RetryDelays = [TimeSpan.FromMilliseconds(50)], Slot = slot,
             Generation = new HostGeneration(Build, Options(adapter)),
-            OrphanIdle = OrphanIdle, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
+            OrphanIdle = OrphanIdle, OrphanQuietPeriod = OrphanQuietPeriod, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
             ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CompletionHostLedger = HostCompletionLedger, CaptureOpened = CaptureOpened,
             BeforeProducerEvidence = BeforeProducerEvidence, PeerTerminal = PeerTerminalForTests,
             FilterCodexIdleForTests = FilterCodexIdleForTests, IdleFrameProcessedForTests = IdleFrameProcessedForTests,
@@ -189,7 +190,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
         var options = Options;
         return new(new ConductorOptions
         {
-            DataDirectory = data, ServiceId = "test-service", Hosts = this, HostToken = Token,
+            DataDirectory = data, ServiceId = "test-service", Hosts = this, HostToken = Token, CleanupQuietPeriod = TimeSpan.Zero,
             HostGeneration = Generations ? a => new HostGeneration(build, options(a)) : null,
             SessionHosts = new HashSet<string>(SessionHosts, StringComparer.Ordinal),
             TakingHost = TakingHost,

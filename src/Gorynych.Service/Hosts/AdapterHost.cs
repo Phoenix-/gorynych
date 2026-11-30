@@ -29,6 +29,9 @@ public sealed class AdapterHostOptions
     /// <summary>How long a host with nothing running waits for a conductor before it exits.</summary>
     public TimeSpan OrphanIdle { get; init; } = TimeSpan.FromMinutes(2);
 
+    /// <summary>Minimum quiet before an idle orphan exits.</summary>
+    public TimeSpan OrphanQuietPeriod { get; init; } = TimeSpan.FromSeconds(60);
+
     /// <summary>How long a host with a turn running, or a question waiting, waits for a conductor; then it cancels and exits.</summary>
     public TimeSpan OrphanBusy { get; init; } = TimeSpan.FromMinutes(10);
 
@@ -126,6 +129,7 @@ public sealed class AdapterHost
     JsonObject? initialize;
     bool initializing;
     long aloneSince = Stopwatch.GetTimestamp();
+    long lastOrphanActivity = Stopwatch.GetTimestamp();
     bool reconnecting;
 
     public AdapterHost(AgentInstance agent, Func<CancellationToken, Task<(Stream Input, Stream Output)>> connect, AdapterHostOptions options)
@@ -191,6 +195,7 @@ public sealed class AdapterHost
                 try { message = JsonNode.Parse(line) as JsonObject; }
                 catch (JsonException) { continue; }
                 if (message is null) continue;
+                lock (state) lastOrphanActivity = Stopwatch.GetTimestamp();
                 var method = Text(message["method"]);
                 var id = message["id"];
                 if (method is null) await AgentAnsweredAsync(id, message);
@@ -991,14 +996,17 @@ public sealed class AdapterHost
     async Task<bool> OrphanedAsync()
     {
         bool busy;
-        TimeSpan alone;
+        TimeSpan alone, quiet;
         lock (state)
         {
             busy = forwarded.Values.Any(f => f.Method == AcpMethods.Agent.SessionPrompt) || asked.Count > 0
                 || activities.Values.Any(ActivityRunning);
+            if (busy) lastOrphanActivity = Stopwatch.GetTimestamp();
             alone = Stopwatch.GetElapsedTime(aloneSince);
+            quiet = Stopwatch.GetElapsedTime(lastOrphanActivity);
         }
         if (alone < (busy ? options.OrphanBusy : options.OrphanIdle)) return false;
+        if (!busy && quiet < options.OrphanQuietPeriod) return false;
         List<string> running;
         lock (state) running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>().Distinct().ToList();
         Log($"no conductor for {alone.TotalSeconds:0} s; cancelling {running.Count} turns and exiting");

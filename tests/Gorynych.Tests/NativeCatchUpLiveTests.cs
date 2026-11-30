@@ -32,7 +32,7 @@ public sealed class NativeCatchUpLiveTests
     {
         DataDirectory = dir,
         ServiceId = "live-catch-up",
-        UnloadAfter = TimeSpan.Zero, // let go of a session as soon as its client closes it
+        UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero, // let go of a session as soon as its client closes it
     }, [adapter]);
 
     /// <summary>

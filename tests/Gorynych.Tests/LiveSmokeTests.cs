@@ -185,7 +185,7 @@ public sealed class LiveSmokeTests
             ServiceId = "live",
             PeerServerCommand = [exe, "peers", "--pipe", pipe],
             // A client's close unloads only after the idle time; here that is at once.
-            UnloadAfter = TimeSpan.Zero,
+            UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero,
         }, [new ClaudeAdapter(new ClaudeAdapterOptions { Transport = LiveClaudeTransport(), DataDirectory = Path.Combine(dir, "claude"), Model = "haiku", ChannelServerCommand = [exe, "peers"], Channels = ChannelConsent.Accept })]);
         using var stop = new CancellationTokenSource();
         var listening = Gorynych.Service.PipeListener.RunAsync(conductor, pipe, stop.Token);

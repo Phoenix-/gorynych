@@ -95,7 +95,7 @@ log and in `status`; the ACP side runs on.
 `--hosts` runs each adapter in an [adapter host](#adapter-hosts) of its own, which a restart leaves
 running with its agents: on by default on Windows and Linux, off on macOS, where hosts are not tried yet.
 `--unload-after` is how long a session stays loaded in its agent once it is idle with no
-client: 10 minutes by default, `0` at once ([Unloading idle sessions](#unloading-idle-sessions)).
+  client: 10 minutes by default, `0` after the minimum quiet period ([Unloading idle sessions](#unloading-idle-sessions)).
 `--claude-transport` picks how Claude Code is driven: `headless` (`claude -p`, the default) or
 `tui`, the interactive TUI in a pseudo console ([adapters.md](adapters.md#claude-code)).
 `--claude-channels` (TUI only) answers up front whether Claude may run with development
@@ -1711,7 +1711,7 @@ every agent, and the service never writes an agent's own files for it.
 A session stays loaded in its agent while a client has it open or something uses it. Once it is
 **idle**, with no turn running and no operation registered, and no client is attached, the
 service closes it in its agent (`session/close`) after `--unload-after` minutes (10 by
-default; `0` unloads at once), or after its adapter's own shorter time
+default), or after its adapter's own shorter time
 (`agentCapabilities._meta["gorynych/unloadAfter"]`: Codex asks for 2 minutes, since a thread
 loaded here cannot be continued in Codex's own apps). The agent then frees what it holds (Kimi's session in memory,
 Claude's process), and the lists show the session `saved`. The time counts from the later of
@@ -1721,6 +1721,10 @@ starts it again. Unloading never cancels anything. Waking brings a saved session
 question from another session or from outside (`ask_agent`) and a child's report open it in
 its agent again ([Opinions between agents](#opinions-between-agents), [Reports](#reports)), and
 it is unloaded after the same idle time, so a follow-up question within it finds it loaded.
+
+Automatic idle cleanup also requires at least 60 seconds of uninterrupted quiet after
+foreground activity, native activity, background work and agent output. This minimum
+applies even when `--unload-after` is `0`.
 
 What keeps a session from being idle:
 
@@ -2294,8 +2298,8 @@ answered after a day: the service looks for such every minute.
 **A host with no conductor** (an orphan: the service crashed, or was uninstalled, or the next one
 does not start) keeps trying to connect. With nothing running (no prompt, no open question,
 no agent-initiated foreground work, and no retained background hold) it exits after 2 minutes, with code
-2. With a turn or background work running it waits up to 10 minutes, and exits as soon as nothing runs any more and 2
-minutes have passed; at 10 minutes it cancels what still runs (`session/cancel`), gives it 10
+2, and only after 60 seconds of quiet since its last work or agent output. With a turn or
+background work running it waits up to 10 minutes; at 10 minutes it cancels what still runs (`session/cancel`), gives it 10
 seconds, and exits. What its agent did meanwhile reaches no journal; it is in the agent's own
 history, where the [native catch-up](#history-made-outside-gorynych) finds it. The next service
 ends its turns cancelled, as a dead host's.
@@ -2392,7 +2396,9 @@ Observed background work also keeps the session in its current host, including a
 retained hold whose latest snapshot is unknown. This applies both to closing one
 session and to stopping a whole host. New foreground prompts may still run in that
 old host while background work prevents migration; `status` explains the hold.
-Once background completion is confirmed, ordinary migration resumes.
+Once background completion is confirmed, migration waits for at least 60 seconds of
+uninterrupted quiet. A new turn, native activity, background work or agent output
+restarts that interval. The same rule applies before stopping a stale host with sessions.
 
 1. Under the session's gates, the conductor closes it in the stale host (`session/close`). Codex
    answers once its app-server let go of the thread (`thread/closed`), so its writer lock is free.

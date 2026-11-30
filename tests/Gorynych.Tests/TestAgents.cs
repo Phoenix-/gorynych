@@ -250,5 +250,5 @@ static class TestDirs
 
     /// <summary>A conductor that unloads a session as soon as it is idle with no client (<c>--unload-after 0</c>).</summary>
     public static Conductor UnloadingAtOnce(string dir, params IAgentAdapter[] adapters) =>
-        new(new ConductorOptions { DataDirectory = dir, ServiceId = "test-service", UnloadAfter = TimeSpan.Zero }, adapters);
+        new(new ConductorOptions { DataDirectory = dir, ServiceId = "test-service", UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero }, adapters);
 }

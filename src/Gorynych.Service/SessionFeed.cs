@@ -710,6 +710,10 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     void Quieted() => Interlocked.Exchange(ref quieter, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
 
     long lastActivity = DateTimeOffset.MinValue.UtcTicks;
+    long lastCleanupActivity = DateTimeOffset.MinValue.UtcTicks;
+
+    public DateTimeOffset LastCleanupActivity => new(Interlocked.Read(ref lastCleanupActivity), TimeSpan.Zero);
+    public void CleanupActivity(DateTimeOffset now) => Interlocked.Exchange(ref lastCleanupActivity, now.UtcTicks);
 
     /// <summary>When the agent last sent an update for the session, on the conductor's clock.</summary>
     public DateTimeOffset LastActivity => new(Interlocked.Read(ref lastActivity), TimeSpan.Zero);
@@ -718,6 +722,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     {
         Volatile.Write(ref confirmedIdleRoute, null);
         Interlocked.Exchange(ref lastActivity, now.UtcTicks);
+        CleanupActivity(now);
     }
 
     readonly Lock idleGate = new();

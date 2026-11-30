@@ -76,6 +76,9 @@ public sealed class ConductorOptions
     /// </summary>
     public TimeSpan UnloadAfter { get; init; } = DefaultUnloadAfter;
 
+    /// <summary>Minimum uninterrupted quiet time before automatic session cleanup.</summary>
+    public TimeSpan CleanupQuietPeriod { get; init; } = TimeSpan.FromSeconds(60);
+
     /// <summary>The default of <see cref="UnloadAfter"/>: ten minutes.</summary>
     public static readonly TimeSpan DefaultUnloadAfter = TimeSpan.FromMinutes(10);
 
@@ -613,6 +616,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 turnTaken = true;
             }
             if (feed.AgentTurnRunning || feed.Asking > 0) return Move.Wait;
+            if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
             // Background work may outlive its foreground turn and an unavailable snapshot.
             // Keep using its old host until the work ends rather than blocking new prompts.
             if (feed.HasBackgroundWork) return Move.Stay;
@@ -622,6 +626,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (host.RouteOf(sessionId) is not { Current: false } on) return Move.Done;
                 if (!OpensElsewhere(on, feed)) return Move.Stay;
                 if (feed.HasBackgroundWork) return Move.Stay;
+                if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
                 if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token))
@@ -686,6 +691,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 held.Add((feed, !mine));
                 if (feed.AgentTurnRunning || feed.Asking > 0) return busy;
                 if (feed.HasBackgroundWork) return Move.Stay;
+                if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 if (!OpensElsewhere(link, feed)) return Move.Stay;
             }
             await host.StopAndForgetAsync(link, "none of its sessions is busy, and its agent cannot close them one by one");
@@ -1627,12 +1633,17 @@ public sealed partial class Conductor : IAsyncDisposable
     internal SessionFeed Feed(string sessionId)
     {
         if (!removed.ContainsKey(sessionId))
-            return feeds.GetOrAdd(sessionId, id => new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries)
-            { TurnPresenceChanged = () => machinePeers?.LocalChanged() })
+            return feeds.GetOrAdd(sessionId, id =>
             {
-                Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
-                LastClientLeft = () => IdleFromNow(id),
-                KeptHostSeen = store.Get(id)?.HostSeen,
+                var feed = new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries)
+                { TurnPresenceChanged = () => machinePeers?.LocalChanged() })
+                {
+                    Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
+                    LastClientLeft = () => IdleFromNow(id),
+                    KeptHostSeen = store.Get(id)?.HostSeen,
+                };
+                feed.CleanupActivity(options.Time.GetUtcNow());
+                return feed;
             });
         var retired = new SessionFeed(sessionId, new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries));
         retired.Retire();
@@ -4787,6 +4798,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     void IdleFromNow(string sessionId)
     {
+        if (feeds.TryGetValue(sessionId, out var activityFeed)) activityFeed.CleanupActivity(options.Time.GetUtcNow());
         var closeVersion = feeds.TryGetValue(sessionId, out var feed) ? feed.DiscardAfterCloseVersion : 0;
         if (closeVersion != 0 && feed is not null)
             RunCleanup(async () =>
@@ -4816,6 +4828,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (store.Get(sessionId) is not { Draft: false } record || !agents.TryGetValue(record.Agent, out var host) || !host.IsLive(sessionId))
             return null; // a draft goes by its own rule (DiscardDraftAsync)
         var idle = IdleTimeOf(host);
+        if (idle < options.CleanupQuietPeriod) idle = options.CleanupQuietPeriod;
         if (idle <= TimeSpan.Zero)
         {
             var now = feed.StopIdle(); // a timer started earlier no longer counts
@@ -4862,10 +4875,17 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (feed.IdleTimer != timer || feed.Retired || feed.Users > 0 || feed.Clients().Length > 0) return;
             var idle = agents.TryGetValue(store.Get(sessionId)?.Agent ?? "", out var owner) ? IdleTimeOf(owner) : options.UnloadAfter;
+            if (idle < options.CleanupQuietPeriod) idle = options.CleanupQuietPeriod;
             var quiet = options.Time.GetUtcNow() - feed.LastActivity;
             if (quiet < idle)
             {
                 StartIdle(sessionId, idle - quiet);
+                return;
+            }
+            var cleanupQuiet = options.Time.GetUtcNow() - feed.LastCleanupActivity;
+            if (cleanupQuiet < options.CleanupQuietPeriod)
+            {
+                StartIdle(sessionId, options.CleanupQuietPeriod - cleanupQuiet);
                 return;
             }
             await CloseUnheldAsync(sessionId, host => $"idle with no client for {IdleTimeOf(host)}");

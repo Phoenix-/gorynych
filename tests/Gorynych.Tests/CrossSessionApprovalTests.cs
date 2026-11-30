@@ -26,7 +26,7 @@ public sealed class CrossSessionApprovalTests
         DataDirectory = data,
         ServiceId = "t",
         PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
-        UnloadAfter = unloadAfter,
+        UnloadAfter = unloadAfter, CleanupQuietPeriod = TimeSpan.Zero,
     }, adapters);
 
     static async Task<string> NewPromptedAsync(TestClient client, string agent, string text)

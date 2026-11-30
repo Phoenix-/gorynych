@@ -21,7 +21,7 @@ public sealed class OpenElsewhereTests
         DataDirectory = data,
         ServiceId = "t",
         PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
-        UnloadAfter = TimeSpan.Zero, // a session its client left is unloaded at once
+        UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero, // a session its client left is unloaded at once
     }, adapters);
 
     static async Task<string> NewPromptedAsync(TestClient client, string agent, string text)
