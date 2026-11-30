@@ -35,6 +35,7 @@ public sealed class SessionJournal
     readonly int maxEntries;
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
+    internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
     bool turns;
     long last; // the newest entry's position; valid once loaded
@@ -110,9 +111,11 @@ public sealed class SessionJournal
     public void AppendMany(IReadOnlyList<JsonNode> updates)
     {
         if (updates.Count == 0) return;
+        bool changed;
         lock (gate)
         {
             var all = Load();
+            var hadTurns = turns;
             foreach (var update in updates)
                 if (update is JsonObject o) SetPosition(o, ++last);
             var added = updates.Select(u => u.ToJsonString(LineOptions)).ToList();
@@ -138,7 +141,9 @@ public sealed class SessionJournal
                 lines = null; last = 0; turns = false;
                 throw;
             }
+            changed = hadTurns != turns;
         }
+        if (changed) TurnPresenceChanged?.Invoke();
     }
 
     /// <summary>The <c>messageId</c>s of steered messages the journal already holds, for recovery's one entry.</summary>
@@ -326,9 +331,11 @@ public sealed class SessionJournal
     /// </summary>
     public void Replace(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed)
     {
+        bool changed;
         lock (gate)
         {
             Load(); // for the last position
+            var hadTurns = turns;
             var list = entries.ToList();
             foreach (var entry in list)
                 if (entry is JsonObject o) SetPosition(o, ++last);
@@ -358,7 +365,9 @@ public sealed class SessionJournal
             if (all.Count > maxEntries) Compact(all);
             Rewrite(all);
             lines = all;
+            changed = hadTurns != turns;
         }
+        if (changed) TurnPresenceChanged?.Invoke();
     }
 
     List<string> Load()

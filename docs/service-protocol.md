@@ -466,7 +466,7 @@ handshake and refreshes the directory; no transitive forwarding is allowed.
   a failed or invalid refresh retains the previous snapshot as stale and retries. Each page request
   is canceled on its 15-second timeout; a timeout during either the write or the response closes the
   hung connection, so the dialer reconnects and the acceptor waits for a new handshake. Notifications
-  are coalesced for one second. The directory includes the service's listed local sessions; it does
+  are coalesced for one second. The directory includes the service's non-archived local sessions with history (not drafts or deleted, and titled or with a journaled turn), the same as local list_agents except for its caller-self exclusion; it does
   not export outside mailboxes, drafts, deleted or archived sessions.
 
 `list_agents` and the outside server's `list_sessions` add a separate remote block with a

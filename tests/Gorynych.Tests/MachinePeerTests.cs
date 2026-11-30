@@ -235,6 +235,9 @@ public sealed class MachinePeerTests
         remote.Store.Update("work-1", "fake", r => { r.Title = "work one"; r.Cwd = "C:/work"; });
         remote.Store.Update("work-2", "fake", r => { r.Title = "work two"; r.Cwd = "C:/work"; });
         remote.Store.Update("work-hidden", "fake", r => { r.Title = "archived"; r.Archived = true; });
+        remote.Store.Update("work-empty", "fake", r => r.Cwd = "C:/work");
+        remote.Store.Update("work-draft", "fake", r => { r.Title = "draft"; r.Draft = true; });
+        remote.Store.Update("work-deleted", "fake", r => { r.Title = "deleted"; r.Deleted = true; });
         var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
         using var stop = new CancellationTokenSource();
         var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
@@ -246,6 +249,19 @@ public sealed class MachinePeerTests
             local.Store.Update("home-1", "fake", r => { r.Title = "home one"; r.Cwd = "C:/home"; });
             var work = await WaitDirectory(local, "work", d => (bool?)d["stale"] == false && ((JsonArray)d["sessions"]!).Count == 2);
             CollectionAssert.AreEquivalent(new[] { "work-1", "work-2" }, ((JsonArray)work["sessions"]!).Select(s => (string)s!["session_id"]!).ToArray());
+            var localIds = ((JsonArray)(await remote.PeerListAsync(null, false, CancellationToken.None))["sessions"]!).Select(s => (string)s!["session_id"]!).ToArray();
+            CollectionAssert.AreEquivalent(localIds, ((JsonArray)work["sessions"]!).Select(s => (string)s!["session_id"]!).ToArray());
+            Assert.IsFalse(localIds.Contains("work-empty"));
+            // Let the earlier overlay notices drain before testing the journal-only change.
+            await Task.Delay(TimeSpan.FromMilliseconds(1500));
+            // This untitled non-draft gains its first turn without any overlay update. The journal
+            // must invalidate the peer's directory, and both list paths must now agree.
+            await remote.Feed("work-empty").PublishAsync(new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "first turn" } }, null, () => { });
+            work = await WaitDirectory(local, "work", d => (bool?)d["stale"] == false && ((JsonArray)d["sessions"]!).Count == 3);
+            localIds = ((JsonArray)(await remote.PeerListAsync(null, false, CancellationToken.None))["sessions"]!).Select(s => (string)s!["session_id"]!).ToArray();
+            CollectionAssert.AreEquivalent(localIds, ((JsonArray)work["sessions"]!).Select(s => (string)s!["session_id"]!).ToArray());
+            Assert.IsTrue(localIds.Contains("work-empty"));
+            remote.Store.Update("work-empty", "fake", r => r.Archived = true);
             var home = await WaitDirectory(remote, "home", d => (bool?)d["stale"] == false && ((JsonArray)d["sessions"]!).Count == 1);
             Assert.AreEqual("home-1", (string?)home["sessions"]?[0]?["session_id"]);
             remote.Store.Update("work-2", "fake", r => r.Archived = true);

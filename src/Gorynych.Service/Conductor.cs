@@ -1627,7 +1627,8 @@ public sealed partial class Conductor : IAsyncDisposable
     internal SessionFeed Feed(string sessionId)
     {
         if (!removed.ContainsKey(sessionId))
-            return feeds.GetOrAdd(sessionId, id => new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries))
+            return feeds.GetOrAdd(sessionId, id => new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries)
+            { TurnPresenceChanged = () => machinePeers?.LocalChanged() })
             {
                 Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                 LastClientLeft = () => IdleFromNow(id),
@@ -6000,7 +6001,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         var cursor = (string?)parameters?["cursor"];
         var offset = DecodeCursor(cursor);
-        var entries = store.All().Where(r => r.Listed && !r.Archived)
+        var entries = store.All().Where(r => HasHistory(r) && !r.Archived)
             .Select(r => (Record: r, Live: agents.TryGetValue(r.Agent, out var host) && host.IsLive(r.SessionId)))
             .OrderByDescending(r => r.Live).ThenByDescending(r => r.Record.UpdatedAt)
             .ThenBy(r => r.Record.SessionId, StringComparer.Ordinal).ToList();
