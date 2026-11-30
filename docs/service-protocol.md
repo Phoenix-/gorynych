@@ -429,7 +429,11 @@ The service validates and reads the file at startup, and starts one outgoing con
 Changes take effect on the next service start. Home configures `ssh -T ... Gorynych.Service.exe peer`
 for R-PC-167; work needs no entry. The singular `peer` bridge connects its stdio to its own
 service's pipe, starting the service using the same rules as `acp`; the caller declares the peer
-identity in `initialize`. It is distinct from the per-session `peers` MCP server. SSH supplies transport
+identity in `initialize`. The bridge requires that peer-marked request first and forwards only
+peer methods, JSON-RPC responses and cancellation thereafter, including for pipelined input.
+The dialing endpoint likewise serves only the implemented peer methods; it never routes ACP
+session, filesystem or management requests to the local conductor. The bridge is distinct from
+the per-session `peers` MCP server. SSH supplies transport
 authentication. A dropped link reconnects with jittered exponential backoff, from about one
 second to at most 60 seconds; a connection stable for a minute resets the backoff. The service
 logs child stderr with rate limiting and stops its own child on shutdown. `status` shows each
@@ -459,7 +463,8 @@ handshake and refreshes the directory; no transitive forwarding is allowed.
   the receiver refetches all pages. Changes during a fetch require another refresh. On a drop,
   retain the last directory as stale and mark the peer unreachable; never treat stale entries as
   evidence that a session is still available. Refresh is bounded to 200 pages and 10,000 entries;
-  a failed or invalid refresh retains the previous snapshot as stale and retries. Notifications
+  a failed or invalid refresh retains the previous snapshot as stale and retries. Each page request
+  is canceled on its 15-second timeout, so a hung peer cannot accumulate pending RPCs. Notifications
   are coalesced for one second. The directory includes the service's listed local sessions; it does
   not export outside mailboxes, drafts, deleted or archived sessions.
 
@@ -485,17 +490,18 @@ addresses remote sessions. Outside mailboxes do not send across machines.
   it through its local mailbox, with the remote origin in the header. A turn result sets
   `gorynych/turnResult` to prevent an automatic-answer loop. Cross-machine child creation is not supported.
 
-For a direct send or explicit reply, the sender chooses a GUID as both idempotency key and
+For a direct send, explicit reply or automatic result, the sender chooses a GUID as both idempotency key and
 `gorynych/originMessageId`, and persists the return-route identity before sending, without the
 message text or a sender outbox. The receiver uses that ID for the accepted message. Route
 records are bounded to 10,000 and retained at least 24 hours across restart; new admissions
-remove expired records and refuse if still full. Automatic turn results do not reserve another
-return route.
+remove expired records and refuse if still full. A reply to an automatic result uses that result's
+own saved route. The route records identity and a fingerprint, not a queued result or its text.
 
 The sender creates a fresh unpredictable key per logical message and reuses it, unchanged with
 the entire payload, for every retry. The receiver scopes keys by peer identity, durably commits
 the key, payload identity, message ID and accepted delivery atomically, and returns the original
-ID for a duplicate. Reuse with different parameters is an error. Keep dedupe records at least
+ID for a duplicate. A duplicate also wakes any still-pending delivery; a write that published but
+then failed is reconciled and its recovered pending delivery is woken. Reuse with different parameters is an error. Keep dedupe records at least
 24 hours across restarts; bound storage to 10,000 keys per peer and reject new sends if full before records
 can safely expire. Never evict a retained key to accept another send. The automatic retry window
 is 30 seconds from loss of an in-flight request, within retention. Once forgotten,

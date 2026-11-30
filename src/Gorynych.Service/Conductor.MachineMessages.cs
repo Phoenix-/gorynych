@@ -48,11 +48,16 @@ public sealed partial class Conductor
         if (source is null) { Log($"peer {machine}: turn result for {turn.MessageId} dropped because the session is gone"); return; }
         var title = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
         var key = Guid.NewGuid().ToString("N");
-        var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["inReplyTo"] = turn.MessageId,
-            ["from"] = new JsonObject { ["sessionId"] = turn.Recipient, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName, ["fullAccess"] = InFullAccess(turn.Recipient) },
-            ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = key, ["gorynych/turnResult"] = true } };
-        try { await SendMachineWireAsync(machine, rpc, args, ct); }
-        catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException)
+        try
+        {
+            var origin = new JsonObject { ["sessionId"] = turn.Recipient, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName, ["fullAccess"] = InFullAccess(turn.Recipient) };
+            origin = mailbox.ReserveMachineOutbound(key, machine, turn.Recipient, target, text, origin, turn.MessageId)["origin"]!.DeepClone().AsObject();
+            var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["inReplyTo"] = turn.MessageId, ["from"] = origin,
+                ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = key, ["gorynych/originMessageId"] = key, ["gorynych/turnResult"] = true } };
+            var accepted = await SendMachineWireAsync(machine, rpc, args, ct);
+            mailbox.AssociateMachineOutbound(key, accepted);
+        }
+        catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException)
         { Log($"peer {machine}: turn result for {turn.MessageId} dropped: {e.Message}"); }
     }
     internal async Task<JsonNode?> SendMachineMessageAsync(string sender, string target, string text, string requestId, string? selectedMachine, CancellationToken ct)
@@ -151,7 +156,10 @@ public sealed partial class Conductor
         try
         {
             if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is { } existing)
+            {
+                QueueMailbox(target);
                 return new JsonObject { ["messageId"] = existing };
+            }
         }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
 
@@ -172,6 +180,19 @@ public sealed partial class Conductor
             try { messageId = mailbox.AcceptMachine(peer, key, target, text, origin, inReplyTo, automatic, proposedId); }
             catch (InvalidOperationException e) when (e.Message == "Machine peer deduplication store is full")
             { throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Machine \"{MachineName}\" cannot accept the message because its peer deduplication store is full. The message was not accepted. Try again later or ask the user to relay it by hand."); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Save may have published and reconciled despite reporting an error. Wake any
+                // recovered pending entry, even before the sender has a chance to retry.
+                try
+                {
+                    if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is not null)
+                        QueueMailbox(target);
+                }
+                catch (Exception recovery) when (recovery is IOException or UnauthorizedAccessException or InvalidOperationException)
+                { ServiceLog.Warn($"peer {peer}: cannot reconcile accepted message: {recovery.Message}"); }
+                throw;
+            }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
             QueueMailbox(target);
             if (options.MachineAcceptedForTests is { } accepted) await accepted();

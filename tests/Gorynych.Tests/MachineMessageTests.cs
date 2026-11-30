@@ -195,6 +195,44 @@ public sealed class MachineMessageTests
     }
 
     [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task ReconciledAcceptanceAndDuplicateReceiptBothWakePendingRecipients()
+    {
+        var prompts = new ConcurrentQueue<string>();
+        await using var work = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "work", MachineName = "work" }, [Adapter(prompts)]);
+        Add(work, "work-id", "Work"); Add(work, "work-2", "Second");
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
+        try
+        {
+            var stream = await Gorynych.Acp.Hosting.ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(5)); Assert.IsNotNull(stream);
+            await using var rpc = new JsonRpcConnection(stream, stream, "reconcile-test"); rpc.Start();
+            await rpc.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(),
+                ["clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" }, ["_meta"] = new JsonObject { ["gorynych/peer"] = true, ["gorynych/machine"] = "home" } });
+            var fired = 0;
+            work.ReplyMailbox.WriteFile = (path, json) =>
+            {
+                Gorynych.Acp.Hosting.AtomicFile.WriteAllText(path, json);
+                if (json.Contains("machineReceipts", StringComparison.Ordinal) && Interlocked.Exchange(ref fired, 1) == 0)
+                    throw new IOException("published before acknowledgement");
+            };
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("reconciled-key", "reconciled message")));
+            await Wait(() => prompts.Any(p => p.Contains("reconciled message")));
+            var recovered = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("reconciled-key", "reconciled message"));
+            Assert.IsNotNull(recovered?["messageId"]);
+            Assert.AreEqual(1, work.ReplyMailbox.Read("work-id", 0, 100).Count(x => (string?)x["text"] == "reconciled message"));
+
+            var origin = new JsonObject { ["sessionId"] = "home-id", ["agent"] = "fake", ["title"] = "Home", ["machine"] = "home" };
+            var accepted = work.ReplyMailbox.AcceptMachine("home", "pending-key", "work-2", "pending message", origin);
+            var retry = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("pending-key", "pending message", "work-2"));
+            Assert.AreEqual(accepted, (string?)retry?["messageId"]);
+            await Wait(() => prompts.Any(p => p.Contains("pending message")));
+            Assert.AreEqual(1, work.ReplyMailbox.Read("work-2", 0, 100).Count(x => (string?)x["text"] == "pending message"));
+        }
+        finally { stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     [Timeout(60000, CooperativeCancellation = true)]
@@ -246,10 +284,10 @@ public sealed class MachineMessageTests
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task PeerTerminalResultUsesTheLinkOrIsLoggedAndDropped(bool disconnected)
     {
-        var messages = new ConcurrentQueue<string>(); var logs = new ConcurrentQueue<string>();
+        var messages = new ConcurrentQueue<string>(); var workMessages = new ConcurrentQueue<string>(); var logs = new ConcurrentQueue<string>();
         var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
         await using var work = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "work", MachineName = "work",
-            MachineResultLogForTests = line => logs.Enqueue(line) }, [Adapter(new ConcurrentQueue<string>())]);
+            MachineResultLogForTests = line => logs.Enqueue(line) }, [Adapter(workMessages)]);
         Add(work, "work-id", "Work");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
         var dir = TestDirs.New();
@@ -289,6 +327,11 @@ public sealed class MachineMessageTests
                 StringAssert.Contains(prompt, "from session_id work-id (fake, \"Work\") on work");
                 StringAssert.Contains(prompt, "reply_to " + id);
                 Assert.AreEqual(1, messages.Count(p => p.Contains("terminal answer")));
+                var automatic = home.ReplyMailbox.Read("home-id", 0, 50).Single(x => (string?)x["replyTo"] == id);
+                var followup = await home.SendMachineReplyAsync("home-id", (string)automatic["id"]!, "result follow-up", Guid.NewGuid().ToString("N"), CancellationToken.None);
+                Assert.AreEqual("accepted", (string?)followup?["status"]);
+                await Wait(() => workMessages.Any(p => p.Contains("result follow-up")));
+                StringAssert.Contains(workMessages.Single(p => p.Contains("result follow-up")), "reply_to " + (string)automatic["id"]!);
             }
         }
         finally { await home.DisposeAsync(); stop.Cancel(); await listener; }

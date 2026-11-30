@@ -112,12 +112,79 @@ public sealed class MachinePeerTests
             var secondPid = (int)second["processId"]!;
             var incoming = await WaitPeer(remote, p => (string?)p["name"] == "home" && (bool?)p["connected"] == true);
             Assert.AreEqual("incoming", (string?)incoming["direction"]);
+            var reverse = remote.MachineConnection("home")!;
+            foreach (var method in new[] { "session/new", "session/prompt", "_gorynych/restart", "fs/read_text_file", "_gorynych/send_message" })
+            {
+                var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reverse.SendRequestAsync(method, new JsonObject { ["sessionId"] = "x" }));
+                Assert.AreEqual(JsonRpcException.MethodNotFound, error.Code);
+            }
+            Assert.IsNotNull((await reverse.SendRequestAsync("_gorynych/peer/sessions", new JsonObject()))?["sessions"]);
             var service = StatusCommand.Report("p", dir, local.Status(), [] )["service"];
             Assert.AreEqual("work", (string?)service?["machinePeers"]?[0]?["name"]);
             await local.DisposeAsync();
             Assert.ThrowsExactly<ArgumentException>(() => Process.GetProcessById(secondPid));
         }
         finally { await local.DisposeAsync(); stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    public async Task BridgeFiltersPipelinedAcpMethodsAndRejectsPlainInitialization()
+    {
+        static MemoryStream Data(string text) => new(System.Text.Encoding.UTF8.GetBytes(text));
+        await using var output = new MemoryStream();
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => PeerCommand.RelayPeerInputAsync(
+            Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"), output, CancellationToken.None));
+        Assert.AreEqual(0L, output.Length);
+        var peerInit = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"_meta\":{\"gorynych/peer\":true,\"gorynych/machine\":\"work\"}}}";
+        await using var filtered = new MemoryStream();
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => PeerCommand.RelayPeerInputAsync(
+            Data(peerInit + "\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}\n"), filtered, CancellationToken.None));
+        Assert.AreEqual(peerInit + "\n", System.Text.Encoding.UTF8.GetString(filtered.ToArray()));
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task BridgeProcessRejectsPlainAcpInitialization()
+    {
+        var adapter = new ScriptedAdapter("fake", (agent, req, ct) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", MachineName = "home" }, [adapter]);
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(conductor, pipe, stop.Token);
+        using var process = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")))
+        { ArgumentList = { "peer", "--pipe", pipe }, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true })!;
+        try
+        {
+            await using var rpc = new JsonRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, "plain-acp-test"); rpc.Start();
+            await Assert.ThrowsExactlyAsync<IOException>(() => rpc.SendRequestAsync("initialize", Init()).WaitAsync(TimeSpan.FromSeconds(10)));
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreNotEqual(0, process.ExitCode);
+        }
+        finally { if (!process.HasExited) process.Kill(); await process.WaitForExitAsync(); stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task DirectoryTimeoutCancelsEveryUnansweredRpc()
+    {
+        using var stop = new CancellationTokenSource();
+        var link = new DuplexLink(); var canceled = 0; var active = 0; var maxActive = 0;
+        await using var server = new JsonRpcConnection(link.AgentEnd.Input, link.AgentEnd.Output, "hung-peer");
+        server.RequestHandler = async (request, ct) =>
+        {
+            var n = Interlocked.Increment(ref active); maxActive = Math.Max(maxActive, n);
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); return null; }
+            catch (OperationCanceledException) { Interlocked.Increment(ref canceled); throw; }
+            finally { Interlocked.Decrement(ref active); }
+        };
+        server.Start();
+        await using var client = new JsonRpcConnection(link.ClientEnd.Input, link.ClientEnd.Output, "directory-client"); client.Start();
+        var directory = new PeerDirectory("work", stop.Token, TimeSpan.FromMilliseconds(60), TimeSpan.FromMilliseconds(40));
+        directory.Bind(client);
+        await LinkHarness.Until(() => Volatile.Read(ref canceled) >= 3, "directory requests canceled").WaitAsync(TimeSpan.FromSeconds(10));
+        stop.Cancel();
+        await LinkHarness.Until(() => Volatile.Read(ref active) == 0, "no unanswered requests remain").WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsLessThanOrEqualTo(1, maxActive);
+        Assert.IsTrue((bool?)directory.Snapshot()["stale"] == true);
     }
 
     [TestMethod]

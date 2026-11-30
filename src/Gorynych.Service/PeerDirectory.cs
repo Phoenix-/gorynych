@@ -4,7 +4,7 @@ using Gorynych.Acp.JsonRpc;
 namespace Gorynych.Service;
 
 /// <summary>A bounded last-known directory, refreshed on each connection and invalidation.</summary>
-internal sealed class PeerDirectory(string name, CancellationToken stopping)
+internal sealed class PeerDirectory(string name, CancellationToken stopping, TimeSpan? requestTimeout = null, TimeSpan? retryDelay = null)
 {
     readonly object gate = new();
     JsonRpcConnection? connection;
@@ -63,8 +63,9 @@ internal sealed class PeerDirectory(string name, CancellationToken stopping)
                 for (var page = 0; ; page++)
                 {
                     if (page >= 200) throw new IOException("Peer directory exceeds 200 pages");
-                    var result = await rpc.SendRequestAsync("_gorynych/peer/sessions", new JsonObject { ["cursor"] = cursor }, stopping)
-                        .WaitAsync(TimeSpan.FromSeconds(15), stopping);
+                    using var pageTimeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                    pageTimeout.CancelAfter(requestTimeout ?? TimeSpan.FromSeconds(15));
+                    var result = await rpc.SendRequestAsync("_gorynych/peer/sessions", new JsonObject { ["cursor"] = cursor }, pageTimeout.Token);
                     if (result?["sessions"] is not JsonArray pageRows) throw new IOException("Invalid peer directory page");
                     foreach (var node in pageRows)
                     {
@@ -88,7 +89,7 @@ internal sealed class PeerDirectory(string name, CancellationToken stopping)
             {
                 ServiceLog.Warn($"peer {name}: directory refresh failed: {e.Message}");
                 lock (gate) { if (ReferenceEquals(connection, rpc)) stale = true; }
-                try { await Task.Delay(TimeSpan.FromSeconds(1), stopping); }
+                try { await Task.Delay(retryDelay ?? TimeSpan.FromSeconds(1), stopping); }
                 catch (OperationCanceledException) { lock (gate) fetching = false; return; }
             }
         }

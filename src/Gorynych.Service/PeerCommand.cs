@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
@@ -71,7 +73,7 @@ internal static class PeerCommand
         {
             await using var service = await AcpBridge.ConnectOrStartAsync(pipe, line.ServiceArguments("--pipe"));
             using var stop = new CancellationTokenSource();
-            var input = Console.OpenStandardInput().CopyToAsync(service, stop.Token);
+            var input = RelayPeerInputAsync(Console.OpenStandardInput(), service, stop.Token);
             var output = service.CopyToAsync(Console.OpenStandardOutput(), stop.Token);
             await await Task.WhenAny(input, output);
             stop.Cancel();
@@ -81,6 +83,39 @@ internal static class PeerCommand
         {
             Console.Error.WriteLine($"gorynych peer: cannot reach service on pipe {pipe}: {e.Message}{AcpBridge.Hint(e)}");
             return 1;
+        }
+    }
+
+    // The bridge shares the ordinary service pipe, so constrain its input independently of
+    // the service's dispatch. In particular, pipelined requests cannot race initialize and
+    // reach an ordinary ACP method before the peer identity has been installed.
+    internal static async Task RelayPeerInputAsync(Stream input, Stream output, CancellationToken ct)
+    {
+        using var reader = new StreamReader(input, new UTF8Encoding(false, true), false, 4096, leaveOpen: true);
+        await using var writer = new StreamWriter(output, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
+        var first = true;
+        while (await reader.ReadLineAsync(ct) is { } line)
+        {
+            JsonObject message;
+            try { message = JsonNode.Parse(line) as JsonObject ?? throw new InvalidDataException("peer expects a JSON-RPC object"); }
+            catch (JsonException e) { throw new InvalidDataException("peer expects valid JSON-RPC", e); }
+            if (first)
+            {
+                if ((string?)message["method"] != "initialize" || message["id"] is null ||
+                    (bool?)message["params"]?["_meta"]?["gorynych/peer"] != true ||
+                    (string?)message["params"]?["_meta"]?["gorynych/machine"] is not { Length: > 0 })
+                    throw new InvalidDataException("peer requires initialize with a machine peer identity");
+                first = false;
+            }
+            else if (message["method"] is { } method)
+            {
+                if (method is not JsonValue value || !value.TryGetValue<string>(out var name) || name is null ||
+                    !(name.StartsWith("_gorynych/peer/", StringComparison.Ordinal) || name == "$/cancel_request"))
+                    throw new InvalidDataException("peer connection accepts only peer methods");
+            }
+            else if (message["id"] is null || (!message.ContainsKey("result") && !message.ContainsKey("error")))
+                throw new InvalidDataException("peer expects a JSON-RPC response");
+            await writer.WriteLineAsync(line.AsMemory(), ct);
         }
     }
 }
