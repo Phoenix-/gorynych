@@ -7,7 +7,7 @@ internal sealed record DshTool(string SessionId, string ToolCallId, string Name,
 
 /// <summary>
 /// What DSH's ACP leaves out of a tool call and the proxy adds: an ACP kind, a readable title,
-/// locations and diffs, all from DSH's tool name and arguments (docs/adapters.md, "DeepSeek Harness").
+/// locations, shell descriptions and diffs, all from DSH's tool name and arguments (docs/adapters.md, "DeepSeek Harness").
 /// </summary>
 internal static class DshMap
 {
@@ -48,6 +48,12 @@ internal static class DshMap
         if (arg is null) return name;
         return name is "pwsh" or "bash" ? arg : $"{name} {arg}";
     }
+
+    /// <summary>A shell call's description as ACP text content, when present.</summary>
+    public static JsonObject? DescriptionOf(DshTool tool) =>
+        tool.Name is "pwsh" or "bash" && Str(tool.Input, "description") is { } description
+            ? new JsonObject { ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = description } }
+            : null;
 
     /// <summary>The files a call touches, as ACP locations with absolute paths; a shell call's folder.</summary>
     public static JsonArray? LocationsOf(string name, JsonNode? input, string? cwd)

@@ -1288,10 +1288,11 @@ The full-access process runs DSH's `danger-full-access` sandbox with approval `a
     - `todo_write` and the goal tools → `think`;
     - everything else → `other`;
   - **titles:**
-    - a shell call by its `description`, with the command in `rawInput`;
+    - a shell call by its command, falling back to its `description`;
     - a file tool with its path, a search with its pattern;
     - MCP tools keep `mcp__<server>__<tool>`, which pre-allowing and `read_session` read;
   - **locations:** `file_path` resolved against the session's folder, or the shell's working folder;
+  - **shell content:** the description as text before any output, including replacement updates;
   - **diffs:** `write` (new text) and `edit` (`old_string` → `new_string`).
 - **The gorynych tools.** DSH runs MCP tools without asking, which is what the service wants
   of every agent for them; it asks the person itself where it must, before a spawn and before a
@@ -1355,7 +1356,7 @@ Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kim
 
 ### Command tool display and ACP alignment
 
-ACP v1 has no command field on a tool call. Claude's Bash and PowerShell calls put the command in the free-text `title` (flattened and limited to 120 characters) and the description in text content, following [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/src/tool-calls/reporters/bash.ts). `description` takes precedence over `command_description`.
+ACP v1 has no command field on a tool call. Claude's Bash and PowerShell and DSH's bash and pwsh calls put the command in the free-text `title` and the description in text content, following [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/src/tool-calls/reporters/bash.ts). Claude flattens and limits the title to 120 characters, and reads `description` before `command_description`.
 
 A possible v1 follow-up is the de-facto `_meta.terminal_info`, `terminal_output` (or `terminal_output_delta`), and `terminal_exit` extension used by codex-acp and claude-agent-acp when `clientCapabilities._meta.terminal_output` is declared; Zed renders it. Gorynych does not implement it.
 
