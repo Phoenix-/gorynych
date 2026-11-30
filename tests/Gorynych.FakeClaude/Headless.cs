@@ -595,7 +595,26 @@ static partial class FakeHeadless
                     ["uuid"] = Guid.NewGuid().ToString(), ["message"] = new JsonObject { ["role"] = "user",
                         ["content"] = "<task-notification>background task completed</task-notification>" } });
                 File.WriteAllText(Path.Combine(Environment.CurrentDirectory, "self-task-input-sent"), "");
-                while (!File.Exists(Path.Combine(Environment.CurrentDirectory, "release-self-output"))) await Task.Delay(20);
+                while (!File.Exists(Path.Combine(Environment.CurrentDirectory, "release-self-output")) && !interrupted.Task.IsCompleted) await Task.Delay(20);
+                if (interrupted.Task.IsCompleted)
+                {
+                    if (prompt.Contains("native-auth-after-interrupt", StringComparison.Ordinal))
+                    {
+                        await WriteAsync(new JsonObject { ["type"] = "assistant", ["error"] = "authentication_failed", ["session_id"] = sessionId,
+                            ["message"] = new JsonObject { ["id"] = Guid.NewGuid().ToString(), ["role"] = "assistant", ["content"] = new JsonArray() } });
+                        await WriteAsync(new JsonObject { ["type"] = "result", ["subtype"] = "error_during_execution", ["is_error"] = true,
+                            ["session_id"] = sessionId, ["errors"] = new JsonArray("authentication failed") });
+                        return;
+                    }
+                    if (prompt.Contains("native-success-after-interrupt", StringComparison.Ordinal))
+                    {
+                        await ResultAsync(sessionId, "finished despite interrupt");
+                        return;
+                    }
+                    await WriteAsync(new JsonObject { ["type"] = "result", ["subtype"] = "error_during_execution", ["is_error"] = true,
+                        ["session_id"] = sessionId, ["terminal_reason"] = "aborted_tools", ["errors"] = new JsonArray("interrupted") });
+                    return;
+                }
             }
             if (prompt.Contains("early-message-start-probe", StringComparison.Ordinal))
                 await StreamAsync(sessionId, new JsonObject { ["type"] = "message_start", ["message"] = new JsonObject { ["id"] = Guid.NewGuid().ToString() } });

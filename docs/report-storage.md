@@ -2,6 +2,14 @@
 
 The production conductor and configured adapter hosts use these internal primitives for eligible service-controlled child prompts. Managed retrieval and durable report delivery are connected; a report does not complete an assignment. Callers construct `ReportIdentity` from
 trusted service/host state and authenticate a session before `Read`, `List` or `Preview`.
+
+For an interrupted Claude headless self-started turn, the host (or an in-process
+conductor) also publishes a `native` report using the retained parent identity.
+It captures only bounded observed text and marks the report incomplete. Its public
+outcome is `interrupted`, with `cancelReason` from the observed client or service
+stop. A successful native result after a cancellation request does not establish
+an interruption. A host without a conductor can publish the report before its
+forced orphan exit; the next conductor delivers the pending outbox item.
 `Recoverable` is a trusted service-side inventory, not a peer API.
 
 Assignment reads expose the most recently reserved published, non-legacy report with the exact

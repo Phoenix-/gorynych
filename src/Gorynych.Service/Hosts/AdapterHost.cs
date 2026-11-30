@@ -62,6 +62,7 @@ public sealed class AdapterHostOptions
     internal Func<string, Task>? AfterCompletionHandlerForTests { get; init; }
     internal Action<string>? AfterCompletionHandlerFinallyForTests { get; init; }
     internal Action<ReportCapture>? CaptureOpened { get; init; }
+    internal Func<string, SessionRecord?>? NativeReportSession { get; init; }
     internal Action? BeforeProducerEvidence { get; init; }
     internal Action? TerminalDeferredForTests { get; init; }
     internal bool PeerTerminal { get; init; }
@@ -120,6 +121,13 @@ public sealed class AdapterHost
     readonly HashSet<string> live = new(StringComparer.Ordinal);
     readonly Dictionary<string, SessionConfiguration> configurations = new(StringComparer.Ordinal);
     readonly Dictionary<string, JsonObject> activities = new(StringComparer.Ordinal);
+    sealed class NativeReport(string child, string parent, string key)
+    {
+        public readonly string Child = child, Parent = parent, Key = key;
+        public readonly StringBuilder Text = new();
+        public string? CancelOrigin;
+    }
+    readonly Dictionary<string, NativeReport> nativeReports = new(StringComparer.Ordinal);
     readonly Queue<Kept> buffer = new();
     long bufferedBytes;
     readonly Dictionary<string, long> dropped = new(StringComparer.Ordinal); // per session, the newest update the buffer let go
@@ -1008,20 +1016,30 @@ public sealed class AdapterHost
         if (alone < (busy ? options.OrphanBusy : options.OrphanIdle)) return false;
         if (!busy && quiet < options.OrphanQuietPeriod) return false;
         List<string> running;
-        lock (state) running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>().Distinct().ToList();
+        lock (state) running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>()
+            .Concat(activities.Where(pair => (bool?)pair.Value["agentTurn"] == true).Select(pair => pair.Key)).Distinct().ToList();
         Log($"no conductor for {alone.TotalSeconds:0} s; cancelling {running.Count} turns and exiting");
         foreach (var sessionId in running)
         {
             var turn = CapturedTurn(sessionId);
-            await WriteToAgentAsync(Notification(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }), () => MarkCancel(turn, "service"));
+            var native = CapturedNativeTurn(sessionId);
+            await sendGate.WaitAsync();
+            try
+            {
+                await WriteToAgentAsync(Notification(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }),
+                    () => { MarkCancel(turn, "service"); MarkNativeCancel(native, "service"); });
+            }
+            finally { sendGate.Release(); }
         }
         var grace = Stopwatch.StartNew();
         while (grace.Elapsed < options.CancelGrace)
         {
             lock (state)
-                if (!forwarded.Values.Any(f => f.Method == AcpMethods.Agent.SessionPrompt)) break;
+                if (!forwarded.Values.Any(f => f.Method == AcpMethods.Agent.SessionPrompt) &&
+                    !activities.Values.Any(activity => (bool?)activity["agentTurn"] == true)) break;
             await Task.Delay(100);
         }
+        InterruptNativeReports();
         ended.TrySetResult(2);
         return true;
     }
@@ -1139,7 +1157,14 @@ public sealed class AdapterHost
             return;
         }
         var cancelledTurn = cancelSession is null ? null : CapturedTurn(cancelSession);
-        await WriteToAgentAsync(message, cancelledTurn is null ? null : () => MarkCancel(cancelledTurn, cancelOrigin!));
+        var cancelledNative = cancelSession is null ? null : CapturedNativeTurn(cancelSession);
+        if (cancelledNative is not null) await sendGate.WaitAsync();
+        try
+        {
+            await WriteToAgentAsync(message, cancelSession is null ? null : () =>
+            { MarkCancel(cancelledTurn, cancelOrigin ?? "unknown"); MarkNativeCancel(cancelledNative, cancelOrigin ?? "unknown"); });
+        }
+        finally { if (cancelledNative is not null) sendGate.Release(); }
     }
 
     async Task ConductorAsksAsync(Connection connection, JsonNode id, string method, JsonObject message, GuardedLease? lease = null)
@@ -1509,6 +1534,7 @@ public sealed class AdapterHost
                 return;
             case GorynychProtocol.MethodHostStop:
                 Log("the conductor stops the host");
+                InterruptNativeReports();
                 await TryWriteAsync(connection, Response(id, new JsonObject()));
                 ended.TrySetResult(0);
                 return;
@@ -1644,6 +1670,17 @@ public sealed class AdapterHost
                 await RespondAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(),
                     ["error"] = new JsonObject { ["code"] = JsonRpcException.InvalidRequest, ["message"] = "Guarded admission unresolved" } });
         }
+        else if (method == AcpMethods.Agent.SessionClose && sessionId is not null)
+        {
+            // Order a successful close write before any resulting native end notification.
+            await sendGate.WaitAsync();
+            try
+            {
+                var native = CapturedNativeTurn(sessionId);
+                await WriteToAgentAsync(message, () => MarkNativeCancel(native, "service"));
+            }
+            finally { sendGate.Release(); }
+        }
         else await WriteToAgentAsync(message);
     }
 
@@ -1656,6 +1693,8 @@ public sealed class AdapterHost
         var session = Text(message["params"]?["sessionId"]);
         var update = message["params"]?["update"];
         var type = Text(update?["sessionUpdate"]);
+        if (session is not null && subagents.RootOf(session) is null && update is JsonObject ownUpdate)
+            CaptureNativeUpdate(session, ownUpdate);
         if (session is null || type is not ("agent_message_chunk" or "tool_call")) return;
         var request = forwarded.Values.FirstOrDefault(f => f.Method == AcpMethods.Agent.SessionPrompt && f.SessionId == session && f.Capture is not null);
         if (request?.Capture is null) return;
@@ -1668,6 +1707,79 @@ public sealed class AdapterHost
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException)
         {
             request.CaptureFailure = BoundError(e.Message);
+        }
+    }
+
+    // Called under the ordered host state lock; only the bounded tail is kept before an
+    // interruption, so the resulting report explicitly describes the capture as incomplete.
+    void CaptureNativeUpdate(string session, JsonObject update)
+    {
+        var meta = update["_meta"] as JsonObject;
+        meta?.Remove("gorynych/nativeReportFailure");
+        var mark = Text(meta?[GorynychProtocol.MetaAgentTurn]);
+        if (options.Adapter == "claude" && mark == "started" && live.Contains(session) &&
+            !forwarded.Values.Any(f => f.SessionId == session && IsHistoryOperation(f.Method)) &&
+            Text(meta?[GorynychProtocol.MetaOrigin]) is null && options.ReportStore is not null && options.NativeReportSession is not null)
+        {
+            try
+            {
+                var record = options.NativeReportSession(session);
+                if (record is null) throw new InvalidOperationException("session metadata is unavailable");
+                if (record is { Deleted: false, ReportToParent: true, ParentSessionId: { } parent } && record.Agent == options.Adapter)
+                    nativeReports[session] = new NativeReport(session, parent, $"native:{options.HostId}:{seq + 1}");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            {
+                var failure = BoundError("Native report admission failed: " + e.Message);
+                Log($"{session}: {failure}");
+                if (meta is not null) meta["gorynych/nativeReportFailure"] = failure;
+            }
+        }
+        if (!nativeReports.TryGetValue(session, out var report)) return;
+        var type = Text(update["sessionUpdate"]);
+        if (type == "tool_call") report.Text.Clear();
+        else if (type == "agent_message_chunk" && Text(update["content"]?["text"]) is { } text)
+        {
+            report.Text.Append(text);
+            if (report.Text.Length > 2000)
+            {
+                var drop = report.Text.Length - 2000;
+                if (drop < report.Text.Length && char.IsLowSurrogate(report.Text[drop])) drop++;
+                report.Text.Remove(0, drop);
+            }
+        }
+        if (mark != "ended") return;
+        nativeReports.Remove(session);
+        if (Text(meta?["gorynych/nativeTurnOutcome"]) == "cancelled" && report.CancelOrigin is { } origin)
+        {
+            var failure = PublishNativeReport(report, origin);
+            if (failure is not null && meta is not null) meta["gorynych/nativeReportFailure"] = failure;
+        }
+    }
+
+    string? PublishNativeReport(NativeReport report, string origin)
+    {
+        if (options.ReportStore is not { } store) return "Native report store is unavailable";
+        try
+        {
+            var identity = new ReportIdentity(report.Key, report.Child, report.Parent, ReportCause.Native);
+            var id = store.Reserve(identity).ReportId;
+            using (var capture = store.OpenCapture(id))
+            {
+                var text = report.Text.ToString();
+                if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
+                if (text.Length > 0) capture.Append(text);
+                capture.SealIncomplete("Native turn output may be incomplete", "cancelled:" + origin);
+                store.Commit(id, capture);
+            }
+            store.AcknowledgeProducer(id);
+            return null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            var failure = BoundError("Native interrupted report failed: " + e.Message);
+            Log($"{report.Child}: {failure}");
+            return failure;
         }
     }
 
@@ -1703,6 +1815,27 @@ public sealed class AdapterHost
         lock (state)
             return forwarded.Values.FirstOrDefault(f => f.SessionId == session &&
                 f.Method == AcpMethods.Agent.SessionPrompt && f.Capture is not null);
+    }
+
+    NativeReport? CapturedNativeTurn(string session)
+    {
+        lock (state) return nativeReports.GetValueOrDefault(session);
+    }
+
+    void MarkNativeCancel(NativeReport? report, string origin)
+    {
+        lock (state)
+            if (report is not null && nativeReports.TryGetValue(report.Child, out var current) && ReferenceEquals(report, current))
+                report.CancelOrigin = report.CancelOrigin is null || report.CancelOrigin == origin ? origin : "unknown";
+    }
+
+    void InterruptNativeReports()
+    {
+        lock (state)
+        {
+            foreach (var report in nativeReports.Values) PublishNativeReport(report, report.CancelOrigin ?? "service");
+            nativeReports.Clear();
+        }
     }
 
     void MarkCancel(Forwarded? turn, string origin)
@@ -1889,6 +2022,7 @@ public sealed class AdapterHost
             ["hostId"] = options.HostId, ["link"] = GorynychProtocol.HostLinkVersion, ["reattached"] = reattached,
         };
         if (options.ReportStore is not null) meta[GorynychProtocol.MetaReportCapture] = new JsonObject { ["supported"] = true };
+        if (options.Adapter == "claude" && options.ReportStore is not null && options.NativeReportSession is not null) meta["gorynych/nativeTurnReports"] = true;
         if (options.ReportStore is not null && options.Generation is not null &&
             (bool?)result["_meta"]?[GorynychProtocol.CapReportNote] == true)
             meta[GorynychProtocol.CapHostReportNote] = new JsonObject { ["supported"] = true,

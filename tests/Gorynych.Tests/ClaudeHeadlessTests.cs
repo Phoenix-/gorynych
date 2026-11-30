@@ -545,6 +545,228 @@ public sealed partial class ClaudeHeadlessTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task CancelledNativeTurnProducesReportForParent(bool hosted, bool close)
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await NewAsync(client, dir);
+        var child = await NewAsync(client, dir);
+        try
+        {
+            await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+            await Until(() => service.Feed(child).HasBackgroundWork);
+            service.Store.Update(parent, "claude", r => r.Archived = true);
+            service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(child).AgentTurnRunning);
+            if (close)
+                await service.Agents["claude"].RouteOf(child)!.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = child });
+            else
+                await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await Until(() => !service.Feed(child).AgentTurnRunning);
+            await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.Cause == ReportCause.Native), "native turn report");
+            var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
+            var page = service.ReportStorage.Read(report.ReportId, parent);
+            Assert.AreEqual("interrupted", page.NativeOutcome);
+            Assert.AreEqual(close ? "service" : "client", page.CancelReason);
+            StringAssert.Contains(service.ReportEnvelope(report.ReportId, parent), "native outcome: interrupted; cancelReason: " + (close ? "service" : "client"));
+            service.Store.Update(parent, "claude", r => r.Archived = false);
+            service.QueueReportDeliveries(parent);
+            await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent receives the report");
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task CompletedNativeTurnDoesNotProduceInterruptedReport()
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await NewAsync(client, dir);
+        var child = await NewAsync(client, dir);
+        try
+        {
+            await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+            await Until(() => service.Feed(child).HasBackgroundWork);
+            service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(child).AgentTurnRunning);
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await Until(() => !service.Feed(child).AgentTurnRunning);
+            Assert.AreEqual(0, service.ReportStorage.List(child).Items.Count(x => x.Identity.Cause == ReportCause.Native));
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task NativeReportStorageFailureIsVisible(bool hosted)
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await NewAsync(client, dir);
+        var child = await NewAsync(client, dir);
+        try
+        {
+            await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+            await Until(() => service.Feed(child).HasBackgroundWork);
+            service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(child).AgentTurnRunning);
+            service.ReportStorage.WriteManifest = (_, _) => throw new IOException("native report fault");
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await LinkHarness.Until(() => service.Feed(child).Journal.ReadAll().OfType<JsonObject>().Any(u =>
+                ((string?)u["_meta"]?[GorynychProtocol.MetaReportCapture]?["failure"])?.Contains("native report fault", StringComparison.Ordinal) == true),
+                "native report failure notice");
+        }
+        finally
+        {
+            service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false, "native-success-after-interrupt")]
+    [DataRow(true, "native-success-after-interrupt")]
+    [DataRow(false, "native-auth-after-interrupt")]
+    [DataRow(true, "native-auth-after-interrupt")]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task NonInterruptedNativeResultAfterCancelIsNotReportedAsInterrupted(bool hosted, string probe)
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await NewAsync(client, dir);
+        var child = await NewAsync(client, dir);
+        try
+        {
+            await PromptAsync(client, child, "background snapshot probe delayed self task on your own " + probe);
+            await Until(() => service.Feed(child).HasBackgroundWork);
+            service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(child).AgentTurnRunning);
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await Until(() => !service.Feed(child).AgentTurnRunning);
+            Assert.AreEqual(0, service.ReportStorage.List(child).Items.Count(x => x.Identity.Cause == ReportCause.Native));
+            if (probe == "native-auth-after-interrupt") StringAssert.Contains(client.Text(), "authentication_failed");
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task OrphanTimeoutPublishesInterruptedNativeTurnReport()
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter)
+        {
+            OrphanIdle = TimeSpan.FromMilliseconds(200), OrphanBusy = TimeSpan.FromSeconds(2),
+            CancelGrace = TimeSpan.FromSeconds(2),
+            NativeReportSession = id => new SessionStore(Path.Combine(dir, "sessions.json")).Get(id),
+        };
+        var service = hosts.Conductor(dir, adapter); hosts.Service = service;
+        string parent, child;
+        try
+        {
+            await using (var client = await TestClient.ConnectAsync(service))
+            {
+                parent = await NewAsync(client, dir);
+                child = await NewAsync(client, dir);
+                await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+                await Until(() => service.Feed(child).HasBackgroundWork);
+                service.Store.Update(parent, "claude", r => r.Archived = true);
+                service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+                File.WriteAllText(Path.Combine(dir, "release-background"), "");
+                await Until(() => service.Feed(child).AgentTurnRunning);
+                await HostTests.RestartAsync(service);
+            }
+            await HostTests.GoneAsync(service, null, hosts);
+            Assert.AreEqual(2, await hosts["claude"].Run.WaitAsync(TimeSpan.FromSeconds(20)));
+            var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
+            var page = service.ReportStorage.Read(report.ReportId, parent);
+            Assert.AreEqual("interrupted", page.NativeOutcome);
+            Assert.AreEqual("service", page.CancelReason);
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task ShutdownPublishesInterruptedNativeTurnReport(bool hosted)
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
+        string parent, child;
+        await using (var client = await TestClient.ConnectAsync(service))
+        {
+            parent = await NewAsync(client, dir);
+            child = await NewAsync(client, dir);
+            await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+            await Until(() => service.Feed(child).HasBackgroundWork);
+            service.Store.Update(parent, "claude", r => r.Archived = true);
+            service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(child).AgentTurnRunning);
+        }
+        try
+        {
+            await service.DisposeAsync();
+            var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
+            var page = service.ReportStorage.Read(report.ReportId, parent);
+            Assert.AreEqual("interrupted", page.NativeOutcome);
+            Assert.AreEqual("service", page.CancelReason);
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
     [Timeout(120_000, CooperativeCancellation = true)]
     public async Task ADraftResumedAfterARestart_StartsAfreshUnderItsId_ButAnUnknownSessionIsNotFound()
     {

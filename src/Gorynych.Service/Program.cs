@@ -329,6 +329,7 @@ static async Task<int> HostCommand(CommandLine line)
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
+        NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
         PeerTerminal = line.Flag("--peer-turn-replies"),
         CompletionHostLedger = adapterName == "claude" ? new Gorynych.Service.Hosts.CompletionHostLedger(Path.Combine(data, "completion-host-ledger.json")) : null });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +

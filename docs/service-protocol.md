@@ -833,6 +833,15 @@ capture; otherwise `unknown`. This is observed cancellation evidence, not proof 
 cancel caused the native terminal. Conflicting origins, a racing terminal, legacy and in-process
 captures use `unknown`. Permission denials alone are not attributed as the cause.
 
+A Claude headless turn started by the native process has no service prompt. If it
+is interrupted by a client cancel, service shutdown, or a busy orphan host's
+forced exit, its parent receives a `native` report with outcome `interrupted` and
+the observed `cancelReason`. A normal native result after a cancel is not reported
+as interrupted. The bounded retained text is marked incomplete; the native
+transcript remains the source of the full turn. This report does not change the
+assignment outcome. An old host without native report support reports its capture
+limitation instead.
+
 `config_options` is an optional object of native config option IDs to string values, applied to
 the new child before its first prompt. It is the spawn's explicit choice, so it beats Gorynych's
 per-agent defaults for the same option; options it leaves out take those defaults, then the

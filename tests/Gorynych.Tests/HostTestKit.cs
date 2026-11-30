@@ -57,6 +57,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     public bool CaptureReports { get; set; } = true;
     // Host protocol tests can drive the receipt store without the conductor scheduling delivery.
     public ReportStore? HostReportStore { get; set; }
+    public Func<string, SessionRecord?>? NativeReportSession { get; set; }
     public CompletionHostLedger? HostCompletionLedger { get; set; }
     public Action<ReportCapture>? CaptureOpened { get; set; }
     public Action? BeforeProducerEvidence { get; set; }
@@ -109,6 +110,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
             Generation = new HostGeneration(Build, Options(adapter)),
             OrphanIdle = OrphanIdle, OrphanQuietPeriod = OrphanQuietPeriod, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
             ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CompletionHostLedger = HostCompletionLedger, CaptureOpened = CaptureOpened,
+            NativeReportSession = id => NativeReportSession is { } lookup ? lookup(id) : Service?.Store.Get(id),
             BeforeProducerEvidence = BeforeProducerEvidence, PeerTerminal = PeerTerminalForTests,
             FilterCodexIdleForTests = FilterCodexIdleForTests, IdleFrameProcessedForTests = IdleFrameProcessedForTests,
             Log = m => { lock (Said) Said.Add(m); },

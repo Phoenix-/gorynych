@@ -15,6 +15,49 @@ public sealed partial class Conductor
     internal ReportStore ReportStorage => reports;
     readonly ConcurrentDictionary<string, ReportAdmission> admittedReports = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, Lazy<bool>> reportImports = new(StringComparer.Ordinal);
+    sealed class LocalNativeReport(string child, string parent)
+    {
+        internal readonly string Child = child, Parent = parent, Key = "native:local:" + Guid.NewGuid().ToString("N");
+        internal string? CancelOrigin;
+    }
+    readonly ConcurrentDictionary<string, LocalNativeReport> localNativeReports = new(StringComparer.Ordinal);
+
+    void BeginLocalNativeReport(SessionFeed feed, SessionRecord child)
+    {
+        if (child.ParentSessionId is not { } parent) return;
+        if (localNativeReports.TryAdd(feed.SessionId, new LocalNativeReport(feed.SessionId, parent)))
+            feed.BeginTurnText(ReportLimit + 1);
+    }
+
+    void CancelLocalNativeReport(string session, string origin)
+    {
+        if (!localNativeReports.TryGetValue(session, out var report)) return;
+        lock (report) report.CancelOrigin = report.CancelOrigin is null || report.CancelOrigin == origin ? origin : "unknown";
+    }
+
+    void EndLocalNativeReport(SessionFeed feed, bool interrupted, bool shutdown = false)
+    {
+        if (!localNativeReports.TryRemove(feed.SessionId, out var report)) return;
+        var text = feed.EndTurnText();
+        if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
+        string? origin;
+        lock (report) origin = report.CancelOrigin ?? (shutdown ? "service" : null);
+        if (!interrupted || origin is null) return;
+        try
+        {
+            var id = reports.Reserve(new ReportIdentity(report.Key, report.Child, report.Parent, ReportCause.Native)).ReportId;
+            using (var capture = reports.OpenCapture(id))
+            {
+                if (text.Length > 0) capture.Append(text);
+                capture.SealIncomplete("Native turn output may be incomplete", "cancelled:" + origin);
+                reports.Commit(id, capture);
+            }
+            reports.AcknowledgeProducer(id);
+            if (!shutdown) QueueReportDelivery(id);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        { Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException("Native interrupted report failed: " + e.Message, e)))); }
+    }
     sealed class ReportPersistenceException(string message, Exception? inner = null) : Exception(message, inner);
     sealed class ReportAdmission(string id, ReportIdentity identity, bool created)
     {

@@ -24,7 +24,7 @@ internal sealed record ReportPage(string ReportId, ReportIdentity Identity, stri
     string? DispositionReason, string Outcome, string? Error, bool HasText, string? IncompleteReason, long TotalBytes,
     string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null, string CancelReason = "unknown")
 {
-    internal string NativeOutcome => Outcome;
+    internal string NativeOutcome => Identity.Cause == ReportCause.Native && Outcome == "cancelled" ? "interrupted" : Outcome;
 }
 internal sealed record ReportInfo(string ReportId, ReportIdentity Identity, string Status, string? DispositionReason, bool ProducerAck,
     string? ProducerEvidence = null, string? ProducerFailure = null, string? ProducerOutcome = null, string? ProducerError = null,

@@ -1935,6 +1935,9 @@ public sealed partial class Conductor : IAsyncDisposable
     void AgentTurn(SessionFeed feed, JsonObject update)
     {
         var mark = update["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaAgentTurn] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        if (update["_meta"] is JsonObject reportMeta && reportMeta.Remove("gorynych/nativeReportFailure", out var failureNode) &&
+            failureNode is JsonValue failure && failure.TryGetValue<string>(out var failureText))
+            Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(failureText))));
         // The user did not start it, so a client's prompt that joins it does not make it theirs (SpawnAsync).
         if (mark == "started") feed.MarkOtherSessionText();
         if (mark == "started" && feed.BeginAgentTurn())
@@ -1942,15 +1945,21 @@ public sealed partial class Conductor : IAsyncDisposable
             feed.EnterUse();
             if (!IsTrustedLiveReportTurn(feed.SessionId, update) &&
                 !feed.ClientTurn && feed.TurnGate.CurrentCount != 0 && feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
-                store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true })
-                Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(
-                    "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
+                store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true } child)
+            {
+                if (options.Hosts is null && child.Agent == "claude" && (string?)update["_meta"]?[GorynychProtocol.MetaOrigin] is null) BeginLocalNativeReport(feed, child);
+                else if (child.Agent != "claude" || (bool?)HostOf(child).RouteOf(feed.SessionId)?.Info.Meta?["gorynych/nativeTurnReports"] != true)
+                    Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(
+                        "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
+            }
         }
         else if (mark == "ended" && feed.EndAgentTurn())
         {
+            if (options.Hosts is null) EndLocalNativeReport(feed, (string?)update["_meta"]?["gorynych/nativeTurnOutcome"] == "cancelled");
             feed.TurnEnded();
             feed.ExitUse();
             IdleFromNow(feed.SessionId);
+            QueueReportDeliveries();
         }
     }
 
@@ -3666,6 +3675,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             var forwarded = @params?.DeepClone();
+            if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
             if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
             {
                 if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
@@ -3919,7 +3929,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Decides what happens to an unused draft in its agent, and does it there.</summary>
-    static async Task<DraftFate> DraftFateInAgentAsync(AgentHost host, SessionRecord record, CancellationToken ct)
+    async Task<DraftFate> DraftFateInAgentAsync(AgentHost host, SessionRecord record, CancellationToken ct)
     {
         var id = record.SessionId;
         var rpc = await host.SessionRpcAsync(id, ct);
@@ -3968,12 +3978,13 @@ public sealed partial class Conductor : IAsyncDisposable
     /// session is left to that host, where it opens again, and elsewhere only once that host has gone
     /// (<see cref="AgentHost.Pin"/>).
     /// </summary>
-    static async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct, CancellationToken deadline = default)
+    async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct, CancellationToken deadline = default)
     {
         if (host.RouteOf(sessionId) is not { } on) return true;
         rpc = on.Rpc;
         try
         {
+            if (options.Hosts is null) CancelLocalNativeReport(sessionId, "service");
             if (on.CanClose)
             {
                 using var both = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline);
@@ -6283,6 +6294,9 @@ public sealed partial class Conductor : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        if (options.Hosts is null)
+            foreach (var session in localNativeReports.Keys)
+                if (feeds.TryGetValue(session, out var feed)) EndLocalNativeReport(feed, interrupted: true, shutdown: true);
         await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
         Volatile.Read(ref reclaimSweep)?.Dispose();
