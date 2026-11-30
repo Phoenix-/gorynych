@@ -86,6 +86,7 @@ public static class ClaudeHooks
         {
             ToolCallId = (string?)e["tool_use_id"] ?? Guid.NewGuid().ToString("N"),
             Title = ToolTitle(tool, input),
+            Content = DescriptionContent(tool, input),
             Name = tool,
             Kind = KindOf(tool),
             Status = ToolCallStatus.Pending,
@@ -105,14 +106,21 @@ public static class ClaudeHooks
         };
         var text = failed ? (string?)e["error"] : OutputText(tool, e["tool_response"]);
         if (!string.IsNullOrEmpty(text))
-            update.Content = [new Content { ContentValue = new TextContent { Text = Truncate(text, 4000) } }];
+        {
+            update.Content = DescriptionContent(tool, e["tool_input"] as JsonObject) ?? [];
+            update.Content.Add(new Content { ContentValue = new TextContent { Text = Truncate(text, 4000) } });
+        }
         return update;
     }
 
-    public static SessionUpdateToolCallUpdate ToolCallStatusUpdate(string toolCallId, ToolCallStatus status, string? text = null)
+    public static SessionUpdateToolCallUpdate ToolCallStatusUpdate(string toolCallId, ToolCallStatus status, string? text = null, string? tool = null, JsonObject? input = null)
     {
         var update = new SessionUpdateToolCallUpdate { ToolCallId = toolCallId, Status = status };
-        if (text is not null) update.Content = [new Content { ContentValue = new TextContent { Text = text } }];
+        if (text is not null)
+        {
+            update.Content = DescriptionContent(tool ?? "", input) ?? [];
+            update.Content.Add(new Content { ContentValue = new TextContent { Text = text } });
+        }
         return update;
     }
 
@@ -164,6 +172,7 @@ public static class ClaudeHooks
             {
                 ToolCallId = toolCallId,
                 Title = ToolTitle(tool, input),
+                Content = DescriptionContent(tool, input),
                 Kind = KindOf(tool),
                 Status = ToolCallStatus.Pending,
                 RawInput = input?.DeepClone(),
@@ -322,7 +331,7 @@ public static class ClaudeHooks
         string? FileName() => (S("file_path") ?? S("notebook_path")) is { } p ? Path.GetFileName(p) : null;
         var title = tool switch
         {
-            "Bash" or "PowerShell" => S("description") ?? S("command"),
+            "Bash" or "PowerShell" => S("command") ?? S("description") ?? S("command_description"),
             "Read" or "Write" or "Edit" or "MultiEdit" or "NotebookEdit" => FileName() is { } f ? $"{tool} {f}" : null,
             "Grep" or "Glob" => S("pattern") is { } p ? $"{tool} {p}" : null,
             "WebFetch" => S("url") is { } u ? $"Fetch {u}" : null,
@@ -333,6 +342,14 @@ public static class ClaudeHooks
             _ => null,
         };
         return Truncate((title ?? tool).ReplaceLineEndings(" "), 120);
+    }
+
+    public static List<ToolCallContent>? DescriptionContent(string tool, JsonObject? input)
+    {
+        if (tool is not ("Bash" or "PowerShell")) return null;
+        var description = (string?)input?["description"];
+        if (string.IsNullOrEmpty(description)) description = (string?)input?["command_description"];
+        return string.IsNullOrEmpty(description) ? null : [new Content { ContentValue = new TextContent { Text = description } }];
     }
 
     static string McpTitle(string tool)

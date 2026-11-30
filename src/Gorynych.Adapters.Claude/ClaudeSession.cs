@@ -514,7 +514,7 @@ internal sealed partial class ClaudeSession : IClaudeSession
             }
             var decision = await agent.RequestPermissionAsync(ClaudeHooks.Permission(Id, toolCallId, e), ct);
             if (ClaudeHooks.IsAllowed(decision.Outcome)) return ClaudeHooks.AllowReply();
-            await agent.EmitAsync(Id, ClaudeHooks.ToolCallStatusUpdate(toolCallId, ToolCallStatus.Failed, "Denied in Gorynych."));
+            await agent.EmitAsync(Id, ClaudeHooks.ToolCallStatusUpdate(toolCallId, ToolCallStatus.Failed, "Denied in Gorynych.", tool, e["tool_input"] as JsonObject));
             return ClaudeHooks.DenyReply("The user denied this tool call in Gorynych.");
         }
         catch (Exception ex) when (ex is IOException or JsonRpcException or OperationCanceledException)

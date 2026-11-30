@@ -29,7 +29,7 @@ internal static class DshMap
     };
 
     /// <summary>
-    /// A title a person can read: a shell call by its description (the command stays in
+    /// A title a person can read: a shell call by its command (the input stays in
     /// <c>rawInput</c>), a file tool with its path, a search with its pattern. MCP tools keep their
     /// <c>mcp__server__tool</c> name, which the service's pre-allow and <c>read_session</c> read.
     /// </summary>
@@ -38,7 +38,7 @@ internal static class DshMap
         if (name.StartsWith("mcp__", StringComparison.Ordinal)) return name;
         var arg = name switch
         {
-            "pwsh" or "bash" => Str(input, "description") ?? Str(input, "command"),
+            "pwsh" or "bash" => Str(input, "command") ?? Str(input, "description"),
             "read" or "read_image" or "write" or "edit" => Str(input, "file_path") ?? Str(input, "path"),
             "glob" or "grep" => Str(input, "pattern"),
             "web_fetch" => Str(input, "url"),

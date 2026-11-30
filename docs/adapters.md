@@ -997,7 +997,7 @@ over app-server's JSON-RPC. The design and the probes behind it are in
 | --- | --- |
 | `item/agentMessage/delta` | `agent_message_chunk`, `messageId` = the item ID (`msg_…`); the completed item's text only when no delta came |
 | `item/reasoning/summaryTextDelta`, `textDelta`, `summaryPartAdded` | `agent_thought_chunk`, `messageId` = the item ID (`rs_…`); a new summary part starts a paragraph |
-| `commandExecution` | `tool_call` titled from `commandActions` (`Read <file>`, `Search …`, else the command without Codex's shell wrapper), kind `read`, `search` or `execute`, with `rawInput {command, cwd}`; on completion its output as text and `rawOutput {exitCode, output}` |
+| `commandExecution` | `tool_call` titled from `commandActions` (the command without Codex's shell wrapper), kind `read`, `search` or `execute`, with `rawInput {command, cwd}`; on completion its output as text and `rawOutput {exitCode, output}` |
 | `fileChange` | `tool_call` kind `edit` (`Create`, `Delete` or `Edit <file>`), locations, each file's diff as text |
 | `mcpToolCall` | `tool_call` titled `<tool> (<server>)`, `rawInput` = its arguments, the result's text |
 | `webSearch`, `imageView`, `dynamicToolCall`, `collabAgentToolCall`, `imageGeneration` | `tool_call` kinds `fetch`, `read`, `other` |
@@ -1352,3 +1352,11 @@ its queued fallback. Current report delivery is unchanged pending C3.
 
 
 Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kimi, DSH and Claude TUI remain on the existing path: a complete correlated accepted MCP receipt has not been established for their tool updates. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
+
+### Command tool display and ACP alignment
+
+ACP v1 has no command field on a tool call. Claude's Bash and PowerShell calls put the command in the free-text `title` (flattened and limited to 120 characters) and the description in text content, following [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/src/tool-calls/reporters/bash.ts). `description` takes precedence over `command_description`.
+
+A possible v1 follow-up is the de-facto `_meta.terminal_info`, `terminal_output` (or `terminal_output_delta`), and `terminal_exit` extension used by codex-acp and claude-agent-acp when `clientCapabilities._meta.terminal_output` is declared; Zed renders it. Gorynych does not implement it.
+
+ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/terminal-output.mdx) is Preview since 2026-11-20. Agent-owned display-only terminals are referenced by `terminalId` in tool-call content. `terminal_update` carries `command` (SHOULD on the first update), absolute `cwd`, and optional `size`; base64 `terminal_output_chunk` events and snapshots support output and replay. A `command` permission subject requires `command` and `cwd`. Client-owned `terminal/create` is removed. The [v2 security guidance](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/tool-calls.mdx) says clients SHOULD present titles as agent-authored text and show commands in full; auto-approval SHOULD NOT rely only on title or description. When moving to v2, map Bash and PowerShell to display terminals with command and cwd, and permissions to the command subject.

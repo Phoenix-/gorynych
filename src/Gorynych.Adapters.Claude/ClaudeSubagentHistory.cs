@@ -52,6 +52,7 @@ internal sealed class ClaudeSubagentHistory(string root, string parentPath, Func
                     RecipientSessionId = child, Content = [new TextContent { Text = prompt }] });
             replayed.Add(agent);
             var tools = new Dictionary<string, string>(StringComparer.Ordinal);
+            var inputs = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
                 var type = Text(row["type"]);
@@ -61,14 +62,14 @@ internal sealed class ClaudeSubagentHistory(string root, string parentPath, Func
                     if (StreamJson.UserText(row) is { Length: > 0 } text && id is not null)
                         await send(child, new SessionMessage { MessageId = id, RecipientSessionId = child, Content = [new TextContent { Text = text }] });
                     foreach (var detail in StreamJson.ToolResultDetails(row, key => tools.GetValueOrDefault(key)))
-                        await send(child, StreamJson.ToolResultUpdate(detail));
+                        await send(child, StreamJson.ToolResultUpdate(detail, inputs.GetValueOrDefault(detail.ToolCallId)));
                 }
                 else if (type == "assistant")
                 {
                     if (StreamJson.AssistantText(row) is { Length: > 0 } text)
                         await send(child, new SessionUpdateAgentMessageChunk { MessageId = StreamJson.AssistantId(row) ?? id, Content = new TextContent { Text = text } });
-                    foreach (var (call, toolName, _) in StreamJson.ToolUses(row))
-                    { tools[call.ToolCallId] = toolName; await send(child, call); }
+                    foreach (var (call, toolName, inputValue) in StreamJson.ToolUses(row))
+                    { tools[call.ToolCallId] = toolName; if (inputValue is not null) inputs[call.ToolCallId] = (JsonObject)inputValue.DeepClone(); await send(child, call); }
                 }
             }
         }

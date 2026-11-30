@@ -339,7 +339,7 @@ public sealed partial class DshAdapterTests
         Assert.AreEqual("m1", (string?)updates[1]["messageId"]);
         var pwsh = Last(service, "c1");
         Assert.AreEqual("execute", (string?)pwsh["kind"]);
-        Assert.AreEqual("List files", (string?)pwsh["title"]);
+        Assert.AreEqual("Get-ChildItem", (string?)pwsh["title"]);
         Assert.AreEqual("Get-ChildItem", (string?)pwsh["rawInput"]!["command"]);
         Assert.AreEqual(Path.GetFullPath(Work), (string?)pwsh["locations"]![0]!["path"]);
         var write = Last(service, "c2");

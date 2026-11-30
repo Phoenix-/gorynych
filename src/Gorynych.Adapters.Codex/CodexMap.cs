@@ -119,15 +119,6 @@ static class CodexMap
     /// <summary>A command's title from what Codex parsed of it; its approval request carries the same as its item.</summary>
     public static string CommandTitle(string command, List<CommandAction> actions)
     {
-        if (actions.Count == 1)
-        {
-            switch (actions[0])
-            {
-                case ReadCommandAction r: return $"Read {r.Name}";
-                case ListFilesCommandAction l: return l.Path is { Length: > 0 } p ? $"List {p}" : "List files";
-                case SearchCommandAction s: return s.Query is { Length: > 0 } q ? $"Search {q}" + (s.Path is { Length: > 0 } sp ? $" in {sp}" : "") : "Search";
-            }
-        }
         var commands = actions.Select(CommandOf).Where(x => x.Length > 0).ToList();
         return commands.Count > 0 ? string.Join(" && ", commands) : command;
     }

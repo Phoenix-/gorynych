@@ -697,6 +697,7 @@ internal static class TranscriptHistory
     static async Task<int> SendAsync(FileStream file, List<Entry> chain, Func<SessionUpdate, Task> send, Action<string>? log,
         ClaudeTaskPlan? tasks = null, Func<JsonObject, Task>? observe = null)
     {
+        var inputs = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         var tools = new Dictionary<string, string>(StringComparer.Ordinal);
         var sent = 0;
         var odd = 0;
@@ -710,7 +711,7 @@ internal static class TranscriptHistory
                 file.ReadExactly(bytes);
                 if (JsonNode.Parse(bytes) is not JsonObject json) continue;
                 if (observe is not null) await observe(json);
-                updates = UpdatesOf(json, entry.Uuid!, tools, tasks);
+                updates = UpdatesOf(json, entry.Uuid!, tools, inputs, tasks);
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or IOException)
             {
@@ -731,7 +732,7 @@ internal static class TranscriptHistory
     /// One entry's updates, as the live stream maps Claude's messages (HeadlessSession), including
     /// a full replacement plan after a successful task tool result when <paramref name="tasks"/> is given.
     /// </summary>
-    static List<SessionUpdate> UpdatesOf(JsonObject json, string uuid, Dictionary<string, string> tools, ClaudeTaskPlan? tasks = null)
+    static List<SessionUpdate> UpdatesOf(JsonObject json, string uuid, Dictionary<string, string> tools, Dictionary<string, JsonObject> inputs, ClaudeTaskPlan? tasks = null)
     {
         var updates = new List<SessionUpdate>();
         if (Flag(json["isSidechain"])) return updates;
@@ -745,7 +746,7 @@ internal static class TranscriptHistory
                     updates.Add(new SessionUpdateUserMessageChunk { Content = new TextContent { Text = text }, MessageId = uuid });
                 foreach (var detail in StreamJson.ToolResultDetails(asStream, id => tools.GetValueOrDefault(id)))
                 {
-                    updates.Add(StreamJson.ToolResultUpdate(detail));
+                    updates.Add(StreamJson.ToolResultUpdate(detail, inputs.GetValueOrDefault(detail.ToolCallId)));
                     if (tasks?.ObserveToolResult(detail.ToolCallId, detail.Tool, detail.Failed, detail.Structured, detail.Text) is { } plan)
                         updates.Add(plan);
                 }
@@ -768,6 +769,7 @@ internal static class TranscriptHistory
                             foreach (var (call, tool, input) in StreamJson.ToolUses(new JsonObject { ["message"] = new JsonObject { ["content"] = new JsonArray(block.DeepClone()) } }))
                             {
                                 tools[call.ToolCallId] = tool;
+                                if (input is not null) inputs[call.ToolCallId] = (JsonObject)input.DeepClone();
                                 tasks?.ObserveToolUse(call.ToolCallId, tool, input);
                                 updates.Add(call);
                             }

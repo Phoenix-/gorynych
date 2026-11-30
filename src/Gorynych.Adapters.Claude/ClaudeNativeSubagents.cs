@@ -18,6 +18,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
         public string? FallbackAnswer { get; set; }
         public HashSet<string> Messages { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> Tools { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, JsonObject> Inputs { get; } = new(StringComparer.Ordinal);
         public HashSet<string> PendingPermissions { get; } = new(StringComparer.Ordinal);
     }
 
@@ -155,6 +156,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
             foreach (var (call, tool, input) in StreamJson.ToolUses(frame))
             {
                 owner.Tools[call.ToolCallId] = tool;
+                if (input is not null) owner.Inputs[call.ToolCallId] = (JsonObject)input.DeepClone();
                 toolOwners.TryAdd(call.ToolCallId, (agent, owner.Id, owner.Run.Version));
                 ObserveCall(owner.Id, call.ToolCallId, tool, input);
                 await send(owner.Id, call);
@@ -165,7 +167,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
             if (StreamJson.UserText(frame) is { Length: > 0 } incoming && Text(frame["uuid"]) is { } id)
                 await send(owner.Id, new SessionMessage { MessageId = id, RecipientSessionId = owner.Id, Content = [new TextContent { Text = incoming }] });
             foreach (var detail in StreamJson.ToolResultDetails(frame, id => owner.Tools.GetValueOrDefault(id)))
-                await send(owner.Id, StreamJson.ToolResultUpdate(detail));
+                await send(owner.Id, StreamJson.ToolResultUpdate(detail, owner.Inputs.GetValueOrDefault(detail.ToolCallId)));
         }
     }
 
