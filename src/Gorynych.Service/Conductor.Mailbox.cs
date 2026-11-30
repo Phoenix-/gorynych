@@ -323,7 +323,7 @@ public sealed partial class Conductor
             if (Draining) return; // still queued; the next service resumes it
             if (feed.Retired || store.Get(recipient) is not { Deleted: false }) throw NotFound(recipient);
             if (feed.ReadOnly is { } readOnly) throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
-            if (item["machineOrigin"] is not null && (store.Get(recipient)?.Archived == true || InFullAccess(recipient)))
+            if (item["machineOrigin"] is not null && (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true)))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
             if (item["machineOrigin"] is null && sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal) &&
                 InFullAccess(recipient) && !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true)
@@ -361,7 +361,7 @@ public sealed partial class Conductor
             {
                 await feed.ReminderModeGate.WaitAsync(ct); noticeModeHeld = true;
                 await archiveGate.WaitAsync(ct); archiveHeld = true;
-                if (store.Get(recipient)?.Archived == true || InFullAccess(recipient))
+                if (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true))
                     throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
             }
             var assignmentGeneration = (bool?)item["delegation"] == true ? (string?)item["assignmentGeneration"] : null;

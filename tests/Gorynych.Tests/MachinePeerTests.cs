@@ -31,6 +31,8 @@ public sealed class MachinePeerTests
         Assert.AreEqual(1, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "--", "WORK", "ssh"])));
         Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "remove", "--data", dir, "work"])));
         Assert.AreEqual(0, PeerConfiguration.Read(PeerConfiguration.PathIn(dir)).Count);
+        Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "work", "--", "ssh", "-T", "work", "Gorynych.Service.exe peer"])));
+        CollectionAssert.AreEqual(new[] { "-T", "work", "Gorynych.Service.exe peer" }, PeerConfiguration.Read(PeerConfiguration.PathIn(dir)).Single().Args.ToArray());
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["peer", "add", "--data", dir]));
         Assert.IsNull(CommandLine.Parse(["peer", "--pipe", "p"]).Action);
     }

@@ -16,6 +16,7 @@ internal sealed partial class MailboxStore
             (string?)origin["title"], (string?)origin["machine"]);
         if (inReplyTo is not null || automatic || proposedId is not null)
         { parts.Add((JsonNode?)JsonValue.Create(inReplyTo)); parts.Add((JsonNode?)JsonValue.Create(automatic)); parts.Add((JsonNode?)JsonValue.Create(proposedId)); }
+        if ((bool?)origin["fullAccess"] == true) parts.Add((JsonNode?)JsonValue.Create(true));
         return MachineHash(parts.ToJsonString());
     }
 

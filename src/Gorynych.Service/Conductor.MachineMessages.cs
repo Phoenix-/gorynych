@@ -23,7 +23,7 @@ public sealed partial class Conductor
         }
         var source = store.Get(sender) ?? throw new JsonRpcException(JsonRpcException.ResourceNotFound, "Sending session no longer exists");
         var title = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
-        var origin = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName };
+        var origin = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName, ["fullAccess"] = InFullAccess(sender) };
         try { origin = mailbox.ReserveMachineOutbound(requestId, machine, sender, target, text, origin, originalId)["origin"]!.DeepClone().AsObject(); }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
         var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["from"] = origin, ["inReplyTo"] = originalId,
@@ -49,7 +49,7 @@ public sealed partial class Conductor
         var title = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
         var key = Guid.NewGuid().ToString("N");
         var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["inReplyTo"] = turn.MessageId,
-            ["from"] = new JsonObject { ["sessionId"] = turn.Recipient, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName },
+            ["from"] = new JsonObject { ["sessionId"] = turn.Recipient, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName, ["fullAccess"] = InFullAccess(turn.Recipient) },
             ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = key, ["gorynych/turnResult"] = true } };
         try { await SendMachineWireAsync(machine, rpc, args, ct); }
         catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException)
@@ -83,7 +83,7 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid remote message request ID");
         var source = store.Get(sender) ?? throw new JsonRpcException(JsonRpcException.ResourceNotFound, "Sending session no longer exists");
         var safeTitle = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
-        var origin = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = safeTitle, ["machine"] = MachineName };
+        var origin = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = safeTitle, ["machine"] = MachineName, ["fullAccess"] = InFullAccess(sender) };
         try { origin = mailbox.ReserveMachineOutbound(requestId, canonical, sender, target, text, origin)["origin"]!.DeepClone().AsObject(); }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
         var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["from"] = origin,
@@ -136,6 +136,9 @@ public sealed partial class Conductor
         var agent = RequiredMailboxText(from, "agent");
         var fromMachine = RequiredMailboxText(from, "machine");
         if (!string.Equals(peer, fromMachine, StringComparison.OrdinalIgnoreCase)) throw new JsonRpcException(JsonRpcException.InvalidParams, "Sender machine does not match the peer connection");
+        if (from["fullAccess"] is not null && (from["fullAccess"] is not JsonValue access || !access.TryGetValue<bool>(out _)))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid sender permission attestation");
+        var senderFullAccess = (bool?)from["fullAccess"] == true;
         var inReplyTo = (string?)request.Params?["inReplyTo"];
         var automatic = (bool?)request.Params?["_meta"]?["gorynych/turnResult"] == true;
         var proposedId = (string?)request.Params?["_meta"]?["gorynych/originMessageId"];
@@ -144,7 +147,7 @@ public sealed partial class Conductor
         var title = (string?)from["title"];
         if (fromSession.Length > 512 || agent.Length > 128 || title?.Length > 512 || fromSession.Any(char.IsControl) || agent.Any(char.IsControl) || (title?.Any(char.IsControl) ?? false))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid sender identity");
-        var origin = new JsonObject { ["sessionId"] = fromSession, ["agent"] = agent, ["title"] = title, ["machine"] = peer };
+        var origin = new JsonObject { ["sessionId"] = fromSession, ["agent"] = agent, ["title"] = title, ["machine"] = peer, ["fullAccess"] = senderFullAccess };
         try
         {
             if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is { } existing)
@@ -162,8 +165,8 @@ public sealed partial class Conductor
         {
             if (store.Get(target) is not { Deleted: false, Archived: false })
                 throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
-            // The remote sender's mode cannot be verified locally; no cross-machine approval exists.
-            if (InFullAccess(target)) throw new JsonRpcException(JsonRpcException.InvalidRequest, $"session_id {target} on machine \"{MachineName}\" runs in full access; cross-machine approval is not available.");
+            if (InFullAccess(target) && !senderFullAccess)
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"session_id {target} on machine \"{MachineName}\" runs in full access and the sending session does not. Cross-machine approval is unavailable; the user can relay the message by hand.");
             Promote(use.Record);
             string messageId;
             try { messageId = mailbox.AcceptMachine(peer, key, target, text, origin, inReplyTo, automatic, proposedId); }

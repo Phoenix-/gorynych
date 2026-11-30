@@ -90,9 +90,17 @@ public sealed class MachineMessageTests
                 new JsonObject { ["id"] = "ask", ["name"] = "Ask" }) };
             work.Feed("work-id").CaptureState(new JsonObject { ["modes"] = modes.DeepClone() });
             var fullAccess = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("full-access", "blocked")));
-            StringAssert.Contains(fullAccess.Message, "cross-machine approval is not available");
+            StringAssert.Contains(fullAccess.Message, "sending session does not");
+            StringAssert.Contains(fullAccess.Message, "user can relay the message by hand");
+            var denied = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => home.SendMachineMessageAsync("home-id", "work-id", "restricted sender", Guid.NewGuid().ToString("N"), null, CancellationToken.None));
+            StringAssert.Contains(denied.Message, "sending session does not");
+            home.Feed("home-id").CaptureState(new JsonObject { ["modes"] = modes.DeepClone() });
+            var fullSend = await home.SendMachineMessageAsync("home-id", "work-id", "full sender allowed", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
+            Assert.AreEqual("accepted", (string?)fullSend?["status"]);
+            await Wait(() => workPrompts.Any(p => p.Contains("full sender allowed")));
             modes["currentModeId"] = "ask";
             work.Feed("work-id").CaptureState(new JsonObject { ["modes"] = modes });
+            home.Feed("home-id").CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "ask", ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "ask", ["name"] = "Ask" }) } });
             work.ReplyMailbox.MachineReceiptCapacityForTests = 1;
             var full = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("new-full", "blocked")));
             StringAssert.Contains(full.Message, "Machine \"work\" cannot accept the message because its peer deduplication store is full.");
@@ -153,6 +161,8 @@ public sealed class MachineMessageTests
         var reopened = new MailboxStore(path, capacity: 1);
         Assert.AreEqual(id, reopened.AcceptMachine("work", "key", "target", "text", origin));
         Assert.ThrowsExactly<InvalidOperationException>(() => reopened.AcceptMachine("work", "key", "target", "changed", origin));
+        var escalatedOrigin = origin.DeepClone().AsObject(); escalatedOrigin["fullAccess"] = true;
+        Assert.ThrowsExactly<InvalidOperationException>(() => reopened.AcceptMachine("work", "key", "target", "text", escalatedOrigin));
         reopened.MachineReceiptCapacityForTests = 1;
         StringAssert.Contains(Assert.ThrowsExactly<InvalidOperationException>(() => reopened.AcceptMachine("work", "new-key", "target", "different", origin)).Message, "deduplication store is full");
     }
@@ -179,6 +189,8 @@ public sealed class MachineMessageTests
         var key = Guid.NewGuid().ToString("N");
         var original = store.AcceptMachine("work", key, "target", "text", origin);
         Assert.AreEqual(original, store.AcceptMachine("work", key, "target", "text", origin, proposedId: key));
+        var restricted = origin.DeepClone().AsObject(); restricted["fullAccess"] = false;
+        Assert.AreEqual(original, store.AcceptMachine("work", key, "target", "text", restricted, proposedId: key));
         Assert.AreEqual(1, store.Read("target", 0, 100).Count);
     }
 

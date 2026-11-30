@@ -3,7 +3,7 @@
 Any ACP client that starts an agent over stdio can use Gorynych through the bridge:
 
 ```
-Gorynych.Service acp [--agent claude|kimi|codex|dsh|<agent>@<machine>] [--pipe <name>] [service options]
+Gorynych.Service acp --agent claude|kimi|codex|dsh [--pipe <name>] [service options]
 ```
 
 The bridge connects to the service's pipe and passes ACP between its stdin/stdout and the pipe.
@@ -143,6 +143,27 @@ publishing the build they point to, and the fork's `auto_import_sessions` are in
 
 For debugging: Zed's `dev: open acp logs` shows the messages between Zed and the bridge; the
 service writes `%LOCALAPPDATA%\Gorynych\logs\service-<date>.log`.
+
+## Setting up a peer
+
+To let managed sessions on two machines exchange messages, configure only the machine that can
+reach the other over VPN and SSH. Both machines need Gorynych; on the accepting Windows machine,
+set up its logon task as described under [Setting up the remote machine](#setting-up-the-remote-machine).
+SSH must already authenticate non-interactively and trust the host key. On the dialing machine,
+replace the host and executable path placeholders with the values for the other machine:
+
+```powershell
+Gorynych.Service.exe peer add R-PC-167 -- ssh.exe -T -o BatchMode=yes -o ServerAliveInterval=30 <ssh-host> <remote-path>\Gorynych.Service.exe peer
+Gorynych.Service.exe restart
+Gorynych.Service.exe status
+```
+
+`R-PC-167` must match the other service's machine name. The command writes `peers.json` in the
+dialing service's data directory; use `--data <dir>` before the machine name for a non-default
+directory. Restart applies additions and removals; `status` shows connection state and the last
+error. Do not configure the reverse dial: the one link carries messages both ways. `peer list`
+shows configured entries, and `peer remove R-PC-167` removes one. This connection exposes session
+messaging, not remote sessions to Zed or the AHP face.
 
 ## A remote machine
 

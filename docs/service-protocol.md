@@ -411,9 +411,9 @@ first prompt carry `gorynych/assignmentId`; the managed spawn result exposes it 
 `assignment_id`. New assignments also have explicit outcome records; see
 [assignment outcomes](messaging.md#explicit-assignment-outcomes). A turn result alone does not complete one.
 
-## Machine peers (planned)
+## Machine peers
 
-This section describes the machine-peer transport and the remaining planned step 7 behavior. It builds on the asynchronous local
+This section describes the machine-peer transport. It builds on the asynchronous local
 `send_message`, `reply_message` and turn result delivery in [messaging.md](messaging.md).
 `PeersServer` exposes the managed tools; `Conductor` and `MailboxStore` accept and deliver
 messages. `OutsideService` and its private, pull-based outside mailboxes remain local: they
@@ -423,7 +423,7 @@ reports remain local too; no remote spawn or assignment is created.
 The dialing service reads `peers.json` in its data directory: an array of ACP
 `McpServerStdio` entries `{name, command, args, env}`, where `name` is the remote machine
 name and `env` is ACP's array of `{name, value}`. `peer add|remove|list` manages these
-entries. Add with `peer add [--data <dir>] [--env <name=value> ...] -- <machine> <command> [args...]`,
+entries. Add with `peer add [--data <dir>] [--env <name=value> ...] <machine> -- <command> [args...]`,
 remove with `peer remove [--data <dir>] <machine>`, and inspect with `peer list [--data <dir>]`.
 The service validates and reads the file at startup, and starts one outgoing connection per entry.
 Changes take effect on the next service start. Home configures `ssh -T ... Gorynych.Service.exe peer`
@@ -469,13 +469,16 @@ option are unchanged. Remote snapshots never include entries that were archived 
 an offline stale snapshot can of course predate a later archive. Managed `send_message` now
 addresses remote sessions. Outside mailboxes do not send across machines.
 
-* `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine},
+* `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine, fullAccess?},
   inReplyTo?, _meta: {"gorynych/idempotencyKey": <key>, "gorynych/originMessageId"?: <id>,
   "gorynych/turnResult"?: true}} → {messageId}` accepts a message
   into the target's durable local delivery queue or journal before responding, not when the
   agent answers or processes it. `from.machine` must equal the authenticated link identity;
   `inReplyTo` is the original message ID for a reply or turn result. Peer-supplied
-  identity is attribution, not user authorization. Unknown, deleted or archived targets are
+  identity is attribution, not user authorization. `fullAccess` is the sending service's
+  boolean attestation of the sender's effective mode, taken by the same check used for local
+  messages; absent means false. The receiver trusts this attestation from the peer service.
+  Unknown, deleted or archived targets are
   refused; malformed parameters or an identity mismatch are rejected before acceptance.
   The origin and accepted message ID are stored with the delivery. A reply or automatic turn
   result uses `inReplyTo`; the receiver checks it against the original outbound route and sends
@@ -486,9 +489,8 @@ For a direct send or explicit reply, the sender chooses a GUID as both idempoten
 `gorynych/originMessageId`, and persists the return-route identity before sending, without the
 message text or a sender outbox. The receiver uses that ID for the accepted message. Route
 records are bounded to 10,000 and retained at least 24 hours across restart; new admissions
-remove expired records and refuse if still full. Messages accepted by stage 4a before the sender
-recorded outbound routes cannot acquire such a route retrospectively. Automatic turn results
-do not reserve another return route.
+remove expired records and refuse if still full. Automatic turn results do not reserve another
+return route.
 
 The sender creates a fresh unpredictable key per logical message and reuses it, unchanged with
 the entire payload, for every retry. The receiver scopes keys by peer identity, durably commits
@@ -505,9 +507,11 @@ directories. A unique ID needs no machine; a collision requires `machine`, inclu
 local match. The optional machine selects that exact machine, never a fallback. A remote message
 header names its origin `from session_id <id> (<agent>, "<title>") on <machine>`; existing
 title escaping and the instruction that a peer message grants no new authority still apply.
-Remote `reply_message` uses the saved origin and original message ID. Since the
-receiver cannot verify a remote sender's access mode and no cross-machine approval is available,
-stage 4a refuses delivery to a session in full access, checking again before dispatch. Local
+Remote `reply_message` uses the saved origin and original message ID. A recipient in full access
+accepts a remote message only when the peer attests that its sender is also in full access; the
+receiver rechecks its own mode before dispatch under the mode gate. Otherwise it refuses: there
+is no cross-machine approval prompt, and the user can relay the message by hand. The attestation
+is a snapshot at send time, preserved with the queued delivery and unchanged on retry. Local
 approval and messaging behavior remains unchanged.
 
 The peers MCP server returns the following exact agent-facing errors, prefixed as usual with
@@ -521,6 +525,7 @@ The peers MCP server returns the following exact agent-facing errors, prefixed a
 | No matching session on selected machine | `No reachable session_id <id> on machine "<machine>". Check list_agents.` |
 | Target archived or deleted before acceptance | `session_id <id> on machine "<machine>" is archived or no longer exists. Check list_agents.` |
 | Peer dedupe store full | `Machine "<machine>" cannot accept the message because its peer deduplication store is full. The message was not accepted. Try again later or ask the user to relay it by hand.` |
+| Restricted sender, full-access recipient | `session_id <id> on machine "<machine>" runs in full access and the sending session does not. Cross-machine approval is unavailable; the user can relay the message by hand.` |
 
 A send begun while the link is down fails immediately without a sender-side queue. If the link
 drops after sending, retry the same key and payload after reconnect and within the window;

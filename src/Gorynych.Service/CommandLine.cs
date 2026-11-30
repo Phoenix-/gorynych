@@ -55,7 +55,7 @@ internal sealed class CommandLine
               the MCP server the service gives its agents
           Gorynych.Service peer [service options]
               stdio bridge for a machine peer
-          Gorynych.Service peer add [--data <dir>] [--env <name=value> ...] -- <machine> <command> [args...]
+          Gorynych.Service peer add [--data <dir>] [--env <name=value> ...] <machine> -- <command> [args...]
           Gorynych.Service peer remove [--data <dir>] <machine>
           Gorynych.Service peer list [--data <dir>]
               manage the machine peers in peers.json
@@ -241,7 +241,8 @@ internal sealed class CommandLine
             if (IsHelp(name)) throw new UsageException(null);
             if (!name.StartsWith('-'))
             {
-                if ((command == "update" && line.Arguments.Count == 0) || (command == "peer" && action == "remove"))
+                if ((command == "update" && line.Arguments.Count == 0) || (command == "peer" && action == "remove") ||
+                    (command == "peer" && action == "add" && line.Arguments.Count == 0))
                 {
                     line.Arguments.Add(name);
                     continue;
@@ -274,7 +275,7 @@ internal sealed class CommandLine
             throw new UsageException("update needs one local archive or URL");
         if (command == "peer" && ((action == "add" && line.Arguments.Count < 2) ||
             (action == "remove" && line.Arguments.Count != 1) || (action == "list" && line.Arguments.Count != 0)))
-            throw new UsageException("peer add needs -- <machine> <command> [args...]; remove needs <machine>; list takes no arguments");
+            throw new UsageException("peer add needs <machine> -- <command> [args...]; remove needs <machine>; list takes no arguments");
         return line;
     }
 
