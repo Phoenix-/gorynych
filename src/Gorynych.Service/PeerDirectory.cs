@@ -65,7 +65,20 @@ internal sealed class PeerDirectory(string name, CancellationToken stopping, Tim
                     if (page >= 200) throw new IOException("Peer directory exceeds 200 pages");
                     using var pageTimeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
                     pageTimeout.CancelAfter(requestTimeout ?? TimeSpan.FromSeconds(15));
-                    var result = await rpc.SendRequestAsync("_gorynych/peer/sessions", new JsonObject { ["cursor"] = cursor }, pageTimeout.Token);
+                    JsonNode? result;
+                    try
+                    {
+                        result = await rpc.SendRequestAsync("_gorynych/peer/sessions", new JsonObject { ["cursor"] = cursor }, pageTimeout.Token)
+                            .WaitAsync(pageTimeout.Token);
+                    }
+                    catch (OperationCanceledException) when (!stopping.IsCancellationRequested && pageTimeout.IsCancellationRequested)
+                    {
+                        // The write itself may be blocked. Closing the link releases the writer,
+                        // ends pending requests, and lets the dialer establish a fresh connection.
+                        ServiceLog.Warn($"peer {name}: directory request timed out; closing connection");
+                        _ = rpc.DisposeAsync();
+                        throw;
+                    }
                     if (result?["sessions"] is not JsonArray pageRows) throw new IOException("Invalid peer directory page");
                     foreach (var node in pageRows)
                     {

@@ -164,7 +164,7 @@ public sealed class MachinePeerTests
 
     [TestMethod]
     [Timeout(30000, CooperativeCancellation = true)]
-    public async Task DirectoryTimeoutCancelsEveryUnansweredRpc()
+    public async Task DirectoryTimeoutClosesConnectionAndCancelsUnansweredRpc()
     {
         using var stop = new CancellationTokenSource();
         var link = new DuplexLink(); var canceled = 0; var active = 0; var maxActive = 0;
@@ -180,10 +180,29 @@ public sealed class MachinePeerTests
         await using var client = new JsonRpcConnection(link.ClientEnd.Input, link.ClientEnd.Output, "directory-client"); client.Start();
         var directory = new PeerDirectory("work", stop.Token, TimeSpan.FromMilliseconds(60), TimeSpan.FromMilliseconds(40));
         directory.Bind(client);
-        await LinkHarness.Until(() => Volatile.Read(ref canceled) >= 3, "directory requests canceled").WaitAsync(TimeSpan.FromSeconds(10));
+        await LinkHarness.Until(() => client.IsClosed, "hung connection closed").WaitAsync(TimeSpan.FromSeconds(10));
         stop.Cancel();
         await LinkHarness.Until(() => Volatile.Read(ref active) == 0, "no unanswered requests remain").WaitAsync(TimeSpan.FromSeconds(10));
         Assert.IsLessThanOrEqualTo(1, maxActive);
+        Assert.IsTrue((bool?)directory.Snapshot()["stale"] == true);
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task DirectoryTimeoutClosesConnectionWhenPeerNeverReads()
+    {
+        using var stop = new CancellationTokenSource();
+        var link = new DuplexLink();
+        await using var client = new JsonRpcConnection(link.ClientEnd.Input, link.ClientEnd.Output, "blocked-directory-client");
+        client.Start();
+        // Fill the bounded pipe, leaving the write gate held and without a peer reader.
+        var blocked = client.SendNotificationAsync("test/fill", new JsonObject { ["payload"] = new string('x', 1024 * 1024) });
+        await Task.Delay(100);
+        Assert.IsFalse(blocked.IsCompleted);
+        var directory = new PeerDirectory("work", stop.Token, TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(40));
+        directory.Bind(client);
+        await LinkHarness.Until(() => client.IsClosed, "blocked link closed").WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsExactlyAsync<IOException>(async () => await blocked.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.IsTrue((bool?)directory.Snapshot()["stale"] == true);
     }
 

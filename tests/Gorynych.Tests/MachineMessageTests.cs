@@ -216,10 +216,12 @@ public sealed class MachineMessageTests
                 if (json.Contains("machineReceipts", StringComparison.Ordinal) && Interlocked.Exchange(ref fired, 1) == 0)
                     throw new IOException("published before acknowledgement");
             };
-            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("reconciled-key", "reconciled message")));
+            var first = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("reconciled-key", "reconciled message"));
+            Assert.IsNotNull(first?["messageId"]);
             await Wait(() => prompts.Any(p => p.Contains("reconciled message")));
             var recovered = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("reconciled-key", "reconciled message"));
             Assert.IsNotNull(recovered?["messageId"]);
+            Assert.AreEqual((string?)first?["messageId"], (string?)recovered?["messageId"]);
             Assert.AreEqual(1, work.ReplyMailbox.Read("work-id", 0, 100).Count(x => (string?)x["text"] == "reconciled message"));
 
             var origin = new JsonObject { ["sessionId"] = "home-id", ["agent"] = "fake", ["title"] = "Home", ["machine"] = "home" };

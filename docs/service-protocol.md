@@ -464,7 +464,8 @@ handshake and refreshes the directory; no transitive forwarding is allowed.
   retain the last directory as stale and mark the peer unreachable; never treat stale entries as
   evidence that a session is still available. Refresh is bounded to 200 pages and 10,000 entries;
   a failed or invalid refresh retains the previous snapshot as stale and retries. Each page request
-  is canceled on its 15-second timeout, so a hung peer cannot accumulate pending RPCs. Notifications
+  is canceled on its 15-second timeout; a timeout during either the write or the response closes the
+  hung connection, so the dialer reconnects and the acceptor waits for a new handshake. Notifications
   are coalesced for one second. The directory includes the service's listed local sessions; it does
   not export outside mailboxes, drafts, deleted or archived sessions.
 
@@ -501,7 +502,8 @@ The sender creates a fresh unpredictable key per logical message and reuses it, 
 the entire payload, for every retry. The receiver scopes keys by peer identity, durably commits
 the key, payload identity, message ID and accepted delivery atomically, and returns the original
 ID for a duplicate. A duplicate also wakes any still-pending delivery; a write that published but
-then failed is reconciled and its recovered pending delivery is woken. Reuse with different parameters is an error. Keep dedupe records at least
+then failed is reconciled, its recovered pending delivery is woken, and its receipt is returned. If
+acceptance cannot be determined, the sender is told delivery is unknown. Reuse with different parameters is an error. Keep dedupe records at least
 24 hours across restarts; bound storage to 10,000 keys per peer and reject new sends if full before records
 can safely expire. Never evict a retained key to accept another send. The automatic retry window
 is 30 seconds from loss of an in-flight request, within retention. Once forgotten,

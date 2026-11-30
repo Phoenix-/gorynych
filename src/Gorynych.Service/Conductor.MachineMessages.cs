@@ -186,12 +186,15 @@ public sealed partial class Conductor
                 // recovered pending entry, even before the sender has a chance to retry.
                 try
                 {
-                    if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is not null)
+                    if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is { } recovered)
+                    {
                         QueueMailbox(target);
+                        return new JsonObject { ["messageId"] = recovered };
+                    }
                 }
                 catch (Exception recovery) when (recovery is IOException or UnauthorizedAccessException or InvalidOperationException)
                 { ServiceLog.Warn($"peer {peer}: cannot reconcile accepted message: {recovery.Message}"); }
-                throw;
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Delivery to machine \"{MachineName}\" is unknown: the message may have been accepted. Check with the recipient before sending again; the user can relay it by hand.");
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
             QueueMailbox(target);
