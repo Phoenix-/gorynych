@@ -105,7 +105,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     string? messageId;
     readonly HashSet<string> streamed = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> toolNames = new(StringComparer.Ordinal);
-    readonly Dictionary<string, JsonObject> toolInputs = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> toolDescriptions = new(StringComparer.Ordinal);
     readonly ClaudeNativeSubagents nativeSubagents;
     readonly SemaphoreSlim nativeSubagentGate = new(1, 1);
     Task nativeSubagentReset = Task.CompletedTask; // under stateGate
@@ -1456,7 +1456,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                 foreach (var (call, tool, input) in StreamJson.ToolUses(m))
                 {
                     toolNames[call.ToolCallId] = tool;
-                    if (input is not null) toolInputs[call.ToolCallId] = (JsonObject)input.DeepClone();
+                    if (ClaudeHooks.ShellDescription(tool, input) is { } description) toolDescriptions[call.ToolCallId] = description;
                     var task = ClaudeTaskPlan.IsTool(tool);
                     if (task) await agent.EnsureTasksPrimedAsync(this);
                     // Without the whole native history the plan would be partial: no plan is better
@@ -1478,7 +1478,9 @@ internal sealed partial class HeadlessSession : IClaudeSession
                 {
                     var task = ClaudeTaskPlan.IsTool(detail.Tool);
                     if (task) await agent.EnsureTasksPrimedAsync(this);
-                    await EmitAsync(StreamJson.ToolResultUpdate(detail, toolInputs.GetValueOrDefault(detail.ToolCallId)));
+                    toolDescriptions.Remove(detail.ToolCallId, out var description);
+                    toolNames.Remove(detail.ToolCallId);
+                    await EmitAsync(StreamJson.ToolResultUpdate(detail, description));
                     if (task && TasksPrimed
                         && TaskPlan.ObserveToolResult(detail.ToolCallId, detail.Tool, detail.Failed, detail.Structured, detail.Text) is { } plan)
                         await EmitAsync(plan);
@@ -1710,7 +1712,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         foreach (var receipt in observedReceipts) QueueObservedReceipt(receipt);
         streamed.Clear();
         toolNames.Clear();
-        toolInputs.Clear();
+        toolDescriptions.Clear();
         WithdrawAsks(); // the turn is over: no approval of it is still awaited
         var errorText = StreamJson.ResultError(m);
         lock (stateGate) lastResultError = errorText;

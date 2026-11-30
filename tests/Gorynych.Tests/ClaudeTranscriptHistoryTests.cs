@@ -99,6 +99,22 @@ public sealed class ClaudeTranscriptHistoryTests
     }).ToArray();
 
     [TestMethod]
+    public void ShellResultAfterMark_KeepsDescriptionFromThePreviousRead()
+    {
+        var path = NewTranscript();
+        Add(path, User("u1", null, "Run"), ToolUse("a1", "u1", "shell", "Bash",
+            new JsonObject { ["command"] = "echo hi", ["command_description"] = "Say hello" }));
+        var first = Read(path, null)!;
+        Assert.AreEqual("Say hello", ((TextContent)((Content)first.Updates.OfType<ToolCall>().Single().Content![0]).ContentValue).Text);
+        Add(path, ToolResult("r1", "a1", "shell", "hi", new JsonObject { ["stdout"] = "hi" }));
+        var second = Read(path, first.Mark)!;
+        Assert.IsTrue(second.FromMark);
+        var result = second.Updates.OfType<SessionUpdateToolCallUpdate>().Single();
+        Assert.AreEqual("Say hello", ((TextContent)((Content)result.Content![0]).ContentValue).Text);
+        Assert.AreEqual("hi", ((TextContent)((Content)result.Content![1]).ContentValue).Text);
+    }
+
+    [TestMethod]
     public void TaskResultAfterTheMark_ReplaysTheCallBeforeTheMark()
     {
         var path = NewTranscript();

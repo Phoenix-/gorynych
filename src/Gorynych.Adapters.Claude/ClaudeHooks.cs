@@ -346,10 +346,16 @@ public static class ClaudeHooks
 
     public static List<ToolCallContent>? DescriptionContent(string tool, JsonObject? input)
     {
+        var description = ShellDescription(tool, input);
+        return description is null ? null : [new Content { ContentValue = new TextContent { Text = description } }];
+    }
+
+    public static string? ShellDescription(string tool, JsonObject? input)
+    {
         if (tool is not ("Bash" or "PowerShell")) return null;
         var description = (string?)input?["description"];
         if (string.IsNullOrEmpty(description)) description = (string?)input?["command_description"];
-        return string.IsNullOrEmpty(description) ? null : [new Content { ContentValue = new TextContent { Text = description } }];
+        return string.IsNullOrEmpty(description) ? null : description;
     }
 
     static string McpTitle(string tool)
