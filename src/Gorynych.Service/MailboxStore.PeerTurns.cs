@@ -189,6 +189,7 @@ internal sealed partial class MailboxStore
             if (outcome != "ended") state["state"] = outcome.StartsWith("stopped: ", StringComparison.Ordinal) ? "stopped" : outcome;
             else if ((string?)state["explicitReplyId"] is not null) state["state"] = "explicit_reply_accepted";
             else if (string.IsNullOrWhiteSpace(finalText)) state["state"] = "ended_without_text";
+            else if (initial["machineOrigin"] is not null) state["state"] = "automatic_reply_attempted";
             else
             {
                 while (copy.Count >= capacity)
@@ -208,7 +209,13 @@ internal sealed partial class MailboxStore
                 state["state"] = "automatic_reply_accepted"; state["automaticReplyId"] = replyId;
             }
             Save(copy, sequence, trimmed, completionClaimId: "peer-settlement:" + turn.MessageId, newPeerMailboxIncarnation: incarnation);
-            return state.DeepClone().AsObject();
+            var result = state.DeepClone().AsObject();
+            if ((string?)state["state"] == "automatic_reply_attempted")
+            {
+                result["machineOrigin"] = initial["machineOrigin"]!.DeepClone();
+                result["resultText"] = truncated ? preview + "\n\n[Response truncated.]" : preview;
+            }
+            return result;
         }
     }
 }

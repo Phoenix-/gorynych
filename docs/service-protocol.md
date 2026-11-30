@@ -411,6 +411,146 @@ first prompt carry `gorynych/assignmentId`; the managed spawn result exposes it 
 `assignment_id`. New assignments also have explicit outcome records; see
 [assignment outcomes](messaging.md#explicit-assignment-outcomes). A turn result alone does not complete one.
 
+## Machine peers
+
+This section describes the machine-peer transport. It builds on the asynchronous local
+`send_message`, `reply_message` and turn result delivery in [messaging.md](messaging.md).
+`PeersServer` exposes the managed tools; `Conductor` and `MailboxStore` accept and deliver
+messages. `OutsideService` and its private, pull-based outside mailboxes remain local: they
+are not published in the remote directory or reachable across this link. Spawned-child
+reports remain local too; no remote spawn or assignment is created.
+
+The dialing service reads `peers.json` in its data directory: an array of ACP
+`McpServerStdio` entries `{name, command, args, env}`, where `name` is the remote machine
+name and `env` is ACP's array of `{name, value}`. `peer add|remove|list` manages these
+entries. Add with `peer add [--data <dir>] [--env <name=value> ...] <machine> -- <command> [args...]`,
+remove with `peer remove [--data <dir>] <machine>`, and inspect with `peer list [--data <dir>]`.
+The service validates and reads the file at startup, and starts one outgoing connection per entry.
+Changes take effect on the next service start. Home configures `ssh -T ... Gorynych.Service.exe peer`
+for R-PC-167; work needs no entry. The singular `peer` bridge connects its stdio to its own
+service's pipe, starting the service using the same rules as `acp`; the caller declares the peer
+identity in `initialize`. The bridge requires that peer-marked request first and forwards only
+peer methods, JSON-RPC responses and cancellation thereafter, including for pipelined input.
+The dialing endpoint likewise serves only the implemented peer methods; it never routes ACP
+session, filesystem or management requests to the local conductor. The bridge is distinct from
+the per-session `peers` MCP server. SSH supplies transport
+authentication. A dropped link reconnects with jittered exponential backoff, from about one
+second to at most 60 seconds; a connection stable for a minute resets the backoff. The service
+logs child stderr with rate limiting and stops its own child on shutdown. `status` shows each
+incoming and outgoing peer, direction, state, time of that state and the last error. stdout carries only
+newline-delimited JSON-RPC, diagnostics go to stderr. Neither endpoint exposes a listener to
+the network. Configuration removal closes its link at the next start; names must be unique locally.
+
+The initiator sends ACP v1 `initialize` first. The implemented acceptor takes request `_meta`
+with `gorynych/peer: true` and `gorynych/machine: <remote machine name>` and responds with the
+same keys naming itself (default `Environment.MachineName`). A connection from the local name is
+refused. A new incoming connection for a machine replaces and closes its older incoming connection;
+when this service is configured to dial that machine, it instead refuses the incoming handshake
+and says to configure only one side to dial. Ordinary connections cannot call peer-only methods;
+peer connections cannot call ACP session methods. The dialer checks the returned identity.
+Request and response `_meta` each contain
+`gorynych/peer: true` and `gorynych/machine: <local machine name>`. The dialer checks the
+response name against its configured name; the acceptor learns the initiator's name from the
+request. Missing, invalid or mismatched identity fails the handshake; peer-only
+methods are refused on ordinary client connections. After initialization each side serves the
+same methods and can issue requests concurrently over this connection. A reconnect repeats the
+handshake and refreshes the directory; no transitive forwarding is allowed.
+
+* `_gorynych/peer/sessions {cursor?} → {sessions, nextCursor?}` pages the sending service's
+  local, non-archived sessions only, using opaque cursors as in `session/list`. Each entry has
+  `session_id`, `agent`, `title`, `cwd`, `status`, `updated_at`, and `parent` (nullable when
+  absent). A `_gorynych/peer/sessions_changed {}` notification invalidates the directory;
+  the receiver refetches all pages. Changes during a fetch require another refresh. On a drop,
+  retain the last directory as stale and mark the peer unreachable; never treat stale entries as
+  evidence that a session is still available. Refresh is bounded to 200 pages and 10,000 entries;
+  a failed or invalid refresh retains the previous snapshot as stale and retries. Each page request
+  is canceled on its 15-second timeout; a timeout during either the write or the response closes the
+  hung connection, so the dialer reconnects and the acceptor waits for a new handshake. Notifications
+  are coalesced for one second. The directory includes the service's listed local sessions; it does
+  not export outside mailboxes, drafts, deleted or archived sessions.
+
+`list_agents` and the outside server's `list_sessions` add a separate remote block with a
+`machine` field per entry and a reachability line per machine. The local portion and its archived
+option are unchanged. Remote snapshots never include entries that were archived when fetched;
+an offline stale snapshot can of course predate a later archive. Managed `send_message` now
+addresses remote sessions. Outside mailboxes do not send across machines.
+
+* `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine, fullAccess?},
+  inReplyTo?, _meta: {"gorynych/idempotencyKey": <key>, "gorynych/originMessageId"?: <id>,
+  "gorynych/turnResult"?: true}} → {messageId}` accepts a message
+  into the target's durable local delivery queue or journal before responding, not when the
+  agent answers or processes it. `from.machine` must equal the authenticated link identity;
+  `inReplyTo` is the original message ID for a reply or turn result. Peer-supplied
+  identity is attribution, not user authorization. `fullAccess` is the sending service's
+  boolean attestation of the sender's effective mode, taken by the same check used for local
+  messages; absent means false. The receiver trusts this attestation from the peer service.
+  Unknown, deleted or archived targets are
+  refused; malformed parameters or an identity mismatch are rejected before acceptance.
+  The origin and accepted message ID are stored with the delivery. A reply or automatic turn
+  result uses `inReplyTo`; the receiver checks it against the original outbound route and sends
+  it through its local mailbox, with the remote origin in the header. A turn result sets
+  `gorynych/turnResult` to prevent an automatic-answer loop. Cross-machine child creation is not supported.
+
+For a direct send, explicit reply or automatic result, the sender chooses a GUID as both idempotency key and
+`gorynych/originMessageId`, and persists the return-route identity before sending, without the
+message text or a sender outbox. The receiver uses that ID for the accepted message. Route
+records are bounded to 10,000 and retained at least 24 hours across restart; new admissions
+remove expired records and refuse if still full. A reply to an automatic result uses that result's
+own saved route. The route records identity and a fingerprint, not a queued result or its text.
+
+The sender creates a fresh unpredictable key per logical message and reuses it, unchanged with
+the entire payload, for every retry. The receiver scopes keys by peer identity, durably commits
+the key, payload identity, message ID and accepted delivery atomically, and returns the original
+ID for a duplicate. A duplicate also wakes any still-pending delivery; a write that published but
+then failed is reconciled, its recovered pending delivery is woken, and its receipt is returned. If
+acceptance cannot be determined, the sender is told delivery is unknown. Reuse with different parameters is an error. Keep dedupe records at least
+24 hours across restarts; bound storage to 10,000 keys per peer and reject new sends if full before records
+can safely expire. Never evict a retained key to accept another send. The automatic retry window
+is 30 seconds from loss of an in-flight request, within retention. Once forgotten,
+a key cannot prevent duplication: no automatic retry occurs after that window. ACP v1 carries
+the key in `_meta`; the v2 draft makes `idempotencyKey` a standard field.
+
+`send_message {session_id, text, machine?}` resolves the exact ID across local and known remote
+directories. A unique ID needs no machine; a collision requires `machine`, including for a
+local match. The optional machine selects that exact machine, never a fallback. A remote message
+header names its origin `from session_id <id> (<agent>, "<title>") on <machine>`; existing
+title escaping and the instruction that a peer message grants no new authority still apply.
+Remote `reply_message` uses the saved origin and original message ID. A recipient in full access
+accepts a remote message only when the peer attests that its sender is also in full access; the
+receiver rechecks its own mode before dispatch under the mode gate. Otherwise it refuses: there
+is no cross-machine approval prompt, and the user can relay the message by hand. The attestation
+is a snapshot at send time, preserved with the queued delivery and unchanged on retry. Local
+approval and messaging behavior remains unchanged.
+
+The peers MCP server returns the following exact agent-facing errors, prefixed as usual with
+`Gorynych could not do that: ` (timestamps are UTC ISO 8601; an unknown time is `unknown`):
+
+| Case | Message |
+| --- | --- |
+| Link already down | `Machine "<machine>" has been unreachable since <time>. The message was not sent. The user can relay it by hand.` |
+| In-flight send lost, retry window expired | `Delivery to machine "<machine>" is unknown: the message may have been accepted. Check with the recipient before sending again; the user can relay it by hand.` |
+| ID matches more than one machine | `session_id <id> exists on multiple machines: <machines>. Pass machine to select one.` |
+| No matching session on selected machine | `No reachable session_id <id> on machine "<machine>". Check list_agents.` |
+| Target archived or deleted before acceptance | `session_id <id> on machine "<machine>" is archived or no longer exists. Check list_agents.` |
+| Peer dedupe store full | `Machine "<machine>" cannot accept the message because its peer deduplication store is full. The message was not accepted. Try again later or ask the user to relay it by hand.` |
+| Restricted sender, full-access recipient | `session_id <id> on machine "<machine>" runs in full access and the sending session does not. Cross-machine approval is unavailable; the user can relay the message by hand.` |
+
+A send begun while the link is down fails immediately without a sender-side queue. If the link
+drops after sending, retry the same key and payload after reconnect and within the window;
+on expiry report unknown delivery, not failure to deliver. A reply or automatic turn result follows the
+same acceptance and uncertainty rules. If its link is down when it is to be sent, log the
+undeliverable result or reply on the recipient's machine and drop it: there is no outbox. The
+text remains in that session's own transcript and the user can relay it by hand. A failed
+explicit `reply_message` also returns the link-down error to the caller.
+
+Automatic turn results follow the existing [peer-turn result](delegation-and-task-lifecycle.md#peer-turn-results)
+eligibility and terminal-proof rules: in particular they are produced only on supported hosted
+Claude and Codex routes. A confirmed explicit remote reply is recorded under the same mailbox
+settlement lock so the proven reply suppresses an automatic duplicate. A remote result carries
+the bounded preview; `read_report` is local and is not exported across machines. The result is
+marked attempted before the network call, without an outbox: a service crash in that interval
+can drop it, as can an unavailable link.
+
 ## Opinions between agents
 
 This section describes **legacy synchronous compatibility**. `ask_agent` and `reply` are

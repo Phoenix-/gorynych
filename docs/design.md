@@ -64,9 +64,9 @@ approval card, one session list, without reading terminals.
   transcripts. The choice of transport imposes no login, provider or billing policy.
 - **Service and GUI are separate from day one.** A per-user background service on each
   machine owns the agent processes; a GUI connects to it, and later to several services.
-- **Several machines meet in a service, not in the GUI** (decided 10 November 2026). A service
-  brings in the sessions of other machines' services as one more adapter; a GUI may still
-  connect to any service directly ([Several machines](#several-machines)).
+- **Each machine keeps its own service and sessions.** Peer services exchange session messages;
+  clients connect to each service directly, and remote sessions are not exposed as local
+  adapters ([Several machines](#several-machines)).
 - **An update breaks no turn** (decided 10 November 2026). Adapters are to run in host processes
   of their own, so the conductor can restart under running agents
   ([Updating without losing work](#updating-without-losing-work)).
@@ -258,7 +258,7 @@ an ACP client. The types are generated from the published JSON schema
 | Gorynych child sessions | ordinary ACP sessions | stable v1 | the service's own parent link preserves direct prompting ([below](#child-sessions)) |
 | Questions between agents | none | — | own `_gorynych/opinion`, through the `gorynych` MCP server |
 | The service as an intermediary | [proxy-chains RFD](https://agentclientprotocol.com/rfds/proxy-chains.md): a conductor, `proxy/initialize`, `proxy/successor` | unstable RFD | the service is a conductor in that sense; no `proxy/*` methods until the RFD settles |
-| Transport | [stdio only](https://agentclientprotocol.com/protocol/transports); Streamable HTTP and WebSocket are an RFD draft | v1 / RFD | a named pipe locally, stdio through the bridge; remote over `ssh -T` (**planned**); a standard network transport once accepted |
+| Transport | [stdio only](https://agentclientprotocol.com/protocol/transports); Streamable HTTP and WebSocket are an RFD draft | v1 / RFD | a named pipe locally, stdio through the bridge; remote over `ssh -T` (checked); a standard network transport once accepted |
 
 Extensions follow ACP's [extensibility rules](https://agentclientprotocol.com/protocol/v1/extensibility):
 own fields only under `_meta` with namespaced keys (`gorynych/…`), own methods prefixed with
@@ -517,7 +517,30 @@ design as built. Instead:
 - **Following that machine's sessions** from a local window is a Zed entry that runs the bridge
   there over ssh.
 
-Questions and child sessions between machines (step 7) are postponed.
+**Step 7: messages between machines.** The peer link, session directories,
+cross-machine sends, replies, turn results and bounded in-flight retry are implemented and
+tested with two local services. A live check between the two PCs remains.
+Each service keeps its own sessions. Home
+connects to R-PC-167 over VPN and `ssh -T`; work cannot dial home, but both services can send
+over the resulting bidirectional link. Agents use `list_agents`, `send_message` and
+`reply_message`, and turn results returned to the sender. Spawned-child reports stay local.
+The peer directory contains
+only non-archived sessions. This does not restore the hub: no remote session is exported to an
+ACP client or AHP, and client lists are not merged. Remote spawn, code or filesystem access,
+and cross-machine approvals are out of scope. The old hub's config shape, ssh reconnect and
+two-service tests are useful references, not its session routing. The wire contract is in
+[service-protocol.md](service-protocol.md#machine-peers).
+
+**Standards.** ACP has no agent-to-agent messaging; its
+[proxy-chains RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/proxy-chains.mdx)
+only sketches a `peer` field. We borrow insertion-as-acceptance from the
+[v2 prompt lifecycle draft](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/prompt.mdx)
+and retry semantics from [v2 idempotency keys](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/idempotency-keys.mdx).
+[MCP-over-ACP](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/mcp-over-acp.mdx)
+is a later alignment direction: it is a draft, session-scoped and uses MCP 2026-07-28 only.
+[A2A 1.0.x](https://a2a-protocol.org/v1.0.0/specification/) was considered: its HTTP
+endpoints and webhook callbacks require a reachable receiver, which home is not from work;
+adding a second protocol for a few methods is not warranted.
 
 **Why removed** (the user and the coordinator, 12 November 2026). The experiment answered its
 question: the way to another machine is Zed's remote project, not a chain of services.
@@ -966,7 +989,7 @@ Done in stage one:
 - agents outside Gorynych, idle unload;
 - contract tests on recorded fixtures and a fake Claude, and opt-in live tests.
 
-Next, in order (**planned**):
+Roadmap and status, in order:
 
 1. A remote service reachable over `ssh -T`: the pipe lets a local ssh client in, and the
    service starts from a scheduled task with a limited token
@@ -1012,7 +1035,9 @@ Next, in order (**planned**):
    **Built** on 12 November 2026, tested with two services on one machine and live with
    R-PC-167, then parked and **removed** the same day ([why](#several-machines)); the tag
    `hub-parked` keeps it.
-7. Questions and child sessions between machines: **postponed**.
+7. Messages between sessions on two machines over a symmetric peer link: **implemented**, tested
+   with two local services; live acceptance between machines remains;
+   remote child sessions remain out of scope ([Several machines](#several-machines)).
 
 ## Probe results
 

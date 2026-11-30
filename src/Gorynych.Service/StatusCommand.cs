@@ -133,6 +133,7 @@ internal static class StatusCommand
             ["clients"] = status["clients"]?.DeepClone() ?? 0,
             ["sessions"] = status["sessions"]?.DeepClone() ?? 0,
             ["sessionDetails"] = sessions.DeepClone(),
+            ["machinePeers"] = status["machinePeers"]?.DeepClone() ?? new JsonArray(),
             ["maintenance"] = status["maintenance"]?.DeepClone() ?? new JsonObject(),
             ["tree"] = new JsonArray(),
         };
@@ -371,6 +372,7 @@ internal static class StatusCommand
             + (svc["diskUnread"] is JsonValue u && u.TryGetValue<string>(out var why) ? $" (unread: {why})" : ""));
         Console.WriteLine($"  {svc["clients"]} clients, {svc["sessions"]} sessions, {((bool?)svc["hosts"] == true ? "adapters in hosts" : "adapters in its own process")}");
         Console.WriteLine("maintenance: " + DescribeMarker(report["marker"] as JsonObject));
+        PrintMachinePeers(svc);
         if ((string?)status!["dataFolderOpen"] is { } open) Console.WriteLine($"warning: {open}");
         if (status["ahp"] is JsonObject ahp)
             Console.WriteLine((string?)ahp["error"] is { } off ? $"ahp: {off}"
@@ -427,6 +429,7 @@ internal static class StatusCommand
         Console.WriteLine($"  path {Text(svc["path"])}");
         Console.WriteLine($"  disk version {Text(svc["diskVersion"])}  disk build {Text(svc["diskBuild"])}");
         Console.WriteLine($"  clients {svc["clients"]}  sessions {svc["sessions"]}  maintenance {DescribeMarker(report["marker"] as JsonObject)}");
+        PrintMachinePeers(svc);
         foreach (var agent in (svc["adapters"] as JsonArray ?? []).OfType<JsonObject>())
         {
             var hosts = agent["hosts"] as JsonArray ?? [];
@@ -451,6 +454,13 @@ internal static class StatusCommand
             }
         }
         PrintExternal(report);
+    }
+
+    static void PrintMachinePeers(JsonObject svc)
+    {
+        foreach (var peer in (svc["machinePeers"] as JsonArray ?? []).OfType<JsonObject>())
+            Console.WriteLine($"peer {Text(peer["name"])} ({Text(peer["direction"])}): {((bool?)peer["connected"] == true ? "connected" : "disconnected")} since {Text(peer["since"])}" +
+                ((string?)peer["lastError"] is { } error ? $"; last error: {error}" : ""));
     }
 
     static IEnumerable<JsonObject> ChildrenOfReport(JsonObject svc, string? adapter)

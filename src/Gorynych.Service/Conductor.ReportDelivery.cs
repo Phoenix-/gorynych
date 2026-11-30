@@ -383,9 +383,11 @@ public sealed partial class Conductor
                     settled = mailbox.SettlePeerTerminalUnknown(peerIdentity, id, "ended", "accepted_unconfirmed", proof.AcceptedMessageId);
             }
             var settlementState = (string?)settled["state"];
-            if (settlementState is not ("automatic_reply_accepted" or "explicit_reply_accepted" or "ended_without_text" or "outcome_unknown" or "failed" or "cancelled" or "stopped") ||
+            if (settlementState is not ("automatic_reply_accepted" or "automatic_reply_attempted" or "explicit_reply_accepted" or "ended_without_text" or "outcome_unknown" or "failed" or "cancelled" or "stopped") ||
                 (string?)settled["mailboxIncarnation"] is not { } mailboxIncarnation) return;
             if (settlementState == "automatic_reply_accepted") QueueMailbox(peerIdentity.Sender);
+            if (settlementState == "automatic_reply_attempted" && settled["machineOrigin"] is JsonObject machineOrigin && (string?)settled["resultText"] is { } resultText)
+                await SendMachineTurnResultAsync(peerIdentity, machineOrigin, resultText, ct);
             AfterPeerMailboxSettlementForTests?.Invoke();
             reports.RetainPeerReport(id, peerIdentity, mailboxIncarnation);
             AfterPeerRetainedForTests?.Invoke();

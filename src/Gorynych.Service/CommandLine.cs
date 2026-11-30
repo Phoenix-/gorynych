@@ -53,6 +53,12 @@ internal sealed class CommandLine
               registers or removes the Windows logon task that starts the service in this user's session
           Gorynych.Service peers [--pipe <name> --token <token>] [--channel-url <url> | --reply-url <url>]
               the MCP server the service gives its agents
+          Gorynych.Service peer [service options]
+              stdio bridge for a machine peer
+          Gorynych.Service peer add [--data <dir>] [--env <name=value> ...] <machine> -- <command> [args...]
+          Gorynych.Service peer remove [--data <dir>] <machine>
+          Gorynych.Service peer list [--data <dir>]
+              manage the machine peers in peers.json
 
         Service options:
           --pipe <name>                         the endpoint (default gorynych-acp-<user name>)
@@ -163,6 +169,14 @@ internal sealed class CommandLine
             case "acp":
                 known = ([.. ServiceValues, "--agent"], ServiceFlags);
                 break;
+            case "peer":
+                if (args.Length > 1 && args[1] is "add" or "remove" or "list")
+                {
+                    action = args[1]; rest = 2;
+                    known = action == "add" ? (["--data", "--env"], []) : (["--data"], []);
+                }
+                else known = (ServiceValues, ServiceFlags);
+                break;
             case "shutdown":
                 known = (["--pipe"], []);
                 break;
@@ -219,10 +233,16 @@ internal sealed class CommandLine
         {
             var name = args[i];
             string? value = null;
+            if (command == "peer" && action == "add" && name == "--")
+            {
+                line.Arguments.AddRange(args[(i + 1)..]);
+                break;
+            }
             if (IsHelp(name)) throw new UsageException(null);
             if (!name.StartsWith('-'))
             {
-                if (command == "update" && line.Arguments.Count == 0)
+                if ((command == "update" && line.Arguments.Count == 0) || (command == "peer" && action == "remove") ||
+                    (command == "peer" && action == "add" && line.Arguments.Count == 0))
                 {
                     line.Arguments.Add(name);
                     continue;
@@ -239,7 +259,7 @@ internal sealed class CommandLine
             }
             else if (!known.Flags.Contains(name))
                 throw new UsageException(command is null ? $"unknown option '{name}'" : $"{command}{(action is null ? "" : " " + action)} does not take '{name}'");
-            if (line.Flag(name)) throw new UsageException($"{name} is given twice");
+            if (name != "--env" && line.Flag(name)) throw new UsageException($"{name} is given twice");
             line.options.Add((name, value));
         }
         if (command == "acp" && line.Value("--agent") is null) throw new UsageException("acp needs --agent");
@@ -253,6 +273,9 @@ internal sealed class CommandLine
         }
         if (command == "update" && line.Arguments.Count != 1)
             throw new UsageException("update needs one local archive or URL");
+        if (command == "peer" && ((action == "add" && line.Arguments.Count < 2) ||
+            (action == "remove" && line.Arguments.Count != 1) || (action == "list" && line.Arguments.Count != 0)))
+            throw new UsageException("peer add needs <machine> -- <command> [args...]; remove needs <machine>; list takes no arguments");
         return line;
     }
 

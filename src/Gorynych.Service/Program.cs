@@ -25,6 +25,10 @@ switch (line.Command)
     // The gorynych MCP server agents start over stdio: peer tools, reply, and Claude's channel (TUI) or reply route (headless).
     case "peers":
         return await PeersServer.RunAsync(line.Value("--pipe"), line.Value("--token"), line.Value("--channel-url"), line.Value("--reply-url"), line.Flag("--peer-turn-replies"));
+    case "peer":
+        return line.Action is null
+            ? await PeerCommand.BridgeAsync(line)
+            : PeerCommand.Manage(line);
     // Asks the running service to exit and waits for it; exit code 1 when none runs on the pipe.
     case "shutdown":
         return await AcpBridge.ShutdownAsync(line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName);
@@ -86,8 +90,9 @@ SessionDefaults sessionDefaults;
 try
 {
     sessionDefaults = SessionDefaults.Load(dataDirectory);
+    _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
 }
-catch (InvalidDataException e)
+catch (Exception e) when (e is InvalidDataException or FormatException or IOException or UnauthorizedAccessException)
 {
     ServiceLog.Error($"service: {e.Message}");
     Console.Error.WriteLine($"gorynych: {e.Message}");

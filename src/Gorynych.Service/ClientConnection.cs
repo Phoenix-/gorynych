@@ -48,6 +48,8 @@ internal sealed class ClientConnection
 
     /// <summary>The client's <c>initialize</c> params.</summary>
     public InitializeRequest? Init { get; private set; }
+    internal string? PeerMachine { get; private set; }
+    readonly object initializeGate = new();
 
     /// <summary>
     /// The agent this connection is scoped to by <c>initialize</c>'s <c>_meta["gorynych/agent"]</c>
@@ -101,19 +103,54 @@ internal sealed class ClientConnection
 
     async Task<JsonNode?> HandleAsync(JsonRpcRequest request, CancellationToken ct)
     {
+        if (request.Method == AcpMethods.Agent.Initialize)
+        {
+            lock (initializeGate)
+            {
+                var init = request.ParamsAs<InitializeRequest>();
+                var meta = init.Meta;
+                if (Init is not null && (PeerMachine is not null || meta?["gorynych/peer"] is not null))
+                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "Already initialized");
+                if (meta?["gorynych/peer"] is not null)
+                {
+                    if (meta["gorynych/peer"] is not JsonValue marker || !marker.TryGetValue<bool>(out var peer) || !peer ||
+                        meta["gorynych/machine"] is not JsonValue machine || !machine.TryGetValue<string>(out var name) || name is null ||
+                        !PeerConfiguration.ValidName(name))
+                        throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid peer identity");
+                    if (conductor.AddMachinePeer(name, this) is { } refusal)
+                        throw new JsonRpcException(JsonRpcException.InvalidRequest, refusal);
+                    PeerMachine = name;
+                }
+                else if (meta?["gorynych/machine"] is not null)
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, "Machine name requires peer connection");
+                Init = init;
+                if (PeerMachine is not null)
+                {
+                    request.AfterResult(() => { conductor.PeerConnected(PeerMachine, Rpc); return Task.CompletedTask; });
+                    return new JsonObject { ["protocolVersion"] = AcpMethods.ProtocolVersion,
+                        ["agentInfo"] = new JsonObject { ["name"] = "gorynych", ["version"] = AgentHost.Version },
+                        ["agentCapabilities"] = new JsonObject(), ["authMethods"] = new JsonArray(),
+                        ["_meta"] = new JsonObject { ["gorynych/peer"] = true, ["gorynych/machine"] = conductor.MachineName } };
+                }
+                if (AgentScope is { } scope && !conductor.Agents.ContainsKey(scope))
+                {
+                    Init = null;
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent '{scope}'. Known: {string.Join(", ", conductor.Agents.Keys)}");
+                }
+                if (conductor.RestartingNotice() is { } restarting)
+                    request.AfterResult(() => { Notify(GorynychProtocol.MethodRestarting, restarting); return Task.CompletedTask; });
+                return AcpJson.ToNode(Initialize());
+            }
+        }
+        if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
+        if (PeerMachine is not null && request.Method == "_gorynych/peer/send") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
+        if (PeerMachine is not null || request.Method.StartsWith("_gorynych/peer/", StringComparison.Ordinal))
+            throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
         if (request.Params?["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId)
             && conductor.RootOfSubagent(sessionId) is not null)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "A native subagent is available through its parent session.");
         switch (request.Method)
         {
-            case AcpMethods.Agent.Initialize:
-                Init = request.ParamsAs<InitializeRequest>();
-                if (AgentScope is { } scope && !conductor.Agents.ContainsKey(scope))
-                    throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent '{scope}'. Known: {string.Join(", ", conductor.Agents.Keys)}");
-                // A client that comes during a restart learns of it as the others did.
-                if (conductor.RestartingNotice() is { } restarting)
-                    request.AfterResult(() => { Notify(GorynychProtocol.MethodRestarting, restarting); return Task.CompletedTask; });
-                return AcpJson.ToNode(Initialize());
             case AcpMethods.Agent.Authenticate:
             case AcpMethods.Agent.Logout:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
@@ -246,6 +283,12 @@ internal sealed class ClientConnection
 
     async Task OnNotificationAsync(string method, JsonNode? @params)
     {
+        if (PeerMachine is not null)
+        {
+            if (method == "_gorynych/peer/sessions_changed") conductor.PeerDirectoryChanged(PeerMachine, Rpc);
+            return;
+        }
+        if (method.StartsWith("_gorynych/peer/", StringComparison.Ordinal)) return;
         if (method is GorynychProtocol.MethodHostState or GorynychProtocol.MethodReportNote or GorynychProtocol.MethodReportNoteStatus or GorynychProtocol.MethodReportNoteAck or
             GorynychProtocol.MethodHostReportNote or GorynychProtocol.MethodHostReportNoteStatus or GorynychProtocol.MethodHostReportNoteAck or GorynychProtocol.MethodHostReportNoteReceipt or
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
@@ -341,7 +384,7 @@ internal sealed class ClientConnection
     /// Never blocks: each client has its own queue and sender, so a client that is slow or broken
     /// delays and stops only its own notices, which keep their order.
     /// </summary>
-    public void Notify(string method, JsonNode? @params) => notices.Writer.TryWrite((method, @params));
+    public void Notify(string method, JsonNode? @params) { if (PeerMachine is null) notices.Writer.TryWrite((method, @params)); }
 
     async Task SendNoticesAsync()
     {
