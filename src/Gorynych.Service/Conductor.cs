@@ -15,6 +15,7 @@ public sealed class ConductorOptions
 {
     public required string DataDirectory { get; init; }
     public required string ServiceId { get; init; }
+    internal string MachineName { get; init; } = Environment.MachineName;
     public string? DefaultAgent { get; init; }
     internal (string Project, string Group, string Instance)? CompletionConfiguration { get; init; }
     internal bool CompletionAuto { get; init; }
@@ -171,6 +172,13 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
+    readonly ConcurrentDictionary<string, ClientConnection> machinePeers = new(StringComparer.OrdinalIgnoreCase);
+    internal string MachineName => options.MachineName;
+    internal bool AddMachinePeer(string name, ClientConnection connection) =>
+        !string.Equals(name, MachineName, StringComparison.OrdinalIgnoreCase) && machinePeers.TryAdd(name, connection);
+    internal void RemoveMachinePeer(string name, ClientConnection connection) =>
+        machinePeers.TryRemove(new KeyValuePair<string, ClientConnection>(name, connection));
+    internal IReadOnlyList<PeerEntry> ConfiguredPeers => PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory));
     readonly string activityEpoch = Guid.NewGuid().ToString("N");
 
     void ActivityChanged(string sessionId, JsonObject snapshot)
@@ -1599,6 +1607,7 @@ public sealed partial class Conductor : IAsyncDisposable
         finally
         {
             clients.TryRemove(client, out _);
+            if (client.PeerMachine is { } peerMachine) RemoveMachinePeer(peerMachine, client);
             foreach (var feed in feeds.Values) feed.Detach(client, notify: false);
             await client.Rpc.DisposeAsync();
             ServiceLog.Info($"{name}: disconnected");

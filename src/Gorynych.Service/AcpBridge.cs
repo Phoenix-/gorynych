@@ -63,7 +63,7 @@ public static class AcpBridge
     };
 
     /// <summary>Connects to the service's pipe; when it is missing, starts the service and waits for it.</summary>
-    static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs, CancellationToken ct = default)
+    internal static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs, CancellationToken ct = default)
     {
         if (await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(300), ct) is { } running) return running;
         ct.ThrowIfCancellationRequested();
@@ -400,5 +400,5 @@ public static class AcpBridge
     }
 
     /// <summary>The bridge started no service, on purpose; the message says why.</summary>
-    sealed class NotStartedException(string message) : Exception(message);
+    internal sealed class NotStartedException(string message) : Exception(message);
 }
