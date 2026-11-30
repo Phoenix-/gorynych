@@ -1433,6 +1433,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                 if (StreamJson.MessageStartId(m) is { } started)
                 {
                     messageId = started;
+                    await TurnActivityAsync();
                     return;
                 }
                 if (StreamJson.Delta(m, messageId) is not { } delta) return;
@@ -1469,6 +1470,9 @@ internal sealed partial class HeadlessSession : IClaudeSession
             case "user":
             {
                 if (StreamJson.IsSubagent(m)) return;
+                bool ownTaskInput;
+                lock (stateGate) ownTaskInput = StreamJson.IsTaskNotificationInput(m) && !pending.Contains((string?)m["uuid"] ?? "");
+                if (ownTaskInput) await TurnActivityAsync();
                 if (StreamJson.IsReplay(m))
                 {
                     await OnReplayAsync(claude, m);
@@ -1489,7 +1493,13 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             case "system" when StreamJson.Subtype(m) == "init":
             {
-                lock (stateGate) if (ReferenceEquals(process, claude)) processUp = true;
+                bool ownCycle;
+                lock (stateGate)
+                {
+                    ownCycle = ReferenceEquals(process, claude) && processUp && !active && pending.Count == 0 && (turn is null || turn.Task.IsCompleted);
+                    if (ReferenceEquals(process, claude)) processUp = true;
+                }
+                if (ownCycle) await TurnActivityAsync();
                 var model = (string?)m["model"];
                 var mode = (string?)m["permissionMode"];
                 if (model == Settings.ReportedModel && mode == Settings.ReportedMode) return;
@@ -1540,6 +1550,9 @@ internal sealed partial class HeadlessSession : IClaudeSession
         bool mark;
         lock (stateGate)
         {
+            // Until a submitted input is echoed, its native cycle is not identifiable as
+            // Claude's own. The pending prompt already holds the session in the conductor.
+            if (!active && turn is { } submitted && pending.Contains(submitted.Uuid)) return;
             if (!active) BeginTurn(own: true);
             mark = activeOwn && !activeMarked && !ownOpen;
             activeMarked = true;

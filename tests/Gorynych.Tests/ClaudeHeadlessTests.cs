@@ -3,6 +3,8 @@ using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Adapters.Claude;
+using Gorynych.Service;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Tests;
 
@@ -446,6 +448,100 @@ public sealed partial class ClaudeHeadlessTests
         var ended = updates.FindIndex(u => Mark(u) == "ended");
         Assert.IsTrue(started >= 0 && ended > started);
         StringAssert.Contains(client.Text(), "background done");
+    }
+
+    [TestMethod]
+    [DataRow("early-init-probe")]
+    [DataRow("early-message-start-probe")]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task EarlyNativeTurnFrameMarksRunningBeforeAssistantContent(string probe)
+    {
+        var dir = TestDirs.New();
+        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir)));
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var id = await NewAsync(client, dir);
+        try
+        {
+            await PromptAsync(client, id, "answer on your own " + probe);
+            await Until(() => File.Exists(Path.Combine(dir, "early-frame-sent")));
+            await Until(() => conductor.Feed(id).AgentTurnRunning);
+            Assert.AreEqual("running", (string?)conductor.Feed(id).Activity.Snapshot()["state"]);
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await Until(() => !conductor.Feed(id).AgentTurnRunning);
+        }
+        finally { File.WriteAllText(Path.Combine(dir, "release-self-output"), ""); }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task MessageStartBeforePromptEchoDoesNotInventAgentTurn()
+    {
+        var dir = TestDirs.New();
+        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir)));
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var id = await NewAsync(client, dir);
+        var prompt = PromptAsync(client, id, "message-start-before-echo");
+        try
+        {
+            await Until(() => File.Exists(Path.Combine(dir, "early-frame-sent")));
+            Assert.IsFalse(conductor.Feed(id).AgentTurnRunning);
+            File.WriteAllText(Path.Combine(dir, "release-early-echo"), "");
+            await prompt.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.IsFalse(client.Snapshot().Any(u => Mark(u) == "started"));
+        }
+        finally { File.WriteAllText(Path.Combine(dir, "release-early-echo"), ""); }
+    }
+
+    [TestMethod]
+    [Timeout(120_000, CooperativeCancellation = true)]
+    public async Task BackgroundCompletionThenNativeTaskInputKeepsStaleHostUntilResult()
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        Conductor Start()
+        {
+            var build = hosts.Build;
+            var service = new Conductor(new ConductorOptions
+            {
+                DataDirectory = dir, ServiceId = "native-task-quiet", Hosts = hosts, HostToken = InProcessHosts.Token,
+                HostGeneration = _ => new HostGeneration(build, []), SessionHosts = new HashSet<string>(["claude"], StringComparer.Ordinal),
+                CleanupQuietPeriod = TimeSpan.FromSeconds(3), MoveSweep = TimeSpan.FromMilliseconds(100),
+            }, [adapter]);
+            hosts.Service = service;
+            return service;
+        }
+        var service = Start();
+        try
+        {
+            string id;
+            await using (var client = await TestClient.ConnectAsync(service))
+            {
+                id = await NewAsync(client, dir);
+                await PromptAsync(client, id, "background snapshot probe delayed self task on your own");
+                await Until(() => service.Feed(id).HasBackgroundWork);
+            }
+            var first = hosts["claude"];
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            hosts.Build = "build-2";
+            service = Start();
+            await Until(() => service.Feed(id).HasBackgroundWork);
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => File.Exists(Path.Combine(dir, "self-task-input-sent")));
+            await Until(() => service.Feed(id).AgentTurnRunning);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            Assert.IsFalse(first.Run.IsCompleted, "the self-started turn holds its old host before assistant output");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await Until(() => !service.Feed(id).AgentTurnRunning);
+            await LinkHarness.Until(() => first.Run.IsCompleted, "old host retires after the self turn and quiet period");
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await service.DisposeAsync();
+        }
     }
 
     [TestMethod]

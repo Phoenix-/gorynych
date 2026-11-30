@@ -285,6 +285,12 @@ static partial class FakeHeadless
         while (File.Exists(Path.Combine(Environment.CurrentDirectory, "init-held"))) await Task.Delay(20);
         var apiKey = File.Exists(Path.Combine(Environment.CurrentDirectory, "api-key-init")) ? "ANTHROPIC_API_KEY" : "none";
         await WriteAsync(new JsonObject { ["type"] = "system", ["subtype"] = "init", ["session_id"] = sessionId, ["model"] = model, ["permissionMode"] = mode, ["apiKeySource"] = apiKey });
+        if (prompt.Contains("message-start-before-echo", StringComparison.Ordinal))
+        {
+            await StreamAsync(sessionId, new JsonObject { ["type"] = "message_start", ["message"] = new JsonObject { ["id"] = Guid.NewGuid().ToString() } });
+            File.WriteAllText(Path.Combine(Environment.CurrentDirectory, "early-frame-sent"), "");
+            while (!File.Exists(Path.Combine(Environment.CurrentDirectory, "release-early-echo"))) await Task.Delay(20);
+        }
         await ReplayAsync(first, sessionId);
         if (prompt.Contains("peer-real-reply-probe", StringComparison.Ordinal) || prompt.Contains("peer-real-refusal-probe", StringComparison.Ordinal))
         {
@@ -582,7 +588,24 @@ static partial class FakeHeadless
                     new JsonObject { ["message_id"] = opinion.Groups[1].Value, ["text"] = "fake opinion" }.ToJsonString(), Encoding.UTF8, "application/json"));
         if (prompt.Contains("on your own", StringComparison.OrdinalIgnoreCase))
         {
-            await WriteAsync(new JsonObject { ["type"] = "system", ["subtype"] = "init", ["session_id"] = sessionId, ["model"] = model, ["permissionMode"] = mode });
+            if (prompt.Contains("delayed self task", StringComparison.OrdinalIgnoreCase))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2));
+                await WriteAsync(new JsonObject { ["type"] = "user", ["session_id"] = sessionId,
+                    ["uuid"] = Guid.NewGuid().ToString(), ["message"] = new JsonObject { ["role"] = "user",
+                        ["content"] = "<task-notification>background task completed</task-notification>" } });
+                File.WriteAllText(Path.Combine(Environment.CurrentDirectory, "self-task-input-sent"), "");
+                while (!File.Exists(Path.Combine(Environment.CurrentDirectory, "release-self-output"))) await Task.Delay(20);
+            }
+            if (prompt.Contains("early-message-start-probe", StringComparison.Ordinal))
+                await StreamAsync(sessionId, new JsonObject { ["type"] = "message_start", ["message"] = new JsonObject { ["id"] = Guid.NewGuid().ToString() } });
+            else
+                await WriteAsync(new JsonObject { ["type"] = "system", ["subtype"] = "init", ["session_id"] = sessionId, ["model"] = model, ["permissionMode"] = mode });
+            if (prompt.Contains("early-init-probe", StringComparison.Ordinal) || prompt.Contains("early-message-start-probe", StringComparison.Ordinal))
+            {
+                File.WriteAllText(Path.Combine(Environment.CurrentDirectory, "early-frame-sent"), "");
+                while (!File.Exists(Path.Combine(Environment.CurrentDirectory, "release-self-output"))) await Task.Delay(20);
+            }
             await AnswerAsync(sessionId, "background done", false);
             await ResultAsync(sessionId, "background done");
         }
