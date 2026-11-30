@@ -37,7 +37,7 @@ public sealed class MachinePeerTests
 
     [TestMethod]
     [Timeout(30000, CooperativeCancellation = true)]
-    public async Task PipeHandshakeRejectsDuplicateAndSeparatesMethods()
+    public async Task PipeHandshakeReplacesOldConnectionAndSeparatesMethods()
     {
         var adapter = new ScriptedAdapter("fake", (agent, req, ct) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
         await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", MachineName = "home" }, [adapter]);
@@ -52,14 +52,101 @@ public sealed class MachinePeerTests
             Assert.AreEqual("home", (string?)result?["_meta"]?["gorynych/machine"]);
             var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => first.SendRequestAsync("session/list", new JsonObject()));
             Assert.AreEqual(JsonRpcException.MethodNotFound, refused.Code);
-            await using var duplicate = await Connect(pipe);
-            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => duplicate.SendRequestAsync("initialize", Init("WORK")));
+            await using var replacement = await Connect(pipe);
+            await replacement.SendRequestAsync("initialize", Init("WORK"));
+            await first.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+            refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => replacement.SendRequestAsync("session/list", new JsonObject()));
+            Assert.AreEqual(JsonRpcException.MethodNotFound, refused.Code);
+            await using var self = await Connect(pipe);
+            var selfError = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => self.SendRequestAsync("initialize", Init("home")));
+            StringAssert.Contains(selfError.Message, "this machine");
             await using var ordinary = await Connect(pipe);
             await ordinary.SendRequestAsync("initialize", Init());
             refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => ordinary.SendRequestAsync("_gorynych/peer/send", new JsonObject { ["sessionId"] = "x" }));
             Assert.AreEqual(JsonRpcException.MethodNotFound, refused.Code);
         }
         finally { stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task MutualDialConfigurationRefusesIncomingHandshake()
+    {
+        var dir = TestDirs.New();
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", "nonexistent-peer-command", [], [])]);
+        var adapter = new ScriptedAdapter("fake", (agent, req, ct) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "test", MachineName = "home" }, [adapter]);
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource();
+        var listener = PipeListener.RunAsync(conductor, pipe, stop.Token);
+        try
+        {
+            await using var incoming = await Connect(pipe);
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => incoming.SendRequestAsync("initialize", Init("work")));
+            StringAssert.Contains(error.Message, "configure only one side to dial");
+        }
+        finally { stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task OutgoingBridgeConnectsReconnectsAndStopsItsChild()
+    {
+        var adapter = new ScriptedAdapter("fake", (agent, req, ct) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
+        await using var remote = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "remote", MachineName = "work" }, [adapter]);
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource();
+        var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
+        var dir = TestDirs.New();
+        var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        var local = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "local", MachineName = "home" }, [adapter]);
+        try
+        {
+            var first = await WaitPeer(local, p => (bool?)p["connected"] == true);
+            var pid = (int)first["processId"]!;
+            using (var child = Process.GetProcessById(pid)) child.Kill();
+            var second = await WaitPeer(local, p => (bool?)p["connected"] == true && (int?)p["processId"] != pid);
+            var secondPid = (int)second["processId"]!;
+            var incoming = await WaitPeer(remote, p => (string?)p["name"] == "home" && (bool?)p["connected"] == true);
+            Assert.AreEqual("incoming", (string?)incoming["direction"]);
+            var service = StatusCommand.Report("p", dir, local.Status(), [] )["service"];
+            Assert.AreEqual("work", (string?)service?["machinePeers"]?[0]?["name"]);
+            await local.DisposeAsync();
+            Assert.ThrowsExactly<ArgumentException>(() => Process.GetProcessById(secondPid));
+        }
+        finally { await local.DisposeAsync(); stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task OutgoingNameMismatchRemainsDisconnectedAndExplainsWhy()
+    {
+        var adapter = new ScriptedAdapter("fake", (agent, req, ct) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
+        await using var remote = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "remote", MachineName = "work" }, [adapter]);
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource();
+        var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
+        var dir = TestDirs.New();
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("wrong", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        try
+        {
+            await using var local = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "local", MachineName = "home" }, [adapter]);
+            var peer = await WaitPeer(local, p => ((string?)p["lastError"])?.Contains("identity mismatch") == true);
+            Assert.AreEqual(false, (bool?)peer["connected"]);
+        }
+        finally { stop.Cancel(); await listener; }
+    }
+
+    static async Task<JsonObject> WaitPeer(Conductor conductor, Func<JsonObject, bool> predicate)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (true)
+        {
+            var row = ((JsonArray)conductor.Status()["machinePeers"]!).OfType<JsonObject>().FirstOrDefault(predicate);
+            if (row is not null) return row;
+            await Task.Delay(50, timeout.Token);
+        }
     }
 
     [TestMethod]

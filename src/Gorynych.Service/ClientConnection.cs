@@ -117,8 +117,8 @@ internal sealed class ClientConnection
                         meta["gorynych/machine"] is not JsonValue machine || !machine.TryGetValue<string>(out var name) || name is null ||
                         !PeerConfiguration.ValidName(name))
                         throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid peer identity");
-                    if (!conductor.AddMachinePeer(name, this))
-                        throw new JsonRpcException(JsonRpcException.InvalidRequest, "Duplicate or local peer machine");
+                    if (conductor.AddMachinePeer(name, this) is { } refusal)
+                        throw new JsonRpcException(JsonRpcException.InvalidRequest, refusal);
                     PeerMachine = name;
                 }
                 else if (meta?["gorynych/machine"] is not null)

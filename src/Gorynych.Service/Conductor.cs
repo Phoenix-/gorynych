@@ -172,13 +172,10 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
-    readonly ConcurrentDictionary<string, ClientConnection> machinePeers = new(StringComparer.OrdinalIgnoreCase);
+    readonly MachinePeers machinePeers;
     internal string MachineName => options.MachineName;
-    internal bool AddMachinePeer(string name, ClientConnection connection) =>
-        !string.Equals(name, MachineName, StringComparison.OrdinalIgnoreCase) && machinePeers.TryAdd(name, connection);
-    internal void RemoveMachinePeer(string name, ClientConnection connection) =>
-        machinePeers.TryRemove(new KeyValuePair<string, ClientConnection>(name, connection));
-    internal IReadOnlyList<PeerEntry> ConfiguredPeers => PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory));
+    internal string? AddMachinePeer(string name, ClientConnection connection) => machinePeers.Accept(name, connection);
+    internal void RemoveMachinePeer(string name, ClientConnection connection) => machinePeers.Disconnected(name, connection);
     readonly string activityEpoch = Guid.NewGuid().ToString("N");
 
     void ActivityChanged(string sessionId, JsonObject snapshot)
@@ -265,6 +262,8 @@ public sealed partial class Conductor : IAsyncDisposable
             }
         reports = new ReportStore(Path.Combine(options.DataDirectory, "reports"));
         InitializeMailbox();
+        machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)));
+        machinePeers.Start();
         StartReminderSweep();
         StartCompletionAutoSweep();
         Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
@@ -6132,6 +6131,7 @@ public sealed partial class Conductor : IAsyncDisposable
         ["agents"] = new JsonArray(agents.Values.Select(a => (JsonNode)a.Describe(s => !removed.ContainsKey(s) && Feed(s).TurnRunning, WhyNotMoved)).ToArray()),
         ["sessionDetails"] = SessionStatus(),
         ["ahp"] = AhpStatus?.Invoke(),
+        ["machinePeers"] = machinePeers.Status(),
     };
 
     /// <summary>
@@ -6238,6 +6238,7 @@ public sealed partial class Conductor : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
         Volatile.Read(ref reclaimSweep)?.Dispose();
         reminderTimer?.Dispose();

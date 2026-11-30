@@ -425,24 +425,29 @@ The dialing service reads `peers.json` in its data directory: an array of ACP
 name and `env` is ACP's array of `{name, value}`. `peer add|remove|list` manages these
 entries. Add with `peer add [--data <dir>] [--env <name=value> ...] -- <machine> <command> [args...]`,
 remove with `peer remove [--data <dir>] <machine>`, and inspect with `peer list [--data <dir>]`.
-The service validates the file at startup. The dialing connection manager is **planned**; the
-configuration does not yet start a connection. Home will configure `ssh -T ... Gorynych.Service.exe peer`
+The service validates and reads the file at startup, and starts one outgoing connection per entry.
+Changes take effect on the next service start. Home configures `ssh -T ... Gorynych.Service.exe peer`
 for R-PC-167; work needs no entry. The singular `peer` bridge connects its stdio to its own
 service's pipe, starting the service using the same rules as `acp`; the caller declares the peer
 identity in `initialize`. It is distinct from the per-session `peers` MCP server. SSH supplies transport
-authentication. Reconnect with bounded exponential backoff is **planned**; stdout carries only
+authentication. A dropped link reconnects with jittered exponential backoff, from about one
+second to at most 60 seconds; a connection stable for a minute resets the backoff. The service
+logs child stderr with rate limiting and stops its own child on shutdown. `status` shows each
+incoming and outgoing peer, direction, state, time of that state and the last error. stdout carries only
 newline-delimited JSON-RPC, diagnostics go to stderr. Neither endpoint exposes a listener to
 the network. Configuration removal closes its link; names must be unique locally.
 
 The initiator sends ACP v1 `initialize` first. The implemented acceptor takes request `_meta`
 with `gorynych/peer: true` and `gorynych/machine: <remote machine name>` and responds with the
-same keys naming itself (default `Environment.MachineName`). It refuses duplicate or local
-names, and releases the name on disconnect. Ordinary connections cannot call peer-only methods;
-peer connections cannot call ACP session methods. Outgoing initiation and dialer name checking
-are **planned**. Request and response `_meta` each contain
+same keys naming itself (default `Environment.MachineName`). A connection from the local name is
+refused. A new incoming connection for a machine replaces and closes its older incoming connection;
+when this service is configured to dial that machine, it instead refuses the incoming handshake
+and says to configure only one side to dial. Ordinary connections cannot call peer-only methods;
+peer connections cannot call ACP session methods. The dialer checks the returned identity.
+Request and response `_meta` each contain
 `gorynych/peer: true` and `gorynych/machine: <local machine name>`. The dialer checks the
 response name against its configured name; the acceptor learns the initiator's name from the
-request. Missing, invalid, duplicate or mismatched identity fails the handshake; peer-only
+request. Missing, invalid or mismatched identity fails the handshake; peer-only
 methods are refused on ordinary client connections. After initialization each side serves the
 same methods and can issue requests concurrently over this connection. A reconnect repeats the
 handshake and refreshes the directory; no transitive forwarding is allowed.
