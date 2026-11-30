@@ -1188,11 +1188,15 @@ public sealed class Conductor : IAsyncDisposable
         finally { feed.LifeGate.Release(); }
         try
         {
+            // What a cancel of the turn answers it with, as ACP has a cancelling client answer it.
+            JsonNode cancelled = request.Method == AcpMethods.Client.ElicitationCreate
+                ? new JsonObject { ["action"] = "cancel" }
+                : new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
             return await feed.AskClientsAsync((client, withdrawn) =>
                 request.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(request.Method)
                     ? FormFallback.AskAsync(client, request, withdrawn)
                     : client.Rpc.SendRequestAsync(request.Method, request.Params?.DeepClone(), withdrawn),
-                c => c.Accepts(request.Method), ct);
+                c => c.Accepts(request.Method), cancelled, ct);
         }
         finally
         {
@@ -2011,6 +2015,9 @@ public sealed class Conductor : IAsyncDisposable
         var host = HostOf(record);
         if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
         var feed = Feed(sessionId);
+        // A cancel of the turn answers what the agent asks of the clients as cancelled, for every client (ACP has the
+        // client that cancels answer its pending requests so: toward the agent that is the service).
+        if (method == AcpMethods.Agent.SessionCancel) feed.CancelAsks();
         await feed.ForwardGate.WaitAsync();
         try { await rpc.SendNotificationAsync(method, @params?.DeepClone()); }
         finally { feed.ForwardGate.Release(); }
@@ -2597,7 +2604,8 @@ public sealed class Conductor : IAsyncDisposable
         };
         // A withdrawn request (ct) sends each client $/cancel_request for its copy.
         var answer = await feed.AskClientsAsync((client, withdrawn) =>
-            client.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, AcpJson.ToNode(ask), withdrawn), prefer: null, ct);
+            client.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, AcpJson.ToNode(ask), withdrawn), prefer: null,
+            new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } }, ct);
         return (AcpJson.FromNode<RequestPermissionResponse>(answer) ?? throw new JsonRpcException(JsonRpcException.InternalError, "An empty answer to an approval")).Outcome;
     }
 

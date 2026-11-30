@@ -541,7 +541,8 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
     refuses it) ends its turn with the error. The prompt is the message's text, a `resource` attachment
     as a `resource_link`, and a `simple` one's `modelRepresentation`; other attachments are left out.
   - `chat/turnCancelled` is applied, and becomes `session/cancel`; what the agent still asks of the face
-    is answered as cancelled, as ACP has a client do when it cancels. What the face sends the conductor
+    is answered as cancelled, as ACP has a client do when it cancels (from step 3 the service does so, for
+    every client, on the cancel). What the face sends the conductor
     for a session goes in the order it decided it (prompts, cancels, option changes), so a cancel never
     overtakes the prompt it follows (one waiting for its session to be made, or for its model to be set),
     which the conductor would then run: it cancels only the prompts that came before a cancel. The turn is over for its clients at
@@ -576,10 +577,11 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
     session, is declined.
   - A request the agent withdraws is withdrawn here too: a tool call back to running
     (`confirmed: "not-needed"`), a form completed as `cancel`, and out of `inputNeeded`. What the agent
-    asks about a session the face does not show (it let it go, or could not open it) is answered as
-    cancelled, so the agent never waits for nobody; one that comes while the face opens the session is
-    shown once it is open. What the agent asks while a turn a client cancelled settles is answered as
-    cancelled at once, as ACP has a cancelling client do; no turn opens for it. An ask is shown as it
+    asks about a session the face does not show (it let it go, or could not open it) is refused (in step 2
+    answered as cancelled; from step 3 an error, so another client's person may still answer it), so the
+    agent never waits for the face; one that comes while the face opens the session is shown once it is
+    open. What the agent asks while a turn a client cancelled settles is refused so too, and no turn
+    opens for it (from step 3 the service answers such a request cancelled before it reaches a client). An ask is shown as it
     arrives, on the internal connection's read loop and in the order of its stream (`RequestArrived`), not
     when its handler runs on the thread pool: it belongs to the turn it came in. The face does not close a
     session whose agent waits for an answer here.
@@ -637,7 +639,9 @@ Built on 13 November 2026; its live check is to come.
 
 An approval stays one piece of state that every AHP client sees, and the ACP clients get it too; the
 first answer from either face settles it. The same change lets two Zed windows on one session both
-see an approval. It is the conductor's change; the face needed none.
+see an approval. It is mostly the conductor's change; the face changed in two places (below). Its
+live check (13 November 2026, VS Code and a plain ACP client on one Claude session) passed both ways,
+and a second round followed a review.
 
 - **The conductor** ([service-protocol.md](service-protocol.md#standard-methods), "Agent requests") puts
   an agent's request to every client attached to the session that takes requests, each under a
@@ -651,26 +655,39 @@ see an approval. It is the conductor's change; the face needed none.
   the request waits for the next.
   The service's own questions (a spawn's approval, the question before asking a session in full
   access) and the questions a host asks again after a restart go the same way.
-- **Withdrawn.** The agent's `$/cancel_request` withdraws every copy. A client that cancels its turn
-  answers its copies cancelled, as ACP has a client do; that answer settles the request like any.
+- **Withdrawn.** The agent's `$/cancel_request` withdraws every copy. A client's `session/cancel`
+  answers the request cancelled for every client (the service, as the agent's client, does what ACP
+  asks of a cancelling client), and one asked after it until the turn ends is answered so at once. A
+  client's own `cancelled` to an approval only drops its copy; a form's `cancel` is an answer.
 - **The face's side.** An ACP client answers first: the face's copy is withdrawn, and the face takes
-  the request out of its chat and `inputNeeded` as it did when an agent withdrew one (step 2). An AHP
-  client answers first: the face answers the conductor, which withdraws Zed's copy; Zed drops its
+  the request out of its chat and `inputNeeded` as it did when an agent withdrew one (step 2). A request
+  the face cannot show (the session not open here, its turn cancelled here, its tool call finished, a
+  form it cannot read) it refuses with an error, not `cancelled`, so Zed's person still answers it. A
+  request that comes while the face holds a user message for the rest of its chunks starts that turn
+  first, so it is in its turn (it opened one of its own before, which the message then ended, and an
+  answer from VS Code was refused). An AHP client answers first: the face answers the conductor, which withdraws Zed's copy; Zed drops its
   card (its ACP client runs the permission request under the request's cancellation and cancels it on
   `$/cancel_request`; forms likewise: Zed's source, read 13 November 2026). A client that ignores
   `$/cancel_request` keeps its card, and its answer changes nothing.
-- **An error is no answer.** A client that answers with an error gave no answer of its person's; the
-  others may still answer, and only when every client asked has answered so does the agent get the
-  last error. A session deleted while a client's person decides still takes that answer; no other
-  client is asked.
+- **An error is no answer.** A client that answers with an error gave no answer of its person's; its
+  copy is dropped and the others may still answer. When no client the service can ask holds a copy and
+  one answered with an error, the agent gets that error. A session deleted while a client's person
+  decides still takes that answer; no other client is asked, and the wait does not turn on its own.
+- **One request, one copy per attach.** A client that attaches again on the same connection (it closed
+  and resumed the session) gets a new copy after its replay, and its old one is withdrawn. The service
+  writes no request whose cancel came before it, so no client keeps a card for one withdrawn already.
 - **Tests.** The conductor with two and three ACP clients (`ConductorTests`): each gets an approval,
   the first answer wins, the others get `$/cancel_request`, a late answer changes nothing; one the
   agent withdraws is withdrawn from both; a client that goes loses its copy and another answers; one
   that attaches while it waits gets it after its replay and answers; a form goes to both form clients
   and not to one without forms. A spawn's approval with two clients (`SessionTreeTests`). Zed next to
-  the face over a WebSocket (`AhpFaceTests`), answered from each side. Not tested here: a question a
-  host asks again after a restart (it takes the same path as any request; the restart tests are
-  another session's work).
+  the face over a WebSocket (`AhpFaceTests`), answered from each side. From the second round: a
+  deleted session's wait does not spin (its turns counted); a client's `cancelled` drops only its copy;
+  a `session/cancel` answers it cancelled for every client; a client that attaches again gets a new
+  copy; a request cancelled before it is written never reaches the peer (`JsonRpcTests`); an approval
+  the face cannot show is left to Zed; one that comes while a user message is held is in its turn. Not
+  tested here: a question a host asks again after a restart (it takes the same path as any request; the
+  restart tests are another session's work).
 - **Live check.** An approval in front of VS Code and an ACP client at once, answered from each side;
   the card goes from the other.
 

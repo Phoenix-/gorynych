@@ -212,17 +212,24 @@ ignores `$/cancel_request` keeps its card, and its answer changes nothing.
   declined for it). Toward its adapters the service declares form elicitation, since it relays or
   translates them.
 - A client that attaches while a request waits (`session/load`, `session/resume`, or the face opening
-  the session) gets it too, after its replay. One that disconnects loses its copy (one that only
-  leaves the session keeps it, and its answer still counts); with none left the request waits for the
-  next client, as when none was attached. So an approval raised
+  the session) gets it too, after its replay; one that attaches again on the same connection gets a
+  new copy under a new request ID, and its old one is withdrawn. One that disconnects loses its copy
+  (one that only leaves the session keeps it, and its answer still counts); with none left the request
+  waits for the next client, as when none was attached. So an approval raised
   while the GUI is closed appears when the GUI loads the session again, right after the replay;
   meanwhile the session stays loaded in its agent ([Unloading idle sessions](#unloading-idle-sessions)).
 - When the agent withdraws its request (`$/cancel_request`), every client's copy is withdrawn.
-- A client that cancels its turn (`session/cancel`) answers the requests it holds as cancelled, as ACP
-  has a client do; the first such answer settles the request like any, and the other copies are
-  withdrawn.
-- A client that answers with an error gives no answer of its person's: the others may still answer.
-  Only when every client asked has answered so does the agent get the last error.
+- A client's `session/cancel` of the turn answers what the agent asks of the clients as cancelled, for
+  all of them: toward the agent the service is the client that cancels, and ACP has that client answer
+  its pending requests so. Every copy is withdrawn. What the agent asks after the cancel, until its turn
+  ends, is answered cancelled at once.
+- A client that answers an approval `cancelled` without having cancelled the turn (a tab closed, a
+  client that cannot show it) gives no answer of its person's: its copy is dropped, and the others may
+  still answer. A form's `cancel` is an answer (its person dismissed the form).
+- A client that answers with an error gives no answer either: its copy is dropped. When no client the
+  service can ask now holds a copy, and one of them answered with an error, the agent gets that error;
+  if they only dropped it, it waits for the next client. A client asked again (it attached again) may
+  answer anew.
 - The service's own questions (a spawn's approval on the calling session, the question before asking
   a session in full access) go the same way.
 

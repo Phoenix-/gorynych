@@ -15,6 +15,25 @@ public sealed class JsonRpcTests
         return (new JsonRpcConnection(ci, co, "client"), new JsonRpcConnection(ai, ao, "agent"));
     }
 
+    /// <summary>A request cancelled before it is written is not written: its peer never sees it, nor a cancel for it.</summary>
+    [TestMethod]
+    public async Task ARequestCancelledBeforeItIsWritten_NeverReachesThePeer()
+    {
+        var (client, agent) = Link();
+        var requests = 0;
+        var cancels = 0;
+        agent.RequestHandler = (_, _) => { Interlocked.Increment(ref requests); return Task.FromResult<JsonNode?>(new JsonObject()); };
+        agent.NotificationHandler = (method, _) => { if (method == AcpMethods.Protocol.CancelRequest) Interlocked.Increment(ref cancels); return Task.CompletedTask; };
+        client.Start();
+        agent.Start();
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => client.SendRequestAsync("session/request_permission", new JsonObject(), cancelled.Token));
+        await client.SendRequestAsync("ping", new JsonObject()); // the link is in order after it
+        Assert.AreEqual(1, Volatile.Read(ref requests), "only the ping");
+        Assert.AreEqual(0, Volatile.Read(ref cancels));
+    }
+
     [TestMethod]
     public async Task Request_ReturnsResult_AndNotificationsArriveFirst()
     {

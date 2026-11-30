@@ -228,4 +228,107 @@ public sealed partial class ConductorTests
         decision.SetResult(new SelectedPermissionOutcome { OptionId = "yes" });
         Assert.AreEqual("yes", ((SelectedPermissionOutcome)await answered.Task.WaitAsync(Wait)).OptionId, "and its answer counts");
     }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task ASessionDeletedWhileACopyIsOut_TakesItsAnswer_WithoutSpinning()
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var outcome = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        claude.DuringPrompt = async (agent, sid) => outcome.TrySetResult(await agent.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, AcpJson.ToNode(Approval(sid))));
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "spin-test" }, [claude.Adapter]);
+        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
+        await using var other = await TestClient.ConnectAsync(conductor, "other", forms: false);
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        zed.Approve = _ => decision.Task; // its person has not answered yet
+        var sessionId = (string)(await zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }))!["sessionId"]!;
+        var feed = conductor.Feed(sessionId);
+        _ = zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(Prompt(sessionId, "go")));
+        await Until(() => ApprovalsOf(zed) == 1, "Zed has it");
+
+        // Deleted elsewhere: the copy out still takes an answer, and the wait does not turn on its own meanwhile.
+        try { await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete, new JsonObject { ["sessionId"] = sessionId }).WaitAsync(Wait); }
+        catch (JsonRpcException) { } // an agent that cannot delete: the service forgets the session all the same
+        await Until(() => feed.Retired, "the session gone");
+        await Task.Delay(100);
+        var turns = feed.AskTurns;
+        await Task.Delay(500);
+        Assert.IsTrue(feed.AskTurns - turns < 5, $"the wait turned {feed.AskTurns - turns} times in half a second");
+        decision.SetResult(new SelectedPermissionOutcome { OptionId = "yes" });
+        Assert.AreEqual("yes", (string?)(await outcome.Task.WaitAsync(Wait))?["outcome"]?["optionId"]);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AClientsCancelled_DropsOnlyItsCopy_AndAnotherClientsAnswerSettlesIt()
+    {
+        var answered = new TaskCompletionSource<RequestPermissionOutcome>();
+        var asked = new TaskCompletionSource();
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), Asking(answered, asked));
+        await using var first = await TestClient.ConnectAsync(conductor, "first");
+        await using var second = await TestClient.ConnectAsync(conductor, "second");
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The first lets it go (a tab closed): cancelled, though it cancelled no turn.
+        first.Approve = _ => Task.FromResult<RequestPermissionOutcome>(new RequestPermissionOutcomeCancelled());
+        second.Approve = _ => decision.Task;
+        var sessionId = await NewSessionAsync(first);
+        await ResumeAsync(second, sessionId);
+        _ = first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(Prompt(sessionId, "go")));
+        await Until(() => ApprovalsOf(first) == 1 && ApprovalsOf(second) == 1, "both have it");
+        await Task.Delay(200);
+        Assert.IsFalse(answered.Task.IsCompleted, "a client's cancelled settles nothing");
+        decision.SetResult(new SelectedPermissionOutcome { OptionId = "yes" });
+        Assert.AreEqual("yes", ((SelectedPermissionOutcome)await answered.Task.WaitAsync(Wait)).OptionId);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AClientsCancelOfTheTurn_AnswersItCancelled_ForEveryClient()
+    {
+        var answered = new TaskCompletionSource<RequestPermissionOutcome>();
+        var asked = new TaskCompletionSource();
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), Asking(answered, asked));
+        await using var first = await TestClient.ConnectAsync(conductor, "first");
+        await using var second = await TestClient.ConnectAsync(conductor, "second");
+        first.Approve = second.Approve = _ => new TaskCompletionSource<RequestPermissionOutcome>().Task;
+        var sessionId = await NewSessionAsync(first);
+        await ResumeAsync(second, sessionId);
+        _ = first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(Prompt(sessionId, "go")));
+        await Until(() => ApprovalsOf(first) == 1 && ApprovalsOf(second) == 1, "both have it");
+
+        await second.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId });
+        Assert.IsInstanceOfType<RequestPermissionOutcomeCancelled>(await answered.Task.WaitAsync(Wait), "the turn's cancel answers it");
+        await Until(() => first.Withdrawn == 1 && second.Withdrawn == 1, "every copy withdrawn");
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AClientThatAttachesAgain_GetsANewCopy_AfterItsReplay()
+    {
+        var answered = new TaskCompletionSource<RequestPermissionOutcome>();
+        var asked = new TaskCompletionSource();
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), Asking(answered, asked));
+        await using var first = await TestClient.ConnectAsync(conductor, "first");
+        await using var second = await TestClient.ConnectAsync(conductor, "second");
+        var decisions = new List<TaskCompletionSource<RequestPermissionOutcome>>();
+        first.Approve = _ =>
+        {
+            var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (decisions) decisions.Add(decision);
+            return decision.Task;
+        };
+        second.Approve = _ => new TaskCompletionSource<RequestPermissionOutcome>().Task;
+        var sessionId = await NewSessionAsync(first);
+        await ResumeAsync(second, sessionId);
+        _ = second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(Prompt(sessionId, "go")));
+        await Until(() => ApprovalsOf(first) == 1, "the first has it");
+
+        // It closes the session and resumes it on the same connection: asked again under a new ID, the old copy withdrawn.
+        try { await first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = sessionId }).WaitAsync(Wait); }
+        catch (JsonRpcException) { }
+        await ResumeAsync(first, sessionId);
+        await Until(() => ApprovalsOf(first) == 2 && first.Withdrawn == 1, "a new copy, the old one withdrawn");
+        lock (decisions) decisions[1].SetResult(new SelectedPermissionOutcome { OptionId = "yes" });
+        Assert.AreEqual("yes", ((SelectedPermissionOutcome)await answered.Task.WaitAsync(Wait)).OptionId);
+    }
 }

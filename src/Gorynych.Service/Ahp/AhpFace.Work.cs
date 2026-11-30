@@ -70,8 +70,8 @@ internal sealed partial class AhpFace
     }
 
     /// <summary>
-    /// What an agent asks of the face, which the conductor routes to it as to any client that takes requests (the
-    /// client attached last): an approval (<c>session/request_permission</c>) or a form (<c>elicitation/create</c>).
+    /// What an agent asks of the face, which the conductor puts to it as to every client that takes requests (the first
+    /// answer of any settles it): an approval (<c>session/request_permission</c>) or a form (<c>elicitation/create</c>).
     /// Shown in the session's chat and its <c>inputNeeded</c>, answered by a client's action; withdrawn here when the
     /// agent withdraws it.
     /// </summary>
@@ -134,22 +134,24 @@ internal sealed partial class AhpFace
         if (!chatsById.TryGetValue(ask.SessionId, out var chat) || chat.Model is not { } model)
         {
             // Shown once the face has the session open, if it is opening it (an approval waiting for a client comes right
-            // after the replay); otherwise nobody here will see it (the face let the session go): answered as cancelled.
-            if (chat?.Loading is null) Resolve(ask, ask.Cancelled());
-            return;
-        }
-        if (model.Settling)
-        {
-            // Asked under a turn a client cancelled: ACP has a cancelling client answer it so, and no turn here would show it.
-            Resolve(ask, ask.Cancelled());
+            // after the replay); otherwise nobody here will see it (the face let the session go).
+            if (chat?.Loading is null) Unable(ask, "the session is not open here");
             return;
         }
         // A user message the face still holds for the rest of its chunks begins the turn the agent asks in: it starts
         // that turn now, or the ask would open a turn of its own, which the message would then end, its ask with it.
+        // First: a new user message also ends the settling of a turn cancelled before it.
         if (model.Holding)
         {
             model.Flush(live: true);
             Sync(chat.Session);
+        }
+        if (model.Settling)
+        {
+            // Asked under a turn a client cancelled, which no turn here shows. The cancel answered what the agent had
+            // asked before it (the service does, for every client); this comes after it, and other clients may show it.
+            Unable(ask, "its turn was cancelled here");
+            return;
         }
         ask.Chat = chat;
         SessionInputRequest needed;
@@ -181,7 +183,7 @@ internal sealed partial class AhpFace
             if (model.Approval(toolCallId, Text(call["title"]), Text(call["kind"]), call["rawInput"], options) is not { } turn
                 || model.Pending(turn, toolCallId) is not { } pending)
             {
-                Resolve(ask, ask.Cancelled()); // its tool call finished already: nothing to approve
+                Unable(ask, "its tool call finished already"); // nothing to approve
                 return;
             }
             ask.TurnId = turn;
@@ -268,7 +270,8 @@ internal sealed partial class AhpFace
 
     /// <summary>Under the gate: the agent withdrew what it asked; withdrawn here too.</summary>
     /// <param name="answer">The answer the agent gets; none when it withdrew the ask itself.</param>
-    void Withdraw(FaceAsk ask, JsonNode? answer = null)
+    /// <param name="unable">Refused with this reason instead (<see cref="Unable"/>).</param>
+    void Withdraw(FaceAsk ask, JsonNode? answer = null, string? unable = null)
     {
         if (!requests.Remove(ask.Id)) return;
         if (ask.Chat?.Model is { } model)
@@ -277,22 +280,35 @@ internal sealed partial class AhpFace
             else if (ask.TurnId is { } turn && ask.ToolCallId is { } toolCallId) model.Withdraw(turn, toolCallId);
         }
         NoLongerNeeded(ask);
-        if (answer is null) ask.Answer.TrySetCanceled();
+        if (unable is not null) ask.Answer.TrySetException(new JsonRpcException(JsonRpcException.InternalError, $"The AHP face cannot show this: {unable}"));
+        else if (answer is null) ask.Answer.TrySetCanceled();
         else ask.Answer.TrySetResult(answer);
     }
 
     /// <summary>
-    /// Under the gate: <see cref="Show"/>, and an ask it could not show (a form whose schema it cannot read) answered as
-    /// cancelled, with whatever it had shown taken back: what comes after it, and what waits for it, go on.
+    /// Under the gate: <see cref="Show"/>, and an ask it could not show (a form whose schema it cannot read) refused, with
+    /// whatever it had shown taken back: what comes after it, and what waits for it, go on.
     /// </summary>
     void ShowOrCancel(FaceAsk ask)
     {
         try { Show(ask); }
         catch (Exception e)
         {
-            ServiceLog.Warn($"ahp: what {ask.SessionId} asked could not be shown, and is answered as cancelled: {e.Message}");
-            Withdraw(ask, ask.Cancelled());
+            ServiceLog.Warn($"ahp: what {ask.SessionId} asked could not be shown: {e.Message}");
+            Withdraw(ask, unable: $"it could not be shown: {e.Message}");
         }
+    }
+
+    /// <summary>
+    /// Under the gate: an ask the face cannot show, refused with an error, not answered: nobody here answered it, so the
+    /// service takes the face's copy back and goes on with the other clients' (a <c>cancelled</c> would be no answer
+    /// either, but an error says why).
+    /// </summary>
+    void Unable(FaceAsk ask, string why)
+    {
+        if (!requests.Remove(ask.Id)) return;
+        NoLongerNeeded(ask);
+        ask.Answer.TrySetException(new JsonRpcException(JsonRpcException.InternalError, $"The AHP face cannot show this: {why}"));
     }
 
     void NoLongerNeeded(FaceAsk ask)

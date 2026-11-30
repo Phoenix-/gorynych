@@ -98,4 +98,40 @@ public sealed partial class AhpFaceTests
         Assert.AreEqual("yes", (string?)(await outcome.Task.WaitAsync(Wait))?["outcome"]?["optionId"]);
         await prompting;
     }
+
+    /// <summary>An approval the face cannot show (its tool call finished already) is no answer: Zed's person answers it.</summary>
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AnApprovalTheFaceCannotShow_IsLeftToZed_NotCancelled()
+    {
+        await using var rig = await Rig.StartAsync();
+        var id = await rig.NewPromptedAsync("claude", "Port the parser");
+        await using var vscode = await rig.ConnectAsync();
+        await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Count == 1, "listed");
+        var sessionUri = AhpNames.SessionUri(id);
+        await vscode.SubscribeAsync(sessionUri);
+        await vscode.SubscribeAsync(AhpNames.ChatUri(id));
+        var zedDecision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Zed.Approve = _ => zedDecision.Task;
+        var outcome = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Claude.DuringPrompt = async (agent, sid) =>
+        {
+            await agent.Update(sid, new ToolCall { ToolCallId = "w1", Title = "Write notes.md", Kind = ToolKind.Edit, Status = Gorynych.Acp.ToolCallStatus.Pending });
+            await agent.Update(sid, new SessionUpdateToolCallUpdate { ToolCallId = "w1", Status = Gorynych.Acp.ToolCallStatus.Completed });
+            outcome.TrySetResult(await agent.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, AcpJson.ToNode(new RequestPermissionRequest
+            {
+                SessionId = sid, ToolCall = new ToolCallUpdate { ToolCallId = "w1", Title = "Write notes.md" },
+                Options = [new PermissionOption { OptionId = "yes", Name = "Allow", Kind = PermissionOptionKind.AllowOnce }],
+            })));
+        };
+
+        var prompting = rig.PromptAsync(id, "Write the notes");
+        await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "Zed has it");
+        await Task.Delay(300);
+        Assert.IsFalse(outcome.Task.IsCompleted, "the face's refusal is no answer");
+        Assert.AreEqual(0, vscode.Of<SessionInputNeededSetAction>(sessionUri).Length, "nothing shown in VS Code");
+        zedDecision.SetResult(new SelectedPermissionOutcome { OptionId = "yes" });
+        Assert.AreEqual("yes", (string?)(await outcome.Task.WaitAsync(Wait))?["outcome"]?["optionId"], "Zed's person answers it");
+        await prompting;
+    }
 }

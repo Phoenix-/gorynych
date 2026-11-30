@@ -138,6 +138,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// </summary>
     public void TurnEnded()
     {
+        turnCancelled = false;
         Interlocked.Exchange(ref lastTurnEnded, DateTimeOffset.UtcNow.UtcTicks);
         if (!ClientTurn && Volatile.Read(ref agentTurn) == 0) Interlocked.Exchange(ref otherText, 0);
     }
@@ -540,6 +541,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (retired) return;
             clients.Remove(client);
             clients.Add(client);
+            attachCount[client] = attachCount.GetValueOrDefault(client) + 1; // an attach again asks it again (AskClientsAsync)
             signal = clientsChanged;
             clientsChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -559,6 +561,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         {
             detached = clients.Remove(client);
             unanswered.Remove(client);
+            if (client.Rpc.IsClosed) attachCount.Remove(client);
             none = !clients.Any(c => !c.Rpc.IsClosed);
             if (detached)
             {
@@ -575,41 +578,68 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// Puts a request to every client attached to the session that takes requests (docs/service-protocol.md, "Agent
     /// requests"), and returns the first answer. Each client gets its own copy, sent by <paramref name="ask"/>; once one
     /// answers, the others' copies are withdrawn (their connection sends <c>$/cancel_request</c>), and an answer that
-    /// comes after is dropped by their connection. A client that attaches while it waits (after its replay) gets a copy
-    /// too; one whose connection fails loses its copy (one that only leaves the session keeps it); with none left it
-    /// waits for the next client.
+    /// comes after is dropped by their connection.
+    /// <list type="bullet">
+    /// <item>A client that attaches while it waits gets a copy after its replay; one that attaches again (a load or a
+    /// resume on the same connection) gets a new copy for the old one, which is withdrawn, as if it were new.</item>
+    /// <item>One whose connection fails loses its copy; one that only leaves the session keeps it. With none left it
+    /// waits for the next client.</item>
+    /// <item>A client's <c>cancelled</c> to an approval is no answer of its person's: it drops that client's copy (a
+    /// form's <c>cancel</c> is: its person dismissed it). The turn's cancel settles it for all (<see cref="CancelAsks"/>), and one asked after that cancel, until the
+    /// turn ends, is answered cancelled at once.</item>
+    /// <item>A client's error drops its copy too; when every client it can ask has dropped or refused it, and one
+    /// refused it, the agent gets that error.</item>
+    /// </list>
     /// <paramref name="ct"/> withdraws every copy (the agent withdrew its request, or the service stops).
     /// </summary>
+    /// <param name="cancelled">The answer a cancel of the session's turn gives it (<see cref="CancelAsks"/>).</param>
     /// <param name="prefer">
     /// When some attached clients are preferred (a form goes to clients that show forms), only those get it; the
     /// others get it only while none is attached.
     /// </param>
-    /// <exception cref="JsonRpcException">Every copy failed with an error from its client: the last one.</exception>
     public async Task<JsonNode?> AskClientsAsync(Func<ClientConnection, CancellationToken, Task<JsonNode?>> ask, Func<ClientConnection, bool>? prefer,
-        CancellationToken ct)
+        JsonNode cancelled, CancellationToken ct)
     {
+        // Asked in a turn a client cancelled: answered so at once, as the cancel answered what came before it.
+        if (turnCancelled) return cancelled.DeepClone();
         var answered = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var asked = (answered, cancelled);
         using var settled = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var copies = new Dictionary<ClientConnection, (CancellationTokenSource Withdraw, Task Answer)>();
-        var refused = new HashSet<ClientConnection>(); // answered with an error: not asked again
+        var copies = new Dictionary<ClientConnection, Copy>();
+        var dropped = new Dictionary<ClientConnection, int>(); // client -> the attach in which it dropped or refused its copy
         JsonRpcException? lastError = null;
         var waiting = false;
+        lock (clientsGate) openAsks.Add(asked);
         try
         {
             while (true)
             {
-                // An answer that came as the last turn of the loop ended (its copy taken for one without) is the answer.
+                Interlocked.Increment(ref askTurns);
+                // An answer that came as the last turn of the loop ended is the answer.
                 if (answered.Task.IsCompleted) return await answered.Task;
+                // Copies that ended: only this loop keeps what they say.
+                foreach (var (client, copy) in copies.Where(c => c.Value.Ended.IsCompleted).ToList())
+                {
+                    copies.Remove(client);
+                    copy.Withdraw.Dispose();
+                    var (end, error) = await copy.Ended;
+                    if (end is CopyEnd.Dropped or CopyEnd.Refused) dropped[client] = copy.Attach;
+                    if (error is not null) lastError = error;
+                    if (end == CopyEnd.Gone) Detach(client);
+                }
                 Task changed;
                 List<ClientConnection> eligible, attached;
+                Dictionary<ClientConnection, int> attaches;
                 lock (clientsGate)
                 {
                     if (retired)
                     {
                         // Deleted: no client is asked now, but the copies out still take an answer (one deleted while
-                        // its person decided is told so by its caller).
+                        // its person decided is told so by its caller). Nothing changes the clients any more: no wake.
                         if (copies.Count == 0) throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Session {SessionId} was deleted");
                         eligible = attached = [.. copies.Keys];
+                        attaches = copies.ToDictionary(c => c.Key, c => c.Value.Attach);
+                        changed = Never;
                     }
                     else
                     {
@@ -618,23 +648,26 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                         var preferred = prefer is null ? open : open.Where(prefer).ToList();
                         eligible = preferred.Count > 0 ? preferred : open;
                         attached = open;
+                        attaches = open.ToDictionary(c => c, c => attachCount.GetValueOrDefault(c));
+                        changed = clientsChanged.Task;
                     }
-                    changed = clientsChanged.Task;
                 }
-                // Copies of clients whose connection went, or that are attached but no longer the ones to ask (a client
-                // without forms, once one with forms is there), are withdrawn; a client that only detached keeps its copy
-                // (a session being deleted detaches its clients before it is gone, and the answer may already come).
-                // New clients get theirs.
-                foreach (var (client, copy) in copies.Where(c => c.Key.Rpc.IsClosed || (attached.Contains(c.Key) && !eligible.Contains(c.Key))).ToList())
+                // Withdrawn: the copies of clients whose connection went, that are attached but no longer the ones to ask
+                // (a client without forms, once one with forms is there), or that attached again (asked again below). A
+                // client that only detached keeps its copy (a session being deleted detaches its clients before it is
+                // gone, and the answer may already come).
+                foreach (var (client, copy) in copies.Where(c => c.Key.Rpc.IsClosed
+                    || (attached.Contains(c.Key) && (!eligible.Contains(c.Key) || attaches[c.Key] != c.Value.Attach))).ToList())
                 {
                     copies.Remove(client);
                     copy.Withdraw.Cancel();
                     copy.Withdraw.Dispose();
                 }
-                foreach (var client in eligible.Where(c => !copies.ContainsKey(c) && !refused.Contains(c)))
+                // Asked: each eligible client without a copy that has not dropped it since it last attached.
+                foreach (var client in eligible.Where(c => !copies.ContainsKey(c) && !(dropped.TryGetValue(c, out var at) && at == attaches[c])))
                 {
                     var withdraw = CancellationTokenSource.CreateLinkedTokenSource(settled.Token);
-                    copies[client] = (withdraw, AnswerAsync(client, withdraw.Token));
+                    copies[client] = new Copy(withdraw, AnswerAsync(client, withdraw.Token), attaches[client]);
                 }
                 // While no client has it, it waits for one, counted for the service's status.
                 if (copies.Count == 0 != waiting)
@@ -643,41 +676,64 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                     Interlocked.Add(ref pendingRequests, waiting ? 1 : -1);
                 }
                 if (copies.Count == 0 && lastError is not null && eligible.Count > 0) throw lastError;
-                await Task.WhenAny([answered.Task, changed, .. copies.Values.Select(c => c.Answer)]).WaitAsync(ct);
-                if (answered.Task.IsCompleted) return await answered.Task;
-                // A copy that ended without an answer: its client went (detached already) or refused it.
-                foreach (var (client, copy) in copies.Where(c => c.Value.Answer.IsCompleted).ToList())
-                {
-                    copies.Remove(client);
-                    copy.Withdraw.Dispose();
-                }
+                await Task.WhenAny([answered.Task, changed, .. copies.Values.Select(c => (Task)c.Ended)]).WaitAsync(ct);
             }
         }
         finally
         {
+            lock (clientsGate) openAsks.Remove(asked);
             if (waiting) Interlocked.Decrement(ref pendingRequests);
             settled.Cancel(); // the copies still out are withdrawn: each client gets $/cancel_request for its own
             foreach (var copy in copies.Values) copy.Withdraw.Dispose();
         }
 
-        async Task AnswerAsync(ClientConnection client, CancellationToken withdrawn)
+        // What a copy came to; it touches nothing of the loop's (the loop reads it once the copy ends).
+        async Task<(CopyEnd, JsonRpcException?)> AnswerAsync(ClientConnection client, CancellationToken withdrawn)
         {
             try
             {
-                answered.TrySetResult(await ask(client, withdrawn));
+                var answer = await ask(client, withdrawn);
+                if (IsCancelled(answer)) return (CopyEnd.Dropped, null); // its client let it go; its person did not answer
+                answered.TrySetResult(answer);
+                return (CopyEnd.Answered, null);
             }
-            catch (OperationCanceledException) when (withdrawn.IsCancellationRequested) { } // settled, withdrawn, or the client went
-            catch (JsonRpcException e)
-            {
-                // The client answered with an error: not an answer of the person's. Others may still answer.
-                refused.Add(client);
-                lastError = e;
-            }
-            catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException)
-            {
-                Detach(client); // gone before answering
-            }
+            catch (OperationCanceledException) when (withdrawn.IsCancellationRequested) { return (CopyEnd.Withdrawn, null); }
+            catch (JsonRpcException e) { return (CopyEnd.Refused, e); } // not an answer of the person's
+            catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException) { return (CopyEnd.Gone, null); }
         }
+    }
+
+    /// <summary>
+    /// An approval answered <c>cancelled</c>: what a client says that cancelled its turn, or cannot show the approval
+    /// (a tab closed), not a person's choice. A form's <c>cancel</c> is a person's (they dismissed it), so it is an answer.
+    /// </summary>
+    static bool IsCancelled(JsonNode? answer) => (string?)answer?["outcome"]?["outcome"] == "cancelled";
+
+    enum CopyEnd { Answered, Withdrawn, Dropped, Refused, Gone }
+
+    sealed record Copy(CancellationTokenSource Withdraw, Task<(CopyEnd End, JsonRpcException? Error)> Ended, int Attach);
+
+    static readonly Task Never = new TaskCompletionSource().Task;
+
+    readonly List<(TaskCompletionSource<JsonNode?> Answered, JsonNode Cancelled)> openAsks = []; // under clientsGate
+    readonly Dictionary<ClientConnection, int> attachCount = []; // under clientsGate: each client's attaches, counted
+    long askTurns;
+    volatile bool turnCancelled; // a client cancelled the running turn (CancelAsks); cleared when a turn ends
+
+    /// <summary>The turns the fan-outs of this session have taken (for tests: one that spins counts on).</summary>
+    internal long AskTurns => Interlocked.Read(ref askTurns);
+
+    /// <summary>
+    /// A client cancelled the session's turn (<c>session/cancel</c>): what the agent asks of the clients is answered as
+    /// cancelled, as ACP has a client that cancels answer its pending requests, and every client's copy is withdrawn.
+    /// </summary>
+    public void CancelAsks()
+    {
+        // What the agent asks after the cancel, until its turn ends, is answered so too (it may ask before it sees the cancel).
+        if (TurnRunning) turnCancelled = true;
+        List<(TaskCompletionSource<JsonNode?> Answered, JsonNode Cancelled)> now;
+        lock (clientsGate) now = [.. openAsks];
+        foreach (var (answered, cancelled) in now) answered.TrySetResult(cancelled.DeepClone());
     }
 
     string? lastTitle;

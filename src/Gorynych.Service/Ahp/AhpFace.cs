@@ -576,8 +576,9 @@ internal sealed partial class AhpFace : IAsyncDisposable
     {
         if (chats.TryGetValue(chat.Uri, out var now) && ReferenceEquals(now, chat)) chats.Remove(chat.Uri);
         if (chatsById.TryGetValue(chat.SessionId, out var byId) && ReferenceEquals(byId, chat)) chatsById.Remove(chat.SessionId);
-        // What the agent asked of it here can no longer be shown: it is answered as cancelled, as by a client that goes.
-        foreach (var ask in requests.Values.Where(r => r.Chat == chat || (r.Chat is null && r.SessionId == chat.SessionId)).ToList()) Resolve(ask, ask.Cancelled());
+        // What the agent asked of it here can no longer be shown: refused, so the service goes on with its other clients.
+        foreach (var ask in requests.Values.Where(r => r.Chat == chat || (r.Chat is null && r.SessionId == chat.SessionId)).ToList())
+            Withdraw(ask, unable: "the face let the session go");
         chat.QueuedOn.Clear(); // the face's queue goes with its chat model
         if (chat.Model is not { } model) return;
         chat.Model = null;
@@ -855,7 +856,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
                 chat.Buffer = null;
                 chat.Loading = null;
                 // What its agent asked while it opened can be shown nowhere.
-                foreach (var ask in requests.Values.Where(r => r.Chat is null && r.SessionId == chat.SessionId).ToList()) Resolve(ask, ask.Cancelled());
+                foreach (var ask in requests.Values.Where(r => r.Chat is null && r.SessionId == chat.SessionId).ToList()) Unable(ask, "the session could not be opened here");
             }
             throw new AhpError(JsonRpcErrorCodes.InternalError, $"Session {chat.SessionId} could not be opened: {e.Message}");
         }

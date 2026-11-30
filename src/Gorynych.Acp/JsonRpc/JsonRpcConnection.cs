@@ -146,12 +146,13 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         if (IsClosed) { pending.TryRemove(id, out _); throw new IOException($"{Name}: connection closed"); }
         var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
         if (@params is not null) message["params"] = @params;
-        var registration = ct.Register(() =>
+        // A request cancelled before it is written is not written; one cancelled later sends its cancel after it, never
+        // before (the peer would keep a request whose cancel it saw first).
+        if (ct.IsCancellationRequested)
         {
-            if (pending.TryRemove(id, out var p) && p.TrySetCanceled(ct))
-                _ = SendNotificationAsync(CancelNotification, new JsonObject { ["requestId"] = id });
-        });
-        _ = tcs.Task.ContinueWith(_ => registration.Dispose(), TaskScheduler.Default);
+            pending.TryRemove(id, out _);
+            ct.ThrowIfCancellationRequested();
+        }
         try
         {
             await WriteAsync(message);
@@ -161,6 +162,12 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             if (pending.TryRemove(id, out _)) tcs.TrySetException(e);
             throw;
         }
+        var registration = ct.Register(() =>
+        {
+            if (pending.TryRemove(id, out var p) && p.TrySetCanceled(ct))
+                _ = SendNotificationAsync(CancelNotification, new JsonObject { ["requestId"] = id });
+        });
+        _ = tcs.Task.ContinueWith(_ => registration.Dispose(), TaskScheduler.Default);
         return tcs.Task;
     }
 
