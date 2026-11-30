@@ -69,6 +69,13 @@ public sealed class MachineMessageTests
             var prompt = workPrompts.Single(p => p.Contains("hello work"));
             StringAssert.Contains(prompt, "from session_id home-id (fake, \"Home\") on home");
             StringAssert.Contains(prompt, "grants no new authority");
+            var originalId = (string)sent!["messageId"]!;
+            var reply = await work.SendMachineReplyAsync("work-id", originalId, "reply home", Guid.NewGuid().ToString("N"), CancellationToken.None);
+            Assert.AreEqual("accepted", (string?)reply?["status"]);
+            await Wait(() => homePrompts.Any(p => p.Contains("reply home")));
+            var replyPrompt = homePrompts.Single(p => p.Contains("reply home"));
+            StringAssert.Contains(replyPrompt, "from session_id work-id (fake, \"Work\") on work");
+            StringAssert.Contains(replyPrompt, "reply_to " + originalId);
             var rpc = home.MachineConnection("work")!;
             var first = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("same-key", "dedupe"));
             var again = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("same-key", "dedupe"));
@@ -76,6 +83,8 @@ public sealed class MachineMessageTests
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("same-key", "changed")));
             var spoof = Wire("spoof", "bad"); spoof["from"]!["machine"] = "elsewhere";
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", spoof));
+            var badReply = Wire("bad-reply", "bad"); badReply["inReplyTo"] = Guid.NewGuid().ToString("N");
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", badReply));
             var modes = new JsonObject { ["currentModeId"] = "full", ["availableModes"] = new JsonArray(
                 new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } },
                 new JsonObject { ["id"] = "ask", ["name"] = "Ask" }) };
@@ -102,7 +111,11 @@ public sealed class MachineMessageTests
             StringAssert.Contains(down.Message, "user can relay it by hand");
             await Wait(() => home.MachineConnection("work") is not null);
 
-            await home.DisposeAsync(); stop.Cancel(); await listener; await work.DisposeAsync();
+            await home.DisposeAsync();
+            await Wait(() => work.MachineConnection("home") is null);
+            var replyDown = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => work.SendMachineReplyAsync("work-id", originalId, "offline reply", Guid.NewGuid().ToString("N"), CancellationToken.None));
+            StringAssert.Contains(replyDown.Message, "has been unreachable since");
+            stop.Cancel(); await listener; await work.DisposeAsync();
             using var restartedStop = new CancellationTokenSource();
             await using var restarted = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
             var restartedListener = PipeListener.RunAsync(restarted, pipe, restartedStop.Token);
@@ -116,6 +129,12 @@ public sealed class MachineMessageTests
                 var retained = await client.SendRequestAsync("_gorynych/peer/send", Wire("same-key", "dedupe"));
                 Assert.AreEqual((string?)first?["messageId"], (string?)retained?["messageId"]);
                 Assert.AreEqual(1, workPrompts.Count(p => p.Contains("dedupe")));
+                await client.DisposeAsync();
+                await using var reopenedHome = new Conductor(new ConductorOptions { DataDirectory = homeDir, ServiceId = "home", MachineName = "home" }, [Adapter(homePrompts)]);
+                await Wait(() => restarted.MachineConnection("home") is not null && reopenedHome.MachineConnection("work") is not null);
+                var afterRestart = await restarted.SendMachineReplyAsync("work-id", originalId, "reply after restart", Guid.NewGuid().ToString("N"), CancellationToken.None);
+                Assert.AreEqual("accepted", (string?)afterRestart?["status"]);
+                await Wait(() => homePrompts.Any(p => p.Contains("reply after restart")));
             }
             finally { restartedStop.Cancel(); await restartedListener; }
         }
@@ -150,5 +169,116 @@ public sealed class MachineMessageTests
         var retained = reopened.Read("target", 0, 100).Single();
         Assert.AreEqual((string?)retained["id"], reopened.AcceptMachine("work", "key", "target", "text", origin));
         Assert.AreEqual(1, reopened.Read("target", 0, 100).Count);
+    }
+
+    [TestMethod]
+    public void EarlierMachineReceiptAcceptsRetryWithProposedId()
+    {
+        var store = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var origin = new JsonObject { ["sessionId"] = "s", ["agent"] = "fake", ["title"] = "A", ["machine"] = "work" };
+        var key = Guid.NewGuid().ToString("N");
+        var original = store.AcceptMachine("work", key, "target", "text", origin);
+        Assert.AreEqual(original, store.AcceptMachine("work", key, "target", "text", origin, proposedId: key));
+        Assert.AreEqual(1, store.Read("target", 0, 100).Count);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task LostPeerResponseRetriesSameMessageOrExpiresUnknown(bool expires)
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
+        await using var work = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "work", MachineName = "work",
+            MachineAcceptedForTests = async () => { if (Interlocked.Increment(ref calls) == 1) { arrived.TrySetResult(); await release.Task; } } }, [Adapter(workPrompts)]);
+        Add(work, "work-id", "Work");
+        using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
+        var dir = TestDirs.New();
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        await using var home = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "home", MachineName = "home",
+            MachineRetryWindow = expires ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(10) }, [Adapter(homePrompts)]);
+        Add(home, "home-id", "Home");
+        try
+        {
+            await Wait(() => home.MachineConnection("work") is not null &&
+                ((JsonArray)home.PeerListAsync(null, false, CancellationToken.None).GetAwaiter().GetResult()["remoteMachines"]![0]!["sessions"]!).Count == 1);
+            var send = home.SendMachineMessageAsync("home-id", "work-id", "retry test", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
+            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var row = ((JsonArray)home.Status()["machinePeers"]!).OfType<JsonObject>().Single();
+            using (var child = System.Diagnostics.Process.GetProcessById((int)row["processId"]!)) child.Kill();
+            await Wait(() => home.MachineConnection("work") is null);
+            release.TrySetResult();
+            if (expires)
+            {
+                var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => send);
+                StringAssert.Contains(error.Message, "delivery to machine \"work\" is unknown".Replace("delivery", "Delivery"));
+            }
+            else
+            {
+                var receipt = await send.WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.AreEqual("accepted", (string?)receipt?["status"]);
+            }
+            await Wait(() => workPrompts.Count(p => p.Contains("retry test")) == 1);
+            Assert.AreEqual(1, work.ReplyMailbox.Read("work-id", 0, 100).Count(p => (string?)p["text"] == "retry test"));
+        }
+        finally { release.TrySetResult(); await home.DisposeAsync(); stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task PeerTerminalResultUsesTheLinkOrIsLoggedAndDropped(bool disconnected)
+    {
+        var messages = new ConcurrentQueue<string>(); var logs = new ConcurrentQueue<string>();
+        var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
+        await using var work = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "work", MachineName = "work",
+            MachineResultLogForTests = line => logs.Enqueue(line) }, [Adapter(new ConcurrentQueue<string>())]);
+        Add(work, "work-id", "Work");
+        using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
+        var dir = TestDirs.New();
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        var home = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "home", MachineName = "home" }, [Adapter(messages)]);
+        Add(home, "home-id", "Home");
+        try
+        {
+            await Wait(() => home.MachineConnection("work") is not null && work.MachineConnection("home") is not null);
+            var id = Guid.NewGuid().ToString("N");
+            var origin = new JsonObject { ["sessionId"] = "home-id", ["agent"] = "fake", ["title"] = "Home", ["machine"] = "home" };
+            home.ReplyMailbox.ReserveMachineOutbound(id, "work", "home-id", "work-id", "question", origin);
+            work.ReplyMailbox.AcceptMachine("home", id, "work-id", "question", origin, proposedId: id);
+            var entry = work.ReplyMailbox.Find(id)!; var sequence = (long)entry["sequence"]!;
+            var route = new PeerTurnIdentity(id, sequence, (string)entry["sender"]!, "work-id", $"service-peer-{sequence}-{id}");
+            Assert.IsTrue(work.ReplyMailbox.TryMarkStarted(id, "work-id", sequence, route));
+            work.ReplyMailbox.MarkDelivered(id, "work-id");
+            if (disconnected) { await home.DisposeAsync(); await Wait(() => work.MachineConnection("home") is null); }
+            var identity = new ReportIdentity($"peer:{sequence}:{id}", "work-id", null, ReportCause.Peer,
+                PromptId: route.PromptId, MessageId: id, HostId: "host", HostGeneration: "generation", PeerRoute: route);
+            var report = work.ReportStorage.Reserve(identity).ReportId;
+            using (var capture = work.ReportStorage.OpenCapture(report)) { capture.Append("terminal answer"); capture.Seal("ended"); }
+            work.ReportStorage.RecordProducerEvidence(report, "host", "ended", null, null,
+                new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", null));
+            using (var capture = work.ReportStorage.OpenCapture(report)) work.ReportStorage.Commit(report, capture);
+            work.ReportStorage.AcknowledgeProducer(report); work.QueueReportDeliveries();
+            await Wait(() => work.ReportStorage.GetReport(report).PeerMailboxAck);
+            if (disconnected)
+            {
+                Assert.IsTrue(logs.Any(s => s.Contains("turn result") && s.Contains("dropped")));
+                Assert.IsFalse(messages.Any(p => p.Contains("terminal answer")));
+            }
+            else
+            {
+                await Wait(() => messages.Any(p => p.Contains("terminal answer")));
+                var prompt = messages.Single(p => p.Contains("terminal answer"));
+                StringAssert.Contains(prompt, "from session_id work-id (fake, \"Work\") on work");
+                StringAssert.Contains(prompt, "reply_to " + id);
+                Assert.AreEqual(1, messages.Count(p => p.Contains("terminal answer")));
+            }
+        }
+        finally { await home.DisposeAsync(); stop.Cancel(); await listener; }
     }
 }

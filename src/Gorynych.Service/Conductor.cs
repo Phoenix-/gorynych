@@ -16,6 +16,9 @@ public sealed class ConductorOptions
     public required string DataDirectory { get; init; }
     public required string ServiceId { get; init; }
     internal string MachineName { get; init; } = Environment.MachineName;
+    internal TimeSpan MachineRetryWindow { get; init; } = TimeSpan.FromSeconds(30);
+    internal Func<Task>? MachineAcceptedForTests { get; init; }
+    internal Action<string>? MachineResultLogForTests { get; init; }
     public string? DefaultAgent { get; init; }
     internal (string Project, string Group, string Instance)? CompletionConfiguration { get; init; }
     internal bool CompletionAuto { get; init; }

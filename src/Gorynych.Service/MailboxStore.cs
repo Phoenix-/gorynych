@@ -23,6 +23,7 @@ internal sealed partial class MailboxStore
     bool recoveryClaimStarted;
     JsonArray entries;
     JsonObject machineReceipts = new();
+    JsonObject machineOutbounds = new();
     long next;
     long trimmedThrough;
     string? completionStream;
@@ -49,6 +50,7 @@ internal sealed partial class MailboxStore
             trimmedThrough = (long?)root["trimmedThrough"] ?? 0;
             peerMailboxIncarnation = (string?)root["peerMailboxIncarnation"];
             machineReceipts = root["machineReceipts"]?.AsObject() ?? new JsonObject();
+            machineOutbounds = root["machineOutbounds"]?.AsObject() ?? new JsonObject();
             if (peerMailboxIncarnation is not null && (!Guid.TryParseExact(peerMailboxIncarnation, "N", out _) || peerMailboxIncarnation != peerMailboxIncarnation.ToLowerInvariant()))
                 throw new InvalidDataException("Invalid peer mailbox incarnation");
             if (root["replyWaits"] is { } retained) replyWaits = retained.AsObject();
@@ -320,7 +322,7 @@ internal sealed partial class MailboxStore
     void Save(JsonArray replacement, long sequence, long? trimmed = null, JsonObject? waits = null, JsonObject? assigned = null,
         string? completionClaimId = null, bool completionClaimStarted = false, JsonObject? receipts = null,
         string? newCompletionStream = null, long? newCompletionNext = null, string? newPeerMailboxIncarnation = null,
-        JsonObject? newMachineReceipts = null)
+        JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null)
     {
         if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain; reconcile before writing");
         var root = new JsonObject { ["next"] = sequence, ["entries"] = replacement, ["trimmedThrough"] = trimmed ?? trimmedThrough };
@@ -328,6 +330,7 @@ internal sealed partial class MailboxStore
         if (assigned is not null || assignments.Count > 0) root["assignments"] = assigned ?? assignments.DeepClone();
         if (receipts is not null || completionReceipts.Count > 0) root["completionReceipts"] = receipts ?? completionReceipts.DeepClone();
         if (newMachineReceipts is not null || machineReceipts.Count > 0) root["machineReceipts"] = newMachineReceipts ?? machineReceipts.DeepClone();
+        if (newMachineOutbounds is not null || machineOutbounds.Count > 0) root["machineOutbounds"] = newMachineOutbounds ?? machineOutbounds.DeepClone();
         var peerIncarnation = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
         if (peerIncarnation is not null) root["peerMailboxIncarnation"] = peerIncarnation;
         var stream = newCompletionStream ?? completionStream;
@@ -350,6 +353,7 @@ internal sealed partial class MailboxStore
         if (assigned is not null) assignments = assigned;
         if (receipts is not null) completionReceipts = receipts;
         if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
+        if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
         completionStream = stream; completionNext = newCompletionNext ?? completionNext;
         peerMailboxIncarnation = peerIncarnation;
         next = sequence;
@@ -415,6 +419,7 @@ internal sealed partial class MailboxStore
                 assignments = disk["assignments"]?.AsObject() ?? new JsonObject();
                 completionReceipts = disk["completionReceipts"]?.AsObject() ?? new JsonObject();
                 machineReceipts = disk["machineReceipts"]?.AsObject() ?? new JsonObject();
+                machineOutbounds = disk["machineOutbounds"]?.AsObject() ?? new JsonObject();
                 peerMailboxIncarnation = (string?)disk["peerMailboxIncarnation"];
                 if (peerMailboxIncarnation is not null && (!Guid.TryParseExact(peerMailboxIncarnation, "N", out _) || peerMailboxIncarnation != peerMailboxIncarnation.ToLowerInvariant()))
                     throw new InvalidDataException("Invalid peer mailbox incarnation");

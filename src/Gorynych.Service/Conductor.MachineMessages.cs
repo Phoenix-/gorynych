@@ -6,6 +6,55 @@ namespace Gorynych.Service;
 public sealed partial class Conductor
 {
     internal JsonRpcConnection? MachineConnection(string name) => machinePeers.Connection(name);
+
+    internal async Task<JsonNode?> SendMachineReplyAsync(string sender, string originalId, string text, string requestId, CancellationToken ct)
+    {
+        var original = mailbox.Find(originalId);
+        if (original?["machineOrigin"] is not JsonObject route || (string?)original["recipient"] != sender) return null;
+        if (!Guid.TryParseExact(requestId, "N", out _) || requestId != requestId.ToLowerInvariant())
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid remote message request ID");
+        var machine = (string)route["machine"]!;
+        var target = (string)route["sessionId"]!;
+        var rpc = MachineConnection(machine);
+        if (rpc is null)
+        {
+            ServiceLog.Warn($"peer {machine}: reply to {originalId} was not sent because the link is down");
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Machine \"{machine}\" has been unreachable since {(string?)machinePeers.Directory(machine)?["since"] ?? "unknown"}. The message was not sent. The user can relay it by hand.");
+        }
+        var source = store.Get(sender) ?? throw new JsonRpcException(JsonRpcException.ResourceNotFound, "Sending session no longer exists");
+        var title = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
+        var origin = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName };
+        try { origin = mailbox.ReserveMachineOutbound(requestId, machine, sender, target, text, origin, originalId)["origin"]!.DeepClone().AsObject(); }
+        catch (InvalidOperationException e) { throw MailboxInputError(e); }
+        var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["from"] = origin, ["inReplyTo"] = originalId,
+            ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = requestId, ["gorynych/originMessageId"] = requestId } };
+        var accepted = await SendMachineWireAsync(machine, rpc, args, ct);
+        try { mailbox.RecordMachineReplyAcceptance(originalId, sender, accepted); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            throw new JsonRpcException(JsonRpcException.InternalError, $"The reply was accepted by machine \"{machine}\", but its local confirmation could not be saved. Do not send it again; check with the recipient.");
+        }
+        return new JsonObject { ["messageId"] = accepted, ["status"] = "accepted" };
+    }
+
+    async Task SendMachineTurnResultAsync(PeerTurnIdentity turn, JsonObject route, string text, CancellationToken ct)
+    {
+        void Log(string text) { ServiceLog.Warn(text); options.MachineResultLogForTests?.Invoke(text); }
+        var machine = (string)route["machine"]!;
+        var target = (string)route["sessionId"]!;
+        var rpc = MachineConnection(machine);
+        if (rpc is null) { Log($"peer {machine}: turn result for {turn.MessageId} dropped because the link is down"); return; }
+        var source = store.Get(turn.Recipient);
+        if (source is null) { Log($"peer {machine}: turn result for {turn.MessageId} dropped because the session is gone"); return; }
+        var title = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
+        var key = Guid.NewGuid().ToString("N");
+        var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["inReplyTo"] = turn.MessageId,
+            ["from"] = new JsonObject { ["sessionId"] = turn.Recipient, ["agent"] = source.Agent, ["title"] = title, ["machine"] = MachineName },
+            ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = key, ["gorynych/turnResult"] = true } };
+        try { await SendMachineWireAsync(machine, rpc, args, ct); }
+        catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException)
+        { Log($"peer {machine}: turn result for {turn.MessageId} dropped: {e.Message}"); }
+    }
     internal async Task<JsonNode?> SendMachineMessageAsync(string sender, string target, string text, string requestId, string? selectedMachine, CancellationToken ct)
     {
         var local = store.Get(target) is { Deleted: false };
@@ -30,21 +79,49 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Machine \"{canonical}\" has been unreachable since {(string?)directory["since"] ?? "unknown"}. The message was not sent. The user can relay it by hand.");
         if (!remotes.Contains(selectedMachine, StringComparer.OrdinalIgnoreCase))
             throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"No reachable session_id {target} on machine \"{canonical}\". Check list_agents.");
+        if (!Guid.TryParseExact(requestId, "N", out _) || requestId != requestId.ToLowerInvariant())
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid remote message request ID");
         var source = store.Get(sender) ?? throw new JsonRpcException(JsonRpcException.ResourceNotFound, "Sending session no longer exists");
         var safeTitle = source.Title is null ? null : new string(source.Title.Take(512).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
-        var args = new JsonObject { ["sessionId"] = target, ["text"] = text,
-            ["from"] = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = safeTitle, ["machine"] = MachineName },
-            ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = requestId } };
-        try
+        var origin = new JsonObject { ["sessionId"] = sender, ["agent"] = source.Agent, ["title"] = safeTitle, ["machine"] = MachineName };
+        try { origin = mailbox.ReserveMachineOutbound(requestId, canonical, sender, target, text, origin)["origin"]!.DeepClone().AsObject(); }
+        catch (InvalidOperationException e) { throw MailboxInputError(e); }
+        var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["from"] = origin,
+            ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = requestId, ["gorynych/originMessageId"] = requestId } };
+        var messageId = await SendMachineWireAsync(canonical, rpc, args, ct);
+        try { mailbox.AssociateMachineOutbound(requestId, messageId); }
+        catch (InvalidOperationException e) { throw MailboxInputError(e); }
+        return new JsonObject { ["messageId"] = messageId, ["status"] = "accepted", ["machine"] = canonical };
+    }
+
+    async Task<string> SendMachineWireAsync(string machine, JsonRpcConnection first, JsonObject args, CancellationToken ct)
+    {
+        var rpc = first;
+        var deadline = long.MaxValue;
+        while (true)
         {
-            var response = await rpc.SendRequestAsync("_gorynych/peer/send", args, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
-            if (response?["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var messageId) || string.IsNullOrWhiteSpace(messageId))
-                throw new IOException("Invalid peer acceptance");
-            return new JsonObject { ["messageId"] = messageId, ["status"] = "accepted", ["machine"] = canonical };
-        }
-        catch (Exception e) when (e is IOException or TimeoutException or ObjectDisposedException)
-        {
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Delivery to machine \"{canonical}\" is unknown: the message may have been accepted. Check with the recipient before sending again; the user can relay it by hand.");
+            try
+            {
+                var remaining = deadline == long.MaxValue ? TimeSpan.FromSeconds(30) : TimeSpan.FromMilliseconds(Math.Max(1, deadline - Environment.TickCount64));
+                var response = await rpc.SendRequestAsync("_gorynych/peer/send", args.DeepClone(), ct).WaitAsync(remaining, ct);
+                if (response?["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var messageId) ||
+                    !Guid.TryParseExact(messageId, "N", out _) || messageId != messageId.ToLowerInvariant())
+                    throw new IOException("Invalid peer acceptance");
+                return messageId;
+            }
+            catch (Exception e) when (e is IOException or TimeoutException or ObjectDisposedException || e is OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                if (deadline == long.MaxValue) deadline = Environment.TickCount64 + (long)options.MachineRetryWindow.TotalMilliseconds;
+                while (Environment.TickCount64 < deadline)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var next = machinePeers.Connection(machine);
+                    if (next is not null && !ReferenceEquals(next, rpc)) { rpc = next; break; }
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(100, Math.Max(1, deadline - Environment.TickCount64))), ct);
+                }
+                if (ReferenceEquals(rpc, first) && machinePeers.Connection(machine) == rpc || Environment.TickCount64 >= deadline)
+                    throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Delivery to machine \"{machine}\" is unknown: the message may have been accepted. Check with the recipient before sending again; the user can relay it by hand.");
+            }
         }
     }
 
@@ -59,14 +136,18 @@ public sealed partial class Conductor
         var agent = RequiredMailboxText(from, "agent");
         var fromMachine = RequiredMailboxText(from, "machine");
         if (!string.Equals(peer, fromMachine, StringComparison.OrdinalIgnoreCase)) throw new JsonRpcException(JsonRpcException.InvalidParams, "Sender machine does not match the peer connection");
-        if (request.Params?["inReplyTo"] is not null) throw new JsonRpcException(JsonRpcException.InvalidParams, "Remote replies are not available yet");
+        var inReplyTo = (string?)request.Params?["inReplyTo"];
+        var automatic = (bool?)request.Params?["_meta"]?["gorynych/turnResult"] == true;
+        var proposedId = (string?)request.Params?["_meta"]?["gorynych/originMessageId"];
+        if (automatic && inReplyTo is null || proposedId is not null && (proposedId != key || !Guid.TryParseExact(proposedId, "N", out _)))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid reply correlation or proposed message ID");
         var title = (string?)from["title"];
         if (fromSession.Length > 512 || agent.Length > 128 || title?.Length > 512 || fromSession.Any(char.IsControl) || agent.Any(char.IsControl) || (title?.Any(char.IsControl) ?? false))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid sender identity");
         var origin = new JsonObject { ["sessionId"] = fromSession, ["agent"] = agent, ["title"] = title, ["machine"] = peer };
         try
         {
-            if (mailbox.FindMachineReceipt(peer, key, target, text, origin) is { } existing)
+            if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is { } existing)
                 return new JsonObject { ["messageId"] = existing };
         }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
@@ -85,11 +166,12 @@ public sealed partial class Conductor
             if (InFullAccess(target)) throw new JsonRpcException(JsonRpcException.InvalidRequest, $"session_id {target} on machine \"{MachineName}\" runs in full access; cross-machine approval is not available.");
             Promote(use.Record);
             string messageId;
-            try { messageId = mailbox.AcceptMachine(peer, key, target, text, origin); }
+            try { messageId = mailbox.AcceptMachine(peer, key, target, text, origin, inReplyTo, automatic, proposedId); }
             catch (InvalidOperationException e) when (e.Message == "Machine peer deduplication store is full")
             { throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Machine \"{MachineName}\" cannot accept the message because its peer deduplication store is full. The message was not accepted. Try again later or ask the user to relay it by hand."); }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
             QueueMailbox(target);
+            if (options.MachineAcceptedForTests is { } accepted) await accepted();
             return new JsonObject { ["messageId"] = messageId };
         }
         finally { archiveGate.Release(); }
