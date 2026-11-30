@@ -517,8 +517,9 @@ design as built. Instead:
 - **Following that machine's sessions** from a local window is a Zed entry that runs the bridge
   there over ssh.
 
-**Step 7, in progress: messages between machines.** The peer link and session directories
-are implemented; cross-machine message delivery is planned. Each service keeps its own sessions. Home
+**Step 7, in progress: messages between machines.** The peer link, session directories and
+cross-machine sends are implemented; remote replies, turn results and in-flight retry are planned.
+Each service keeps its own sessions. Home
 connects to R-PC-167 over VPN and `ssh -T`; work cannot dial home, but both services can send
 over the resulting bidirectional link. Agents use `list_agents`, `send_message` and
 `reply_message`, and turn results returned to the sender. Spawned-child reports stay local.
@@ -1033,8 +1034,8 @@ Next, in order (**planned**):
    **Built** on 12 November 2026, tested with two services on one machine and live with
    R-PC-167, then parked and **removed** the same day ([why](#several-machines)); the tag
    `hub-parked` keeps it.
-7. Messages between sessions on two machines over a symmetric peer link: **in progress** (link
-   and directory implemented; message delivery planned);
+7. Messages between sessions on two machines over a symmetric peer link: **in progress** (link,
+   directory and sends implemented; replies, turn results and in-flight retry planned);
    remote child sessions remain out of scope ([Several machines](#several-machines)).
 
 ## Probe results

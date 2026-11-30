@@ -168,7 +168,7 @@ public sealed class MachinePeerTests
             var rendered = PeersServer.ListAgentsText(list);
             StringAssert.Contains(rendered, "Remote sessions");
             StringAssert.Contains(rendered, "work-1");
-            StringAssert.Contains(rendered, "not available yet");
+            StringAssert.Contains(rendered, "send_message reaches these sessions");
             Assert.IsFalse(rendered.Contains("work-hidden", StringComparison.Ordinal));
             Assert.IsFalse(rendered.Contains("work-2", StringComparison.Ordinal));
             await local.DisposeAsync();

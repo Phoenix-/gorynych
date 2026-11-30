@@ -24,7 +24,8 @@ internal sealed class MachinePeers : IAsyncDisposable
         public DateTimeOffset Since = DateTimeOffset.UtcNow;
     }
 
-    public MachinePeers(string machine, IEnumerable<PeerEntry> entries, Func<JsonNode?, JsonObject> localSessions)
+    public MachinePeers(string machine, IEnumerable<PeerEntry> entries, Func<JsonNode?, JsonObject> localSessions,
+        Func<string, JsonRpcRequest, CancellationToken, Task<JsonNode?>> receiveMessage)
     {
         this.machine = machine;
         this.localSessions = localSessions;
@@ -32,7 +33,7 @@ internal sealed class MachinePeers : IAsyncDisposable
         {
             var directory = new PeerDirectory(entry.Name, stopping.Token);
             directories.Add(entry.Name, directory);
-            outgoing.Add(entry.Name, new Outgoing(entry, machine, stopping.Token, directory, localSessions));
+            outgoing.Add(entry.Name, new Outgoing(entry, machine, stopping.Token, directory, localSessions, receiveMessage));
         }
     }
 
@@ -85,6 +86,22 @@ internal sealed class MachinePeers : IAsyncDisposable
             .Select(d => (JsonNode)d.Snapshot()).ToArray());
     }
 
+    public IReadOnlyList<string> Locations(string sessionId)
+    {
+        lock (gate) return directories.Values.Where(d => ((JsonArray)d.Snapshot()["sessions"]!).Any(s => (string?)s?["session_id"] == sessionId))
+            .Select(d => d.Name).ToArray();
+    }
+
+    public JsonObject? Directory(string name)
+    {
+        lock (gate) return directories.TryGetValue(name, out var directory) ? directory.Snapshot() : null;
+    }
+
+    public JsonRpcConnection? Connection(string name)
+    {
+        lock (gate) return directories.TryGetValue(name, out var directory) ? directory.Connection : null;
+    }
+
     public void LocalChanged()
     {
         CancellationToken token;
@@ -125,7 +142,8 @@ internal sealed class MachinePeers : IAsyncDisposable
         stopping.Dispose();
     }
 
-    sealed class Outgoing(PeerEntry entry, string machine, CancellationToken stopping, PeerDirectory directory, Func<JsonNode?, JsonObject> localSessions)
+    sealed class Outgoing(PeerEntry entry, string machine, CancellationToken stopping, PeerDirectory directory,
+        Func<JsonNode?, JsonObject> localSessions, Func<string, JsonRpcRequest, CancellationToken, Task<JsonNode?>> receiveMessage)
     {
         readonly object gate = new();
         bool connected;
@@ -169,8 +187,10 @@ internal sealed class MachinePeers : IAsyncDisposable
                     {
                         await using var rpc = new JsonRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, $"peer {Name}");
                         var authenticated = 0;
-                        rpc.RequestHandler = (request, _) => Volatile.Read(ref authenticated) == 1 && request.Method == "_gorynych/peer/sessions"
-                            ? Task.FromResult<JsonNode?>(localSessions(request.Params))
+                        rpc.RequestHandler = (request, ct) => Volatile.Read(ref authenticated) != 1
+                            ? throw new JsonRpcException(JsonRpcException.InvalidRequest, "Peer handshake is not complete")
+                            : request.Method == "_gorynych/peer/sessions" ? Task.FromResult<JsonNode?>(localSessions(request.Params))
+                            : request.Method == "_gorynych/peer/send" ? receiveMessage(Name, request, ct)
                             : throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
                         rpc.NotificationHandler = (method, _) => { if (method == "_gorynych/peer/sessions_changed") directory.Changed(rpc); return Task.CompletedTask; };
                         rpc.Start();

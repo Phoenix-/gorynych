@@ -265,7 +265,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
         reports = new ReportStore(Path.Combine(options.DataDirectory, "reports"));
         InitializeMailbox();
-        machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions);
+        machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
         StartReminderSweep();
         StartCompletionAutoSweep();

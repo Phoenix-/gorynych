@@ -47,6 +47,21 @@ public sealed class PeersMailboxTests
         Assert.AreEqual("reply", (string?)PeersServer.Tools(false).Single()["name"]);
     }
 
+    [TestMethod]
+    public async Task SendMessagePassesTheOptionalMachineAndReturnsItsReceipt()
+    {
+        var route = Route((_, request, _) =>
+        {
+            Assert.AreEqual("work", (string?)request.Params?["machine"]);
+            return Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "m1", ["status"] = "accepted", ["machine"] = "work" });
+        });
+        using var http = new HttpClient(new FailHttp());
+        var response = await PeersServer.CallAsync(http, route, "token", null, "send_message",
+            new JsonObject { ["session_id"] = "session", ["text"] = "hello", ["machine"] = "work" }, CancellationToken.None);
+        var receipt = JsonNode.Parse((string)response["content"]![0]!["text"]!);
+        Assert.AreEqual("work", (string?)receipt?["machine"]);
+    }
+
     static PeersServer.ServiceRoute Route(Func<int, JsonRpcRequest, JsonRpcConnection, Task<JsonNode?>> handler, double seconds = 2)
     {
         var count = 0;

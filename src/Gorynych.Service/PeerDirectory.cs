@@ -14,6 +14,7 @@ internal sealed class PeerDirectory(string name, CancellationToken stopping)
     bool fetching;
     long revision;
     public string Name => name;
+    public JsonRpcConnection? Connection { get { lock (gate) return connection is { IsClosed: false } rpc ? rpc : null; } }
 
     public void Bind(JsonRpcConnection rpc)
     {

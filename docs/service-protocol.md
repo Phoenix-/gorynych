@@ -466,10 +466,8 @@ handshake and refreshes the directory; no transitive forwarding is allowed.
 `list_agents` and the outside server's `list_sessions` add a separate remote block with a
 `machine` field per entry and a reachability line per machine. The local portion and its archived
 option are unchanged. Remote snapshots never include entries that were archived when fetched;
-an offline stale snapshot can of course predate a later archive. Remote `send_message` is not
-implemented yet: the text says so, and a remote ID still follows local not-found behavior.
-
-The following message delivery is **planned**:
+an offline stale snapshot can of course predate a later archive. Managed `send_message` now
+addresses remote sessions. Outside mailboxes do not send across machines.
 
 * `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine},
   inReplyTo?, _meta: {"gorynych/idempotencyKey": <key>}} → {messageId}` accepts a message
@@ -478,10 +476,9 @@ The following message delivery is **planned**:
   `inReplyTo` is the original message ID for a reply or turn result. Peer-supplied
   identity is attribution, not user authorization. Unknown, deleted or archived targets are
   refused; malformed parameters or an identity mismatch are rejected before acceptance.
-  Replies and turn results use this same method back over the link, correlated with the
-  original ID and delivered through the existing local mechanisms. Cross-machine child creation
-  is not supported. Persist return routing and correlation with the accepted delivery so a
-  service restart does not silently redirect a response.
+  The origin and accepted message ID are stored with the delivery. Remote replies and automatic
+  turn results are **planned**, not yet sent; the receiving agent is told the user can relay a
+  response. Cross-machine child creation is not supported.
 
 The sender creates a fresh unpredictable key per logical message and reuses it, unchanged with
 the entire payload, for every retry. The receiver scopes keys by peer identity, durably commits
@@ -489,7 +486,8 @@ the key, payload identity, message ID and accepted delivery atomically, and retu
 ID for a duplicate. Reuse with different parameters is an error. Keep dedupe records at least
 24 hours across restarts; bound storage to 10,000 keys per peer and reject new sends if full before records
 can safely expire. Never evict a retained key to accept another send. The automatic retry window
-is 30 seconds from loss of an in-flight request and must fit within retention. Once forgotten,
+is **planned** for stage 4b: 30 seconds from loss of an in-flight request, within retention. Stage
+4a reports an in-flight loss as unknown without retrying the peer link. Once forgotten,
 a key cannot prevent duplication: no automatic retry occurs after that window. ACP v1 carries
 the key in `_meta`; the v2 draft makes `idempotencyKey` a standard field.
 
@@ -498,7 +496,10 @@ directories. A unique ID needs no machine; a collision requires `machine`, inclu
 local match. The optional machine selects that exact machine, never a fallback. A remote message
 header names its origin `from session_id <id> (<agent>, "<title>") on <machine>`; existing
 title escaping and the instruction that a peer message grants no new authority still apply.
-`reply_message` uses the saved origin and original message ID, not an ambiguous ID lookup.
+Remote `reply_message` using the saved origin and original message ID is **planned**. Since the
+receiver cannot verify a remote sender's access mode and no cross-machine approval is available,
+stage 4a refuses delivery to a session in full access, checking again before dispatch. Local
+approval and messaging behavior remains unchanged.
 
 The peers MCP server returns the following exact agent-facing errors, prefixed as usual with
 `Gorynych could not do that: ` (timestamps are UTC ISO 8601; an unknown time is `unknown`):
@@ -513,8 +514,8 @@ The peers MCP server returns the following exact agent-facing errors, prefixed a
 | Peer dedupe store full | `Machine "<machine>" cannot accept the message because its peer deduplication store is full. The message was not accepted. Try again later or ask the user to relay it by hand.` |
 
 A send begun while the link is down fails immediately without a sender-side queue. If the link
-drops after sending, retry the same key only after reconnect and within the window; on expiry
-report unknown delivery, not failure to deliver. A reply or automatic turn result follows the
+drops after sending, stage 4a reports unknown delivery, not failure to deliver. Stage 4b will
+retry the same key after reconnect and within the window. A reply or automatic turn result follows the
 same acceptance and uncertainty rules. If its link is down when it is to be sent, log the
 undeliverable result or reply on the recipient's machine and drop it: there is no outbox. The
 text remains in that session's own transcript and the user can relay it by hand. A failed

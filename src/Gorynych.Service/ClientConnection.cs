@@ -143,6 +143,7 @@ internal sealed class ClientConnection
             }
         }
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
+        if (PeerMachine is not null && request.Method == "_gorynych/peer/send") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
         if (PeerMachine is not null || request.Method.StartsWith("_gorynych/peer/", StringComparison.Ordinal))
             throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
         if (request.Params?["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId)
