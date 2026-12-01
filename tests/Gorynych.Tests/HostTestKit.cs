@@ -61,6 +61,8 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     public CompletionHostLedger? HostCompletionLedger { get; set; }
     public Action<ReportCapture>? CaptureOpened { get; set; }
     public Action? BeforeProducerEvidence { get; set; }
+    public Func<Task>? GuardedWriterTakenForTests { get; set; }
+    public Action? OrderedWriteWaitingForTests { get; set; }
     public bool PeerTerminalForTests { get; set; }
     public bool FilterCodexIdleForTests { get; set; }
     public Action? IdleFrameProcessedForTests { get; set; }
@@ -111,6 +113,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
             OrphanIdle = OrphanIdle, OrphanQuietPeriod = OrphanQuietPeriod, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
             ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CompletionHostLedger = HostCompletionLedger, CaptureOpened = CaptureOpened,
             NativeReportSession = id => NativeReportSession is { } lookup ? lookup(id) : Service?.Store.Get(id),
+            GuardedWriterTakenForTests = GuardedWriterTakenForTests, OrderedWriteWaitingForTests = OrderedWriteWaitingForTests,
             BeforeProducerEvidence = BeforeProducerEvidence, PeerTerminal = PeerTerminalForTests,
             FilterCodexIdleForTests = FilterCodexIdleForTests, IdleFrameProcessedForTests = IdleFrameProcessedForTests,
             Log = m => { lock (Said) Said.Add(m); },

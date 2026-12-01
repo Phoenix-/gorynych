@@ -11,6 +11,70 @@ namespace Gorynych.Tests;
 public sealed partial class ClaudeHeadlessTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(120000, CooperativeCancellation = true)]
+    public async Task GuardedSubmitDoesNotDeadlockNativeCancelOrClose(bool close)
+    {
+        var dir = TestDirs.New(); var data = TestDirs.New();
+        File.WriteAllText(Path.Combine(dir, "background-supported"), "");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json"));
+        metadata.Set("project", "group", "Group"); var instance = metadata.EnsureGroupInstance("project", "group")!;
+        var ledger = Path.Combine(dir, "ledger.json"); var clock = new ManualTime();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ClaudeAdapter(Options(dir, fetchCatalog: false, liveNotes: true, completionGuard: true));
+        var hosts = new InProcessHosts(_ => adapter)
+        {
+            HostCompletionLedger = new CompletionHostLedger(ledger),
+            GuardedWriterTakenForTests = async () => { entered.TrySetResult(); await release.Task; },
+            OrderedWriteWaitingForTests = () => waiting.TrySetResult(),
+        };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "guarded-close-order", Time = clock,
+            Hosts = hosts, HostToken = InProcessHosts.Token, CompletionConfiguration = ("project", "group", instance),
+            CompletionAuto = true, CompletionAutoSweepInterval = TimeSpan.FromHours(1), TestCompletionLedgerPath = ledger }, [adapter]);
+        hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        try
+        {
+            async Task<string> New() => (string)(await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+                new JsonObject { ["cwd"] = dir, ["mcpServers"] = new JsonArray() }))!["sessionId"]!;
+            var parent = await New(); var child = await New(); var native = await New();
+            service.Store.Update(parent, "claude", r => r.Draft = false, durable: true);
+            service.Store.Update(child, "claude", r => { r.Draft = false; r.ParentSessionId = parent; r.ReportToParent = false; }, durable: true);
+            foreach (var id in new[] { parent, child }) await client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch,
+                new JsonObject { ["sessionId"] = id, ["patch"] = new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "project", ["groupId"] = "group" } } });
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "initial delegation",
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(parent)!.PeerToken, [GorynychProtocol.MetaMessageRequestId] = "ordered-guard" } });
+            await LinkHarness.Until(() => service.ReplyMailbox.FindAssignment("ordered-guard", parent)?["coordinatorRouteEpoch"] is not null &&
+                service.Feed(child).TurnGate.CurrentCount == 1, "guarded assignment settled");
+            await PromptAsync(client, native, "background snapshot probe delayed self task on your own");
+            await Until(() => service.Feed(native).HasBackgroundWork);
+            service.Store.Update(native, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; }, durable: true);
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(native).AgentTurnRunning);
+            clock.Advance(TimeSpan.FromSeconds(61));
+            var guarded = service.SweepCompletionAutoAsync();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            var route = service.Agents["claude"].RouteOf(native)!;
+            Task stopping = close
+                ? route.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = native })
+                : route.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = native,
+                    ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = "client" } });
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            release.TrySetResult();
+            await Task.WhenAll(guarded, stopping).WaitAsync(TimeSpan.FromSeconds(20));
+            await Until(() => !service.Feed(native).AgentTurnRunning);
+        }
+        finally
+        {
+            release.TrySetResult();
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+        }
+    }
+    [TestMethod]
     [DataRow("disabled")]
     [DataRow("no_scope")]
     [DataRow("out_of_group")]

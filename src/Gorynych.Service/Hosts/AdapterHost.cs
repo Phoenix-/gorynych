@@ -64,6 +64,8 @@ public sealed class AdapterHostOptions
     internal Action<ReportCapture>? CaptureOpened { get; init; }
     internal Func<string, SessionRecord?>? NativeReportSession { get; init; }
     internal Action? BeforeProducerEvidence { get; init; }
+    internal Func<Task>? GuardedWriterTakenForTests { get; init; }
+    internal Action? OrderedWriteWaitingForTests { get; init; }
     internal Action? TerminalDeferredForTests { get; init; }
     internal bool PeerTerminal { get; init; }
     // Isolated protocol tests only. Production remains disabled until conductor integration.
@@ -1023,13 +1025,8 @@ public sealed class AdapterHost
         {
             var turn = CapturedTurn(sessionId);
             var native = CapturedNativeTurn(sessionId);
-            await sendGate.WaitAsync();
-            try
-            {
-                await WriteToAgentAsync(Notification(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }),
-                    () => { MarkCancel(turn, "service"); MarkNativeCancel(native, "service"); });
-            }
-            finally { sendGate.Release(); }
+            await WriteToAgentAsync(Notification(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }),
+                () => { MarkCancel(turn, "service"); MarkNativeCancel(native, "service"); }, ordered: true);
         }
         var grace = Stopwatch.StartNew();
         while (grace.Elapsed < options.CancelGrace)
@@ -1158,13 +1155,9 @@ public sealed class AdapterHost
         }
         var cancelledTurn = cancelSession is null ? null : CapturedTurn(cancelSession);
         var cancelledNative = cancelSession is null ? null : CapturedNativeTurn(cancelSession);
-        if (cancelledNative is not null) await sendGate.WaitAsync();
-        try
-        {
-            await WriteToAgentAsync(message, cancelSession is null ? null : () =>
-            { MarkCancel(cancelledTurn, cancelOrigin ?? "unknown"); MarkNativeCancel(cancelledNative, cancelOrigin ?? "unknown"); });
-        }
-        finally { if (cancelledNative is not null) sendGate.Release(); }
+        await WriteToAgentAsync(message, cancelSession is null ? null : () =>
+        { MarkCancel(cancelledTurn, cancelOrigin ?? "unknown"); MarkNativeCancel(cancelledNative, cancelOrigin ?? "unknown"); },
+            ordered: cancelledNative is not null);
     }
 
     async Task ConductorAsksAsync(Connection connection, JsonNode id, string method, JsonObject message, GuardedLease? lease = null)
@@ -1673,13 +1666,8 @@ public sealed class AdapterHost
         else if (method == AcpMethods.Agent.SessionClose && sessionId is not null)
         {
             // Order a successful close write before any resulting native end notification.
-            await sendGate.WaitAsync();
-            try
-            {
-                var native = CapturedNativeTurn(sessionId);
-                await WriteToAgentAsync(message, () => MarkNativeCancel(native, "service"));
-            }
-            finally { sendGate.Release(); }
+            var native = CapturedNativeTurn(sessionId);
+            await WriteToAgentAsync(message, () => MarkNativeCancel(native, "service"), ordered: true);
         }
         else await WriteToAgentAsync(message);
     }
@@ -2045,6 +2033,9 @@ public sealed class AdapterHost
         }
         try
         {
+            bool submitting;
+            lock (state) submitting = forwarded.TryGetValue(key, out var pending) && pending.Method == GorynychProtocol.MethodCompletionGuardedSubmit;
+            if (submitting && options.GuardedWriterTakenForTests is { } held) await held();
             if (isAbort && !sendGate.Wait(0)) { lock (state) forwarded.Remove(key); return false; }
             if (!isAbort) await sendGate.WaitAsync();
             ValueTask write;
@@ -2091,16 +2082,22 @@ public sealed class AdapterHost
         finally { agentGate.Release(); }
     }
 
-    async Task WriteToAgentAsync(JsonObject message, Action? written = null)
+    async Task WriteToAgentAsync(JsonObject message, Action? written = null, bool ordered = false)
     {
         var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
+        if (ordered) options.OrderedWriteWaitingForTests?.Invoke();
         await agentGate.WaitAsync();
         try
         {
-            if (stopping.IsCancellationRequested) return;
-            await agent.Output.WriteAsync(bytes);
-            await agent.Output.FlushAsync();
-            written?.Invoke();
+            if (ordered) await sendGate.WaitAsync();
+            try
+            {
+                if (stopping.IsCancellationRequested) return;
+                await agent.Output.WriteAsync(bytes);
+                await agent.Output.FlushAsync();
+                written?.Invoke();
+            }
+            finally { if (ordered) sendGate.Release(); }
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or NotSupportedException or InvalidOperationException)
         {
