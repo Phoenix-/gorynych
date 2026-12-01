@@ -359,7 +359,7 @@ public sealed partial class ClaudeHeadlessTests
         var hosts = new InProcessHosts(_ => adapter) { HostCompletionLedger = new CompletionHostLedger(ledger) };
         await using var service = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "route-loss", Time = clock,
             Hosts = hosts, HostToken = InProcessHosts.Token, CompletionConfiguration = ("project", "group", instance),
-            CompletionAuto = true, TestCompletionLedgerPath = ledger }, [adapter]);
+            CompletionAuto = true, CompletionAutoSweepInterval = TimeSpan.FromHours(1), TestCompletionLedgerPath = ledger }, [adapter]);
         hosts.Service = service; await using var client = await TestClient.ConnectAsync(service);
         try
         {
