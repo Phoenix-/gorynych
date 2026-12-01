@@ -767,6 +767,49 @@ public sealed partial class ClaudeHeadlessTests
     }
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task NativeTurnCompletingDuringShutdownIsNotReportedInterrupted()
+    {
+        var dir = TestDirs.New(); var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ClaudeAdapter(Options(dir));
+        var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "native-shutdown-race",
+            UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero,
+            BeforeStoppingAgentsForTests = async () => { entered.TrySetResult(); await release.Task; } }, [adapter]);
+        string child;
+        Task? disposing = null;
+        try
+        {
+            await using (var client = await TestClient.ConnectAsync(service))
+            {
+                var parent = await NewAsync(client, dir);
+                child = await NewAsync(client, dir);
+                await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+                await Until(() => service.Feed(child).HasBackgroundWork);
+                service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+                File.WriteAllText(Path.Combine(dir, "release-background"), "");
+                await Until(() => service.Feed(child).AgentTurnRunning);
+            }
+            disposing = service.DisposeAsync().AsTask();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await Until(() => !service.Feed(child).AgentTurnRunning);
+            release.TrySetResult();
+            await disposing.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.AreEqual(0, service.ReportStorage.List(child).Items.Count(x => x.Identity.Cause == ReportCause.Native),
+                "a normal native result during shutdown is not interrupted");
+        }
+        finally
+        {
+            release.TrySetResult();
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            if (disposing is not null) await disposing;
+            else await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
     [Timeout(120_000, CooperativeCancellation = true)]
     public async Task ADraftResumedAfterARestart_StartsAfreshUnderItsId_ButAnUnknownSessionIsNotFound()
     {

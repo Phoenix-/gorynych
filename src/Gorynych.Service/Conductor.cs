@@ -19,6 +19,7 @@ public sealed class ConductorOptions
     internal TimeSpan MachineRetryWindow { get; init; } = TimeSpan.FromSeconds(30);
     internal Func<Task>? MachineAcceptedForTests { get; init; }
     internal Action<string>? MachineResultLogForTests { get; init; }
+    internal Func<Task>? BeforeStoppingAgentsForTests { get; init; }
     public string? DefaultAgent { get; init; }
     internal (string Project, string Group, string Instance)? CompletionConfiguration { get; init; }
     internal bool CompletionAuto { get; init; }
@@ -1955,7 +1956,8 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         else if (mark == "ended" && feed.EndAgentTurn())
         {
-            if (options.Hosts is null) EndLocalNativeReport(feed, (string?)update["_meta"]?["gorynych/nativeTurnOutcome"] == "cancelled");
+            if (options.Hosts is null) EndLocalNativeReport(feed, (string?)update["_meta"]?["gorynych/nativeTurnOutcome"] == "cancelled",
+                shutdown: Volatile.Read(ref disposed) != 0);
             feed.TurnEnded();
             feed.ExitUse();
             IdleFromNow(feed.SessionId);
@@ -6294,9 +6296,6 @@ public sealed partial class Conductor : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        if (options.Hosts is null)
-            foreach (var session in localNativeReports.Keys)
-                if (feeds.TryGetValue(session, out var feed)) EndLocalNativeReport(feed, interrupted: true, shutdown: true);
         await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
         Volatile.Read(ref reclaimSweep)?.Dispose();
@@ -6308,6 +6307,7 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) { ServiceLog.Warn($"cleanup at exit: {e.Message}"); }
         // No host is taken from now on, and those in the middle of their handshake are taken or not
         // first: one taken after the instances are let go of would stay connected to this conductor.
+        if (options.BeforeStoppingAgentsForTests is { } beforeStop) await beforeStop();
         await Task.WhenAll(agents.Values.Select(h => h.CloseAsync()));
         // Where each session is open, before the instances are let go of.
         var openIn = new Dictionary<string, HostLink>(StringComparer.Ordinal);
@@ -6318,6 +6318,9 @@ public sealed partial class Conductor : IAsyncDisposable
         foreach (var host in agents.Values)
             try { await host.DisposeAsync(); }
             catch (Exception e) { ServiceLog.Warn($"{host.Name}: stop failed: {e.Message}"); }
+        if (options.Hosts is null)
+            foreach (var session in localNativeReports.Keys)
+                if (feeds.TryGetValue(session, out var feed)) EndLocalNativeReport(feed, interrupted: true, shutdown: true);
         // What each session took from its host, journaled or not, for the next service: the hosts'
         // connections are closed, so nothing more comes (SessionFeed.HostCursor).
         // For a restart, the turns that go on in the hosts too, so the next one can end those that no
