@@ -316,6 +316,7 @@ public sealed partial class Conductor : IAsyncDisposable
             return Task.CompletedTask;
         };
         rpc.Start();
+        var handshakeStage = "hello";
         try
         {
             var said = await hello.Task.WaitAsync(TimeSpan.FromSeconds(10), shutdown.Token);
@@ -347,11 +348,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 return;
             }
             var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid);
+            handshakeStage = "attach";
             if (!await agents[adapter!].AttachAsync(rpc, greeting, shutdown.Token)) await rpc.DisposeAsync();
         }
         catch (Exception e)
         {
-            ServiceLog.Warn($"{name}: a host did not get through its handshake: {(e is TimeoutException or OperationCanceledException or IOException or JsonRpcException ? e.Message : e.ToString())}");
+            ServiceLog.Warn($"{name}: a host did not get through its handshake during {handshakeStage}: {ServiceLog.ExceptionText(e)}");
             await rpc.DisposeAsync();
         }
     }

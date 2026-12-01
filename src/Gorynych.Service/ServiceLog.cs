@@ -22,6 +22,27 @@ public static class ServiceLog
     public static void Warn(string message) => Write("WRN", message);
     public static void Error(string message) => Write("ERR", message);
 
+    /// <summary>A bounded, single-line exception chain for local diagnostics.</summary>
+    internal static string ExceptionText(Exception error)
+    {
+        const int limit = 500;
+        var text = new System.Text.StringBuilder(limit);
+        void Append(string value)
+        {
+            foreach (var ch in value)
+            {
+                if (text.Length == limit) break;
+                text.Append(char.IsControl(ch) ? ' ' : ch);
+            }
+        }
+        for (Exception? current = error; current is not null && text.Length < limit; current = current.InnerException)
+        {
+            if (text.Length > 0) Append(" -> ");
+            Append(current.GetType().Name); Append(": "); Append(current.Message);
+        }
+        return text.ToString();
+    }
+
     static void Write(string level, string message)
     {
         var now = DateTimeOffset.Now;
