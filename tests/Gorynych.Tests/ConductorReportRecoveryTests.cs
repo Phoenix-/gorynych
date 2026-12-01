@@ -12,6 +12,36 @@ public sealed class ConductorReportRecoveryTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
+    public async Task TakeoverUsesOneInventoryForManyReportsAndSessions()
+    {
+        var directory = TestDirs.New();
+        var reportDir = Path.Combine(directory, "reports");
+        var seed = new ReportStore(reportDir);
+        seed.Reserve(new ReportIdentity("seed", "absent", "parent", ReportCause.User, HostId: "other"));
+        var path = Path.Combine(reportDir, "reports.json");
+        var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        var entries = root["entries"]!.AsArray();
+        var template = entries[0]!.DeepClone(); entries.Clear();
+        var prefix = ((string)template["id"]!)[..16];
+        for (var i = 1; i <= 2000; i++)
+        {
+            var entry = template.DeepClone(); entry["id"] = prefix + i.ToString("x16");
+            entry["producerAck"] = true; entry["status"] = "completed";
+            entries.Add(entry);
+        }
+        File.WriteAllText(path, root.ToJsonString());
+        var agent = new TurnAgent("turns");
+        var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(directory, agent); hosts.Service = service;
+        await service.BackgroundTurnsIdleAsync();
+        var before = service.ReportStorage.ManifestParseCount;
+        var snapshot = await service.ReconcileReportInventoryAsync("other-host");
+        Assert.IsNotNull(snapshot); Assert.AreEqual(2000, snapshot.Items.Count);
+        var cursors = service.HostCursors("other-host", Enumerable.Range(0, 100).Select(i => "session-" + i), snapshot);
+        Assert.AreEqual(100, cursors.Count);
+        Assert.IsTrue(service.ReportStorage.ManifestParseCount - before <= 1, "takeover must not parse per page or session");
+    }
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task SealedTurnSurvivesRestartAndReplayEvictionEvenWhenHostExits(bool exitHost)

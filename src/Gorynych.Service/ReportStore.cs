@@ -33,6 +33,7 @@ internal sealed record ReportInfo(string ReportId, ReportIdentity Identity, stri
     ReportDeliveryClaim? Delivery = null, PeerProducerEvidence? PeerEvidence = null,
     string? PeerMailboxIncarnation = null, bool PeerMailboxAck = false, bool ExactProducerExit = false);
 internal sealed record ReportListPage(IReadOnlyList<ReportInfo> Items, string? NextCursor);
+internal sealed record ReportInventorySnapshot(string? Text, IReadOnlyList<ReportInfo> Items);
 internal sealed record ReportPreview(string Text, bool Truncated, bool HasText, string? IncompleteReason);
 
 // Shared by supporting hosts and legacy-terminal import. Never replace a known stop with success.
@@ -788,6 +789,16 @@ internal sealed partial class ReportStore
         lock (gate) using (SharedFileLock.Acquire(manifest))
             return Load().OfType<JsonObject>().Where(e => (string?)e["identity"]?["parent"] == parent &&
                 (string?)e["delivery"]?["promptId"] == promptId).Select(Info).ToArray();
+    }
+    // The returned records are immutable. Reuse them only if the locked manifest text is unchanged.
+    internal ReportInventorySnapshot InventorySnapshot(ReportInventorySnapshot? previous = null)
+    {
+        lock (gate) using (SharedFileLock.Acquire(manifest))
+        {
+            var entries = Load();
+            if (previous is not null && previous.Text == cachedManifestText) return previous;
+            return new ReportInventorySnapshot(cachedManifestText, entries.OfType<JsonObject>().Select(Info).OrderBy(i => i.ReportId, StringComparer.Ordinal).ToArray());
+        }
     }
     internal ReportListPage Inventory(string? cursor = null, int limit = 50)
     {

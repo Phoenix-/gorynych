@@ -531,9 +531,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
-            await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
             stage = "replay";
-            var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal));
+            var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal), inventory);
             replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)

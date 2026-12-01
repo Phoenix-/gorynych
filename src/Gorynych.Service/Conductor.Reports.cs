@@ -318,16 +318,15 @@ public sealed partial class Conductor
 
     // Independent of bounded host replay. The store's producer lease is also checked before
     // treating an unconfirmed spool as dead: a busy writer remains unknown, never cancelled.
-    internal async Task ReconcileReportInventoryAsync(string? hostId = null)
+    internal async Task<ReportInventorySnapshot?> ReconcileReportInventoryAsync(string? hostId = null)
     {
         try
         {
-            string? cursor = null;
-            do
+            var snapshot = reports.InventorySnapshot();
             {
-                var page = reports.Inventory(cursor, 100); cursor = page.NextCursor;
-                foreach (var item in page.Items)
+                foreach (var candidateItem in snapshot.Items)
                 {
+                    var item = candidateItem;
                     var identity = item.Identity;
                     // A live caller owns normal response and temporary delivery. Inventory takes
                     // over only after that admission is gone, avoiding a duplicate report race.
@@ -337,6 +336,8 @@ public sealed partial class Conductor
                         removed.ContainsKey(identity.Child) || store.Get(identity.Child) is not { Deleted: false }) continue;
                     try
                     {
+                        item = reports.GetReport(item.ReportId);
+                        if (admittedReports.ContainsKey(item.ReportId)) continue;
                         if (!item.ProducerAck)
                         {
                             if (item.Status == "reserved" && item.ProducerEvidence is not ("sealed" or "failed"))
@@ -407,15 +408,18 @@ public sealed partial class Conductor
                         await ReportPersistenceNoticeAsync(Feed(identity.Child), new ReportPersistenceException($"Report {item.ReportId} recovery remains uncertain: {e.Message}", e));
                     }
                 }
-            } while (cursor is not null);
+            }
             // A reattached host may make an intended parent available, even if it
             // produced none of the reports filtered by this inventory pass.
-            QueueReportDeliveries();
+            snapshot = reports.InventorySnapshot(snapshot);
+            QueueReportDeliveries(snapshot: snapshot);
+            return snapshot;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
         {
             Volatile.Write(ref reportRecoveryFailure, "Report inventory failed; recovery remains uncertain: " + e.Message);
             ServiceLog.Warn($"Report inventory failed; recovery remains uncertain: {e.Message}");
+            return null;
         }
     }
 
