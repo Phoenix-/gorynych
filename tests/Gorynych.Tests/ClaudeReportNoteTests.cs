@@ -51,12 +51,21 @@ public sealed partial class ClaudeHeadlessTests
 
     static string NewReportId() => Guid.NewGuid().ToString("N");
     static JsonNode Receipt(JsonNode? response) => response!["_meta"]![GorynychProtocol.MetaReportNote]!;
+    // The fake process may append at the same time; never deny its writer access.
+    static string[] FakeInputLines(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        var text = reader.ReadToEnd();
+        var lastNewline = text.LastIndexOf('\n');
+        return lastNewline < 0 ? [] : text[..lastNewline].Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
     static int InputCount(string session, string uuid)
     {
         try
         {
             var path = Path.Combine(FakeRoot, session + ".inputs.jsonl");
-            return File.Exists(path) ? File.ReadAllLines(path).Count(l => (string?)JsonNode.Parse(l)?["uuid"] == uuid) : 0;
+            return File.Exists(path) ? FakeInputLines(path).Count(l => (string?)JsonNode.Parse(l)?["uuid"] == uuid) : 0;
         }
         catch (IOException) { return -1; }
     }

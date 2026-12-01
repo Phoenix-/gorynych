@@ -172,7 +172,7 @@ public sealed partial class ClaudeHeadlessTests
         Assert.AreEqual(CompletionHostLedger.Admission.Stale, reopenedLedger.ReadAdmission(record.Stream!, record.Number, attempt, identity));
         Assert.IsFalse(reopenedLedger.BeginForward(record.Stream!, record.Number, attempt, identity));
         Assert.AreEqual(1, InputCount(child, uuid));
-        Assert.AreEqual(2, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length, "one original prompt and one reminder");
+        Assert.AreEqual(2, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length, "one original prompt and one reminder");
         Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("private-assignment", parent)!["status"]);
         }
         finally { await launcher.CloseNativeGracefully(); }
@@ -267,7 +267,7 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.AreEqual("deferred", (string?)body["state"], body.ToJsonString());
                 Assert.AreEqual("busy", (string?)body["reason"]);
                 Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation));
-                Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
                 // Exercise the unrelated session's move on every platform; the legacy
                 // Linux producer checks below remain specific to Linux.
                 {
@@ -315,7 +315,7 @@ public sealed partial class ClaudeHeadlessTests
                                 "unrelated session is idle").WaitAsync(timeout.Token);
                         }
                         Assert.IsNull(reopened.Agents["claude"].RouteOf(parent), "the unrelated session left the stale host");
-                        Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                        Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
                         // Close the native process before the reopened conductor stops its host.
                         await launcher.CloseNativeGracefully(); nativeClosed = true;
                     }
@@ -328,12 +328,12 @@ public sealed partial class ClaudeHeadlessTests
             var retry = await CompletionApi(client, service.Store.Get(parent)!.PeerToken!, "owner-assignment", generation);
             var retryBody = JsonNode.Parse((string)retry!["content"]![0]!["text"]!)!;
             Assert.AreEqual("deferred", (string?)retryBody["state"], retryBody.ToJsonString());
-            Assert.AreEqual(2, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(2, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
             var ownerInput = Path.Combine(FakeRoot, parent + ".inputs.jsonl");
-            await LinkHarness.Until(() => File.Exists(ownerInput) && File.ReadAllLines(ownerInput).Length == 1 &&
+            await LinkHarness.Until(() => File.Exists(ownerInput) && FakeInputLines(ownerInput).Length == 1 &&
                 service.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "one completion escalation delivered").WaitAsync(TimeSpan.FromSeconds(20));
-            StringAssert.Contains(File.ReadAllText(ownerInput), "The completion reminder turn");
-            Assert.AreEqual(1, File.ReadAllLines(ownerInput).Length, "one owner notice");
+            StringAssert.Contains(string.Join("\n", FakeInputLines(ownerInput)), "The completion reminder turn");
+            Assert.AreEqual(1, FakeInputLines(ownerInput).Length, "one owner notice");
             Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("owner-assignment", parent)!["status"]);
         }
         finally
@@ -390,7 +390,7 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual(reportEnabled ? 1 : 0, notices.Count);
             if (reportEnabled) Assert.AreEqual("unsupervised", (string?)notices.Single()["kind"]);
             Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("route-task", parent, child, generation));
-            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
         }
         finally { hosts.Service = null; }
     }
@@ -435,7 +435,7 @@ public sealed partial class ClaudeHeadlessTests
             var notice = service.ReplyMailbox.ReadManagedQueue(parent, 8).Single(); Assert.AreEqual("unsupervised", (string?)notice["kind"]);
             clock.Advance(TimeSpan.FromSeconds(61)); await service.SweepCompletionAutoAsync();
             Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("reattach-task", parent, child, generation));
-            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
         }
         finally { await client.DisposeAsync(); await service.DisposeAsync(); await launcher.CloseNativeGracefully(); }
     }
@@ -483,7 +483,7 @@ public sealed partial class ClaudeHeadlessTests
             var row = service.ReplyMailbox.FindAssignment("ack-task", parent)!;
             Assert.AreEqual(service.Feed(child).AssignmentEvidenceEpoch, (long?)row["coordinatorRouteEpoch"]);
             Assert.IsNull(row["completionReminder"]);
-            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
         }
         finally { release.TrySetResult(); hosts.Service = null; }
     }
@@ -583,7 +583,7 @@ public sealed partial class ClaudeHeadlessTests
                     var settled = reopened.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation)!;
                     Assert.AreEqual("not_sent", settled.Disposition);
                     Assert.IsNull(new CompletionHostLedger(ledgerPath).ReadAttempt(settled.AttemptId));
-                    Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                    Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
                     await launcher.CloseNativeGracefully(); nativeClosed = true;
                     return;
                 }
@@ -600,7 +600,7 @@ public sealed partial class ClaudeHeadlessTests
                         var cancelled = await pending.WaitAsync(TimeSpan.FromSeconds(15));
                         var cancelledBody = JsonNode.Parse((string)cancelled!["content"]![0]!["text"]!)!;
                         Assert.AreEqual("uncertain", (string?)cancelledBody["state"]);
-                        Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                        Assert.AreEqual(1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
                     }
                     finally { cancelRelease.TrySetResult(); }
                     await LinkHarness.Until(() => service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation)?.Disposition == "not_sent",
@@ -663,7 +663,7 @@ public sealed partial class ClaudeHeadlessTests
             var result = await pending.WaitAsync(TimeSpan.FromSeconds(15));
             var body = JsonNode.Parse((string)result!["content"]![0]!["text"]!)!;
             Assert.AreEqual(mutation == "committed" ? "settled" : "uncertain", (string?)body["state"], body.ToJsonString());
-            Assert.AreEqual(mutation == "committed" ? 2 : 1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(mutation == "committed" ? 2 : 1, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
             Assert.AreEqual(mutation == "cancel" ? "cancelled" : "open", (string?)service.ReplyMailbox.FindAssignment("owner-assignment", parent)!["status"]);
 
         }
@@ -792,7 +792,7 @@ public sealed partial class ClaudeHeadlessTests
             var currentRoute = service.Agents["claude"].RouteOf(child)!;
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => currentRoute.Rpc.SendRequestAsync(GorynychProtocol.MethodHostCompletionGuardedSubmit, new JsonObject { ["_meta"] = oldSubmit }));
             Assert.AreEqual(1, InputCount(child, Guid.ParseExact(firstAttempt!, "N").ToString("D")));
-            Assert.AreEqual(132, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(132, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
         }
         finally { File.WriteAllText(Path.Combine(dir, "release-status-handler"), ""); File.WriteAllText(Path.Combine(dir, "release-ack-before-handler"), ""); File.WriteAllText(Path.Combine(dir, "release-ack-handler"), ""); await launcher.CloseNativeGracefully(); }
     }
@@ -869,7 +869,7 @@ public sealed partial class ClaudeHeadlessTests
                     Assert.IsNotNull(response?["_meta"]?["ackRevision"]); Assert.IsNull(response?["_meta"]?["retiredRevision"]);
                 }
             }
-            var before = File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length;
+            var before = FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length;
             Assert.AreEqual(scenario == "abort" ? 1 : 2, before);
             await launcher.CloseNativeGracefully(); nativeClosed = true;
             // Native EOF can let the owned host exit before its stop request arrives.
@@ -895,7 +895,7 @@ public sealed partial class ClaudeHeadlessTests
             if (expected == "unresolved") Assert.IsTrue(disposition is "uncertain" or "handoff_started");
             else Assert.AreEqual(expected, disposition);
             Assert.AreEqual("open", (string?)reopened.ReplyMailbox.FindAssignment("recovery-assignment", parent)?["status"]);
-            Assert.AreEqual(before, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+            Assert.AreEqual(before, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
             if (expected != "unresolved") Assert.AreEqual(CompletionHostLedger.Admission.Stale, new CompletionHostLedger(ledgerPath).ReadAdmission(claim.Stream!, claim.Number, attempt, identity));
             if (scenario == "missing") Assert.IsFalse(File.Exists(ledgerPath), "missing used ledger was not recreated");
             if (scenario == "raw") Assert.IsNotNull(reopened.ReplyMailbox.ReadCompletionUnknownReceipt(parent, "recovery-assignment", child, generation, 1, attempt));
@@ -989,7 +989,7 @@ public sealed partial class ClaudeHeadlessTests
                 }
                 finally { File.WriteAllText(releasePath, ""); }
             }
-            Assert.AreEqual(4, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length, "only deliberate initial inputs");
+            Assert.AreEqual(4, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length, "only deliberate initial inputs");
         }
         finally { File.WriteAllText(releasePath, ""); await launcher.CloseNativeGracefully(); }
     }
@@ -1108,7 +1108,7 @@ public sealed partial class ClaudeHeadlessTests
                 return (string?)notice?["delivery"] == "delivered" && feed.TurnGate.CurrentCount == 1 &&
                     !feed.AgentTurnRunning && feed.Asking == 0 && File.Exists(ownerInputPath);
             }, "the exact owner outcome notice completed before reconnect").WaitAsync(TimeSpan.FromSeconds(20));
-            var ownerInputs = File.ReadAllLines(ownerInputPath);
+            var ownerInputs = FakeInputLines(ownerInputPath);
             Assert.AreEqual(1, ownerInputs.Length, "exactly one owner notice was sent");
             StringAssert.Contains(ownerInputs[0], "late-assignment");
             StringAssert.Contains(ownerInputs[0], "completed before native terminal");
@@ -1156,7 +1156,7 @@ public sealed partial class ClaudeHeadlessTests
                     }
                     Assert.IsFalse(ReferenceEquals(reattached, reopened.Agents["claude"].RouteOf(parent)),
                         "the unrelated owner must leave the original stale route");
-                    Assert.AreEqual(1, File.ReadAllLines(ownerInputPath).Length, "owner notice is not replayed during migration");
+                    Assert.AreEqual(1, FakeInputLines(ownerInputPath).Length, "owner notice is not replayed during migration");
                 }
                 File.WriteAllText(Path.Combine(dir, "fail-completion-ack-record"), "");
                 File.WriteAllText(Path.Combine(dir, "fail-completion-retire-record"), "");
@@ -1192,8 +1192,8 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.AreEqual("completed", (string?)reopened.ReplyMailbox.FindAssignment("late-assignment", parent)?["status"]);
                 Assert.AreEqual("native_ended", reopened.ReplyMailbox.ReadCompletionReminder("late-assignment", parent, child, generation)?.Disposition);
                 Assert.AreEqual(1, InputCount(child, Guid.ParseExact(attempt, "N").ToString("D")));
-                Assert.AreEqual(2, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
-                Assert.AreEqual(1, File.ReadAllLines(ownerInputPath).Length, "recovery must not replay the owner notice");
+                Assert.AreEqual(2, FakeInputLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                Assert.AreEqual(1, FakeInputLines(ownerInputPath).Length, "recovery must not replay the owner notice");
                 if (staleBuild)
                 {
                     Assert.AreEqual(Conductor.Move.Done, await reopened.TryMoveAsync(child, false, CancellationToken.None),
