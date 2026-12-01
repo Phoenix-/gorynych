@@ -75,23 +75,25 @@ public sealed partial class AhpFaceTests
         await using var rig = await Rig.StartAsync();
         rig.Kimi.ReportsModes = true;
         rig.Kimi.ReportsModels = true;
-        // Right after its answer the agent says its real model (as Claude's adapter does), before the face takes the answer.
-        rig.Kimi.BeforeNew = id =>
+        // Force the update after the answer, and wait until the face has retained it before it takes that answer.
+        string? nativeId = null;
+        var retained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Kimi.BeforeNew = id => { nativeId = id; return Task.CompletedTask; };
+        rig.Face.UnclaimedUpdateForTests = (id, update) =>
         {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(50);
-                lock (rig.Kimi.ModelsChosen) rig.Kimi.ModelsChosen[id] = "large";
-                await rig.Kimi.Adapter.Current!.Update(id, new ConfigOptionUpdate { ConfigOptions = [ModelOption("large"), ModeOption("ask")] });
-            });
-            return Task.CompletedTask;
+            if (id == nativeId && (string?)update["sessionUpdate"] == "config_option_update") retained.TrySetResult();
         };
-        rig.Face.NewAnswered = () => Task.Delay(500);
+        rig.Face.NewAnswered = async () =>
+        {
+            var id = nativeId ?? throw new InvalidOperationException("Missing native session ID");
+            lock (rig.Kimi.ModelsChosen) rig.Kimi.ModelsChosen[id] = "large";
+            await rig.Kimi.Adapter.Current!.Update(id, new ConfigOptionUpdate { ConfigOptions = [ModelOption("large"), ModeOption("ask")] });
+            await retained.Task.WaitAsync(Wait);
+        };
         await using var vscode = await rig.ConnectAsync();
         var (_, chatUri, _) = await CreateAsync(rig, vscode, "kimi");
         string? Drafted() => vscode.Of<ChatDraftChangedAction>(chatUri).LastOrDefault()?.Draft?.Model?.Id;
         await LinkHarness.Until(() => Drafted() == "large", "the model said after the answer");
-        await Task.Delay(300);
         Assert.AreEqual("large", Drafted(), "and not the answer's, older");
     }
 
