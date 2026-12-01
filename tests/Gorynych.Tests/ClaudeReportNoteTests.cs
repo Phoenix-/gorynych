@@ -826,17 +826,18 @@ public sealed partial class ClaudeHeadlessTests
         {
             var id = store.Reserve(new ReportIdentity("sequence-" + i, "child", parent, ReportCause.User, "prompt-" + i)).ReportId;
             using (var capture = store.OpenCapture(id)) { capture.Append("result"); capture.Seal("ended"); store.Commit(id, capture); }
-            store.AcknowledgeProducer(id); var text = "sequential report " + i;
-            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
-            var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest);
-            store.StartDelivery(id, claim.AttemptId);
-            var request = new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
-                { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } };
-            var receipt = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request));
-            var uuid = (string)receipt["nativeMessageId"]!;
+            store.AcknowledgeProducer(id); service.QueueReportDeliveries(parent);
+            await LinkHarness.Until(() => store.GetReport(id).Delivery?.Route == "note", "live note claim").WaitAsync(TimeSpan.FromSeconds(15));
+            var claim = store.GetReport(id).Delivery!;
+            string? uuid = null;
+            await LinkHarness.Until(() =>
+            {
+                try { uuid = (string?)store.ReadNoteReceipt(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["nativeMessageId"]; }
+                catch (InvalidOperationException) { return false; }
+                return uuid is not null && InputCount(parent, uuid) == 1;
+            }, "native note input once").WaitAsync(TimeSpan.FromSeconds(15));
             await LinkHarness.Until(() => store.GetReport(id).Status == "completed" &&
                 !store.NoteNeedsAck(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId), "receipt settled and ACKed").WaitAsync(TimeSpan.FromSeconds(15));
-            await LinkHarness.Until(() => InputCount(parent, uuid) == 1, "native input once").WaitAsync(TimeSpan.FromSeconds(15));
         }
     }
 
