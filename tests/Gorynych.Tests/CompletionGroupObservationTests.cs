@@ -85,7 +85,7 @@ public sealed partial class ClaudeHeadlessTests
             await mcp.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = "2025-06-18", ["capabilities"] = new JsonObject() });
             clock.Advance(TimeSpan.FromSeconds(5));
             var before = children.Select(c => File.Exists(Path.Combine(FakeRoot, c + ".inputs.jsonl"))
-                ? File.ReadAllLines(Path.Combine(FakeRoot, c + ".inputs.jsonl")).Length : 0).ToArray();
+                ? TestDirs.FakeInputLines(Path.Combine(FakeRoot, c + ".inputs.jsonl")).Length : 0).ToArray();
             var snapshot = service.ReplyMailbox.AssignmentViews(parent).Select(x => x.ToJsonString()).Order().ToArray();
             var collected = new List<JsonNode>(); string? cursor = null;
             do
@@ -108,7 +108,7 @@ public sealed partial class ClaudeHeadlessTests
             Assert.IsFalse(collected.Any(x => x.ToJsonString().Contains("private fixture") || x.ToJsonString().Contains("private reason")));
             CollectionAssert.AreEqual(snapshot, service.ReplyMailbox.AssignmentViews(parent).Select(x => x.ToJsonString()).Order().ToArray());
             CollectionAssert.AreEqual(before, children.Select(c => File.Exists(Path.Combine(FakeRoot, c + ".inputs.jsonl"))
-                ? File.ReadAllLines(Path.Combine(FakeRoot, c + ".inputs.jsonl")).Length : 0).ToArray());
+                ? TestDirs.FakeInputLines(Path.Combine(FakeRoot, c + ".inputs.jsonl")).Length : 0).ToArray());
             Assert.AreEqual(1, before.Sum());
             // A claim retained from a different selected group is global, even though
             // the observation scope and candidate have changed.
@@ -162,7 +162,7 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual("defer", (string?)changedRow["decision"]);
             Assert.AreEqual("evidence_or_assignment_changed", (string?)changedRow["reason"]);
             CollectionAssert.AreEqual(before, children.Select(c => File.Exists(Path.Combine(FakeRoot, c + ".inputs.jsonl"))
-                ? File.ReadAllLines(Path.Combine(FakeRoot, c + ".inputs.jsonl")).Length : 0).ToArray());
+                ? TestDirs.FakeInputLines(Path.Combine(FakeRoot, c + ".inputs.jsonl")).Length : 0).ToArray());
             CollectionAssert.AreEqual(snapshot, service.ReplyMailbox.AssignmentViews(parent).Select(x => x.ToJsonString()).Order().ToArray());
 
             var childView = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodObserveCompletionGroup, new JsonObject {
@@ -228,9 +228,9 @@ public sealed partial class ClaudeHeadlessTests
             // unsupervised initial turn. Observation may not publish a notice.
             Assert.IsNull(service.ReplyMailbox.FindAssignment("original", parent)?["coordinatorNotice"]);
             var saved = service.ReplyMailbox.AssignmentViews(parent).Select(x => x.ToJsonString()).Order().ToArray();
-            var inputPath = Path.Combine(FakeRoot, child + ".inputs.jsonl"); var count = File.ReadAllLines(inputPath).Length;
+            var inputPath = Path.Combine(FakeRoot, child + ".inputs.jsonl"); var count = TestDirs.FakeInputLines(inputPath).Length;
             var ownerInputPath = Path.Combine(FakeRoot, parent + ".inputs.jsonl");
-            var ownerCount = File.Exists(ownerInputPath) ? File.ReadAllLines(ownerInputPath).Length : 0;
+            var ownerCount = File.Exists(ownerInputPath) ? TestDirs.FakeInputLines(ownerInputPath).Length : 0;
             Assert.AreEqual(0, ownerCount, "report:false must not wake the coordinator");
             var oldRoute = service.Agents["claude"].RouteOf(child)!; var oldPid = launcher.Pid;
             await HostTests.RestartAsync(service);
@@ -246,8 +246,8 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual("waiting_reply", (string?)items.Single(x => (string?)x?["assignmentId"] == "waiting")!["reason"]);
             Assert.AreEqual("defer", (string?)items.Single(x => (string?)x?["assignmentId"] == "original")!["decision"]);
             CollectionAssert.AreEqual(saved, service.ReplyMailbox.AssignmentViews(parent).Select(x => x.ToJsonString()).Order().ToArray());
-            Assert.AreEqual(count, File.ReadAllLines(inputPath).Length);
-            Assert.AreEqual(ownerCount, File.Exists(ownerInputPath) ? File.ReadAllLines(ownerInputPath).Length : 0,
+            Assert.AreEqual(count, TestDirs.FakeInputLines(inputPath).Length);
+            Assert.AreEqual(ownerCount, File.Exists(ownerInputPath) ? TestDirs.FakeInputLines(ownerInputPath).Length : 0,
                 "observation does not send to the coordinator");
         }
         finally { await client.DisposeAsync(); await service.DisposeAsync(); await launcher.CloseNativeGracefully(); }

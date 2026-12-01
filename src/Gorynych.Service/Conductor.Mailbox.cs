@@ -16,6 +16,7 @@ public sealed partial class Conductor
     internal Action? BeforeCoordinatorArchiveWaitForTests { get; set; }
     readonly Lock mailboxGate = new();
     readonly Dictionary<string, Task> mailboxWorkers = new(StringComparer.Ordinal);
+    internal bool MailboxRunningForTests(string recipient) { lock (mailboxGate) return mailboxWorkers.ContainsKey(recipient); }
 
     void InitializeMailbox()
     {

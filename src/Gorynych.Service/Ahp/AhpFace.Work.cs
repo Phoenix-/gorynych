@@ -91,6 +91,7 @@ internal sealed partial class AhpFace
 
     /// <summary>For tests: runs once a session/new the face sent is answered, before the face takes the answer.</summary>
     internal Func<Task>? NewAnswered;
+    internal Action<string, JsonObject>? UnclaimedUpdateForTests;
 
     /// <summary>For tests: runs as an ask's handler begins, as a busy thread pool would delay it.</summary>
     internal Func<Task>? AskHandling;

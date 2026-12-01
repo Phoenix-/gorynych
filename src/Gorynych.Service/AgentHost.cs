@@ -453,12 +453,15 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (!exiting) attaching++;
         }
         if (exiting) return await NotTakenAsync(rpc, hello);
+        var takeoverStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             return await TakeAsync(rpc, hello, ct);
         }
         finally
         {
+            var duration = System.Diagnostics.Stopwatch.GetElapsedTime(takeoverStarted);
+            if (duration >= TimeSpan.FromSeconds(5)) ServiceLog.Warn($"{Name}: host {hello.HostId} takeover took {duration.TotalMilliseconds:0} ms");
             lock (linksGate)
                 if (--attaching == 0) handshakesEnded?.TrySetResult();
         }
@@ -531,9 +534,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
-            await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
             stage = "replay";
-            var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal));
+            var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal), inventory);
             replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)

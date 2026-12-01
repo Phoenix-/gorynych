@@ -858,9 +858,21 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>For each session, its place in the host's stream: what the host sends again must follow it.</summary>
-    internal JsonObject HostCursors(string hostId, IEnumerable<string> sessions)
+    internal JsonObject HostCursors(string hostId, IEnumerable<string> sessions, ReportInventorySnapshot? snapshot = null)
     {
         var after = new JsonObject();
+        HashSet<string>? replayParents = null;
+        try
+        {
+            // Revalidate after reconciliation: receipt publication may have changed the snapshot.
+            snapshot = reports.InventorySnapshot(snapshot);
+            replayParents = snapshot.Items.Where(x => x.Identity.Parent is not null &&
+                x.Delivery is { DispatchStarted: true } d && d.HostId == hostId &&
+                x.Status is "claimed" or "accepted" or "uncertain")
+                .Select(x => x.Identity.Parent!).ToHashSet(StringComparer.Ordinal);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+        { Volatile.Write(ref reportRecoveryFailure, "Report replay inventory failed: " + e.Message); }
         foreach (var sessionId in sessions)
             if (!removed.ContainsKey(sessionId))
             {
@@ -873,7 +885,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         foreach (var update in feed.Journal.ReadAll())
                             if (SubagentRouting.Announcement(update) is { } child)
                                 subagents.Announce(SubagentRouting.SessionOf(update) ?? sessionId, child, sessionId);
-                    after[sessionId] = NeedsDeliveryReplay(sessionId, hostId) ? 0 : feed.HostCursor(hostId);
+                    after[sessionId] = replayParents is null || replayParents.Contains(sessionId) ? 0 : feed.HostCursor(hostId);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
                 { Volatile.Write(ref reportRecoveryFailure, "Report replay inventory failed: " + e.Message); after[sessionId] = 0; }

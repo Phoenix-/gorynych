@@ -189,21 +189,21 @@ public sealed partial class ClaudeHeadlessTests
             await PromptAsync(client, id, "another ordinary turn").WaitAsync(TimeSpan.FromSeconds(20));
             Assert.IsTrue(feed.HasFreshReminderBackground(route), "no fabricated second background update is needed");
             Assert.IsNull(feed.Activity.Snapshot()["backgroundKnown"]);
-            var inputs = Path.Combine(FakeRoot, id + ".inputs.jsonl"); var before = File.ReadAllLines(inputs).Length;
+            var inputs = Path.Combine(FakeRoot, id + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(inputs).Length;
             var mismatch = await Assert.ThrowsExactlyAsync<Gorynych.Acp.JsonRpc.JsonRpcException>(() =>
                 route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "must not be written")));
-            StringAssert.Contains(mismatch.Message, "changed or exited"); Assert.AreEqual(before, File.ReadAllLines(inputs).Length);
+            StringAssert.Contains(mismatch.Message, "changed or exited"); Assert.AreEqual(before, TestDirs.FakeInputLines(inputs).Length);
             var stream = feed.ReminderBackgroundStream(route)!;
             await route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder(stream, "same process reminder")).WaitAsync(TimeSpan.FromSeconds(20));
-            Assert.AreEqual(before + 1, File.ReadAllLines(inputs).Length, "the attested process receives exactly one native input");
+            Assert.AreEqual(before + 1, TestDirs.FakeInputLines(inputs).Length, "the attested process receives exactly one native input");
             await PromptAsync(client, id, "background snapshot probe").WaitAsync(TimeSpan.FromSeconds(20));
             await LinkHarness.Until(() => feed.HasBackgroundWork, "native background became busy").WaitAsync(TimeSpan.FromSeconds(20));
             Assert.IsFalse(feed.HasFreshReminderBackground(route));
-            var busyCount = File.ReadAllLines(inputs).Length;
+            var busyCount = TestDirs.FakeInputLines(inputs).Length;
             var busy = await Assert.ThrowsExactlyAsync<Gorynych.Acp.JsonRpc.JsonRpcException>(() =>
                 route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder(stream, "must not wake busy process")));
             StringAssert.Contains(busy.Message, "not sent");
-            Assert.AreEqual(busyCount, File.ReadAllLines(inputs).Length, "known busy background blocks native input");
+            Assert.AreEqual(busyCount, TestDirs.FakeInputLines(inputs).Length, "known busy background blocks native input");
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
             await LinkHarness.Until(() => feed.HasFreshReminderBackground(route) && !feed.HasBackgroundWork,
                 "native complete stream became empty again").WaitAsync(TimeSpan.FromSeconds(20));

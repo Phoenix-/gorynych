@@ -273,7 +273,7 @@ public sealed class SpawnInitiationTests
             var inputs = Path.Combine(Path.GetTempPath(), "gorynych-fake-claude", parent + ".inputs.jsonl");
             await LinkHarness.Until(() =>
             {
-                try { return File.Exists(inputs) && File.ReadAllLines(inputs).Count(line => (string?)JsonNode.Parse(line)?["uuid"] == uuid) == 1; }
+                try { return File.Exists(inputs) && TestDirs.FakeInputLines(inputs).Count(line => (string?)JsonNode.Parse(line)?["uuid"] == uuid) == 1; }
                 catch (IOException) { return false; }
             }, "FakeClaude observes the report UUID once").WaitAsync(TimeSpan.FromSeconds(15));
             Assert.IsFalse(turn.IsCompleted, "the user's native turn is still held at its real approval");

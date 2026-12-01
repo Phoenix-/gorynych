@@ -57,22 +57,18 @@ public sealed partial class Conductor
         { Volatile.Write(ref reportRecoveryFailure, "Cannot observe report note host exit: " + e.GetType().Name); }
     }
 
-    internal void QueueReportDeliveries(string? parent = null)
+    internal void QueueReportDeliveries(string? parent = null, ReportInventorySnapshot? snapshot = null)
     {
         try
         {
-            string? cursor = null;
-            do
-            {
-                var page = reports.Inventory(cursor, 100); cursor = page.NextCursor;
-                foreach (var item in page.Items)
-                    if ((parent is null || item.Identity.Parent == parent) &&
-                        (item.Status is "pending" or "claimed" or "accepted" ||
-                         item.Identity.PeerRoute is not null && item.Status == "retained" && !item.PeerMailboxAck ||
-                         item.Delivery?.Route == "note" && (item.Status == "uncertain" ||
-                            item.Status is "completed" or "failed" && item.Delivery.ReceiptAckPending == true)))
-                        QueueReportDelivery(item.ReportId);
-            } while (cursor is not null);
+            snapshot = reports.InventorySnapshot(snapshot);
+            foreach (var item in snapshot.Items)
+                if ((parent is null || item.Identity.Parent == parent) &&
+                    (item.Status is "pending" or "claimed" or "accepted" ||
+                     item.Identity.PeerRoute is not null && item.Status == "retained" && !item.PeerMailboxAck ||
+                     item.Delivery?.Route == "note" && (item.Status == "uncertain" ||
+                        item.Status is "completed" or "failed" && item.Delivery.ReceiptAckPending == true)))
+                    QueueReportDelivery(item.ReportId);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
         { Volatile.Write(ref reportRecoveryFailure, "Report delivery inventory failed: " + e.Message); }
@@ -112,20 +108,6 @@ public sealed partial class Conductor
             value = value[..end];
         }
         return value;
-    }
-
-    // A delivery terminal may precede later journaled host events. Request retained replay
-    // independently of the ordinary stream cursor while a started claim is unresolved.
-    bool NeedsDeliveryReplay(string parent, string hostId)
-    {
-        string? cursor = null;
-        do
-        {
-            var page = reports.Inventory(cursor, 100); cursor = page.NextCursor;
-            if (page.Items.Any(x => x.Identity.Parent == parent && x.Delivery is { DispatchStarted: true } d &&
-                d.HostId == hostId && x.Status is "claimed" or "accepted" or "uncertain")) return true;
-        } while (cursor is not null);
-        return false;
     }
 
     internal bool HasUnresolvedDeliveryTerminal(JsonObject terminal, string parent, string? promptId, string? hostSeq)

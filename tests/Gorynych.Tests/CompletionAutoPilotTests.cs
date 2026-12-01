@@ -130,8 +130,22 @@ public sealed partial class ClaudeHeadlessTests
             var route = service.Agents["claude"].RouteOf(child)!; Assert.AreEqual(launcher.Pid, route.ProcessId);
             await LinkHarness.Until(() => service.Feed(child).ClaudeObservationFor(route, "auto-assignment", generation) is not null,
                 "trusted Claude observation").WaitAsync(TimeSpan.FromSeconds(20));
+            // Delivery can be marked before the mailbox worker and its activity gates finish.
+            // The one-shot automatic sweep legitimately defers while that worker is still active.
+            await LinkHarness.Until(() => !service.MailboxRunningForTests(child) && service.Feed(child).Users == 0 &&
+                !service.Feed(child).TurnRunning && !service.Feed(child).AgentTurnRunning &&
+                (string?)service.Feed(child).Activity.Snapshot()["state"] == "idle", "mailbox worker fully idle").WaitAsync(TimeSpan.FromSeconds(20));
             var inputPath = Path.Combine(FakeRoot, child + ".inputs.jsonl");
-            int Inputs() => File.ReadAllLines(inputPath).Length;
+            int Inputs()
+            {
+                try
+                {
+                    using var file = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new StreamReader(file);
+                    return reader.ReadToEnd().Count(c => c == '\n'); // only complete records
+                }
+                catch (IOException) { return -1; }
+            }
             Assert.AreEqual(1, Inputs());
 
             if (scenario == "timer")

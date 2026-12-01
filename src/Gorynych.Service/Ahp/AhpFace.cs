@@ -296,7 +296,11 @@ internal sealed partial class AhpFace : IAsyncDisposable
             {
                 // Of a session the face is making, said before its session/new answer reached it: kept, and taken once it has it.
                 if (!unclaimed.TryGetValue(sessionId, out var early)) unclaimed[sessionId] = early = [];
-                if (early.Count < UnclaimedKept) early.Add((JsonObject)update.DeepClone());
+                if (early.Count < UnclaimedKept)
+                {
+                    early.Add((JsonObject)update.DeepClone());
+                    UnclaimedUpdateForTests?.Invoke(sessionId, update);
+                }
             }
         }
         return Task.CompletedTask;
