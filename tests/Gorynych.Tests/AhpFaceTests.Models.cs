@@ -92,9 +92,9 @@ public sealed partial class AhpFaceTests
         };
         await using var vscode = await rig.ConnectAsync();
         var (_, chatUri, _) = await CreateAsync(rig, vscode, "kimi");
-        string? Drafted() => vscode.Of<ChatDraftChangedAction>(chatUri).LastOrDefault()?.Draft?.Model?.Id;
-        await LinkHarness.Until(() => Drafted() == "large", "the model said after the answer");
-        Assert.AreEqual("large", Drafted(), "and not the answer's, older");
+        // The update may precede the chat subscription: its snapshot is the current state.
+        var chat = (await vscode.SubscribeAsync(chatUri)).State.Chat!;
+        Assert.AreEqual("large", chat.Draft?.Model?.Id, "the later update wins over the answer");
     }
 
     [TestMethod]
