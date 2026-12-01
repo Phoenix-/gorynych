@@ -50,15 +50,20 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     public Conductor? Service { get; set; }
 
     public TimeSpan OrphanIdle { get; set; } = TimeSpan.FromMinutes(2);
+    public TimeSpan OrphanQuietPeriod { get; set; } = TimeSpan.Zero;
     public TimeSpan OrphanBusy { get; set; } = TimeSpan.FromMinutes(10);
     public TimeSpan CancelGrace { get; set; } = TimeSpan.FromSeconds(10);
     public long BufferBytes { get; set; } = 32 << 20;
     public bool CaptureReports { get; set; } = true;
     // Host protocol tests can drive the receipt store without the conductor scheduling delivery.
     public ReportStore? HostReportStore { get; set; }
+    public Func<string, SessionRecord?>? NativeReportSession { get; set; }
     public CompletionHostLedger? HostCompletionLedger { get; set; }
     public Action<ReportCapture>? CaptureOpened { get; set; }
     public Action? BeforeProducerEvidence { get; set; }
+    public Func<Task>? GuardedWriterTakenForTests { get; set; }
+    public Action? OrderedWriteWaitingForTests { get; set; }
+    public Func<Task>? OrphanBeforeDecisionForTests { get; set; }
     public bool PeerTerminalForTests { get; set; }
     public bool FilterCodexIdleForTests { get; set; }
     public Action? IdleFrameProcessedForTests { get; set; }
@@ -106,8 +111,11 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
         {
             Adapter = adapter, Token = Token, RetryDelays = [TimeSpan.FromMilliseconds(50)], Slot = slot,
             Generation = new HostGeneration(Build, Options(adapter)),
-            OrphanIdle = OrphanIdle, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
+            OrphanIdle = OrphanIdle, OrphanQuietPeriod = OrphanQuietPeriod, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
             ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CompletionHostLedger = HostCompletionLedger, CaptureOpened = CaptureOpened,
+            NativeReportSession = id => NativeReportSession is { } lookup ? lookup(id) : Service?.Store.Get(id),
+            GuardedWriterTakenForTests = GuardedWriterTakenForTests, OrderedWriteWaitingForTests = OrderedWriteWaitingForTests,
+            OrphanBeforeDecisionForTests = OrphanBeforeDecisionForTests,
             BeforeProducerEvidence = BeforeProducerEvidence, PeerTerminal = PeerTerminalForTests,
             FilterCodexIdleForTests = FilterCodexIdleForTests, IdleFrameProcessedForTests = IdleFrameProcessedForTests,
             Log = m => { lock (Said) Said.Add(m); },
@@ -189,7 +197,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
         var options = Options;
         return new(new ConductorOptions
         {
-            DataDirectory = data, ServiceId = "test-service", Hosts = this, HostToken = Token,
+            DataDirectory = data, ServiceId = "test-service", Hosts = this, HostToken = Token, CleanupQuietPeriod = TimeSpan.Zero,
             HostGeneration = Generations ? a => new HostGeneration(build, options(a)) : null,
             SessionHosts = new HashSet<string>(SessionHosts, StringComparer.Ordinal),
             TakingHost = TakingHost,

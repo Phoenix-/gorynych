@@ -24,7 +24,7 @@ public sealed class HistoryCatchUpTests
         DataDirectory = TestDirs.New(),
         ServiceId = "t",
         PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
-        UnloadAfter = TimeSpan.Zero, // a session its client left is closed in its agent at once
+        UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero, // a session its client left is closed in its agent at once
     }, adapters);
 
     static async Task<string> NewPromptedAsync(TestClient client, string agent, string text)
@@ -213,7 +213,7 @@ public sealed class HistoryCatchUpTests
             DataDirectory = TestDirs.New(),
             ServiceId = "t",
             PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
-            UnloadAfter = TimeSpan.Zero,
+            UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero,
             CatchingUp = async _ =>
             {
                 if (Interlocked.Increment(ref first) != 1) return;
@@ -251,7 +251,7 @@ public sealed class HistoryCatchUpTests
         await using var conductor = new Conductor(new ConductorOptions
         {
             DataDirectory = TestDirs.New(), ServiceId = "t", PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
-            UnloadAfter = TimeSpan.Zero, JournalMaxEntries = 16, // its least: the replay keeps the last 16 updates
+            UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero, JournalMaxEntries = 16, // its least: the replay keeps the last 16 updates
         }, [codex.Adapter]);
         var id = await LeftSessionAsync(conductor, "codex", "First");
         codex.AddNativeTurn(id, "Outside", "Done", answerChunks: 20); // 21 updates; their one message compacts to one entry

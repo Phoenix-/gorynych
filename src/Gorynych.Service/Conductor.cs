@@ -19,6 +19,7 @@ public sealed class ConductorOptions
     internal TimeSpan MachineRetryWindow { get; init; } = TimeSpan.FromSeconds(30);
     internal Func<Task>? MachineAcceptedForTests { get; init; }
     internal Action<string>? MachineResultLogForTests { get; init; }
+    internal Func<Task>? BeforeStoppingAgentsForTests { get; init; }
     public string? DefaultAgent { get; init; }
     internal (string Project, string Group, string Instance)? CompletionConfiguration { get; init; }
     internal bool CompletionAuto { get; init; }
@@ -75,6 +76,9 @@ public sealed class ConductorOptions
     /// registered) with no client attached; then it is closed there. Zero closes it at once.
     /// </summary>
     public TimeSpan UnloadAfter { get; init; } = DefaultUnloadAfter;
+
+    /// <summary>Minimum uninterrupted quiet time before automatic session cleanup.</summary>
+    public TimeSpan CleanupQuietPeriod { get; init; } = TimeSpan.FromSeconds(60);
 
     /// <summary>The default of <see cref="UnloadAfter"/>: ten minutes.</summary>
     public static readonly TimeSpan DefaultUnloadAfter = TimeSpan.FromMinutes(10);
@@ -613,6 +617,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 turnTaken = true;
             }
             if (feed.AgentTurnRunning || feed.Asking > 0) return Move.Wait;
+            if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
             // Background work may outlive its foreground turn and an unavailable snapshot.
             // Keep using its old host until the work ends rather than blocking new prompts.
             if (feed.HasBackgroundWork) return Move.Stay;
@@ -622,6 +627,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (host.RouteOf(sessionId) is not { Current: false } on) return Move.Done;
                 if (!OpensElsewhere(on, feed)) return Move.Stay;
                 if (feed.HasBackgroundWork) return Move.Stay;
+                if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
                 if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token))
@@ -686,6 +692,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 held.Add((feed, !mine));
                 if (feed.AgentTurnRunning || feed.Asking > 0) return busy;
                 if (feed.HasBackgroundWork) return Move.Stay;
+                if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 if (!OpensElsewhere(link, feed)) return Move.Stay;
             }
             await host.StopAndForgetAsync(link, "none of its sessions is busy, and its agent cannot close them one by one");
@@ -1627,12 +1634,17 @@ public sealed partial class Conductor : IAsyncDisposable
     internal SessionFeed Feed(string sessionId)
     {
         if (!removed.ContainsKey(sessionId))
-            return feeds.GetOrAdd(sessionId, id => new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries)
-            { TurnPresenceChanged = () => machinePeers?.LocalChanged() })
+            return feeds.GetOrAdd(sessionId, id =>
             {
-                Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
-                LastClientLeft = () => IdleFromNow(id),
-                KeptHostSeen = store.Get(id)?.HostSeen,
+                var feed = new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries)
+                { TurnPresenceChanged = () => machinePeers?.LocalChanged() })
+                {
+                    Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
+                    LastClientLeft = () => IdleFromNow(id),
+                    KeptHostSeen = store.Get(id)?.HostSeen,
+                };
+                feed.CleanupActivity(options.Time.GetUtcNow());
+                return feed;
             });
         var retired = new SessionFeed(sessionId, new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries));
         retired.Retire();
@@ -1924,6 +1936,9 @@ public sealed partial class Conductor : IAsyncDisposable
     void AgentTurn(SessionFeed feed, JsonObject update)
     {
         var mark = update["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaAgentTurn] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        if (update["_meta"] is JsonObject reportMeta && reportMeta.Remove("gorynych/nativeReportFailure", out var failureNode) &&
+            failureNode is JsonValue failure && failure.TryGetValue<string>(out var failureText))
+            Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(failureText))));
         // The user did not start it, so a client's prompt that joins it does not make it theirs (SpawnAsync).
         if (mark == "started") feed.MarkOtherSessionText();
         if (mark == "started" && feed.BeginAgentTurn())
@@ -1931,15 +1946,22 @@ public sealed partial class Conductor : IAsyncDisposable
             feed.EnterUse();
             if (!IsTrustedLiveReportTurn(feed.SessionId, update) &&
                 !feed.ClientTurn && feed.TurnGate.CurrentCount != 0 && feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
-                store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true })
-                Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(
-                    "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
+                store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true } child)
+            {
+                if (options.Hosts is null && child.Agent == "claude" && (string?)update["_meta"]?[GorynychProtocol.MetaOrigin] is null) BeginLocalNativeReport(feed, child);
+                else if (child.Agent != "claude" || (bool?)HostOf(child).RouteOf(feed.SessionId)?.Info.Meta?["gorynych/nativeTurnReports"] != true)
+                    Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(
+                        "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
+            }
         }
         else if (mark == "ended" && feed.EndAgentTurn())
         {
+            if (options.Hosts is null) EndLocalNativeReport(feed, (string?)update["_meta"]?["gorynych/nativeTurnOutcome"] == "cancelled",
+                shutdown: Volatile.Read(ref disposed) != 0);
             feed.TurnEnded();
             feed.ExitUse();
             IdleFromNow(feed.SessionId);
+            QueueReportDeliveries();
         }
     }
 
@@ -3655,6 +3677,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             var forwarded = @params?.DeepClone();
+            if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
             if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
             {
                 if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
@@ -3908,7 +3931,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Decides what happens to an unused draft in its agent, and does it there.</summary>
-    static async Task<DraftFate> DraftFateInAgentAsync(AgentHost host, SessionRecord record, CancellationToken ct)
+    async Task<DraftFate> DraftFateInAgentAsync(AgentHost host, SessionRecord record, CancellationToken ct)
     {
         var id = record.SessionId;
         var rpc = await host.SessionRpcAsync(id, ct);
@@ -3957,12 +3980,13 @@ public sealed partial class Conductor : IAsyncDisposable
     /// session is left to that host, where it opens again, and elsewhere only once that host has gone
     /// (<see cref="AgentHost.Pin"/>).
     /// </summary>
-    static async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct, CancellationToken deadline = default)
+    async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct, CancellationToken deadline = default)
     {
         if (host.RouteOf(sessionId) is not { } on) return true;
         rpc = on.Rpc;
         try
         {
+            if (options.Hosts is null) CancelLocalNativeReport(sessionId, "service");
             if (on.CanClose)
             {
                 using var both = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline);
@@ -4787,6 +4811,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     void IdleFromNow(string sessionId)
     {
+        if (feeds.TryGetValue(sessionId, out var activityFeed)) activityFeed.CleanupActivity(options.Time.GetUtcNow());
         var closeVersion = feeds.TryGetValue(sessionId, out var feed) ? feed.DiscardAfterCloseVersion : 0;
         if (closeVersion != 0 && feed is not null)
             RunCleanup(async () =>
@@ -4816,6 +4841,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (store.Get(sessionId) is not { Draft: false } record || !agents.TryGetValue(record.Agent, out var host) || !host.IsLive(sessionId))
             return null; // a draft goes by its own rule (DiscardDraftAsync)
         var idle = IdleTimeOf(host);
+        if (idle < options.CleanupQuietPeriod) idle = options.CleanupQuietPeriod;
         if (idle <= TimeSpan.Zero)
         {
             var now = feed.StopIdle(); // a timer started earlier no longer counts
@@ -4862,10 +4888,17 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (feed.IdleTimer != timer || feed.Retired || feed.Users > 0 || feed.Clients().Length > 0) return;
             var idle = agents.TryGetValue(store.Get(sessionId)?.Agent ?? "", out var owner) ? IdleTimeOf(owner) : options.UnloadAfter;
+            if (idle < options.CleanupQuietPeriod) idle = options.CleanupQuietPeriod;
             var quiet = options.Time.GetUtcNow() - feed.LastActivity;
             if (quiet < idle)
             {
                 StartIdle(sessionId, idle - quiet);
+                return;
+            }
+            var cleanupQuiet = options.Time.GetUtcNow() - feed.LastCleanupActivity;
+            if (cleanupQuiet < options.CleanupQuietPeriod)
+            {
+                StartIdle(sessionId, options.CleanupQuietPeriod - cleanupQuiet);
                 return;
             }
             await CloseUnheldAsync(sessionId, host => $"idle with no client for {IdleTimeOf(host)}");
@@ -6274,6 +6307,7 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) { ServiceLog.Warn($"cleanup at exit: {e.Message}"); }
         // No host is taken from now on, and those in the middle of their handshake are taken or not
         // first: one taken after the instances are let go of would stay connected to this conductor.
+        if (options.BeforeStoppingAgentsForTests is { } beforeStop) await beforeStop();
         await Task.WhenAll(agents.Values.Select(h => h.CloseAsync()));
         // Where each session is open, before the instances are let go of.
         var openIn = new Dictionary<string, HostLink>(StringComparer.Ordinal);
@@ -6284,6 +6318,9 @@ public sealed partial class Conductor : IAsyncDisposable
         foreach (var host in agents.Values)
             try { await host.DisposeAsync(); }
             catch (Exception e) { ServiceLog.Warn($"{host.Name}: stop failed: {e.Message}"); }
+        if (options.Hosts is null)
+            foreach (var session in localNativeReports.Keys)
+                if (feeds.TryGetValue(session, out var feed)) EndLocalNativeReport(feed, interrupted: true, shutdown: true);
         // What each session took from its host, journaled or not, for the next service: the hosts'
         // connections are closed, so nothing more comes (SessionFeed.HostCursor).
         // For a restart, the turns that go on in the hosts too, so the next one can end those that no

@@ -86,7 +86,7 @@ public sealed class NativeBackgroundUnloadLiveTests
             var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = dir, ServiceId = "native-background-unload",
-                UnloadAfter = Idle, Time = time, ActivityNoticeInterval = TimeSpan.Zero,
+                UnloadAfter = Idle, CleanupQuietPeriod = Idle, Time = time, ActivityNoticeInterval = TimeSpan.Zero,
                 Hosts = hosts, HostToken = hosts is null ? null : InProcessHosts.Token,
                 HostGeneration = hosts is null ? null : _ => new HostGeneration(build!, []),
                 SessionHosts = new HashSet<string>(agent == "claude" ? [agent] : [], StringComparer.Ordinal),

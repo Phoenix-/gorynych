@@ -201,7 +201,7 @@ public sealed partial class ClaudeHeadlessTests
         launcher.Service = service;
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(service, pipe, stop.Token);
         await using var client = await TestClient.ConnectAsync(service);
-        Process? peer = null; JsonRpcConnection? mcp = null;
+        Process? peer = null; JsonRpcConnection? mcp = null; var nativeClosed = false;
         try
         {
             async Task<string> New() => (string)(await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
@@ -268,7 +268,8 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.AreEqual("busy", (string?)body["reason"]);
                 Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation));
                 Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
-                if (OperatingSystem.IsLinux())
+                // Exercise the unrelated session's move on every platform; the legacy
+                // Linux producer checks below remain specific to Linux.
                 {
                     var original = service.Agents["claude"].RouteOf(child)!;
                     launcher.Service = null; launcher.BreakConnection();
@@ -276,24 +277,49 @@ public sealed partial class ClaudeHeadlessTests
                     await client.DisposeAsync(); await service.DisposeAsync();
                     await using var reopened = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "owner-host", Time = clock,
                         Hosts = launcher, HostToken = InProcessHosts.Token, TestCompletionLedgerPath = ledgerPath,
-                        HostGeneration = _ => new HostGeneration("new-build", []) }, [adapter]);
-                    launcher.Service = reopened;
-                    await using var after = await TestClient.ConnectAsync(reopened);
-                    await LinkHarness.Until(() => reopened.Agents["claude"].RouteOf(child) is not null,
-                        "legacy host reattached").WaitAsync(TimeSpan.FromSeconds(20));
-                    var legacyRoute = reopened.Agents["claude"].RouteOf(child)!;
-                    Assert.IsFalse(legacyRoute.Current); Assert.AreEqual(original.HostId, legacyRoute.HostId);
-                    Assert.AreEqual(Conductor.Move.Stay, await reopened.TryMoveAsync(child, false, CancellationToken.None),
-                        "legacy claim must veto automatic migration");
-                    Assert.IsTrue(reopened.CompletionPendingOnRoute(child, legacyRoute, out var authority));
-                    Assert.IsNull(authority, "veto cannot authorize recovery");
-                    var old = reopened.ReplyMailbox.FindAssignment("old-group-assignment", parent)!;
-                    var recover = await after.Rpc.SendRequestAsync(GorynychProtocol.MethodRecoverCompletionReminder, new JsonObject {
-                        ["assignmentId"] = "old-group-assignment", ["generation"] = (string?)old["generation"],
-                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = reopened.Store.Get(parent)!.PeerToken } });
-                    Assert.AreEqual("unresolved", (string?)recover!["state"]);
-                    Assert.AreEqual(Conductor.Move.Done, await reopened.TryMoveAsync(parent, false, CancellationToken.None));
-                    Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                        HostGeneration = _ => new HostGeneration("new-build", []), CleanupQuietPeriod = TimeSpan.Zero }, [adapter]);
+                    var parentFeed = reopened.Feed(parent);
+                    await parentFeed.TurnGate.WaitAsync();
+                    var held = true;
+                    try
+                    {
+                        launcher.Service = reopened;
+                        await using var after = await TestClient.ConnectAsync(reopened);
+                        await LinkHarness.Until(() => reopened.Agents["claude"].RouteOf(child) is not null,
+                            "legacy host reattached").WaitAsync(TimeSpan.FromSeconds(20));
+                        await LinkHarness.Until(() => reopened.Agents["claude"].RouteOf(parent) is { Current: false },
+                            "unrelated session reattached to the stale host").WaitAsync(TimeSpan.FromSeconds(20));
+                        var legacyRoute = reopened.Agents["claude"].RouteOf(child)!;
+                        Assert.IsFalse(legacyRoute.Current); Assert.AreEqual(original.HostId, legacyRoute.HostId);
+                        if (OperatingSystem.IsLinux())
+                        {
+                            Assert.AreEqual(Conductor.Move.Stay, await reopened.TryMoveAsync(child, false, CancellationToken.None),
+                                "legacy claim must veto automatic migration");
+                            Assert.IsTrue(reopened.CompletionPendingOnRoute(child, legacyRoute, out var authority));
+                            Assert.IsNull(authority, "veto cannot authorize recovery");
+                            var old = reopened.ReplyMailbox.FindAssignment("old-group-assignment", parent)!;
+                            var recover = await after.Rpc.SendRequestAsync(GorynychProtocol.MethodRecoverCompletionReminder, new JsonObject {
+                                ["assignmentId"] = "old-group-assignment", ["generation"] = (string?)old["generation"],
+                                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = reopened.Store.Get(parent)!.PeerToken } });
+                            Assert.AreEqual("unresolved", (string?)recover!["state"]);
+                        }
+                        parentFeed.TurnGate.Release(); held = false;
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                        while (true)
+                        {
+                            var move = await reopened.TryMoveAsync(parent, false, timeout.Token);
+                            if (move == Conductor.Move.Done) break;
+                            Assert.AreEqual(Conductor.Move.Wait, move, "the unrelated session must not be pinned");
+                            await parentFeed.TurnGate.WaitAsync(timeout.Token); parentFeed.TurnGate.Release();
+                            await LinkHarness.Until(() => !parentFeed.AgentTurnRunning && parentFeed.Asking == 0,
+                                "unrelated session is idle").WaitAsync(timeout.Token);
+                        }
+                        Assert.IsNull(reopened.Agents["claude"].RouteOf(parent), "the unrelated session left the stale host");
+                        Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, child + ".inputs.jsonl")).Length);
+                        // Close the native process before the reopened conductor stops its host.
+                        await launcher.CloseNativeGracefully(); nativeClosed = true;
+                    }
+                    finally { if (held) parentFeed.TurnGate.Release(); }
                 }
                 return;
             }
@@ -315,7 +341,7 @@ public sealed partial class ClaudeHeadlessTests
             if (mcp is not null) await mcp.DisposeAsync();
             if (peer is not null) { await peer.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15)); peer.Dispose(); }
             stop.Cancel(); try { await listener; } catch (OperationCanceledException) { }
-            await launcher.CloseNativeGracefully();
+            if (!nativeClosed) await launcher.CloseNativeGracefully();
         }
     }
 
@@ -1091,7 +1117,7 @@ public sealed partial class ClaudeHeadlessTests
             await client.DisposeAsync(); await service.DisposeAsync();
             var reopened = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "live-recovery", Time = clock,
                 Hosts = launcher, HostToken = InProcessHosts.Token, TestCompletionLedgerPath = ledgerPath,
-                HostGeneration = staleBuild ? _ => new HostGeneration("build-2", []) : null }, [adapter]);
+                HostGeneration = staleBuild ? _ => new HostGeneration("build-2", []) : null, CleanupQuietPeriod = TimeSpan.Zero }, [adapter]);
             // Make the transient Wait path deterministic: the stale route may
             // reattach while an owner turn still has its gate.
             var parentGateHeld = false; TestClient? after = null;

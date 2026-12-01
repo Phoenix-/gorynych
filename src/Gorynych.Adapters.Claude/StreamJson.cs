@@ -191,6 +191,11 @@ public static class StreamJson
     /// <summary>True for the echo of a user message the adapter wrote (<c>--replay-user-messages</c>).</summary>
     public static bool IsReplay(JsonObject user) => (bool?)user["isReplay"] == true;
 
+    /// <summary>A native task completion delivered as input to a new Claude turn.</summary>
+    public static bool IsTaskNotificationInput(JsonObject user) =>
+        (string?)user["origin"]?["kind"] == "task-notification" ||
+        UserText(user) is { } text && text.TrimStart().StartsWith("<task-notification>", StringComparison.Ordinal);
+
     /// <summary>
     /// True for a user message Claude Code writes itself about a slash command it ran: the command's
     /// echo (<c>&lt;command-…&gt;</c>) or its output (<c>&lt;local-command-…&gt;</c>). <c>set_model</c>

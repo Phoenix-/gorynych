@@ -68,6 +68,15 @@ native active flags provide blocked-state observations; adapters without an
 authoritative whole-workflow signal continue reporting `running` while their
 permission cards remain available through ACP's ordinary interaction APIs.
 
+Claude headless marks an agent-initiated turn at a task-notification input, a
+subsequent native `system/init` with no prompt in flight, or an assistant
+`message_start`, and keeps it running through the native result. The first
+`system/init` is process startup, not evidence of a turn. A background task's
+`task_notification` alone does not assert that Claude started a new turn.
+Codex already maps native `thread/status/changed` active and idle states to
+foreground activity, including activity initiated outside a Gorynych prompt;
+its `turn/started` notification also supplies the native turn identity.
+
 ## Reconciliation
 
 `revision` is a nonnegative integer increasing on each foreground or background

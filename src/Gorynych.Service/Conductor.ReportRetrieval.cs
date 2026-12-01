@@ -56,7 +56,7 @@ public sealed partial class Conductor
                 ["reportId"] = page.ReportId, ["identity"] = ReportIdentityJson(page.Identity),
                 ["text"] = page.Text, ["nextCursor"] = page.NextCursor, ["totalBytes"] = page.TotalBytes,
                 ["hasText"] = page.HasText, ["outcome"] = page.NativeOutcome, ["error"] = page.Error,
-                ["cancelReason"] = page.NativeOutcome == "cancelled" ? page.CancelReason : null,
+                ["cancelReason"] = page.NativeOutcome is "cancelled" or "interrupted" ? page.CancelReason : null,
                 ["incompleteReason"] = page.IncompleteReason, ["captureConfidenceReason"] = page.CaptureConfidenceReason,
                 ["deliveryStatus"] = page.Status, ["deliveryReason"] = page.DispositionReason, ["delivery"] = ReportDeliveryJson(page.Delivery),
             };
@@ -78,7 +78,7 @@ public sealed partial class Conductor
             foreach (var r in page.Items)
                 items.Add((JsonNode)new JsonObject { ["reportId"] = r.ReportId, ["identity"] = ReportIdentityJson(r.Identity),
                     ["deliveryStatus"] = r.Status, ["deliveryReason"] = r.DispositionReason, ["delivery"] = ReportDeliveryJson(r.Delivery),
-                    ["producerAcknowledged"] = r.ProducerAck, ["outcome"] = r.Outcome, ["error"] = r.Error,
+                    ["producerAcknowledged"] = r.ProducerAck, ["outcome"] = r.Identity.Cause == ReportCause.Native && r.Outcome == "cancelled" ? "interrupted" : r.Outcome, ["error"] = r.Error,
                     ["hasText"] = r.HasText, ["incompleteReason"] = r.IncompleteReason,
                     ["captureConfidenceReason"] = r.CaptureConfidenceReason, ["totalBytes"] = r.TotalBytes });
             return new JsonObject { ["items"] = items, ["nextCursor"] = page.NextCursor };
@@ -140,7 +140,7 @@ public sealed partial class Conductor
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " +
             $"Per-turn result; not assignment completion. Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +
             $"message: {page.Identity.MessageId ?? "unknown"}; native outcome: {page.NativeOutcome}; " +
-            (page.NativeOutcome == "cancelled" ? $"cancelReason: {page.CancelReason}; " : "") + $"native error: {page.Error ?? "none"}. " +
+            (page.NativeOutcome is "cancelled" or "interrupted" ? $"cancelReason: {page.CancelReason}; " : "") + $"native error: {page.Error ?? "none"}. " +
             $"Has text: {preview.HasText}; preview truncated: {preview.Truncated}; " +
             $"capture incomplete: {page.IncompleteReason ?? "none"}; confidence: {page.CaptureConfidenceReason ?? "confirmed"}. " +
             $"Use read_report with report_id {id} and follow nextCursor for the exact retained result. " +

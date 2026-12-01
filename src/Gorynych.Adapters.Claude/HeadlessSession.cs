@@ -79,6 +79,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     bool active;            // a turn runs in Claude
     bool activeOwn;         // ... that the client's prompt did not start (a live note's, or Claude's own)
     bool activeMarked;      // ... and its start was marked with gorynych/agentTurn
+    bool ownCancelRequested;
     bool ownOpen;           // ... its ACP turn is open across native result cycles (an accepted steer is pending)
     readonly HashSet<string> taken = new(StringComparer.Ordinal);   // uuids the running turn replayed
     readonly List<string> pending = [];                              // written, not replayed yet
@@ -447,6 +448,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             promptObservation = null; observationIngress++; guardedCancelRevision++;
             current = turn;
             if (current is not null) current.CancelRequested = true;
+            if (active && activeOwn) ownCancelRequested = true;
             // A note-owned native turn can have no client Turn. Preserve cancellation on
             // every report UUID already echoed in this cycle, independently of that object.
             foreach (var uuid in taken)
@@ -1251,7 +1253,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         foreach (var cts in withdrawn)
             try { cts.Cancel(); }
             catch (ObjectDisposedException) { }
-        if (own) _ = MarkOwnTurnAsync("ended");
+        if (own) _ = MarkOwnTurnAsync("ended", why is null ? null : "cancelled");
         _ = ReportBackgroundAsync(null, exited: true);
     }
 
@@ -1433,6 +1435,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                 if (StreamJson.MessageStartId(m) is { } started)
                 {
                     messageId = started;
+                    await TurnActivityAsync();
                     return;
                 }
                 if (StreamJson.Delta(m, messageId) is not { } delta) return;
@@ -1469,6 +1472,9 @@ internal sealed partial class HeadlessSession : IClaudeSession
             case "user":
             {
                 if (StreamJson.IsSubagent(m)) return;
+                bool ownTaskInput;
+                lock (stateGate) ownTaskInput = StreamJson.IsTaskNotificationInput(m) && !pending.Contains((string?)m["uuid"] ?? "");
+                if (ownTaskInput) await TurnActivityAsync();
                 if (StreamJson.IsReplay(m))
                 {
                     await OnReplayAsync(claude, m);
@@ -1489,7 +1495,13 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             case "system" when StreamJson.Subtype(m) == "init":
             {
-                lock (stateGate) if (ReferenceEquals(process, claude)) processUp = true;
+                bool ownCycle;
+                lock (stateGate)
+                {
+                    ownCycle = ReferenceEquals(process, claude) && processUp && !active && pending.Count == 0 && (turn is null || turn.Task.IsCompleted);
+                    if (ReferenceEquals(process, claude)) processUp = true;
+                }
+                if (ownCycle) await TurnActivityAsync();
                 var model = (string?)m["model"];
                 var mode = (string?)m["permissionMode"];
                 if (model == Settings.ReportedModel && mode == Settings.ReportedMode) return;
@@ -1526,6 +1538,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     {
         active = true;
         activeOwn = own;
+        ownCancelRequested = false;
         activeMarked = false;
         taken.Clear();
         generation++;
@@ -1540,6 +1553,9 @@ internal sealed partial class HeadlessSession : IClaudeSession
         bool mark;
         lock (stateGate)
         {
+            // Until a submitted input is echoed, its native cycle is not identifiable as
+            // Claude's own. The pending prompt already holds the session in the conductor.
+            if (!active && turn is { } submitted && pending.Contains(submitted.Uuid)) return;
             if (!active) BeginTurn(own: true);
             mark = activeOwn && !activeMarked && !ownOpen;
             activeMarked = true;
@@ -1633,7 +1649,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     async Task OnResultAsync(ClaudeProcess owner, JsonObject m)
     {
         Turn? current;
-        bool own, waiting, deferred = false;
+        bool own, waiting, cancelledOwn, deferred = false;
         string? authError;
         var observedReceipts = new List<ReportNoteAttempt>();
         lock (stateGate)
@@ -1644,6 +1660,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             current = turn is { } t && (taken.Contains(t.Uuid) || t.Deferred is not null) ? t : null;
             own = active && activeOwn && activeMarked;
             var nativeError = StreamJson.ResultError(m);
+            cancelledOwn = own && ownCancelRequested && nativeError is not null && authenticationError is null;
             foreach (var uuid in taken)
                 if (reportNotesByUuid.TryGetValue(uuid, out var receipt)) lock (receipt)
                 {
@@ -1727,7 +1744,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             bool closeOwn;
             lock (stateGate) closeOwn = own && !deferred && !steers.Values.Any(s => s.Owner is null);
-            if (closeOwn) await MarkOwnTurnAsync("ended");
+            if (closeOwn) await MarkOwnTurnAsync("ended", cancelledOwn ? "cancelled" : null);
             await agent.TouchAsync(Id);
         }
         finally
@@ -1797,9 +1814,10 @@ internal sealed partial class HeadlessSession : IClaudeSession
         }
     }
 
-    async Task MarkOwnTurnAsync(string mark)
+    async Task MarkOwnTurnAsync(string mark, string? outcome = null)
     {
         var meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = mark };
+        if (outcome is not null) meta["gorynych/nativeTurnOutcome"] = outcome;
         // Its end carries the transcript's mark: the service's journal holds the turn now.
         if (mark == "ended" && (await agent.MarkMetaAsync(this))?[GorynychProtocol.MetaHistoryMark] is { } history) meta[GorynychProtocol.MetaHistoryMark] = history.DeepClone();
         await EmitAsync(new SessionInfoUpdate { UpdatedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture), Meta = meta });

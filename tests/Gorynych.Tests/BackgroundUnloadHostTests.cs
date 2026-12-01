@@ -10,6 +10,86 @@ namespace Gorynych.Tests;
 public sealed class BackgroundUnloadHostTests
 {
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task NativeTurnBeginningDuringIdleOrphanDecisionGetsBusyGrace()
+    {
+        var data = TestDirs.New(); var agent = new TurnAgent("turns") { Closes = true };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hosts = new InProcessHosts(_ => agent)
+        {
+            OrphanIdle = TimeSpan.FromMilliseconds(200), OrphanBusy = TimeSpan.FromSeconds(20),
+            OrphanBeforeDecisionForTests = async () => { entered.TrySetResult(); await release.Task; },
+        };
+        var service = hosts.Conductor(data, agent); hosts.Service = service;
+        string id;
+        await using (var client = await TestClient.ConnectAsync(service))
+        {
+            id = await HostTests.NewSession(client);
+            await HostTests.Prompt(client, id, "initial turn");
+        }
+        var host = hosts["turns"];
+        async Task Mark(string mark) => await agent.AgentOf(id).Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+            new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update",
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = mark } } });
+        try
+        {
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Mark("started");
+            await LinkHarness.Until(() => (bool?)host.Host.Report()["sessionActivities"]?[id]?["agentTurn"] == true, "native turn in host");
+            release.TrySetResult();
+            await Task.Delay(500);
+            Assert.IsFalse(host.Run.IsCompleted, "new native work gets the busy timeout");
+            Assert.AreEqual(0, agent.Cancels, "the idle decision must not cancel the new turn");
+            await Mark("ended");
+            Assert.AreEqual(2, await host.Run.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (!host.Run.IsCompleted) await Mark("ended");
+            await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task OrphanWaitsForQuietAfterBackgroundEnds()
+    {
+        var data = TestDirs.New();
+        var agent = new TurnAgent("turns") { Closes = true };
+        var hosts = new InProcessHosts(_ => agent)
+        {
+            OrphanIdle = TimeSpan.FromMilliseconds(200), OrphanBusy = TimeSpan.FromSeconds(20),
+            OrphanQuietPeriod = TimeSpan.FromSeconds(1),
+        };
+        var service = hosts.Conductor(data, agent); hosts.Service = service;
+        string id;
+        await using (var client = await TestClient.ConnectAsync(service))
+        {
+            id = await HostTests.NewSession(client);
+            await HostTests.Prompt(client, id, "start background work");
+        }
+        async Task Report(JsonArray tasks) => await agent.AgentOf(id).Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+            new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject
+            {
+                ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject { [GorynychProtocol.MetaBackgroundWork] = tasks },
+            } });
+        await Report(new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = "build" }));
+        await LinkHarness.Until(() => service.Feed(id).HasBackgroundWork, "background held");
+        var run = hosts["turns"].Run;
+        await HostTests.RestartAsync(service);
+        await HostTests.GoneAsync(service, null, hosts);
+        await Task.Delay(350);
+        await Report(new JsonArray());
+        await Task.Delay(300);
+        Assert.IsFalse(run.IsCompleted, "the orphan needs a new quiet interval after background ends");
+        Assert.AreEqual(2, await run.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     [Timeout(60_000, CooperativeCancellation = true)]
@@ -79,6 +159,7 @@ public sealed class BackgroundUnloadHostTests
                 Hosts = hosts, HostToken = InProcessHosts.Token,
                 HostGeneration = _ => new HostGeneration(build, []),
                 SessionHosts = new HashSet<string>(canClose ? ["turns"] : [], StringComparer.Ordinal),
+                CleanupQuietPeriod = TimeSpan.FromSeconds(3), MoveSweep = TimeSpan.FromMilliseconds(100),
             }, [agent]);
             hosts.Service = service;
             return service;
@@ -123,6 +204,19 @@ public sealed class BackgroundUnloadHostTests
                 await HostTests.Prompt(whileBusy, id, "inspect while background is still running");
             Assert.AreEqual(1, hosts.Launches, "foreground work can continue in the held old host");
             await Report(new JsonArray());
+            await LinkHarness.Until(() => !current.Feed(id).HasBackgroundWork, "background ended");
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            Assert.IsFalse(first.Run.IsCompleted, "the quiet period keeps the host after background ends");
+            async Task OwnTurn(string value) => await agent.AgentOf(id).Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+                new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject
+                {
+                    ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = value },
+                } });
+            await OwnTurn("started");
+            await LinkHarness.Until(() => current.Feed(id).AgentTurnRunning, "self-started turn");
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            Assert.IsFalse(first.Run.IsCompleted, "a self-started turn keeps its old host");
+            await OwnTurn("ended");
             await LinkHarness.Until(() => first.Run.IsCompleted, "empty background lets the old generation retire");
             await using var nextClient = await TestClient.ConnectAsync(current);
             await HostTests.Prompt(nextClient, id, "continue after background finished");
