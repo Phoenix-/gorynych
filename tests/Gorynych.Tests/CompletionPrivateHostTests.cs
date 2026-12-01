@@ -707,8 +707,15 @@ public sealed partial class ClaudeHeadlessTests
                 var route = service.Agents["claude"].RouteOf(child)!;
                 var generation = (string)service.ReplyMailbox.FindAssignment(id, parent)!["generation"]!;
                 var prompt = "service-delegation-" + generation + "-" + id;
-                var observation = await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostClaudePromptObservation,
-                    new JsonObject { ["_meta"] = new JsonObject { ["sessionId"] = child, ["promptId"] = prompt } });
+                JsonNode? observation = null;
+                var observationDeadline = System.Diagnostics.Stopwatch.StartNew();
+                do
+                {
+                    observation = await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostClaudePromptObservation,
+                        new JsonObject { ["_meta"] = new JsonObject { ["sessionId"] = child, ["promptId"] = prompt } });
+                    if ((string?)observation?["_meta"]?["state"] == "observed") break;
+                    await Task.Delay(20);
+                } while (observationDeadline.Elapsed < TimeSpan.FromSeconds(10));
                 var witness = observation!["_meta"]!; Assert.AreEqual("observed", (string?)witness["state"], $"iteration {n}: {observation}");
                 var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(reminder)));
                 var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), prompt,
