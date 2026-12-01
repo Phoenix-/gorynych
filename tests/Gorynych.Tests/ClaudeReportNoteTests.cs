@@ -187,6 +187,7 @@ public sealed partial class ClaudeHeadlessTests
         var report = NewReportId(); var attempt = NewReportId();
         var initial = Receipt(await rig.Send(report, attempt, "receipt-hold-after-echo"));
         var uuid = (string)initial["nativeMessageId"]!;
+        await LinkHarness.Until(() => InputCount(rig.Session, uuid) == 1, "native process recorded the original input").WaitAsync(TimeSpan.FromSeconds(15));
         var other = (await rig.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
             new NewSessionRequest { Cwd = rig.Dir, McpServers = [] })).SessionId;
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rig.Send(report, attempt, "receipt-hold-after-echo", other));
