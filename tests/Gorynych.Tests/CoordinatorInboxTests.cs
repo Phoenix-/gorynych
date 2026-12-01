@@ -459,7 +459,9 @@ public sealed class CoordinatorInboxTests
                 new NewSessionRequest { Cwd = Path.GetTempPath() })).SessionId;
             child = (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = Path.GetTempPath() })).SessionId;
-            first.Store.Update(parent, "kimi", r => r.Archived = true, durable: true);
+            // These represent established sessions with an existing assignment, not disposable drafts.
+            first.Store.Update(parent, "kimi", r => { r.Draft = false; r.Archived = true; }, durable: true);
+            first.Store.Update(child, "kimi", r => r.Draft = false, durable: true);
             var box = first.ReplyMailbox; box.Accept("restart-task", parent, child, "work", delegation: true, coordinatorLifecycle: true);
             box.MarkStarted("restart-task", child); box.MarkDelivered("restart-task", child);
             generation = (string)box.FindAssignment("restart-task", parent)!["generation"]!;
