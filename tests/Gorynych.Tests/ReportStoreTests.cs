@@ -36,6 +36,21 @@ public sealed class ReportStoreTests
         Assert.AreEqual(3, first.ManifestParseCount);
     }
     [TestMethod]
+    public async Task ManifestCacheSeesWriteByAnotherProcess()
+    {
+        var dir = TestDirs.New(); var first = new ReportStore(dir);
+        var id = first.Reserve(Identity("first")).ReportId;
+        first.GetReport(id);
+        var before = first.ManifestParseCount;
+        using var process = ReportHostProbe.Start("reserve-report", dir);
+        var otherId = await process.StandardOutput.ReadLineAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(0, process.ExitCode, await process.StandardError.ReadToEndAsync());
+        Assert.IsNotNull(otherId);
+        Assert.AreEqual(otherId, first.GetReport(otherId).ReportId);
+        Assert.AreEqual(before + 1, first.ManifestParseCount);
+    }
+    [TestMethod]
     public void SenderOnlyPeerCaptureHasExactIndependentAclAndAdmissionSequence()
     {
         var directory = TestDirs.New(); var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);

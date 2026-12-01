@@ -998,6 +998,12 @@ deleted parent produces a durable failed disposition while the child retains rea
 ambiguous handoff remains uncertain and is not blindly replayed. Receipt-capable running headless
 Claude also supports live delivery as described below. See
 [Queued report outbox](#queued-report-outbox-iteration-2-c3a).
+The shared report manifest remains the authority across service and host processes. Each store
+compares the complete locked file text before reusing its parsed cache; successful writes and
+failed publications invalidate that cache. Takeover scans one inventory snapshot, rechecks
+recovery candidates, and refreshes the snapshot if the manifest changed before computing host
+replay cursors. The service logs manifest lock waits or holds of at least one second and host
+takeovers of at least five seconds.
 
 
 ## Agents outside Gorynych

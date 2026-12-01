@@ -8,7 +8,7 @@ internal sealed partial class ReportStore
     internal bool BeginHostNote(string reportId, string parent, string hostId, string generation, string attempt, string text)
     {
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Utf8.GetBytes(text)));
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -51,7 +51,7 @@ internal sealed partial class ReportStore
         if (facts["cancelReceiptPending"] is not null &&
             (facts["cancelReceiptPending"] is not JsonValue pending || !pending.TryGetValue<bool>(out _)))
             throw new ArgumentException("Invalid native interrupt receipt");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -81,7 +81,7 @@ internal sealed partial class ReportStore
 
     internal JsonObject? ReadNoteReceipt(string reportId, string parent, string hostId, string generation, string attempt)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -98,7 +98,7 @@ internal sealed partial class ReportStore
     internal bool TrySettleNoteReceipt(string reportId, string parent, string hostId, string generation, string attempt, long revision)
     {
         if (revision <= 0) throw new ArgumentOutOfRangeException(nameof(revision));
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -141,7 +141,7 @@ internal sealed partial class ReportStore
         string attempt, string digest, string reason)
     {
         if (reason is not ("native_not_running" or "receipt_capacity")) throw new ArgumentException("Invalid no-input reason");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -162,7 +162,7 @@ internal sealed partial class ReportStore
 
     internal string? ReadNoteNoInput(string reportId, string parent, string hostId, string generation, string attempt)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -176,7 +176,7 @@ internal sealed partial class ReportStore
 
     internal void QueueProvenNoInput(string reportId, string parent, string hostId, string generation, string attempt)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -196,7 +196,7 @@ internal sealed partial class ReportStore
     internal bool RecordNoteAcknowledged(string reportId, string parent, string hostId, string generation, string attempt, long revision)
     {
         if (revision <= 0) throw new ArgumentOutOfRangeException(nameof(revision));
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -216,7 +216,7 @@ internal sealed partial class ReportStore
 
     internal bool CanAcknowledgeNote(string reportId, string parent, string hostId, string generation, string attempt, string uuid, long revision)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -233,7 +233,7 @@ internal sealed partial class ReportStore
 
     internal bool NoteNeedsAck(string reportId, string parent, string hostId, string generation, string attempt)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -252,7 +252,7 @@ internal sealed partial class ReportStore
     internal bool RecordNoteHostExitRelease(string reportId, string parent, string hostId, string generation,
         string attempt, int processId, string? processStart, long revision)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var delivery = item["delivery"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)delivery?["route"] != "note" ||
@@ -272,7 +272,7 @@ internal sealed partial class ReportStore
 
     internal bool RecordNoteLedgerNotRetained(string reportId, string parent, string hostId, string generation, string attempt, string uuid, long revision)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, reportId); var d = item["delivery"]; var receipt = d?["nativeReceipt"];
             if ((string?)item["identity"]?["parent"] != parent || (string?)d?["route"] != "note" ||

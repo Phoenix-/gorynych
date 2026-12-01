@@ -5,6 +5,12 @@ using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
 using Gorynych.Service.Hosts;
 
+if (args is ["reserve-report", var reportDirectory])
+{
+    var store = new ReportStore(reportDirectory);
+    Console.WriteLine(store.Reserve(new ReportIdentity("other-process", "child", "parent", ReportCause.User)).ReportId);
+    return;
+}
 if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, var slot] && hostMode is "completion-host" or "peer-host")
 {
     // Isolated fixture: an actual AdapterHost and headless adapter in this OS process.

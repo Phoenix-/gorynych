@@ -453,12 +453,15 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (!exiting) attaching++;
         }
         if (exiting) return await NotTakenAsync(rpc, hello);
+        var takeoverStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             return await TakeAsync(rpc, hello, ct);
         }
         finally
         {
+            var duration = System.Diagnostics.Stopwatch.GetElapsedTime(takeoverStarted);
+            if (duration >= TimeSpan.FromSeconds(5)) ServiceLog.Warn($"{Name}: host {hello.HostId} takeover took {duration.TotalMilliseconds:0} ms");
             lock (linksGate)
                 if (--attaching == 0) handshakesEnded?.TrySetResult();
         }

@@ -94,6 +94,46 @@ internal sealed partial class ReportStore
         manifest = Path.Combine(this.directory, "reports.json");
     }
 
+    // Include both the in-process gate and the cross-process file lock in wait time.
+    IDisposable AcquireManifest([System.Runtime.CompilerServices.CallerMemberName] string operation = "")
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        gate.Enter();
+        try
+        {
+            var fileLock = SharedFileLock.Acquire(manifest);
+            return new ManifestLease(this, fileLock, operation, started);
+        }
+        catch
+        {
+            gate.Exit();
+            var waited = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            if (waited >= TimeSpan.FromSeconds(1)) ServiceLog.Warn($"report manifest {operation}: lock failed after {waited.TotalMilliseconds:0} ms");
+            throw;
+        }
+    }
+
+    sealed class ManifestLease : IDisposable
+    {
+        readonly ReportStore owner;
+        readonly SharedFileLock fileLock;
+        readonly string operation;
+        readonly TimeSpan wait;
+        readonly long acquired;
+        internal ManifestLease(ReportStore owner, SharedFileLock fileLock, string operation, long started)
+        {
+            this.owner = owner; this.fileLock = fileLock; this.operation = operation;
+            acquired = System.Diagnostics.Stopwatch.GetTimestamp();
+            wait = System.Diagnostics.Stopwatch.GetElapsedTime(started, acquired);
+        }
+        public void Dispose()
+        {
+            var hold = System.Diagnostics.Stopwatch.GetElapsedTime(acquired);
+            try { fileLock.Dispose(); } finally { owner.gate.Exit(); }
+            if (wait >= TimeSpan.FromSeconds(1) || hold >= TimeSpan.FromSeconds(1))
+                ServiceLog.Warn($"report manifest {operation}: lock wait {wait.TotalMilliseconds:0} ms, hold {hold.TotalMilliseconds:0} ms");
+        }
+    }
     static bool Pinned(JsonObject item) => (string?)item["status"] is not ("completed" or "failed" or "retained") || (bool?)item["producerAck"] != true ||
         (item["identity"]?["peerRoute"] is not null && (bool?)item["peerMailboxAck"] != true) ||
         ((string?)item["delivery"]?["route"] == "note" && item["delivery"]?["settledReceiptRevision"] is not null &&
@@ -337,8 +377,7 @@ internal sealed partial class ReportStore
         ValidateIdentity(identity);
         if (unstartedError is not null && (identity.Cause != ReportCause.Spawn || Utf8.GetByteCount(unstartedError) > ReportCapture.ErrorBytes))
             throw new ArgumentException("Invalid unstarted spawn failure evidence");
-        lock (gate)
-        using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load();
             CleanupOrphans(entries);
@@ -407,7 +446,7 @@ internal sealed partial class ReportStore
     internal void AbandonReservation(string id, ReportIdentity identity)
     {
         ValidateId(id); ValidateIdentity(identity);
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "reserved" || !JsonNode.DeepEquals(item["identity"], Identity(identity)))
@@ -426,7 +465,7 @@ internal sealed partial class ReportStore
     // Trusted service lookup, including retained published intents and unacknowledged reservations.
     internal ReportInfo[] FindByPrompt(string child, string promptId)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
             return Load().OfType<JsonObject>()
                 .Where(e => (string?)e["identity"]?["child"] == child && (string?)e["identity"]?["promptId"] == promptId)
                 .Select(Info).ToArray();
@@ -434,7 +473,7 @@ internal sealed partial class ReportStore
     internal ReportInfo GetReport(string id)
     {
         ValidateId(id);
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), id);
             return Info(item);
@@ -450,7 +489,7 @@ internal sealed partial class ReportStore
             throw new ArgumentException("Producer terminal exceeds its bound");
         if (failure is not null && Utf8.GetByteCount(failure) > ReportCapture.ReasonBytes)
             throw new ArgumentException("Producer failure exceeds its bound");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             var identity = IdentityFrom(item["identity"]);
@@ -484,7 +523,7 @@ internal sealed partial class ReportStore
     {
         ValidateId(id);
         FileStream owned;
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), id);
             var identity = IdentityFrom(item["identity"]);
@@ -504,7 +543,7 @@ internal sealed partial class ReportStore
         ValidateId(id);
         var path = CapturePath(id);
         FileStream owned;
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), id);
             if ((bool?)item["producerAck"] == true) throw new InvalidOperationException("Capture has already been acknowledged");
@@ -548,7 +587,7 @@ internal sealed partial class ReportStore
             try
             {
                 WriteBodyStage(stage, Utf8.GetString(bytes));
-                lock (gate) using (SharedFileLock.Acquire(manifest))
+                using (AcquireManifest())
                 {
                     var entries = Load(); var item = Find(entries, id);
                     if ((string?)item["status"] != "reserved")
@@ -584,7 +623,7 @@ internal sealed partial class ReportStore
         if (Utf8.GetByteCount(reason) > ReportCapture.ReasonBytes) throw new ArgumentException("Capture failure reason is too long");
         if (error is not null && Utf8.GetByteCount(error) > ReportCapture.ErrorBytes) throw new ArgumentException("Capture failure error is too long");
         var digest = Convert.ToHexString(SHA256.HashData([]));
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "reserved")
@@ -606,7 +645,7 @@ internal sealed partial class ReportStore
     }
     internal void AcknowledgeProducer(string id)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] == "reserved") throw new InvalidOperationException("Cannot acknowledge an unpublished report");
@@ -623,7 +662,7 @@ internal sealed partial class ReportStore
     internal void RecordEndJournaled(string id)
     {
         ValidateId(id);
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] == "reserved" || (bool?)item["producerAck"] != true)
@@ -646,7 +685,7 @@ internal sealed partial class ReportStore
         if (hostId is not null && Utf8.GetByteCount(hostId) > 128 || hostGeneration is not null && Utf8.GetByteCount(hostGeneration) > 256 ||
             hostProcessId is <= 0 || hostProcessStart is not null && Utf8.GetByteCount(hostProcessStart) > 64)
             throw new ArgumentException("Delivery host identity exceeds its reserved bound");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id); var identity = IdentityFrom(item["identity"]);
             if (identity.Parent != parent) throw new InvalidOperationException("Delivery must use the immutable intended parent");
@@ -675,7 +714,7 @@ internal sealed partial class ReportStore
     }
     internal void StartDelivery(string id, string attempt)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "claimed" || (string?)item["delivery"]?["attemptId"] != attempt)
@@ -686,7 +725,7 @@ internal sealed partial class ReportStore
     internal void ReleaseUnstartedDelivery(string id, string attempt, string? reason = null)
     {
         if (reason is not null && Utf8.GetByteCount(reason) > ReportCapture.ReasonBytes) throw new ArgumentException("Disposition reason is too long");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "claimed" || (string?)item["delivery"]?["attemptId"] != attempt ||
@@ -698,7 +737,7 @@ internal sealed partial class ReportStore
     internal void PendingDeliveryReason(string id, string? reason)
     {
         if (reason is not null && Utf8.GetByteCount(reason) > ReportCapture.ReasonBytes) throw new ArgumentException("Disposition reason is too long");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "pending") return;
@@ -714,7 +753,7 @@ internal sealed partial class ReportStore
         ValidateId(id);
         if (!Guid.TryParseExact(incarnation, "N", out _) || incarnation != incarnation.ToLowerInvariant())
             throw new ArgumentException("Invalid mailbox incarnation");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id); var identity = IdentityFrom(item["identity"]);
             if (identity.PeerRoute != route || (bool?)item["producerAck"] != true)
@@ -736,7 +775,7 @@ internal sealed partial class ReportStore
     internal void AcknowledgePeerMailbox(string id, PeerTurnIdentity route, string incarnation)
     {
         ValidateId(id);
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if (IdentityFrom(item["identity"]).PeerRoute != route || (string?)item["status"] != "retained" ||
@@ -751,7 +790,7 @@ internal sealed partial class ReportStore
     {
         if (status is not ("pending" or "claimed" or "accepted" or "uncertain" or "completed" or "failed" or "retained")) throw new ArgumentException("Invalid report status");
         if (status is "uncertain" or "failed" && string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Failure and uncertainty require a reason");
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] == "reserved") throw new InvalidOperationException("Report is not published");
@@ -780,20 +819,20 @@ internal sealed partial class ReportStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(caller);
         var scope = "l" + Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(caller))).ToLowerInvariant();
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
             return Page(Load().OfType<JsonObject>().Where(e => (string?)e["identity"]?["child"] == caller ||
                 (string?)e["identity"]?["parent"] == caller || (string?)e["identity"]?["peerRoute"]?["sender"] == caller).ToArray(), cursor, limit, scope);
     }
     internal ReportInfo[] FindDeliveryByPrompt(string parent, string promptId)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
             return Load().OfType<JsonObject>().Where(e => (string?)e["identity"]?["parent"] == parent &&
                 (string?)e["delivery"]?["promptId"] == promptId).Select(Info).ToArray();
     }
     // The returned records are immutable. Reuse them only if the locked manifest text is unchanged.
     internal ReportInventorySnapshot InventorySnapshot(ReportInventorySnapshot? previous = null)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var entries = Load();
             if (previous is not null && previous.Text == cachedManifestText) return previous;
@@ -802,12 +841,12 @@ internal sealed partial class ReportStore
     }
     internal ReportListPage Inventory(string? cursor = null, int limit = 50)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
             return Page(Load().OfType<JsonObject>().ToArray(), cursor, limit, "r");
     }
     internal ReportListPage Recoverable(string? cursor = null, int limit = 50)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
             return Page(Load().OfType<JsonObject>().Where(e => (bool?)e["producerAck"] != true).ToArray(), cursor, limit, "r");
     }
     ReportListPage Page(JsonObject[] items, string? cursor, int limit, string scope)
@@ -851,7 +890,7 @@ internal sealed partial class ReportStore
         if (limit is < 4 or > 16384) throw new ArgumentOutOfRangeException(nameof(limit));
         JsonObject item;
         FileStream body;
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             item = Find(Load(), id);
             var identity = IdentityFrom(item["identity"]);

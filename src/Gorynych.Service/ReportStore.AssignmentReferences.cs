@@ -9,7 +9,7 @@ internal sealed partial class ReportStore
     // Return only published reports with the exact retained assignment identity.
     internal string? LatestAssignmentReport(string assignmentId, string generation, string parent, string child, string source)
     {
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             return Load().OfType<JsonObject>().Select(Info)
                 .Where(r => r.Status != "reserved" && !r.Identity.LegacyCapture &&
@@ -27,7 +27,7 @@ internal sealed partial class ReportStore
         string assignmentId, string generation, ReportCause cause, Func<T> commit)
     {
         ValidateId(id);
-        lock (gate) using (SharedFileLock.Acquire(manifest))
+        using (AcquireManifest())
         {
             var item = Find(Load(), id);
             var identity = IdentityFrom(item["identity"]);
