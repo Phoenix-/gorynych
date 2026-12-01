@@ -542,7 +542,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             // them back; they are kept at the exit (Conductor.DisposeAsync). Otherwise it went in the
             // middle of its handshake, with the turns it brought back: they end as a host's that dies
             // do, and the host is stopped if it comes again.
-            ServiceLog.Warn($"{Name}: host {hello.HostId} build {hello.Generation?.Build ?? "unknown"} went before it was taken back during {stage} after {takeoverTime.Elapsed.TotalMilliseconds:0} ms; its turns end: {ServiceLog.ExceptionText(e)}");
+            ServiceLog.Warn($"{Name}: host {hello.HostId} build {ServiceLog.Field(hello.Generation?.Build)} went before it was taken back during {stage} after {takeoverTime.Elapsed.TotalMilliseconds:0} ms; its turns end: {ServiceLog.ExceptionText(e)}");
             var lost = Forget(link);
             conductor.OnAgentStopped(this, link, lost);
             throw;

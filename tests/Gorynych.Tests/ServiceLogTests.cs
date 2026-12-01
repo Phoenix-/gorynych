@@ -15,4 +15,15 @@ public sealed class ServiceLogTests
         Assert.IsFalse(longText.Contains('\n'));
         Assert.IsFalse(longText.Contains('\r'));
     }
+
+    [TestMethod]
+    public void FieldIsSingleLineBoundedAndNamesMissingValues()
+    {
+        Assert.AreEqual("unknown", ServiceLog.Field(null));
+        Assert.AreEqual("a b", ServiceLog.Field("a\nb"));
+        var malformed = ServiceLog.Field("report\r\n" + new string('x', 1000));
+        Assert.AreEqual(81, malformed.Length);
+        Assert.IsTrue(malformed.EndsWith('…'));
+        Assert.IsFalse(malformed.Contains('\n') || malformed.Contains('\r'));
+    }
 }
