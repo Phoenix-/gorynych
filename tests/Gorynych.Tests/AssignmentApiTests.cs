@@ -48,6 +48,21 @@ public sealed class AssignmentApiTests
         tokenlessCancel["outcome"] = "cancelled"; tokenlessCancel["summary"] = "stop";
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, tokenlessCancel));
         var spawnOutcome = Args(child, "spawn", "shared-id"); spawnOutcome["generation"] = spawnGeneration; spawnOutcome["expectedRevision"] = 1; spawnOutcome["operationId"] = "spawn-block";
+        foreach (var (who, source, generation) in new[] { (child, "spawn", spawnGeneration), (otherChild, "delegation", delegationGeneration) })
+        {
+            var open = Args(who, source, "shared-id"); open["generation"] = generation; open["expectedRevision"] = 1;
+            open["operationId"] = "already-open"; open["outcome"] = "open";
+            var before = await Call(GorynychProtocol.MethodReadAssignment, Args(who, source, "shared-id"));
+            var result = await Call(GorynychProtocol.MethodUpdateAssignment, open);
+            Assert.AreEqual("open", (string?)result!["status"]);
+            Assert.AreEqual(1L, (long?)result["revision"]);
+            Assert.AreEqual(generation, (string?)result["generation"]);
+            Assert.IsTrue(JsonNode.DeepEquals(before, await Call(GorynychProtocol.MethodReadAssignment, Args(who, source, "shared-id"))));
+            open["expectedRevision"] = 2;
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, open));
+            open["expectedRevision"] = 1; open["generation"] = source == "spawn" ? delegationGeneration : spawnGeneration;
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, open));
+        }
         spawnOutcome["outcome"] = "blocked"; spawnOutcome["summary"] = "waiting for input";
         Assert.AreEqual("blocked", (string?)(await Call(GorynychProtocol.MethodUpdateAssignment, spawnOutcome))!["status"]);
         spawnOutcome["expectedRevision"] = 2; spawnOutcome["operationId"] = "spawn-open"; spawnOutcome["outcome"] = "open"; spawnOutcome["summary"] = "";

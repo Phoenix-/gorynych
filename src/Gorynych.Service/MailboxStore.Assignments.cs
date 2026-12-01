@@ -60,6 +60,10 @@ internal sealed partial class MailboxStore
     // The caller supplies an authenticated actor; request IDs are stable transport identities.
     internal JsonObject TransitionAssignment(string id, string actor, long expectedRevision,
         string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null)
+        => TransitionAssignmentWithChange(id, actor, expectedRevision, operationId, outcome, summary, outcomeReportId, generation).Result;
+
+    internal (JsonObject Result, bool Changed) TransitionAssignmentWithChange(string id, string actor, long expectedRevision,
+        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null)
     {
         if (string.IsNullOrWhiteSpace(operationId) || operationId.Length > 256 || summary.Length > 4096)
             throw new ArgumentException("Invalid operation ID or summary");
@@ -82,10 +86,11 @@ internal sealed partial class MailboxStore
                     (string?)receipt["summaryFingerprint"] != WaitFingerprint(summary) || (string?)receipt["outcomeReportId"] != outcomeReportId ||
                     (long?)receipt["expectedRevision"] != expectedRevision)
                     throw new InvalidOperationException("Operation ID is already used for another transition");
-                return receipt["result"]!.DeepClone().AsObject();
+                return (receipt["result"]!.DeepClone().AsObject(), false);
             }
             if ((long?)current["revision"] != expectedRevision) throw new InvalidOperationException("Assignment revision conflict");
             var status = (string?)current["status"];
+            if (outcome == "open" && status == "open") return (AssignmentView(id, current), false);
             if (status is "completed" or "cancelled" or "failed") throw new InvalidOperationException("Assignment is already terminal");
             if (outcome == "open" && status != "blocked") throw new InvalidOperationException("Only a blocked assignment can be reopened");
             var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
@@ -119,7 +124,7 @@ internal sealed partial class MailboxStore
             updatedOps[operationId] = new JsonObject { ["actor"] = actor, ["outcome"] = outcome,
                 ["summaryFingerprint"] = WaitFingerprint(summary), ["outcomeReportId"] = outcomeReportId, ["expectedRevision"] = expectedRevision, ["result"] = result.DeepClone() };
             Save(entriesCopy, sequence, assigned: copy);
-            return result;
+            return (result, true);
         }
     }
     internal JsonObject UpdateContinuation(string id, string actor, string generation, long revision, string operation, string action, JsonObject? target)

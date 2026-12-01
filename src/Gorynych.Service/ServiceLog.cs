@@ -22,6 +22,41 @@ public static class ServiceLog
     public static void Warn(string message) => Write("WRN", message);
     public static void Error(string message) => Write("ERR", message);
 
+    /// <summary>A peer-supplied value made safe for one log line: control characters become spaces and
+    /// it is cut to <paramref name="limit"/> characters; null is "unknown".</summary>
+    internal static string Field(string? value, int limit = 80)
+    {
+        if (value is null) return "unknown";
+        var text = new System.Text.StringBuilder(Math.Min(value.Length, limit) + 1);
+        foreach (var ch in value)
+        {
+            if (text.Length == limit) { text.Append('…'); break; }
+            text.Append(char.IsControl(ch) ? ' ' : ch);
+        }
+        return text.ToString();
+    }
+
+    /// <summary>A bounded, single-line exception chain for local diagnostics.</summary>
+    internal static string ExceptionText(Exception error)
+    {
+        const int limit = 500;
+        var text = new System.Text.StringBuilder(limit);
+        void Append(string value)
+        {
+            foreach (var ch in value)
+            {
+                if (text.Length == limit) break;
+                text.Append(char.IsControl(ch) ? ' ' : ch);
+            }
+        }
+        for (Exception? current = error; current is not null && text.Length < limit; current = current.InnerException)
+        {
+            if (text.Length > 0) Append(" -> ");
+            Append(current.GetType().Name); Append(": "); Append(current.Message);
+        }
+        return text.ToString();
+    }
+
     static void Write(string level, string message)
     {
         var now = DateTimeOffset.Now;

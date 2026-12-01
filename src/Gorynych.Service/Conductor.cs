@@ -40,6 +40,9 @@ public sealed class ConductorOptions
     public int JournalMaxEntries { get; init; } = 5000;
     public int ListPageSize { get; init; } = 50;
 
+    /// <summary>Maximum time to wait for a spawn approval, including client reconnects.</summary>
+    public TimeSpan SpawnApprovalTimeout { get; init; } = TimeSpan.FromMinutes(10);
+
     /// <summary>
     /// The command that runs the peers MCP server (<see cref="PeersServer"/>), given to every
     /// session in <c>mcpServers</c> with a token; null gives agents no peer tools.
@@ -313,6 +316,7 @@ public sealed partial class Conductor : IAsyncDisposable
             return Task.CompletedTask;
         };
         rpc.Start();
+        var handshakeStage = "hello";
         try
         {
             var said = await hello.Task.WaitAsync(TimeSpan.FromSeconds(10), shutdown.Token);
@@ -344,11 +348,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 return;
             }
             var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid);
+            handshakeStage = "attach";
             if (!await agents[adapter!].AttachAsync(rpc, greeting, shutdown.Token)) await rpc.DisposeAsync();
         }
         catch (Exception e)
         {
-            ServiceLog.Warn($"{name}: a host did not get through its handshake: {(e is TimeoutException or OperationCanceledException or IOException or JsonRpcException ? e.Message : e.ToString())}");
+            ServiceLog.Warn($"{name}: a host did not get through its handshake during {handshakeStage}: {ServiceLog.ExceptionText(e)}");
             await rpc.DisposeAsync();
         }
     }
@@ -4219,9 +4224,16 @@ public sealed partial class Conductor : IAsyncDisposable
             var what = $"Start a {host.DisplayName} session" + (title is null ? "" : $": {title}");
             var why = askedAnyway is null ? null : $"The agent says you asked for this; Gorynych asks you all the same, as {askedAnyway}.";
             RequestPermissionOutcome outcome;
+            using var approvalWait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            approvalWait.CancelAfter(options.SpawnApprovalTimeout);
             try
             {
-                outcome = await AskToSpawnAsync(parentUse.Feed, parent, callId, what, host, cwd, prompt, title, mode, childState, configChoices, why, ct);
+                outcome = await AskToSpawnAsync(parentUse.Feed, parent, callId, what, host, cwd, prompt, title, mode, childState, configChoices, why, approvalWait.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && approvalWait.IsCancellationRequested)
+            {
+                await EndCardAsync(ToolCallStatus.Failed, "Not started: the user did not approve in time.");
+                throw new JsonRpcException(JsonRpcException.RequestCancelled, "The user did not approve in time; nothing was started.");
             }
             catch (Exception e) when (e is OperationCanceledException or JsonRpcException)
             {

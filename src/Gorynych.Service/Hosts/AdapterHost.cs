@@ -497,6 +497,7 @@ public sealed class AdapterHost
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException)
             {
                 lock (state) noteReceiptFailure = "Report note evidence could not be persisted: " + e.GetType().Name;
+                Log($"Report note evidence could not be persisted: report {statusReport}, operation {request.Method}: {ServiceLog.ExceptionText(e)}");
                 message.Remove("result");
                 message["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = noteReceiptFailure };
             }
@@ -642,7 +643,7 @@ public sealed class AdapterHost
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException)
             {
                 lock (state) noteReceiptFailure = "Report note evidence could not be persisted: " + e.GetType().Name;
-                Log(noteReceiptFailure);
+                Log($"Report note evidence could not be persisted: report {ServiceLog.Field(failedReport)}, operation receipt notification: {ServiceLog.ExceptionText(e)}");
                 try { await EmitAsync(Notification(GorynychProtocol.MethodHostState, new JsonObject { ["_meta"] = new JsonObject
                     { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure,
                         ["reportId"] = failedReport, ["sessionId"] = failedSession } } })); }

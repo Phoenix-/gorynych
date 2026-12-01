@@ -525,20 +525,24 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         // Not seen by requests until it has sent what it kept: a client that resumes one of its sessions
         // meanwhile waits for it (AwaitHostOfAsync), and so finds the ends of the turns it reported.
         JsonNode? replayed;
+        var stage = "adoption";
+        var takeoverTime = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
+            stage = "inventory";
             await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            stage = "replay";
             var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal));
             replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
         }
-        catch when (!ct.IsCancellationRequested)
+        catch (Exception e) when (!ct.IsCancellationRequested)
         {
             // This service exits (ct): the host lives on with its turns, for the next one, which takes
             // them back; they are kept at the exit (Conductor.DisposeAsync). Otherwise it went in the
             // middle of its handshake, with the turns it brought back: they end as a host's that dies
             // do, and the host is stopped if it comes again.
-            ServiceLog.Warn($"{Name}: host {hello.HostId} went before it was taken back; its turns end");
+            ServiceLog.Warn($"{Name}: host {hello.HostId} build {ServiceLog.Field(hello.Generation?.Build)} went before it was taken back during {stage} after {takeoverTime.Elapsed.TotalMilliseconds:0} ms; its turns end: {ServiceLog.ExceptionText(e)}");
             var lost = Forget(link);
             conductor.OnAgentStopped(this, link, lost);
             throw;
