@@ -208,6 +208,7 @@ public sealed partial class SessionStore
             }
             if ((long?)state["revision"] != expectedRevision) throw new InvalidOperationException("Assignment revision conflict");
             var status = (string?)state["status"];
+            if (outcome == "open" && status == "open") return (false, SpawnView(state));
             if (status is "completed" or "cancelled" or "failed") throw new InvalidOperationException("Assignment is already terminal");
             if (outcome == "open" && status != "blocked") throw new InvalidOperationException("Only a blocked assignment can be reopened");
             if (outcome == "cancelled")

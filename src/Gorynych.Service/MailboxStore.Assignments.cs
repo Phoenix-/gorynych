@@ -86,6 +86,7 @@ internal sealed partial class MailboxStore
             }
             if ((long?)current["revision"] != expectedRevision) throw new InvalidOperationException("Assignment revision conflict");
             var status = (string?)current["status"];
+            if (outcome == "open" && status == "open") return AssignmentView(id, current);
             if (status is "completed" or "cancelled" or "failed") throw new InvalidOperationException("Assignment is already terminal");
             if (outcome == "open" && status != "blocked") throw new InvalidOperationException("Only a blocked assignment can be reopened");
             var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
