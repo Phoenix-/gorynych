@@ -814,6 +814,12 @@ config_options?, report?, initiation?}`, which sends `_gorynych/spawn` with its 
 `initiation` says who wants the session: `user_asked` only when the user, in this turn,
 explicitly asked the agent to start it; otherwise `proposal`, the default.
 
+An approval has a ten-minute service deadline, including time spent waiting for a client to
+reconnect. If it expires, the service cancels the permission request, marks the card failed,
+and tells the caller that nothing was started. A late approval cannot start the child. Explicit
+caller cancellation or closure of its MCP connection also withdraws the pending request. The
+deadline covers harnesses that abandon a tool call without sending cancellation.
+
 `mode` is an optional, non-empty native permission mode ID of the target adapter. It is never
 inherited or translated from the caller. For example, a DSH coder can request `full-access`;
 its default `read-only` permits approved file edits but no builds or tests. The tool schema

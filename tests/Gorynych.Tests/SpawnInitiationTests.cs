@@ -86,6 +86,59 @@ public sealed class SpawnInitiationTests
     static readonly Func<RequestPermissionRequest, Task<RequestPermissionOutcome>> Start =
         _ => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "start" });
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WithdrawnApprovalCannotStartChildAfterLateApproval(bool cancel)
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "t",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"], SpawnApprovalTimeout = cancel ? TimeSpan.FromSeconds(20) : TimeSpan.FromMilliseconds(300) },
+            [claude.Adapter, kimi.Adapter]);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate");
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Approve = _ => decision.Task;
+        using var cts = new CancellationTokenSource();
+        var call = client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn, new JsonObject { ["agent"] = "kimi", ["prompt"] = "work",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = claude.Tokens[parent] } }, cts.Token);
+        await Until(() => SpawnCards(client).Length == 1, "approval");
+        if (cancel)
+        {
+            cts.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => call);
+        }
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => call);
+            StringAssert.Contains(error.Message, "did not approve in time; nothing was started");
+        }
+        await Until(() => client.Snapshot().Any(u => (string?)u["sessionUpdate"] == "tool_call_update" && (string?)u["status"] == "failed"), "withdrawn card");
+        decision.SetResult(new SelectedPermissionOutcome { OptionId = "start" });
+        await Task.Delay(200);
+        Assert.AreEqual(0, kimi.Adapter.Starts, "late approval must not start a child");
+    }
+
+    [TestMethod]
+    public async Task ApprovalTimeoutDisposesPreparedChild()
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "t",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"], SpawnApprovalTimeout = TimeSpan.FromMilliseconds(300) },
+            [claude.Adapter, kimi.Adapter]);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate");
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Approve = _ => decision.Task;
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => SpawnAsync(client, claude.Tokens[parent], "proposal", "full"));
+        StringAssert.Contains(error.Message, "did not approve in time; nothing was started");
+        decision.SetResult(new SelectedPermissionOutcome { OptionId = "start" });
+        Assert.AreEqual(0, kimi.Prompts.Count);
+        CollectionAssert.Contains(kimi.CallsFor("kimi-1").ToArray(), AcpMethods.Agent.SessionDelete);
+    }
+
     // ---------------------------------------------------------------- in a turn the user started
 
     [TestMethod]

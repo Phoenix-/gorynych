@@ -40,6 +40,9 @@ public sealed class ConductorOptions
     public int JournalMaxEntries { get; init; } = 5000;
     public int ListPageSize { get; init; } = 50;
 
+    /// <summary>Maximum time to wait for a spawn approval, including client reconnects.</summary>
+    public TimeSpan SpawnApprovalTimeout { get; init; } = TimeSpan.FromMinutes(10);
+
     /// <summary>
     /// The command that runs the peers MCP server (<see cref="PeersServer"/>), given to every
     /// session in <c>mcpServers</c> with a token; null gives agents no peer tools.
@@ -4219,9 +4222,16 @@ public sealed partial class Conductor : IAsyncDisposable
             var what = $"Start a {host.DisplayName} session" + (title is null ? "" : $": {title}");
             var why = askedAnyway is null ? null : $"The agent says you asked for this; Gorynych asks you all the same, as {askedAnyway}.";
             RequestPermissionOutcome outcome;
+            using var approvalWait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            approvalWait.CancelAfter(options.SpawnApprovalTimeout);
             try
             {
-                outcome = await AskToSpawnAsync(parentUse.Feed, parent, callId, what, host, cwd, prompt, title, mode, childState, configChoices, why, ct);
+                outcome = await AskToSpawnAsync(parentUse.Feed, parent, callId, what, host, cwd, prompt, title, mode, childState, configChoices, why, approvalWait.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && approvalWait.IsCancellationRequested)
+            {
+                await EndCardAsync(ToolCallStatus.Failed, "Not started: the user did not approve in time.");
+                throw new JsonRpcException(JsonRpcException.RequestCancelled, "The user did not approve in time; nothing was started.");
             }
             catch (Exception e) when (e is OperationCanceledException or JsonRpcException)
             {
