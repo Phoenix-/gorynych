@@ -59,6 +59,29 @@ public sealed class MailboxDeliveryTests
         });
 
     [TestMethod]
+    public async Task ReopeningOpenDelegationDoesNotWakeParentOrDeliverPendingMessage()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta");
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.ReplyMailbox.Accept("assignment", parent.Id, child.Id, "assigned", delegation: true);
+        service.ReplyMailbox.Accept("pending", child.Id, parent.Id, "pending message");
+        var generation = (string)service.ReplyMailbox.FindAssignment("assignment", child.Id)!["generation"]!;
+        var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+            ["source"] = "delegation", ["assignmentId"] = "assignment", ["generation"] = generation,
+            ["expectedRevision"] = 1, ["operationId"] = "open-again", ["outcome"] = "open",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = child.Token } }).WaitAsync(Wait);
+        Assert.AreEqual("open", (string?)result!["status"]);
+        await service.BackgroundTurnsIdleAsync();
+        await Task.Delay(300);
+        Assert.IsTrue(parent.Prompts.IsEmpty, "the parent was not woken");
+        Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("pending")!["delivered"]);
+        // The pending row is deliverable: a real pump must wake the parent.
+        service.QueueMailbox(parent.Id);
+        await LinkHarness.Until(() => parent.Prompts.Any(p => p.Contains("pending message", StringComparison.Ordinal)), "pending message delivered").WaitAsync(Wait);
+    }
+
+    [TestMethod]
     public async Task ParentCancellationWithdrawsEarlierQueuedMessageButNotLaterMessage()
     {
         var parent = new Peer("alpha"); var child = new Peer("beta");

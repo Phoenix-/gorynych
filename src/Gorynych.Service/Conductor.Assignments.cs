@@ -379,11 +379,17 @@ public sealed partial class Conductor
                 if (source == "delegation") Track(Task.Run(() => QueueMailbox(parent)));
                 return PublicAssignment(retry);
             }
-            JsonObject Commit() => source == "spawn" ? store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation, outcome == "cancelled" ? mailbox.LastSequence : null)
-                : mailbox.TransitionAssignment(id, actor, revision, operation, outcome, summary, reportId, generation);
+            var changed = true;
+            JsonObject Commit()
+            {
+                if (source == "spawn") return store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation, outcome == "cancelled" ? mailbox.LastSequence : null);
+                var transition = mailbox.TransitionAssignmentWithChange(id, actor, revision, operation, outcome, summary, reportId, generation);
+                changed = transition.Changed;
+                return transition.Result;
+            }
             var result = reportId is null ? Commit() : reports.WithAssignmentReport(reportId, actor, parent, child, id,
                 generation, source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation, Commit);
-            if (source == "delegation") Track(Task.Run(() => QueueMailbox(parent)));
+            if (source == "delegation" && changed) Track(Task.Run(() => QueueMailbox(parent)));
             return PublicAssignment(result);
         }
         catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or KeyNotFoundException)
