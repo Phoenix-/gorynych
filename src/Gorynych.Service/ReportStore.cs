@@ -73,6 +73,9 @@ internal sealed partial class ReportStore
     readonly int bodyLimit, recordLimit, pinnedLimit;
     readonly long totalLimit;
     readonly Lock gate = new();
+    string? cachedManifestText;
+    JsonArray? cachedEntries;
+    internal int ManifestParseCount { get; private set; }
     internal Func<DateTimeOffset> Now { get; set; } = static () => DateTimeOffset.UtcNow;
     internal Action<string, string> WriteBodyStage { get; set; } = static (path, text) => File.WriteAllText(path, text, Utf8);
     internal Action<string, string> WriteManifest { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
@@ -193,8 +196,11 @@ internal sealed partial class ReportStore
         (long?)value["ledgerAbsentReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["ledgerAbsentReleasedRevision"] is not null ? "ledger_not_retained" : null);
     JsonArray Load()
     {
-        if (!File.Exists(manifest)) return [];
-        var root = JsonNode.Parse(File.ReadAllText(manifest))?.AsObject() ?? throw new InvalidDataException("Invalid reports manifest");
+        if (!File.Exists(manifest)) { cachedManifestText = null; cachedEntries = null; return []; }
+        var text = File.ReadAllText(manifest);
+        if (cachedEntries is not null && text == cachedManifestText) return cachedEntries.DeepClone().AsArray();
+        ManifestParseCount++;
+        var root = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidDataException("Invalid reports manifest");
         if ((int?)root["version"] != 1) throw new InvalidDataException("Unsupported reports manifest");
         if ((int?)root["bodyLimit"] != bodyLimit || (long?)root["totalLimit"] != totalLimit ||
             (int?)root["recordLimit"] != recordLimit || (int?)root["pinnedLimit"] != pinnedLimit)
@@ -208,6 +214,7 @@ internal sealed partial class ReportStore
                 ((bool?)item["producerAck"] != true && !activeSlots.Add(slot.Value)))
                 throw new InvalidDataException("Invalid or duplicate active producer lease slot");
         }
+        cachedManifestText = text; cachedEntries = entries.DeepClone().AsArray();
         return entries;
     }
     void Save(JsonArray entries)
@@ -217,7 +224,11 @@ internal sealed partial class ReportStore
         var maxManifest = RootOverhead + entries.OfType<JsonObject>().Sum(EntryBudget);
         if (Utf8.GetByteCount(json) > maxManifest) throw new InvalidOperationException("Report metadata exceeds its reserved bound");
         if (Used(entries) > totalLimit) throw new InvalidOperationException("Report storage has insufficient publication space");
-        WriteManifest(manifest, json);
+        try { WriteManifest(manifest, json); }
+        catch { cachedManifestText = null; cachedEntries = null; throw; }
+        // Reparse the serialized representation: constructed JsonValue numbers do not have
+        // the same conversions as values read from disk.
+        cachedManifestText = null; cachedEntries = null;
     }
     static JsonObject Find(JsonArray entries, string id) => entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id)
         ?? throw new KeyNotFoundException("Report not found or expired");

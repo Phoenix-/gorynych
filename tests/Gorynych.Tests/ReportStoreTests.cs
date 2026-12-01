@@ -15,6 +15,27 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
+    public void ManifestCacheTracksOtherWritersAndFailedPublication()
+    {
+        var dir = TestDirs.New();
+        var first = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        var second = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        var one = second.Reserve(Identity("first")).ReportId;
+        Assert.AreEqual(one, first.GetReport(one).ReportId);
+        Assert.AreEqual(1, first.ManifestParseCount);
+        first.Inventory(); first.Inventory();
+        Assert.AreEqual(1, first.ManifestParseCount, "unchanged text is not parsed again");
+        var two = second.Reserve(Identity("second")).ReportId;
+        Assert.AreEqual(two, first.GetReport(two).ReportId);
+        Assert.AreEqual(2, first.ManifestParseCount, "another store's write invalidates the cache");
+        var write = first.WriteManifest;
+        first.WriteManifest = (_, _) => throw new IOException("injected failure");
+        Assert.ThrowsExactly<IOException>(() => first.RecordProducerEvidence(one, "host", "ended", null, null));
+        first.WriteManifest = write;
+        Assert.AreEqual("reserved", first.GetReport(one).Status, "failed mutations do not leak through the cache");
+        Assert.AreEqual(3, first.ManifestParseCount);
+    }
+    [TestMethod]
     public void SenderOnlyPeerCaptureHasExactIndependentAclAndAdmissionSequence()
     {
         var directory = TestDirs.New(); var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
