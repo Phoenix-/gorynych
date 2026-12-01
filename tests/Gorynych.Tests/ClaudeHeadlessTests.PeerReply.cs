@@ -33,7 +33,7 @@ public sealed partial class ClaudeHeadlessTests
 
     static int SafePeerInputCount(string path)
     {
-        try { return File.ReadAllLines(path).Length; }
+        try { return TestDirs.FakeInputLines(path).Length; }
         catch (IOException) { return -1; }
         catch (UnauthorizedAccessException) { return -1; }
     }
@@ -105,7 +105,7 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.IsTrue(report.PeerMailboxAck); Assert.IsTrue(reports.Read(report.ReportId, sender).HasText);
             }
             await LinkHarness.Until(() => File.Exists(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")), "fake receiver input").WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length);
+            Assert.AreEqual(1, TestDirs.FakeInputLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length);
             if (enabled)
             {
                 var senderInputs = Path.Combine(FakeRoot, sender + ".inputs.jsonl");
@@ -192,7 +192,7 @@ public sealed partial class ClaudeHeadlessTests
                 var config = JsonNode.Parse(File.ReadAllText(configPath));
                 Assert.AreEqual("customer-owned-command", (string?)config?["mcpServers"]?["gorynych"]?["command"]);
             }
-            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length);
+            Assert.AreEqual(1, TestDirs.FakeInputLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length);
             Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, sender + ".inputs.jsonl")));
         }
         finally
@@ -350,7 +350,7 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.IsTrue(reopened.ReportStorage.GetReport(saved.ReportId).PeerMailboxAck);
                 Assert.AreEqual(0, reopened.ReplyMailbox.PeerSettlementPins().Count);
                 Assert.AreEqual(0, reopened.ReplyMailbox.Read(sender, 0, 50, false).Count(e => (string?)e["replyTo"] == sourceId));
-                Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "no native resend");
+                Assert.AreEqual(1, TestDirs.FakeInputLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "no native resend");
                 Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, sender + ".inputs.jsonl"))); Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, parent + ".inputs.jsonl")));
             }
             finally { await launcher.CloseNativeGracefully(); nativeClosed = true; reopenedStop.Cancel(); try { await reopenedListener; } catch (OperationCanceledException) { } }
@@ -440,7 +440,7 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.IsTrue(reopened.ReportStorage.GetReport(saved!.ReportId).PeerMailboxAck);
                 Assert.AreEqual(0, reopened.ReplyMailbox.PeerSettlementPins().Count);
                 Assert.AreEqual(0, reopened.ReplyMailbox.Read(sender, 0, 50, false).Count(e => (string?)e["replyTo"] == sourceId));
-                Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "no native resend");
+                Assert.AreEqual(1, TestDirs.FakeInputLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "no native resend");
                 Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, sender + ".inputs.jsonl"))); Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, parent + ".inputs.jsonl")));
             }
             finally { if (!nativeClosed) { await launcher.CloseNativeGracefully(); nativeClosed = true; } reopenedStop.Cancel(); try { await reopenedListener; } catch (OperationCanceledException) { } }
@@ -526,8 +526,8 @@ public sealed partial class ClaudeHeadlessTests
                 await LinkHarness.Until(() => reopened.ReportStorage.GetReport(reportId).PeerMailboxAck &&
                     reopened.ReplyMailbox.PeerSettlementPins().Count == 0, "retained mailbox ACK after reopen").WaitAsync(TimeSpan.FromSeconds(30));
                 Assert.AreEqual(1, reopened.ReplyMailbox.Read(sender, 0, 50, false).Count(e => (string?)e["replyTo"] == sourceId));
-                Assert.AreEqual(1, File.ReadAllLines(senderInput).Length, "recovery does not resend sender input");
-                Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "recovery does not repeat native work");
+                Assert.AreEqual(1, TestDirs.FakeInputLines(senderInput).Length, "recovery does not resend sender input");
+                Assert.AreEqual(1, TestDirs.FakeInputLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "recovery does not repeat native work");
                 Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, parent + ".inputs.jsonl")));
             }
             catch (Exception e) { reopenedFailure = e; throw; }
@@ -621,7 +621,7 @@ public sealed partial class ClaudeHeadlessTests
             {
                 await injected.Task.WaitAsync(TimeSpan.FromSeconds(30));
                 var inputBeforeRetry = Path.Combine(FakeRoot, sender + ".inputs.jsonl");
-                await LinkHarness.Until(() => File.Exists(inputBeforeRetry) && File.ReadAllLines(inputBeforeRetry).Length == 1,
+                await LinkHarness.Until(() => File.Exists(inputBeforeRetry) && TestDirs.FakeInputLines(inputBeforeRetry).Length == 1,
                     "durable outbound delivered despite failed report disposition").WaitAsync(TimeSpan.FromSeconds(30));
                 service.QueueReportDeliveries();
             }
@@ -648,8 +648,8 @@ public sealed partial class ClaudeHeadlessTests
                 service.Feed(sender).TurnGate.CurrentCount == 1 && service.ReplyMailbox.ReadManagedQueue(sender, 8).Count == 0 &&
                 service.ReplyMailbox.ReadManagedQueue(receiver, 8).Count == 0, "sender turn delivered").WaitAsync(TimeSpan.FromSeconds(30));
             Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, parent + ".inputs.jsonl")), "distinct parent is not woken");
-            Assert.AreEqual(1, File.ReadAllLines(senderInput).Length, "exactly one sender input, no loop");
-            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "one deliberate receiver input");
+            Assert.AreEqual(1, TestDirs.FakeInputLines(senderInput).Length, "exactly one sender input, no loop");
+            Assert.AreEqual(1, TestDirs.FakeInputLines(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")).Length, "one deliberate receiver input");
             var source = service.ReplyMailbox.Read(receiver, 0, 50, false).Single(e => (string?)e["id"] == sourceId);
             Assert.IsNull(source["peerTurn"]?["settlementPin"]);
             Assert.AreEqual(saved.ReportId, (string?)source["peerTurn"]?["retentionAck"]);

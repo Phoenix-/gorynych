@@ -51,21 +51,12 @@ public sealed partial class ClaudeHeadlessTests
 
     static string NewReportId() => Guid.NewGuid().ToString("N");
     static JsonNode Receipt(JsonNode? response) => response!["_meta"]![GorynychProtocol.MetaReportNote]!;
-    // The fake process may append at the same time; never deny its writer access.
-    static string[] FakeInputLines(string path)
-    {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(stream);
-        var text = reader.ReadToEnd();
-        var lastNewline = text.LastIndexOf('\n');
-        return lastNewline < 0 ? [] : text[..lastNewline].Split('\n', StringSplitOptions.RemoveEmptyEntries);
-    }
     static int InputCount(string session, string uuid)
     {
         try
         {
             var path = Path.Combine(FakeRoot, session + ".inputs.jsonl");
-            return File.Exists(path) ? FakeInputLines(path).Count(l => (string?)JsonNode.Parse(l)?["uuid"] == uuid) : 0;
+            return File.Exists(path) ? TestDirs.FakeInputLines(path).Count(l => (string?)JsonNode.Parse(l)?["uuid"] == uuid) : 0;
         }
         catch (IOException) { return -1; }
     }
@@ -522,7 +513,7 @@ public sealed partial class ClaudeHeadlessTests
             store.StartDelivery(report, claim.AttemptId);
             var request = new JsonObject { ["sessionId"] = parent, ["text"] = text,
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = report, ["attemptId"] = claim.AttemptId } } };
-            var inputFile = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var beforeRefusal = File.ReadAllLines(inputFile).Length;
+            var inputFile = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var beforeRefusal = TestDirs.FakeInputLines(inputFile).Length;
             var wrong = request.DeepClone().AsObject(); wrong["text"] = "different contents";
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, wrong));
             store.WriteManifest = (path, json) =>
@@ -536,7 +527,7 @@ public sealed partial class ClaudeHeadlessTests
                 Assert.ThrowsExactly<InvalidOperationException>(() => store.ReadNoteReceipt(report, parent, route.HostId!, route.Generation!.Key, claim.AttemptId));
             }
             finally { store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json); }
-            Assert.AreEqual(beforeRefusal, File.ReadAllLines(inputFile).Length, "new invalid/failed claim caused no native input");
+            Assert.AreEqual(beforeRefusal, TestDirs.FakeInputLines(inputFile).Length, "new invalid/failed claim caused no native input");
             var response = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request));
             var uuid = (string)response["nativeMessageId"]!;
             await LinkHarness.Until(() => (bool?)store.ReadNoteReceipt(report, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["taken"] == true,
@@ -720,14 +711,14 @@ public sealed partial class ClaudeHeadlessTests
             await LinkHarness.Until(() => (bool?)store.ReadNoteReceipt(first.Id, parent, route.HostId!, route.Generation!.Key, first.Claim.AttemptId)?["taken"] == true,
                 "first tracked echo").WaitAsync(TimeSpan.FromSeconds(15));
             await LinkHarness.Until(() => InputCount(parent, uuid) == 1, "first input observed").WaitAsync(TimeSpan.FromSeconds(15));
-            var inputFile = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = File.ReadAllLines(inputFile).Length;
+            var inputFile = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(inputFile).Length;
             var second = Prepare("pin-second", "another report");
             var refusal = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, second.Request.DeepClone()));
             Assert.AreEqual("receipt_capacity", (string?)refusal["noInputProof"]);
             Assert.AreEqual("receipt_capacity", store.ReadNoteNoInput(second.Id, parent, route.HostId!, route.Generation!.Key, second.Claim.AttemptId));
             var duplicate = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, second.Request.DeepClone()));
             Assert.AreEqual("receipt_capacity", (string?)duplicate["noInputProof"]);
-            Assert.AreEqual(before, File.ReadAllLines(inputFile).Length, "capacity refusal wrote no second input");
+            Assert.AreEqual(before, TestDirs.FakeInputLines(inputFile).Length, "capacity refusal wrote no second input");
             File.WriteAllText(Path.Combine(dir, "release-report-result"), "");
             await LinkHarness.Until(() => (string?)store.ReadNoteReceipt(first.Id, parent, route.HostId!, route.Generation!.Key,
                 first.Claim.AttemptId)?["cycleResult"] == "ended", "first tracked result").WaitAsync(TimeSpan.FromSeconds(15));
@@ -867,8 +858,8 @@ public sealed partial class ClaudeHeadlessTests
         var entry = manifest["entries"]!.AsArray().Single(x => (string?)x?["id"] == id)!;
         Assert.AreEqual("native_not_running", (string?)entry["delivery"]?["previousNoteProof"]?["reason"]);
         var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl");
-        await LinkHarness.Until(() => File.Exists(input) && File.ReadAllLines(input).Length == 1, "one native queued input").WaitAsync(TimeSpan.FromSeconds(15));
-        StringAssert.Contains(File.ReadAllText(input), id);
+        await LinkHarness.Until(() => File.Exists(input) && TestDirs.FakeInputLines(input).Length == 1, "one native queued input").WaitAsync(TimeSpan.FromSeconds(15));
+        StringAssert.Contains(string.Join("\n", TestDirs.FakeInputLines(input)), id);
     }
 
 
@@ -1001,7 +992,7 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var adapter = new ClaudeAdapter(Options(dir, liveNotes: true, fetchCatalog: false));
         var hosts = new InProcessHosts(_ => adapter); await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service); var parent = await NewAsync(client, dir); await PromptAsync(client, parent, "warmup");
-        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = File.ReadAllLines(input).Length;
+        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(input).Length;
         var store = service.ReportStorage;
         var id = store.Reserve(new ReportIdentity("live-fault-" + boundary, "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("fault result"); capture.Seal("ended"); store.Commit(id, capture); }
@@ -1017,7 +1008,7 @@ public sealed partial class ClaudeHeadlessTests
             service.QueueReportDeliveries(parent);
             await LinkHarness.Until(() => store.GetReport(id).Status == "pending" && store.GetReport(id).DispositionReason is not null,
                 "unstarted live fault visible").WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.AreEqual(before, File.ReadAllLines(input).Length, "persistence fault preceded native note input");
+            Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length, "persistence fault preceded native note input");
         }
         finally { store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json); }
     }
@@ -1129,7 +1120,7 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var adapter = new ClaudeAdapter(Options(dir, liveNotes: true, fetchCatalog: false));
         var hosts = new InProcessHosts(_ => adapter); await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service); var parent = await NewAsync(client, dir); await PromptAsync(client, parent, "warmup");
-        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = File.ReadAllLines(input).Length;
+        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(input).Length;
         var store = service.ReportStorage; var id = store.Reserve(new ReportIdentity("live-mode", "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("mode result"); capture.Seal("ended"); store.Commit(id, capture); }
         store.AcknowledgeProducer(id); var feed = service.Feed(parent); await feed.ForwardGate.WaitAsync().WaitAsync(TimeSpan.FromSeconds(15)); var held = true;
@@ -1143,7 +1134,7 @@ public sealed partial class ClaudeHeadlessTests
             feed.ForwardGate.Release(); held = false;
             await LinkHarness.Until(() => store.GetReport(id).Status == "pending" && store.GetReport(id).DispositionReason?.Contains("read-only") == true,
                 "read-only refusal after wait").WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.AreEqual(before, File.ReadAllLines(input).Length, "no native input after mode changed");
+            Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length, "no native input after mode changed");
             feed.SetReadOnly(null); service.QueueReportDeliveries(parent);
             await LinkHarness.Until(() => store.GetReport(id).Status == "completed", "delivery after writability returns").WaitAsync(TimeSpan.FromSeconds(15));
         }
@@ -1158,17 +1149,17 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var adapter = new ClaudeAdapter(Options(dir, liveNotes: true, fetchCatalog: false));
         var hosts = new InProcessHosts(_ => adapter); await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service); var parent = await NewAsync(client, dir); await PromptAsync(client, parent, "warmup");
-        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = File.ReadAllLines(input).Length;
+        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(input).Length;
         service.Store.Update(parent, "claude", record => record.Archived = true);
         var store = service.ReportStorage; var id = store.Reserve(new ReportIdentity("live-archive", "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("archive result"); capture.Seal("ended"); store.Commit(id, capture); }
         store.AcknowledgeProducer(id); service.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => store.GetReport(id).DispositionReason?.Contains("archived") == true, "archive blocks delivery").WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.AreEqual(before, File.ReadAllLines(input).Length);
+        Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length);
         service.Store.Update(parent, "claude", record => record.Archived = false); service.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => store.GetReport(id).Status == "completed", "restored recipient receives report").WaitAsync(TimeSpan.FromSeconds(15));
         Assert.AreEqual("note", store.GetReport(id).Delivery?.Route);
-        Assert.AreEqual(before + 1, File.ReadAllLines(input).Length);
+        Assert.AreEqual(before + 1, TestDirs.FakeInputLines(input).Length);
     }
 
     [TestMethod]
@@ -1178,14 +1169,14 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var adapter = new ClaudeAdapter(Options(dir, liveNotes: true, fetchCatalog: false));
         var hosts = new InProcessHosts(_ => adapter); await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service); var parent = await NewAsync(client, dir); await PromptAsync(client, parent, "warmup");
-        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = File.ReadAllLines(input).Length;
+        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(input).Length;
         service.Store.Update(parent, "claude", record => record.Deleted = true);
         var store = service.ReportStorage; var id = store.Reserve(new ReportIdentity("live-deleted", "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("retained child result"); capture.Seal("ended"); store.Commit(id, capture); }
         store.AcknowledgeProducer(id); service.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => store.GetReport(id).Status == "failed", "deleted parent failed").WaitAsync(TimeSpan.FromSeconds(15));
         StringAssert.Contains(store.GetReport(id).DispositionReason, "deleted");
-        Assert.AreEqual(before, File.ReadAllLines(input).Length); Assert.AreEqual("retained child result", store.Read(id, "child").Text);
+        Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length); Assert.AreEqual("retained child result", store.Read(id, "child").Text);
     }
 
 
@@ -1198,7 +1189,7 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var adapter = new ClaudeAdapter(Options(dir, liveNotes: true, fetchCatalog: false));
         var hosts = new InProcessHosts(_ => adapter); await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service); var parent = await NewAsync(client, dir); await PromptAsync(client, parent, "warmup");
-        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = File.ReadAllLines(input).Length;
+        var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(input).Length;
         var store = service.ReportStorage; var id = store.Reserve(new ReportIdentity("after-wait-" + deleted, "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("result"); capture.Seal("ended"); store.Commit(id, capture); }
         store.AcknowledgeProducer(id); var feed = service.Feed(parent); await feed.ForwardGate.WaitAsync().WaitAsync(TimeSpan.FromSeconds(15)); var held = true;
@@ -1213,7 +1204,7 @@ public sealed partial class ClaudeHeadlessTests
             await LinkHarness.Until(() => deleted ? store.GetReport(id).Status == "failed" :
                 store.GetReport(id).Status == "pending" && store.GetReport(id).DispositionReason?.Contains("archived") == true,
                 "changed recipient state handled").WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.AreEqual(before, File.ReadAllLines(input).Length, "changed recipient state prevented native input");
+            Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length, "changed recipient state prevented native input");
         }
         finally { if (held) feed.ForwardGate.Release(); }
     }

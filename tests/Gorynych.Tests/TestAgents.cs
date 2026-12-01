@@ -235,6 +235,16 @@ sealed class TestClient : IAsyncDisposable
 
 static class TestDirs
 {
+    // The fake process may append at the same time; never deny its writer access.
+    public static string[] FakeInputLines(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        var text = reader.ReadToEnd();
+        var lastNewline = text.LastIndexOf('\n');
+        return lastNewline < 0 ? [] : text[..lastNewline].Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
+
     public static string New()
     {
         var dir = Path.Combine(Path.GetTempPath(), "gorynych-tests", Guid.NewGuid().ToString("N"));
