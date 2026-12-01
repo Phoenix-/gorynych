@@ -66,6 +66,7 @@ public sealed class AdapterHostOptions
     internal Action? BeforeProducerEvidence { get; init; }
     internal Func<Task>? GuardedWriterTakenForTests { get; init; }
     internal Action? OrderedWriteWaitingForTests { get; init; }
+    internal Func<Task>? OrphanBeforeDecisionForTests { get; init; }
     internal Action? TerminalDeferredForTests { get; init; }
     internal bool PeerTerminal { get; init; }
     // Isolated protocol tests only. Production remains disabled until conductor integration.
@@ -141,6 +142,7 @@ public sealed class AdapterHost
     long aloneSince = Stopwatch.GetTimestamp();
     long lastOrphanActivity = Stopwatch.GetTimestamp();
     bool reconnecting;
+    bool orphanExitCommitted;
 
     public AdapterHost(AgentInstance agent, Func<CancellationToken, Task<(Stream Input, Stream Output)>> connect, AdapterHostOptions options)
     {
@@ -1017,9 +1019,20 @@ public sealed class AdapterHost
         }
         if (alone < (busy ? options.OrphanBusy : options.OrphanIdle)) return false;
         if (!busy && quiet < options.OrphanQuietPeriod) return false;
+        if (options.OrphanBeforeDecisionForTests is { } beforeDecision) await beforeDecision();
         List<string> running;
-        lock (state) running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>()
-            .Concat(activities.Where(pair => (bool?)pair.Value["agentTurn"] == true).Select(pair => pair.Key)).Distinct().ToList();
+        lock (state)
+        {
+            if (orphanExitCommitted) return true;
+            busy = forwarded.Values.Any(f => f.Method == AcpMethods.Agent.SessionPrompt) || asked.Count > 0 || activities.Values.Any(ActivityRunning);
+            if (busy) lastOrphanActivity = Stopwatch.GetTimestamp();
+            alone = Stopwatch.GetElapsedTime(aloneSince);
+            quiet = Stopwatch.GetElapsedTime(lastOrphanActivity);
+            if (alone < (busy ? options.OrphanBusy : options.OrphanIdle) || !busy && quiet < options.OrphanQuietPeriod) return false;
+            running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>()
+                .Concat(activities.Where(pair => (bool?)pair.Value["agentTurn"] == true).Select(pair => pair.Key)).Distinct().ToList();
+            orphanExitCommitted = true;
+        }
         Log($"no conductor for {alone.TotalSeconds:0} s; cancelling {running.Count} turns and exiting");
         foreach (var sessionId in running)
         {

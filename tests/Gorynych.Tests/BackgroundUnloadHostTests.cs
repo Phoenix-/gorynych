@@ -11,6 +11,51 @@ public sealed class BackgroundUnloadHostTests
 {
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task NativeTurnBeginningDuringIdleOrphanDecisionGetsBusyGrace()
+    {
+        var data = TestDirs.New(); var agent = new TurnAgent("turns") { Closes = true };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hosts = new InProcessHosts(_ => agent)
+        {
+            OrphanIdle = TimeSpan.FromMilliseconds(200), OrphanBusy = TimeSpan.FromSeconds(20),
+            OrphanBeforeDecisionForTests = async () => { entered.TrySetResult(); await release.Task; },
+        };
+        var service = hosts.Conductor(data, agent); hosts.Service = service;
+        string id;
+        await using (var client = await TestClient.ConnectAsync(service))
+        {
+            id = await HostTests.NewSession(client);
+            await HostTests.Prompt(client, id, "initial turn");
+        }
+        var host = hosts["turns"];
+        async Task Mark(string mark) => await agent.AgentOf(id).Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+            new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update",
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = mark } } });
+        try
+        {
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Mark("started");
+            await LinkHarness.Until(() => (bool?)host.Host.Report()["sessionActivities"]?[id]?["agentTurn"] == true, "native turn in host");
+            release.TrySetResult();
+            await Task.Delay(500);
+            Assert.IsFalse(host.Run.IsCompleted, "new native work gets the busy timeout");
+            Assert.AreEqual(0, agent.Cancels, "the idle decision must not cancel the new turn");
+            await Mark("ended");
+            Assert.AreEqual(2, await host.Run.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (!host.Run.IsCompleted) await Mark("ended");
+            await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task OrphanWaitsForQuietAfterBackgroundEnds()
     {
         var data = TestDirs.New();
