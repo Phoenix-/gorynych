@@ -3,6 +3,7 @@ using Gorynych.Acp.Hosting;
 using Gorynych.Adapters.Claude;
 using Gorynych.Adapters.Codex;
 using Gorynych.Adapters.Dsh;
+using Gorynych.Adapters.Omp;
 using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
@@ -250,6 +251,7 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
     new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
+    new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = line.Value("--omp-executable"), Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
     {
         DataDirectory = Path.Combine(dataDirectory, "dsh"),
@@ -269,6 +271,7 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
         "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel", "--peer-turn-replies"]),
         "codex" => ([], ["--peer-turn-replies"]),
         "dsh" => ([], ["--no-peers"]),
+        "omp" => (["--omp-executable"], ["--no-peers"]),
         _ => ([], []),
     };
     if ((adapter is "claude" or "codex") && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
