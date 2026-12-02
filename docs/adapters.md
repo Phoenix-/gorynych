@@ -1118,7 +1118,9 @@ The default path did run `list_agents` without an approval in the live smoke; th
 override the person's deny rules.
 
 omp's native `_session/steering` is passed on. A bare `promptRequired` gains
-`reason: noRunningTurn`; a `failed` outcome becomes the contract's refusal error.
+`reason: noRunningTurn`; a `failed` outcome becomes the contract's refusal error. While a
+request from that session to the client is outstanding, steering is refused with
+`turnNotSteerable`, so it cannot cancel a pending permission or elicitation.
 New sessions are durable immediately, and `session/resume` replays nothing; `session/load`
 replays the whole history. No ACP delete exists, so Gorynych uses a tombstone. ACP mode disables
 omp's own generated titles. A complete unpaged list is supplemented with the router's open

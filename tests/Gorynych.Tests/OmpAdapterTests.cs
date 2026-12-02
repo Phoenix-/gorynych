@@ -21,15 +21,19 @@ sealed class FakeOmp(FakeOmpStore store, bool full)
     public string SteeringOutcome { get; set; } = "injected";
     public bool OmitOpenFromList { get; set; }
     public bool Paginate { get; set; }
+    Stream? agentOutput;
+    public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public async Task EndOutputAsync() => await agentOutput!.DisposeAsync();
 
     public Task<AgentInstance> LaunchAsync()
     {
         var link = new DuplexLink();
+        agentOutput = link.AgentEnd.Output;
         Rpc = new JsonRpcConnection(link.AgentEnd.Input, link.AgentEnd.Output, "fake-omp");
         Rpc.RequestHandler = HandleAsync;
         Rpc.Start();
         return Task.FromResult(new AgentInstance(link.ClientEnd.Input, link.ClientEnd.Output, Rpc.Completion,
-            async () => await Rpc.DisposeAsync()));
+            async () => { Stopped.TrySetResult(); await Rpc.DisposeAsync(); }));
     }
 
     Task<JsonNode?> HandleAsync(JsonRpcRequest request, CancellationToken ct)
@@ -82,13 +86,14 @@ public sealed class OmpAdapterTests
         public readonly FakeOmpStore Store = new();
         public readonly List<FakeOmp> Agents = [];
         public readonly string Data = TestDirs.New();
+        public Func<Task>? BeforeResumeRegistration;
         public AgentInstance Instance = null!;
         public JsonRpcConnection Rpc = null!;
         public async Task StartAsync()
         {
             var adapter = new OmpAdapter(new OmpAdapterOptions
             {
-                DataDirectory = Data, Instructions = "Peer instructions.",
+                DataDirectory = Data, Instructions = "Peer instructions.", BeforeResumeRegistration = BeforeResumeRegistration,
                 Launch = async (full, path, ct) =>
                 {
                     Assert.AreEqual(Path.Combine(Data, "gorynych.yml"), path);
@@ -187,5 +192,72 @@ public sealed class OmpAdapterTests
         var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(Steer);
         Assert.AreEqual(JsonRpcException.InvalidRequest, error.Code);
         Assert.AreEqual("turnNotSteerable", (string?)error.ErrorData?["gorynych/steerRefused"]);
+    }
+    [TestMethod]
+    public void ModeStore_RefreshesAndMergesAcrossHosts()
+    {
+        var path = Path.Combine(TestDirs.New(), "modes.json");
+        var a = new OmpModeStore(path, null); var b = new OmpModeStore(path, null);
+        a.Set("session", OmpModes.FullAccess);
+        Assert.AreEqual(OmpModes.FullAccess, b.Get("session"));
+        a.Set("session", OmpModes.ReadOnly);
+        b.Set("other", OmpModes.FullAccess); // b still has the stale snapshot
+        Assert.AreEqual(OmpModes.ReadOnly, b.Get("session"));
+        Assert.AreEqual(OmpModes.ReadOnly, a.Get("session"));
+        Assert.AreEqual(OmpModes.FullAccess, a.Get("other"));
+    }
+
+    [TestMethod]
+    public async Task MainOutputEnding_StopsTheUnderlyingAgent()
+    {
+        await using var h = new Harness(); await h.StartAsync();
+        var main = h.Agents[0];
+        await main.EndOutputAsync();
+        await main.Stopped.Task.WaitAsync(Bound);
+    }
+
+    [TestMethod]
+    public async Task ResumeAnswerThenEof_DoesNotRegisterTheDeadLane()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int count = 0;
+        await using var h = new Harness { BeforeResumeRegistration = async () =>
+        {
+            if (Interlocked.Increment(ref count) == 1) { entered.TrySetResult(); await release.Task; }
+        } };
+        await h.StartAsync(); var id = await h.New(h.Data);
+        var switching = h.Mode(id, "full-access");
+        await entered.Task.WaitAsync(Bound);
+        var full = h.Agents[1]; await full.EndOutputAsync(); await full.Stopped.Task.WaitAsync(Bound);
+        release.TrySetResult();
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => switching);
+        await h.Call(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = id, ["prompt"] = new JsonArray() });
+        Assert.IsTrue(h.Agents[0].Calls.Contains((AcpMethods.Agent.SessionPrompt, id)));
+        Assert.IsFalse(full.Calls.Contains((AcpMethods.Agent.SessionPrompt, id)));
+    }
+
+    [TestMethod]
+    public async Task Steering_RefusedWhileSessionRequestIsPending_ThenAllowed()
+    {
+        await using var h = new Harness(); await h.StartAsync();
+        var id = await h.New(h.Data); var other = await h.New(h.Data);
+        foreach (var method in new[] { AcpMethods.Client.SessionRequestPermission, AcpMethods.Client.ElicitationCreate })
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            h.Rpc.RequestHandler = async (request, ct) => { entered.TrySetResult(); await release.Task; return new JsonObject(); };
+            var dialog = h.Agents[0].Rpc.SendRequestAsync(method, new JsonObject { ["sessionId"] = id });
+            await entered.Task.WaitAsync(Bound);
+            Task<JsonNode?> Steer(string session) => h.Call(GorynychProtocol.MethodSteering, new JsonObject { ["sessionId"] = session, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "hello" }) });
+            var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Steer(id));
+            Assert.AreEqual(JsonRpcException.InvalidRequest, refused.Code);
+            Assert.AreEqual("turnNotSteerable", (string?)refused.ErrorData?[GorynychProtocol.MetaSteerRefused]);
+            Assert.IsFalse(h.Agents[0].Calls.Contains((GorynychProtocol.MethodSteering, id)));
+            Assert.AreEqual("injected", (string?)(await Steer(other))!["outcome"]);
+            release.TrySetResult(); await dialog.WaitAsync(Bound);
+            Assert.AreEqual("injected", (string?)(await Steer(id))!["outcome"]);
+            lock (h.Store) h.Agents[0].Calls.RemoveAll(x => x == (GorynychProtocol.MethodSteering, id));
+        }
     }
 }

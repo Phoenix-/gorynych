@@ -11,6 +11,7 @@ public sealed class OmpAdapterOptions
     public string? Instructions { get; init; }
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Action<string>? Log { get; init; }
+    internal Func<Task>? BeforeResumeRegistration { get; init; }
     public Func<bool, string, CancellationToken, Task<AgentInstance>>? Launch { get; init; }
 }
 

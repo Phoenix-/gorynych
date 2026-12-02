@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using static Gorynych.Adapters.Omp.OmpLines;
 
@@ -78,7 +79,7 @@ internal sealed class OmpRouter
     readonly HashSet<OmpLane> all = [];
     readonly Dictionary<string, Pending> pending = [];
     /// <summary>omp's requests to the service, by the router's ID.</summary>
-    readonly Dictionary<string, (OmpLane Lane, JsonNode Id)> laneRequests = [];
+    readonly Dictionary<string, (OmpLane Lane, JsonNode Id, string? Session)> laneRequests = [];
     readonly Dictionary<(OmpLane Lane, string Id), string> routerIds = [];
     readonly Dictionary<string, (OmpLane Lane, TaskCompletionSource<JsonObject> Answer)> own = [];
     readonly Dictionary<string, Live> live = [];
@@ -240,7 +241,12 @@ internal sealed class OmpRouter
         {
             // A process that stopped under the message counts too: the service must not wait for an answer.
             options.Log?.Invoke($"omp {sessionId}: {method} failed in the adapter: {e.Message}");
-            if (id is not null) await TryToServiceAsync(Error(id, e is JsonRpcException j ? j.Code : JsonRpcException.InternalError, e.Message));
+            if (id is not null)
+            {
+                var error = Error(id, e is JsonRpcException j ? j.Code : JsonRpcException.InternalError, e.Message);
+                if (e is JsonRpcException { ErrorData: { } data }) error["error"]!["data"] = data.DeepClone();
+                await TryToServiceAsync(error);
+            }
         }
     }
 
@@ -312,7 +318,10 @@ internal sealed class OmpRouter
         }
         try
         {
-            await ToLaneAsync(lane, message);
+            if (track is { Method: GorynychProtocol.MethodSteering, SessionId: { } session })
+                await ToLaneSteeringAsync(lane, message, session);
+            else
+                await ToLaneAsync(lane, message);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -432,16 +441,24 @@ internal sealed class OmpRouter
     /// <summary>The service's answer to one of omp's requests goes back to its process, with omp's ID.</summary>
     async Task AnswerToLaneAsync(JsonObject message, JsonNode id)
     {
-        (OmpLane Lane, JsonNode Id) request;
+        (OmpLane Lane, JsonNode Id, string? Session) request;
         lock (gate)
         {
             var key = Str(id) ?? Key(id);
-            if (!laneRequests.Remove(key, out request)) return; // withdrawn, or not omp's
-            routerIds.Remove((request.Lane, Key(request.Id)));
+            if (!laneRequests.TryGetValue(key, out request)) return; // withdrawn, or not omp's
         }
         message["id"] = request.Id.DeepClone();
         try { await ToLaneAsync(request.Lane, message); }
-        catch (Exception e) when (e is IOException or ObjectDisposedException) { } // the process is gone, and its question with it
+        catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+        finally
+        {
+            lock (gate)
+            {
+                laneRequests.Remove(Str(id) ?? Key(id));
+                var nativeKey = (request.Lane, Key(request.Id));
+                if (routerIds.GetValueOrDefault(nativeKey) == (Str(id) ?? Key(id))) routerIds.Remove(nativeKey);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- switching
@@ -560,8 +577,13 @@ internal sealed class OmpRouter
         var lane = await ReserveAsync(mode, hold);
         var answer = await RequestAsync(lane, AcpMethods.Agent.SessionResume, resume);
         if (answer["result"] is not JsonObject result) return (answer, null, Str(answer["error"]?["message"]) ?? "no reason given");
+        if (options.BeforeResumeRegistration is { } before) await before();
         var opened = Opened(lane, was.Cwd, was.McpServers, result);
-        lock (gate) live[Str(resume["sessionId"])!] = opened;
+        lock (gate)
+        {
+            if (lane.Ended) return (answer, null, "The process ended after resume.");
+            live[Str(resume["sessionId"])!] = opened;
+        }
         return (answer, opened, "");
     }
 
@@ -666,7 +688,7 @@ internal sealed class OmpRouter
             var routerId = $"omp-{Interlocked.Increment(ref next)}";
             lock (gate)
             {
-                laneRequests[routerId] = (lane, id.DeepClone());
+                laneRequests[routerId] = (lane, id.DeepClone(), Str(message["params"]?["sessionId"]));
                 routerIds[(lane, Key(id))] = routerId;
             }
             message["id"] = routerId;
@@ -842,6 +864,8 @@ internal sealed class OmpRouter
         if (lane != main) return;
         try
         {
+            try { await lane.StopAsync(); }
+            catch (Exception e) { options.Log?.Invoke($"omp: stopping the main process failed: {e.Message}"); }
             await StopAsync();
         }
         finally
@@ -852,6 +876,28 @@ internal sealed class OmpRouter
     }
 
     // ---------------------------------------------------------------- framing
+
+    async Task ToLaneSteeringAsync(OmpLane lane, JsonObject message, string session)
+    {
+        var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
+        await lane.WriteGate.WaitAsync();
+        try
+        {
+            ValueTask write;
+            lock (gate)
+            {
+                if (lane.Ended) throw new JsonRpcException(JsonRpcException.InternalError, "The Oh My Pi process stopped.");
+                if (laneRequests.Values.Any(r => r.Lane == lane && (r.Session is null || r.Session == session)))
+                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "A client decision is pending; steer after it is answered.",
+                        new JsonObject { [GorynychProtocol.MetaSteerRefused] = "turnNotSteerable" });
+                // Starting the write under the same lock orders it with registration of incoming requests.
+                write = lane.Output.WriteAsync(bytes);
+            }
+            await write;
+            await lane.Output.FlushAsync();
+        }
+        finally { lane.WriteGate.Release(); }
+    }
 
     Task ToLaneAsync(OmpLane lane, JsonObject message) => ToLaneAsync(lane, message.ToJsonString(Wire));
 
