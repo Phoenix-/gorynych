@@ -164,14 +164,14 @@ its own since its surface differs.
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
-| Oh My Pi 19.3 | adapter in progress | 🟡 C3, C4, C6, C11 | 🔴 P5, P6, P7 | 🔴 F3 | — |
+| Oh My Pi 19.3 | preview | 🟡 C3, C4, C6, C11 | 🔴 P5, P6, P7 | 🔴 F3 | — |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
 | DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
 
 **Status** (decided 2 December 2026): *supported* harnesses get new work; *frozen* ones are still
 built, tested and runnable, but get none, and may be removed once Oh My Pi has proven itself:
 it fronts the same DeepSeek models and the user's other providers through one native ACP
-adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi has an adapter and a first live smoke; incomplete adapter-level evidence is marked in the matrix.
+adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi is in *preview*: the adapter works (`--agent omp`) with a first live smoke; unchecked evidence is marked ❔ in the matrix, and P7 waits for an upstream fix (see §6).
 
 What would move each up:
 

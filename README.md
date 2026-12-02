@@ -49,7 +49,7 @@ How well each harness is supported, by tier ([criteria and details](docs/harness
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 |
 | Codex | supported | 🟢 | 🟢 | 🟢 |
 | Claude Code (TUI fallback) | fallback | 🔴 | 🔴 | 🔴 |
-| Oh My Pi | adapter in progress | 🟡 | 🔴 | 🟡 |
+| Oh My Pi | preview | 🟡 | 🔴 | 🔴 |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 | 🔴 |
 | DeepSeek Harness | frozen | 🟡 | 🔴 | 🔴 |
 
@@ -76,7 +76,7 @@ models included.
   See [messaging](docs/messaging.md).
 - **Idle unload:** a session nobody uses is unloaded from its agent after 10 minutes
   (`--unload-after`) and woken again when a client, a question or a report needs it.
-- **Zed** through the bridge, `Gorynych.Service acp --agent claude|kimi|codex|dsh`.
+- **Zed** through the bridge, `Gorynych.Service acp --agent claude|kimi|codex|dsh|omp`.
 - **Management:** `status --tree`/`--json` with owned and external processes, safe
   `stop --agent …|--all` / `start` that never cancels a turn, and `update` from a local archive or
   URL with staging, platform checks, readiness verification and rollback.
