@@ -141,7 +141,7 @@ its own since its surface differs.
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
 | P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service wake not checked |
 | P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service-delivered peer turns not checked |
-| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ ours/upstream: no proven complete native terminal barrier; turn-bound results off |
+| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
@@ -194,9 +194,35 @@ What would move each up:
    feature's own check from §2.
 3. **Update the matrix** and the summary, with the version and date, and the README table.
 
-Proposed, not built: a live probe that does steps 1–2 per installed harness and writes the
-result with the harness's version, so a new release is checked by running it and reading the
-diff.
+### Capability probe
+
+The opt-in probe records only `initialize` and `session/new` through each adapter it can
+start, including omp, Kimi and DSH, and Claude and Codex when their native executables are
+available. It sends no prompt or model turn. It starts each adapter with a temporary data
+directory and creates the session in a temporary working folder. DSH uses the adapter's own
+per-launch patch. Missing executables and unavailable native shims are reported as skipped;
+startup or ACP failures are reported without preventing the other probes from running.
+
+`session/close` is attempted for each created session. Kimi is then asked to delete it; a failed delete is reported as a failure. Codex drafts are
+not durable before a first turn; a successful close frees this unprompted thread, and a delete
+is attempted if close fails. omp and DSH have no ACP delete, so their
+probe sessions remain in their native stores. Claude's unprompted draft stays in the temporary
+adapter state. If `session/new` times out, a session may have been created without a returned
+ID and cannot be cleaned up. Nothing edits the harness configuration or credentials.
+
+In PowerShell, from the repository root:
+
+```powershell
+$env:GORYNYCH_LIVE='1'
+$env:GORYNYCH_CAPABILITY_PROBE='1'
+dotnet test tests/Gorynych.Tests/Gorynych.Tests.csproj --filter 'FullyQualifiedName~HarnessProbeTests.CaptureInstalledHarnesses' --nologo --output Detailed
+```
+
+Each successful probe writes a timestamped JSON file to `docs/harness-probes/<harness>/`
+with the harness version, UTC timestamp, complete answers and cleanup outcome. It prints a
+structural diff against the previous record for that harness, ignoring timestamp, cleanup and
+the newly generated session ID. This is capability discovery only: it does not replace the live
+turn checks in step 2 or automatically change the matrix.
 
 ### Audit of 2 December 2026
 

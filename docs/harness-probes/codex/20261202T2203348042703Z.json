@@ -1,0 +1,175 @@
+{
+  "harness": "codex",
+  "version": "codex-cli 0.173.0",
+  "recordedAtUtc": "2026-12-02T22:03:34.8042591\u002B00:00",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": false,
+        "audio": false,
+        "embeddedContext": false
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "delete": {},
+        "systemPrompt": {},
+        "resume": {},
+        "close": {}
+      },
+      "_meta": {
+        "gorynych/setTitle": true,
+        "gorynych/autoTitle": false,
+        "gorynych/draftsNotDurable": true,
+        "gorynych/localCommands": [
+          "/usage"
+        ],
+        "gorynych/unloadAfter": 120,
+        "gorynych/openElsewhere": true,
+        "gorynych/sessionsChanged": true,
+        "gorynych/replayFrom": true,
+        "gorynych/catchUp": true
+      }
+    },
+    "authMethods": [],
+    "agentInfo": {
+      "name": "codex",
+      "title": "Codex",
+      "version": "gorynych/0.173.0 (Windows 10.0.26300; x86_64) dumb (gorynych; 0)"
+    },
+    "_meta": {
+      "steering": {
+        "supported": true
+      },
+      "gorynych/codexIdleAdapter": false,
+      "gorynych/peerTerminalAdapter": false
+    }
+  },
+  "sessionNew": {
+    "sessionId": "01a238c8-ce0c-73a3-951c-df2eb2140c88",
+    "configOptions": [
+      {
+        "type": "select",
+        "currentValue": "read-only",
+        "options": [
+          {
+            "value": "read-only",
+            "name": "Read only",
+            "description": "Codex reads files and asks before anything else."
+          },
+          {
+            "value": "auto",
+            "name": "Auto",
+            "description": "Codex works in this folder and asks before going outside it."
+          },
+          {
+            "value": "auto-review",
+            "name": "Approve for me",
+            "description": "As Auto, but Codex\u0027s automatic reviewer answers its questions instead of you."
+          },
+          {
+            "value": "full-access",
+            "name": "Full access",
+            "description": "Codex runs anything without asking, outside this folder too.",
+            "_meta": {
+              "gorynych/fullAccess": true
+            }
+          }
+        ],
+        "id": "mode",
+        "name": "Permissions",
+        "category": "mode"
+      },
+      {
+        "type": "select",
+        "currentValue": "gpt-6.2-sol",
+        "options": [
+          {
+            "value": "gpt-6.2-sol",
+            "name": "GPT-6.2-Sol",
+            "description": "Fast, go-to model for coding and everyday work."
+          },
+          {
+            "value": "gpt-6.2-astra",
+            "name": "GPT-6.2-Astra",
+            "description": "Our most capable model for complex coding and professional work."
+          },
+          {
+            "value": "gpt-6.1-terra",
+            "name": "GPT-6.1 Terra",
+            "description": "Efficient model that excels at visual understanding and computer use."
+          },
+          {
+            "value": "gpt-6.1-sol",
+            "name": "GPT-6.1-Sol",
+            "description": "Previous generation model for coding and everyday work."
+          },
+          {
+            "value": "gpt-6-astra",
+            "name": "GPT-6-Astra",
+            "description": "Previous generation model for complex coding and professional work."
+          },
+          {
+            "value": "gpt-6-sol",
+            "name": "GPT-6-Sol",
+            "description": "Legacy model for coding and everyday work."
+          },
+          {
+            "value": "gpt-6-luna",
+            "name": "GPT-6-Luna",
+            "description": "Fast and affordable model for easier tasks."
+          },
+          {
+            "value": "gpt-5.6-luna",
+            "name": "GPT-5.6-Luna",
+            "description": "Legacy fast model for simpler tasks."
+          }
+        ],
+        "id": "model",
+        "name": "Model",
+        "category": "model"
+      },
+      {
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          {
+            "value": "low",
+            "name": "low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          {
+            "value": "medium",
+            "name": "medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          {
+            "value": "high",
+            "name": "high",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          {
+            "value": "xhigh",
+            "name": "xhigh",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          {
+            "value": "max",
+            "name": "max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          {
+            "value": "ultra",
+            "name": "ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          }
+        ],
+        "id": "reasoning_effort",
+        "name": "Reasoning effort",
+        "category": "thought_level"
+      }
+    ]
+  },
+  "cleanup": "delete-failed: Codex has no saved thread 01a238c8-ce0c-73a3-951c-df2eb2140c88: it never had a turn, or it was deleted."
+}

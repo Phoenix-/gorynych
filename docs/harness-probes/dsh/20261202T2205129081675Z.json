@@ -1,0 +1,116 @@
+{
+  "harness": "dsh",
+  "version": "0.2.2-rc.5",
+  "recordedAtUtc": "2026-12-02T22:05:12.9081562\u002B00:00",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentInfo": {
+      "name": "deepseek-harness-acp",
+      "version": "0.0.1"
+    },
+    "agentCapabilities": {
+      "mcpCapabilities": {
+        "http": true
+      },
+      "promptCapabilities": {
+        "image": false,
+        "audio": false,
+        "embeddedContext": false
+      },
+      "sessionCapabilities": {
+        "close": {},
+        "list": {},
+        "resume": {}
+      },
+      "_meta": {
+        "gorynych/unloadAfter": 120
+      }
+    },
+    "authMethods": []
+  },
+  "sessionNew": {
+    "sessionId": "2adc3a4a-ab0f-4111-95f3-23f10e395a51",
+    "configOptions": [
+      {
+        "type": "select",
+        "currentValue": "read-only",
+        "options": [
+          {
+            "value": "read-only",
+            "name": "Read only",
+            "description": "Each file write asks you, and the shell cannot write. This protects files from changes; it does not stop DeepSeek Harness from reading secrets or sending them over the network."
+          },
+          {
+            "value": "full-access",
+            "name": "Full access",
+            "description": "DeepSeek Harness asks nothing at all: it runs any command and writes any file, outside this folder too.",
+            "_meta": {
+              "gorynych/fullAccess": true
+            }
+          }
+        ],
+        "id": "mode",
+        "name": "Permissions",
+        "category": "mode"
+      },
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "[\u0022deepseek-official\u0022,\u0022deepseek-v4-flash\u0022]",
+        "options": [
+          {
+            "group": "deepseek-official",
+            "name": "DeepSeek",
+            "options": [
+              {
+                "value": "[\u0022deepseek-official\u0022,\u0022deepseek-v4-flash\u0022]",
+                "name": "deepseek-v4-flash"
+              },
+              {
+                "value": "[\u0022deepseek-official\u0022,\u0022deepseek-flash\u0022]",
+                "name": "DeepSeek-V4.1-Flash"
+              },
+              {
+                "value": "[\u0022deepseek-official\u0022,\u0022deepseek-v4-pro\u0022]",
+                "name": "DeepSeek-V4-Pro",
+                "description": "Stronger agentic coding, knowledge, and difficult reasoning; suited to complex or quality-critical tasks at higher cost."
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "reasoning_effort",
+        "name": "Reasoning effort",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          {
+            "value": "off",
+            "name": "Off",
+            "description": "Use for simple tasks that do not need reasoning."
+          },
+          {
+            "value": "low",
+            "name": "Low",
+            "description": "Prefer for routine or latency-sensitive tasks."
+          },
+          {
+            "value": "high",
+            "name": "High",
+            "description": "The default balance for most tasks."
+          },
+          {
+            "value": "max",
+            "name": "Max",
+            "description": "Reserve for the hardest quality-first tasks."
+          }
+        ]
+      }
+    ]
+  },
+  "cleanup": "retained-no-native-delete"
+}

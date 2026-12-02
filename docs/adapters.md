@@ -1137,8 +1137,10 @@ peers server proves that an empty reply was rejected before dispatch. Generic er
 such proof. The task tool reports nested agent progress inside its own details; those nested
 calls must not be attributed to the parent turn.
 
-P7 remains off. The ACP source tracks asynchronous prompt event handlers, but its normal
-`agent_end` path settles the prompt without explicitly draining that handler set. It also
+P7 remains blocked upstream. In 19.4.1 `src/modes/acp/acp-agent.ts`, `#trackPromptEvent`
+tracks asynchronous prompt event handlers, but the normal
+`#handlePromptEvent` `agent_end` path calls `#waitForAcpPromptIdle` and `#finishPrompt`
+without `#waitForPromptEventHandlers`. It also
 logs and swallows an event-handler failure. The source documents that an `agent_end` may
 overtake a `message_end`; it does not establish an equivalent complete, lossless terminal
 barrier for every tool edge. A terminal without a seen reply therefore cannot yet prove there

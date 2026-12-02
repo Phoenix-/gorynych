@@ -1,0 +1,210 @@
+{
+  "harness": "omp",
+  "version": "omp/19.3.0",
+  "recordedAtUtc": "2026-12-02T22:05:02.4355981\u002B00:00",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentInfo": {
+      "name": "omp",
+      "title": "omp",
+      "version": "19.3.0"
+    },
+    "authMethods": [
+      {
+        "id": "agent",
+        "name": "Use existing local credentials",
+        "description": "Authenticate via the provider keys/OAuth state already configured under ~/.omp."
+      }
+    ],
+    "agentCapabilities": {
+      "loadSession": true,
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      },
+      "promptCapabilities": {
+        "embeddedContext": true,
+        "image": true
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "fork": {},
+        "resume": {},
+        "close": {}
+      }
+    },
+    "_meta": {
+      "steering": {
+        "supported": true
+      }
+    }
+  },
+  "sessionNew": {
+    "sessionId": "01a238ca-2170-723c-b4a1-4394595efa1b",
+    "configOptions": [
+      {
+        "type": "select",
+        "currentValue": "default",
+        "options": [
+          {
+            "value": "default",
+            "name": "Ask"
+          },
+          {
+            "value": "full-access",
+            "name": "Full access",
+            "_meta": {
+              "gorynych/fullAccess": true
+            }
+          }
+        ],
+        "id": "gorynych/permissionMode",
+        "name": "Permissions",
+        "category": "mode"
+      },
+      {
+        "id": "mode",
+        "name": "Mode",
+        "type": "select",
+        "currentValue": "default",
+        "options": [
+          {
+            "value": "default",
+            "name": "Default",
+            "description": "Standard ACP headless mode"
+          },
+          {
+            "value": "plan",
+            "name": "Plan",
+            "description": "Read-only planning mode that drafts a plan to a markdown file before any code changes"
+          }
+        ]
+      },
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "lm-studio/openai/gpt-oss-20b",
+        "options": [
+          {
+            "value": "openai-codex/gpt-5.6-luna",
+            "name": "GPT-5.6 Luna",
+            "description": "openai-codex/gpt-5.6-luna"
+          },
+          {
+            "value": "openai-codex/gpt-6-astra",
+            "name": "GPT-6 Astra",
+            "description": "openai-codex/gpt-6-astra"
+          },
+          {
+            "value": "openai-codex/gpt-6-luna",
+            "name": "GPT-6 Luna",
+            "description": "openai-codex/gpt-6-luna"
+          },
+          {
+            "value": "openai-codex/gpt-6-sol",
+            "name": "GPT-6 Sol",
+            "description": "openai-codex/gpt-6-sol"
+          },
+          {
+            "value": "openai-codex/gpt-6.1-sol",
+            "name": "GPT-6.1 Sol",
+            "description": "openai-codex/gpt-6.1-sol"
+          },
+          {
+            "value": "openai-codex/gpt-6.1-terra",
+            "name": "GPT-6.1 Terra",
+            "description": "openai-codex/gpt-6.1-terra"
+          },
+          {
+            "value": "openai-codex/gpt-6.2-astra",
+            "name": "GPT-6.2 Astra",
+            "description": "openai-codex/gpt-6.2-astra"
+          },
+          {
+            "value": "openai-codex/gpt-6.2-sol",
+            "name": "GPT-6.2 Sol",
+            "description": "openai-codex/gpt-6.2-sol"
+          },
+          {
+            "value": "litellm/deepseek-v4-pro",
+            "name": "DeepSeek V4 Pro",
+            "description": "litellm/deepseek-v4-pro"
+          },
+          {
+            "value": "litellm/local-coder",
+            "name": "local-coder",
+            "description": "litellm/local-coder"
+          },
+          {
+            "value": "litellm/mimo-v2.5-pro",
+            "name": "MiMo-V2.5-Pro",
+            "description": "litellm/mimo-v2.5-pro"
+          },
+          {
+            "value": "lm-studio/openai/gpt-oss-20b",
+            "name": "gpt-oss-20b",
+            "description": "lm-studio/openai/gpt-oss-20b"
+          },
+          {
+            "value": "lm-studio/google/gemma-4-12b-qat",
+            "name": "google/gemma-4-12b-qat",
+            "description": "lm-studio/google/gemma-4-12b-qat"
+          },
+          {
+            "value": "lm-studio/text-embedding-nomic-embed-text-v1.5",
+            "name": "text-embedding-nomic-embed-text-v1.5",
+            "description": "lm-studio/text-embedding-nomic-embed-text-v1.5"
+          }
+        ]
+      },
+      {
+        "id": "thinking",
+        "name": "Thinking",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          {
+            "value": "off",
+            "name": "Off"
+          },
+          {
+            "value": "auto",
+            "name": "Auto",
+            "description": "Auto-detect per prompt"
+          },
+          {
+            "value": "low",
+            "name": "low"
+          },
+          {
+            "value": "medium",
+            "name": "medium"
+          },
+          {
+            "value": "high",
+            "name": "high"
+          }
+        ]
+      }
+    ],
+    "modes": {
+      "availableModes": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard ACP headless mode"
+        },
+        {
+          "id": "plan",
+          "name": "Plan",
+          "description": "Read-only planning mode that drafts a plan to a markdown file before any code changes"
+        }
+      ],
+      "currentModeId": "default"
+    }
+  },
+  "cleanup": "retained-no-native-delete"
+}
