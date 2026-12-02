@@ -41,7 +41,7 @@
           "terminal-auth": {
             "type": "terminal",
             "label": "Login with Kimi account",
-            "command": "C:\\Users\\micha\\.kimi-code\\bin\\kimi.EXE",
+            "command": "\u003Clocal-path\u003E",
             "args": [
               "login"
             ],
@@ -63,33 +63,8 @@
         "id": "model",
         "name": "Model",
         "category": "model",
-        "currentValue": "kimi-code/kimi-for-coding",
-        "options": [
-          {
-            "value": "kimi-code/kimi-for-coding",
-            "name": "K2.8 Preview"
-          },
-          {
-            "value": "kimi-code/kimi-for-coding-highspeed",
-            "name": "K2.7 Code Highspeed"
-          },
-          {
-            "value": "kimi-code/k3",
-            "name": "K3"
-          },
-          {
-            "value": "kimi-code/k3-256k",
-            "name": "K3-256k"
-          },
-          {
-            "value": "kimi-code/k3.1-pro",
-            "name": "K3.1 Pro"
-          },
-          {
-            "value": "kimi-code/k3.1-pro-highspeed",
-            "name": "K3.1 Pro Highspeed 2x Usage Cost"
-          }
-        ]
+        "currentValue": "\u003Cconfigured-model\u003E",
+        "options": []
       },
       {
         "type": "select",
@@ -168,5 +143,12 @@
       ]
     }
   },
-  "cleanup": "deleted"
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "deleted"
+  },
+  "environment": {
+    "modelOption0CatalogSha256": "c95e24593eb75c8383f97cf95b132342bd2e9aafebd9a3d482d7ffdcf30c5e94",
+    "modelOption0CurrentSha256": "7d2b5ce8bff1df4cdcef8c68310fe906f070035da185e4c0ad226d742e7a8dd6"
+  }
 }

@@ -76,5 +76,9 @@
       }
     ]
   },
-  "cleanup": "retained-no-native-delete"
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "retained-no-native-delete"
+  },
+  "environment": {}
 }

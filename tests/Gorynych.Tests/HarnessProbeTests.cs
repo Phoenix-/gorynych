@@ -1,4 +1,7 @@
 ﻿using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -23,6 +26,47 @@ public sealed class HarnessProbeTests
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
             if (File.Exists(Path.Combine(dir.FullName, "Gorynych.slnx"))) return dir.FullName;
         throw new InvalidOperationException("Repository root not found");
+    }
+
+    // Start can ignore cancellation; an instance that arrives after the deadline still belongs to us.
+    internal static async Task<AgentInstance> StartBoundedAsync(IAgentAdapter adapter, TimeSpan limit)
+    {
+        using var deadline = new CancellationTokenSource(limit);
+        var token = deadline.Token;
+        var start = Task.Run(() => adapter.StartAsync(token), CancellationToken.None);
+        try { return await start.WaitAsync(deadline.Token); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            _ = DisposeLateAsync(start);
+            throw new TimeoutException($"{adapter.Name} did not start within {limit.TotalSeconds:0.###} seconds");
+        }
+    }
+
+    static async Task DisposeLateAsync(Task<AgentInstance> start)
+    {
+        try { await (await start).DisposeAsync(); }
+        catch (Exception e) { Console.WriteLine($"late adapter start/cleanup: {e.Message}"); }
+    }
+
+    internal sealed record CleanupResult(string Close, string Delete, string? CloseError, string? DeleteError, bool Failed);
+
+    internal static async Task<CleanupResult> CleanupAsync(string name, bool canDelete, Func<string, Task> call)
+    {
+        string? closeError = null, deleteError = null;
+        try { await call(AcpMethods.Agent.SessionClose); }
+        catch (Exception e) { closeError = e.Message; }
+        var closed = closeError is null;
+        var delete = "not-supported";
+        if (name == "codex" && closed) delete = "closed-not-durable";
+        else if (canDelete)
+        {
+            try { await call(AcpMethods.Agent.SessionDelete); delete = "deleted"; }
+            catch (JsonRpcException e) when (name == "codex" && e.Code == JsonRpcException.ResourceNotFound) { delete = "already-absent"; }
+            catch (Exception e) { delete = "failed"; deleteError = e.Message; }
+        }
+        var removed = delete is "deleted" or "already-absent" or "closed-not-durable";
+        return new(closed ? "closed" : "failed", delete, closeError, deleteError,
+            delete == "failed" || (!closed && !removed));
     }
 
     static async Task<string?> VersionAsync(string executable, string cwd)
@@ -80,9 +124,85 @@ public sealed class HarnessProbeTests
         return targets;
     }
 
+    static string Fingerprint(JsonNode node) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(node.ToJsonString()))).ToLowerInvariant();
+
+    // Keep the ACP option's shape, but not the machine's private configured model catalogue.
+    internal static JsonObject Normalize(JsonObject original)
+    {
+        var root = original.DeepClone().AsObject();
+        if (root["cleanup"] is JsonValue legacyCleanup && legacyCleanup.TryGetValue<string>(out var oldCleanup))
+            root["cleanup"] = new JsonObject { ["close"] = "not-recorded", ["legacy"] = oldCleanup };
+        if (root["environment"] is not JsonObject environment) root["environment"] = environment = new JsonObject();
+        if (root["sessionNew"]?["configOptions"] is JsonArray options)
+        {
+            for (var i = 0; i < options.Count; i++)
+                if (options[i] is JsonObject option && ((string?)option["category"] == "model" || (string?)option["id"] == "model"))
+                {
+                    var key = $"modelOption{i}";
+                    if (option["options"] is JsonArray models && (models.Count != 0 || !environment.ContainsKey(key + "CatalogSha256")))
+                    {
+                        environment[key + "CatalogSha256"] = Fingerprint(models);
+                        option["options"] = new JsonArray();
+                    }
+                    if (option["currentValue"] is JsonValue current && current.TryGetValue<string>(out var model) && model != "<configured-model>")
+                    {
+                        environment[key + "CurrentSha256"] = Fingerprint(current);
+                        option["currentValue"] = "<configured-model>";
+                    }
+                }
+        }
+        if (root["sessionNew"]?["models"] is JsonObject legacy)
+        {
+            foreach (var key in new[] { "availableModels", "currentModelId" })
+                if (legacy[key] is { } value && !(value is JsonValue v && v.TryGetValue<string>(out var text) && text == "<configured-model>") &&
+                    !(value is JsonArray arr && arr.Count == 0 && environment.ContainsKey("legacy-" + key + "Sha256")))
+                {
+                    environment["legacy-" + key + "Sha256"] = Fingerprint(value);
+                    legacy[key] = value is JsonArray ? new JsonArray() : JsonValue.Create("<configured-model>");
+                }
+        }
+        if ((string?)root["harness"] == "codex" && root["initialize"]?["agentInfo"] is JsonObject agent &&
+            agent["version"] is JsonValue version && version.TryGetValue<string>(out var userAgent))
+        {
+            var match = Regex.Match(userAgent, @"\([^)]*\)");
+            if (match.Success && match.Value != "(<platform>)")
+            {
+                environment["platformSha256"] = Fingerprint(JsonValue.Create(match.Value)!);
+                agent["version"] = userAgent[..match.Index] + "(<platform>)" + userAgent[(match.Index + match.Length)..];
+            }
+        }
+        void Paths(JsonNode? node, string? property = null)
+        {
+            if (node is JsonObject obj)
+                foreach (var key in obj.Select(x => x.Key).ToArray())
+                {
+                    if (obj[key] is JsonValue v && v.TryGetValue<string>(out var str) && IsLocalPath(str, key)) obj[key] = "<local-path>";
+                    else Paths(obj[key], key);
+                }
+            else if (node is JsonArray array)
+                for (var j = 0; j < array.Count; j++)
+                    if (array[j] is JsonValue v && v.TryGetValue<string>(out var str) && IsLocalPath(str, property)) array[j] = "<local-path>";
+                    else Paths(array[j], property);
+        }
+        Paths(root);
+        return root;
+    }
+
+    static bool IsLocalPath(string value, string? property) =>
+        Regex.IsMatch(value, @"^[A-Za-z]:[\\/]|^\\\\") ||
+        (value.StartsWith('/') && property is "path" or "cwd" or "command" or "executable");
+
+    static bool IsEnvironmentChange(string change) => change.StartsWith("$.environment", StringComparison.Ordinal) ||
+        change.StartsWith("$.version:", StringComparison.Ordinal) || change.StartsWith("$.initialize.agentInfo.version:", StringComparison.Ordinal);
+    static void PrintGroup(string label, IEnumerable<string> changes)
+    {
+        var lines = changes.ToArray();
+        Console.WriteLine($"  {label}: " + (lines.Length == 0 ? "no changes" : "\n" + string.Join("\n", lines)));
+    }
+
     static JsonNode? Comparable(JsonNode? value)
     {
-        var copy = value?.DeepClone();
+        var copy = value is JsonObject record ? Normalize(record) : value?.DeepClone();
         // A newly created session necessarily has a fresh identity. Keep it in the record, omit it from the diff.
         if (copy?["sessionNew"] is JsonObject session) session.Remove("sessionId");
         if (copy is JsonObject root) { root.Remove("recordedAtUtc"); root.Remove("cleanup"); }
@@ -133,6 +253,87 @@ public sealed class HarnessProbeTests
         CollectionAssert.AreEqual(new[] { "$.initialize.items[1]: <missing> -> null", "$.initialize.nullable: null -> <missing>" }, Diff(before, after));
     }
 
+    sealed class LateAdapter(Task<AgentInstance> result, TaskCompletionSource cancelled) : IAgentAdapter
+    {
+        public string Name => "late";
+        public string DisplayName => "Late";
+        public async Task<AgentInstance> StartAsync(CancellationToken ct)
+        {
+            using var registration = ct.Register(() => cancelled.TrySetResult());
+            return await result;
+        }
+    }
+
+    [TestMethod]
+    public async Task StartTimeout_CancelsAndDisposesLateInstance()
+    {
+        var result = new TaskCompletionSource<AgentInstance>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new LateAdapter(result.Task, cancelled);
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() => StartBoundedAsync(adapter, TimeSpan.FromMilliseconds(100)));
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        result.SetResult(new AgentInstance(Stream.Null, Stream.Null, Task.CompletedTask, () => { disposed.TrySetResult(); return ValueTask.CompletedTask; }));
+        await disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task Cleanup_PreservesCloseFailureAndConfirmsDelete()
+    {
+        Task CloseFailure(string method) => method == AcpMethods.Agent.SessionClose
+            ? Task.FromException(new TimeoutException("close timed out")) : Task.CompletedTask;
+        var retained = await CleanupAsync("omp", false, CloseFailure);
+        Assert.IsTrue(retained.Failed); Assert.AreEqual("failed", retained.Close); Assert.AreEqual("close timed out", retained.CloseError);
+        var deleted = await CleanupAsync("kimi", true, CloseFailure);
+        Assert.IsFalse(deleted.Failed); Assert.AreEqual("deleted", deleted.Delete); Assert.AreEqual("close timed out", deleted.CloseError);
+        Task CodexAbsent(string method) => method == AcpMethods.Agent.SessionClose
+            ? Task.FromException(new TimeoutException("close timed out"))
+            : Task.FromException(new JsonRpcException(JsonRpcException.ResourceNotFound, "not found"));
+        var absent = await CleanupAsync("codex", true, CodexAbsent);
+        Assert.IsFalse(absent.Failed); Assert.AreEqual("already-absent", absent.Delete); Assert.AreEqual("close timed out", absent.CloseError);
+        var failedDelete = await CleanupAsync("kimi", true, method => method == AcpMethods.Agent.SessionDelete
+            ? Task.FromException(new JsonRpcException(JsonRpcException.ResourceNotFound, "not found")) : Task.CompletedTask);
+        Assert.IsTrue(failedDelete.Failed); Assert.AreEqual("failed", failedDelete.Delete);
+    }
+
+    [TestMethod]
+    public void Normalization_SeparatesCatalogAndPlatformFromCapabilities()
+    {
+        var a = JsonNode.Parse("""{"harness":"codex","version":"1","initialize":{"agentInfo":{"version":"gorynych/1 (Windows 10; x64)"},"authMethods":[{"command":"C:\\Users\\one\\agent.exe"}]},"sessionNew":{"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"secret-a","options":[{"value":"secret-a"}]}]}}""")!.AsObject();
+        a["cleanup"] = "retained-no-native-delete";
+        var b = a.DeepClone().AsObject();
+        b["initialize"]!["agentInfo"]!["version"] = "gorynych/1 (Linux 7; arm64)";
+        b["sessionNew"]!["configOptions"]![0]!["currentValue"] = "secret-b";
+        b["sessionNew"]!["configOptions"]![0]!["options"]![0]!["value"] = "secret-b";
+        var normal = Normalize(a); var text = normal.ToJsonString();
+        Assert.IsFalse(text.Contains("secret-a", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("Users", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("Windows 10", StringComparison.Ordinal));
+        Assert.AreEqual("select", (string?)normal["sessionNew"]?["configOptions"]?[0]?["type"]);
+        Assert.AreEqual("not-recorded", (string?)normal["cleanup"]?["close"]);
+        Assert.AreEqual("retained-no-native-delete", (string?)normal["cleanup"]?["legacy"]);
+        Assert.IsTrue(JsonNode.DeepEquals(normal, Normalize(normal)), "normalization is idempotent");
+        var changes = Diff(a, b);
+        Assert.IsTrue(changes.Count >= 2); Assert.IsTrue(changes.All(IsEnvironmentChange));
+        b["version"] = "2";
+        b["initialize"]!["agentInfo"]!["version"] = "gorynych/2 (Linux 7; arm64)";
+        Assert.IsTrue(Diff(a, b).All(IsEnvironmentChange));
+        b["initialize"]!["extraCapability"] = true;
+        Assert.IsTrue(Diff(a, b).Any(c => !IsEnvironmentChange(c)));
+    }
+
+    [TestMethod]
+    public void NormalizeTrackedRecords_WhenExplicitlyRequested()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_PROBE_NORMALIZE") != "1") Assert.Inconclusive("set GORYNYCH_PROBE_NORMALIZE=1");
+        var dir = Path.Combine(Root(), "docs", "harness-probes");
+        foreach (var file in Directory.EnumerateFiles(dir, "*.json", SearchOption.AllDirectories))
+        {
+            var record = JsonNode.Parse(File.ReadAllText(file))?.AsObject() ?? throw new InvalidDataException(file);
+            File.WriteAllText(file, Normalize(record).ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) + "\n");
+        }
+    }
+
     [TestMethod]
     [TestCategory("Live")]
     [Timeout(600_000, CooperativeCancellation = true)]
@@ -146,10 +347,10 @@ public sealed class HarnessProbeTests
         if (targets.Count == 0) Assert.Inconclusive("no supported harness executable found");
         foreach (var target in targets)
         {
-            string? id = null; JsonNode? init = null, created = null; string cleanup = "not-created";
+            string? id = null; JsonNode? init = null, created = null; CleanupResult? cleanup = null;
             try
             {
-                await using var instance = await target.Adapter.StartAsync(CancellationToken.None).WaitAsync(Limit);
+                await using var instance = await StartBoundedAsync(target.Adapter, Limit);
                 await using var rpc = new JsonRpcConnection(instance.Input, instance.Output, "harness-capability-probe");
                 rpc.RequestHandler = (req, ct) => throw new JsonRpcException(JsonRpcException.MethodNotFound, "probe does not handle client requests");
                 rpc.Start();
@@ -158,38 +359,34 @@ public sealed class HarnessProbeTests
                     init = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(), ["clientInfo"] = new JsonObject { ["name"] = "gorynych-capability-probe", ["version"] = "1" } }).WaitAsync(Limit);
                     created = await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = work, ["mcpServers"] = new JsonArray() }).WaitAsync(Limit);
                     id = (string?)created?["sessionId"] ?? throw new InvalidOperationException("session/new returned no session ID");
-                    cleanup = target.Delete ? "delete-pending" : "retained-no-native-delete";
+
                 }
                 finally
                 {
                     if (id is not null)
                     {
-                        var closed = false;
-                        try { await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id }).WaitAsync(TimeSpan.FromSeconds(20)); closed = true; }
-                        catch (Exception e) { Console.WriteLine($"{target.Name}: close failed: {e.Message}"); }
-                        // Codex drafts are not durable before the first turn; closing this never-prompted
-                        // thread frees it. Deleting afterwards necessarily reports no saved thread.
-                        if (target.Name == "codex" && closed) cleanup = "closed-not-durable";
-                        else if (target.Delete)
-                        {
-                            try { await rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete, new JsonObject { ["sessionId"] = id }).WaitAsync(TimeSpan.FromSeconds(20)); cleanup = "deleted"; }
-                            catch (Exception e) { cleanup = "delete-failed: " + e.Message; failures.Add(target.Name + ": " + cleanup); }
-                        }
+                        cleanup = await CleanupAsync(target.Name, target.Delete,
+                            method => rpc.SendRequestAsync(method, new JsonObject { ["sessionId"] = id }).WaitAsync(TimeSpan.FromSeconds(20)));
+                        if (cleanup.Failed) failures.Add($"{target.Name}: cleanup failed (close: {cleanup.CloseError}; delete: {cleanup.DeleteError})");
                     }
                 }
                 var fileDir = Path.Combine(dir, target.Name); Directory.CreateDirectory(fileDir);
                 var previous = Directory.GetFiles(fileDir, "*.json").Order(StringComparer.Ordinal).LastOrDefault();
-                var record = new JsonObject { ["harness"] = target.Name, ["version"] = target.Version, ["recordedAtUtc"] = DateTimeOffset.UtcNow.ToString("O"),
-                    ["initialize"] = init?.DeepClone(), ["sessionNew"] = created?.DeepClone(), ["cleanup"] = cleanup };
+                var record = Normalize(new JsonObject { ["harness"] = target.Name, ["version"] = target.Version, ["recordedAtUtc"] = DateTimeOffset.UtcNow.ToString("O"),
+                    ["initialize"] = init?.DeepClone(), ["sessionNew"] = created?.DeepClone(), ["cleanup"] = cleanup is null ? null : new JsonObject {
+                        ["close"] = cleanup.Close, ["delete"] = cleanup.Delete, ["closeError"] = cleanup.CloseError,
+                        ["deleteError"] = cleanup.DeleteError, ["failed"] = cleanup.Failed } });
                 var path = Path.Combine(fileDir, DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffffffZ") + ".json");
                 if (previous is null) Console.WriteLine($"{target.Name}: first record");
                 else
                 {
                     var changes = Diff(JsonNode.Parse(File.ReadAllText(previous)), record);
-                    Console.WriteLine($"{target.Name}: diff against {previous}: " + (changes.Count == 0 ? "no changes" : "\n" + string.Join("\n", changes)));
+                    Console.WriteLine($"{target.Name}: diff against {previous}");
+                    PrintGroup("ACP capabilities", changes.Where(c => !IsEnvironmentChange(c)));
+                    PrintGroup("Catalog/environment", changes.Where(IsEnvironmentChange));
                 }
                 File.WriteAllText(path, record.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) + "\n");
-                Console.WriteLine($"{target.Name}: {path}; session {id}; cleanup {cleanup}; cwd {work}");
+                Console.WriteLine($"{target.Name}: {path}; session {id}; cleanup {cleanup?.Close}/{cleanup?.Delete}; cwd {work}");
             }
             catch (Exception e)
             {

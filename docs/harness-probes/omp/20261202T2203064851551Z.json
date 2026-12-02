@@ -85,79 +85,8 @@
         "name": "Model",
         "category": "model",
         "type": "select",
-        "currentValue": "lm-studio/openai/gpt-oss-20b",
-        "options": [
-          {
-            "value": "openai-codex/gpt-5.6-luna",
-            "name": "GPT-5.6 Luna",
-            "description": "openai-codex/gpt-5.6-luna"
-          },
-          {
-            "value": "openai-codex/gpt-6-astra",
-            "name": "GPT-6 Astra",
-            "description": "openai-codex/gpt-6-astra"
-          },
-          {
-            "value": "openai-codex/gpt-6-luna",
-            "name": "GPT-6 Luna",
-            "description": "openai-codex/gpt-6-luna"
-          },
-          {
-            "value": "openai-codex/gpt-6-sol",
-            "name": "GPT-6 Sol",
-            "description": "openai-codex/gpt-6-sol"
-          },
-          {
-            "value": "openai-codex/gpt-6.1-sol",
-            "name": "GPT-6.1 Sol",
-            "description": "openai-codex/gpt-6.1-sol"
-          },
-          {
-            "value": "openai-codex/gpt-6.1-terra",
-            "name": "GPT-6.1 Terra",
-            "description": "openai-codex/gpt-6.1-terra"
-          },
-          {
-            "value": "openai-codex/gpt-6.2-astra",
-            "name": "GPT-6.2 Astra",
-            "description": "openai-codex/gpt-6.2-astra"
-          },
-          {
-            "value": "openai-codex/gpt-6.2-sol",
-            "name": "GPT-6.2 Sol",
-            "description": "openai-codex/gpt-6.2-sol"
-          },
-          {
-            "value": "litellm/deepseek-v4-pro",
-            "name": "DeepSeek V4 Pro",
-            "description": "litellm/deepseek-v4-pro"
-          },
-          {
-            "value": "litellm/local-coder",
-            "name": "local-coder",
-            "description": "litellm/local-coder"
-          },
-          {
-            "value": "litellm/mimo-v2.5-pro",
-            "name": "MiMo-V2.5-Pro",
-            "description": "litellm/mimo-v2.5-pro"
-          },
-          {
-            "value": "lm-studio/openai/gpt-oss-20b",
-            "name": "gpt-oss-20b",
-            "description": "lm-studio/openai/gpt-oss-20b"
-          },
-          {
-            "value": "lm-studio/google/gemma-4-12b-qat",
-            "name": "google/gemma-4-12b-qat",
-            "description": "lm-studio/google/gemma-4-12b-qat"
-          },
-          {
-            "value": "lm-studio/text-embedding-nomic-embed-text-v1.5",
-            "name": "text-embedding-nomic-embed-text-v1.5",
-            "description": "lm-studio/text-embedding-nomic-embed-text-v1.5"
-          }
-        ]
+        "currentValue": "\u003Cconfigured-model\u003E",
+        "options": []
       },
       {
         "id": "thinking",
@@ -206,5 +135,12 @@
       "currentModeId": "default"
     }
   },
-  "cleanup": "retained-no-native-delete"
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "retained-no-native-delete"
+  },
+  "environment": {
+    "modelOption2CatalogSha256": "444b05bd4b793725d1633ee359da2aa1145ca587df5d0937efd33dde5e151854",
+    "modelOption2CurrentSha256": "9073875e55046692769335bd1b305be9135c59a40ab37815a38459cc24ce417c"
+  }
 }

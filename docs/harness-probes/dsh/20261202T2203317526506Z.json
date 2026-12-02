@@ -58,28 +58,8 @@
         "name": "Model",
         "category": "model",
         "type": "select",
-        "currentValue": "[\u0022deepseek-official\u0022,\u0022deepseek-v4-flash\u0022]",
-        "options": [
-          {
-            "group": "deepseek-official",
-            "name": "DeepSeek",
-            "options": [
-              {
-                "value": "[\u0022deepseek-official\u0022,\u0022deepseek-v4-flash\u0022]",
-                "name": "deepseek-v4-flash"
-              },
-              {
-                "value": "[\u0022deepseek-official\u0022,\u0022deepseek-flash\u0022]",
-                "name": "DeepSeek-V4.1-Flash"
-              },
-              {
-                "value": "[\u0022deepseek-official\u0022,\u0022deepseek-v4-pro\u0022]",
-                "name": "DeepSeek-V4-Pro",
-                "description": "Stronger agentic coding, knowledge, and difficult reasoning; suited to complex or quality-critical tasks at higher cost."
-              }
-            ]
-          }
-        ]
+        "currentValue": "\u003Cconfigured-model\u003E",
+        "options": []
       },
       {
         "id": "reasoning_effort",
@@ -112,5 +92,12 @@
       }
     ]
   },
-  "cleanup": "retained-no-native-delete"
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "retained-no-native-delete"
+  },
+  "environment": {
+    "modelOption1CatalogSha256": "4aa01a46702ebe6040170ce24d740e5eb19c3453bc9ec878ee3859186e20e396",
+    "modelOption1CurrentSha256": "85040f74986126ca84abeb08282eb4e9bf6f0335ea29d54f79070efec0479100"
+  }
 }
