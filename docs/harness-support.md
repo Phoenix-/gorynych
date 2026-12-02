@@ -1,0 +1,307 @@
+# Harness support
+
+What Gorynych needs from a coding-agent harness, why, and how well each supported harness
+provides it. The features are defined independently of any harness and grouped into tiers;
+each harness is then checked against every feature, and a tier's light follows from those
+checks by a fixed rule. A new harness, or a new version of a supported one, is judged the
+same way.
+
+How an adapter implements a feature is in [adapter-contract.md](adapter-contract.md); what is
+particular to each adapter is in [adapters.md](adapters.md). This document says *what* is needed
+and *whether* it is there, and links to the contract for *how*.
+
+> **Status: first audit, 2 December 2026.** Installed: Claude Code 2.1.332, Codex 0.173.0,
+> Kimi Code 2.8.1, DSH 0.2.2-rc.5 (updated from rc.1 during the audit; 0.2.3-alpha.3, `alpha`,
+> probed in isolation). Claude and Codex cells come from the as-built documentation and daily use on
+> those versions; the live smoke suite was not re-run. Kimi and DSH cells were re-probed where
+> §5 says so. Unchanged cells keep the as-built versions (Kimi 2.5.2, DSH 0.2.2-rc.1).
+
+## Contents
+
+1. [Tiers and the traffic light](#1-tiers-and-the-traffic-light)
+2. [Features](#2-features)
+3. [Matrix](#3-matrix)
+4. [Summary](#4-summary)
+5. [Checking a harness or a new version](#5-checking-a-harness-or-a-new-version)
+6. [Candidates](#6-candidates)
+
+## 1. Tiers and the traffic light
+
+Each tier is a promise to the person using Gorynych.
+
+| Tier | Promise |
+| --- | --- |
+| **Core** | A person can work with the harness in a Gorynych client as in its own UI: start and continue sessions, see the work as it happens, approve, cancel, choose a model, find the sessions again after a restart. |
+| **Peer** | The harness is a full member of the multi-agent mesh: other sessions can ask it, message it, delegate to it, and it reliably answers and reports, without the person relaying. |
+| **Parity** | It matches the best supported harnesses: the person can steer a running turn, work done outside Gorynych shows up, names and deletes are native. |
+
+Every feature belongs to one tier and is either **required** or **recommended** for it.
+
+Each cell of the matrix has one state:
+
+| State | Meaning |
+| --- | --- |
+| ✅ | Provided, and verified (test or probe) |
+| 🟡 | Provided in part, or through a documented fallback that loses something |
+| ❌ | Not provided |
+| ❔ | Not established: no probe yet, or the evidence is incomplete. Counts as ❌ for the light |
+| — | Does not apply to this harness |
+
+A ❌ or 🟡 cell also names whose move it is: **upstream** (the harness lacks a surface for it),
+**ours** (the harness has what is needed and Gorynych has not built it), or **design** (left out
+on purpose).
+
+The light of a tier:
+
+- 🟢 every required feature ✅ (or —);
+- 🟡 every required feature at least 🟡;
+- 🔴 a required feature ❌ or ❔.
+
+Recommended features do not change the light; they are listed so the gaps stay visible. A
+harness's **support level** is the highest tier that is 🟢 together with every tier below it.
+
+## 2. Features
+
+Each feature: its ID, tier, required (R) or recommended (r), why Gorynych needs it, where the
+contract specifies it, and how to check it.
+
+### Core
+
+| ID | Feature | | Why | Contract | Check |
+| --- | --- | --- | --- | --- | --- |
+| C1 | Unmodified harness, native configuration, integration per launch only | R | Ground rule: the harness keeps working outside Gorynych exactly as before, and the user's login and settings stay theirs. | [§1](adapter-contract.md#1-building-and-starting-an-adapter) | review of the launch line |
+| C2 | Agent and its MCP servers run inside the service's process tree | R | Isolation of `gorynych-outside`, and clean stop/update: nothing outlives its host. | [§1](adapter-contract.md#1-building-and-starting-an-adapter) | process-tree probe |
+| C3 | New session, prompt of several text blocks, turn ends with a `stopReason` | R | The basic turn; a spawned child's first prompt has two blocks. | [§3](adapter-contract.md#3-new-sessions-the-list-and-discovery), [§5](adapter-contract.md#5-prompts-and-turns) | live smoke |
+| C4 | Cancel stops the turn, also before the harness named it | R | The person must be able to stop work; close and unload rely on it. | [§5](adapter-contract.md#5-prompts-and-turns), [§7](adapter-contract.md#7-closing-and-unloading) | contract test + live |
+| C5 | Streamed feed: answers, thoughts, tool calls with titles and input | R | The person sees the work as it happens; a report carries the final answer after the last tool call. | [§5](adapter-contract.md#5-prompts-and-turns) | live smoke |
+| C6 | Approvals as ACP permission requests the person answers; nothing persisted beyond the session | R | Safety: the person decides, and no answer rewrites the harness's own configuration. | [§8](adapter-contract.md#8-approvals-and-forms) | live smoke (an approval) |
+| C7 | Reopen any listed session after a restart (`session/resume` or `session/load`) | R | Sessions outlive the service, its updates and idle unloads. | [§4](adapter-contract.md#4-opening-a-session-that-is-not-loaded) | live smoke (a reload) |
+| C8 | Session list by folder, with title and time, paged | r | Discovery of sessions, including ones made outside Gorynych. | [§3](adapter-contract.md#3-new-sessions-the-list-and-discovery) | `initialize` + live |
+| C9 | Close frees the harness's resources; the session stays listed | R | Idle unload: a handful of sessions per machine must not hold a process each forever. | [§7](adapter-contract.md#7-closing-and-unloading) | contract test + live |
+| C10 | Model, effort and mode as ACP config options | R | Choosing the model in the client, and the service's default configuration for new and spawned sessions. | [§3](adapter-contract.md#3-new-sessions-the-list-and-discovery) | `session/new` answer |
+| C11 | Native errors relayed unchanged (authentication included) | R | Ground rule: authentication is the harness's; the person must see its own message. | [§2](adapter-contract.md#2-initialization) | live (logged out) |
+| C12 | No empty session left behind by a client's eager `session/new` | r | Clients create sessions eagerly; drafts must not litter the harness's own list. | [§3](adapter-contract.md#3-new-sessions-the-list-and-discovery) | contract test |
+
+### Peer
+
+| ID | Feature | | Why | Contract | Check |
+| --- | --- | --- | --- | --- | --- |
+| P1 | The `gorynych` MCP server given to exactly that session, on every launch and resume | R | The only way the agent reaches its peers. | [§6.2](adapter-contract.md#62-the-gorynych-mcp-server) | live smoke |
+| P2 | The `gorynych` tools run without asking; the person's own deny rules stay | R | A peer exchange that stops at an approval card is not autonomous. | [§6.2](adapter-contract.md#62-the-gorynych-mcp-server) | live smoke |
+| P3 | Full-access mode marked `gorynych/fullAccess` | r | The service asks the person before a session not in full access asks one that is. Unmarked counts as not full access: safe, but such a session can never be treated as one. | [§6.2](adapter-contract.md#62-the-gorynych-mcp-server) | `session/new` answer |
+| P4 | Peer instructions at system level (`systemPrompt` append, or per launch) | r | Agents follow the peer rules (read-only opinions, reply) more reliably from the system prompt than from MCP instructions. | [§6.2](adapter-contract.md#62-the-gorynych-mcp-server) | `initialize` |
+| P5 | Woken for a service turn when not loaded, unloaded again after | R | Messages and reports reach a session nobody has open. | [§6.1](adapter-contract.md#61-waking-a-session-and-closing-it-again) | `WakeTests` + live |
+| P6 | Messages and reports delivered as turns | R | The baseline delivery path every harness must take. | [§6](adapter-contract.md#6-service-turns-opinions-and-reports) | live smoke |
+| P7 | Turn-bound peer results: the turn's answer goes back to the sender automatically, and an explicit `reply_message` is proven from native evidence | R | Without it a sender waits for an answer that comes only if the agent remembers to reply; with a reply, the sender must not get it twice. | [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results) | live test with an accepted reply, an automatic result and a refusal |
+| P8 | Message IDs from the harness | r | Stable identity of messages across replay; the service's fallback groups chunks by kind. | [§5](adapter-contract.md#5-prompts-and-turns) | live |
+| P9 | Native titles read and sent as `session_info_update` and in the list | r | Sessions are told apart by name in `list_agents` and in clients. | [§9](adapter-contract.md#9-titles) | live smoke |
+
+### Parity
+
+| ID | Feature | | Why | Contract | Check |
+| --- | --- | --- | --- | --- | --- |
+| F1 | Steering: a message into the running turn | R | The person corrects course without cancelling the work done so far. | [§5.1](adapter-contract.md#51-steering), [steering.md](steering.md) | `initialize` (`steering.supported`) + live |
+| F2 | Live-note path: a report or question reaches a running agent without a turn | r | A parent hears from its child while it works, not after its turn. | [§6.4](adapter-contract.md#64-the-live-note-path) | contract test |
+| F3 | History made outside Gorynych caught up (`gorynych/replayFrom`, or an aligned `session/load` replay) | R | Native state is the source of truth: a turn taken in the harness's own UI must show in Gorynych. | [§4](adapter-contract.md#4-opening-a-session-that-is-not-loaded) | live (a turn outside, then reopen) |
+| F4 | Native title set by the service (`gorynych/setTitle`) | r | A `spawn_session` name or a rename shows in the harness's own UI too. | [§9](adapter-contract.md#9-titles) | `initialize` |
+| F5 | Generated titles (native generator or `gorynych/autoTitle`) | r | Sessions get meaningful names without the person. | [§9](adapter-contract.md#9-titles) | live |
+| F6 | Native delete | r | A delete in Gorynych deletes in the harness, not only hides it. | [§10](adapter-contract.md#10-delete) | `initialize` |
+| F7 | Questions as forms (`elicitation/create`) | r | The agent can ask the person a structured question. | [§8](adapter-contract.md#8-approvals-and-forms) | live |
+| F8 | Native checklist as ACP `plan` | r | The person sees the agent's plan and progress. | [§5](adapter-contract.md#5-prompts-and-turns) | live |
+| F9 | Images in prompts | r | Screenshots and diagrams as input. | [§5](adapter-contract.md#5-prompts-and-turns) | `initialize` (`promptCapabilities.image`) + live |
+| F10 | Turns of the harness's own and background work marked | r | The service does not unload a session that is still working. | [§7](adapter-contract.md#7-closing-and-unloading), [session-activity.md](session-activity.md) | native smoke |
+| F11 | A session held by another app opened read-only, its holder named | r | A session open in the harness's own UI is shown, not broken or forked. | [§4](adapter-contract.md#4-opening-a-session-that-is-not-loaded) | live (hold it elsewhere) |
+| F12 | Runs on Linux and macOS, hidden from `gorynych-outside` there | r | The service must build for all three; machines other than Windows. | [§1](adapter-contract.md#1-building-and-starting-an-adapter) | live on each OS |
+
+Not a feature: **archive**. Gorynych's archive is its own overlay by design
+([§11](adapter-contract.md#11-archive)) and asks nothing of a harness.
+
+## 3. Matrix
+
+Claude TUI is Claude Code's fallback transport (`--claude-transport tui`), checked as a harness of
+its own since its surface differs.
+
+| ID | Claude headless | Claude TUI | Codex | Kimi | DSH |
+| --- | --- | --- | --- | --- | --- |
+| C1 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C2 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C3 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C4 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C5 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C6 | ✅ | ✅ | ✅ | ✅ | 🟡 design: a shell escalation is refused, not asked; file writes ask |
+| C7 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C8 | 🟡 ours: only sessions it started; others by `gorynych-adopt-claude` | 🟡 as headless | ✅ | 🟡 upstream: `cursor` ignored | 🟡 upstream: no title or time |
+| C9 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C10 | ✅ | ❌ upstream: no surface in the TUI | ✅ | ✅ | ✅ (mode: one process per mode) |
+| C11 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| C12 | ✅ | ✅ | ✅ | ✅ native delete | 🟡 upstream: durable at once, no delete: tombstone |
+| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ |
+| P2 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ |
+| P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) |
+| P5 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| P6 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart |
+| P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ |
+| P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ |
+| F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not |
+| F2 | ✅ stdin | ✅ channel | ❌ ours: `turn/steer` could carry it | ❌ upstream | ❌ upstream |
+| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL |
+| F4 | ✅ | ❌ needs the terminal | ✅ | ❌ upstream | ❌ upstream |
+| F5 | ✅ | 🟡 native `ai-title` only | ✅ | ❌ upstream | ✅ native generator |
+| F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone |
+| F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile |
+| F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals |
+| F9 | ✅ | ❌ ours: not advertised | ❌ ours: not advertised | ❔ advertised (`image: true`), not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 |
+| F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update |
+| F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only |
+| F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows |
+
+## 4. Summary
+
+| Harness | Status | Core | Peer | Parity | Level |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
+| Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
+| Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
+| Oh My Pi 19.3 | adapter in progress | 🟡 C6, C11, C12 | 🔴 P7 | 🟡 F3 | — |
+| Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
+| DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
+
+**Status** (decided 2 December 2026): *supported* harnesses get new work; *frozen* ones are still
+built, tested and runnable, but get none, and may be removed once Oh My Pi has proven itself:
+it fronts the same DeepSeek models and the user's other providers through one native ACP
+adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi's lights are the candidate's
+of [§6](#6-candidates) until its adapter exists.
+
+What would move each up:
+
+- **Kimi → Peer:** P1 first: on 2.8.1 a Kimi session in Gorynych has no peer tools at all, so
+  messages to it are answered only by the turn's text. That is upstream (report it), unless a
+  per-launch setting turns the dynamic tool loading off. Then P7 and P3, both ours.
+  **→ Parity:** steering in `kimi acp` (upstream; kimi-code#2374).
+- **DSH → Core:** C6 is by design (a read-only shell keeps DSH's Windows sandbox off the folder's
+  ACL); accept it as 🟡 or revisit. **→ Peer:** P7, ours. **→ Parity:** steering in its ACP bridge
+  (upstream; not in 0.2.3-alpha.3 either), and F3 (zstd log, or an upstream replay).
+- **Claude TUI** stays a separate column: a fallback, not in use now; listed so its gaps are
+  known.
+
+## 5. Checking a harness or a new version
+
+1. **Capabilities.** Record the harness's `initialize` answer and a `session/new` answer, and
+   diff them against the previous version's. Most features above show there first
+   (`sessionCapabilities`, `promptCapabilities`, `_meta.steering`, config options, modes).
+2. **Live checks.** Run the live smoke tests (`GORYNYCH_LIVE=1`, `LiveSmokeTests`) and the
+   feature's own check from §2.
+3. **Update the matrix** and the summary, with the version and date, and the README table.
+
+Proposed, not built: a live probe that does steps 1–2 per installed harness and writes the
+result with the harness's version, so a new release is checked by running it and reading the
+diff.
+
+### Audit of 2 December 2026
+
+Probed with a minimal ACP client and a stand-in `gorynych` MCP server whose `reply_message`
+returns the accepted receipt (`{"status":"accepted","messageId":…}`), in a scratch folder; every
+Kimi session made was deleted again.
+
+**Kimi Code 2.8.1** (updated itself from 2.7.3 on 30 November).
+
+- `initialize`: `loadSession`; `sessionCapabilities` list, resume, close, delete, fork,
+  additionalDirectories; `promptCapabilities` image, embeddedContext; `mcpCapabilities` http,
+  sse; `auth.logout`. No `systemPrompt`, no `_meta.steering`. Chunks still carry no `messageId`.
+- `session/new`: config options model, thinking (`thought_level`), mode (`default`, `plan`,
+  `auto`, `yolo`).
+- **P1 regression.** The `mcpServers` of `session/new` reach Kimi's engine
+  (`acpMcpServersToConfigRecord`), which starts the server and calls `tools/list`. But the
+  model is told "No tools are currently available for dynamic loading in this session" and
+  answers that no `gorynych` server is connected; a second prompt in the same session changes
+  nothing. Every model the subscription offers has the `dynamically_loaded_tools` capability; the
+  one without it (K2.7 Highspeed) is not in the plan, so the older path could not be tried. In the
+  code, loadable tools pass `toolPolicy.isToolActive(name, source)`; why the session's MCP tools
+  fail it was not traced. No Kimi turn has run in Gorynych since the update, so it went unnoticed.
+- **P7 evidence.** Journals of Kimi 2.5.x sessions in Gorynych show what its updates carry for a
+  `gorynych` call: `title` `mcp__gorynych__<tool>`, the complete `rawInput`, and a `completed`
+  update with the tool's result text in `content` and `rawOutput`. That is the same evidence the
+  Codex adapter takes from `McpToolCallThreadItem`.
+- `AskUserQuestion` and `TodoList` tools are in 2.8.1's set; Kimi sends native `plan` updates.
+
+**DeepSeek Harness 0.2.2-rc.5 and 0.2.3-alpha.3**, first each in its own `DSH_HOME` with
+Gorynych's own `--patch`.
+
+- Both: `initialize` the same: `sessionCapabilities` close, list, resume; `mcpCapabilities` http;
+  no image, no `loadSession`, no `delete`, no `systemPrompt`, no `_meta.steering`; `agentInfo`
+  `deepseek-harness-acp` 0.0.1. `session/new`: model and `reasoning_effort`.
+- An isolated home cannot prompt: the DeepSeek API key is in DSH's credential service under
+  `~/.dsh`, and Gorynych does not copy credentials. So the global install was updated to rc.5
+  (`npm install -g`, with the install scripts of `koffi`, `node-pty`, `protobufjs` and
+  `@deepseek-ai/dsh-subprocess-local` allowed; the DSH adapter stopped with `stop --agent dsh`
+  first and started again after). Gorynych logs that rc.5 is not in the adapter's
+  `CheckedVersions` (rc.1 only).
+- **P7 evidence, live on rc.5:** `tool_call` titled `mcp__gorynych__reply_message` with the
+  complete `rawInput`, then a `completed` update whose `content` text is the exact receipt
+  (`{"status": "accepted", "messageId": …}`); no `rawOutput`. A refusal (empty `text`) ends
+  `failed`, its text `Error: ` followed by the exact versioned refusal JSON. Chunks carry
+  `messageId`. The rc.1 journals in Gorynych show the same shape. DSH runs subagents inside the
+  prompt, so the adapter must tell their calls from the main agent's before taking one as the
+  turn's reply.
+
+## 6. Candidates
+
+A harness under consideration is checked against §2 before an adapter is written: the probe of
+§5 step 1, then the features that need a live check, filling a column of §3.
+
+### Oh My Pi
+
+`omp --mode acp` (native ACP), checked on 2 December 2026: the installed 19.3.0 live (with the
+minimal client of §5 and the stand-in `gorynych` server; turns on `openai-codex/gpt-6.1-terra`
+and `litellm/deepseek-v4-pro`),
+and the 19.4.1 source from npm (`src/modes/acp/`). No adapter exists; a cell says what an adapter
+would get.
+
+Per-launch surface, all without touching `~/.omp`: `--config <overlay.yml>` (any setting, for
+this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cached|write|yolo`,
+`--profile` (isolated auth, sessions and settings), `--no-title`. ACP authentication is
+`agent`: the credentials already under `~/.omp`.
+
+| ID | Oh My Pi 19.3 / 19.4.1 |
+| --- | --- |
+| C1 | ✅ per-launch flags and a `--config` overlay |
+| C2 | ✅ live: the stand-in server ran as omp's descendant both with `mcp.shared: false` and with the default. omp gives a handshake-era server a process per instance; a stateless (MCP 2026-07-28) server would go to its shared daemon, so an adapter sets `mcp.shared: false` in its overlay all the same |
+| C3 | ✅ live |
+| C4 | ✅ live: `session/cancel` during a shell command ended the turn `cancelled` at once |
+| C5 | ✅ live: messages, tool calls with `rawInput`/`rawOutput` |
+| C6 | 🟡 upstream, split in two paths. (1) `bash`, `edit`, `delete`, `move` go through omp's ACP permission gate: a proper `session/request_permission` with the tool call's `toolCallId`, `rawInput`, `kind`, and the four standard option kinds; "always" answers are kept in memory for the session only (live: `sleep 60`). It asks for `bash` even in the default `yolo`, unless yolo is chosen explicitly. (2) Every other approval its approval mode raises (`write`, MCP tools, under `always-ask`) is an `elicitation/create` form: message `Allow tool: write`, `Path: …`, one enum field `Approve` / `Approve <tool> for this session` / `Deny` (live). Gorynych relays such a form (Zed renders it; a client without forms gets the field as a permission request plus `Skip`), but as a question, not an approval: no tool call it belongs to, no option kinds, so the service cannot tell allow from deny or pre-allow the gorynych tools by it. The fix belongs upstream: route path (2) through the gate of path (1). The approval mode is per process (`--approval-mode`), not a session mode; `always-ask-cached` can remember approvals across sessions, so an adapter must not use it |
+| C7 | ✅ live: `session/resume` in a new process 0.5 s, no replay; `session/load` 0.5 s with the replay |
+| C8 | ✅ list with title, `updatedAt` (code) |
+| C9 | ✅ `close` |
+| C10 | ✅ live: mode (`default`, `plan`), model (the user's providers), `thinking` |
+| C11 | 🟡 live: an authentication failure is `-32603` with omp's own text in `data.details` (✅); a provider failure (server not reachable) is an agent message with omp's text and `stopReason: "refusal"`, not an error (upstream) |
+| C12 | 🟡 upstream: live, `session/new` is durable at once and listed with no title and `_meta.messageCount: 0`, so a draft is provably empty, but there is no `session/delete`: a tombstone, as DSH |
+| P1 | ✅ live, also after `session/resume` in a new process; omp exposes MCP tools as commands inside its `bash` tool (`mcp__gorynych_reply_message --message-id … --text …`), not as tools of their own |
+| P2 | 🟡 ours: `yolo` runs them; live, under `always-ask` the gorynych call asked like any tool. omp's `tools.approval` record (`allow`/`prompt`/`deny` per tool, honoured in every mode) can allow them per launch; whether an overlay merges with the user's own record, keeping their deny rules, is not checked |
+| P3 | 🟡 ours: full access is a process option (`--approval-mode yolo`), so one process per mode, as DSH |
+| P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
+| P5, P6 | ✅ live: resume then prompt in a new process, as the service wakes a session |
+| P7 | ❌ ours: the evidence is there, in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several |
+| P8 | ✅ live |
+| P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
+| F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |
+| F2 | ❌ |
+| F3 | 🟡 live: `session/load` replays the whole history (user messages, thoughts, tool calls) with message IDs; no cursor, so aligned as Kimi's |
+| F4 | ❔ |
+| F5 | ❌ upstream: off in ACP mode (above) |
+| F6 | 🟡 only the `/session delete` command; no `session/delete` |
+| F7 | ✅ its `ask` tool as form elicitation (code, changelog) |
+| F8 | ✅ its todo list as ACP `plan` (code) |
+| F9 | ✅ `image` advertised |
+| F10 | ❔ background jobs finishing after a prompt are carried into the next one (changelog) |
+| F11 | ❔ `omp session lease` shows which sessions a running omp owns |
+| F12 | ❔ runs on Bun, cross-platform |
+
+Lights: **Core** 🟡 (C6 and C12 upstream, C11 in part). **Peer** 🔴 P7, ours; with P7 built and
+P2/P3 done in the adapter it would be 🟡 (P4 per launch only). **Parity** 🟡 (F1 ✅, F3 🟡). The
+upstream gaps: some approvals as forms, provider errors as refusals, no delete, titles off in ACP.
+Unlike Kimi and DSH, steering already is upstream.
+
+The probes left a few sessions in omp's own store (folder `D:\tmp\hprobe\ws`).

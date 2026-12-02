@@ -33,7 +33,7 @@ architecture. Keep this file short: it is loaded into every agent session.
 
 ## Code
 
-- Specifications live in `docs/` (design, service protocol, the adapter contract, adapters,
+- Specifications live in `docs/` (design, service protocol, the adapter contract, harness support, adapters,
   ACP types, the AHP face, steering); keep them in step with the code. A new adapter is checked against
   `docs/adapter-contract.md`. ACP types are generated: change `tools/Gorynych.AcpGen`, not `Acp.g.cs`;
   Codex's app-server types likewise: `tools/Gorynych.CodexGen`, not `Codex.g.cs`. AHP's types and
