@@ -150,5 +150,8 @@
   "environment": {
     "modelOption0CatalogSha256": "c95e24593eb75c8383f97cf95b132342bd2e9aafebd9a3d482d7ffdcf30c5e94",
     "modelOption0CurrentSha256": "7d2b5ce8bff1df4cdcef8c68310fe906f070035da185e4c0ad226d742e7a8dd6"
+  },
+  "modelOptionShapes": {
+    "modelOption0": "flat"
   }
 }

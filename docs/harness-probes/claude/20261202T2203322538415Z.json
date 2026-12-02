@@ -80,5 +80,6 @@
     "close": "not-recorded",
     "legacy": "retained-no-native-delete"
   },
-  "environment": {}
+  "environment": {},
+  "modelOptionShapes": {}
 }

@@ -142,5 +142,8 @@
   "environment": {
     "modelOption2CatalogSha256": "444b05bd4b793725d1633ee359da2aa1145ca587df5d0937efd33dde5e151854",
     "modelOption2CurrentSha256": "9073875e55046692769335bd1b305be9135c59a40ab37815a38459cc24ce417c"
+  },
+  "modelOptionShapes": {
+    "modelOption2": "flat"
   }
 }

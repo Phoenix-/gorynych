@@ -221,8 +221,10 @@ dotnet test tests/Gorynych.Tests/Gorynych.Tests.csproj --filter 'FullyQualifiedN
 Each successful probe writes a timestamped JSON file to `docs/harness-probes/<harness>/`
 with the harness version, UTC timestamp, normalized answers and separate close and delete outcomes.
 Absolute local paths are replaced, Codex platform details are masked, and model catalogues and
-selected model values are replaced by SHA-256 fingerprints. Older records did not separately
-record close outcomes; their `close` is `not-recorded`, with the original status in `legacy`.
+selected model values are replaced by SHA-256 fingerprints. A separate capability field keeps
+whether model options are grouped, flat, empty, mixed or unknown. Cleanup records retain status
+and error code/type only; full errors go to the console. Older records did not separately record
+close outcomes; their `close` is `not-recorded`, with the original status in `legacy`.
 The structural diff ignores timestamp, cleanup and session ID, and prints ACP capability changes
 separately from version and catalog/environment fingerprints. This is capability discovery only:
 it does not replace the live turn checks in step 2 or automatically change the matrix.

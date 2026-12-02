@@ -54,20 +54,26 @@ public sealed class HarnessProbeTests
     {
         string? closeError = null, deleteError = null;
         try { await call(AcpMethods.Agent.SessionClose); }
-        catch (Exception e) { closeError = e.Message; }
+        catch (Exception e) { Console.WriteLine($"{name}: close failed: {e.Message}"); closeError = ErrorCode(e); }
         var closed = closeError is null;
         var delete = "not-supported";
         if (name == "codex" && closed) delete = "closed-not-durable";
         else if (canDelete)
         {
             try { await call(AcpMethods.Agent.SessionDelete); delete = "deleted"; }
-            catch (JsonRpcException e) when (name == "codex" && e.Code == JsonRpcException.ResourceNotFound) { delete = "already-absent"; }
-            catch (Exception e) { delete = "failed"; deleteError = e.Message; }
+            catch (JsonRpcException e) when (name == "codex" && e.Code == JsonRpcException.ResourceNotFound)
+            { Console.WriteLine($"{name}: delete confirmed absent: {e.Message}"); delete = "already-absent"; deleteError = ErrorCode(e); }
+            catch (Exception e) { Console.WriteLine($"{name}: delete failed: {e.Message}"); delete = "failed"; deleteError = ErrorCode(e); }
         }
         var removed = delete is "deleted" or "already-absent" or "closed-not-durable";
         return new(closed ? "closed" : "failed", delete, closeError, deleteError,
             delete == "failed" || (!closed && !removed));
     }
+
+    static JsonObject CleanupNode(CleanupResult cleanup) => new() { ["close"] = cleanup.Close, ["delete"] = cleanup.Delete,
+        ["closeError"] = cleanup.CloseError, ["deleteError"] = cleanup.DeleteError, ["failed"] = cleanup.Failed };
+
+    static string ErrorCode(Exception e) => e is JsonRpcException rpc ? $"json-rpc:{rpc.Code}" : e.GetType().Name;
 
     static async Task<string?> VersionAsync(string executable, string cwd)
     {
@@ -131,14 +137,24 @@ public sealed class HarnessProbeTests
     {
         var root = original.DeepClone().AsObject();
         if (root["cleanup"] is JsonValue legacyCleanup && legacyCleanup.TryGetValue<string>(out var oldCleanup))
-            root["cleanup"] = new JsonObject { ["close"] = "not-recorded", ["legacy"] = oldCleanup };
+            root["cleanup"] = new JsonObject { ["close"] = "not-recorded", ["legacy"] = LegacyStatus(oldCleanup) };
+        if (root["cleanup"] is JsonObject cleanup)
+        {
+            if (cleanup["legacy"] is JsonValue legacyValue && legacyValue.TryGetValue<string>(out var status)) cleanup["legacy"] = LegacyStatus(status);
+            foreach (var key in new[] { "closeError", "deleteError" })
+                if (cleanup[key] is JsonValue value && value.TryGetValue<string>(out var text) && !Regex.IsMatch(text, @"^(?:[A-Za-z][A-Za-z0-9_.]*Exception|json-rpc:-?[0-9]+|unclassified)$"))
+                    cleanup[key] = "unclassified";
+        }
         if (root["environment"] is not JsonObject environment) root["environment"] = environment = new JsonObject();
+        if (root["modelOptionShapes"] is not JsonObject shapes) root["modelOptionShapes"] = shapes = new JsonObject();
         if (root["sessionNew"]?["configOptions"] is JsonArray options)
         {
             for (var i = 0; i < options.Count; i++)
                 if (options[i] is JsonObject option && ((string?)option["category"] == "model" || (string?)option["id"] == "model"))
                 {
                     var key = $"modelOption{i}";
+                    if (option["options"] is JsonArray shapeOptions && !shapes.ContainsKey(key))
+                        shapes[key] = shapeOptions.Count == 0 && environment.ContainsKey(key + "CatalogSha256") ? "unknown" : ModelShape(shapeOptions);
                     if (option["options"] is JsonArray models && (models.Count != 0 || !environment.ContainsKey(key + "CatalogSha256")))
                     {
                         environment[key + "CatalogSha256"] = Fingerprint(models);
@@ -153,6 +169,8 @@ public sealed class HarnessProbeTests
         }
         if (root["sessionNew"]?["models"] is JsonObject legacy)
         {
+            if (legacy["availableModels"] is JsonArray available && !shapes.ContainsKey("legacyModels"))
+                shapes["legacyModels"] = available.Count == 0 && environment.ContainsKey("legacy-availableModelsSha256") ? "unknown" : ModelShape(available);
             foreach (var key in new[] { "availableModels", "currentModelId" })
                 if (legacy[key] is { } value && !(value is JsonValue v && v.TryGetValue<string>(out var text) && text == "<configured-model>") &&
                     !(value is JsonArray arr && arr.Count == 0 && environment.ContainsKey("legacy-" + key + "Sha256")))
@@ -187,6 +205,25 @@ public sealed class HarnessProbeTests
         Paths(root);
         return root;
     }
+
+    internal static string ModelShape(JsonArray options)
+    {
+        if (options.Count == 0) return "empty";
+        var grouped = options.OfType<JsonObject>().Count(o => o["options"] is JsonArray);
+        var flat = options.OfType<JsonObject>().Count(o => o["value"] is JsonValue);
+        if (grouped + flat != options.Count) return "unknown";
+        return grouped == options.Count ? "grouped" : flat == options.Count ? "flat" : "mixed";
+    }
+
+    static string LegacyStatus(string value) => value switch
+    {
+        "retained-no-native-delete" => value,
+        "closed-not-durable" => value,
+        "deleted" => value,
+        "not-created" => value,
+        _ when value.StartsWith("delete-failed", StringComparison.Ordinal) => "delete-failed",
+        _ => "unclassified",
+    };
 
     static bool IsLocalPath(string value, string? property) =>
         Regex.IsMatch(value, @"^[A-Za-z]:[\\/]|^\\\\") ||
@@ -283,14 +320,14 @@ public sealed class HarnessProbeTests
         Task CloseFailure(string method) => method == AcpMethods.Agent.SessionClose
             ? Task.FromException(new TimeoutException("close timed out")) : Task.CompletedTask;
         var retained = await CleanupAsync("omp", false, CloseFailure);
-        Assert.IsTrue(retained.Failed); Assert.AreEqual("failed", retained.Close); Assert.AreEqual("close timed out", retained.CloseError);
+        Assert.IsTrue(retained.Failed); Assert.AreEqual("failed", retained.Close); Assert.AreEqual("TimeoutException", retained.CloseError);
         var deleted = await CleanupAsync("kimi", true, CloseFailure);
-        Assert.IsFalse(deleted.Failed); Assert.AreEqual("deleted", deleted.Delete); Assert.AreEqual("close timed out", deleted.CloseError);
+        Assert.IsFalse(deleted.Failed); Assert.AreEqual("deleted", deleted.Delete); Assert.AreEqual("TimeoutException", deleted.CloseError);
         Task CodexAbsent(string method) => method == AcpMethods.Agent.SessionClose
             ? Task.FromException(new TimeoutException("close timed out"))
             : Task.FromException(new JsonRpcException(JsonRpcException.ResourceNotFound, "not found"));
         var absent = await CleanupAsync("codex", true, CodexAbsent);
-        Assert.IsFalse(absent.Failed); Assert.AreEqual("already-absent", absent.Delete); Assert.AreEqual("close timed out", absent.CloseError);
+        Assert.IsFalse(absent.Failed); Assert.AreEqual("already-absent", absent.Delete); Assert.AreEqual("TimeoutException", absent.CloseError); Assert.AreEqual("json-rpc:-32002", absent.DeleteError);
         var failedDelete = await CleanupAsync("kimi", true, method => method == AcpMethods.Agent.SessionDelete
             ? Task.FromException(new JsonRpcException(JsonRpcException.ResourceNotFound, "not found")) : Task.CompletedTask);
         Assert.IsTrue(failedDelete.Failed); Assert.AreEqual("failed", failedDelete.Delete);
@@ -320,6 +357,36 @@ public sealed class HarnessProbeTests
         Assert.IsTrue(Diff(a, b).All(IsEnvironmentChange));
         b["initialize"]!["extraCapability"] = true;
         Assert.IsTrue(Diff(a, b).Any(c => !IsEnvironmentChange(c)));
+    }
+
+    [TestMethod]
+    public void ModelSelectorShape_RemainsAnAcpCapabilityAcrossNormalization()
+    {
+        var flat = JsonNode.Parse("""{"sessionNew":{"configOptions":[{"id":"model","category":"model","options":[{"value":"x"}]}]}}""")!.AsObject();
+        var grouped = flat.DeepClone().AsObject();
+        grouped["sessionNew"]!["configOptions"]![0]!["options"] = JsonNode.Parse("""[{"group":"provider","options":[{"value":"x"}]}]""");
+        var empty = flat.DeepClone().AsObject(); empty["sessionNew"]!["configOptions"]![0]!["options"] = new JsonArray();
+        Assert.AreEqual("flat", (string?)Normalize(flat)["modelOptionShapes"]?["modelOption0"]);
+        Assert.AreEqual("grouped", (string?)Normalize(grouped)["modelOptionShapes"]?["modelOption0"]);
+        Assert.AreEqual("empty", (string?)Normalize(empty)["modelOptionShapes"]?["modelOption0"]);
+        Assert.IsTrue(Diff(flat, grouped).Any(c => c.StartsWith("$.modelOptionShapes.modelOption0:", StringComparison.Ordinal) && !IsEnvironmentChange(c)));
+        Assert.IsTrue(Diff(grouped, empty).Any(c => c.StartsWith("$.modelOptionShapes.modelOption0:", StringComparison.Ordinal) && !IsEnvironmentChange(c)));
+        Assert.IsTrue(JsonNode.DeepEquals(Normalize(grouped), Normalize(Normalize(grouped))));
+        var old = Normalize(grouped); old.AsObject().Remove("modelOptionShapes");
+        Assert.AreEqual("unknown", (string?)Normalize(old)["modelOptionShapes"]?["modelOption0"]);
+    }
+
+    [TestMethod]
+    public async Task CleanupErrors_NeverPersistTheExceptionMessage()
+    {
+        const string secret = @"C:\Users\private\session";
+        var cleanup = await CleanupAsync("omp", false, _ => Task.FromException(new IOException("Cannot close session in " + secret)));
+        Assert.AreEqual("IOException", cleanup.CloseError);
+        Assert.IsFalse(CleanupNode(cleanup).ToJsonString().Contains("private", StringComparison.Ordinal));
+        var legacy = Normalize(new JsonObject { ["cleanup"] = new JsonObject { ["legacy"] = "delete-failed: " + secret, ["closeError"] = "Cannot close session in " + secret } });
+        Assert.AreEqual("delete-failed", (string?)legacy["cleanup"]?["legacy"]);
+        Assert.AreEqual("unclassified", (string?)legacy["cleanup"]?["closeError"]);
+        Assert.IsFalse(legacy.ToJsonString().Contains("private", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -373,9 +440,7 @@ public sealed class HarnessProbeTests
                 var fileDir = Path.Combine(dir, target.Name); Directory.CreateDirectory(fileDir);
                 var previous = Directory.GetFiles(fileDir, "*.json").Order(StringComparer.Ordinal).LastOrDefault();
                 var record = Normalize(new JsonObject { ["harness"] = target.Name, ["version"] = target.Version, ["recordedAtUtc"] = DateTimeOffset.UtcNow.ToString("O"),
-                    ["initialize"] = init?.DeepClone(), ["sessionNew"] = created?.DeepClone(), ["cleanup"] = cleanup is null ? null : new JsonObject {
-                        ["close"] = cleanup.Close, ["delete"] = cleanup.Delete, ["closeError"] = cleanup.CloseError,
-                        ["deleteError"] = cleanup.DeleteError, ["failed"] = cleanup.Failed } });
+                    ["initialize"] = init?.DeepClone(), ["sessionNew"] = created?.DeepClone(), ["cleanup"] = cleanup is null ? null : CleanupNode(cleanup) });
                 var path = Path.Combine(fileDir, DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffffffZ") + ".json");
                 if (previous is null) Console.WriteLine($"{target.Name}: first record");
                 else

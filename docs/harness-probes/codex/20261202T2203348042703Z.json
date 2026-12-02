@@ -132,11 +132,14 @@
   },
   "cleanup": {
     "close": "not-recorded",
-    "legacy": "delete-failed: Codex has no saved thread 01a238c8-ce0c-73a3-951c-df2eb2140c88: it never had a turn, or it was deleted."
+    "legacy": "delete-failed"
   },
   "environment": {
     "modelOption1CatalogSha256": "08139c040b101ac47320a5ed639c6ada8f99ab6781deb2cc04d0913a61cc3798",
     "modelOption1CurrentSha256": "b6e3e7135ae917df57d7b9eb8cb1398d5f107176e20b90c8902b035659399c23",
     "platformSha256": "cb428c29f78cb9ba28cbec7b5e9db89b076aca52798ca99595ee40c6aca63277"
+  },
+  "modelOptionShapes": {
+    "modelOption1": "flat"
   }
 }
