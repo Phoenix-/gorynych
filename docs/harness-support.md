@@ -141,7 +141,7 @@ its own since its surface differs.
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
 | P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service wake not checked |
 | P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service-delivered peer turns not checked |
-| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ ours: turn-bound results not implemented |
+| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ ours/upstream: no proven complete native terminal barrier; turn-bound results off |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
@@ -281,7 +281,7 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
 | P5, P6 | ✅ live: resume then prompt in a new process, as the service wakes a session |
-| P7 | ❌ ours: the evidence is there, in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several |
+| P7 | ❌ ours: partial evidence exists, in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
 | P8 | ✅ live |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
 | F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |

@@ -1126,6 +1126,26 @@ replays the whole history. No ACP delete exists, so Gorynych uses a tombstone. A
 omp's own generated titles. A complete unpaged list is supplemented with the router's open
 sessions; paged results are left unchanged.
 
+### Peer-turn evidence boundary
+
+The 19.3.0 wire probe shows an accepted `reply_message` receipt inside a completed bash
+call's `rawOutput.details.toolCommands[]`; several tool commands may appear in one bash call.
+In the 19.4.1 source, tool-command dispatch records `exitCode`, validated arguments and the
+inner MCP result. An MCP error has `isError` and a nonzero exit; a caught transport failure
+can lack `rawContent` altogether. Only the exact versioned pre-accept refusal from the managed
+peers server proves that an empty reply was rejected before dispatch. Generic errors are not
+such proof. The task tool reports nested agent progress inside its own details; those nested
+calls must not be attributed to the parent turn.
+
+P7 remains off. The ACP source tracks asynchronous prompt event handlers, but its normal
+`agent_end` path settles the prompt without explicitly draining that handler set. It also
+logs and swallows an event-handler failure. The source documents that an `agent_end` may
+overtake a `message_end`; it does not establish an equivalent complete, lossless terminal
+barrier for every tool edge. A terminal without a seen reply therefore cannot yet prove there
+was no reply. A bounded delay or an absent tool update is not evidence. Enable negotiation only
+after an ordered and lossless terminal or equivalent native evidence is established, and test
+late, missing, cancelled, ambiguous and subagent edges against it.
+
 The opt-in smoke on 19.3.0 used `litellm/deepseek-v4-pro`: a real peer `list_agents`
 returned successfully without an approval, `sleep 60` produced a permission request, cancel
 ended it as `cancelled`, and a fresh adapter resumed the session. Peer-turn result extraction
