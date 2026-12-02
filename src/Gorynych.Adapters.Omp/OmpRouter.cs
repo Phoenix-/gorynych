@@ -760,7 +760,8 @@ internal sealed class OmpRouter
                 OmpModes.AddTo(result, lane.Mode);
                 break;
             case AcpMethods.Agent.SessionList when (result?["sessions"]) is JsonArray sessions:
-
+                if (request.Params?["cursor"] is null && result?["nextCursor"] is null)
+                    MergeOpen(sessions, Str(request.Params?["cwd"]));
                 break;
         }
         if (request.SessionId is { } ended
@@ -773,6 +774,20 @@ internal sealed class OmpRouter
             StopIfIdle(lane);
         }
         await ToServiceAsync(message);
+    }
+
+    // Only merge into a complete, unpaged list: adding rows to a page would break its cursor.
+    void MergeOpen(JsonArray sessions, string? cwd)
+    {
+        var ids = sessions.Select(s => Str(s?["sessionId"])).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        List<KeyValuePair<string, Live>> snapshot;
+        lock (gate) snapshot = live.ToList();
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var (id, session) in snapshot)
+        {
+            if (!ids.Add(id) || (cwd is not null && !string.Equals(cwd, session.Cwd, comparison))) continue;
+            sessions.Add((JsonNode)new JsonObject { ["sessionId"] = id, ["cwd"] = session.Cwd });
+        }
     }
 
     /// <summary>

@@ -17,6 +17,9 @@ public sealed class OmpAdapterOptions
 public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
 {
     public static readonly string[] CheckedVersions = ["19.3.0"];
+    internal static string? VersionWarning(string? version) =>
+        version is not null && CheckedVersions.Contains(version, StringComparer.Ordinal) ? null :
+        $"omp: warning: version {version ?? "unknown"} is not one Gorynych was checked against ({string.Join(", ", CheckedVersions)})";
     public string Name => "omp";
     public string DisplayName => "Oh My Pi";
 
@@ -57,7 +60,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = options.DataDirectory,
         };
         foreach (var arg in OmpLaunch.Arguments(overlay, mode == OmpModes.FullAccess, options.Instructions)) psi.ArgumentList.Add(arg);
-        options.Log?.Invoke($"omp: warning: version unknown; Gorynych was checked against {string.Join(", ", CheckedVersions)}");
+        if (VersionWarning(null) is { } warning) options.Log?.Invoke(warning);
         var process = Process.Start(psi) ?? throw new InvalidOperationException("omp --mode acp did not start");
         options.Log?.Invoke($"omp: started {executable} ({mode.Id}), pid {process.Id}");
         _ = Task.Run(async () =>
