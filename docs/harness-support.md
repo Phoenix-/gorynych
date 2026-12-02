@@ -121,41 +121,41 @@ Not a feature: **archive**. Gorynych's archive is its own overlay by design
 Claude TUI is Claude Code's fallback transport (`--claude-transport tui`), checked as a harness of
 its own since its surface differs.
 
-| ID | Claude headless | Claude TUI | Codex | Kimi | DSH |
-| --- | --- | --- | --- | --- | --- |
-| C1 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C2 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C3 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C4 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C5 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C6 | ✅ | ✅ | ✅ | ✅ | 🟡 design: a shell escalation is refused, not asked; file writes ask |
-| C7 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C8 | 🟡 ours: only sessions it started; others by `gorynych-adopt-claude` | 🟡 as headless | ✅ | 🟡 upstream: `cursor` ignored | 🟡 upstream: no title or time |
-| C9 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C10 | ✅ | ❌ upstream: no surface in the TUI | ✅ | ✅ | ✅ (mode: one process per mode) |
-| C11 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| C12 | ✅ | ✅ | ✅ | ✅ native delete | 🟡 upstream: durable at once, no delete: tombstone |
-| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ |
-| P2 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ |
-| P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) |
-| P5 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| P6 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart |
-| P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ |
-| P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ |
-| F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not |
-| F2 | ✅ stdin | ✅ channel | ❌ ours: `turn/steer` could carry it | ❌ upstream | ❌ upstream |
-| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL |
-| F4 | ✅ | ❌ needs the terminal | ✅ | ❌ upstream | ❌ upstream |
-| F5 | ✅ | 🟡 native `ai-title` only | ✅ | ❌ upstream | ✅ native generator |
-| F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone |
-| F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile |
-| F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals |
-| F9 | ✅ | ❌ ours: not advertised | ❌ ours: not advertised | ❔ advertised (`image: true`), not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 |
-| F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update |
-| F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only |
-| F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows |
+| ID | Claude headless | Claude TUI | Codex | Kimi | DSH | Oh My Pi 19.3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| C1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ per-launch flags and overlay |
+| C2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ native process-tree probe; shared MCP disabled |
+| C3 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 ours: adapter smoke: one text block; multi-block not checked |
+| C4 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 ours: adapter smoke: cancel during sleep; pre-turn cancel not checked |
+| C5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ adapter smoke: streamed tool call and answer |
+| C6 | ✅ | ✅ | ✅ | ✅ | 🟡 design: a shell escalation is refused, not asked; file writes ask | 🟡 upstream: native gate plus form elicitations; default bash approval checked |
+| C7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ adapter smoke: resume in a fresh adapter |
+| C8 | 🟡 ours: only sessions it started; others by `gorynych-adopt-claude` | 🟡 as headless | ✅ | 🟡 upstream: `cursor` ignored | 🟡 upstream: no title or time | 🟡 upstream: native list paged; ACP title generation off |
+| C9 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ adapter smoke: close and resume |
+| C10 | ✅ | ❌ upstream: no surface in the TUI | ✅ | ✅ | ✅ (mode: one process per mode) | ✅ native model and thinking; per-process permission selector |
+| C11 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 upstream: 19.3 provider failures can look like refusal; upstream fix unreleased |
+| C12 | ✅ | ✅ | ✅ | ✅ native delete | 🟡 upstream: durable at once, no delete: tombstone | 🟡 upstream: durable draft; no delete, tombstone |
+| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ | 🟡 ours: peer server reached on new; adapter resume with server not checked |
+| P2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ list_agents unasked in default smoke; policies not overridden |
+| P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ | ✅ full-access marked; router fake test |
+| P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
+| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service wake not checked |
+| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service-delivered peer turns not checked |
+| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ ours: turn-bound results not implemented |
+| P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
+| P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
+| F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
+| F2 | ✅ stdin | ✅ channel | ❌ ours: `turn/steer` could carry it | ❌ upstream | ❌ upstream | ❌ no live-note path |
+| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | ❔ full load replay native; service catch-up not verified |
+| F4 | ✅ | ❌ needs the terminal | ✅ | ❌ upstream | ❌ upstream | ❌ no native title setter |
+| F5 | ✅ | 🟡 native `ai-title` only | ✅ | ❌ upstream | ✅ native generator | ❌ ACP title generation disabled |
+| F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
+| F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile | 🟡 ours: form relay; native ask not live checked here |
+| F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals | 🟡 ours: native plan in source; not live checked here |
+| F9 | ✅ | ❌ ours: not advertised | ❌ ours: not advertised | ❔ advertised (`image: true`), not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | 🟡 ours: image advertised; not live checked |
+| F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update | ❔ background-work marking not established |
+| F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | ❔ native lease handling not checked |
+| F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |
 
 ## 4. Summary
 
@@ -164,15 +164,14 @@ its own since its surface differs.
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
-| Oh My Pi 19.3 | adapter in progress | 🟡 C6, C11, C12 | 🔴 P7 | 🟡 F3 | — |
+| Oh My Pi 19.3 | adapter in progress | 🟡 C3, C4, C6, C11 | 🔴 P5, P6, P7 | 🔴 F3 | — |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
 | DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
 
 **Status** (decided 2 December 2026): *supported* harnesses get new work; *frozen* ones are still
 built, tested and runnable, but get none, and may be removed once Oh My Pi has proven itself:
 it fronts the same DeepSeek models and the user's other providers through one native ACP
-adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi's lights are the candidate's
-of [§6](#6-candidates) until its adapter exists.
+adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi has an adapter and a first live smoke; incomplete adapter-level evidence is marked in the matrix.
 
 What would move each up:
 
@@ -256,8 +255,7 @@ A harness under consideration is checked against §2 before an adapter is writte
 `omp --mode acp` (native ACP), checked on 2 December 2026: the installed 19.3.0 live (with the
 minimal client of §5 and the stand-in `gorynych` server; turns on `openai-codex/gpt-6.1-terra`
 and `litellm/deepseek-v4-pro`),
-and the 19.4.1 source from npm (`src/modes/acp/`). No adapter exists; a cell says what an adapter
-would get.
+and the 19.4.1 source from npm (`src/modes/acp/`). The native audit below predates the adapter; the matrix records adapter-level evidence.
 
 Per-launch surface, all without touching `~/.omp`: `--config <overlay.yml>` (any setting, for
 this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cached|write|yolo`,
@@ -276,11 +274,11 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | C8 | ✅ list with title, `updatedAt` (code) |
 | C9 | ✅ `close` |
 | C10 | ✅ live: mode (`default`, `plan`), model (the user's providers), `thinking` |
-| C11 | 🟡 live: an authentication failure is `-32603` with omp's own text in `data.details` (✅); a provider failure (server not reachable) is an agent message with omp's text and `stopReason: "refusal"`, not an error (upstream) |
+| C11 | 🟡 live: an authentication failure is `-32603` with omp's own text in `data.details` (✅); a provider failure (server not reachable) is an agent message with omp's text and `stopReason: "refusal"`, not an error (upstream). [b6c5b030b1](https://github.com/can1357/oh-my-pi/commit/b6c5b030b1) fixes terminal provider failures upstream; unreleased at this audit |
 | C12 | 🟡 upstream: live, `session/new` is durable at once and listed with no title and `_meta.messageCount: 0`, so a draft is provably empty, but there is no `session/delete`: a tombstone, as DSH |
 | P1 | ✅ live, also after `session/resume` in a new process; omp exposes MCP tools as commands inside its `bash` tool (`mcp__gorynych_reply_message --message-id … --text …`), not as tools of their own |
-| P2 | 🟡 ours: `yolo` runs them; live, under `always-ask` the gorynych call asked like any tool. omp's `tools.approval` record (`allow`/`prompt`/`deny` per tool, honoured in every mode) can allow them per launch; whether an overlay merges with the user's own record, keeping their deny rules, is not checked |
-| P3 | 🟡 ours: full access is a process option (`--approval-mode yolo`), so one process per mode, as DSH |
+| P2 | ✅ adapter smoke: list_agents ran unasked under implicit default. The overlay never sets tools.approval; omp deep-merges records, but a same-key overlay could override a user deny. Under always-ask the call asks, so that mode is not offered |
+| P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
 | P5, P6 | ✅ live: resume then prompt in a new process, as the service wakes a session |
 | P7 | ❌ ours: the evidence is there, in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several |
@@ -299,9 +297,6 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | F11 | ❔ `omp session lease` shows which sessions a running omp owns |
 | F12 | ❔ runs on Bun, cross-platform |
 
-Lights: **Core** 🟡 (C6 and C12 upstream, C11 in part). **Peer** 🔴 P7, ours; with P7 built and
-P2/P3 done in the adapter it would be 🟡 (P4 per launch only). **Parity** 🟡 (F1 ✅, F3 🟡). The
-upstream gaps: some approvals as forms, provider errors as refusals, no delete, titles off in ACP.
-Unlike Kimi and DSH, steering already is upstream.
+The native audit found gaps in approval forms, provider errors as refusals in 19.3, native delete and title generation in ACP. Steering already exists upstream. The matrix and summary now distinguish native evidence from adapter-level verification.
 
 The probes left a few sessions in omp's own store (folder `D:\tmp\hprobe\ws`).

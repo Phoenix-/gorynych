@@ -125,6 +125,9 @@ public sealed class OmpAdapterTests
     [TestMethod]
     public void VersionWarning_RecognizesOnlyCheckedVersions()
     {
+        Assert.AreEqual("19.3.0", OmpAdapter.ParseVersion("omp/19.3.0\r\n"));
+        Assert.IsNull(OmpAdapter.ParseVersion("19.3.0"));
+        Assert.IsNull(OmpAdapter.ParseVersion("omp/19.3.0 extra"));
         CollectionAssert.AreEqual(new[] { "19.3.0" }, OmpAdapter.CheckedVersions);
         Assert.IsNull(OmpAdapter.VersionWarning("19.3.0"));
         StringAssert.Contains(OmpAdapter.VersionWarning("19.4.1")!, "19.4.1");

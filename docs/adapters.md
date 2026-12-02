@@ -1096,6 +1096,40 @@ close, delete and shutdown. The service asks once per session (the overlay keeps
 - Pre-allowing tools, for every harness at once.
 - `thread/settings/update` (experimental) to apply an option before the next turn.
 
+## Oh My Pi
+
+The adapter starts `omp --mode acp --config <data>/omp/gorynych.yml` in its own data folder.
+The executable is found on PATH or set with `--omp-executable`. At adapter startup a
+five-second, fail-open `omp --version` check warns for unknown or unchecked versions; 19.3.0
+is checked. The overlay contains only `mcp.shared: false`, keeping MCP processes under omp
+instead of a shared daemon, and never changes `~/.omp` or `tools.approval`. The service's
+peer instructions are added with `--append-system-prompt`; omp presents MCP tools as bash
+commands such as `mcp__gorynych_list_agents`.
+
+The permission selector is separate from omp's native default/plan workflow selector. Its
+`default` (Ask) process has no approval-mode flag: omp's ACP gate asks for shell commands
+and its own rules remain in force. Its `full-access` process uses explicit
+`--approval-mode yolo` and is marked `gorynych/fullAccess`; user deny rules still apply.
+The router closes and resumes a session in the other process when its permission mode changes.
+`always-ask`, `always-ask-cached` and `write` are not offered: they can raise form
+elicitations for peer tools, and cached approval can persist across sessions. A bash permission
+is titled by its command, so the service's exact peer-tool-title pre-allow does not match it.
+The default path did run `list_agents` without an approval in the live smoke; this does not
+override the person's deny rules.
+
+omp's native `_session/steering` is passed on. A bare `promptRequired` gains
+`reason: noRunningTurn`; a `failed` outcome becomes the contract's refusal error.
+New sessions are durable immediately, and `session/resume` replays nothing; `session/load`
+replays the whole history. No ACP delete exists, so Gorynych uses a tombstone. ACP mode disables
+omp's own generated titles. A complete unpaged list is supplemented with the router's open
+sessions; paged results are left unchanged.
+
+The opt-in smoke on 19.3.0 used `litellm/deepseek-v4-pro`: a real peer `list_agents`
+returned successfully without an approval, `sleep 60` produced a permission request, cancel
+ended it as `cancelled`, and a fresh adapter resumed the session. Peer-turn result extraction
+(P7) and the broader automated harness capability/version regression probe remain to be built;
+the bounded startup version check above is implemented.
+
 ## DeepSeek Harness
 
 DeepSeek Harness (DSH) speaks ACP itself (`dsh --profile acp`), so the adapter is not a

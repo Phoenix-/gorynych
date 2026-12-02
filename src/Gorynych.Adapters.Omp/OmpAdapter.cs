@@ -26,11 +26,19 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
     public async Task<AgentInstance> StartAsync(CancellationToken ct)
     {
         Directory.CreateDirectory(options.DataDirectory);
-        var main = await StartLaneAsync(OmpModes.ReadOnly, ct);
+        var executable = options.Launch is null ? options.Executable ?? ExecutableLocator.Find("omp")
+            ?? throw new InvalidOperationException("omp was not found on PATH") : null;
+        if (executable is not null)
+        {
+            var version = await ReadVersionAsync(executable, options.DataDirectory, ct);
+            options.Log?.Invoke($"omp: version {version ?? "unknown"}");
+            if (VersionWarning(version) is { } warning) options.Log?.Invoke(warning);
+        }
+        var main = await StartLaneAsync(OmpModes.ReadOnly, executable, ct);
         var link = new DuplexLink();
         var modes = new OmpModeStore(Path.Combine(options.DataDirectory, "modes.json"), options.Log);
         var router = new OmpRouter(options, link.AgentEnd, main,
-            mode => StartLaneAsync(mode, CancellationToken.None), modes);
+            mode => StartLaneAsync(mode, executable, CancellationToken.None), modes);
         router.Start();
         var (input, output) = link.ClientEnd;
         return new AgentInstance(input, output, router.Completion, async () =>
@@ -40,27 +48,62 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         });
     }
 
-    async Task<OmpLane> StartLaneAsync(OmpMode mode, CancellationToken ct)
+    async Task<OmpLane> StartLaneAsync(OmpMode mode, string? executable, CancellationToken ct)
     {
         var overlay = Path.Combine(options.DataDirectory, "gorynych.yml");
         AtomicFile.WriteAllText(overlay, OmpLaunch.Overlay);
         var agent = options.Launch is { } launch
             ? await launch(mode == OmpModes.FullAccess, overlay, ct)
-            : StartProcess(overlay, mode);
+            : StartProcess(executable!, overlay, mode);
         return new OmpLane(mode, agent.Input, agent.Output, agent.Exited, () => agent.DisposeAsync());
     }
 
-    AgentInstance StartProcess(string overlay, OmpMode mode)
+    internal static string? ParseVersion(string line)
     {
-        var executable = options.Executable ?? ExecutableLocator.Find("omp")
-            ?? throw new InvalidOperationException("omp was not found on PATH");
+        var value = line.Trim();
+        if (!value.StartsWith("omp/", StringComparison.Ordinal)) return null;
+        value = value[4..];
+        return value.Length > 0 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+') ? value : null;
+    }
+
+    internal static async Task<string?> ReadVersionAsync(string executable, string cwd, CancellationToken ct)
+    {
+        try
+        {
+            using var process = new Process { StartInfo = new ProcessStartInfo(executable)
+            {
+                WorkingDirectory = cwd, RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false, CreateNoWindow = true,
+            } };
+            process.StartInfo.ArgumentList.Add("--version");
+            if (!process.Start()) return null;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                var output = process.StandardOutput.ReadLineAsync(timeout.Token).AsTask();
+                var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+                await process.WaitForExitAsync(timeout.Token);
+                await stderr;
+                return process.ExitCode == 0 && await output is { } line ? ParseVersion(line) : null;
+            }
+            finally
+            {
+                if (!process.HasExited) try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or InvalidOperationException) { return null; }
+    }
+
+    AgentInstance StartProcess(string executable, string overlay, OmpMode mode)
+    {
         var psi = new ProcessStartInfo(executable)
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = options.DataDirectory,
         };
         foreach (var arg in OmpLaunch.Arguments(overlay, mode == OmpModes.FullAccess, options.Instructions)) psi.ArgumentList.Add(arg);
-        if (VersionWarning(null) is { } warning) options.Log?.Invoke(warning);
         var process = Process.Start(psi) ?? throw new InvalidOperationException("omp --mode acp did not start");
         options.Log?.Invoke($"omp: started {executable} ({mode.Id}), pid {process.Id}");
         _ = Task.Run(async () =>
