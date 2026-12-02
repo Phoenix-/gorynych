@@ -42,13 +42,29 @@ The design, its decisions and the probes behind them: [docs/design.md](docs/desi
 
 ## What works today
 
+How well each harness is supported, by tier ([criteria and details](docs/harness-support.md)):
+
+| Harness | Status | Core | Peer | Parity |
+| --- | --- | --- | --- | --- |
+| Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 |
+| Codex | supported | 🟢 | 🟢 | 🟢 |
+| Claude Code (TUI fallback) | fallback | 🔴 | 🔴 | 🔴 |
+| Oh My Pi | adapter in progress | 🟡 | 🔴 | 🟡 |
+| Kimi Code 2.8.1 | frozen | 🟢 | 🔴 | 🔴 |
+| DeepSeek Harness | frozen | 🟡 | 🔴 | 🔴 |
+
+Core: work with it as in its own UI. Peer: other sessions can ask, message and delegate to it,
+and its answers come back. Parity: steering, history made outside Gorynych, native names.
+Frozen: still built and runnable, but no new work; Oh My Pi is to take their place, DeepSeek
+models included.
+
 - **Claude Code**: streamed answers and thoughts, approvals, questions as forms, model, effort
   and mode selectors, names, resume after a restart, images in prompts; the TUI fallback
   (Windows) with the same feed through hooks.
-- **Kimi Code** through `kimi acp`.
+- **Kimi Code** through `kimi acp` (frozen, see above).
 - **Codex** through `codex app-server`: feed, approvals and questions, Codex's permission modes
   (including its automatic reviewer, "Approve for me"), model and effort, names, resume.
-- **DeepSeek Harness** through `dsh --profile acp` (a developer preview, on your own DeepSeek
+- **DeepSeek Harness** (frozen, see above) through `dsh --profile acp` (a developer preview, on your own DeepSeek
   API key): feed, model and effort, resume. Its shell is read-only in Gorynych, and every file
   write asks you, so DSH's Windows sandbox never changes a folder's ACL.
 - **Peers:** `list_agents`, asynchronous `send_message`/`reply_message` with automatic wake,

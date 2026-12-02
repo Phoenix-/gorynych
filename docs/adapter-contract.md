@@ -673,7 +673,8 @@ DSH speaks ACP, and its adapter is a thin proxy.
 
 ## 14. Checking a new adapter
 
-1. Go through §1–§12 and fill in a column of the table above, marking every MUST it cannot meet.
+1. Go through §1–§12 and fill in a column of the table above, marking every MUST it cannot meet;
+   then check it against the tiers of [harness-support.md](harness-support.md).
 2. The service side of each feature is covered by contract tests against scripted agents
    (`tests/Gorynych.Tests`: `SessionLifecycleTests`, `OpinionTurnTests`, `SessionTreeTests`,
    `ArchiveTests`, `WakeTests`, `StableAcpTests`, `AutoTitleTests`). A new adapter needs tests of its own translation, as
