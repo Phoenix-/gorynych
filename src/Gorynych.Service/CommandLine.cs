@@ -22,7 +22,7 @@ internal sealed class CommandLine
         Usage:
           Gorynych.Service [serve] [service options]
               runs the service in the foreground (docs/service-protocol.md)
-          Gorynych.Service acp --agent claude|kimi|codex|dsh [--pipe <name>] [service options]
+          Gorynych.Service acp --agent claude|kimi|codex|dsh|omp [--pipe <name>] [service options]
               the stdio bridge for ACP clients such as Zed; starts the service when its pipe is missing
           Gorynych.Service shutdown [--pipe <name>]
               asks the running service to exit and waits for it
@@ -63,7 +63,8 @@ internal sealed class CommandLine
         Service options:
           --pipe <name>                         the endpoint (default gorynych-acp-<user name>)
           --data <dir>                          the data folder (default %LOCALAPPDATA%\Gorynych)
-          --default-agent claude|kimi|codex|dsh
+          --default-agent claude|kimi|codex|dsh|omp
+          --omp-executable <path>
           --claude-model <model>
           --unload-after <minutes>              how long an idle session with no client stays loaded (default 10)
           --claude-transport headless|tui
@@ -83,18 +84,18 @@ internal sealed class CommandLine
           --console                             also log to the console (not for acp and task install)
 
         The service starts its adapter hosts itself, as
-          Gorynych.Service host --adapter claude|kimi|codex|dsh [--pipe <name>] [--data <dir>] [adapter options]
+          Gorynych.Service host --adapter claude|kimi|codex|dsh|omp [--pipe <name>] [--data <dir>] [adapter options]
 
         """;
 
     static readonly string[] ServiceValues =
-        ["--pipe", "--data", "--default-agent", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance"];
+        ["--pipe", "--data", "--default-agent", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance"];
 
     /// <summary>The options an adapter host takes: those of the adapters, and where the service is.</summary>
-    static readonly string[] HostValues = ["--adapter", "--slot", "--pipe", "--data", "--claude-model", "--claude-transport", "--claude-channels"];
+    static readonly string[] HostValues = ["--adapter", "--slot", "--pipe", "--data", "--claude-model", "--claude-transport", "--claude-channels", "--omp-executable"];
 
     /// <summary>The adapters a host runs, as the service names them.</summary>
-    public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh"];
+    public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp"];
     static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies"];
 
     readonly List<(string Name, string? Value)> options = [];

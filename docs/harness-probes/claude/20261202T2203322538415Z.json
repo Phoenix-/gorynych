@@ -1,0 +1,85 @@
+{
+  "harness": "claude",
+  "version": "2.1.332 (Claude Code)",
+  "recordedAtUtc": "2026-12-02T22:03:32.2538287\u002B00:00",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": false,
+      "promptCapabilities": {
+        "image": true,
+        "audio": false,
+        "embeddedContext": false
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "systemPrompt": {},
+        "resume": {},
+        "close": {}
+      },
+      "_meta": {
+        "gorynych/replayFrom": true,
+        "gorynych/setTitle": true,
+        "gorynych/autoTitle": false
+      }
+    },
+    "authMethods": [],
+    "agentInfo": {
+      "name": "claude-code",
+      "title": "Claude Code",
+      "version": "gorynych-adapter"
+    },
+    "_meta": {
+      "steering": {
+        "supported": true
+      },
+      "gorynych/reportNoteReceipt": false,
+      "gorynych/reportNoteAck": false,
+      "gorynych/claudePromptObservation": false,
+      "gorynych/peerTerminalAdapter": false
+    }
+  },
+  "sessionNew": {
+    "sessionId": "4253e07e-3b16-4132-a73c-651c776faf26",
+    "configOptions": [
+      {
+        "type": "select",
+        "currentValue": "default",
+        "options": [
+          {
+            "value": "default",
+            "name": "Ask",
+            "description": "Claude asks before it edits files or runs commands"
+          },
+          {
+            "value": "acceptEdits",
+            "name": "Accept edits",
+            "description": "File edits go ahead; commands still ask"
+          },
+          {
+            "value": "plan",
+            "name": "Plan",
+            "description": "Claude plans and changes nothing"
+          },
+          {
+            "value": "bypassPermissions",
+            "name": "Full access",
+            "description": "Claude asks nothing at all: it runs any command and changes any file, outside this folder too",
+            "_meta": {
+              "gorynych/fullAccess": true
+            }
+          }
+        ],
+        "id": "mode",
+        "name": "Permissions",
+        "category": "mode"
+      }
+    ]
+  },
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "retained-no-native-delete"
+  },
+  "environment": {},
+  "modelOptionShapes": {}
+}

@@ -264,7 +264,8 @@ internal static class StatusCommand
             if (candidate.Equals("claude", StringComparison.OrdinalIgnoreCase)
                 || candidate.Equals("codex", StringComparison.OrdinalIgnoreCase)
                 || candidate.Equals("kimi", StringComparison.OrdinalIgnoreCase)
-                || candidate.Equals("dsh", StringComparison.OrdinalIgnoreCase))
+                || candidate.Equals("dsh", StringComparison.OrdinalIgnoreCase)
+                || candidate.Equals("omp", StringComparison.OrdinalIgnoreCase))
                 return "harness";
             if (adapter is "kimi" or "dsh" && candidate.Equals("node", StringComparison.OrdinalIgnoreCase)) return "harness";
         }
@@ -345,7 +346,8 @@ internal static class StatusCommand
         return name.Equals("claude", StringComparison.OrdinalIgnoreCase)
             || name.Equals("codex", StringComparison.OrdinalIgnoreCase)
             || name.Equals("kimi", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("dsh", StringComparison.OrdinalIgnoreCase);
+            || name.Equals("dsh", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("omp", StringComparison.OrdinalIgnoreCase);
     }
 
     static DateTime? Parse(string? text) =>

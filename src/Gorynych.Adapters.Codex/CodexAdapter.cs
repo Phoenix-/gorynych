@@ -169,7 +169,7 @@ public sealed class CodexAdapter(CodexAdapterOptions options) : IAgentAdapter
     /// <c>codex</c> on PATH. On Windows npm installs a <c>codex.cmd</c> shim that starts node, which
     /// starts the native <c>codex.exe</c>; that one is used directly when it is where npm puts it.
     /// </summary>
-    static string? FindCodex()
+    internal static string? FindCodex()
     {
         var found = ExecutableLocator.Find("codex");
         if (found is null || !OperatingSystem.IsWindows() || found.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return found;

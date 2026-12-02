@@ -1,0 +1,106 @@
+{
+  "harness": "dsh",
+  "version": "0.2.2-rc.5",
+  "recordedAtUtc": "2026-12-02T22:03:31.7526350\u002B00:00",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentInfo": {
+      "name": "deepseek-harness-acp",
+      "version": "0.0.1"
+    },
+    "agentCapabilities": {
+      "mcpCapabilities": {
+        "http": true
+      },
+      "promptCapabilities": {
+        "image": false,
+        "audio": false,
+        "embeddedContext": false
+      },
+      "sessionCapabilities": {
+        "close": {},
+        "list": {},
+        "resume": {}
+      },
+      "_meta": {
+        "gorynych/unloadAfter": 120
+      }
+    },
+    "authMethods": []
+  },
+  "sessionNew": {
+    "sessionId": "e5c27cc2-2189-4c5a-a847-3bf9b67cdf6a",
+    "configOptions": [
+      {
+        "type": "select",
+        "currentValue": "read-only",
+        "options": [
+          {
+            "value": "read-only",
+            "name": "Read only",
+            "description": "Each file write asks you, and the shell cannot write. This protects files from changes; it does not stop DeepSeek Harness from reading secrets or sending them over the network."
+          },
+          {
+            "value": "full-access",
+            "name": "Full access",
+            "description": "DeepSeek Harness asks nothing at all: it runs any command and writes any file, outside this folder too.",
+            "_meta": {
+              "gorynych/fullAccess": true
+            }
+          }
+        ],
+        "id": "mode",
+        "name": "Permissions",
+        "category": "mode"
+      },
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "\u003Cconfigured-model\u003E",
+        "options": []
+      },
+      {
+        "id": "reasoning_effort",
+        "name": "Reasoning effort",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          {
+            "value": "off",
+            "name": "Off",
+            "description": "Use for simple tasks that do not need reasoning."
+          },
+          {
+            "value": "low",
+            "name": "Low",
+            "description": "Prefer for routine or latency-sensitive tasks."
+          },
+          {
+            "value": "high",
+            "name": "High",
+            "description": "The default balance for most tasks."
+          },
+          {
+            "value": "max",
+            "name": "Max",
+            "description": "Reserve for the hardest quality-first tasks."
+          }
+        ]
+      }
+    ]
+  },
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "retained-no-native-delete"
+  },
+  "environment": {
+    "modelOption1CatalogSha256": "4aa01a46702ebe6040170ce24d740e5eb19c3453bc9ec878ee3859186e20e396",
+    "modelOption1CurrentSha256": "85040f74986126ca84abeb08282eb4e9bf6f0335ea29d54f79070efec0479100"
+  },
+  "modelOptionShapes": {
+    "modelOption1": "grouped"
+  }
+}

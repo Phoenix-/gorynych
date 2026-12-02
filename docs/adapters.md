@@ -1096,6 +1096,64 @@ close, delete and shutdown. The service asks once per session (the overlay keeps
 - Pre-allowing tools, for every harness at once.
 - `thread/settings/update` (experimental) to apply an option before the next turn.
 
+## Oh My Pi
+
+The adapter starts `omp --mode acp --config <data>/omp/gorynych.yml` in its own data folder.
+The executable is found on PATH or set with `--omp-executable`. At adapter startup a
+five-second, fail-open `omp --version` check warns for unknown or unchecked versions; 19.3.0
+is checked. The overlay contains only `mcp.shared: false`, keeping MCP processes under omp
+instead of a shared daemon, and never changes `~/.omp` or `tools.approval`. The service's
+peer instructions are added with `--append-system-prompt`; omp presents MCP tools as bash
+commands such as `mcp__gorynych_list_agents`.
+
+The permission selector is separate from omp's native default/plan workflow selector. Its
+`default` (Ask) process has no approval-mode flag: omp's ACP gate asks for shell commands
+and its own rules remain in force. Its `full-access` process uses explicit
+`--approval-mode yolo` and is marked `gorynych/fullAccess`; user deny rules still apply.
+The router closes and resumes a session in the other process when its permission mode changes.
+`always-ask`, `always-ask-cached` and `write` are not offered: they can raise form
+elicitations for peer tools, and cached approval can persist across sessions. A bash permission
+is titled by its command, so the service's exact peer-tool-title pre-allow does not match it.
+The default path did run `list_agents` without an approval in the live smoke; this does not
+override the person's deny rules.
+
+omp's native `_session/steering` is passed on. A bare `promptRequired` gains
+`reason: noRunningTurn`; a `failed` outcome becomes the contract's refusal error. While a
+request from that session to the client is outstanding, steering is refused with
+`turnNotSteerable`, so it cannot cancel a pending permission or elicitation.
+New sessions are durable immediately, and `session/resume` replays nothing; `session/load`
+replays the whole history. No ACP delete exists, so Gorynych uses a tombstone. ACP mode disables
+omp's own generated titles. A complete unpaged list is supplemented with the router's open
+sessions; paged results are left unchanged.
+
+### Peer-turn evidence boundary
+
+The 19.3.0 wire probe shows an accepted `reply_message` receipt inside a completed bash
+call's `rawOutput.details.toolCommands[]`; several tool commands may appear in one bash call.
+In the 19.4.1 source, tool-command dispatch records `exitCode`, validated arguments and the
+inner MCP result. An MCP error has `isError` and a nonzero exit; a caught transport failure
+can lack `rawContent` altogether. Only the exact versioned pre-accept refusal from the managed
+peers server proves that an empty reply was rejected before dispatch. Generic errors are not
+such proof. The task tool reports nested agent progress inside its own details; those nested
+calls must not be attributed to the parent turn.
+
+P7 remains blocked upstream. In 19.4.1 `src/modes/acp/acp-agent.ts`, `#trackPromptEvent`
+tracks asynchronous prompt event handlers, but the normal
+`#handlePromptEvent` `agent_end` path calls `#waitForAcpPromptIdle` and `#finishPrompt`
+without `#waitForPromptEventHandlers`. It also
+logs and swallows an event-handler failure. The source documents that an `agent_end` may
+overtake a `message_end`; it does not establish an equivalent complete, lossless terminal
+barrier for every tool edge. A terminal without a seen reply therefore cannot yet prove there
+was no reply. A bounded delay or an absent tool update is not evidence. Enable negotiation only
+after an ordered and lossless terminal or equivalent native evidence is established, and test
+late, missing, cancelled, ambiguous and subagent edges against it.
+
+The opt-in smoke on 19.3.0 used `litellm/deepseek-v4-pro`: a real peer `list_agents`
+returned successfully without an approval, `sleep 60` produced a permission request, cancel
+ended it as `cancelled`, and a fresh adapter resumed the session. Peer-turn result extraction
+(P7) and the broader automated harness capability/version regression probe remain to be built;
+the bounded startup version check above is implemented.
+
 ## DeepSeek Harness
 
 DeepSeek Harness (DSH) speaks ACP itself (`dsh --profile acp`), so the adapter is not a

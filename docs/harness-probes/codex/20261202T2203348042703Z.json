@@ -1,0 +1,145 @@
+{
+  "harness": "codex",
+  "version": "codex-cli 0.173.0",
+  "recordedAtUtc": "2026-12-02T22:03:34.8042591\u002B00:00",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": false,
+        "audio": false,
+        "embeddedContext": false
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "delete": {},
+        "systemPrompt": {},
+        "resume": {},
+        "close": {}
+      },
+      "_meta": {
+        "gorynych/setTitle": true,
+        "gorynych/autoTitle": false,
+        "gorynych/draftsNotDurable": true,
+        "gorynych/localCommands": [
+          "/usage"
+        ],
+        "gorynych/unloadAfter": 120,
+        "gorynych/openElsewhere": true,
+        "gorynych/sessionsChanged": true,
+        "gorynych/replayFrom": true,
+        "gorynych/catchUp": true
+      }
+    },
+    "authMethods": [],
+    "agentInfo": {
+      "name": "codex",
+      "title": "Codex",
+      "version": "gorynych/0.173.0 (\u003Cplatform\u003E) dumb (gorynych; 0)"
+    },
+    "_meta": {
+      "steering": {
+        "supported": true
+      },
+      "gorynych/codexIdleAdapter": false,
+      "gorynych/peerTerminalAdapter": false
+    }
+  },
+  "sessionNew": {
+    "sessionId": "01a238c8-ce0c-73a3-951c-df2eb2140c88",
+    "configOptions": [
+      {
+        "type": "select",
+        "currentValue": "read-only",
+        "options": [
+          {
+            "value": "read-only",
+            "name": "Read only",
+            "description": "Codex reads files and asks before anything else."
+          },
+          {
+            "value": "auto",
+            "name": "Auto",
+            "description": "Codex works in this folder and asks before going outside it."
+          },
+          {
+            "value": "auto-review",
+            "name": "Approve for me",
+            "description": "As Auto, but Codex\u0027s automatic reviewer answers its questions instead of you."
+          },
+          {
+            "value": "full-access",
+            "name": "Full access",
+            "description": "Codex runs anything without asking, outside this folder too.",
+            "_meta": {
+              "gorynych/fullAccess": true
+            }
+          }
+        ],
+        "id": "mode",
+        "name": "Permissions",
+        "category": "mode"
+      },
+      {
+        "type": "select",
+        "currentValue": "\u003Cconfigured-model\u003E",
+        "options": [],
+        "id": "model",
+        "name": "Model",
+        "category": "model"
+      },
+      {
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          {
+            "value": "low",
+            "name": "low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          {
+            "value": "medium",
+            "name": "medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          {
+            "value": "high",
+            "name": "high",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          {
+            "value": "xhigh",
+            "name": "xhigh",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          {
+            "value": "max",
+            "name": "max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          {
+            "value": "ultra",
+            "name": "ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          }
+        ],
+        "id": "reasoning_effort",
+        "name": "Reasoning effort",
+        "category": "thought_level"
+      }
+    ]
+  },
+  "cleanup": {
+    "close": "not-recorded",
+    "legacy": "delete-failed"
+  },
+  "environment": {
+    "modelOption1CatalogSha256": "08139c040b101ac47320a5ed639c6ada8f99ab6781deb2cc04d0913a61cc3798",
+    "modelOption1CurrentSha256": "b6e3e7135ae917df57d7b9eb8cb1398d5f107176e20b90c8902b035659399c23",
+    "platformSha256": "cb428c29f78cb9ba28cbec7b5e9db89b076aca52798ca99595ee40c6aca63277"
+  },
+  "modelOptionShapes": {
+    "modelOption1": "flat"
+  }
+}
