@@ -214,52 +214,67 @@ internal sealed class DshPins(string? home)
 /// The modes Gorynych keeps for DSH sessions, which DSH cannot keep for it: one small JSON file in
 /// the adapter's data folder, with the sessions that are not read-only.
 /// </summary>
-internal sealed class DshModeStore
+internal sealed class DshModeStore(string path, Action<string>? log)
 {
-    readonly string path;
     readonly Lock gate = new();
-    readonly Dictionary<string, string> modes = new(StringComparer.Ordinal);
+    Dictionary<string, string> modes = new(StringComparer.Ordinal);
+    string? readText;
+    bool read;
 
-    public DshModeStore(string path, Action<string>? log)
+    Dictionary<string, string> Parse(string? text)
     {
-        this.path = path;
-        try
-        {
-            if (File.Exists(path) && JsonNode.Parse(File.ReadAllText(path)) is JsonObject saved)
-                foreach (var (id, mode) in saved)
-                    if (mode is JsonValue v && v.TryGetValue<string>(out var m) && DshModes.ById(m) is not null)
-                        modes[id] = m;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
-        {
-            log?.Invoke($"dsh: {path} unreadable, every session starts read-only: {e.Message}");
-        }
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (text is null) return result;
+        if (JsonNode.Parse(text) is not JsonObject saved) throw new JsonException("Expected a modes object.");
+        foreach (var (id, value) in saved)
+            if (value is JsonValue v && v.TryGetValue<string>(out var mode) && DshModes.ById(mode) is not null)
+                result[id] = mode;
+        return result;
     }
 
     public DshMode Get(string sessionId)
     {
-        lock (gate) return DshModes.ById(modes.GetValueOrDefault(sessionId)) ?? DshModes.ReadOnly;
+        lock (gate)
+        {
+            try
+            {
+                var text = SharedFile.ReadText(path);
+                if (!read || !string.Equals(text, readText, StringComparison.Ordinal))
+                {
+                    modes = Parse(text);
+                    readText = text;
+                    read = true;
+                }
+                return DshModes.ById(modes.GetValueOrDefault(sessionId)) ?? DshModes.ReadOnly;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+            {
+                log?.Invoke($"dsh: modes could not be read; using read-only: {e.Message}");
+                return DshModes.ReadOnly;
+            }
+        }
     }
 
-    /// <summary>Records a session's mode and saves the file.</summary>
-    /// <exception cref="IOException">The file could not be written; the mode is not changed.</exception>
     public void Set(string sessionId, DshMode mode)
     {
         lock (gate)
         {
-            var before = modes.GetValueOrDefault(sessionId);
-            if (mode == DshModes.ReadOnly) modes.Remove(sessionId);
-            else modes[sessionId] = mode.Id;
-            var json = new JsonObject();
-            foreach (var (id, m) in modes.OrderBy(kv => kv.Key, StringComparer.Ordinal)) json[id] = m;
             try
             {
-                AtomicFile.WriteAllText(path, json.ToJsonString());
+                using var held = SharedFileLock.Acquire(path);
+                var current = Parse(SharedFile.ReadText(path));
+                if (mode == DshModes.ReadOnly) current.Remove(sessionId);
+                else current[sessionId] = mode.Id;
+                var json = new JsonObject();
+                foreach (var (id, value) in current.OrderBy(kv => kv.Key, StringComparer.Ordinal)) json[id] = value;
+                var text = json.ToJsonString();
+                AtomicFile.WriteAllText(path, text);
+                modes = current;
+                readText = text;
+                read = true;
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
             {
-                if (before is null) modes.Remove(sessionId);
-                else modes[sessionId] = before;
                 throw new IOException($"The DSH session modes could not be saved: {e.Message}", e);
             }
         }

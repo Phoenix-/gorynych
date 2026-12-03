@@ -47,6 +47,9 @@ public sealed class DshAdapterOptions
     /// <summary>How often the read-only projection cache is scanned for native DSH titles; for tests, short.</summary>
     public TimeSpan TitlePollInterval { get; init; } = TimeSpan.FromSeconds(2);
 
+    internal Func<Task>? BeforeResumeRegistration { get; init; }
+    internal Func<Task>? BeforeAnswerToLane { get; init; }
+
     public Action<string>? Log { get; init; }
 }
 
@@ -59,7 +62,7 @@ public sealed class DshAdapterOptions
 public sealed class DshAdapter(DshAdapterOptions options) : IAgentAdapter
 {
     /// <summary>The DSH versions this adapter was checked against; another one is used, with a warning.</summary>
-    public static readonly string[] CheckedVersions = ["0.2.2-rc.1"];
+    public static readonly string[] CheckedVersions = ["0.2.2-rc.1", "0.2.2-rc.5"];
 
     /// <summary>The read-only process's patch file in <see cref="DshAdapterOptions.DataDirectory"/>.</summary>
     public const string PatchFile = "gorynych.patch.yml";

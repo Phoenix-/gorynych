@@ -254,7 +254,12 @@ internal sealed class DshRouter
         {
             // A process that stopped under the message counts too: the service must not wait for an answer.
             options.Log?.Invoke($"dsh {sessionId}: {method} failed in the adapter: {e.Message}");
-            if (id is not null) await TryToServiceAsync(Error(id, e is JsonRpcException j ? j.Code : JsonRpcException.InternalError, e.Message));
+            if (id is not null)
+            {
+                var error = Error(id, e is JsonRpcException j ? j.Code : JsonRpcException.InternalError, e.Message);
+                if (e is JsonRpcException { ErrorData: { } data }) error["error"]!["data"] = data.DeepClone();
+                await TryToServiceAsync(error);
+            }
         }
     }
 
@@ -452,12 +457,25 @@ internal sealed class DshRouter
         lock (gate)
         {
             var key = Str(id) ?? Key(id);
-            if (!laneRequests.Remove(key, out request)) return; // withdrawn, or not DSH's
-            routerIds.Remove((request.Lane, Key(request.Id)));
+            if (!laneRequests.TryGetValue(key, out request)) return; // withdrawn, or not DSH's
         }
         message["id"] = request.Id.DeepClone();
-        try { await ToLaneAsync(request.Lane, message); }
-        catch (Exception e) when (e is IOException or ObjectDisposedException) { } // the process is gone, and its question with it
+        try
+        {
+            if (options.BeforeAnswerToLane is { } before) await before();
+            await ToLaneAsync(request.Lane, message);
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+        finally
+        {
+            lock (gate)
+            {
+                var routerId = Str(id) ?? Key(id);
+                laneRequests.Remove(routerId);
+                var nativeKey = (request.Lane, Key(request.Id));
+                if (routerIds.GetValueOrDefault(nativeKey) == routerId) routerIds.Remove(nativeKey);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- switching
@@ -580,8 +598,13 @@ internal sealed class DshRouter
         var lane = await ReserveAsync(mode, hold);
         var answer = await RequestAsync(lane, AcpMethods.Agent.SessionResume, resume);
         if (answer["result"] is not JsonObject result) return (answer, null, Str(answer["error"]?["message"]) ?? "no reason given");
+        if (options.BeforeResumeRegistration is { } before) await before();
         var opened = Opened(lane, was.Cwd, was.McpServers, null, result);
-        lock (gate) live[Str(resume["sessionId"])!] = opened;
+        lock (gate)
+        {
+            if (lane.Ended) return (answer, null, "The process ended after resume.");
+            live[Str(resume["sessionId"])!] = opened;
+        }
         return (answer, opened, "");
     }
 
@@ -919,6 +942,8 @@ internal sealed class DshRouter
         if (lane != main) return;
         try
         {
+            try { await lane.StopAsync(); }
+            catch (Exception e) { options.Log?.Invoke($"dsh: stopping the main process failed: {e.Message}"); }
             await StopAsync();
         }
         finally

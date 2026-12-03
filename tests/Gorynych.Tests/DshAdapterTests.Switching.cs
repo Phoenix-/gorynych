@@ -209,4 +209,108 @@ public sealed partial class DshAdapterTests
         await PromptAsync(service, fork);
         CollectionAssert.AreEqual(new[] { "full:" + fork }, ran, "open where it was made");
     }
+    [TestMethod]
+    public void ModeStore_RefreshesAndMergesAcrossHosts()
+    {
+        var path = Path.Combine(TestDirs.New(), DshAdapter.ModesFile);
+        var a = new DshModeStore(path, null); var b = new DshModeStore(path, null);
+        a.Set("session", DshModes.FullAccess);
+        Assert.AreEqual(DshModes.FullAccess, b.Get("session"));
+        a.Set("session", DshModes.ReadOnly);
+        b.Set("other", DshModes.FullAccess); // b still has a stale snapshot
+        Assert.AreEqual(DshModes.ReadOnly, b.Get("session"));
+        Assert.AreEqual(DshModes.ReadOnly, a.Get("session"));
+        Assert.AreEqual(DshModes.FullAccess, a.Get("other"));
+        File.WriteAllText(path, "invalid json");
+        Assert.AreEqual(DshModes.ReadOnly, a.Get("other"), "an unreadable file fails closed");
+        Assert.ThrowsExactly<IOException>(() => b.Set("third", DshModes.FullAccess));
+        Assert.AreEqual("invalid json", File.ReadAllText(path), "do not overwrite unreadable state");
+    }
+
+    [TestMethod]
+    public async Task MainOutputEnding_StopsTheUnderlyingAgent()
+    {
+        var (service, host, _) = await StartModesAsync();
+        await using var _ = service;
+        await host.ReadOnly.EndOutputAsync();
+        await host.ReadOnly.Stopped.Task.WaitAsync(Bound);
+    }
+
+    [TestMethod]
+    public async Task ResumeAnswerThenEof_DoesNotRegisterTheDeadLane()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int count = 0;
+        var (service, host, _) = await StartModesAsync(beforeResumeRegistration: async () =>
+        {
+            if (Interlocked.Increment(ref count) == 1) { entered.TrySetResult(); await release.Task; }
+        });
+        await using var _ = service;
+        var id = await NewAsync(service, Work);
+        var switching = SetModeAsync(service, id, "full-access");
+        await entered.Task.WaitAsync(Bound);
+        var full = host.FullAccess;
+        await full.EndOutputAsync();
+        await full.Stopped.Task.WaitAsync(Bound);
+        release.TrySetResult();
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => switching);
+        Assert.IsTrue(host.ReadOnly.IsOpen(id));
+        var ran = false;
+        host.ReadOnly.OnPrompt = _ => { ran = true; return Task.CompletedTask; };
+        await PromptAsync(service, id);
+        Assert.IsTrue(ran, "recovered in the original process");
+    }
+
+    [TestMethod]
+    public async Task RouterFailure_PreservesJsonRpcErrorData()
+    {
+        var count = 0;
+        var (service, _, _) = await StartModesAsync(beforeResumeRegistration: () =>
+        {
+            if (Interlocked.Increment(ref count) == 1)
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "refused", new JsonObject { ["reason"] = "test" });
+            return Task.CompletedTask;
+        });
+        await using var _ = service;
+        var id = await NewAsync(service, Work);
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => SetModeAsync(service, id, "full-access"));
+        Assert.AreEqual(JsonRpcException.InvalidRequest, error.Code);
+        Assert.AreEqual("test", (string?)error.ErrorData?["reason"]);
+    }
+
+    [TestMethod]
+    public void CheckedVersions_IncludesBothAuditedReleases() =>
+        CollectionAssert.AreEqual(new[] { "0.2.2-rc.1", "0.2.2-rc.5" }, DshAdapter.CheckedVersions);
+
+    [TestMethod]
+    public async Task AnswerWrite_HoldsIdleLaneUntilTheAnswerIsSent()
+    {
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishAnswer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (service, host, _) = await StartModesAsync(beforeAnswerToLane: async () =>
+        {
+            answering.TrySetResult();
+            await finishAnswer.Task;
+        });
+        await using var _ = service;
+        var id = await NewAsync(service, Work);
+        await SetModeAsync(service, id, "full-access");
+        var full = host.FullAccess;
+        full.OnClose = async _ => { closing.TrySetResult(); await finishClose.Task; };
+        service.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["ok"] = true });
+        var close = service.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id });
+        await closing.Task.WaitAsync(Bound);
+        var question = full.Rpc.SendRequestAsync("test/question", new JsonObject { ["sessionId"] = id });
+        await answering.Task.WaitAsync(Bound);
+        finishClose.TrySetResult();
+        await close.WaitAsync(Bound);
+        Assert.IsFalse(full.Stopped.Task.IsCompleted, "the answer still needs the lane");
+        finishAnswer.TrySetResult();
+        Assert.IsTrue((bool)(await question.WaitAsync(Bound))!["ok"]!);
+        Assert.IsFalse(full.Stopped.Task.IsCompleted, "the process stays alive to consume the forwarded answer");
+    }
+
 }
