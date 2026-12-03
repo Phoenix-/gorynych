@@ -35,7 +35,9 @@ internal sealed class ClaudeSubagentHistory(string root, string parentPath, Func
             if (!file.Exists || file.Length > MaxChildBytes) return;
             // Validate the entire bounded file before announcing any association or child content.
             var rows = new List<JsonObject>();
-            foreach (var line in File.ReadLines(path))
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
             {
                 if (line.Length > 1024 * 1024 || JsonNode.Parse(line) is not JsonObject row) return;
                 if (Text(row["type"]) is not ("user" or "assistant")) continue;

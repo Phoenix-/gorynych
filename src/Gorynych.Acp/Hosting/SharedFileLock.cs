@@ -12,6 +12,29 @@ public sealed class SharedFileLock : IDisposable
 
     SharedFileLock(FileStream stream) => this.stream = stream;
 
+    /// <summary>A revision shared by users of this lock; zero when no revision has been written.</summary>
+    public long Revision
+    {
+        get
+        {
+            Span<byte> bytes = stackalloc byte[8];
+            stream.Position = 0;
+            return stream.Read(bytes) == bytes.Length ? System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(bytes) : 0;
+        }
+    }
+
+    /// <summary>Invalidates cached state before changing protected data.</summary>
+    public void AdvanceRevision()
+    {
+        var revision = checked(Revision + 1);
+        Span<byte> bytes = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(bytes, revision);
+        stream.Position = 0;
+        stream.Write(bytes);
+        stream.SetLength(bytes.Length);
+        stream.Flush();
+    }
+
     /// <summary>Waits up to five seconds for the lock on <paramref name="path"/>, else throws <see cref="IOException"/>.</summary>
     public static SharedFileLock Acquire(string path)
     {

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
@@ -32,11 +33,17 @@ public sealed class SessionJournal
     internal const int TailKept = 256;
 
     readonly string path;
+    readonly string lockPath;
     readonly int maxEntries;
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
+    internal Action? AfterReadForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
+    long loadedRevision = -1;
+    long loadedLength = -1;
+    DateTime loadedWriteTime;
+    bool activeTail;
     bool turns;
     long last; // the newest entry's position; valid once loaded
 
@@ -44,11 +51,15 @@ public sealed class SessionJournal
     {
         this.path = path;
         this.maxEntries = Math.Max(16, maxEntries);
+        var absolute = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows()) absolute = absolute.ToUpperInvariant();
+        var slot = SHA256.HashData(Encoding.UTF8.GetBytes(absolute))[0] % 64;
+        lockPath = Path.Combine(Path.GetDirectoryName(absolute)!, ".journal-locks", $"slot-{slot:D2}");
     }
 
     public int Count
     {
-        get { lock (gate) return Load().Count; }
+        get { lock (gate) { using var held = JournalLock(); return Load(held).Count; } }
     }
 
     /// <summary>
@@ -78,7 +89,8 @@ public sealed class SessionJournal
         {
             lock (gate)
             {
-                Load();
+                using var held = JournalLock();
+                Load(held);
                 return turns;
             }
         }
@@ -114,7 +126,9 @@ public sealed class SessionJournal
         bool changed;
         lock (gate)
         {
-            var all = Load();
+            using var held = JournalLock();
+            var all = Load(held);
+            if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
             foreach (var update in updates)
                 if (update is JsonObject o) SetPosition(o, ++last);
@@ -124,6 +138,7 @@ public sealed class SessionJournal
             try
             {
                 BeforeWrite?.Invoke(updates);
+                held.AdvanceRevision(); // invalidate other instances before touching the file
                 if (all.Count > maxEntries)
                 {
                     Compact(all);
@@ -133,6 +148,7 @@ public sealed class SessionJournal
                 {
                     File.AppendAllText(path, string.Concat(added.Select(l => l + "\n")), Encoding.UTF8);
                 }
+                RememberVersion(held);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -162,7 +178,10 @@ public sealed class SessionJournal
     public List<JsonNode> ReadAll()
     {
         lock (gate)
-            return Load().Select(TryParse).OfType<JsonNode>().ToList();
+        {
+            using var held = JournalLock();
+            return Load(held).Select(TryParse).OfType<JsonNode>().ToList();
+        }
     }
 
     /// <summary>The newest entry's position, 0 for an empty journal.</summary>
@@ -172,7 +191,8 @@ public sealed class SessionJournal
         {
             lock (gate)
             {
-                Load();
+                using var held = JournalLock();
+                Load(held);
                 return last;
             }
         }
@@ -186,7 +206,10 @@ public sealed class SessionJournal
     public List<JsonNode> ReadAfter(long position)
     {
         lock (gate)
-            return Load().Select(TryParse).OfType<JsonNode>().Where(e => PositionOf(e) > position && !IsCommands(e)).ToList();
+        {
+            using var held = JournalLock();
+            return Load(held).Select(TryParse).OfType<JsonNode>().Where(e => PositionOf(e) > position && !IsCommands(e)).ToList();
+        }
     }
 
     /// <summary>An entry's position (<c>_meta["gorynych/position"]</c>), 0 when it has none.</summary>
@@ -239,7 +262,8 @@ public sealed class SessionJournal
     {
         lock (gate)
         {
-            var lines = Load();
+            using var held = JournalLock();
+            var lines = Load(held);
             for (var i = lines.Count - 1; i >= 0; i--)
             {
                 if (!lines[i].Contains(hostId, StringComparison.Ordinal)) continue;
@@ -261,7 +285,10 @@ public sealed class SessionJournal
     {
         lock (gate)
         {
-            lines = [];
+            using var held = JournalLock();
+            held.AdvanceRevision();
+            lines = null;
+            loadedRevision = -1;
             turns = false;
             last = 0;
             mark = null;
@@ -334,11 +361,14 @@ public sealed class SessionJournal
         bool changed;
         lock (gate)
         {
-            Load(); // for the last position
+            using var held = JournalLock();
+            Load(held); // for the last position
+            if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
             var list = entries.ToList();
             foreach (var entry in list)
                 if (entry is JsonObject o) SetPosition(o, ++last);
+            held.AdvanceRevision();
             if (File.Exists(path))
             {
                 // Numbered after any kept at the same instant, so they sort as they were made.
@@ -365,18 +395,66 @@ public sealed class SessionJournal
             if (all.Count > maxEntries) Compact(all);
             Rewrite(all);
             lines = all;
+            RememberVersion(held);
             changed = hadTurns != turns;
         }
         if (changed) TurnPresenceChanged?.Invoke();
     }
 
-    List<string> Load()
+    // Every journal instance uses the same lock for load, repair and mutation. It prevents a
+    // recovery rewrite from replacing a concurrent append or another instance's compaction.
+    // Bounded stripes survive journal deletion; deleting a lock file would race a waiter.
+    SharedFileLock JournalLock() => SharedFileLock.Acquire(lockPath);
+
+    (long Length, DateTime WriteTime) FileVersion()
     {
-        if (lines is not null) return lines;
+        var info = new FileInfo(path);
+        return info.Exists ? (info.Length, info.LastWriteTimeUtc) : (-1, default);
+    }
+
+    void RememberVersion(SharedFileLock held)
+    {
+        (loadedLength, loadedWriteTime) = FileVersion();
+        loadedRevision = held.Revision;
+    }
+
+    List<string> Load(SharedFileLock held)
+    {
+        var revision = held.Revision;
+        var version = FileVersion();
+        if (lines is not null && loadedRevision == revision && (loadedLength, loadedWriteTime) == version) return lines;
+        string text;
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            text = reader.ReadToEnd();
+        }
+        catch (FileNotFoundException) { text = ""; }
+        catch (DirectoryNotFoundException) { text = ""; }
+        AfterReadForTests?.Invoke();
         lines = [];
         last = 0;
-        if (!File.Exists(path)) return lines;
-        var text = File.ReadAllText(path, Encoding.UTF8);
+        turns = false;
+        activeTail = false;
+        loadedRevision = -1;
+        if (text.Length == 0)
+        {
+            (loadedLength, loadedWriteTime) = version;
+            loadedRevision = revision;
+            return lines;
+        }
+        if (text[^1] != '\n')
+        {
+            // A writer outside our lock may still own the file. Do not repair or cache its
+            // partial tail: the newline commits the row, and a later read must see it.
+            try { using var probe = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                activeTail = true;
+                text = text[..(text.LastIndexOf('\n') + 1)];
+            }
+        }
         var dropped = false;
         var lists = new List<int>();
         var nodes = new List<JsonNode>();
@@ -414,7 +492,27 @@ public sealed class SessionJournal
             lines[i] = entry.ToJsonString(LineOptions);
             numbered = true;
         }
-        if (dropped || numbered || (text.Length > 0 && text[^1] != '\n')) Rewrite(lines);
+        var repaired = false;
+        if (!activeTail && (dropped || numbered || (text.Length > 0 && text[^1] != '\n')))
+        {
+            // Legacy or corrupt rows can need repair even when the last line is complete.
+            // An uncoordinated writer holding the file must finish before any replacement.
+            try { using var probe = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { activeTail = true; }
+            if (!activeTail)
+            {
+                held.AdvanceRevision(); // invalidate other instances before replacing the file
+                Rewrite(lines);
+                repaired = true;
+            }
+        }
+        if (!activeTail)
+        {
+            // Remember the version observed before the read, not a later append by a writer
+            // outside our lock. A later call will then reload instead of caching an old prefix.
+            if (repaired) RememberVersion(held);
+            else { (loadedLength, loadedWriteTime) = version; loadedRevision = revision; }
+        }
         return lines;
     }
 
