@@ -140,16 +140,16 @@ public sealed class SessionJournalConcurrencyTests
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
         var writer = new SessionJournal(path, 100);
         var reader = new SessionJournal(path, 100);
-        JsonObject Entry(string text) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
-            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text } };
-        writer.Append(Entry("a"));
-        Assert.AreEqual("a", (string?)reader.ReadAll()[0]["content"]?["text"]);
+        JsonObject Entry(int seq) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
+            ["_meta"] = new JsonObject { [Gorynych.Acp.Hosting.GorynychProtocol.MetaHostSeq] = $"host/{seq}" } };
+        writer.Append(Entry(1));
+        Assert.AreEqual(1, reader.LastHostSeq("host"));
         var before = new FileInfo(path); var length = before.Length; var timestamp = before.LastWriteTimeUtc;
-        writer.Replace([Entry("b")], DateTimeOffset.UtcNow, null, false);
+        writer.Replace([Entry(2)], DateTimeOffset.UtcNow, null, false);
         Assert.AreEqual(length, new FileInfo(path).Length);
         File.SetLastWriteTimeUtc(path, timestamp);
         Assert.AreEqual(timestamp, File.GetLastWriteTimeUtc(path));
-        Assert.AreEqual("b", (string?)reader.ReadAll()[0]["content"]?["text"]);
+        Assert.AreEqual(2, reader.LastHostSeq("host"));
     }
 
     [TestMethod]
@@ -227,16 +227,16 @@ public sealed class SessionJournalConcurrencyTests
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
         var writer = new SessionJournal(path, 100); var reader = new SessionJournal(path, 100);
-        JsonObject Entry(string text) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
-            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text } };
-        writer.Append(Entry("a"));
-        Assert.AreEqual("a", (string?)reader.ReadAll()[0]["content"]?["text"]);
+        JsonObject Entry(int seq) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
+            ["_meta"] = new JsonObject { [Gorynych.Acp.Hosting.GorynychProtocol.MetaHostSeq] = $"host/{seq}" } };
+        writer.Append(Entry(1));
+        Assert.AreEqual(1, reader.LastHostSeq("host"));
         var original = new FileInfo(path); var length = original.Length; var timestamp = original.LastWriteTimeUtc;
         writer.Delete();
-        new SessionJournal(path, 100).Append(Entry("b"));
+        new SessionJournal(path, 100).Append(Entry(2));
         Assert.AreEqual(length, new FileInfo(path).Length);
         File.SetLastWriteTimeUtc(path, timestamp);
-        Assert.AreEqual("b", (string?)reader.ReadAll()[0]["content"]?["text"]);
+        Assert.AreEqual(2, reader.LastHostSeq("host"));
     }
 
     [TestMethod]
