@@ -140,8 +140,6 @@ internal sealed class ClientConnection
                 if (conductor.RestartingNotice() is { } restarting)
                     request.AfterResult(() => { Notify(GorynychProtocol.MethodRestarting, restarting); return Task.CompletedTask; });
             }
-            // ACP initialization is connection-wide: start the scoped adapter to obtain its real capabilities.
-            if (AgentScope is { } agent) await conductor.Agents[agent].GetAsync(ct);
             return AcpJson.ToNode(Initialize());
         }
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
@@ -321,7 +319,7 @@ internal sealed class ClientConnection
         {
             LoadSession = true,
             PromptCapabilities = AgentScope is { } agent && conductor.Agents.TryGetValue(agent, out var scoped)
-                ? scoped.Info?.AgentCapabilities?.PromptCapabilities ?? new PromptCapabilities { Image = false, Audio = false, EmbeddedContext = false }
+                ? scoped.PromptCapabilities
                 : new PromptCapabilities { Image = false, Audio = false, EmbeddedContext = false },
             SessionCapabilities = new SessionCapabilities
             {

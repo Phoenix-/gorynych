@@ -11,6 +11,7 @@ sealed class ScriptedAdapter(string name, Func<ScriptedAgent, JsonRpcRequest, Ca
 {
     public string Name => name;
     public string DisplayName => name;
+    public PromptCapabilities PromptCapabilities { get; init; } = new() { Image = false, Audio = false, EmbeddedContext = false };
     public int Starts { get; private set; }
     public ScriptedAgent? Current { get; private set; }
     public List<string> Methods { get; } = [];

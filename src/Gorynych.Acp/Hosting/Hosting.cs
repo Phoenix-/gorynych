@@ -13,6 +13,9 @@ public interface IAgentAdapter
     /// <summary>A human-readable name for lists.</summary>
     string DisplayName { get; }
 
+    /// <summary>Prompt capabilities of checked adapter versions, without starting the harness.</summary>
+    PromptCapabilities PromptCapabilities => new() { Image = false, Audio = false, EmbeddedContext = false };
+
     Task<AgentInstance> StartAsync(CancellationToken ct);
 }
 

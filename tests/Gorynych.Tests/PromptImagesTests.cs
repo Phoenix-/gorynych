@@ -2,6 +2,10 @@ using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
+using Gorynych.Acp.Hosting;
+using Gorynych.Adapters.Kimi;
+using Gorynych.Adapters.Claude;
+using Gorynych.Adapters.Omp;
 
 namespace Gorynych.Tests;
 
@@ -20,7 +24,7 @@ public sealed class PromptImagesTests
             _ => new JsonObject(),
         };
         return Task.FromResult<JsonNode?>(result);
-    });
+    }) { PromptCapabilities = new PromptCapabilities { Image = images, Audio = images, EmbeddedContext = images } };
 
     [TestMethod]
     [DataRow(true)]
@@ -34,7 +38,7 @@ public sealed class PromptImagesTests
         Assert.AreEqual(images, caps.Image);
         Assert.AreEqual(images, caps.Audio);
         Assert.AreEqual(images, caps.EmbeddedContext);
-        Assert.AreEqual(1, adapter.Starts);
+        Assert.AreEqual(0, adapter.Starts);
     }
 
     [TestMethod]
@@ -73,4 +77,119 @@ public sealed class PromptImagesTests
             Assert.AreEqual(0, adapter.Methods.Count(m => m == AcpMethods.Agent.SessionPrompt));
         }
     }
+    [TestMethod]
+    public async Task MissingExecutableDoesNotBlockInitialize()
+    {
+        var adapter = new KimiAdapter(new KimiAdapterOptions { Executable = Path.Combine(TestDirs.New(), "missing.exe") });
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "kimi");
+        Assert.AreEqual(true, client.Initialized!.AgentCapabilities!.PromptCapabilities!.Image);
+    }
+
+    [TestMethod]
+    [DataRow("audio")]
+    [DataRow("resource")]
+    public async Task UnsupportedAdditionalContentIsNotForwarded(string kind)
+    {
+        var adapter = Adapter(false);
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "fake");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
+        { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        JsonObject block = kind == "audio"
+            ? new JsonObject { ["type"] = "audio", ["data"] = "AA==", ["mimeType"] = "audio/wav" }
+            : new JsonObject { ["type"] = "resource", ["resource"] = new JsonObject { ["uri"] = "file:///x", ["text"] = "x" } };
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt,
+            new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(block) }));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        StringAssert.Contains(error.Message, kind);
+        Assert.AreEqual(0, adapter.Methods.Count(m => m == AcpMethods.Agent.SessionPrompt));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ImageSteerUsesActualHostCapability(bool images)
+    {
+        var adapter = new ScriptedAdapter("fake", (_, request, _) => Task.FromResult<JsonNode?>(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => new JsonObject { ["protocolVersion"] = 1,
+                ["agentCapabilities"] = new JsonObject { ["promptCapabilities"] = new JsonObject { ["image"] = images } },
+                ["_meta"] = new JsonObject { ["steering"] = new JsonObject { ["supported"] = true } } },
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "s1" },
+            GorynychProtocol.MethodSteering => new JsonObject { ["outcome"] = "injected" },
+            _ => new JsonObject(),
+        }));
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "fake");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
+        { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        var steer = new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(
+            new JsonObject { ["type"] = "image", ["data"] = "AA==", ["mimeType"] = "image/png" }) };
+        if (images)
+            Assert.AreEqual("injected", (string?)(await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, steer))?["outcome"]);
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, steer));
+            Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        }
+        Assert.AreEqual(images ? 1 : 0, adapter.Methods.Count(m => m == GorynychProtocol.MethodSteering));
+    }
+
+    [TestMethod]
+    public async Task OldHostCapabilitiesAreReadFromItsOwnLink()
+    {
+        var adapter = Adapter(true);
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        var host = conductor.Agents["fake"];
+        var oldLink = new DuplexLink(); var newLink = new DuplexLink();
+        await using var oldRpc = new JsonRpcConnection(oldLink.ClientEnd.Input, oldLink.ClientEnd.Output, "old");
+        await using var newRpc = new JsonRpcConnection(newLink.ClientEnd.Input, newLink.ClientEnd.Output, "new");
+        var oldInfo = new InitializeResponse { AgentCapabilities = new AgentCapabilities { PromptCapabilities = new PromptCapabilities { Image = false } } };
+        var newInfo = new InitializeResponse { AgentCapabilities = new AgentCapabilities { PromptCapabilities = new PromptCapabilities { Image = true } } };
+        var field = typeof(AgentHost).GetField("links", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var links = (List<HostLink>)field.GetValue(host)!;
+        links.Add(new HostLink(oldRpc, oldInfo) { Current = false });
+        links.Add(new HostLink(newRpc, newInfo) { Current = true });
+        Assert.AreEqual(false, host.PromptCapabilitiesFor(oldRpc)!.Image);
+        Assert.AreEqual(true, host.PromptCapabilitiesFor(newRpc)!.Image);
+        links.Clear();
+    }
+
+    [TestMethod]
+    public async Task DeclaredCapabilityDoesNotOverrideActualRefusal()
+    {
+        var adapter = new ScriptedAdapter("fake", (_, request, _) => Task.FromResult<JsonNode?>(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => new JsonObject { ["protocolVersion"] = 1,
+                ["agentCapabilities"] = new JsonObject { ["promptCapabilities"] = new JsonObject { ["image"] = false } } },
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "s1" },
+            _ => new JsonObject(),
+        })) { PromptCapabilities = new PromptCapabilities { Image = true } };
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "fake");
+        Assert.AreEqual(true, client.Initialized!.AgentCapabilities!.PromptCapabilities!.Image);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
+        { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        var e = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt,
+            new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(new JsonObject
+                { ["type"] = "image", ["data"] = "AA==", ["mimeType"] = "image/png" }) }));
+        Assert.AreEqual(JsonRpcException.InvalidParams, e.Code);
+        Assert.AreEqual(0, adapter.Methods.Count(m => m == AcpMethods.Agent.SessionPrompt));
+    }
+
+    [TestMethod]
+    public void BuiltInDeclarationsMatchCheckedAdapters()
+    {
+        var dir = TestDirs.New();
+        var headless = new ClaudeAdapter(new ClaudeAdapterOptions { DataDirectory = dir, Transport = ClaudeTransport.Headless });
+        var tui = new ClaudeAdapter(new ClaudeAdapterOptions { DataDirectory = dir, Transport = ClaudeTransport.Tui });
+        Assert.AreEqual(true, headless.PromptCapabilities.Image);
+        Assert.AreEqual(false, tui.PromptCapabilities.Image);
+        var omp = new OmpAdapter(new OmpAdapterOptions { DataDirectory = dir });
+        Assert.AreEqual(true, omp.PromptCapabilities.Image);
+        Assert.AreEqual(true, omp.PromptCapabilities.EmbeddedContext);
+        Assert.AreEqual(false, omp.PromptCapabilities.Audio);
+    }
+
 }

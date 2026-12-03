@@ -91,6 +91,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
 
     public string Name => adapter.Name;
     public string DisplayName => adapter.DisplayName;
+    public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
 
     IHostLauncher? Hosts => conductor.Hosts;
 

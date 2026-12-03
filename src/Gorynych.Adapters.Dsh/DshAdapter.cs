@@ -69,6 +69,7 @@ public sealed class DshAdapter(DshAdapterOptions options) : IAgentAdapter
 
     public string Name => "dsh";
     public string DisplayName => "DeepSeek Harness";
+    public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = false, Audio = false, EmbeddedContext = false };
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct)
     {

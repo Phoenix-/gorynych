@@ -20,6 +20,7 @@ public sealed class KimiAdapter(KimiAdapterOptions options) : IAgentAdapter
 {
     public string Name => "kimi";
     public string DisplayName => "Kimi Code";
+    public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = true, Audio = false, EmbeddedContext = true };
 
     public Task<AgentInstance> StartAsync(CancellationToken ct)
     {
