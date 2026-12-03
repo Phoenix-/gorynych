@@ -97,6 +97,19 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
+    public void FirstBatchOverTheLimitIsCompacted()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 16);
+        var entries = Enumerable.Range(1, 17).Select(_ => (JsonNode)new JsonObject { ["sessionUpdate"] = "plan" }).ToArray();
+        journal.AppendMany(entries);
+        Assert.IsTrue(journal.Trimmed);
+        Assert.AreEqual(12, journal.ReadAll().Count);
+        CollectionAssert.AreEqual(Enumerable.Range(6, 12).Select(i => (long)i).ToArray(),
+            new SessionJournal(path, 16).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
     public void CompactionDoesNotOverwriteAnOlderWritersCompletedAppend()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");

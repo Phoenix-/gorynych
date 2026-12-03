@@ -145,7 +145,21 @@ public sealed class SessionJournal
                 BeforeWrite?.Invoke(updates);
                 // Establish an incarnation once; ordinary appends do not change it.
                 if (held.Revision is null) held.AdvanceRevision();
-                if (all.Count > maxEntries && File.Exists(path))
+                if (all.Count > maxEntries && !File.Exists(path))
+                {
+                    // A first batch may already exceed the bound. CreateNew must fail rather
+                    // than replace a journal created meanwhile by an older writer.
+                    using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
+                        FileShare.Read | FileShare.Delete, bufferSize: 1);
+                    Compact(all);
+                    var bytes = Encoding.UTF8.GetBytes(string.Join("\n", all) + "\n");
+                    var preamble = Encoding.UTF8.GetPreamble();
+                    var complete = new byte[preamble.Length + bytes.Length];
+                    preamble.CopyTo(complete, 0);
+                    bytes.CopyTo(complete, preamble.Length);
+                    output.Write(complete);
+                }
+                else if (all.Count > maxEntries)
                 {
                     // An older service can append without our lock. Deny its writes until the
                     // snapshot has been checked and the replacement completed.
