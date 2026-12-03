@@ -49,7 +49,7 @@ How well each harness is supported, by tier ([criteria and details](docs/harness
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 |
 | Codex | supported | 🟢 | 🟢 | 🟢 |
 | Claude Code (TUI fallback) | fallback | 🔴 | 🔴 | 🔴 |
-| Oh My Pi | preview | 🟡 | 🔴 | 🔴 |
+| Oh My Pi | preview | 🟡 | 🔴 | 🟡 |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 | 🔴 |
 | DeepSeek Harness | frozen | 🟡 | 🔴 | 🔴 |
 
