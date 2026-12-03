@@ -125,8 +125,8 @@ its own since its surface differs.
 | --- | --- | --- | --- | --- | --- | --- |
 | C1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ per-launch flags and overlay |
 | C2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ native process-tree probe; shared MCP disabled |
-| C3 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 ours: adapter smoke: one text block; multi-block not checked |
-| C4 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 ours: adapter smoke: cancel during sleep; pre-turn cancel not checked |
+| C3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: two blocks seen, `end_turn` |
+| C4 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: immediate cancel, next prompt succeeds |
 | C5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ adapter smoke: streamed tool call and answer |
 | C6 | ✅ | ✅ | ✅ | ✅ | 🟡 design: a shell escalation is refused, not asked; file writes ask | 🟡 upstream: native gate plus form elicitations; default bash approval checked |
 | C7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ adapter smoke: resume in a fresh adapter |
@@ -135,24 +135,24 @@ its own since its surface differs.
 | C10 | ✅ | ❌ upstream: no surface in the TUI | ✅ | ✅ | ✅ (mode: one process per mode) | ✅ native model and thinking; per-process permission selector |
 | C11 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 upstream: 19.3 provider failures can look like refusal; upstream fix unreleased |
 | C12 | ✅ | ✅ | ✅ | ✅ native delete | 🟡 upstream: durable at once, no delete: tombstone | 🟡 upstream: durable draft; no delete, tombstone |
-| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ | 🟡 ours: peer server reached on new; adapter resume with server not checked |
+| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ | 🟡 ours: live after close and client reload; fresh adapter process not checked |
 | P2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ list_agents unasked in default smoke; policies not overridden |
 | P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ | ✅ full-access marked; router fake test |
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
-| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service wake not checked |
-| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service-delivered peer turns not checked |
+| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied |
+| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender |
 | P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
 | F2 | ✅ stdin | ✅ channel | ❌ ours: `turn/steer` could carry it | ❌ upstream | ❌ upstream | ❌ no live-note path |
-| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | ❔ full load replay native; service catch-up not verified |
+| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | 🟡 ours: live service load replayed session history; external history not checked |
 | F4 | ✅ | ❌ needs the terminal | ✅ | ❌ upstream | ❌ upstream | ❌ no native title setter |
 | F5 | ✅ | 🟡 native `ai-title` only | ✅ | ❌ upstream | ✅ native generator | ❌ ACP title generation disabled |
 | F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
-| F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile | 🟡 ours: form relay; native ask not live checked here |
-| F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals | 🟡 ours: native plan in source; not live checked here |
-| F9 | 🟡 ours: scoped service advertises headless image support; image turn not live checked through service | ❌ ours: not advertised | ❌ ours: not advertised | ❔ scoped service declares checked `image: true`; not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | 🟡 scoped service declares checked image capability; image turn not live checked |
+| F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile | ✅ live via service: `ask` form reached client |
+| F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals | ✅ live via service: `todo` emitted `plan` |
+| F9 | 🟡 ours: scoped service advertises headless image support; image turn not live checked through service | ❌ ours: not advertised | ❌ ours: not advertised | ❔ scoped service declares checked `image: true`; not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | 🟡 scoped service declares checked image capability; image turn not live checked (the DeepSeek model tried cannot see images) |
 | F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update | ❔ background-work marking not established |
 | F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | ❔ native lease handling not checked |
 | F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |
@@ -164,7 +164,7 @@ its own since its surface differs.
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
-| Oh My Pi 19.3 | preview | 🟡 C3, C4, C6, C11 | 🔴 P5, P6, P7 | 🔴 F3 | — |
+| Oh My Pi 19.3 | preview | 🟡 C6, C11 | 🔴 P7; 🟡 P1 | 🟡 F3 | — |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
 | DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
 
@@ -311,8 +311,8 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P2 | ✅ adapter smoke: list_agents ran unasked under implicit default. The overlay never sets tools.approval; omp deep-merges records, but a same-key overlay could override a user deny. Under always-ask the call asks, so that mode is not offered |
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
-| P5, P6 | ✅ live: resume then prompt in a new process, as the service wakes a session |
-| P7 | ❌ ours: partial evidence exists, in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
+| P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message` |
+| P7 | ❌ blocked upstream: no ordered terminal barrier. Partial evidence exists in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
 | P8 | ✅ live |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
 | F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |
@@ -327,6 +327,32 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | F10 | ❔ background jobs finishing after a prompt are carried into the next one (changelog) |
 | F11 | ❔ `omp session lease` shows which sessions a running omp owns |
 | F12 | ❔ runs on Bun, cross-platform |
+
+### Installed service live checks, 3 December 2026
+
+The installed `7e158c0` service was exercised through `Gorynych.Service.exe acp --agent omp`
+in `D:\tmp\hprobe\ws`, using `litellm/deepseek-v4-pro`. Protocol logs are local probe
+artifacts, not committed. These are service-level observations, separate from the native audit:
+
+- **C3:** two prompt text blocks requested the words `CERULEAN` and `MAPLE`; the model
+  answered `CERULEAN MAPLE` and `session/prompt` returned `end_turn`.
+- **C4:** `session/cancel` was sent immediately after `session/prompt`, before any update;
+  the response was `cancelled`, and the following two-block prompt completed.
+- **P1:** after `session/close` and a new ACP bridge, `session/load` restored the session;
+  `$ mcp__gorynych_list_agents` completed without a permission request. The adapter host was
+  not restarted, so this does not prove a fresh adapter process.
+- **F3:** the load replayed user messages, tool calls, plan and answers from the prior client.
+  A turn outside Gorynych was not made, so external-history catch-up remains unverified.
+- **F7/F8:** `ask` reached the client as `elicitation/create` with the fruit choices; the
+  client declined it. The `todo` call produced ACP `plan` updates.
+- **F9:** service `initialize` reported `promptCapabilities.image: false`. An image prompt
+  returned `end_turn`, but the model said it could not see the image and did not support image
+  input. The service answers `initialize` with a fixed `image: false` for every agent, so a
+  client does not offer images even where the adapter accepts them; that is a service gap,
+  separate from this model's limitation.
+- **P6:** a peer message sent with `send_message` to the loaded session became a turn; its
+  `reply_message` reached the sender. **P5:** after the session was unloaded ("saved"),
+  another message woke it; the answer quoted a code word from its first turn. **F10/F11:** not checked in this pass.
 
 The native audit found gaps in approval forms, provider errors as refusals in 19.3, native delete and title generation in ACP. Steering already exists upstream. The matrix and summary now distinguish native evidence from adapter-level verification.
 

@@ -51,7 +51,7 @@ sealed class FakeDshHost
 public sealed partial class DshAdapterTests
 {
     static async Task<(Service Service, FakeDshHost Host, string Data)> StartModesAsync(string? data = null, string? dshHome = null, FakeDshHost? host = null,
-        List<string>? log = null, TimeSpan? startTimeout = null)
+        List<string>? log = null, TimeSpan? startTimeout = null, Func<Task>? beforeResumeRegistration = null, Func<Task>? beforeAnswerToLane = null)
     {
         host ??= new FakeDshHost();
         data ??= TestDirs.New();
@@ -62,6 +62,8 @@ public sealed partial class DshAdapterTests
             Launch = host.LaunchAsync,
             DshHome = dshHome ?? TestDirs.New(),
             StartTimeout = startTimeout ?? TimeSpan.FromSeconds(30),
+            BeforeResumeRegistration = beforeResumeRegistration,
+            BeforeAnswerToLane = beforeAnswerToLane,
             Log = log is null ? null : m => { lock (log) log.Add(m); },
         });
         var instance = await adapter.StartAsync(CancellationToken.None);

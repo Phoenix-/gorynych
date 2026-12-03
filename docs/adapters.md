@@ -1162,7 +1162,9 @@ service. The proxy forwards every frame with its IDs and fields, and rewrites on
 lacks. DSH's sandbox is per process, so there is one DSH process per permission mode, each
 behind its own proxy, and a router in front of them ([Permission modes](#permission-modes)). The design, the probes and the decisions the user took are in
 [research/dsh-adapter-spec.md](../research/dsh-adapter-spec.md); the probes are in
-`research/probes/dsh`. Built and checked against DSH 0.2.2-rc.1 on 9 November 2026. DSH is a
+`research/probes/dsh`. Checked versions are 0.2.2-rc.1 and 0.2.2-rc.5. The original
+adapter probe used rc.1 on 9 November 2026; rc.5 ACP and peer-result evidence were checked
+live on 2 December 2026. Peer-turn result settlement for DSH is not implemented. DSH is a
 developer preview; the original live probe used the user's configured DeepSeek API route.
 The adapter does not enforce that route or its billing method.
 
@@ -1230,7 +1232,9 @@ are the model and the effort, and its `/permission` command has no ACP surface. 
   - Refused while a turn of the session is running.
   - Should the other process not start (it must answer `initialize` within 30 s), refuse the
     resume or fail in between, the session is resumed where it was and the client hears why. A
-    second process left holding nothing is stopped.
+    second process left holding nothing is stopped, unless an answer to one of its requests is
+    still being sent: then it stays until the adapter stops, or a later switch or close finds it
+    idle.
   - Read-only is saved before the switch: if it cannot be saved, the switch is refused and the
     session stays in full access, as the client still shows it. Full access is saved after; if
     that fails, the session opens read-only next time.
@@ -1248,7 +1252,9 @@ are the model and the effort, and its `/permission` command has no ACP surface. 
     switch; the answer says to change it in `dsh web` with `/permission`.
 - **Kept by Gorynych.** DSH keeps no mode for an unpinned session, so the adapter keeps the
   full-access ones in `<data>/dsh/modes.json`; a resume goes to the process of the session's
-  mode, also after a restart.
+  mode, also after a restart. Multiple adapter instances share this file: reads refresh when its
+  contents change, and writes re-read under a cross-process lock before an atomic replacement.
+  An unreadable file falls back to read-only and is never overwritten by a mode change.
 - **The list** comes from the read-only process. DSH lists every session but those open in the
   same process, so it shows the full-access process's open sessions on whichever page. On a list
   that fits one page the router adds any it leaves out, once; DSH's entries carry only
@@ -1265,8 +1271,9 @@ are the model and the effort, and its `/permission` command has no ACP surface. 
   process again. A process's output can end before the process lets go of its sessions, so the
   router stops it (killing it if it lingers) and starts the next process of its mode only once it
   has; otherwise that process's resume would find the session owned by an active write handle and
-  be refused as open in another DSH app. The read-only process ending ends the adapter, and
-  stopping the adapter stops both, also one still starting.
+  be refused as open in another DSH app. The read-only process ending stops its own process and
+  ends the adapter; stopping the adapter stops both, also one still starting. A resume answer is
+  registered only while its process is still alive.
 
 ### Read only: a read-only shell, approved file writes
 
