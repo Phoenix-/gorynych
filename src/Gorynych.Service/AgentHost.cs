@@ -91,6 +91,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
 
     public string Name => adapter.Name;
     public string DisplayName => adapter.DisplayName;
+    public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
 
     IHostLauncher? Hosts => conductor.Hosts;
 
@@ -116,6 +117,12 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             lock (linksGate) return (GeneralLocked() ?? links.LastOrDefault(l => l.Current) ?? links.LastOrDefault())?.Info;
         }
+    }
+
+    /// <summary>Capabilities of the actual host selected for a session, including older generations.</summary>
+    internal PromptCapabilities? PromptCapabilitiesFor(JsonRpcConnection rpc)
+    {
+        lock (linksGate) return links.FirstOrDefault(l => ReferenceEquals(l.Rpc, rpc))?.Info.AgentCapabilities?.PromptCapabilities;
     }
 
     public bool IsRunning

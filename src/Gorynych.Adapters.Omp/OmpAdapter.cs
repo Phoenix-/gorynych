@@ -23,6 +23,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         $"omp: warning: version {version ?? "unknown"} is not one Gorynych was checked against ({string.Join(", ", CheckedVersions)})";
     public string Name => "omp";
     public string DisplayName => "Oh My Pi";
+    public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = true, Audio = false, EmbeddedContext = true };
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct)
     {

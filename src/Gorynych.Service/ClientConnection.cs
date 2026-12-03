@@ -139,8 +139,8 @@ internal sealed class ClientConnection
                 }
                 if (conductor.RestartingNotice() is { } restarting)
                     request.AfterResult(() => { Notify(GorynychProtocol.MethodRestarting, restarting); return Task.CompletedTask; });
-                return AcpJson.ToNode(Initialize());
             }
+            return AcpJson.ToNode(Initialize());
         }
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method == "_gorynych/peer/send") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
@@ -318,7 +318,9 @@ internal sealed class ClientConnection
         AgentCapabilities = new AgentCapabilities
         {
             LoadSession = true,
-            PromptCapabilities = new PromptCapabilities { Image = false, Audio = false, EmbeddedContext = false },
+            PromptCapabilities = AgentScope is { } agent && conductor.Agents.TryGetValue(agent, out var scoped)
+                ? scoped.PromptCapabilities
+                : new PromptCapabilities { Image = false, Audio = false, EmbeddedContext = false },
             SessionCapabilities = new SessionCapabilities
             {
                 List = new SessionListCapabilities(),

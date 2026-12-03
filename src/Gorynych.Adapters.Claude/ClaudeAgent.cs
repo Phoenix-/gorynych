@@ -1255,6 +1255,7 @@ public sealed class ClaudeAdapter(ClaudeAdapterOptions options) : IAgentAdapter
 {
     public string Name => "claude";
     public string DisplayName => "Claude Code";
+    public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = options.Transport == ClaudeTransport.Headless, Audio = false, EmbeddedContext = false };
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct)
     {
