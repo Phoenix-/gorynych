@@ -12,7 +12,14 @@ public static class AtomicFile
 
     /// <param name="retry">False makes one attempt: for a write whose content the next one carries anyway,
     /// whose caller must not wait out the retries (about 400 ms) when the file is held for long.</param>
-    public static void WriteAllText(string path, string contents, System.Text.Encoding? encoding = null, bool retry = true)
+    public static void WriteAllText(string path, string contents, System.Text.Encoding? encoding = null, bool retry = true) =>
+        Write(path, contents, encoding, retry, replaceExisting: false);
+
+    /// <summary>Atomically replaces an existing file while a delete-sharing read handle protects it.</summary>
+    public static void ReplaceExistingText(string path, string contents, System.Text.Encoding? encoding = null) =>
+        Write(path, contents, encoding, retry: true, replaceExisting: true);
+
+    static void Write(string path, string contents, System.Text.Encoding? encoding, bool retry, bool replaceExisting)
     {
         var tmp = path + ".tmp";
         for (var attempt = 0; ; attempt++)
@@ -21,7 +28,8 @@ public static class AtomicFile
             {
                 if (encoding is null) File.WriteAllText(tmp, contents);
                 else File.WriteAllText(tmp, contents, encoding);
-                File.Move(tmp, path, overwrite: true);
+                if (replaceExisting) File.Replace(tmp, path, null);
+                else File.Move(tmp, path, overwrite: true);
                 return;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException && retry && attempt < RetryDelaysMs.Length)

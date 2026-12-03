@@ -127,4 +127,29 @@ public sealed class SessionJournalConcurrencyTests
         Assert.AreEqual("b", (string?)reader.ReadAll()[0]["content"]?["text"]);
     }
 
+    [TestMethod]
+    public void CompletedTailAfterSnapshotIsNeverDiscardedByRecovery()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var one = "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}\n";
+        var two = "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"}}\n";
+        File.WriteAllText(path, one, new UTF8Encoding(false));
+        var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        var bytes = Encoding.UTF8.GetBytes(two);
+        writer.Write(bytes.AsSpan(0, bytes.Length / 2)); writer.Flush();
+        try
+        {
+            var reader = new SessionJournal(path, 100);
+            reader.AfterReadForTests = () =>
+            {
+                reader.AfterReadForTests = null;
+                writer.Write(bytes.AsSpan(bytes.Length / 2)); writer.Flush(); writer.Dispose();
+            };
+            var result = reader.ReadAll();
+            CollectionAssert.AreEqual(new long[] { 1, 2 }, result.Select(SessionJournal.PositionOf).ToArray());
+            CollectionAssert.AreEqual(new long[] { 1, 2 }, new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+        }
+        finally { writer.Dispose(); }
+    }
+
 }

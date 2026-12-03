@@ -495,15 +495,34 @@ public sealed class SessionJournal
         var repaired = false;
         if (!activeTail && (dropped || numbered || (text.Length > 0 && text[^1] != '\n')))
         {
-            // Legacy or corrupt rows can need repair even when the last line is complete.
-            // An uncoordinated writer holding the file must finish before any replacement.
-            try { using var probe = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { activeTail = true; }
-            if (!activeTail)
+            // An older writer does not take our lock. Hold a handle that denies writers through
+            // both verification and replacement; Windows needs delete sharing for the rename.
+            FileStream? guard = null;
+            try
             {
-                held.AdvanceRevision(); // invalidate other instances before replacing the file
-                Rewrite(lines);
-                repaired = true;
+                var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.None;
+                guard = new FileStream(path, FileMode.Open, FileAccess.Read, share);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { activeTail = true; }
+            var changedSinceRead = false;
+            if (guard is not null)
+            {
+                using (guard)
+                {
+                    using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                    changedSinceRead = check.ReadToEnd() != text;
+                    if (!changedSinceRead)
+                    {
+                        held.AdvanceRevision(); // invalidate other instances before replacing the file
+                        AtomicFile.ReplaceExistingText(path, string.Join("\n", lines) + "\n", Encoding.UTF8);
+                        repaired = true;
+                    }
+                }
+            }
+            if (changedSinceRead)
+            {
+                lines = null;
+                return Load(held); // the old writer completed or changed the snapshot; never rewrite it
             }
         }
         if (!activeTail)
