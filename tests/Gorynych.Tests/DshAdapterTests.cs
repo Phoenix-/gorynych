@@ -58,6 +58,8 @@ sealed class FakeDsh(FakeDshStore? shared = null)
     public HashSet<string> OwnedElsewhere { get; } = [];
 
     Stream? output;
+    public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public async Task EndOutputAsync() => await output!.DisposeAsync();
 
     /// <summary>Sessions DSH does not have (any more): a prompt for one fails as DSH's does.</summary>
     public HashSet<string> Unknown { get; } = [];
@@ -98,6 +100,7 @@ sealed class FakeDsh(FakeDshStore? shared = null)
         var (ci, co) = link.ClientEnd;
         return Task.FromResult(new AgentInstance(ci, co, exited, async () =>
         {
+            Stopped.TrySetResult();
             await Rpc.DisposeAsync();
             await exited;
         }));
