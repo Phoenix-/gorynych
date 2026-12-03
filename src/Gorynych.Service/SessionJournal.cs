@@ -34,13 +34,15 @@ public sealed class SessionJournal
 
     readonly string path;
     readonly string lockPath;
+    readonly string revisionPath;
+    bool revisionDirectoryReady;
     readonly int maxEntries;
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
     internal Action? AfterReadForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
-    long loadedRevision = -1;
+    (Guid Incarnation, long Version)? loadedRevision;
     long loadedLength = -1;
     DateTime loadedWriteTime;
     bool activeTail;
@@ -53,8 +55,11 @@ public sealed class SessionJournal
         this.maxEntries = Math.Max(16, maxEntries);
         var absolute = Path.GetFullPath(path);
         if (OperatingSystem.IsWindows()) absolute = absolute.ToUpperInvariant();
-        var slot = SHA256.HashData(Encoding.UTF8.GetBytes(absolute))[0] % 64;
-        lockPath = Path.Combine(Path.GetDirectoryName(absolute)!, ".journal-locks", $"slot-{slot:D2}");
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(absolute));
+        var slot = hash[0] % 64;
+        var directory = Path.GetDirectoryName(absolute)!;
+        lockPath = Path.Combine(directory, ".journal-locks", $"slot-{slot:D2}");
+        revisionPath = Path.Combine(directory, ".journal-revisions", Convert.ToHexString(hash));
     }
 
     public int Count
@@ -288,7 +293,7 @@ public sealed class SessionJournal
             using var held = JournalLock();
             held.AdvanceRevision();
             lines = null;
-            loadedRevision = -1;
+            loadedRevision = null;
             turns = false;
             last = 0;
             mark = null;
@@ -297,6 +302,7 @@ public sealed class SessionJournal
             File.Delete(TrimmedPath);
             File.Delete(MarkPath);
             foreach (var kept in KeptHistories()) File.Delete(kept);
+            held.RemoveRevisionAfterDelete();
         }
     }
 
@@ -401,10 +407,80 @@ public sealed class SessionJournal
         if (changed) TurnPresenceChanged?.Invoke();
     }
 
-    // Every journal instance uses the same lock for load, repair and mutation. It prevents a
-    // recovery rewrite from replacing a concurrent append or another instance's compaction.
-    // Bounded stripes survive journal deletion; deleting a lock file would race a waiter.
-    SharedFileLock JournalLock() => SharedFileLock.Acquire(lockPath);
+    // Stripe serializes colliding journals. Their own revision files isolate cache invalidation.
+    sealed class JournalLease(SharedFileLock stripe, FileStream journal, string revisionPath) : IDisposable
+    {
+        bool removeRevision;
+        bool revisionRead;
+        (Guid Incarnation, long Version)? revision;
+        public (Guid Incarnation, long Version)? Revision
+        {
+            get
+            {
+                if (revisionRead) return revision;
+                revisionRead = true;
+                if (journal.Length != 24) return null;
+                Span<byte> data = stackalloc byte[24];
+                journal.Position = 0;
+                journal.ReadExactly(data);
+                var incarnation = new Guid(data[..16]);
+                var version = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(data[16..]);
+                return revision = incarnation == Guid.Empty || version <= 0 ? null : (incarnation, version);
+            }
+        }
+        public void AdvanceRevision()
+        {
+            stripe.AdvanceRevision(); // invalidate older builds that cache the stripe revision
+            var prior = Revision;
+            var incarnation = prior?.Incarnation ?? Guid.NewGuid();
+            var version = checked((prior?.Version ?? 0) + 1);
+            Span<byte> data = stackalloc byte[24];
+            incarnation.TryWriteBytes(data[..16]);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(data[16..], version);
+            journal.Position = 0;
+            journal.Write(data);
+            if (journal.Length != data.Length) journal.SetLength(data.Length);
+            journal.Flush();
+            revision = (incarnation, version);
+            revisionRead = true;
+        }
+        public void RemoveRevisionAfterDelete() => removeRevision = true;
+        public void Dispose()
+        {
+            try
+            {
+                journal.Dispose();
+                // The stripe is still held, so no peer can open this revision until deletion ends.
+                if (removeRevision)
+                    try { File.Delete(revisionPath + ".lock"); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* keeping a revision is safe */ }
+            }
+            finally { stripe.Dispose(); }
+        }
+    }
+
+    FileStream OpenRevision()
+    {
+        var directory = Path.GetDirectoryName(revisionPath)!;
+        if (!revisionDirectoryReady)
+        {
+            Directory.CreateDirectory(directory);
+            revisionDirectoryReady = true;
+        }
+        try { return new FileStream(revisionPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete); }
+        catch (DirectoryNotFoundException)
+        {
+            Directory.CreateDirectory(directory);
+            return new FileStream(revisionPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        }
+    }
+
+    JournalLease JournalLock()
+    {
+        var stripe = SharedFileLock.Acquire(lockPath);
+        try { return new JournalLease(stripe, OpenRevision(), revisionPath); }
+        catch { stripe.Dispose(); throw; }
+    }
 
     (long Length, DateTime WriteTime) FileVersion()
     {
@@ -412,17 +488,17 @@ public sealed class SessionJournal
         return info.Exists ? (info.Length, info.LastWriteTimeUtc) : (-1, default);
     }
 
-    void RememberVersion(SharedFileLock held)
+    void RememberVersion(JournalLease held)
     {
         (loadedLength, loadedWriteTime) = FileVersion();
         loadedRevision = held.Revision;
     }
 
-    List<string> Load(SharedFileLock held)
+    List<string> Load(JournalLease held, int retries = 0)
     {
         var revision = held.Revision;
         var version = FileVersion();
-        if (lines is not null && loadedRevision == revision && (loadedLength, loadedWriteTime) == version) return lines;
+        if (lines is not null && revision is not null && loadedRevision == revision && (loadedLength, loadedWriteTime) == version) return lines;
         string text;
         try
         {
@@ -437,7 +513,7 @@ public sealed class SessionJournal
         last = 0;
         turns = false;
         activeTail = false;
-        loadedRevision = -1;
+        loadedRevision = null;
         if (text.Length == 0)
         {
             (loadedLength, loadedWriteTime) = version;
@@ -521,8 +597,14 @@ public sealed class SessionJournal
             }
             if (changedSinceRead)
             {
+                loadedRevision = null;
+                if (retries >= 2)
+                {
+                    activeTail = true; // return the complete prefix without caching or rewriting it
+                    return lines;
+                }
                 lines = null;
-                return Load(held); // the old writer completed or changed the snapshot; never rewrite it
+                return Load(held, retries + 1); // the old writer changed the snapshot; never rewrite it
             }
         }
         if (!activeTail)

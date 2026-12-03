@@ -152,4 +152,67 @@ public sealed class SessionJournalConcurrencyTests
         finally { writer.Dispose(); }
     }
 
+    [TestMethod]
+    public void CollidingJournalDoesNotInvalidateAnUnchangedCachedJournal()
+    {
+        var dir = TestDirs.New();
+        var first = new SessionJournal(Path.Combine(dir, "first.jsonl"), 100);
+        var lockField = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var lockPath = (string)lockField.GetValue(first)!;
+        SessionJournal? second = null;
+        for (var i = 0; i < 10000; i++)
+        {
+            var candidate = new SessionJournal(Path.Combine(dir, $"other-{i}.jsonl"), 100);
+            if ((string)lockField.GetValue(candidate)! == lockPath) { second = candidate; break; }
+        }
+        Assert.IsNotNull(second);
+        first.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var reads = 0; first.AfterReadForTests = () => reads++;
+        second.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        Assert.AreEqual(1, first.ReadAll().Count);
+        Assert.AreEqual(0, reads, "another journal in the same lock slot must not invalidate this cache");
+    }
+
+    [TestMethod]
+    public void LegacyGlobalRevisionAndAppendAreObserved()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "journal.jsonl");
+        var writer = new SessionJournal(path, 100); var reader = new SessionJournal(path, 100);
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        Assert.AreEqual(1, reader.ReadAll().Count);
+        var lockField = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var lockFile = (string)lockField.GetValue(writer)! + ".lock";
+        // The earlier build increments only the stripe and appends without a per-journal revision.
+        using (var legacy = new FileStream(lockFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            legacy.SetLength(8);
+            File.AppendAllText(path, "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"}}\n", new UTF8Encoding(false));
+        }
+        var reads = 0; reader.AfterReadForTests = () => reads++;
+        Assert.AreEqual(2, reader.ReadAll().Count);
+        Assert.AreEqual(1, reads, "a legacy append changes file metadata and invalidates the cached snapshot");
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        CollectionAssert.AreEqual(new long[] { 1, 2, 3 }, reader.ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void DeletedAndRecreatedJournalHasNewRevisionIncarnation()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100); var reader = new SessionJournal(path, 100);
+        JsonObject Entry(string text) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text } };
+        writer.Append(Entry("a"));
+        Assert.AreEqual("a", (string?)reader.ReadAll()[0]["content"]?["text"]);
+        var original = new FileInfo(path); var length = original.Length; var timestamp = original.LastWriteTimeUtc;
+        var field = typeof(SessionJournal).GetField("revisionPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var marker = (string)field.GetValue(writer)! + ".lock";
+        writer.Delete();
+        Assert.IsFalse(File.Exists(marker), "deleting a journal cleans its own revision file");
+        new SessionJournal(path, 100).Append(Entry("b"));
+        Assert.AreEqual(length, new FileInfo(path).Length);
+        File.SetLastWriteTimeUtc(path, timestamp);
+        Assert.AreEqual("b", (string?)reader.ReadAll()[0]["content"]?["text"]);
+    }
+
 }
