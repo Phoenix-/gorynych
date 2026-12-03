@@ -139,8 +139,8 @@ its own since its surface differs.
 | P2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ list_agents unasked in default smoke; policies not overridden |
 | P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ | ✅ full-access marked; router fake test |
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
-| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service wake not checked |
-| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ service-delivered peer turns not checked |
+| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied |
+| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender |
 | P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
@@ -152,7 +152,7 @@ its own since its surface differs.
 | F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
 | F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile | ✅ live via service: `ask` form reached client |
 | F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals | ✅ live via service: `todo` emitted `plan` |
-| F9 | ✅ | ❌ ours: not advertised | ❌ ours: not advertised | ❔ advertised (`image: true`), not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | ❌ ours: service advertises `image: false`; image not seen by tested model |
+| F9 | ✅ | ❌ ours: not advertised | ❌ ours: not advertised | ❔ advertised (`image: true`), not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | ❌ ours: the service's `initialize` always says `image: false`, whatever the adapter offers; the DeepSeek model tried cannot see images anyway |
 | F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update | ❔ background-work marking not established |
 | F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | ❔ native lease handling not checked |
 | F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |
@@ -164,7 +164,7 @@ its own since its surface differs.
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
-| Oh My Pi 19.3 | preview | 🟡 C6, C11 | 🔴 P5, P6, P7; 🟡 P1 | 🟡 F3 | — |
+| Oh My Pi 19.3 | preview | 🟡 C6, C11 | 🔴 P7; 🟡 P1 | 🟡 F3 | — |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
 | DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
 
@@ -311,7 +311,7 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P2 | ✅ adapter smoke: list_agents ran unasked under implicit default. The overlay never sets tools.approval; omp deep-merges records, but a same-key overlay could override a user deny. Under always-ask the call asks, so that mode is not offered |
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
-| P5, P6 | ❔ A native resume and prompt in a new process was tested; service wake and delivered peer turns were not. A native resume alone does not establish service delivery. |
+| P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message` |
 | P7 | ❌ blocked upstream: no ordered terminal barrier. Partial evidence exists in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
 | P8 | ✅ live |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
@@ -347,10 +347,12 @@ artifacts, not committed. These are service-level observations, separate from th
   client declined it. The `todo` call produced ACP `plan` updates.
 - **F9:** service `initialize` reported `promptCapabilities.image: false`. An image prompt
   returned `end_turn`, but the model said it could not see the image and did not support image
-  input. Image description was not established; the service's false advertisement is a gap
-  independently of that model limitation.
-- **P5/P6:** not checked: the assignment's peer messaging tools were unavailable in this
-  execution environment. **F10/F11:** not checked in this pass.
+  input. The service answers `initialize` with a fixed `image: false` for every agent, so a
+  client does not offer images even where the adapter accepts them; that is a service gap,
+  separate from this model's limitation.
+- **P6:** a peer message sent with `send_message` to the loaded session became a turn; its
+  `reply_message` reached the sender. **P5:** after the session was unloaded ("saved"),
+  another message woke it; the answer quoted a code word from its first turn. **F10/F11:** not checked in this pass.
 
 The native audit found gaps in approval forms, provider errors as refusals in 19.3, native delete and title generation in ACP. Steering already exists upstream. The matrix and summary now distinguish native evidence from adapter-level verification.
 
