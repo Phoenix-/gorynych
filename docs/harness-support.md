@@ -152,7 +152,7 @@ its own since its surface differs.
 | F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
 | F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile | 🟡 ours: form relay; native ask not live checked here |
 | F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals | 🟡 ours: native plan in source; not live checked here |
-| F9 | ✅ | ❌ ours: not advertised | ❌ ours: not advertised | ❔ advertised (`image: true`), not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | 🟡 ours: image advertised; not live checked |
+| F9 | 🟡 ours: scoped service advertises headless image support; image turn not live checked through service | ❌ ours: not advertised | ❌ ours: not advertised | ❔ scoped service relays native `image: true`; not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | 🟡 scoped service relays native image capability; image turn not live checked |
 | F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update | ❔ background-work marking not established |
 | F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | ❔ native lease handling not checked |
 | F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |

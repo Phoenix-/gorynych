@@ -118,6 +118,12 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         }
     }
 
+    /// <summary>Capabilities of the actual host selected for a session, including older generations.</summary>
+    internal PromptCapabilities? PromptCapabilitiesFor(JsonRpcConnection rpc)
+    {
+        lock (linksGate) return links.FirstOrDefault(l => ReferenceEquals(l.Rpc, rpc))?.Info.AgentCapabilities?.PromptCapabilities;
+    }
+
     public bool IsRunning
     {
         get { lock (linksGate) return links.Any(l => !l.Rpc.IsClosed); }

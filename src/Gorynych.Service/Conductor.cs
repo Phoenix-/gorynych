@@ -3411,6 +3411,8 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (feed.Retired) throw NotFound(record.SessionId); // deleted while this prompt waited for the turn before it
             rpc = await RpcForTurnAsync(record, rpc, ct);
+            if (prompt.Prompt.Any(block => block is ImageContent) && HostOf(record).PromptCapabilitiesFor(rpc)?.Image != true)
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "This session's agent does not support image prompt content.");
             if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
