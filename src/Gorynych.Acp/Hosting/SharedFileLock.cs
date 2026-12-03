@@ -36,7 +36,10 @@ public sealed class SharedFileLock : IDisposable
     }
 
     /// <summary>Waits up to five seconds for the lock on <paramref name="path"/>, else throws <see cref="IOException"/>.</summary>
-    public static SharedFileLock Acquire(string path)
+    public static SharedFileLock Acquire(string path) => Acquire(path, null);
+
+    /// <summary>As <see cref="Acquire(string)"/>, notifying the caller after a failed lock attempt.</summary>
+    public static SharedFileLock Acquire(string path, Action? onContention)
     {
         var lockPath = path + ".lock";
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(lockPath))!);
@@ -49,6 +52,7 @@ public sealed class SharedFileLock : IDisposable
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
+                if (e is IOException) onContention?.Invoke();
                 if (DateTime.UtcNow >= deadline)
                     throw new IOException($"Could not lock {lockPath} within {Timeout.TotalSeconds:0} seconds; another process holds it: {e.Message}", e);
                 Thread.Sleep(5);

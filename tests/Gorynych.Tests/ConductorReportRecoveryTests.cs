@@ -534,16 +534,17 @@ public sealed class ConductorReportRecoveryTests
             capture.Append("native result"); capture.Seal("ended");
         }
         using var entered = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
-        using var secondStarted = new ManualResetEventSlim();
+        var contended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         first.BeforeReportImportForTests = () => { entered.Set(); if (!release.Wait(Wait)) throw new IOException("import barrier timed out"); };
-        second.BeforeReportImportLockForTests = () => secondStarted.Set();
+        second.ReportImportContendedForTests = () => contended.TrySetResult();
         var one = Task.Run(() => first.ImportReport(id));
         Task? two = null;
         try
         {
             Assert.IsTrue(await Task.Run(() => entered.Wait(Wait)));
             two = Task.Run(() => second.ImportReport(id));
-            Assert.IsTrue(await Task.Run(() => secondStarted.Wait(Wait)));
+            var observed = await Task.WhenAny(contended.Task, two).WaitAsync(Wait);
+            Assert.AreSame(contended.Task, observed, "the second importer must encounter the held import lock");
             Assert.IsFalse(two.IsCompleted, "the second importer waits for the first");
         }
         finally { release.Set(); }

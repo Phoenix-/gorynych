@@ -184,7 +184,7 @@ public sealed partial class Conductor
         if (HostRefusedBeforeDispatch(admission, error)) { AbandonUnstarted(admission); return; }
         await RequireImportedAsync(admission);
     }
-    internal Action? BeforeReportImportLockForTests;
+    internal Action? ReportImportContendedForTests;
     internal Action? BeforeReportImportForTests;
     // Explicit reconciliation may retry this after a failed publication or ACK.
     internal void ImportReport(string id, string? captureFailure = null)
@@ -193,8 +193,7 @@ public sealed partial class Conductor
         {
             // Another conductor can reconcile the same sealed producer simultaneously. Serialize
             // the whole read/commit/ack sequence, then re-read: its producer lease is not a mutex.
-            BeforeReportImportLockForTests?.Invoke();
-            using var importLock = reports.AcquireImportLock(key);
+            using var importLock = reports.AcquireImportLock(key, ReportImportContendedForTests);
             var current = reports.GetReport(key);
             if (current.ProducerAck) return true;
             if (current.Status != "reserved") { reports.AcknowledgeProducer(key); return true; }
