@@ -1232,7 +1232,9 @@ are the model and the effort, and its `/permission` command has no ACP surface. 
   - Refused while a turn of the session is running.
   - Should the other process not start (it must answer `initialize` within 30 s), refuse the
     resume or fail in between, the session is resumed where it was and the client hears why. A
-    second process left holding nothing is stopped.
+    second process left holding nothing is stopped, unless an answer to one of its requests is
+    still being sent: then it stays until the adapter stops, or a later switch or close finds it
+    idle.
   - Read-only is saved before the switch: if it cannot be saved, the switch is refused and the
     session stays in full access, as the client still shows it. Full access is saved after; if
     that fails, the session opens read-only next time.
