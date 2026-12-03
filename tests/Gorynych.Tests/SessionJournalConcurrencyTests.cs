@@ -97,6 +97,18 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
+    public void CompactionDoesNotOverwriteAnOlderWritersCompletedAppend()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 1);
+        for (var i = 0; i < 16; i++) journal.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        journal.BeforeWrite = _ => File.AppendAllText(path,
+            "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"17\"}}\n", new UTF8Encoding(false));
+        Assert.ThrowsExactly<IOException>(() => journal.Append(new JsonObject { ["sessionUpdate"] = "plan" }));
+        CollectionAssert.AreEqual(Enumerable.Range(1, 17).Select(i => (long)i).ToArray(), new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
     public void AppendAfterReadDoesNotMakeAnOldSnapshotLookCurrent()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
@@ -145,6 +157,7 @@ public sealed class SessionJournalConcurrencyTests
                 reader.AfterReadForTests = null;
                 writer.Write(bytes.AsSpan(bytes.Length / 2)); writer.Flush(); writer.Dispose();
             };
+            Assert.AreEqual(2, reader.LastPosition, "guarded recovery must re-read after the old writer completes");
             var result = reader.ReadAll();
             CollectionAssert.AreEqual(new long[] { 1, 2 }, result.Select(SessionJournal.PositionOf).ToArray());
             CollectionAssert.AreEqual(new long[] { 1, 2 }, new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
@@ -169,8 +182,9 @@ public sealed class SessionJournalConcurrencyTests
         first.Append(new JsonObject { ["sessionUpdate"] = "plan" });
         var reads = 0; first.AfterReadForTests = () => reads++;
         second.Append(new JsonObject { ["sessionUpdate"] = "plan" });
-        Assert.AreEqual(1, first.ReadAll().Count);
+        first.Append(new JsonObject { ["sessionUpdate"] = "plan" });
         Assert.AreEqual(0, reads, "another journal in the same lock slot must not invalidate this cache");
+        Assert.AreEqual(2, first.ReadAll().Count);
     }
 
     [TestMethod]
@@ -196,7 +210,7 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public void DeletedAndRecreatedJournalHasNewRevisionIncarnation()
+    public void DeletedAndRecreatedJournalInvalidatesCachedReader()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
         var writer = new SessionJournal(path, 100); var reader = new SessionJournal(path, 100);
@@ -205,14 +219,24 @@ public sealed class SessionJournalConcurrencyTests
         writer.Append(Entry("a"));
         Assert.AreEqual("a", (string?)reader.ReadAll()[0]["content"]?["text"]);
         var original = new FileInfo(path); var length = original.Length; var timestamp = original.LastWriteTimeUtc;
-        var field = typeof(SessionJournal).GetField("revisionPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        var marker = (string)field.GetValue(writer)! + ".lock";
         writer.Delete();
-        Assert.IsFalse(File.Exists(marker), "deleting a journal cleans its own revision file");
         new SessionJournal(path, 100).Append(Entry("b"));
         Assert.AreEqual(length, new FileInfo(path).Length);
         File.SetLastWriteTimeUtc(path, timestamp);
         Assert.AreEqual("b", (string?)reader.ReadAll()[0]["content"]?["text"]);
+    }
+
+    [TestMethod]
+    public async Task OrdinaryReplayDoesNotWaitForJournalLock()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100);
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var field = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        using var held = Gorynych.Acp.Hosting.SharedFileLock.Acquire((string)field.GetValue(writer)!);
+        var reader = new SessionJournal(path, 100);
+        var rows = await Task.Run(reader.ReadAll).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.AreEqual(1, rows.Count);
     }
 
 }

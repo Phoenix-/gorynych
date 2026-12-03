@@ -143,15 +143,37 @@ public sealed class SessionJournal
             try
             {
                 BeforeWrite?.Invoke(updates);
-                held.AdvanceRevision(); // invalidate other instances before touching the file
-                if (all.Count > maxEntries)
+                // Establish an incarnation once; ordinary appends do not change it.
+                if (held.Revision is null) held.AdvanceRevision();
+                if (all.Count > maxEntries && File.Exists(path))
                 {
+                    // An older service can append without our lock. Deny its writes until the
+                    // snapshot has been checked and the replacement completed.
+                    var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.None;
+                    using var guard = new FileStream(path, FileMode.Open, FileAccess.Read, share);
+                    using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                    var expected = string.Join("\n", all.Take(all.Count - added.Count)) + "\n";
+                    if (check.ReadToEnd() != expected)
+                        throw new IOException("Journal changed before compaction");
+                    held.AdvanceRevision(); // compaction replaces the file
                     Compact(all);
-                    Rewrite(all);
+                    AtomicFile.ReplaceExistingText(path, string.Join("\n", all) + "\n", Encoding.UTF8);
                 }
                 else
                 {
-                    File.AppendAllText(path, string.Concat(added.Select(l => l + "\n")), Encoding.UTF8);
+                    var bytes = Encoding.UTF8.GetBytes(string.Concat(added.Select(l => l + "\n")));
+                    // Emit the batch in one write; managed writers serialize position assignment and append.
+                    using var output = new FileStream(path, FileMode.Append, FileAccess.Write,
+                        FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+                    if (output.Length == 0)
+                    {
+                        var preamble = Encoding.UTF8.GetPreamble();
+                        var complete = new byte[preamble.Length + bytes.Length];
+                        preamble.CopyTo(complete, 0);
+                        bytes.CopyTo(complete, preamble.Length);
+                        bytes = complete;
+                    }
+                    output.Write(bytes);
                 }
                 RememberVersion(held);
             }
@@ -184,9 +206,56 @@ public sealed class SessionJournal
     {
         lock (gate)
         {
+            if (ReadSnapshot() is { } snapshot) return snapshot;
             using var held = JournalLock();
             return Load(held).Select(TryParse).OfType<JsonNode>().ToList();
         }
+    }
+
+    // The usual replay is a fresh, read-only snapshot: no process lock, repair or revision I/O.
+    // Legacy/corrupt complete rows fall back to the guarded recovery path; an unfinished tail
+    // is not part of this snapshot. A subsequent read starts at the file again and sees its end.
+    List<JsonNode>? ReadSnapshot()
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var before = FileVersion();
+            string text;
+            try
+            {
+                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                text = reader.ReadToEnd();
+            }
+            catch (FileNotFoundException) { return []; }
+            catch (DirectoryNotFoundException) { return []; }
+            catch (IOException) { return null; } // replacement in progress: wait on the rare-path lock
+            AfterReadForTests?.Invoke();
+            if (text.Length > 0 && text[^1] != '\n')
+            {
+                if (before != FileVersion() && attempt < 2) continue;
+                var newline = text.LastIndexOf('\n');
+                // A valid but unterminated legacy row needs the existing guarded recovery.
+                if (TryParse(text[(newline + 1)..]) is not null) return null;
+                text = text[..(newline + 1)];
+            }
+            var rows = new List<JsonNode>();
+            long previous = 0;
+            var commands = 0;
+            foreach (var line in text.Split('\n'))
+            {
+                if (line.Length == 0) continue;
+                var node = TryParse(line);
+                if (node is null) return null;
+                var position = PositionOf(node);
+                if (position <= previous) return null;
+                previous = position;
+                if (IsCommands(node) && ++commands > 1) return null;
+                rows.Add(node);
+            }
+            return rows;
+        }
+        return null;
     }
 
     /// <summary>The newest entry's position, 0 for an empty journal.</summary>
@@ -212,8 +281,13 @@ public sealed class SessionJournal
     {
         lock (gate)
         {
-            using var held = JournalLock();
-            return Load(held).Select(TryParse).OfType<JsonNode>().Where(e => PositionOf(e) > position && !IsCommands(e)).ToList();
+            var rows = ReadSnapshot();
+            if (rows is null)
+            {
+                using var held = JournalLock();
+                rows = Load(held).Select(TryParse).OfType<JsonNode>().ToList();
+            }
+            return rows.Where(e => PositionOf(e) > position && !IsCommands(e)).ToList();
         }
     }
 
