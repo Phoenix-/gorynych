@@ -498,7 +498,8 @@ static partial class FakeHeadless
         {
             var toolUse = await ToolUseAsync(sessionId, "Bash", new JsonObject { ["command"] = "sleep 1" });
             // Waits for an interrupt or a while; a message that arrives meanwhile joins this turn.
-            var wait = Task.Delay(1500);
+            var wait = prompt.Contains("hold-until-interrupt", StringComparison.OrdinalIgnoreCase)
+                ? Task.Delay(Timeout.Infinite) : Task.Delay(1500);
             while (true)
             {
                 var hold = prompt.Contains("hold", StringComparison.OrdinalIgnoreCase);

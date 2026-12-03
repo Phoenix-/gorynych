@@ -519,6 +519,15 @@ internal sealed partial class ReportStore
         }
     }
 
+    // Bound the cross-process import locks independently of the number of reports. A producer
+    // lease cannot serve as this lock: import itself must open that lease exclusively.
+    internal SharedFileLock AcquireImportLock(string id)
+    {
+        ValidateId(id);
+        var slot = Convert.ToInt32(id[^2..], 16) % 32;
+        return SharedFileLock.Acquire(Path.Combine(directory, $"import-slot-{slot:D2}"));
+    }
+
     internal ReportCapture OpenReservedCapture(string id, string child, string promptId)
     {
         ValidateId(id);

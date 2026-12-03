@@ -242,7 +242,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task TheGorynychTools_RunUnasked_InEveryMode(string mode)
     {
         var dir = TestDirs.New();
-        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, fetchCatalog: false)));
+        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, fetchCatalog: false, stallMs: 30_000)));
         await using var client = await TestClient.ConnectAsync(conductor);
         var id = await NewAsync(client, dir);
         await PromptAsync(client, id, "hello");
