@@ -3136,7 +3136,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task<JsonNode?> SteeringAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
     {
         if (Draining) throw Restarting();
-        var steering = AcpSteering.Parse(request.Params);
+        var steering = AcpSteering.Parse(request.Params, image: true, audio: true, embeddedContext: true);
         using var use = await UseAsync(steering.SessionId, ct);
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
@@ -3146,6 +3146,9 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.OpenedReadOnly)
             throw AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer.");
         var (rpc, _) = await EnsureLiveAsync(use.Record, ct);
+        var capabilities = host.PromptCapabilitiesFor(rpc);
+        steering = AcpSteering.Parse(request.Params, image: capabilities?.Image == true,
+            audio: capabilities?.Audio == true, embeddedContext: capabilities?.EmbeddedContext == true);
         if (Draining) throw Restarting();
         var messageId = SessionFeed.NewMessageId();
         var origin = Guid.NewGuid().ToString("N");
@@ -3289,7 +3292,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 ["sessionId"] = sessionId, ["prompt"] = prompt.DeepClone(),
                 ["_meta"] = meta,
-            });
+            }, image: true, audio: true, embeddedContext: true);
         }
         catch (JsonRpcException e)
         {
@@ -3411,6 +3414,19 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (feed.Retired) throw NotFound(record.SessionId); // deleted while this prompt waited for the turn before it
             rpc = await RpcForTurnAsync(record, rpc, ct);
+            var caps = HostOf(record).PromptCapabilitiesFor(rpc);
+            foreach (var block in prompt.Prompt)
+            {
+                var unsupported = block switch
+                {
+                    ImageContent when caps?.Image != true => "image",
+                    AudioContent when caps?.Audio != true => "audio",
+                    EmbeddedResource when caps?.EmbeddedContext != true => "resource",
+                    _ => null,
+                };
+                if (unsupported is not null)
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
+            }
             if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
