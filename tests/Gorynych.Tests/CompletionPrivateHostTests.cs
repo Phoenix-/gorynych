@@ -488,6 +488,71 @@ public sealed partial class ClaudeHeadlessTests
         finally { release.TrySetResult(); hosts.Service = null; }
     }
 
+    // A guarded abort deliberately refuses while either host output gate is occupied.
+    // Retry only that proven transient refusal, after the fixture observes the gate released.
+    static async Task<JsonNode?> AfterGuardedGateReleased(Func<Task<JsonNode?>> mutation, string dir)
+    {
+        var path = Path.Combine(dir, "guarded-abort-refusals");
+        string[] Lines()
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                var text = reader.ReadToEnd();
+                // Ignore a fixture line until its newline is visible.
+                return text[..(text.LastIndexOf('\n') + 1)].Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            }
+            catch (IOException) { return []; }
+        }
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (true)
+        {
+            var before = Lines().Length;
+            try { return await mutation(); }
+            catch (JsonRpcException e) when (e.Message == "Completion pilot mutation busy or unresolved; retry later")
+            {
+                var lines = Lines();
+                var blocked = lines.Skip(before).FirstOrDefault(line => line.StartsWith("blocked:", StringComparison.Ordinal));
+                if (blocked is null) throw;
+                var released = "released:" + blocked["blocked:".Length..];
+                while (!Lines().Skip(before).Contains(released, StringComparer.Ordinal))
+                    await Task.Delay(20, deadline.Token);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task GuardedMutationRetriesOnlyAfterTheObservedGateIsReleased()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "guarded-abort-refusals");
+        var calls = 0;
+        Task<JsonNode?> Mutation()
+        {
+            if (++calls == 1)
+            {
+                File.WriteAllText(path, "blocked:connection sender\n");
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Completion pilot mutation busy or unresolved; retry later");
+            }
+            return Task.FromResult<JsonNode?>(new JsonObject { ["ok"] = true });
+        }
+        var pending = AfterGuardedGateReleased(Mutation, dir);
+        Assert.AreEqual(1, calls);
+        Assert.IsFalse(pending.IsCompleted, "must wait for the observed gate, not retry immediately");
+        File.AppendAllText(path, "released:connection sender\n");
+        Assert.AreEqual(true, (bool?)(await pending.WaitAsync(TimeSpan.FromSeconds(10)))?["ok"]);
+        Assert.AreEqual(2, calls);
+
+        calls = 0; File.WriteAllText(path, "");
+        Task<JsonNode?> OtherRefusal()
+        {
+            calls++;
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, "Completion pilot mutation busy or unresolved; retry later");
+        }
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => AfterGuardedGateReleased(OtherRefusal, dir));
+        Assert.AreEqual(1, calls, "an unresolved refusal without a gate event is never retried");
+    }
+
     [TestMethod]
     [DataRow("membership")]
     [DataRow("group_delete")]
@@ -521,6 +586,8 @@ public sealed partial class ClaudeHeadlessTests
             TestCompletionLedgerPath = ledgerPath,
             PeerServerCommand = [serviceExe, "peers", "--pipe", pipe] }, [adapter]);
         launcher.Service = service;
+        var policyDiagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        service.CompletionPolicyDiagnosticForTests = policyDiagnostics.Enqueue;
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(service, pipe, stop.Token);
         await using var client = await TestClient.ConnectAsync(service);
         Process? peer = null; JsonRpcConnection? mcp = null; var nativeClosed = false;
@@ -629,8 +696,25 @@ public sealed partial class ClaudeHeadlessTests
                     service.CompletionPolicyAbortResultForTests = null;
                     await client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch, patch.DeepClone());
                 }
-                else if (mutation is "membership" or "committed") await client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch,
-                    new JsonObject { ["sessionId"] = parent, ["patch"] = new JsonObject { [GorynychProtocol.MetaGroup] = null } });
+                else if (mutation is "membership" or "committed")
+                {
+                    try
+                    {
+                        Task<JsonNode?> Patch() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch,
+                            new JsonObject { ["sessionId"] = parent, ["patch"] = new JsonObject { [GorynychProtocol.MetaGroup] = null } });
+                        if (mutation == "committed") await AfterGuardedGateReleased(Patch, dir);
+                        else await Patch();
+                    }
+                    catch (Exception e) when (mutation == "committed" && e is JsonRpcException or OperationCanceledException)
+                    {
+                        var current = service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation);
+                        var attempt = current is null ? null : new CompletionHostLedger(ledgerPath).ReadAttempt(current.AttemptId);
+                        var refusalPath = Path.Combine(dir, "guarded-abort-refusals");
+                        var hostRefusals = File.Exists(refusalPath) ? File.ReadAllText(refusalPath) : "none";
+                        Assert.Fail($"{e.Message}; claim={current}, hostAttempt={attempt}, request={pending.Status}, " +
+                            $"routeCurrent={service.Agents["claude"].RouteOf(child)?.Current}, hostRefusals={hostRefusals}, policy=[{string.Join("; ", policyDiagnostics)}]");
+                    }
+                }
                 else if (mutation == "group_delete") await client.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsDelete,
                     new JsonObject { ["projectKey"] = "project", ["groupId"] = "group" });
                 else if (mutation == "mode") await SetModeAsync(client, child, "default");

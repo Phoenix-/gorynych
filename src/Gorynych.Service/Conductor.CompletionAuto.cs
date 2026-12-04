@@ -8,6 +8,7 @@ public sealed partial class Conductor
     ITimer? completionAutoTimer;
     int completionAutoRunning;
     string? completionAutoCursor;
+    internal Action<string>? CompletionAutoDiagnosticForTests { get; set; }
 
     void StartCompletionAutoSweep()
     {
@@ -27,16 +28,18 @@ public sealed partial class Conductor
     // One bounded page or one status-only recovery, with no parallel sweeps.
     internal async Task SweepCompletionAutoAsync(CancellationToken ct = default)
     {
-        if (!options.CompletionAuto || Interlocked.Exchange(ref completionAutoRunning, 1) != 0) return;
+        if (!options.CompletionAuto) { CompletionAutoDiagnosticForTests?.Invoke("disabled"); return; }
+        if (Interlocked.Exchange(ref completionAutoRunning, 1) != 0) { CompletionAutoDiagnosticForTests?.Invoke("overlap"); return; }
         try
         {
             if (Draining) return;
             ReevaluateCoordinatorSupervision();
             if (completionScope is not { } scope || !CompletionScopeIsCurrent) return;
             var pending = mailbox.CompletionReminderPending(null, null, null);
-            if (pending.Unknown) return;
+            if (pending.Unknown) { CompletionAutoDiagnosticForTests?.Invoke("pending unknown"); return; }
             if (pending.Items.Count != 0)
             {
+                CompletionAutoDiagnosticForTests?.Invoke($"recovery: {pending.Items.Count}");
                 if (pending.Items is [var saved] && saved.Binding.ProjectKey == scope.Project &&
                     saved.Binding.GroupId == scope.Group && saved.Binding.GroupInstance == scope.Instance)
                 {
@@ -53,7 +56,7 @@ public sealed partial class Conductor
                 completionAutoCursor = null;
                 candidates = mailbox.CompletionAutoCandidates(null, 16);
             }
-            if (candidates.Length == 0) return;
+            if (candidates.Length == 0) { CompletionAutoDiagnosticForTests?.Invoke("no candidates"); return; }
             bool Member(string sid)
             {
                 var group = uiMetadata.Get(sid)[GorynychProtocol.MetaGroup];
@@ -74,6 +77,7 @@ public sealed partial class Conductor
                 // The snapshot's generation and revision are checked again by the
                 // shared guarded path, including at the durable claim boundary.
                 var result = await SubmitCompletionAsync(owner, id, generation, revision, TimeSpan.FromSeconds(60), ct);
+                CompletionAutoDiagnosticForTests?.Invoke($"{id}: {result.ToJsonString()}");
                 if ((string?)result["state"] is "settled" or "uncertain" ||
                     (string?)result["reason"] is "claim" or "claim_unknown") return;
             }

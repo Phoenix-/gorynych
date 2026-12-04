@@ -65,6 +65,7 @@ public sealed class AdapterHostOptions
     internal Func<string, SessionRecord?>? NativeReportSession { get; init; }
     internal Action? BeforeProducerEvidence { get; init; }
     internal Func<Task>? GuardedWriterTakenForTests { get; init; }
+    internal Action<string>? GuardedAbortRefusedForTests { get; init; }
     internal Action? OrderedWriteWaitingForTests { get; init; }
     internal Func<Task>? OrphanBeforeDecisionForTests { get; init; }
     internal Action? TerminalDeferredForTests { get; init; }
@@ -2039,7 +2040,8 @@ public sealed class AdapterHost
     async Task<bool> WriteCompletionGuardedToAgentAsync(JsonObject message, Connection connection, long key, long? epoch, bool isAbort)
     {
         var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
-        if (isAbort && !agentGate.Wait(0)) { lock (state) forwarded.Remove(key); return false; }
+        if (isAbort && !agentGate.Wait(0))
+        { ObserveGuardedGateForTests(agentGate, "agent writer"); lock (state) forwarded.Remove(key); return false; }
         if (!isAbort)
         {
             var waiting = agentGate.WaitAsync();
@@ -2050,7 +2052,8 @@ public sealed class AdapterHost
             bool submitting;
             lock (state) submitting = forwarded.TryGetValue(key, out var pending) && pending.Method == GorynychProtocol.MethodCompletionGuardedSubmit;
             if (submitting && options.GuardedWriterTakenForTests is { } held) await held();
-            if (isAbort && !sendGate.Wait(0)) { lock (state) forwarded.Remove(key); return false; }
+            if (isAbort && !sendGate.Wait(0))
+            { ObserveGuardedGateForTests(sendGate, "connection sender"); lock (state) forwarded.Remove(key); return false; }
             if (!isAbort) await sendGate.WaitAsync();
             ValueTask write;
             try
@@ -2065,6 +2068,7 @@ public sealed class AdapterHost
                         guardedRequest.Method == GorynychProtocol.MethodCompletionGuardedSubmit &&
                             (guardedRequest.GuardedWriteAdmission is null || idleAdmissions.GetValueOrDefault(session) != guardedRequest.GuardedWriteAdmission))
                     {
+                        if (isAbort) options.GuardedAbortRefusedForTests?.Invoke("route or admission changed");
                         forwarded.Remove(key);
                         return false;
                     }
@@ -2094,6 +2098,24 @@ public sealed class AdapterHost
             return false;
         }
         finally { agentGate.Release(); }
+    }
+
+    // Fixture-only observation of the exact gate that refused a non-blocking abort. The
+    // host's production decision remains fail-closed; tests may wait for that gate to clear.
+    void ObserveGuardedGateForTests(SemaphoreSlim gate, string name)
+    {
+        if (options.GuardedAbortRefusedForTests is not { } report) return;
+        report($"blocked:{name}");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await gate.WaitAsync(stopping.Token);
+                gate.Release();
+                report($"released:{name}");
+            }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        });
     }
 
     async Task WriteToAgentAsync(JsonObject message, Action? written = null, bool ordered = false)

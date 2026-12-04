@@ -107,6 +107,9 @@ public sealed partial class ClaudeHeadlessTests
             CompletionAuto = scenario != "disabled", CompletionAutoSweepInterval = scenario == "timer" ? TimeSpan.FromSeconds(15) : TimeSpan.FromHours(1),
             TestCompletionLedgerPath = ledger, TestCompletionObservationTimeout = TimeSpan.FromMilliseconds(400) }, [adapter]);
         var service = Create(); launcher.Service = service; var client = await TestClient.ConnectAsync(service);
+        var autoDiagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        service.CompletionAutoDiagnosticForTests = autoDiagnostics.Enqueue;
+        service.CompletionPolicyDiagnosticForTests = autoDiagnostics.Enqueue;
         var release = Path.Combine(dir, "release-completion-result");
         var holdsResult = scenario is "late" or "lost" or "foreign_scope" or "wrong_producer";
         try
@@ -242,7 +245,15 @@ public sealed partial class ClaudeHeadlessTests
                 }
                 return;
             }
-            await LinkHarness.Until(() => Inputs() == 2, "guarded reminder reached the native process").WaitAsync(TimeSpan.FromSeconds(20));
+            try { await LinkHarness.Until(() => Inputs() == 2, "guarded reminder reached the native process").WaitAsync(TimeSpan.FromSeconds(20)); }
+            catch (Exception e) when (e is AssertFailedException or TimeoutException)
+            {
+                var feed = service.Feed(child);
+                Assert.Fail($"{e.Message}; scenario={scenario}, inputs={Inputs()}, clock={clock.GetUtcNow():O}, lastActivity={feed.LastActivity:O}, " +
+                    $"activity={feed.Activity.Snapshot()}, users={feed.Users}, turn={feed.TurnRunning}, agentTurn={feed.AgentTurnRunning}, " +
+                    $"worker={service.MailboxRunningForTests(child)}, observation={feed.ClaudeObservationFor(route, "auto-assignment", generation)}, " +
+                    $"assignment={service.ReplyMailbox.FindAssignment("auto-assignment", owner)}, sweep=[{string.Join("; ", autoDiagnostics)}]");
+            }
             var claim = service.ReplyMailbox.ReadCompletionReminder("auto-assignment", owner, child, generation);
             Assert.IsNotNull(claim); Assert.AreEqual(2, Inputs(), "one original prompt and one guarded reminder");
             Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("auto-assignment", owner)!["status"]);
@@ -274,11 +285,16 @@ public sealed partial class ClaudeHeadlessTests
                 }
                 else
                 {
-                    await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+                    try { await AfterGuardedGateReleased(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
                         ["source"] = "delegation", ["assignmentId"] = "auto-assignment", ["generation"] = generation,
                         ["expectedRevision"] = 1, ["operationId"] = "auto-late-completed", ["outcome"] = "completed",
                         ["summary"] = "assignment completed before the native terminal arrived",
-                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(child)!.PeerToken } });
+                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(child)!.PeerToken } }), dir); }
+                    catch (Exception e) when (e is JsonRpcException or OperationCanceledException)
+                    {
+                        Assert.Fail($"{e.Message}; claim={service.ReplyMailbox.ReadCompletionReminder("auto-assignment", owner, child, generation)}, " +
+                            $"hostAttempt={new CompletionHostLedger(ledger).ReadAttempt(claim.AttemptId)}, diagnostics=[{string.Join("; ", autoDiagnostics)}]");
+                    }
                 }
                 await service.SweepCompletionAutoAsync();
                 var retained = service.ReplyMailbox.ReadCompletionReminder("auto-assignment", owner, child, generation);
