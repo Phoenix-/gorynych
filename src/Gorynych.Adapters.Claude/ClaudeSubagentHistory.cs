@@ -54,7 +54,7 @@ internal sealed class ClaudeSubagentHistory(string root, string parentPath, Func
                     RecipientSessionId = child, Content = [new TextContent { Text = prompt }] });
             replayed.Add(agent);
             var tools = new Dictionary<string, string>(StringComparer.Ordinal);
-            var descriptions = new Dictionary<string, string>(StringComparer.Ordinal);
+            var commands = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
                 var type = Text(row["type"]);
@@ -65,9 +65,9 @@ internal sealed class ClaudeSubagentHistory(string root, string parentPath, Func
                         await send(child, new SessionMessage { MessageId = id, RecipientSessionId = child, Content = [new TextContent { Text = text }] });
                     foreach (var detail in StreamJson.ToolResultDetails(row, key => tools.GetValueOrDefault(key)))
                     {
-                        descriptions.Remove(detail.ToolCallId, out var description);
+                        commands.Remove(detail.ToolCallId, out var command);
                         tools.Remove(detail.ToolCallId);
-                        await send(child, StreamJson.ToolResultUpdate(detail, description));
+                        await send(child, StreamJson.ToolResultUpdate(detail, command));
                     }
                 }
                 else if (type == "assistant")
@@ -75,7 +75,7 @@ internal sealed class ClaudeSubagentHistory(string root, string parentPath, Func
                     if (StreamJson.AssistantText(row) is { Length: > 0 } text)
                         await send(child, new SessionUpdateAgentMessageChunk { MessageId = StreamJson.AssistantId(row) ?? id, Content = new TextContent { Text = text } });
                     foreach (var (call, toolName, inputValue) in StreamJson.ToolUses(row))
-                    { tools[call.ToolCallId] = toolName; if (ClaudeHooks.ShellDescription(toolName, inputValue) is { } description) descriptions[call.ToolCallId] = description; await send(child, call); }
+                    { tools[call.ToolCallId] = toolName; if (ClaudeHooks.ShellCommand(toolName, inputValue) is { } command) commands[call.ToolCallId] = command; await send(child, call); }
                 }
             }
         }

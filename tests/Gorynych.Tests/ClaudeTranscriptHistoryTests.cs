@@ -108,12 +108,12 @@ public sealed class ClaudeTranscriptHistoryTests
             new JsonObject { ["command"] = "echo hi", ["command_description"] = "Say hello" }));
         var state = new TranscriptHistory.ReplayState();
         var first = Read(path, null, state: state)!;
-        Assert.AreEqual("Say hello", ((TextContent)((Content)first.Updates.OfType<ToolCall>().Single().Content![0]).ContentValue).Text);
+        Assert.AreEqual("```sh\necho hi\n```", ((TextContent)((Content)first.Updates.OfType<ToolCall>().Single().Content![0]).ContentValue).Text);
         Add(path, ToolResult("r1", "a1", "shell", "hi", new JsonObject { ["stdout"] = "hi" }));
         var second = Read(path, first.Mark, state: state)!;
         Assert.IsTrue(second.FromMark);
         var result = second.Updates.OfType<SessionUpdateToolCallUpdate>().Single();
-        Assert.AreEqual("Say hello", ((TextContent)((Content)result.Content![0]).ContentValue).Text);
+        Assert.AreEqual("```sh\necho hi\n```", ((TextContent)((Content)result.Content![0]).ContentValue).Text);
         Assert.AreEqual("hi", ((TextContent)((Content)result.Content![1]).ContentValue).Text);
         var fresh = Read(path, first.Mark, state: new TranscriptHistory.ReplayState())!;
         var afterRestart = fresh.Updates.OfType<SessionUpdateToolCallUpdate>().Single();

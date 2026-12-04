@@ -342,9 +342,9 @@ public sealed partial class DshAdapterTests
         Assert.AreEqual("m1", (string?)updates[1]["messageId"]);
         var pwsh = Last(service, "c1");
         Assert.AreEqual("execute", (string?)pwsh["kind"]);
-        Assert.AreEqual("Get-ChildItem", (string?)pwsh["title"]);
+        Assert.AreEqual("List files", (string?)pwsh["title"]);
         Assert.AreEqual("Get-ChildItem", (string?)pwsh["rawInput"]!["command"]);
-        Assert.AreEqual("List files", (string?)pwsh["content"]![0]!["content"]!["text"]);
+        Assert.AreEqual("```powershell\nGet-ChildItem\n```", (string?)pwsh["content"]![0]!["content"]!["text"]);
         Assert.AreEqual(Path.GetFullPath(Work), (string?)pwsh["locations"]![0]!["path"]);
         var write = Last(service, "c2");
         Assert.AreEqual("edit", (string?)write["kind"]);
@@ -365,7 +365,7 @@ public sealed partial class DshAdapterTests
     }
 
     [TestMethod]
-    public async Task ShellDescriptions_SurviveContentReplacementAndRefusal()
+    public async Task ShellCommandBlocks_SurviveContentReplacementAndRefusal()
     {
         var (service, dsh, _) = await StartAsync();
         await using var _ = service;
@@ -387,11 +387,12 @@ public sealed partial class DshAdapterTests
         lock (service.Updates) updates = [.. service.Updates];
         var a = updates.Where(u => (string?)u["toolCallId"] == "a").ToArray();
         CollectionAssert.AreEqual(new[] { "initial", "partial", "output" }, a.Select(u => (string?)u["content"]![1]!["content"]!["text"]).ToArray());
-        Assert.IsTrue(a.All(u => (string?)u["content"]![0]!["content"]!["text"] == "List directory"));
+        Assert.IsTrue(a.All(u => (string?)u["content"]![0]!["content"]!["text"] == "```sh\nls\n```"));
         Assert.AreEqual("reject-once", (string?)answer?["outcome"]?["optionId"]);
-        Assert.AreEqual("Run tests", (string?)Last(service, "b")["content"]![0]!["content"]!["text"]);
+        Assert.AreEqual("```powershell\ntest\n```", (string?)Last(service, "b")["content"]![0]!["content"]!["text"]);
         Assert.AreEqual("denied", (string?)Last(service, "b")["content"]![1]!["content"]!["text"]);
-        Assert.AreEqual("ok", (string?)Last(service, "c")["content"]![0]!["content"]!["text"]);
+        Assert.AreEqual("```sh\ntrue\n```", (string?)Last(service, "c")["content"]![0]!["content"]!["text"]);
+        Assert.AreEqual("ok", (string?)Last(service, "c")["content"]![1]!["content"]!["text"]);
     }
 
     [TestMethod]

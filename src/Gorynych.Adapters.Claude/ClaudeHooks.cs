@@ -86,7 +86,7 @@ public static class ClaudeHooks
         {
             ToolCallId = (string?)e["tool_use_id"] ?? Guid.NewGuid().ToString("N"),
             Title = ToolTitle(tool, input),
-            Content = DescriptionContent(tool, input),
+            Content = CommandBlockContent(tool, input),
             Name = tool,
             Kind = KindOf(tool),
             Status = ToolCallStatus.Pending,
@@ -107,7 +107,7 @@ public static class ClaudeHooks
         var text = failed ? (string?)e["error"] : OutputText(tool, e["tool_response"]);
         if (!string.IsNullOrEmpty(text))
         {
-            update.Content = DescriptionContent(tool, e["tool_input"] as JsonObject) ?? [];
+            update.Content = CommandBlockContent(tool, e["tool_input"] as JsonObject) ?? [];
             update.Content.Add(new Content { ContentValue = new TextContent { Text = Truncate(text, 4000) } });
         }
         return update;
@@ -118,7 +118,7 @@ public static class ClaudeHooks
         var update = new SessionUpdateToolCallUpdate { ToolCallId = toolCallId, Status = status };
         if (text is not null)
         {
-            update.Content = DescriptionContent(tool ?? "", input) ?? [];
+            update.Content = CommandBlockContent(tool ?? "", input) ?? [];
             update.Content.Add(new Content { ContentValue = new TextContent { Text = text } });
         }
         return update;
@@ -172,7 +172,7 @@ public static class ClaudeHooks
             {
                 ToolCallId = toolCallId,
                 Title = ToolTitle(tool, input),
-                Content = DescriptionContent(tool, input),
+                Content = CommandBlockContent(tool, input),
                 Kind = KindOf(tool),
                 Status = ToolCallStatus.Pending,
                 RawInput = input?.DeepClone(),
@@ -329,9 +329,10 @@ public static class ClaudeHooks
     {
         string? S(string key) => (string?)input?[key] is { Length: > 0 } v ? v : null;
         string? FileName() => (S("file_path") ?? S("notebook_path")) is { } p ? Path.GetFileName(p) : null;
+        if (tool is "Bash" or "PowerShell" && (S("description") ?? S("command_description")) is { } description) return description;
         var title = tool switch
         {
-            "Bash" or "PowerShell" => S("command") ?? S("description") ?? S("command_description"),
+            "Bash" or "PowerShell" => S("command"),
             "Read" or "Write" or "Edit" or "MultiEdit" or "NotebookEdit" => FileName() is { } f ? $"{tool} {f}" : null,
             "Grep" or "Glob" => S("pattern") is { } p ? $"{tool} {p}" : null,
             "WebFetch" => S("url") is { } u ? $"Fetch {u}" : null,
@@ -344,18 +345,19 @@ public static class ClaudeHooks
         return Truncate((title ?? tool).ReplaceLineEndings(" "), 120);
     }
 
-    public static List<ToolCallContent>? DescriptionContent(string tool, JsonObject? input)
+    public static List<ToolCallContent>? CommandBlockContent(string tool, JsonObject? input)
     {
-        var description = ShellDescription(tool, input);
-        return description is null ? null : [new Content { ContentValue = new TextContent { Text = description } }];
+        var command = ShellCommand(tool, input);
+        if (command is null) return null;
+        var fence = new string('`', Math.Max(3, System.Text.RegularExpressions.Regex.Matches(command, "`+").Select(m => m.Length).DefaultIfEmpty(0).Max() + 1));
+        return [new Content { ContentValue = new TextContent { Text = $"{fence}{(tool == "Bash" ? "sh" : "powershell")}\n{command}\n{fence}" } }];
     }
 
-    public static string? ShellDescription(string tool, JsonObject? input)
+    public static string? ShellCommand(string tool, JsonObject? input)
     {
         if (tool is not ("Bash" or "PowerShell")) return null;
-        var description = (string?)input?["description"];
-        if (string.IsNullOrEmpty(description)) description = (string?)input?["command_description"];
-        return string.IsNullOrEmpty(description) ? null : description;
+        var command = (string?)input?["command"];
+        return string.IsNullOrEmpty(command) ? null : command;
     }
 
     static string McpTitle(string tool)
