@@ -97,6 +97,39 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
+    public async Task UnixCompactionWaitsForAnExistingSnapshotReader()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 16);
+        for (var i = 0; i < 16; i++) writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var contention = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        writer.SharingContentionForTests = () => contention.TrySetResult();
+        using var snapshot = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var append = Task.Run(() => writer.Append(new JsonObject { ["sessionUpdate"] = "plan" }));
+        try { await contention.Task.WaitAsync(TimeSpan.FromSeconds(10)); Assert.IsFalse(append.IsCompleted); }
+        finally { snapshot.Dispose(); }
+        await append.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(17, new SessionJournal(path, 16).LastPosition);
+    }
+
+    [TestMethod]
+    public async Task UnixSnapshotWaitsForAnExclusiveJournalGuard()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        new SessionJournal(path, 100).Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var reader = new SessionJournal(path, 100);
+        var contention = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        reader.SharingContentionForTests = () => contention.TrySetResult();
+        using var guard = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+        var read = Task.Run(reader.ReadAll);
+        try { await contention.Task.WaitAsync(TimeSpan.FromSeconds(10)); Assert.IsFalse(read.IsCompleted); }
+        finally { guard.Dispose(); }
+        Assert.AreEqual(1, (await read.WaitAsync(TimeSpan.FromSeconds(10))).Count);
+    }
+
+    [TestMethod]
     public void FirstBatchOverTheLimitIsCompacted()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
