@@ -799,26 +799,51 @@ public sealed partial class SessionJournal
 
     // Only the ACP locations that actually contain ContentBlocks. Unknown update kinds and
     // malformed extension objects are opaque, including their content and metadata.
-    static IEnumerable<JsonObject> MediaBlocks(JsonNode? node)
+    static IEnumerable<JsonObject> ContentBlocks(JsonNode? node)
     {
         if (node is not JsonObject update) yield break;
         var updateKind = StringValue(update["sessionUpdate"]);
         if (updateKind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" or
             "session_message_chunk" or "compaction_summary_chunk")
         {
-            if (update["content"] is JsonObject block && IsMedia(block)) yield return block;
+            if (update["content"] is JsonObject block) yield return block;
         }
         else if (updateKind is "session_message" or "compaction_update")
         {
             var field = updateKind == "session_message" ? "content" : "summary";
             if (update[field] is JsonArray blocks)
                 foreach (var item in blocks)
-                    if (item is JsonObject block && IsMedia(block)) yield return block;
+                    if (item is JsonObject block) yield return block;
         }
         else if (updateKind is "tool_call" or "tool_call_update" && update["content"] is JsonArray items)
             foreach (var item in items)
                 if (item is JsonObject wrapper && StringValue(wrapper["type"]) == "content" &&
-                    wrapper["content"] is JsonObject block && IsMedia(block)) yield return block;
+                    wrapper["content"] is JsonObject block) yield return block;
+    }
+
+    static IEnumerable<JsonObject> MediaBlocks(JsonNode? node) => ContentBlocks(node).Where(IsMedia);
+
+    // Normalize only actual ACP content blocks, retaining all other patch fields. Earlier
+    // placeholders lack the exact byte count; legacy comparison is used only against those.
+    internal static bool HasEvictedMedia(JsonObject update) => ContentBlocks(update).Any(block =>
+        block["_meta"] is JsonObject meta && meta["gorynych/mediaEvicted"] is JsonValue flag &&
+        flag.TryGetValue<bool>(out var evicted) && evicted);
+
+    internal static bool NormalizeMediaForDedup(JsonObject update, bool legacy)
+    {
+        var hasLegacy = false;
+        foreach (var block in ContentBlocks(update).ToArray())
+        {
+            if (IsMedia(block)) EvictMediaBlock(block);
+            else if (block["_meta"] is JsonObject meta && meta["gorynych/mediaEvicted"] is JsonValue flag &&
+                     flag.TryGetValue<bool>(out var evicted) && evicted && meta["gorynych/mediaBytes"] is null)
+                hasLegacy = true;
+        }
+        if (legacy)
+            foreach (var block in ContentBlocks(update))
+                if (block["_meta"] is JsonObject meta && meta["gorynych/mediaEvicted"] is JsonValue flag &&
+                    flag.TryGetValue<bool>(out var evicted) && evicted) meta.Remove("gorynych/mediaBytes");
+        return hasLegacy;
     }
 
     static bool IsMedia(JsonObject block) => StringValue(block["type"]) is "image" or "audio" &&
@@ -876,6 +901,7 @@ public sealed partial class SessionJournal
         if (obj["annotations"] is { } annotations) placeholder["annotations"] = annotations.DeepClone();
         var meta = obj["_meta"] is JsonObject oldMeta ? oldMeta.DeepClone().AsObject() : new JsonObject();
         meta["gorynych/mediaEvicted"] = true;
+        meta["gorynych/mediaBytes"] = bytes;
         if (obj["uri"] is { } uri) meta["gorynych/originalUri"] = uri.DeepClone();
         placeholder["_meta"] = meta;
         if (obj.Parent is JsonObject parent) parent[obj.GetPropertyName()] = placeholder;

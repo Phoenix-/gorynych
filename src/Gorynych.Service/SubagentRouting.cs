@@ -65,6 +65,9 @@ internal sealed class SubagentRouting
     {
         var existing = journal.OfType<JsonObject>().Where(IsPreview).ToList();
         var known = existing.Select(update => Key(root, update)).ToHashSet();
+        var evicted = existing.Where(SessionJournal.HasEvictedMedia).ToList();
+        var normalized = evicted.Select(update => Key(root, update, normalize: true)).ToHashSet();
+        var legacy = evicted.Where(HasLegacyMedia).Select(update => Key(root, update, normalize: true, legacy: true)).ToHashSet();
         var streamed = existing.Where(update => MessageKey(update).Id is not null && TextOf(update) is not null)
             .GroupBy(MessageKey).ToDictionary(group => group.Key, group => string.Concat(group.Select(TextOf)));
         var result = new List<JsonObject>();
@@ -77,7 +80,8 @@ internal sealed class SubagentRouting
                 tail["content"]!["text"] = text[live.Length..];
                 if (known.Add(Key(root, tail))) result.Add(tail);
             }
-            else if (known.Add(Key(root, update))) result.Add(update);
+            else if ((normalized.Count == 0 || !normalized.Contains(Key(root, update, normalize: true))) &&
+                (legacy.Count == 0 || !legacy.Contains(Key(root, update, normalize: true, legacy: true))) && known.Add(Key(root, update))) result.Add(update);
         }
         return result;
     }
@@ -86,11 +90,15 @@ internal sealed class SubagentRouting
         (SessionOf(update), ReadString(update["sessionUpdate"]), ReadString(update["messageId"]));
 
     static string? TextOf(JsonObject update) => SessionJournal.IsChunkKind(ReadString(update["sessionUpdate"]))
-        && update["content"] is JsonObject content && ReadString(content["type"]) == "text" ? ReadString(content["text"]) : null;
+        && update["content"] is JsonObject content && ReadString(content["type"]) == "text"
+        && (content["_meta"] is not JsonObject meta || meta["gorynych/mediaEvicted"] is null) ? ReadString(content["text"]) : null;
 
-    static (string Session, string Update) Key(string root, JsonObject update)
+    static bool HasLegacyMedia(JsonObject update) => SessionJournal.NormalizeMediaForDedup((JsonObject)update.DeepClone(), legacy: false);
+
+    static (string Session, string Update) Key(string root, JsonObject update, bool normalize = false, bool legacy = false)
     {
         var copy = (JsonObject)update.DeepClone();
+        if (normalize) SessionJournal.NormalizeMediaForDedup(copy, legacy);
         if (copy["_meta"] is JsonObject meta)
         {
             meta.Remove(MetaSession);
