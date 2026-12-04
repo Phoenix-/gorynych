@@ -44,14 +44,16 @@ public sealed class StreamJsonTests
              "tool_use_result":{"stdout":"slept","stderr":"","interrupted":false},"parent_tool_use_id":null}
             """);
         var done = StreamJson.ToolResults(bash, _ => "Bash").Single();
-        Assert.AreEqual((ToolCallStatus.Completed, "slept"), (done.Status, ((TextContent)((Content)done.Content![0]).ContentValue).Text));
+        Assert.AreEqual((ToolCallStatus.Completed, "slept"), (done.Status, (string?)done.Meta?["terminal_output"]?["data"]));
+        Assert.AreEqual("toolu_02", ((Terminal)done.Content!.Single()).TerminalId);
         Assert.AreEqual("slept", (string?)done.RawOutput?["stdout"]);
 
         var failed = StreamJson.ToolResults(J("""
             {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_03","content":"<tool_use_error>Blocked</tool_use_error>","is_error":true}]}}
             """), _ => "Bash").Single();
         Assert.AreEqual(ToolCallStatus.Failed, failed.Status);
-        StringAssert.Contains(((TextContent)((Content)failed.Content![0]).ContentValue).Text, "Blocked");
+        StringAssert.Contains((string?)failed.Meta?["terminal_output"]?["data"], "Blocked");
+        Assert.AreEqual("toolu_03", ((Terminal)failed.Content!.Single()).TerminalId);
     }
 
     [TestMethod]
