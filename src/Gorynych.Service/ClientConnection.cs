@@ -73,6 +73,7 @@ internal sealed class ClientConnection
     /// <summary>The client shows ACP's <c>notice</c> session updates (<c>clientCapabilities.session.notices</c>); none is sent to another.</summary>
     public bool TakesNotices => Init?.ClientCapabilities?.Session?.Notices is not null;
     public bool TakesSubagents => Init?.ClientCapabilities?.Subagents is not null;
+    public bool TakesTerminalOutput => Init?.ClientCapabilities?.Meta?["terminal_output"] is JsonValue v && v.TryGetValue<bool>(out var enabled) && enabled;
     internal SubagentRouting Subagents { get; } = new();
 
     // What this client was told of each session's interactivity (null: full): on this connection, or
