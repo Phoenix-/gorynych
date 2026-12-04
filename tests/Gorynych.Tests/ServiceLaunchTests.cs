@@ -16,6 +16,37 @@ public sealed class ServiceLaunchTests
     static readonly XNamespace Ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
     [TestMethod]
+    public async Task ManagementStart_UsesTheCommonPolicy_AndDoesNotWaitWhenRefused()
+    {
+        foreach (var way in Enum.GetValues<ServiceLaunch.Way>())
+        {
+            var taskRuns = 0;
+            var processRuns = 0;
+            var waits = 0;
+            var result = await ManagementCommand.StartServiceAsync("test", TestDirs.New(), "service", launch: (pipe, exe, args) =>
+                ServiceLaunch.Start(pipe, exe, args, true, _ => { }, _ => { }, decision: way,
+                    runTask: _ => { taskRuns++; return null; },
+                    startProcess: (_, _) => { processRuns++; return true; }),
+                ready: () => { waits++; return Task.FromResult(true); });
+            Assert.AreEqual(way == ServiceLaunch.Way.Refuse ? ManagementCommand.StartResult.Refused : ManagementCommand.StartResult.Ready, result);
+            Assert.AreEqual(way == ServiceLaunch.Way.RunTask ? 1 : 0, taskRuns);
+            Assert.AreEqual(way == ServiceLaunch.Way.StartProcess ? 1 : 0, processRuns);
+            Assert.AreEqual(way == ServiceLaunch.Way.Refuse ? 0 : 1, waits);
+        }
+    }
+
+    [TestMethod]
+    public async Task Update_DefersOnlyWhenLaunchIsRefused()
+    {
+        var deferred = await UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Refused));
+        Assert.IsTrue(deferred.Ok);
+        Assert.IsTrue(deferred.Deferred);
+        var ready = await UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Ready));
+        Assert.IsFalse(ready.Deferred);
+        await Assert.ThrowsExactlyAsync<PackageException>(() => UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Failed)));
+    }
+
+    [TestMethod]
     public void TheTaskStartsTheService_WhenThereIsOne_AndOtherwiseNothingIsStartedFromAnSshLogin()
     {
         Assert.AreEqual(ServiceLaunch.Way.RunTask, ServiceLaunch.Decide(taskExists: true, remoteLogon: true), "ssh, with the task");

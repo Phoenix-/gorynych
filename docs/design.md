@@ -587,6 +587,9 @@ question: the way to another machine is Zed's remote project, not a chain of ser
 - The bridge behind ssh never starts the service as its own child: started from ssh, the
   service would run elevated, in session 0. When the pipe is missing, the bridge runs the logon
   task instead (**done**).
+- The outside server, `start --all`, and update and rollback recovery use the same launch
+  policy. If update cannot start without the task, the installed update remains in place and
+  its running build is unverified until the task or a client starts the service.
 - A dropped connection then ends only the bridge: the agents work on, and a client that
   comes back opens their sessions again.
 - **Checked live** on 10 November 2026, on a Windows 11 work PC:

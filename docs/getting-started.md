@@ -289,6 +289,12 @@ a Zed entry that runs the bridge there over ssh, are in
 
 ## Update
 
+When an update runs over Windows SSH and no bridge reconnects, it starts the registered
+logon task. The task's options apply. Without the task, the updated files remain installed,
+but the service is not started and its build is not verified: register and run the logon
+task, or let a client in the user's session start it. `start --all` uses the same policy;
+if it cannot start the service, the stopped-all marker remains in place.
+
 Zed can stay open: its threads go on with the new service
 ([service-protocol.md](service-protocol.md#the-resumable-link)). On Windows the agents run in
 *adapter hosts* of their own, which a restart leaves running, so a turn that runs goes on and its

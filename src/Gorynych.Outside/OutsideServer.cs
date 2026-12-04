@@ -264,26 +264,10 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
             lastStart = Environment.TickCount64;
             try
             {
-                NamedPipeClientStream stream;
-                switch (ServiceLaunch.Decide(LogonTask.Exists(pipe), ServiceLaunch.IsRemoteLogon()))
-                {
-                    case ServiceLaunch.Way.Refuse:
-                        throw new InvalidOperationException(ServiceLaunch.Refusal(pipe, pipe == GorynychProtocol.DefaultPipeName));
-                    case ServiceLaunch.Way.RunTask:
-                        OutsideLog.Info($"starting the service with the logon task {LogonTask.Name(pipe)}");
-                        if (LogonTask.Run(pipe) is { } failure)
-                            throw new InvalidOperationException($"the logon task {LogonTask.Name(pipe)} did not start: {failure}");
-                        stream = await TryConnectAsync(TimeSpan.FromSeconds(20), ct) ?? throw new TimeoutException(ServiceLaunch.TaskTimeout(pipe, 20));
-                        break;
-                    default:
-                        if (!File.Exists(serviceExe)) throw new FileNotFoundException($"{serviceExe} does not exist");
-                        OutsideLog.Info($"starting the service: {serviceExe} --pipe {pipe}");
-                        if (!DetachedProcess.Start(serviceExe, ["--pipe", pipe]))
-                            OutsideLog.Warn("the host's job object forbids breaking away, so the service started inside it: " +
-                                "closing the host may stop the service and every session");
-                        stream = await TryConnectAsync(TimeSpan.FromSeconds(20), ct) ?? throw new TimeoutException("it did not open its pipe within 20 seconds");
-                        break;
-                }
+                var way = ServiceLaunch.Start(pipe, serviceExe, ["--pipe", pipe], false, OutsideLog.Info, OutsideLog.Warn,
+                    () => { if (!File.Exists(serviceExe)) throw new FileNotFoundException($"{serviceExe} does not exist"); });
+                var stream = await TryConnectAsync(TimeSpan.FromSeconds(20), ct) ?? throw new TimeoutException(
+                    way == ServiceLaunch.Way.RunTask ? ServiceLaunch.TaskTimeout(pipe, 20) : "it did not open its pipe within 20 seconds");
                 lastStartFailure = null;
                 return stream;
             }

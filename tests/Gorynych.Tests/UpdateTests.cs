@@ -108,6 +108,19 @@ public sealed class UpdateTests
             TestDirs.New(), hooks, CancellationToken.None);
 
     [TestMethod]
+    public async Task RefusedRestart_KeepsTheUpdatedFiles()
+    {
+        var install = NewInstall();
+        var original = File.ReadAllBytes(Path.Combine(install, ServiceName));
+        var hooks = new UpdateCommand.Hooks(
+            _ => Task.FromResult<UpdateCommand.ServiceInfo?>(Running(install, "old-build", true)),
+            (_, _) => UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Refused)),
+            (_, _) => throw new AssertFailedException("rollback must not run"));
+        Assert.AreEqual(0, await Run(Package(), install, hooks));
+        CollectionAssert.AreNotEqual(original, File.ReadAllBytes(Path.Combine(install, ServiceName)));
+    }
+
+    [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
     public async Task ALocalArchive_DryRun_ReportsThePlan_AndTouchesNothing()
     {

@@ -366,29 +366,22 @@ public static class AcpBridge
         if (ManagementState.Read(dataDirectory).StoppedAll)
             throw new NotStartedException("Gorynych was stopped by `Gorynych.Service stop --all`. " +
                 "Run `Gorynych.Service start --all` (or `start --agent <name>`) to enable it again.");
-        switch (ServiceLaunch.Decide(LogonTask.Exists(pipe), ServiceLaunch.IsRemoteLogon()))
+        var exe = Environment.ProcessPath ?? throw new InvalidOperationException("no process path");
+        List<string> args = ["--pipe", pipe, .. serviceArgs];
+        ServiceLaunch.Way way;
+        try
         {
-            case ServiceLaunch.Way.Refuse:
-                throw new NotStartedException(ServiceLaunch.Refusal(pipe, pipe == GorynychProtocol.DefaultPipeName));
-            case ServiceLaunch.Way.RunTask:
-                Console.Error.WriteLine($"gorynych acp: starting the service with the logon task {LogonTask.Name(pipe)}" +
-                    (serviceArgs.Count > 0 ? "; the task's options apply, not these" : ""));
-                if (LogonTask.Run(pipe) is { } failure)
-                    throw new InvalidOperationException($"the logon task {LogonTask.Name(pipe)} did not start: {failure}");
-                return await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(wait)) ?? throw new TimeoutException(ServiceLaunch.TaskTimeout(pipe, wait));
-            default:
-                // A service would refuse this data folder and exit: say why here, rather than wait for its pipe.
+            way = ServiceLaunch.Start(pipe, exe, args, serviceArgs.Count > 0,
+                message => Console.Error.WriteLine($"gorynych acp: {message}"),
+                message => Console.Error.WriteLine($"gorynych acp: {message}"), () => {
                 if (serviceArgs.ToList().IndexOf("--data") is var data and >= 0 && data + 1 < serviceArgs.Count
                     && DataFolder.Refusal(serviceArgs[data + 1]) is { } refused)
                     throw new NotStartedException(refused);
-                var exe = Environment.ProcessPath ?? throw new InvalidOperationException("no process path");
-                List<string> args = ["--pipe", pipe, .. serviceArgs];
-                Console.Error.WriteLine($"gorynych acp: starting the service ({exe} {string.Join(' ', args)})");
-                if (!DetachedProcess.Start(exe, args))
-                    Console.Error.WriteLine("gorynych acp: the client's job object forbids breaking away, so the service stays in it; " +
-                        "closing the client may stop the service and every session");
-                return await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(wait)) ?? throw new TimeoutException("the service did not open its pipe");
+                });
         }
+        catch (ServiceLaunch.RefusedException e) { throw new NotStartedException(e.Message); }
+        return await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(wait)) ?? throw new TimeoutException(
+            way == ServiceLaunch.Way.RunTask ? ServiceLaunch.TaskTimeout(pipe, wait) : "the service did not open its pipe");
     }
 
     /// <summary>The data folder in a service argument list, as the service itself would read it.</summary>

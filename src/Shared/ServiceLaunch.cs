@@ -28,6 +28,34 @@ internal static class ServiceLaunch
     public static Way Decide(bool taskExists, bool remoteLogon) =>
         taskExists ? Way.RunTask : remoteLogon ? Way.Refuse : Way.StartProcess;
 
+    /// <summary>Starts through the task or as a detached process, or refuses an unsafe launch.</summary>
+    public static Way Start(string pipe, string exe, IReadOnlyList<string> args, bool hasOptions,
+        Action<string> log, Action<string> warn, Action? checkDirect = null, Way? decision = null,
+        Func<string, string?>? runTask = null, Func<string, IReadOnlyList<string>, bool>? startProcess = null)
+    {
+        var way = decision ?? Decide(LogonTask.Exists(pipe), IsRemoteLogon());
+        switch (way)
+        {
+            case Way.Refuse:
+                throw new RefusedException(Refusal(pipe, pipe == Gorynych.Acp.Hosting.GorynychProtocol.DefaultPipeName));
+            case Way.RunTask:
+                log($"starting the service with the logon task {LogonTask.Name(pipe)}" +
+                    (hasOptions ? "; the task's options apply, not these" : ""));
+                if ((runTask ?? LogonTask.Run)(pipe) is { } failure)
+                    throw new InvalidOperationException($"the logon task {LogonTask.Name(pipe)} did not start: {failure}");
+                break;
+            case Way.StartProcess:
+                checkDirect?.Invoke();
+                log($"starting the service ({exe} {string.Join(' ', args.Select(DetachedProcess.Quote))})");
+                if (!(startProcess ?? DetachedProcess.Start)(exe, args))
+                    warn("the process cannot break away from its job; closing its parent may stop the service and its sessions");
+                break;
+        }
+        return way;
+    }
+
+    internal sealed class RefusedException(string message) : Exception(message);
+
     /// <summary>
     /// Whether this process runs outside the person's own Windows session: in session 0, or with
     /// the NETWORK group in its token, as everything an ssh server starts does. Never on Linux and

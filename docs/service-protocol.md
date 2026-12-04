@@ -42,13 +42,18 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 - The service is not a Windows service (session 0 could not start agents under the
   user's login). It keeps running after clients disconnect. The GUI, the test client, the
   bridge, the outside server, or the logon task starts it.
-- **Starting the service.** When the pipe is missing, the bridge and the outside server:
+- **Starting the service.** When the pipe is missing, the bridge, the outside server,
+  `start --all`, and update and rollback recovery use the same policy:
   1. Run the logon task `Gorynych.Service.<pipe>` if it is registered (`task install`, below),
      and wait 20 seconds for the pipe. The task's own options apply, not the bridge's.
   2. Without the task, start nothing from outside the user's Windows session, that is in
      session 0 or with the NETWORK group in the token, as under ssh. They say that
      `task install` is needed.
   3. Otherwise start the service as a detached process, with the bridge's options.
+  A refused `start --all` leaves the stopped-all marker in place. If update has already
+  installed the new files and no task is registered on an ssh login, it leaves those files
+  installed and reports that readiness and the running build were not verified. Register and
+  run the task, or let a client in the user's session start the service.
 - Data: `%LOCALAPPDATA%\Gorynych` (`--data` overrides): `service.json` (the persistent
   service ID), `sessions.json` (the overlay), `journal/`, `claude/` (the Claude adapter's
   session list and `channels.json`, the person's answer about development channels),
