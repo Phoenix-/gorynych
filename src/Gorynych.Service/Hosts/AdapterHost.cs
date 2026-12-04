@@ -2041,7 +2041,7 @@ public sealed class AdapterHost
     {
         var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
         if (isAbort && !agentGate.Wait(0))
-        { options.GuardedAbortRefusedForTests?.Invoke("agent writer busy"); lock (state) forwarded.Remove(key); return false; }
+        { ObserveGuardedGateForTests(agentGate, "agent writer"); lock (state) forwarded.Remove(key); return false; }
         if (!isAbort)
         {
             var waiting = agentGate.WaitAsync();
@@ -2053,7 +2053,7 @@ public sealed class AdapterHost
             lock (state) submitting = forwarded.TryGetValue(key, out var pending) && pending.Method == GorynychProtocol.MethodCompletionGuardedSubmit;
             if (submitting && options.GuardedWriterTakenForTests is { } held) await held();
             if (isAbort && !sendGate.Wait(0))
-            { options.GuardedAbortRefusedForTests?.Invoke("connection sender busy"); lock (state) forwarded.Remove(key); return false; }
+            { ObserveGuardedGateForTests(sendGate, "connection sender"); lock (state) forwarded.Remove(key); return false; }
             if (!isAbort) await sendGate.WaitAsync();
             ValueTask write;
             try
@@ -2098,6 +2098,24 @@ public sealed class AdapterHost
             return false;
         }
         finally { agentGate.Release(); }
+    }
+
+    // Fixture-only observation of the exact gate that refused a non-blocking abort. The
+    // host's production decision remains fail-closed; tests may wait for that gate to clear.
+    void ObserveGuardedGateForTests(SemaphoreSlim gate, string name)
+    {
+        if (options.GuardedAbortRefusedForTests is not { } report) return;
+        report($"blocked:{name}");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await gate.WaitAsync(stopping.Token);
+                gate.Release();
+                report($"released:{name}");
+            }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        });
     }
 
     async Task WriteToAgentAsync(JsonObject message, Action? written = null, bool ordered = false)

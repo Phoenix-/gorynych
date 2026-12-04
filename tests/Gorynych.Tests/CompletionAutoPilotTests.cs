@@ -285,12 +285,12 @@ public sealed partial class ClaudeHeadlessTests
                 }
                 else
                 {
-                    try { await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+                    try { await AfterGuardedGateReleased(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
                         ["source"] = "delegation", ["assignmentId"] = "auto-assignment", ["generation"] = generation,
                         ["expectedRevision"] = 1, ["operationId"] = "auto-late-completed", ["outcome"] = "completed",
                         ["summary"] = "assignment completed before the native terminal arrived",
-                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(child)!.PeerToken } }); }
-                    catch (JsonRpcException e)
+                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(child)!.PeerToken } }), dir); }
+                    catch (Exception e) when (e is JsonRpcException or OperationCanceledException)
                     {
                         Assert.Fail($"{e.Message}; claim={service.ReplyMailbox.ReadCompletionReminder("auto-assignment", owner, child, generation)}, " +
                             $"hostAttempt={new CompletionHostLedger(ledger).ReadAttempt(claim.AttemptId)}, diagnostics=[{string.Join("; ", autoDiagnostics)}]");
