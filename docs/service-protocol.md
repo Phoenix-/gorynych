@@ -45,7 +45,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 - **Starting the service.** When the pipe is missing, the bridge, the outside server,
   `start --all`, and update and rollback recovery use the same policy:
   1. Run the logon task `Gorynych.Service.<pipe>` if it is registered (`task install`, below),
-     and wait 20 seconds for the pipe. The task's own options apply, not the bridge's.
+     and wait for the pipe (20 seconds for bridges and `start`, 30 seconds for `update` and its rollback). The task's own options apply, not the bridge's.
   2. Without the task, start nothing from outside the user's Windows session, that is in
      session 0 or with the NETWORK group in the token, as under ssh. They say that
      `task install` is needed.
