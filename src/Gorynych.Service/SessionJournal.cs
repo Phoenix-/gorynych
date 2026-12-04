@@ -40,6 +40,7 @@ public sealed class SessionJournal
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
     internal Action? AfterReadForTests { get; set; }
+    internal Action? SharingContentionForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
     (Guid Incarnation, long Version)? loadedRevision;
@@ -164,7 +165,7 @@ public sealed class SessionJournal
                     // An older service can append without our lock. Deny its writes until the
                     // snapshot has been checked and the replacement completed.
                     var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.None;
-                    using var guard = new FileStream(path, FileMode.Open, FileAccess.Read, share);
+                    using var guard = OpenJournal(FileAccess.Read, share);
                     using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
                     var expected = string.Join("\n", all.Take(all.Count - added.Count)) + "\n";
                     if (check.ReadToEnd() != expected)
@@ -237,7 +238,7 @@ public sealed class SessionJournal
             string text;
             try
             {
-                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var input = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
                 text = reader.ReadToEnd();
             }
@@ -570,6 +571,26 @@ public sealed class SessionJournal
         catch { stripe.Dispose(); throw; }
     }
 
+    // On Unix, .NET implements every FileShare mode with a non-blocking advisory flock.
+    // A snapshot's shared lock can briefly collide with compaction's exclusive guard, in
+    // either direction. Keep the guard (including protection against an old writer), and
+    // retry only EWOULDBLOCK; Windows sharing and other I/O errors retain their semantics.
+    FileStream OpenJournal(FileAccess access, FileShare share)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try { return new FileStream(path, FileMode.Open, access, share); }
+            catch (IOException e) when (!OperatingSystem.IsWindows() &&
+                (e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11)) &&
+                System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5))
+            {
+                SharingContentionForTests?.Invoke();
+                Thread.Sleep(5);
+            }
+        }
+    }
+
     (long Length, DateTime WriteTime) FileVersion()
     {
         var info = new FileInfo(path);
@@ -590,7 +611,7 @@ public sealed class SessionJournal
         string text;
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             text = reader.ReadToEnd();
         }
