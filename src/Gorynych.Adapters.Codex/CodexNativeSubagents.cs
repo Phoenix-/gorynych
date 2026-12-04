@@ -222,7 +222,7 @@ sealed partial class CodexAgent
                     {
                         await ReplayNativeChildAsync(child, childItem, seen, ct);
                         if (childItem is UserMessageThreadItem user) await NativeChildMessageAsync(child, user);
-                        else if (ReplayOf(childItem) is { } update) await Update(child, update);
+                        else foreach (var update in ReplayOf(childItem)) await Update(child, update);
                     }
                     await NativeChildTurnCompletedAsync(child, turn.Status.Value, historical: true);
                 }

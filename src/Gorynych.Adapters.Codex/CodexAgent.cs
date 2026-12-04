@@ -875,7 +875,7 @@ sealed partial class CodexAgent : IAsyncDisposable
                     AgentCapabilities = new AgentCapabilities
                     {
                         LoadSession = true,
-                        PromptCapabilities = new PromptCapabilities { Image = false, Audio = false, EmbeddedContext = false },
+                        PromptCapabilities = new PromptCapabilities { Image = true, Audio = false, EmbeddedContext = false },
                         SessionCapabilities = new SessionCapabilities
                         {
                             List = new SessionListCapabilities(),
@@ -1306,7 +1306,7 @@ sealed partial class CodexAgent : IAsyncDisposable
                 foreach (var item in turn.Items)
                 {
                     await ReplayNativeChildAsync(id, item, replayedChildren, ct);
-                    if (ReplayOf(item) is { } update) await rpc.SendUpdateAsync(id, update);
+                    foreach (var update in ReplayOf(item)) await rpc.SendUpdateAsync(id, update);
                 }
             cursor = turns.NextCursor;
             if (cursor is null) return;
@@ -1379,7 +1379,7 @@ sealed partial class CodexAgent : IAsyncDisposable
                     foreach (var item in turn.Items)
                     {
                         await ReplayNativeChildAsync(id, item, replayedChildren, ct);
-                        if (ReplayOf(item) is { } update)
+                        foreach (var update in ReplayOf(item))
                         {
                             await rpc.SendUpdateAsync(id, update);
                             sent++;
@@ -1398,14 +1398,44 @@ sealed partial class CodexAgent : IAsyncDisposable
         }
     }
 
-    static SessionUpdate? ReplayOf(ThreadItem item) => item switch
+    static IEnumerable<SessionUpdate> ReplayOf(ThreadItem item)
     {
-        UserMessageThreadItem u => new SessionUpdateUserMessageChunk { Content = new TextContent { Text = UserText(u) }, MessageId = u.ClientId ?? u.Id },
-        AgentMessageThreadItem a when a.Text.Length > 0 => new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = a.Text }, MessageId = a.Id },
-        ReasoningThreadItem r when ReasoningText(r) is { Length: > 0 } text =>
-            new SessionUpdateAgentThoughtChunk { Content = new TextContent { Text = text }, MessageId = r.Id },
-        _ => ToolCallOf(item, done: true),
-    };
+        if (item is UserMessageThreadItem user)
+        {
+            foreach (var input in user.Content)
+            {
+                ContentBlock content = input switch
+                {
+                    TextUserInput text => new TextContent { Text = text.Text },
+                    MentionUserInput mention => new TextContent { Text = $"@{mention.Path}" },
+                    SkillUserInput skill => new TextContent { Text = $"${skill.Name}" },
+                    ImageUserInput image when ReplayImage(image.Url) is { } restored => restored,
+                    ImageUserInput or LocalImageUserInput => new TextContent { Text = "[Image attached; image data unavailable in Codex history]" },
+                    _ => new TextContent { Text = $"[{input.Tag}]" },
+                };
+                yield return new SessionUpdateUserMessageChunk { Content = content, MessageId = user.ClientId ?? user.Id };
+            }
+            yield break;
+        }
+        SessionUpdate? update = item switch
+        {
+            AgentMessageThreadItem a when a.Text.Length > 0 => new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = a.Text }, MessageId = a.Id },
+            ReasoningThreadItem r when ReasoningText(r) is { Length: > 0 } text =>
+                new SessionUpdateAgentThoughtChunk { Content = new TextContent { Text = text }, MessageId = r.Id },
+            _ => ToolCallOf(item, done: true),
+        };
+        if (update is not null) yield return update;
+    }
+
+    static ImageContent? ReplayImage(string? url)
+    {
+        if (url is null || !url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return null;
+        var comma = url.IndexOf(',');
+        if (comma < 0 || !url[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase)) return null;
+        var image = new ImageContent { MimeType = url[5..(comma - 7)], Data = url[(comma + 1)..] };
+        try { _ = ImageUrl(image); return image; }
+        catch (JsonRpcException) { return null; }
+    }
 
     async Task<JsonNode?> ListAsync(ListSessionsRequest p, CancellationToken ct)
     {
@@ -1627,7 +1657,7 @@ sealed partial class CodexAgent : IAsyncDisposable
     /// </summary>
     async Task<JsonNode?> SteerAsync(JsonRpcRequest request, CancellationToken ct)
     {
-        var steering = AcpSteering.Parse(request.Params);
+        var steering = AcpSteering.Parse(request.Params, image: true);
         if (readOnly.TryGetValue(steering.SessionId, out var open))
             throw AcpSteering.Refused("turnNotSteerable", open.Holder is not { } holder
                 ? $"Codex session {steering.SessionId} is open here for reading only; it cannot take a steer."
@@ -1734,9 +1764,20 @@ sealed partial class CodexAgent : IAsyncDisposable
     static UserInput? InputOf(ContentBlock block) => block switch
     {
         TextContent text => new TextUserInput { Text = text.Text },
+        ImageContent image => new ImageUserInput { Url = ImageUrl(image) },
         ResourceLink link => new TextUserInput { Text = $"@{link.Uri}" },
         _ => null,
     };
+
+    static string ImageUrl(ImageContent image)
+    {
+        if (!System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(image.MimeType, out var type) ||
+            type.MediaType is not { } mime || !mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) || type.Parameters.Count != 0)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Image mimeType must be an image media type.");
+        try { _ = Convert.FromBase64String(image.Data); }
+        catch (FormatException) { throw new JsonRpcException(JsonRpcException.InvalidParams, "Image data must be base64."); }
+        return $"data:{mime};base64,{image.Data}";
+    }
 
     static StopReason StopOf(Turn turn) => turn.Status.Value switch
     {
