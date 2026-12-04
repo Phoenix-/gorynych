@@ -7,7 +7,7 @@ internal sealed record DshTool(string SessionId, string ToolCallId, string Name,
 
 /// <summary>
 /// What DSH's ACP leaves out of a tool call and the proxy adds: an ACP kind, a readable title,
-/// locations, shell descriptions and diffs, all from DSH's tool name and arguments (docs/adapters.md, "DeepSeek Harness").
+/// locations, shell command blocks and diffs, all from DSH's tool name and arguments (docs/adapters.md, "DeepSeek Harness").
 /// </summary>
 internal static class DshMap
 {
@@ -29,16 +29,17 @@ internal static class DshMap
     };
 
     /// <summary>
-    /// A title a person can read: a shell call by its command (the input stays in
+    /// A title a person can read: a shell call by its description (the input stays in
     /// <c>rawInput</c>), a file tool with its path, a search with its pattern. MCP tools keep their
     /// <c>mcp__server__tool</c> name, which the service's pre-allow and <c>read_session</c> read.
     /// </summary>
     public static string TitleOf(string name, JsonNode? input)
     {
         if (name.StartsWith("mcp__", StringComparison.Ordinal)) return name;
+        if (name is "pwsh" or "bash" && Str(input, "description") is { } description) return description;
         var arg = name switch
         {
-            "pwsh" or "bash" => Str(input, "command") ?? Str(input, "description"),
+            "pwsh" or "bash" => Str(input, "command"),
             "read" or "read_image" or "write" or "edit" => Str(input, "file_path") ?? Str(input, "path"),
             "glob" or "grep" => Str(input, "pattern"),
             "web_fetch" => Str(input, "url"),
@@ -46,14 +47,19 @@ internal static class DshMap
             _ => null,
         };
         if (arg is null) return name;
-        return name is "pwsh" or "bash" ? arg : $"{name} {arg}";
+        if (name is not ("pwsh" or "bash")) return $"{name} {arg}";
+        var flat = arg.ReplaceLineEndings(" ");
+        return flat.Length <= 120 ? flat : flat[..120];
     }
 
-    /// <summary>A shell call's description as ACP text content, when present.</summary>
-    public static JsonObject? DescriptionOf(DshTool tool) =>
-        tool.Name is "pwsh" or "bash" && Str(tool.Input, "description") is { } description
-            ? new JsonObject { ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = description } }
-            : null;
+    /// <summary>A shell call's full command as fenced ACP text content, when present.</summary>
+    public static JsonObject? CommandBlockOf(DshTool tool)
+    {
+        if (tool.Name is not ("pwsh" or "bash") || Str(tool.Input, "command") is not { } command) return null;
+        var fence = new string('`', Math.Max(3, System.Text.RegularExpressions.Regex.Matches(command, "`+").Select(m => m.Length).DefaultIfEmpty(0).Max() + 1));
+        var language = tool.Name == "bash" ? "sh" : "powershell";
+        return new JsonObject { ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = $"{fence}{language}\n{command}\n{fence}" } };
+    }
 
     /// <summary>The files a call touches, as ACP locations with absolute paths; a shell call's folder.</summary>
     public static JsonArray? LocationsOf(string name, JsonNode? input, string? cwd)

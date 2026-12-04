@@ -25,18 +25,21 @@ public sealed class ClaudeHooksTests
             var e = new JsonObject { ["tool_name"] = tool, ["tool_input"] = input };
             var call = ClaudeHooks.ToolCall(e);
             var permission = ClaudeHooks.Permission("s", "id", e);
-            Assert.AreEqual("echo one echo two", call.Title);
+            Assert.AreEqual("Explain", call.Title);
             Assert.AreEqual(call.Title, permission.ToolCall.Title);
-            Assert.AreEqual("Explain", ((TextContent)((Content)call.Content![0]).ContentValue).Text);
-            Assert.AreEqual("Explain", ((TextContent)((Content)permission.ToolCall.Content![0]).ContentValue).Text);
+            var block = $"```{(tool == "Bash" ? "sh" : "powershell")}\necho one\r\necho two\n```";
+            Assert.AreEqual(block, ((TextContent)((Content)call.Content![0]).ContentValue).Text);
+            Assert.AreEqual(block, ((TextContent)((Content)permission.ToolCall.Content![0]).ContentValue).Text);
             input.Remove("description");
-            Assert.AreEqual("Alternative", ((TextContent)((Content)ClaudeHooks.ToolCall(e).Content![0]).ContentValue).Text);
+            Assert.AreEqual("Alternative", ClaudeHooks.ToolTitle(tool, input));
             input.Remove("command");
             Assert.AreEqual("Alternative", ClaudeHooks.ToolTitle(tool, input));
             input.Remove("command_description");
             Assert.AreEqual(tool, ClaudeHooks.ToolTitle(tool, input));
             input["command"] = new string('x', 150);
             Assert.IsTrue(ClaudeHooks.ToolTitle(tool, input).Length <= 120);
+            input["command"] = "echo ```quoted```";
+            StringAssert.StartsWith(((TextContent)((Content)ClaudeHooks.ToolCall(e).Content![0]).ContentValue).Text, "````");
         }
     }
     [TestMethod]
@@ -70,9 +73,9 @@ public sealed class ClaudeHooksTests
         var events = Fixture("hooks-channel.jsonl");
         var pre = ClaudeHooks.ToolCall(First(events, "PreToolUse", "Bash"));
         Assert.AreEqual(ToolKind.Execute, pre.Kind);
-        Assert.AreEqual("sleep 15 && echo slept", pre.Title);
+        Assert.AreEqual("Sleep 15 seconds then echo slept", pre.Title);
         var post = ClaudeHooks.ToolCallFinished(First(events, "PostToolUse", "Bash"), failed: false);
-        Assert.AreEqual("Sleep 15 seconds then echo slept", ((TextContent)((Content)post.Content![0]).ContentValue).Text);
+        Assert.AreEqual("```sh\nsleep 15 && echo slept\n```", ((TextContent)((Content)post.Content![0]).ContentValue).Text);
         Assert.AreEqual("slept", ((TextContent)((Content)post.Content![1]).ContentValue).Text);
     }
 

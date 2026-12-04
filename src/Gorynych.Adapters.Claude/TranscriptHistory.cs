@@ -37,23 +37,23 @@ internal static class TranscriptHistory
     public sealed class ReplayState
     {
         string? mark;
-        readonly Dictionary<string, (string Tool, string? Description)> pending = new(StringComparer.Ordinal);
+        readonly Dictionary<string, (string Tool, string? Command)> pending = new(StringComparer.Ordinal);
 
-        internal void Begin(string? from, Dictionary<string, string> tools, Dictionary<string, string> descriptions)
+        internal void Begin(string? from, Dictionary<string, string> tools, Dictionary<string, string> commands)
         {
             if (from is null || from != mark) return;
             foreach (var (id, call) in pending)
             {
                 tools[id] = call.Tool;
-                if (call.Description is not null) descriptions[id] = call.Description;
+                if (call.Command is not null) commands[id] = call.Command;
             }
         }
 
-        internal void Save(string? at, Dictionary<string, string> tools, Dictionary<string, string> descriptions)
+        internal void Save(string? at, Dictionary<string, string> tools, Dictionary<string, string> commands)
         {
             pending.Clear();
             foreach (var (id, tool) in tools)
-                if (tool is "Bash" or "PowerShell") pending[id] = (tool, descriptions.GetValueOrDefault(id));
+                if (tool is "Bash" or "PowerShell") pending[id] = (tool, commands.GetValueOrDefault(id));
             mark = at;
         }
     }
@@ -159,20 +159,20 @@ internal static class TranscriptHistory
             var parsed = Parse(mark);
             var markUuid = parsed?.Uuid;
             var tools = new Dictionary<string, string>(StringComparer.Ordinal);
-            var descriptions = new Dictionary<string, string>(StringComparer.Ordinal);
-            replayState?.Begin(mark, tools, descriptions);
+            var commands = new Dictionary<string, string>(StringComparer.Ordinal);
+            replayState?.Begin(mark, tools, commands);
             if (parsed is { } at && Continuation(file, at.Uuid, at.Offset, ref read, maxBytes, log) is { } next)
             {
                 if (next.After.Count == 0)
                 {
-                    replayState?.Save(mark, tools, descriptions);
+                    replayState?.Save(mark, tools, commands);
                     return new Replay(true, mark, read, 0);
                 }
                 var (tasks, primed) = TaskPlanFor(file, null, next.After, at.Uuid, at.Offset, maxBytes, log);
-                var sent = await SendAsync(file, next.After, send, log, tools, descriptions, tasks, observe);
+                var sent = await SendAsync(file, next.After, send, log, tools, commands, tasks, observe);
                 if (primed) taskState?.CopyFrom(tasks!);
                 var nextMark = MarkOf(next.Last);
-                replayState?.Save(nextMark, tools, descriptions);
+                replayState?.Save(nextMark, tools, commands);
                 return new Replay(true, nextMark, read, sent, primed);
             }
             var all = Entries(file, 0, ref read, maxBytes);
@@ -187,27 +187,27 @@ internal static class TranscriptHistory
                 if (last.Uuid == markUuid)
                 {
                     var sameMark = MarkOf(last);
-                    replayState?.Save(sameMark, tools, descriptions);
+                    replayState?.Save(sameMark, tools, commands);
                     return new Replay(true, sameMark, read, 0);
                 }
                 if (ChainBack(last, all, until: markUuid) is { } chain)
                 {
                     var (tasks, primed) = TaskPlanFor(file, all, chain, markUuid, parsed?.Offset ?? 0, maxBytes, log);
-                    var sent = await SendAsync(file, chain, send, log, tools, descriptions, tasks, observe);
+                    var sent = await SendAsync(file, chain, send, log, tools, commands, tasks, observe);
                     if (primed) taskState?.CopyFrom(tasks!);
                     var nextMark = MarkOf(last);
-                    replayState?.Save(nextMark, tools, descriptions);
+                    replayState?.Save(nextMark, tools, commands);
                     return new Replay(true, nextMark, read, sent, primed);
                 }
                 log?.Invoke("the conversation does not reach the mark: replaying all of it");
             }
             var full = new ClaudeTaskPlan();
             tools.Clear();
-            descriptions.Clear();
-            var replayed = await SendAsync(file, ChainBack(last, all, until: null)!, send, log, tools, descriptions, full, observe);
+            commands.Clear();
+            var replayed = await SendAsync(file, ChainBack(last, all, until: null)!, send, log, tools, commands, full, observe);
             taskState?.CopyFrom(full);
             var fullMark = MarkOf(last);
-            replayState?.Save(fullMark, tools, descriptions);
+            replayState?.Save(fullMark, tools, commands);
             return new Replay(false, fullMark, read, replayed, TasksPrimed: true);
         }
         catch (TooLarge e)
@@ -741,7 +741,7 @@ internal static class TranscriptHistory
 
     /// <summary>Parses each entry of the chain in turn and sends its updates; an entry of an unexpected shape is left out.</summary>
     static async Task<int> SendAsync(FileStream file, List<Entry> chain, Func<SessionUpdate, Task> send, Action<string>? log,
-        Dictionary<string, string> tools, Dictionary<string, string> descriptions,
+        Dictionary<string, string> tools, Dictionary<string, string> commands,
         ClaudeTaskPlan? tasks = null, Func<JsonObject, Task>? observe = null)
     {
         var sent = 0;
@@ -756,7 +756,7 @@ internal static class TranscriptHistory
                 file.ReadExactly(bytes);
                 if (JsonNode.Parse(bytes) is not JsonObject json) continue;
                 if (observe is not null) await observe(json);
-                updates = UpdatesOf(json, entry.Uuid!, tools, descriptions, tasks);
+                updates = UpdatesOf(json, entry.Uuid!, tools, commands, tasks);
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or IOException)
             {
@@ -777,7 +777,7 @@ internal static class TranscriptHistory
     /// One entry's updates, as the live stream maps Claude's messages (HeadlessSession), including
     /// a full replacement plan after a successful task tool result when <paramref name="tasks"/> is given.
     /// </summary>
-    static List<SessionUpdate> UpdatesOf(JsonObject json, string uuid, Dictionary<string, string> tools, Dictionary<string, string> descriptions, ClaudeTaskPlan? tasks = null)
+    static List<SessionUpdate> UpdatesOf(JsonObject json, string uuid, Dictionary<string, string> tools, Dictionary<string, string> commands, ClaudeTaskPlan? tasks = null)
     {
         var updates = new List<SessionUpdate>();
         if (Flag(json["isSidechain"])) return updates;
@@ -791,9 +791,9 @@ internal static class TranscriptHistory
                     updates.Add(new SessionUpdateUserMessageChunk { Content = new TextContent { Text = text }, MessageId = uuid });
                 foreach (var detail in StreamJson.ToolResultDetails(asStream, id => tools.GetValueOrDefault(id)))
                 {
-                    descriptions.Remove(detail.ToolCallId, out var description);
+                    commands.Remove(detail.ToolCallId, out var command);
                     tools.Remove(detail.ToolCallId);
-                    updates.Add(StreamJson.ToolResultUpdate(detail, description));
+                    updates.Add(StreamJson.ToolResultUpdate(detail, command));
                     if (tasks?.ObserveToolResult(detail.ToolCallId, detail.Tool, detail.Failed, detail.Structured, detail.Text) is { } plan)
                         updates.Add(plan);
                 }
@@ -816,7 +816,7 @@ internal static class TranscriptHistory
                             foreach (var (call, tool, input) in StreamJson.ToolUses(new JsonObject { ["message"] = new JsonObject { ["content"] = new JsonArray(block.DeepClone()) } }))
                             {
                                 tools[call.ToolCallId] = tool;
-                                if (ClaudeHooks.ShellDescription(tool, input) is { } description) descriptions[call.ToolCallId] = description;
+                                if (ClaudeHooks.ShellCommand(tool, input) is { } command) commands[call.ToolCallId] = command;
                                 tasks?.ObserveToolUse(call.ToolCallId, tool, input);
                                 updates.Add(call);
                             }

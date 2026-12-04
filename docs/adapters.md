@@ -187,9 +187,9 @@ claude -p --input-format stream-json --output-format stream-json --verbose
 | --- | --- |
 | `stream_event` `message_start` | the message ID (`msg_…`) for the chunks that follow |
 | `stream_event` `text_delta` / `thinking_delta` | `agent_message_chunk` / `agent_thought_chunk`, `messageId` = that ID |
-| `assistant` with `tool_use` | `tool_call` (`pending`), `toolCallId` = the block's `id`, title, kind and locations as in the TUI |
+| `assistant` with `tool_use` | `tool_call` (`pending`), `toolCallId` = the block's `id`, title, kind and locations as in the TUI; shell content starts with the command block |
 | `assistant` text no delta carried | `agent_message_chunk` with the whole text |
-| `user` with `tool_result` | `tool_call_update` `completed` / `failed`, `rawOutput` = `tool_use_result`, Bash output or the error as content |
+| `user` with `tool_result` | `tool_call_update` `completed` / `failed`, `rawOutput` = `tool_use_result`, shell command block followed by output or error as content |
 | `assistant` with `TaskCreate`, `TaskUpdate` or `TodoWrite` | `tool_call` as any other tool; nothing is published as a plan before its result |
 | a successful task tool result | also a `plan` with the whole list, when the result applied ([Task plans](#task-plans)) |
 | replay of the client's own prompt | nothing (ACP does not echo) |
@@ -639,7 +639,7 @@ that notice for the person, so it asks first:
 | `PreToolUse` | `tool_call` (`pending`), `toolCallId` = `tool_use_id`, title and kind from the tool, locations from `file_path` |
 | `PermissionRequest` | `session/request_permission` with Allow / Deny; the hook replies `allow` or `deny`. A denial also marks the tool call `failed`. |
 | `PermissionRequest` for `AskUserQuestion` | one `elicitation/create` form (scoped to the session and tool call) with a property `q1`, `q2`, … per question: a string with `oneOf` for a single choice, an array of titled items for `multiSelect`; an accepted form makes the hook reply `allow` with `updatedInput.answers` (`{question: label}`, several labels joined by ", "), anything else `deny` |
-| `PostToolUse` / `PostToolUseFailure` | `tool_call_update` `completed` / `failed`, `rawOutput`, Bash output as content |
+| `PostToolUse` / `PostToolUseFailure` | `tool_call_update` `completed` / `failed`, `rawOutput`, shell command block followed by output or error as content |
 | `MessageDisplay` | `agent_message_chunk` (`messageId` = `message_id`, the same for all pieces of one message) |
 | `Stop` | ends the turn; if no `MessageDisplay` came, `last_assistant_message` is sent as the answer, with a new `messageId`; a turn of Claude's own ends with a `session_info_update` carrying `_meta["gorynych/agentTurn"]: "ended"`, which the exit of Claude's process sends too |
 | `StopFailure` | ends the turn after a note with the error, with a new `messageId`, and marks a turn of Claude's own ended, as `Stop` does |
@@ -1361,11 +1361,11 @@ The full-access process runs DSH's `danger-full-access` sandbox with approval `a
     - `todo_write` and the goal tools → `think`;
     - everything else → `other`;
   - **titles:**
-    - a shell call by its command, falling back to its `description`;
+    - a shell call by its `description`, falling back to its command and then its tool name;
     - a file tool with its path, a search with its pattern;
     - MCP tools keep `mcp__<server>__<tool>`, which pre-allowing and `read_session` read;
   - **locations:** `file_path` resolved against the session's folder, or the shell's working folder;
-  - **shell content:** the description as text before any output, including replacement updates;
+  - **shell content:** the full command as a fenced code block before any output, including replacement updates;
   - **diffs:** `write` (new text) and `edit` (`old_string` → `new_string`).
 - **The gorynych tools.** DSH runs MCP tools without asking, which is what the service wants
   of every agent for them; it asks the person itself where it must, before a spawn and before a
@@ -1429,7 +1429,7 @@ Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kim
 
 ### Command tool display and ACP alignment
 
-ACP v1 has no command field on a tool call. Claude's Bash and PowerShell and DSH's bash and pwsh calls put the command in the free-text `title` and the description in text content, following [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/src/tool-calls/reporters/bash.ts). Claude flattens and limits the title to 120 characters, and reads `description` before `command_description`.
+ACP v1 has no command field on a tool call. Claude's Bash and PowerShell and DSH's bash and pwsh calls use the description as the free-text `title` (Claude reads `description` before `command_description`). If absent, the command flattened to one line and limited to 120 characters is used, then the tool name. Content starts with the full command in a fenced `sh` or `powershell` block, with a fence longer than any backtick run in the command; output follows. Every replacement content update retains the block, including errors and replay, and permission requests use the same presentation.
 
 A possible v1 follow-up is the de-facto `_meta.terminal_info`, `terminal_output` (or `terminal_output_delta`), and `terminal_exit` extension used by codex-acp and claude-agent-acp when `clientCapabilities._meta.terminal_output` is declared; Zed renders it. Gorynych does not implement it.
 

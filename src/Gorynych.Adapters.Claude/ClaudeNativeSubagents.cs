@@ -18,7 +18,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
         public string? FallbackAnswer { get; set; }
         public HashSet<string> Messages { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> Tools { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, string> Descriptions { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Commands { get; } = new(StringComparer.Ordinal);
         public HashSet<string> PendingPermissions { get; } = new(StringComparer.Ordinal);
     }
 
@@ -40,7 +40,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
 
     public async Task LostAsync(Func<string, SessionUpdate, Task> send)
     {
-        foreach (var child in children.Values) { child.Run.Lost(); child.PendingPermissions.Clear(); child.Descriptions.Clear(); child.Tools.Clear(); }
+        foreach (var child in children.Values) { child.Run.Lost(); child.PendingPermissions.Clear(); child.Commands.Clear(); child.Tools.Clear(); }
         foreach (var (id, value) in current)
         {
             var state = new JsonObject { ["state"] = "unknown" };
@@ -111,7 +111,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
             }
             if (child.Parent != call.Parent || !child.Run.Start(Text(frame["run_id"]), tool)) return;
             child.PendingPermissions.Clear();
-            child.Descriptions.Clear();
+            child.Commands.Clear();
             child.Tools.Clear();
             child.CurrentTool = tool;
             child.FallbackAnswer = null;
@@ -134,7 +134,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
             var result = child.Run.Finish(Text(frame["run_id"]), status, Text(frame["summary"]), Text(frame["tool_use_id"]));
             if (!result.Accepted) return;
             child.PendingPermissions.Clear();
-            child.Descriptions.Clear();
+            child.Commands.Clear();
             child.Tools.Clear();
             if (result.Fallback is { } answer)
             {
@@ -160,7 +160,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
             foreach (var (call, tool, input) in StreamJson.ToolUses(frame))
             {
                 owner.Tools[call.ToolCallId] = tool;
-                if (ClaudeHooks.ShellDescription(tool, input) is { } description) owner.Descriptions[call.ToolCallId] = description;
+                if (ClaudeHooks.ShellCommand(tool, input) is { } command) owner.Commands[call.ToolCallId] = command;
                 toolOwners.TryAdd(call.ToolCallId, (agent, owner.Id, owner.Run.Version));
                 ObserveCall(owner.Id, call.ToolCallId, tool, input);
                 await send(owner.Id, call);
@@ -172,9 +172,9 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
                 await send(owner.Id, new SessionMessage { MessageId = id, RecipientSessionId = owner.Id, Content = [new TextContent { Text = incoming }] });
             foreach (var detail in StreamJson.ToolResultDetails(frame, id => owner.Tools.GetValueOrDefault(id)))
             {
-                owner.Descriptions.Remove(detail.ToolCallId, out var description);
+                owner.Commands.Remove(detail.ToolCallId, out var command);
                 owner.Tools.Remove(detail.ToolCallId);
-                await send(owner.Id, StreamJson.ToolResultUpdate(detail, description));
+                await send(owner.Id, StreamJson.ToolResultUpdate(detail, command));
             }
         }
     }
