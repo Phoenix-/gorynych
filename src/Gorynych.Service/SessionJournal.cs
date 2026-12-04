@@ -43,6 +43,7 @@ public sealed class SessionJournal
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
     internal Action? AfterReadForTests { get; set; }
     internal Action? AfterReplaceBackupForTests { get; set; }
+    internal Action? BeforeReplacePublishForTests { get; set; }
     internal Action? MediaScanForTests { get; set; }
     internal Action? SharingContentionForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
@@ -529,10 +530,16 @@ public sealed class SessionJournal
                 if (guard is not null) AtomicFile.ReplaceExistingText(path, output, Encoding.UTF8);
                 else
                 {
-                    // A legacy writer may create the file after our check; never overwrite it.
-                    using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete);
-                    using var writer = new StreamWriter(file, Encoding.UTF8);
-                    writer.Write(output);
+                    // Publish the complete file at once, without overwriting a legacy writer
+                    // that creates the journal after our check.
+                    var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        File.WriteAllText(temporary, output, Encoding.UTF8);
+                        BeforeReplacePublishForTests?.Invoke();
+                        File.Move(temporary, path, overwrite: false);
+                    }
+                    finally { if (File.Exists(temporary)) File.Delete(temporary); }
                 }
                 lines = all;
                 mediaCount = all.Sum(line => CountMedia(TryParse(line)));
@@ -789,9 +796,17 @@ public sealed class SessionJournal
     {
         if (node is not JsonObject update) yield break;
         var updateKind = StringValue(update["sessionUpdate"]);
-        if (updateKind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk")
+        if (updateKind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" or
+            "session_message_chunk" or "compaction_summary_chunk")
         {
             if (update["content"] is JsonObject block && IsMedia(block)) yield return block;
+        }
+        else if (updateKind is "session_message" or "compaction_update")
+        {
+            var field = updateKind == "session_message" ? "content" : "summary";
+            if (update[field] is JsonArray blocks)
+                foreach (var item in blocks)
+                    if (item is JsonObject block && IsMedia(block)) yield return block;
         }
         else if (updateKind is "tool_call" or "tool_call_update" && update["content"] is JsonArray items)
             foreach (var item in items)

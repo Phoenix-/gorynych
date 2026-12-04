@@ -515,4 +515,64 @@ public sealed class SessionJournalConcurrencyTests
         Assert.AreEqual(1, new SessionJournal(path, 100).ReadAll().Count);
     }
 
+    [TestMethod]
+    [DataRow("session_message")]
+    [DataRow("session_message_chunk")]
+    [DataRow("compaction_update")]
+    [DataRow("compaction_summary_chunk")]
+    public void ByteBudgetIncludesChildMessagesAndCompactionSummaries(string kind)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 800);
+        var image = Media("image")["content"]!.DeepClone();
+        var update = new JsonObject { ["sessionUpdate"] = kind, ["messageId"] = "child-message" };
+        if (kind is "session_message" or "compaction_update")
+        {
+            var field = kind == "session_message" ? "content" : "summary";
+            update[field] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "before" }, image,
+                new JsonObject { ["type"] = "text", ["text"] = "after" });
+        }
+        else update["content"] = image;
+        journal.Append(update);
+        var row = new SessionJournal(path, 100).ReadAll().Single();
+        var media = kind switch { "session_message" => row["content"]?[1], "compaction_update" => row["summary"]?[1], _ => row["content"] };
+        Assert.AreEqual("text", (string?)media?["type"]);
+        StringAssert.Contains((string)media!["text"]!, "removed from history");
+        if (kind is "session_message" or "compaction_update")
+        {
+            var blocks = row[kind == "session_message" ? "content" : "summary"]!;
+            Assert.AreEqual("before", (string?)blocks[0]?["text"]);
+            Assert.AreEqual("after", (string?)blocks[2]?["text"]);
+        }
+        Assert.IsTrue(new FileInfo(path).Length <= 800);
+    }
+
+    [TestMethod]
+    public void ReplacePublishesANewJournalOnlyAfterTheWholeFileIsReady()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100);
+        var observed = false;
+        writer.BeforeReplacePublishForTests = () =>
+        {
+            Assert.IsFalse(File.Exists(path));
+            Assert.AreEqual(0, new SessionJournal(path, 100).ReadAll().Count);
+            observed = true;
+        };
+        writer.Replace([new JsonObject { ["sessionUpdate"] = "plan" }, new JsonObject { ["sessionUpdate"] = "plan" }], DateTimeOffset.UtcNow, null, false);
+        Assert.IsTrue(observed);
+        CollectionAssert.AreEqual(new long[] { 1, 2 }, new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void ReplaceDoesNotOverwriteAnOldWriterThatCreatesTheJournalBeforePublication()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100);
+        writer.BeforeReplacePublishForTests = () => File.WriteAllText(path, "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}\n", new UTF8Encoding(false));
+        Assert.ThrowsExactly<IOException>(() => writer.Replace([new JsonObject { ["sessionUpdate"] = "plan" }], DateTimeOffset.UtcNow, null, false));
+        Assert.AreEqual(1, new SessionJournal(path, 100).ReadAll().Count);
+        Assert.AreEqual(0, Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp").Length);
+    }
+
 }
