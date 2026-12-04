@@ -106,6 +106,44 @@ public sealed class PromptImagesTests
     }
 
     [TestMethod]
+    [DataRow("image/svg+xml", false)]
+    [DataRow("text/plain", false)]
+    [DataRow("", false)]
+    [DataRow("image/svg+xml", true)]
+    public async Task UnsupportedImageMimeIsRefusedWithoutJournalChanges(string mime, bool steer)
+    {
+        var adapter = Adapter(true);
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "fake");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        var before = conductor.Feed("s1").Journal.ReadAll().Select(x => x.ToJsonString()).ToArray();
+        var request = new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(
+            new JsonObject { ["type"] = "text", ["text"] = "not journaled" },
+            new JsonObject { ["type"] = "image", ["mimeType"] = mime, ["data"] = "AA==" }) };
+        var method = steer ? GorynychProtocol.MethodSteering : AcpMethods.Agent.SessionPrompt;
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(method, request));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        CollectionAssert.AreEqual(before, conductor.Feed("s1").Journal.ReadAll().Select(x => x.ToJsonString()).ToArray());
+        Assert.AreEqual(0, adapter.Methods.Count(m => m == method));
+    }
+
+    [TestMethod]
+    [DataRow("image/png")]
+    [DataRow("image/jpeg")]
+    [DataRow("image/gif")]
+    [DataRow("IMAGE/WEBP")]
+    public async Task SupportedImageMimeIsAccepted(string mime)
+    {
+        var adapter = Adapter(true);
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "fake");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        var result = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(
+            new JsonObject { ["type"] = "image", ["mimeType"] = mime, ["data"] = "AA==" }) });
+        Assert.AreEqual("end_turn", (string?)result?["stopReason"]);
+    }
+
+    [TestMethod]
     public async Task MissingExecutableDoesNotBlockInitialize()
     {
         var adapter = new KimiAdapter(new KimiAdapterOptions { Executable = Path.Combine(TestDirs.New(), "missing.exe") });

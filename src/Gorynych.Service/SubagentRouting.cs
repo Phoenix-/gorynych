@@ -65,6 +65,8 @@ internal sealed class SubagentRouting
     {
         var existing = journal.OfType<JsonObject>().Where(IsPreview).ToList();
         var known = existing.Select(update => Key(root, update)).ToHashSet();
+        var evicted = existing.Where(SessionJournal.HasEvictedMedia)
+            .GroupBy(update => EvictedKey(root, update)).ToDictionary(group => group.Key, group => group.ToList());
         var streamed = existing.Where(update => MessageKey(update).Id is not null && TextOf(update) is not null)
             .GroupBy(MessageKey).ToDictionary(group => group.Key, group => string.Concat(group.Select(TextOf)));
         var result = new List<JsonObject>();
@@ -77,7 +79,7 @@ internal sealed class SubagentRouting
                 tail["content"]!["text"] = text[live.Length..];
                 if (known.Add(Key(root, tail))) result.Add(tail);
             }
-            else if (known.Add(Key(root, update))) result.Add(update);
+            else if (!MatchesEvicted(root, update, evicted) && known.Add(Key(root, update))) result.Add(update);
         }
         return result;
     }
@@ -86,7 +88,24 @@ internal sealed class SubagentRouting
         (SessionOf(update), ReadString(update["sessionUpdate"]), ReadString(update["messageId"]));
 
     static string? TextOf(JsonObject update) => SessionJournal.IsChunkKind(ReadString(update["sessionUpdate"]))
-        && update["content"] is JsonObject content && ReadString(content["type"]) == "text" ? ReadString(content["text"]) : null;
+        && update["content"] is JsonObject content && ReadString(content["type"]) == "text"
+        && (content["_meta"] is not JsonObject meta || meta["gorynych/mediaEvicted"] is null) ? ReadString(content["text"]) : null;
+
+    static (string Session, string? Kind, string? Id) EvictedKey(string root, JsonObject update) =>
+        (SessionOf(update) ?? root, ReadString(update["sessionUpdate"]), ReadString(update["messageId"]));
+
+    static bool MatchesEvicted(string root, JsonObject update,
+        Dictionary<(string Session, string? Kind, string? Id), List<JsonObject>> evicted)
+    {
+        if (!evicted.TryGetValue(EvictedKey(root, update), out var candidates)) return false;
+        foreach (var stored in candidates)
+        {
+            var copy = (JsonObject)update.DeepClone();
+            SessionJournal.NormalizeMediaForDedup(stored, copy);
+            if (Key(root, stored) == Key(root, copy)) return true;
+        }
+        return false;
+    }
 
     static (string Session, string Update) Key(string root, JsonObject update)
     {

@@ -234,6 +234,82 @@ public sealed class SubagentRoutingTests
     }
 
     [TestMethod]
+    public void ChildImagesOfEqualSizeRemainDistinctWithoutEviction()
+    {
+        var first = new JsonObject { ["sessionUpdate"] = "session_message", ["messageId"] = "m",
+            ["content"] = new JsonArray(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = "AAAA" }) };
+        SubagentRouting.SetSession(first, Child);
+        var changed = (JsonObject)first.DeepClone(); changed["content"]![0]!["data"] = "AQAA";
+        Assert.AreEqual(1, SubagentRouting.NewHistory(Root, [first], [changed]).Count);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ChildMessageKeepsFullComparisonForMediaNotEvicted(bool legacyPlaceholder)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 1500);
+        JsonObject Image(byte fill) => new() { ["type"] = "image", ["mimeType"] = "image/png", ["uri"] = "file:///image.png",
+            ["data"] = Convert.ToBase64String(Enumerable.Repeat(fill, 768).ToArray()) };
+        var replay = new JsonObject { ["sessionUpdate"] = "session_message", ["messageId"] = "mixed",
+            ["content"] = new JsonArray(Image(0), Image(1)) };
+        SubagentRouting.SetSession(replay, Child);
+        journal.Append((JsonObject)replay.DeepClone());
+        var stored = journal.ReadAll().Single().AsObject();
+        Assert.AreEqual("text", (string?)stored["content"]?[0]?["type"]);
+        Assert.AreEqual("image", (string?)stored["content"]?[1]?["type"]);
+        if (legacyPlaceholder) stored["content"]![0]!["_meta"]!.AsObject().Remove("gorynych/mediaBytes");
+        Assert.AreEqual(0, SubagentRouting.NewHistory(Root, [stored], [replay]).Count, "unchanged replay is a duplicate");
+        var changed = (JsonObject)replay.DeepClone();
+        changed["content"]![1]!["data"] = Convert.ToBase64String(Enumerable.Repeat((byte)2, 768).ToArray());
+        Assert.AreEqual(1, SubagentRouting.NewHistory(Root, [stored], [changed]).Count,
+            "a changed, still-inline image must be kept even if its MIME, URI and size match");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CatchUpTwiceDoesNotResendEvictedChildImage(bool legacyPlaceholder)
+    {
+        var adapter = new ScriptedAdapter("codex", AgentRequestAsync);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test" }, [adapter]);
+        await using var client = await TestClient.ConnectAsync(service, "modern", subagents: true);
+        await client.Rpc.SendRequestAsync("session/new", Session());
+        var feed = service.Feed(Root);
+        var field = typeof(SessionJournal).GetField("path", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var path = (string)field.GetValue(feed.Journal)!;
+        var writer = new SessionJournal(path, 100, maxBytes: 700);
+        var message = new JsonObject { ["sessionUpdate"] = "session_message", ["messageId"] = "task",
+            ["recipientSessionId"] = Child, ["content"] = new JsonArray(new JsonObject { ["type"] = "image", ["mimeType"] = "image/png",
+                ["uri"] = "file:///child.png", ["data"] = Convert.ToBase64String(new byte[768]) }) };
+        SubagentRouting.SetSession(message, Child);
+        writer.Append((JsonObject)message.DeepClone());
+        Assert.AreEqual("text", (string?)writer.ReadAll().Single()["content"]?[0]?["type"]);
+        if (legacyPlaceholder)
+        {
+            var saved = writer.ReadAll().Single().AsObject();
+            saved["content"]![0]!["_meta"]!.AsObject().Remove("gorynych/mediaBytes");
+            System.IO.File.WriteAllText(path, saved.ToJsonString() + "\n");
+        }
+        var before = new SessionJournal(path, 100).ReadAll().Count;
+        var sentBefore = client.SessionUpdates.Count;
+        var catchUp = typeof(Conductor).GetMethod("CatchUpAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        for (var i = 0; i < 2; i++)
+        {
+            var replay = new List<JsonObject> { (JsonObject)message.DeepClone() };
+            var task = (Task)catchUp.Invoke(service, [service.Agents["codex"], feed, replay, false, HistoryCatchUp.Replayed.All, null])!;
+            await task.WaitAsync(Wait);
+            Assert.AreEqual(before, new SessionJournal(path, 100).ReadAll().Count);
+            Assert.AreEqual(sentBefore, client.SessionUpdates.Count, "catch-up must not re-send the native image");
+        }
+        var changed = (JsonObject)message.DeepClone();
+        changed["content"]![0]!["data"] = Convert.ToBase64String(new byte[769]);
+        if (!legacyPlaceholder)
+            Assert.AreEqual(1, SubagentRouting.NewHistory(Root, writer.ReadAll(), [changed]).Count, "a different image remains a distinct update");
+    }
+
+    [TestMethod]
     [DataRow("codex")]
     [DataRow("claude")]
     public async Task LiveAndReplayUseChildIdsOnlyForCapableClients(string adapterName)
