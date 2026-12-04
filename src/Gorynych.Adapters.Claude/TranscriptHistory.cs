@@ -746,6 +746,7 @@ internal static class TranscriptHistory
     {
         var sent = 0;
         var odd = 0;
+        var terminals = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in chain)
         {
             List<SessionUpdate> updates;
@@ -765,6 +766,16 @@ internal static class TranscriptHistory
             }
             foreach (var update in updates)
             {
+                if (update is ToolCall call && call.Meta?["terminal_info"] is not null) terminals.Add(call.ToolCallId);
+                if (update is SessionUpdateToolCallUpdate result && result.Meta?["terminal_output"] is not null && terminals.Add(result.ToolCallId))
+                {
+                    var command = result.Content?.OfType<Content>().FirstOrDefault();
+                    var announcement = new ToolCall { ToolCallId = result.ToolCallId, Title = "Shell command", Kind = ToolKind.Execute,
+                        Status = ToolCallStatus.InProgress, Content = command is null ? [new Terminal { TerminalId = result.ToolCallId }] : [command, new Terminal { TerminalId = result.ToolCallId }],
+                        Meta = new JsonObject { ["terminal_info"] = new JsonObject { ["terminal_id"] = result.ToolCallId } } };
+                    await send(announcement);
+                    sent++;
+                }
                 await send(update);
                 sent++;
             }

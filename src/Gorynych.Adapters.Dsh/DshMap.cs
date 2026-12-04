@@ -3,7 +3,10 @@ using System.Text.Json.Nodes;
 namespace Gorynych.Adapters.Dsh;
 
 /// <summary>A tool call DSH announced: the session, its ID, DSH's tool name and the call's arguments.</summary>
-internal sealed record DshTool(string SessionId, string ToolCallId, string Name, JsonNode? Input, string? Cwd);
+internal sealed record DshTool(string SessionId, string ToolCallId, string Name, JsonNode? Input, string? Cwd)
+{
+    public string? Output { get; set; }
+}
 
 /// <summary>
 /// What DSH's ACP leaves out of a tool call and the proxy adds: an ACP kind, a readable title,

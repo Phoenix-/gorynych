@@ -1563,6 +1563,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     {
         try
         {
+            if (method == AcpMethods.Client.SessionUpdate && !client.TakesTerminalOutput && @params?["update"] is JsonObject)
+            {
+                @params = @params.DeepClone();
+                TerminalOutputFallback((JsonObject)@params["update"]!);
+            }
             await client.Rpc.SendNotificationAsync(method, @params).WaitAsync(SendTimeout);
             return true;
         }
@@ -1576,6 +1581,28 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             }
             return false;
         }
+    }
+
+    internal static void TerminalOutputFallback(JsonObject update)
+    {
+        if (update["_meta"] is not JsonObject meta) return;
+        var data = (string?)meta["terminal_output"]?["data"];
+        if (update["content"] is JsonArray content)
+        {
+            for (var i = content.Count - 1; i >= 0; i--)
+            {
+                if ((string?)content[i]?["type"] != "terminal") continue;
+                if (data is null) { content.RemoveAt(i); continue; }
+                var longest = System.Text.RegularExpressions.Regex.Matches(data, "`+").Select(m => m.Length).DefaultIfEmpty(0).Max();
+                var fence = new string('`', Math.Max(3, longest + 1));
+                content[i] = new JsonObject { ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = $"{fence}\n{data}\n{fence}" } };
+            }
+        }
+        meta.Remove("terminal_info");
+        meta.Remove("terminal_output");
+        meta.Remove("terminal_output_delta");
+        meta.Remove("terminal_exit");
+        if (meta.Count == 0) update.Remove("_meta");
     }
 
     /// <summary>

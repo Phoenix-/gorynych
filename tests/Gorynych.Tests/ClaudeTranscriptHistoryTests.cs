@@ -114,10 +114,13 @@ public sealed class ClaudeTranscriptHistoryTests
         Assert.IsTrue(second.FromMark);
         var result = second.Updates.OfType<SessionUpdateToolCallUpdate>().Single();
         Assert.AreEqual("```sh\necho hi\n```", ((TextContent)((Content)result.Content![0]).ContentValue).Text);
-        Assert.AreEqual("hi", ((TextContent)((Content)result.Content![1]).ContentValue).Text);
+        Assert.AreEqual("shell", ((Terminal)result.Content![1]).TerminalId);
+        Assert.AreEqual("hi", (string?)result.Meta?["terminal_output"]?["data"]);
         var fresh = Read(path, first.Mark, state: new TranscriptHistory.ReplayState())!;
         var afterRestart = fresh.Updates.OfType<SessionUpdateToolCallUpdate>().Single();
-        Assert.AreEqual("hi", ((TextContent)((Content)afterRestart.Content!.Single()).ContentValue).Text);
+        Assert.AreEqual("shell", ((Terminal)afterRestart.Content!.Single()).TerminalId);
+        Assert.AreEqual("hi", (string?)afterRestart.Meta?["terminal_output"]?["data"]);
+        Assert.AreEqual("shell", (string?)fresh.Updates.OfType<ToolCall>().Single().Meta?["terminal_info"]?["terminal_id"]);
     }
 
     [TestMethod]

@@ -85,16 +85,27 @@ static class CodexMap
             _ => null,
         };
         if (call is not null && done) call.Content = ResultContent(item) ?? call.Content;
+        if (call is not null && item is CommandExecutionThreadItem command)
+        {
+            call.Content = [new Terminal { TerminalId = command.Id }];
+            call.Meta = new JsonObject { ["terminal_info"] = new JsonObject { ["terminal_id"] = command.Id, ["cwd"] = command.Cwd } };
+        }
         return call;
     }
 
     /// <summary>The end of a tool-like item, as an ACP tool call update; null for any other item.</summary>
     public static SessionUpdateToolCallUpdate? ToolCallDoneOf(ThreadItem item)
     {
+        if (item is CommandExecutionThreadItem command && command.Status.Value is not ("completed" or "failed" or "declined")) return null;
         if (ToolCallOf(item, done: true) is not { } call) return null;
         var update = new SessionUpdateToolCallUpdate { ToolCallId = call.ToolCallId, Status = call.Status, Content = call.Content };
         if (item is CommandExecutionThreadItem c)
+        {
             update.RawOutput = new JsonObject { ["exitCode"] = c.ExitCode, ["output"] = c.AggregatedOutput };
+            update.Meta = new JsonObject {
+                ["terminal_output"] = new JsonObject { ["terminal_id"] = c.Id, ["data"] = Truncate(c.AggregatedOutput ?? "", 8000) },
+                ["terminal_exit"] = new JsonObject { ["terminal_id"] = c.Id, ["exit_code"] = c.ExitCode, ["signal"] = null } };
+        }
         if (item is McpToolCallThreadItem { Result: { } r }) update.RawOutput = ToNode(r, CodexJsonContext.Default.McpToolCallResult);
         return update;
     }
