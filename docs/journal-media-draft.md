@@ -1,10 +1,13 @@
-# Draft: out-of-line journal media
+# Out-of-line journal media: considered and deferred
 
-Status: proposal for review; no format or migration is implemented. The service currently
-limits each prompt image or audio block to 20 MiB decoded, but its session journal is bounded
-by entry count, not bytes. A 1,229,883-byte PNG measured 1,640,000 bytes as one journal entry.
-This proposal changes journal storage only; it does not change ACP messages, the host's recovery
-buffer or the agent's own history.
+The content-addressed design below was considered and deferred. With roughly a hundred
+sessions, its GC, quota, mixed-version and rollback machinery is disproportionate to the
+benefit. The selected design keeps media inline and replaces old media with text placeholders
+under a per-journal byte budget; see [Journal](service-protocol.md#journal).
+
+Revisit this proposal if the number of sessions grows substantially or users need old images
+to remain available in replay after they would otherwise be evicted. The following records the
+considered alternative; it is not the current implementation plan.
 
 ## Standards and representation
 

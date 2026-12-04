@@ -3383,11 +3383,15 @@ public sealed partial class Conductor : IAsyncDisposable
     // Limits each inline image or audio block before it can enter the journal. Validation
     // uses the base64 text directly and does not allocate the decoded payload.
     internal const int MaxPromptMediaBytes = 20 * 1024 * 1024;
+    static readonly HashSet<string> PromptImageMimeTypes = new(StringComparer.OrdinalIgnoreCase)
+        { "image/png", "image/jpeg", "image/gif", "image/webp" };
 
     static void ValidatePromptMediaSize(IEnumerable<ContentBlock> blocks)
     {
         foreach (var block in blocks)
         {
+            if (block is ImageContent imageBlock && !PromptImageMimeTypes.Contains(imageBlock.MimeType ?? ""))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "Image mimeType must be image/png, image/jpeg, image/gif or image/webp.");
             var (kind, data) = block switch
             {
                 ImageContent image => ("image", image.Data),

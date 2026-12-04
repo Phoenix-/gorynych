@@ -37,6 +37,8 @@ public sealed class SessionJournal
     readonly string revisionPath;
     bool revisionDirectoryReady;
     readonly int maxEntries;
+    public const long DefaultMaxBytes = 32L * 1024 * 1024;
+    readonly long maxBytes;
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
     internal Action? AfterReadForTests { get; set; }
@@ -50,10 +52,11 @@ public sealed class SessionJournal
     bool turns;
     long last; // the newest entry's position; valid once loaded
 
-    public SessionJournal(string path, int maxEntries)
+    public SessionJournal(string path, int maxEntries, long maxBytes = DefaultMaxBytes)
     {
         this.path = path;
         this.maxEntries = Math.Max(16, maxEntries);
+        this.maxBytes = maxBytes > 0 ? maxBytes : throw new ArgumentOutOfRangeException(nameof(maxBytes));
         var absolute = Path.GetFullPath(path);
         if (OperatingSystem.IsWindows()) absolute = absolute.ToUpperInvariant();
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(absolute));
@@ -146,13 +149,28 @@ public sealed class SessionJournal
                 BeforeWrite?.Invoke(updates);
                 // Establish an incarnation once; ordinary appends do not change it.
                 if (held.Revision is null) held.AdvanceRevision();
-                if (all.Count > maxEntries && !File.Exists(path))
+                var countExceeded = all.Count > maxEntries;
+                var projectedBytes = Math.Max(0, loadedLength) + added.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
+                if (loadedLength <= 0) projectedBytes += Encoding.UTF8.GetPreamble().Length;
+                List<string>? evicted = null;
+                if (!countExceeded && projectedBytes > maxBytes)
+                {
+                    var candidate = new List<string>(all);
+                    if (EvictMedia(candidate)) evicted = candidate;
+                }
+                var rewrite = countExceeded || evicted is not null;
+                void ApplyCompaction()
+                {
+                    if (countExceeded) { Compact(all); EvictMedia(all); }
+                    else if (evicted is not null) { all.Clear(); all.AddRange(evicted); }
+                }
+                if (rewrite && !File.Exists(path))
                 {
                     // A first batch may already exceed the bound. CreateNew must fail rather
                     // than replace a journal created meanwhile by an older writer.
                     using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
                         FileShare.Read | FileShare.Delete, bufferSize: 1);
-                    Compact(all);
+                    ApplyCompaction();
                     var bytes = Encoding.UTF8.GetBytes(string.Join("\n", all) + "\n");
                     var preamble = Encoding.UTF8.GetPreamble();
                     var complete = new byte[preamble.Length + bytes.Length];
@@ -160,7 +178,7 @@ public sealed class SessionJournal
                     bytes.CopyTo(complete, preamble.Length);
                     output.Write(complete);
                 }
-                else if (all.Count > maxEntries)
+                else if (rewrite)
                 {
                     // An older service can append without our lock. Deny its writes until the
                     // snapshot has been checked and the replacement completed.
@@ -171,7 +189,7 @@ public sealed class SessionJournal
                     if (check.ReadToEnd() != expected)
                         throw new IOException("Journal changed before compaction");
                     held.AdvanceRevision(); // compaction replaces the file
-                    Compact(all);
+                    ApplyCompaction();
                     AtomicFile.ReplaceExistingText(path, string.Join("\n", all) + "\n", Encoding.UTF8);
                 }
                 else
@@ -488,6 +506,7 @@ public sealed class SessionJournal
                 try { File.WriteAllText(TrimmedPath, ""); }
                 catch (IOException) { }
             if (all.Count > maxEntries) Compact(all);
+            EvictMedia(all);
             Rewrite(all);
             lines = all;
             RememberVersion(held);
@@ -724,6 +743,60 @@ public sealed class SessionJournal
             else { (loadedLength, loadedWriteTime) = version; loadedRevision = revision; }
         }
         return lines;
+    }
+
+    // Evict only ACP media under a session update's content, oldest first. Other JSON,
+    // including tool raw inputs and metadata, must never be treated as content blocks.
+    bool EvictMedia(List<string> all)
+    {
+        var size = Encoding.UTF8.GetPreamble().Length + all.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
+        var changed = false;
+        for (var i = 0; i < all.Count && size > maxBytes; i++)
+        {
+            if (TryParse(all[i]) is not JsonObject update || update["content"] is not { } content) continue;
+            while (size > maxBytes && EvictFirstMedia(content))
+            {
+                var next = update.ToJsonString(LineOptions);
+                size += Encoding.UTF8.GetByteCount(next) - Encoding.UTF8.GetByteCount(all[i]);
+                all[i] = next;
+                content = update["content"]!;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    static bool EvictFirstMedia(JsonNode node)
+    {
+        if (node is JsonArray array)
+        {
+            foreach (var child in array.ToArray())
+                if (child is not null && EvictFirstMedia(child)) return true;
+            return false;
+        }
+        if (node is not JsonObject obj) return false;
+        var kind = (string?)obj["type"];
+        if (kind is "image" or "audio" && obj["data"] is JsonValue value && value.TryGetValue<string>(out var data))
+        {
+            var bytes = System.Buffers.Text.Base64.IsValid(data, out var decoded) ? decoded : (long)data.Length * 3 / 4;
+            var mime = (string?)obj["mimeType"] ?? "unknown";
+            var length = bytes switch
+            {
+                < 1000 => $"{bytes} B",
+                < 1_000_000 => $"{(bytes / 1000d).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} KB",
+                _ => $"{(bytes / 1_000_000d).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} MB",
+            };
+            var placeholder = new JsonObject { ["type"] = "text", ["text"] = $"[{kind} {mime}, {length}, removed from history to save space]" };
+            if (obj["annotations"] is { } annotations) placeholder["annotations"] = annotations.DeepClone();
+            if (obj["_meta"] is { } meta) placeholder["_meta"] = meta.DeepClone();
+            if (obj.Parent is JsonObject parent) parent[obj.GetPropertyName()] = placeholder;
+            else if (obj.Parent is JsonArray parentArray) parentArray[parentArray.IndexOf(obj)] = placeholder;
+            else return false;
+            return true;
+        }
+        // ACP tool-call content wraps a ContentBlock as {type: "content", content: ...}.
+        // Do not traverse arbitrary fields attached to text or other non-media objects.
+        return kind == "content" && obj["content"] is { } nested && EvictFirstMedia(nested);
     }
 
     void Compact(List<string> all)

@@ -129,6 +129,146 @@ public sealed class SessionJournalConcurrencyTests
         Assert.AreEqual(1, (await read.WaitAsync(TimeSpan.FromSeconds(10))).Count);
     }
 
+    static JsonObject Media(string id, string type = "image") => new()
+    {
+        ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
+        ["content"] = new JsonObject { ["type"] = type, ["mimeType"] = type == "image" ? "image/png" : "audio/wav",
+            ["data"] = Convert.ToBase64String(new byte[768]) },
+    };
+
+    [TestMethod]
+    public void ByteBudgetEvictsOldestMediaAndReplaysPlaceholders()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 2600);
+        var text = new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["messageId"] = "text",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = "keep this" } };
+        var first = Media("first");
+        journal.AppendMany([text, first, Media("second"), Media("sound", "audio"), Media("newest")]);
+        Assert.AreEqual("image", (string?)first["content"]?["type"], "live input must remain unchanged");
+        Assert.IsTrue(new FileInfo(path).Length <= 2600, "the journal must fit the byte budget");
+        var replay = new SessionJournal(path, 100, maxBytes: 2600).ReadAll();
+        Assert.AreEqual(5, replay.Count);
+        Assert.AreEqual("keep this", (string?)replay[0]["content"]?["text"]);
+        Assert.AreEqual("text", (string?)replay[1]["content"]?["type"]);
+        StringAssert.Contains((string)replay[1]["content"]!["text"]!, "[image image/png,");
+        StringAssert.Contains((string)replay[1]["content"]!["text"]!, "removed from history");
+        Assert.AreEqual("image", (string?)replay[^1]["content"]?["type"], "newest media stays");
+        var types = replay.Skip(1).Select(x => (string?)x["content"]?["type"]).ToArray();
+        var firstKept = Array.FindIndex(types, x => x is "image" or "audio");
+        Assert.IsTrue(firstKept > 0);
+        Assert.IsTrue(types.Take(firstKept).All(x => x == "text"));
+        Assert.IsTrue(types.Skip(firstKept).All(x => x is "image" or "audio"));
+        CollectionAssert.AreEqual(new long[] { 1, 2, 3, 4, 5 }, replay.Select(SessionJournal.PositionOf).ToArray());
+        var resumed = new SessionJournal(path, 100).ReadAfter(0);
+        Assert.AreEqual("text", (string?)resumed[1]["content"]?["type"]);
+        StringAssert.Contains((string)resumed[1]["content"]!["text"]!, "removed from history");
+    }
+
+    [TestMethod]
+    public void ByteBudgetEvictsOldAudioAsATextPlaceholder()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 1400);
+        journal.AppendMany([Media("old-audio", "audio"), Media("new-image")]);
+        var replay = journal.ReadAll();
+        Assert.AreEqual("text", (string?)replay[0]["content"]?["type"]);
+        StringAssert.Contains((string)replay[0]["content"]!["text"]!, "[audio audio/wav,");
+        Assert.AreEqual("image", (string?)replay[1]["content"]?["type"]);
+        Assert.IsTrue(new FileInfo(path).Length <= 1400);
+    }
+
+    [TestMethod]
+    public void ByteBudgetEvictsEvenATinyOlderImageBeforeANewerOne()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 512);
+        var tiny = Media("tiny"); tiny["content"]!["data"] = "AA==";
+        journal.AppendMany([tiny, Media("new")]);
+        var replay = journal.ReadAll();
+        Assert.AreEqual("text", (string?)replay[0]["content"]?["type"]);
+        Assert.AreEqual("text", (string?)replay[1]["content"]?["type"]);
+        Assert.IsTrue(new FileInfo(path).Length <= 512);
+    }
+
+    [TestMethod]
+    public void ByteBudgetEvictsNestedToolMediaWithoutChangingRawInput()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 1200);
+        var media = Media("media")["content"]!.DeepClone();
+        journal.Append(new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "tool", ["title"] = "example",
+            ["content"] = new JsonArray(new JsonObject { ["type"] = "content", ["content"] = media }),
+            ["rawInput"] = new JsonObject { ["type"] = "image", ["data"] = "leave this" } });
+        journal.Append(Media("newest"));
+        var replay = journal.ReadAll();
+        Assert.AreEqual("text", (string?)replay[0]["content"]?[0]?["content"]?["type"]);
+        Assert.AreEqual("leave this", (string?)replay[0]["rawInput"]?["data"]);
+    }
+
+    [TestMethod]
+    public void ByteBudgetPreservesTextAndNonContentMetadataEvenWhenTooLarge()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 512);
+        var longText = new string('x', 1000);
+        journal.Append(new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = longText,
+            ["content"] = new JsonObject { ["type"] = "image", ["data"] = new string('A', 1000) } },
+            ["_meta"] = new JsonObject { ["value"] = "keep" } });
+        journal.Append(new JsonObject { ["sessionUpdate"] = "tool_call", ["rawInput"] = new JsonObject { ["type"] = "image", ["data"] = "not content" } });
+        var replay = journal.ReadAll();
+        Assert.AreEqual(longText, (string?)replay[0]["content"]?["text"]);
+        Assert.AreEqual("image", (string?)replay[0]["content"]?["content"]?["type"], "unknown fields on text are not ACP media");
+        Assert.AreEqual("not content", (string?)replay[1]["rawInput"]?["data"]);
+        Assert.IsTrue(new FileInfo(path).Length > 512, "non-media data is not dropped to enforce the target");
+    }
+
+    [TestMethod]
+    public void ReplacedHistoryAlsoEvictsMedia()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 1400);
+        journal.Replace([Media("old"), Media("new")], DateTimeOffset.UtcNow, null, false);
+        var replay = new SessionJournal(path, 100).ReadAll();
+        Assert.AreEqual("text", (string?)replay[0]["content"]?["type"]);
+        Assert.AreEqual("image", (string?)replay[1]["content"]?["type"]);
+        Assert.IsTrue(new FileInfo(path).Length <= 1400);
+    }
+
+    [TestMethod]
+    public void MediaEvictionDoesNotOverwriteAnOlderWritersAppend()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100, maxBytes: 1400);
+        writer.Append(Media("first"));
+        writer.BeforeWrite = _ => File.AppendAllText(path,
+            "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"}}\n", new UTF8Encoding(false));
+        Assert.ThrowsExactly<IOException>(() => writer.Append(Media("next")));
+        CollectionAssert.AreEqual(new long[] { 1, 2 }, new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public async Task ReaderSurvivesConcurrentMediaEviction()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100, maxBytes: 10000);
+        var reader = new SessionJournal(path, 100, maxBytes: 10000);
+        var writing = Task.Run(() => { for (var i = 0; i < 35; i++) writer.Append(Media($"m{i}")); });
+        while (!writing.IsCompleted)
+        {
+            var positions = reader.ReadAll().Select(SessionJournal.PositionOf).ToArray();
+            Assert.IsTrue(positions.SequenceEqual(positions.Order()));
+            Assert.AreEqual(positions.Length, positions.Distinct().Count());
+            await Task.Yield();
+        }
+        await writing.WaitAsync(TimeSpan.FromSeconds(30));
+        var final = reader.ReadAll();
+        Assert.AreEqual(35, final.Count);
+        Assert.AreEqual("text", (string?)final[0]["content"]?["type"]);
+        Assert.AreEqual("image", (string?)final[^1]["content"]?["type"]);
+        Assert.IsTrue(new FileInfo(path).Length <= 10000);
+    }
+
     [TestMethod]
     public void FirstBatchOverTheLimitIsCompacted()
     {
