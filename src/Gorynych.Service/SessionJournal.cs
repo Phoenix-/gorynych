@@ -42,6 +42,8 @@ public sealed class SessionJournal
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
     internal Action? AfterReadForTests { get; set; }
+    internal Action? AfterReplaceBackupForTests { get; set; }
+    internal Action? MediaScanForTests { get; set; }
     internal Action? SharingContentionForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
@@ -49,6 +51,7 @@ public sealed class SessionJournal
     long loadedLength = -1;
     DateTime loadedWriteTime;
     bool activeTail;
+    int mediaCount;
     bool turns;
     long last; // the newest entry's position; valid once loaded
 
@@ -139,13 +142,14 @@ public sealed class SessionJournal
             var all = Load(held);
             if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
-            foreach (var update in updates)
-                if (update is JsonObject o) SetPosition(o, ++last);
-            var added = updates.Select(u => u.ToJsonString(LineOptions)).ToList();
-            all.AddRange(added);
-            turns |= updates.Any(IsTurn);
             try
             {
+                foreach (var update in updates)
+                    if (update is JsonObject o) SetPosition(o, ++last);
+                var added = updates.Select(u => u.ToJsonString(LineOptions)).ToList();
+                all.AddRange(added);
+                mediaCount += updates.Sum(CountMedia);
+                turns |= updates.Any(IsTurn);
                 BeforeWrite?.Invoke(updates);
                 // Establish an incarnation once; ordinary appends do not change it.
                 if (held.Revision is null) held.AdvanceRevision();
@@ -153,7 +157,7 @@ public sealed class SessionJournal
                 var projectedBytes = Math.Max(0, loadedLength) + added.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
                 if (loadedLength <= 0) projectedBytes += Encoding.UTF8.GetPreamble().Length;
                 List<string>? evicted = null;
-                if (!countExceeded && projectedBytes > maxBytes)
+                if (!countExceeded && projectedBytes > maxBytes && mediaCount > 0)
                 {
                     var candidate = new List<string>(all);
                     if (EvictMedia(candidate)) evicted = candidate;
@@ -163,6 +167,7 @@ public sealed class SessionJournal
                 {
                     if (countExceeded) { Compact(all); EvictMedia(all); }
                     else if (evicted is not null) { all.Clear(); all.AddRange(evicted); }
+                    mediaCount = all.Sum(line => CountMedia(TryParse(line)));
                 }
                 if (rewrite && !File.Exists(path))
                 {
@@ -210,11 +215,11 @@ public sealed class SessionJournal
                 }
                 RememberVersion(held);
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch
             {
                 // The write may have failed before or after touching disk. Do not advertise the
                 // speculative in-memory rows; the next read reconciles the actual journal.
-                lines = null; last = 0; turns = false;
+                lines = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
                 throw;
             }
             changed = hadTurns != turns;
@@ -475,42 +480,70 @@ public sealed class SessionJournal
         lock (gate)
         {
             using var held = JournalLock();
-            Load(held); // for the last position
+            var prior = Load(held);
             if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
-            var list = entries.ToList();
-            foreach (var entry in list)
-                if (entry is JsonObject o) SetPosition(o, ++last);
-            held.AdvanceRevision();
-            if (File.Exists(path))
+            try
             {
-                // Numbered after any kept at the same instant, so they sort as they were made.
-                var stamp = $"{path}.{now.UtcDateTime:yyyyMMdd'T'HHmmssfff'Z'}";
-                var n = KeptHistories().Where(k => k.StartsWith(stamp + "-", StringComparison.Ordinal))
-                    .Select(k => int.TryParse(k.AsSpan(stamp.Length + 1, k.Length - stamp.Length - 1 - ".before".Length), out var i) ? i + 1 : 0)
-                    .DefaultIfEmpty(0).Max();
-                File.Copy(path, $"{stamp}-{n:D3}.before");
-                var kept = KeptHistories();
-                for (var i = 0; i < kept.Count - KeptHistoryCount; i++) File.Delete(kept[i]);
+                var exists = File.Exists(path);
+                var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.None;
+                using var guard = exists ? OpenJournal(FileAccess.Read, share) : null;
+                if (guard is not null)
+                {
+                    using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                    var expected = prior.Count == 0 ? "" : string.Join("\n", prior) + "\n";
+                    var actual = check.ReadToEnd();
+                    if (actual != expected && !(prior.Count == 0 && actual == "\n"))
+                        throw new IOException("Journal changed before replacement");
+                }
+                var list = entries.ToList();
+                foreach (var entry in list)
+                    if (entry is JsonObject o) SetPosition(o, ++last);
+                held.AdvanceRevision();
+                if (guard is not null)
+                {
+                    // Copy the verified bytes from the guarded handle; do not reopen the file.
+                    var stamp = $"{path}.{now.UtcDateTime:yyyyMMdd'T'HHmmssfff'Z'}";
+                    var n = KeptHistories().Where(k => k.StartsWith(stamp + "-", StringComparison.Ordinal))
+                        .Select(k => int.TryParse(k.AsSpan(stamp.Length + 1, k.Length - stamp.Length - 1 - ".before".Length), out var i) ? i + 1 : 0)
+                        .DefaultIfEmpty(0).Max();
+                    guard.Position = 0;
+                    using (var backup = new FileStream($"{stamp}-{n:D3}.before", FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                        guard.CopyTo(backup);
+                    AfterReplaceBackupForTests?.Invoke();
+                    var kept = KeptHistories();
+                    for (var i = 0; i < kept.Count - KeptHistoryCount; i++) File.Delete(kept[i]);
+                }
+                if (mark is not null)
+                {
+                    AtomicFile.WriteAllText(MarkPath, mark, Encoding.UTF8);
+                    this.mark = mark; markRead = true;
+                }
+                var all = list.Select(e => e.ToJsonString(LineOptions)).ToList();
+                turns = list.Any(IsTurn);
+                File.Delete(TrimmedPath);
+                if (trimmed) try { File.WriteAllText(TrimmedPath, ""); } catch (IOException) { }
+                if (all.Count > maxEntries) Compact(all);
+                EvictMedia(all);
+                var output = string.Join("\n", all) + "\n";
+                if (guard is not null) AtomicFile.ReplaceExistingText(path, output, Encoding.UTF8);
+                else
+                {
+                    // A legacy writer may create the file after our check; never overwrite it.
+                    using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete);
+                    using var writer = new StreamWriter(file, Encoding.UTF8);
+                    writer.Write(output);
+                }
+                lines = all;
+                mediaCount = all.Sum(line => CountMedia(TryParse(line)));
+                RememberVersion(held);
+                changed = hadTurns != turns;
             }
-            if (mark is not null)
+            catch
             {
-                Gorynych.Acp.Hosting.AtomicFile.WriteAllText(MarkPath, mark, Encoding.UTF8);
-                this.mark = mark;
-                markRead = true;
+                lines = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
+                throw;
             }
-            var all = list.Select(e => e.ToJsonString(LineOptions)).ToList();
-            turns = list.Any(IsTurn);
-            File.Delete(TrimmedPath); // the whole history again, unless it is trimmed once more
-            if (trimmed)
-                try { File.WriteAllText(TrimmedPath, ""); }
-                catch (IOException) { }
-            if (all.Count > maxEntries) Compact(all);
-            EvictMedia(all);
-            Rewrite(all);
-            lines = all;
-            RememberVersion(held);
-            changed = hadTurns != turns;
         }
         if (changed) TurnPresenceChanged?.Invoke();
     }
@@ -641,6 +674,7 @@ public sealed class SessionJournal
         last = 0;
         turns = false;
         activeTail = false;
+        mediaCount = 0;
         loadedRevision = null;
         if (text.Length == 0)
         {
@@ -670,6 +704,7 @@ public sealed class SessionJournal
             if (IsCommands(node)) lists.Add(lines.Count);
             lines.Add(l);
             nodes.Add(node);
+            mediaCount += CountMedia(node);
         }
         // A journal written before the commands were kept as state has a list for every time the
         // session was opened; each replaced the one before, so only the last one is kept.
@@ -678,6 +713,7 @@ public sealed class SessionJournal
             var stale = lists.Take(lists.Count - 1).ToHashSet();
             lines = lines.Where((_, i) => !stale.Contains(i)).ToList();
             nodes = nodes.Where((_, i) => !stale.Contains(i)).ToList();
+            mediaCount = nodes.Sum(CountMedia);
             dropped = true;
         }
         // Every entry has a position, growing in file order. A journal written before there were
@@ -745,58 +781,84 @@ public sealed class SessionJournal
         return lines;
     }
 
-    // Evict only ACP media under a session update's content, oldest first. Other JSON,
-    // including tool raw inputs and metadata, must never be treated as content blocks.
+    static string? StringValue(JsonNode? value) => value is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
+
+    // Only the ACP locations that actually contain ContentBlocks. Unknown update kinds and
+    // malformed extension objects are opaque, including their content and metadata.
+    static IEnumerable<JsonObject> MediaBlocks(JsonNode? node)
+    {
+        if (node is not JsonObject update) yield break;
+        var updateKind = StringValue(update["sessionUpdate"]);
+        if (updateKind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk")
+        {
+            if (update["content"] is JsonObject block && IsMedia(block)) yield return block;
+        }
+        else if (updateKind is "tool_call" or "tool_call_update" && update["content"] is JsonArray items)
+            foreach (var item in items)
+                if (item is JsonObject wrapper && StringValue(wrapper["type"]) == "content" &&
+                    wrapper["content"] is JsonObject block && IsMedia(block)) yield return block;
+    }
+
+    static bool IsMedia(JsonObject block) => StringValue(block["type"]) is "image" or "audio" &&
+        block["data"] is JsonValue value && value.TryGetValue<string>(out _);
+
+    static int CountMedia(JsonNode? node)
+    {
+        try { return MediaBlocks(node).Count(); }
+        catch (Exception) { return 0; } // malformed extension content is never media
+    }
+
     bool EvictMedia(List<string> all)
     {
+        try { return EvictMediaCore(all); }
+        catch (Exception) { return false; } // Unexpected journal content must not break appends.
+    }
+
+    bool EvictMediaCore(List<string> all)
+    {
+        MediaScanForTests?.Invoke();
         var size = Encoding.UTF8.GetPreamble().Length + all.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
         var changed = false;
         for (var i = 0; i < all.Count && size > maxBytes; i++)
         {
-            if (TryParse(all[i]) is not JsonObject update || update["content"] is not { } content) continue;
-            while (size > maxBytes && EvictFirstMedia(content))
+            try
             {
-                var next = update.ToJsonString(LineOptions);
-                size += Encoding.UTF8.GetByteCount(next) - Encoding.UTF8.GetByteCount(all[i]);
-                all[i] = next;
-                content = update["content"]!;
-                changed = true;
+                if (TryParse(all[i]) is not JsonObject update) continue;
+                while (size > maxBytes && MediaBlocks(update).FirstOrDefault() is { } media)
+                {
+                    EvictMediaBlock(media);
+                    var next = update.ToJsonString(LineOptions);
+                    size += Encoding.UTF8.GetByteCount(next) - Encoding.UTF8.GetByteCount(all[i]);
+                    all[i] = next;
+                    changed = true;
+                }
             }
+            catch (Exception) { /* An unexpected block remains untouched in the journal. */ }
         }
         return changed;
     }
 
-    static bool EvictFirstMedia(JsonNode node)
+    static void EvictMediaBlock(JsonObject obj)
     {
-        if (node is JsonArray array)
+        var kind = StringValue(obj["type"])!;
+        var data = StringValue(obj["data"])!;
+        var bytes = System.Buffers.Text.Base64.IsValid(data, out var decoded) ? decoded : (long)data.Length * 3 / 4;
+        var mime = StringValue(obj["mimeType"]) ?? "unknown";
+        var length = bytes switch
         {
-            foreach (var child in array.ToArray())
-                if (child is not null && EvictFirstMedia(child)) return true;
-            return false;
-        }
-        if (node is not JsonObject obj) return false;
-        var kind = (string?)obj["type"];
-        if (kind is "image" or "audio" && obj["data"] is JsonValue value && value.TryGetValue<string>(out var data))
-        {
-            var bytes = System.Buffers.Text.Base64.IsValid(data, out var decoded) ? decoded : (long)data.Length * 3 / 4;
-            var mime = (string?)obj["mimeType"] ?? "unknown";
-            var length = bytes switch
-            {
-                < 1000 => $"{bytes} B",
-                < 1_000_000 => $"{(bytes / 1000d).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} KB",
-                _ => $"{(bytes / 1_000_000d).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} MB",
-            };
-            var placeholder = new JsonObject { ["type"] = "text", ["text"] = $"[{kind} {mime}, {length}, removed from history to save space]" };
-            if (obj["annotations"] is { } annotations) placeholder["annotations"] = annotations.DeepClone();
-            if (obj["_meta"] is { } meta) placeholder["_meta"] = meta.DeepClone();
-            if (obj.Parent is JsonObject parent) parent[obj.GetPropertyName()] = placeholder;
-            else if (obj.Parent is JsonArray parentArray) parentArray[parentArray.IndexOf(obj)] = placeholder;
-            else return false;
-            return true;
-        }
-        // ACP tool-call content wraps a ContentBlock as {type: "content", content: ...}.
-        // Do not traverse arbitrary fields attached to text or other non-media objects.
-        return kind == "content" && obj["content"] is { } nested && EvictFirstMedia(nested);
+            < 1000 => $"{bytes} B",
+            < 1_000_000 => $"{(bytes / 1000d).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} KB",
+            _ => $"{(bytes / 1_000_000d).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} MB",
+        };
+        var placeholder = new JsonObject { ["type"] = "text", ["text"] = $"[{kind} {mime}, {length}, removed from history to save space]" };
+        if (obj["annotations"] is { } annotations) placeholder["annotations"] = annotations.DeepClone();
+        var meta = obj["_meta"] is JsonObject oldMeta ? oldMeta.DeepClone().AsObject() : new JsonObject();
+        meta["gorynych/mediaEvicted"] = true;
+        if (obj["uri"] is { } uri) meta["gorynych/originalUri"] = uri.DeepClone();
+        placeholder["_meta"] = meta;
+        if (obj.Parent is JsonObject parent) parent[obj.GetPropertyName()] = placeholder;
+        else if (obj.Parent is JsonArray parentArray) parentArray[parentArray.IndexOf(obj)] = placeholder;
+        else throw new InvalidOperationException("Media block has no content parent");
     }
 
     void Compact(List<string> all)
@@ -829,7 +891,9 @@ public sealed class SessionJournal
     }
 
     static bool IsTextChunk(JsonObject o) =>
-        ChunkKinds.Contains((string?)o["sessionUpdate"] ?? "") && (string?)o["content"]?["type"] == "text";
+        ChunkKinds.Contains(StringValue(o["sessionUpdate"]) ?? "") && o["content"] is JsonObject content &&
+        StringValue(content["type"]) == "text" &&
+        (content["_meta"] is not JsonObject meta || meta["gorynych/mediaEvicted"] is null);
 
     /// <summary>
     /// Merges <paramref name="next"/> into <paramref name="into"/> when both are text chunks of one
