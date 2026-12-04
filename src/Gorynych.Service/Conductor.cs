@@ -2144,7 +2144,10 @@ public sealed partial class Conductor : IAsyncDisposable
                     }
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
                         return await FormFallback.AskAsync(client, outgoing, ct);
-                    return await client.Rpc.SendRequestAsync(outgoing.Method, outgoing.Params?.DeepClone(), ct);
+                    var parameters = outgoing.Params?.DeepClone();
+                    if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && !client.TakesTerminalOutput && parameters?["toolCall"] is JsonObject call)
+                        SessionFeed.TerminalOutputFallback(call);
+                    return await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
                 }
                 catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
                 {

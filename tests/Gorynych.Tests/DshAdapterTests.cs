@@ -374,8 +374,9 @@ public sealed partial class DshAdapterTests
         dsh.OnPrompt = async s =>
         {
             await dsh.Update(s, """{"sessionUpdate":"tool_call","toolCallId":"a","title":"bash","rawInput":{"command":"ls","description":"List directory"},"content":[{"type":"content","content":{"type":"text","text":"initial"}}]}""");
-            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"partial"}}]}""");
-            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","content":[{"type":"content","content":{"type":"text","text":"output"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"a"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"ab"}}]}""");
+            await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}""");
             await dsh.Update(s, """{"sessionUpdate":"tool_call","toolCallId":"b","title":"pwsh","rawInput":{"command":"test","description":"Run tests"}}""");
             answer = await (await dsh.AskAsync(s, "b")).WaitAsync(Bound);
             await dsh.Update(s, """{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"failed","content":[{"type":"content","content":{"type":"text","text":"denied"}}]}""");
@@ -386,7 +387,10 @@ public sealed partial class DshAdapterTests
         JsonObject[] updates;
         lock (service.Updates) updates = [.. service.Updates];
         var a = updates.Where(u => (string?)u["toolCallId"] == "a").ToArray();
-        CollectionAssert.AreEqual(new[] { "initial", "partial", "output" }, a.Skip(1).Select(u => (string?)u["_meta"]!["terminal_output"]!["data"]).ToArray());
+        var appended = string.Concat(a.Select(u => (string?)u["_meta"]?["terminal_output"]?["data"]));
+        Assert.AreEqual("ab", appended, "a client appends terminal_output data");
+        Assert.AreEqual(1, a.Count(u => u["_meta"]?["terminal_output"] is not null));
+        Assert.IsNotNull(a.Last()["_meta"]?["terminal_exit"]);
         Assert.IsTrue(a.All(u => (string?)u["content"]![0]!["content"]!["text"] == "```sh\nls\n```"));
         Assert.IsTrue(a.All(u => (string?)u["content"]![1]!["terminalId"] == "a"));
         Assert.AreEqual("reject-once", (string?)answer?["outcome"]?["optionId"]);

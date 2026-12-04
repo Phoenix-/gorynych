@@ -293,7 +293,6 @@ internal sealed class DshProxy
     async Task UpdateAsync(JsonObject message)
     {
         var sessionId = Str(message["params"]?["sessionId"]);
-        JsonObject? initialOutput = null;
         if (message["params"]?["update"] is JsonObject update && sessionId is not null)
         {
             switch (Str(update["sessionUpdate"]))
@@ -309,7 +308,7 @@ internal sealed class DshProxy
                     lock (gate) tools[(sessionId, callId)] = tool;
                     if (name is "bash" or "pwsh" && update["content"] is JsonArray initial && initial.Count > 0)
                     {
-                        initialOutput = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = callId, ["content"] = initial.DeepClone() };
+                        var initialOutput = new JsonObject { ["content"] = initial.DeepClone() };
                         ShellResult(initialOutput, tool, false);
                     }
                     Describe(update, tool);
@@ -330,12 +329,6 @@ internal sealed class DshProxy
             }
         }
         await ToServiceAsync(message);
-        if (initialOutput is not null)
-        {
-            var follow = (JsonObject)message.DeepClone();
-            follow["params"]!["update"] = initialOutput;
-            await ToServiceAsync(follow);
-        }
     }
 
     /// <summary>
@@ -372,11 +365,12 @@ internal sealed class DshProxy
         var text = update["content"] is JsonArray content
             ? string.Join("\n", content.Select(x => (string?)x?["content"]?["text"]).Where(x => x is not null)) : null;
         if (text is null && !finished) return;
-        tool.Output = text ?? tool.Output;
+        tool.Output = text is { Length: > 8000 } ? text[..7999] + "…" : text ?? tool.Output;
         update["content"] = ShellContent(tool);
+        if (!finished) return;
         var meta = update["_meta"] as JsonObject ?? new JsonObject();
         if (tool.Output is not null) meta["terminal_output"] = new JsonObject { ["terminal_id"] = tool.ToolCallId, ["data"] = tool.Output };
-        if (finished) meta["terminal_exit"] = new JsonObject { ["terminal_id"] = tool.ToolCallId, ["exit_code"] = null, ["signal"] = null };
+        meta["terminal_exit"] = new JsonObject { ["terminal_id"] = tool.ToolCallId, ["exit_code"] = null, ["signal"] = null };
         if (meta.Parent is null) update["_meta"] = meta;
     }
 

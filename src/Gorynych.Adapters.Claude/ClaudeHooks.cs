@@ -153,7 +153,7 @@ public static class ClaudeHooks
     static JsonObject TerminalResult(string id, string? text, int? exitCode)
     {
         var meta = new JsonObject { ["terminal_exit"] = new JsonObject { ["terminal_id"] = id, ["exit_code"] = exitCode, ["signal"] = null } };
-        if (text is not null) meta["terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = text };
+        if (text is not null) meta["terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = Truncate(text, 4000) };
         return meta;
     }
 

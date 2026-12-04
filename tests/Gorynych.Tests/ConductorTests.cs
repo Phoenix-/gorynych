@@ -140,6 +140,29 @@ public sealed class ConductorTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Permission_TerminalContentMatchesRecipientCapability(bool terminalOutput)
+    {
+        var adapter = Echo(onPrompt: async (agent, p, ct) =>
+        {
+            await agent.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(AcpMethods.Client.SessionRequestPermission,
+                new RequestPermissionRequest { SessionId = p.SessionId,
+                    ToolCall = new ToolCallUpdate { ToolCallId = "t", Title = "Run", Content = [new Terminal { TerminalId = "t" }],
+                        Meta = new JsonObject { ["terminal_info"] = new JsonObject { ["terminal_id"] = "t" }, ["other"] = true } },
+                    Options = [new PermissionOption { OptionId = "yes", Name = "Allow", Kind = PermissionOptionKind.AllowOnce }] }, ct);
+        });
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, terminalOutput: terminalOutput);
+        var session = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("fake"));
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, Prompt(session.SessionId, "go"));
+        var call = client.Approvals.Single().ToolCall;
+        Assert.AreEqual(terminalOutput ? 1 : 0, call.Content!.Count);
+        Assert.AreEqual(terminalOutput, call.Meta?["terminal_info"] is not null);
+        Assert.AreEqual(true, (bool?)call.Meta?["other"]);
+    }
+
+    [TestMethod]
     public async Task Load_ReplaysTheJournal_InANewConnection()
     {
         var dir = TestDirs.New();

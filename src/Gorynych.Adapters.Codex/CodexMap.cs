@@ -96,13 +96,14 @@ static class CodexMap
     /// <summary>The end of a tool-like item, as an ACP tool call update; null for any other item.</summary>
     public static SessionUpdateToolCallUpdate? ToolCallDoneOf(ThreadItem item)
     {
+        if (item is CommandExecutionThreadItem command && command.Status.Value is not ("completed" or "failed" or "declined")) return null;
         if (ToolCallOf(item, done: true) is not { } call) return null;
         var update = new SessionUpdateToolCallUpdate { ToolCallId = call.ToolCallId, Status = call.Status, Content = call.Content };
         if (item is CommandExecutionThreadItem c)
         {
             update.RawOutput = new JsonObject { ["exitCode"] = c.ExitCode, ["output"] = c.AggregatedOutput };
             update.Meta = new JsonObject {
-                ["terminal_output"] = new JsonObject { ["terminal_id"] = c.Id, ["data"] = c.AggregatedOutput ?? "" },
+                ["terminal_output"] = new JsonObject { ["terminal_id"] = c.Id, ["data"] = Truncate(c.AggregatedOutput ?? "", 8000) },
                 ["terminal_exit"] = new JsonObject { ["terminal_id"] = c.Id, ["exit_code"] = c.ExitCode, ["signal"] = null } };
         }
         if (item is McpToolCallThreadItem { Result: { } r }) update.RawOutput = ToNode(r, CodexJsonContext.Default.McpToolCallResult);
