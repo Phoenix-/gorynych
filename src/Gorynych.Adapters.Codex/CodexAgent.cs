@@ -1402,19 +1402,8 @@ sealed partial class CodexAgent : IAsyncDisposable
     {
         if (item is UserMessageThreadItem user)
         {
-            foreach (var input in user.Content)
-            {
-                ContentBlock content = input switch
-                {
-                    TextUserInput text => new TextContent { Text = text.Text },
-                    MentionUserInput mention => new TextContent { Text = $"@{mention.Path}" },
-                    SkillUserInput skill => new TextContent { Text = $"${skill.Name}" },
-                    ImageUserInput image when ReplayImage(image.Url) is { } restored => restored,
-                    ImageUserInput or LocalImageUserInput => new TextContent { Text = "[Image attached; image data unavailable in Codex history]" },
-                    _ => new TextContent { Text = $"[{input.Tag}]" },
-                };
+            foreach (var content in UserContent(user))
                 yield return new SessionUpdateUserMessageChunk { Content = content, MessageId = user.ClientId ?? user.Id };
-            }
             yield break;
         }
         SessionUpdate? update = item switch
@@ -1427,14 +1416,30 @@ sealed partial class CodexAgent : IAsyncDisposable
         if (update is not null) yield return update;
     }
 
+    static IEnumerable<ContentBlock> UserContent(UserMessageThreadItem user)
+    {
+        foreach (var input in user.Content)
+            yield return input switch
+            {
+                TextUserInput text => new TextContent { Text = text.Text },
+                MentionUserInput mention => new TextContent { Text = $"@{mention.Path}" },
+                SkillUserInput skill => new TextContent { Text = $"${skill.Name}" },
+                ImageUserInput image when ReplayImage(image.Url) is { } restored => restored,
+                ImageUserInput or LocalImageUserInput => new TextContent { Text = "[Image attached; image data unavailable in Codex history]" },
+                _ => new TextContent { Text = $"[{input.Tag}]" },
+            };
+    }
+
     static ImageContent? ReplayImage(string? url)
     {
         if (url is null || !url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return null;
         var comma = url.IndexOf(',');
-        if (comma < 0 || !url[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase)) return null;
-        var image = new ImageContent { MimeType = url[5..(comma - 7)], Data = url[(comma + 1)..] };
-        try { _ = ImageUrl(image); return image; }
+        if (comma < 0 || !url.AsSpan(0, comma).EndsWith(";base64", StringComparison.OrdinalIgnoreCase)) return null;
+        var mime = url[5..(comma - 7)];
+        var data = url.AsSpan(comma + 1);
+        try { ValidateImage(mime, data); }
         catch (JsonRpcException) { return null; }
+        return new ImageContent { MimeType = mime, Data = data.ToString() };
     }
 
     async Task<JsonNode?> ListAsync(ListSessionsRequest p, CancellationToken ct)
@@ -1769,15 +1774,22 @@ sealed partial class CodexAgent : IAsyncDisposable
         _ => null,
     };
 
-    static string ImageUrl(ImageContent image)
+    const int MaxImageBytes = 20 * 1024 * 1024;
+
+    static string ValidateImage(string? mimeType, ReadOnlySpan<char> data)
     {
-        if (!System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(image.MimeType, out var type) ||
+        if (!System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(mimeType, out var type) ||
             type.MediaType is not { } mime || !mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) || type.Parameters.Count != 0)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Image mimeType must be an image media type.");
-        try { _ = Convert.FromBase64String(image.Data); }
-        catch (FormatException) { throw new JsonRpcException(JsonRpcException.InvalidParams, "Image data must be base64."); }
-        return $"data:{mime};base64,{image.Data}";
+        if (data.IsEmpty) throw new JsonRpcException(JsonRpcException.InvalidParams, "Image data is required; image URIs are not fetched.");
+        if (!System.Buffers.Text.Base64.IsValid(data, out var decodedLength) || decodedLength == 0)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Image data must be non-empty base64.");
+        if (decodedLength > MaxImageBytes)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Image data exceeds the 20 MiB per-image limit.");
+        return mime;
     }
+
+    internal static string ImageUrl(ImageContent image) => $"data:{ValidateImage(image.MimeType, image.Data)};base64,{image.Data}";
 
     static StopReason StopOf(Turn turn) => turn.Status.Value switch
     {

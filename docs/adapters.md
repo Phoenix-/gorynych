@@ -792,8 +792,9 @@ over app-server's JSON-RPC. The design and the probes behind it are in
   `/usage` (apart from surrounding whitespace) goes to Codex as usual.
 
 - **Images.** Prompt and steering image blocks become app-server `image` inputs with a
-  `data:<mime>;base64,<data>` URL, in the same order as text. No temporary file is needed;
-  the ACP image URI is not used. Codex history with a data URL replays the image; history
+  `data:<mime>;base64,<data>` URL, in the same order as text. Image data is required and
+  limited to 20 MiB decoded per image. No temporary file is needed; the ACP image URI is
+  not fetched. Codex history with a data URL replays the image; history
   containing a local path, remote URL or file ID replays a text placeholder when image data
   is unavailable. A direct Codex 0.173.0 app-server image turn was checked live; the route through the
   service has unit coverage but has not been live checked.

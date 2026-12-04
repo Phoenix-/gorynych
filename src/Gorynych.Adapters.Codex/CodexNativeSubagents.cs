@@ -167,7 +167,7 @@ sealed partial class CodexAgent
         RawUpdate("session_message", new JsonObject
         {
             ["messageId"] = message.Id, ["recipientSessionId"] = child,
-            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = UserText(message) }),
+            ["content"] = new JsonArray(UserContent(message).Select(block => AcpJson.ToNode<ContentBlock>(block)).ToArray()),
         }));
 
     async Task NativeCollaborationAsync(string parent, CollabAgentToolCallThreadItem call, CancellationToken ct)
