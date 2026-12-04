@@ -823,27 +823,26 @@ public sealed partial class SessionJournal
 
     static IEnumerable<JsonObject> MediaBlocks(JsonNode? node) => ContentBlocks(node).Where(IsMedia);
 
-    // Normalize only actual ACP content blocks, retaining all other patch fields. Earlier
-    // placeholders lack the exact byte count; legacy comparison is used only against those.
-    internal static bool HasEvictedMedia(JsonObject update) => ContentBlocks(update).Any(block =>
+    static bool IsEvictedMedia(JsonObject block) =>
         block["_meta"] is JsonObject meta && meta["gorynych/mediaEvicted"] is JsonValue flag &&
-        flag.TryGetValue<bool>(out var evicted) && evicted);
+        flag.TryGetValue<bool>(out var evicted) && evicted;
 
-    internal static bool NormalizeMediaForDedup(JsonObject update, bool legacy)
+    internal static bool HasEvictedMedia(JsonObject update) => ContentBlocks(update).Any(IsEvictedMedia);
+
+    // Normalize the replay only at positions where the stored block was evicted. The other
+    // blocks must still compare in full, even when they have the same size as a replacement.
+    internal static void NormalizeMediaForDedup(JsonObject stored, JsonObject replay)
     {
-        var hasLegacy = false;
-        foreach (var block in ContentBlocks(update).ToArray())
-        {
-            if (IsMedia(block)) EvictMediaBlock(block);
-            else if (block["_meta"] is JsonObject meta && meta["gorynych/mediaEvicted"] is JsonValue flag &&
-                     flag.TryGetValue<bool>(out var evicted) && evicted && meta["gorynych/mediaBytes"] is null)
-                hasLegacy = true;
-        }
-        if (legacy)
-            foreach (var block in ContentBlocks(update))
-                if (block["_meta"] is JsonObject meta && meta["gorynych/mediaEvicted"] is JsonValue flag &&
-                    flag.TryGetValue<bool>(out var evicted) && evicted) meta.Remove("gorynych/mediaBytes");
-        return hasLegacy;
+        var saved = ContentBlocks(stored).ToArray();
+        var incoming = ContentBlocks(replay).ToArray();
+        if (saved.Length != incoming.Length) return;
+        for (var i = 0; i < saved.Length; i++)
+            if (IsEvictedMedia(saved[i]) && IsMedia(incoming[i])) EvictMediaBlock(incoming[i]);
+        incoming = ContentBlocks(replay).ToArray();
+        for (var i = 0; i < saved.Length; i++)
+            if (IsEvictedMedia(saved[i]) && saved[i]["_meta"]?["gorynych/mediaBytes"] is null &&
+                IsEvictedMedia(incoming[i]) && incoming[i]["_meta"] is JsonObject meta)
+                meta.Remove("gorynych/mediaBytes");
     }
 
     static bool IsMedia(JsonObject block) => StringValue(block["type"]) is "image" or "audio" &&

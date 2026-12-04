@@ -246,6 +246,30 @@ public sealed class SubagentRoutingTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public void ChildMessageKeepsFullComparisonForMediaNotEvicted(bool legacyPlaceholder)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, maxBytes: 1500);
+        JsonObject Image(byte fill) => new() { ["type"] = "image", ["mimeType"] = "image/png", ["uri"] = "file:///image.png",
+            ["data"] = Convert.ToBase64String(Enumerable.Repeat(fill, 768).ToArray()) };
+        var replay = new JsonObject { ["sessionUpdate"] = "session_message", ["messageId"] = "mixed",
+            ["content"] = new JsonArray(Image(0), Image(1)) };
+        SubagentRouting.SetSession(replay, Child);
+        journal.Append((JsonObject)replay.DeepClone());
+        var stored = journal.ReadAll().Single().AsObject();
+        Assert.AreEqual("text", (string?)stored["content"]?[0]?["type"]);
+        Assert.AreEqual("image", (string?)stored["content"]?[1]?["type"]);
+        if (legacyPlaceholder) stored["content"]![0]!["_meta"]!.AsObject().Remove("gorynych/mediaBytes");
+        Assert.AreEqual(0, SubagentRouting.NewHistory(Root, [stored], [replay]).Count, "unchanged replay is a duplicate");
+        var changed = (JsonObject)replay.DeepClone();
+        changed["content"]![1]!["data"] = Convert.ToBase64String(Enumerable.Repeat((byte)2, 768).ToArray());
+        Assert.AreEqual(1, SubagentRouting.NewHistory(Root, [stored], [changed]).Count,
+            "a changed, still-inline image must be kept even if its MIME, URI and size match");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task CatchUpTwiceDoesNotResendEvictedChildImage(bool legacyPlaceholder)
     {
         var adapter = new ScriptedAdapter("codex", AgentRequestAsync);

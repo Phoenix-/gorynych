@@ -65,9 +65,8 @@ internal sealed class SubagentRouting
     {
         var existing = journal.OfType<JsonObject>().Where(IsPreview).ToList();
         var known = existing.Select(update => Key(root, update)).ToHashSet();
-        var evicted = existing.Where(SessionJournal.HasEvictedMedia).ToList();
-        var normalized = evicted.Select(update => Key(root, update, normalize: true)).ToHashSet();
-        var legacy = evicted.Where(HasLegacyMedia).Select(update => Key(root, update, normalize: true, legacy: true)).ToHashSet();
+        var evicted = existing.Where(SessionJournal.HasEvictedMedia)
+            .GroupBy(update => EvictedKey(root, update)).ToDictionary(group => group.Key, group => group.ToList());
         var streamed = existing.Where(update => MessageKey(update).Id is not null && TextOf(update) is not null)
             .GroupBy(MessageKey).ToDictionary(group => group.Key, group => string.Concat(group.Select(TextOf)));
         var result = new List<JsonObject>();
@@ -80,8 +79,7 @@ internal sealed class SubagentRouting
                 tail["content"]!["text"] = text[live.Length..];
                 if (known.Add(Key(root, tail))) result.Add(tail);
             }
-            else if ((normalized.Count == 0 || !normalized.Contains(Key(root, update, normalize: true))) &&
-                (legacy.Count == 0 || !legacy.Contains(Key(root, update, normalize: true, legacy: true))) && known.Add(Key(root, update))) result.Add(update);
+            else if (!MatchesEvicted(root, update, evicted) && known.Add(Key(root, update))) result.Add(update);
         }
         return result;
     }
@@ -93,12 +91,25 @@ internal sealed class SubagentRouting
         && update["content"] is JsonObject content && ReadString(content["type"]) == "text"
         && (content["_meta"] is not JsonObject meta || meta["gorynych/mediaEvicted"] is null) ? ReadString(content["text"]) : null;
 
-    static bool HasLegacyMedia(JsonObject update) => SessionJournal.NormalizeMediaForDedup((JsonObject)update.DeepClone(), legacy: false);
+    static (string Session, string? Kind, string? Id) EvictedKey(string root, JsonObject update) =>
+        (SessionOf(update) ?? root, ReadString(update["sessionUpdate"]), ReadString(update["messageId"]));
 
-    static (string Session, string Update) Key(string root, JsonObject update, bool normalize = false, bool legacy = false)
+    static bool MatchesEvicted(string root, JsonObject update,
+        Dictionary<(string Session, string? Kind, string? Id), List<JsonObject>> evicted)
+    {
+        if (!evicted.TryGetValue(EvictedKey(root, update), out var candidates)) return false;
+        foreach (var stored in candidates)
+        {
+            var copy = (JsonObject)update.DeepClone();
+            SessionJournal.NormalizeMediaForDedup(stored, copy);
+            if (Key(root, stored) == Key(root, copy)) return true;
+        }
+        return false;
+    }
+
+    static (string Session, string Update) Key(string root, JsonObject update)
     {
         var copy = (JsonObject)update.DeepClone();
-        if (normalize) SessionJournal.NormalizeMediaForDedup(copy, legacy);
         if (copy["_meta"] is JsonObject meta)
         {
             meta.Remove(MetaSession);
