@@ -30,7 +30,7 @@ internal static class UpdateCommand
         public bool Hosts => (bool?)Status["hosts"] == true;
     }
 
-    internal sealed record ActivationResult(bool Ok, string? Error, ServiceInfo? Service);
+    internal sealed record ActivationResult(bool Ok, string? Error, ServiceInfo? Service, bool Deferred = false);
 
     /// <summary>Test seams: a fake status, activation or service start, so rollback can be tested without a live install.</summary>
     internal sealed record Hooks(
@@ -290,18 +290,20 @@ internal static class UpdateCommand
             // 3. Activate only after the files are in place.
             if (plan.Running is not null)
             {
-                ServiceInfo? service;
+                ActivationResult result;
                 if (hooks is not null)
                 {
-                    var result = await hooks.Activate(plan, ct);
-                    if (!result.Ok) throw new PackageException($"activation failed: {result.Error ?? "the new service did not answer"}");
-                    service = result.Service;
+                    result = await hooks.Activate(plan, ct);
                 }
                 else
                 {
-                    service = await ActivateAsync(plan, pipe, dataDirectory, ct);
+                    result = await ActivateAsync(plan, pipe, dataDirectory, ct);
                 }
-                if (service is null || service.Build is null)
+                if (!result.Ok) throw new PackageException($"activation failed: {result.Error ?? "the new service did not answer"}");
+                var service = result.Service;
+                if (result.Deferred)
+                    Console.Error.WriteLine("gorynych update: files updated, but service readiness and build were not verified. Run the logon task or let a client start the service.");
+                else if (service is null || service.Build is null)
                     throw new PackageException("the restarted service did not report its running build; readiness cannot be verified");
                 if (service is not null)
                 {
@@ -349,8 +351,8 @@ internal static class UpdateCommand
                         if (current is null)
                         {
                             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
-                            if (!await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
-                                    ServiceOptions.Read(dataDirectory)))
+                            if (await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
+                                    ServiceOptions.Read(dataDirectory)) != ManagementCommand.StartResult.Ready)
                                 throw new PackageException("the previous service did not open its pipe after rollback");
                         }
                         var restored = await WaitForStatusAsync(pipe, TimeSpan.FromSeconds(15), CancellationToken.None);
@@ -409,7 +411,7 @@ internal static class UpdateCommand
         return ok;
     }
 
-    static async Task<ServiceInfo?> ActivateAsync(UpdatePlan plan, string pipe, string dataDirectory, CancellationToken ct)
+    static async Task<ActivationResult> ActivateAsync(UpdatePlan plan, string pipe, string dataDirectory, CancellationToken ct)
     {
         Console.Error.WriteLine("gorynych update: asking the running service to restart; its hosts keep the running turns");
         var code = await AcpBridge.RestartAsync(pipe, wait: true, timeout: Conductor.DefaultRestartTimeout, force: false);
@@ -420,14 +422,24 @@ internal static class UpdateCommand
         {
             // No bridge came back: start the new executable ourselves.
             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
-            Console.Error.WriteLine($"gorynych update: no bridge started the service; starting {exe}");
-            if (!await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
-                    ServiceOptions.Read(dataDirectory)))
-                throw new PackageException("the new service did not open its pipe within 30 s");
+            Console.Error.WriteLine("gorynych update: no bridge started the service; trying to start it");
+            var launch = await StartAfterRestartAsync(() => ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe,
+                TimeSpan.FromSeconds(30), ServiceOptions.Read(dataDirectory)));
+            if (launch.Deferred) return launch;
             service = await WaitForStatusAsync(pipe, TimeSpan.FromSeconds(15), ct)
                 ?? throw new PackageException("the new service did not answer on its pipe");
         }
-        return service;
+        return new ActivationResult(true, null, service);
+    }
+
+    internal static async Task<ActivationResult> StartAfterRestartAsync(Func<Task<ManagementCommand.StartResult>> start)
+    {
+        return await start() switch
+        {
+            ManagementCommand.StartResult.Refused => new ActivationResult(true, null, null, Deferred: true),
+            ManagementCommand.StartResult.Ready => new ActivationResult(true, null, null),
+            _ => throw new PackageException("the new service did not open its pipe within 30 s"),
+        };
     }
 
     internal static async Task<ServiceInfo?> QueryStatusAsync(string pipe, CancellationToken ct)

@@ -211,9 +211,10 @@ internal static class ManagementCommand
                 return 0;
             }
             Console.WriteLine($"gorynych start: no service is running on pipe {pipe}; starting it.");
-            if (!await StartServiceAsync(pipe, directory, extraArguments: ServiceOptions.Read(directory)))
+            var launch = await StartServiceAsync(pipe, directory, extraArguments: ServiceOptions.Read(directory));
+            if (launch != StartResult.Ready)
             {
-                Console.Error.WriteLine("gorynych start: the service did not open its pipe within 20 s. Check the service log; the stopped-all marker was left in place.");
+                Console.Error.WriteLine("gorynych start: the service was not started; the stopped-all marker was left in place.");
                 return 1;
             }
             stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(5));
@@ -324,20 +325,44 @@ internal static class ManagementCommand
         catch (TimeoutException) { return false; }
     }
 
-    /// <summary>Starts a service executable detached, with the pipe and data folder, and waits for its pipe.</summary>
-    internal static async Task<bool> StartServiceAsync(string pipe, string dataDirectory, string? executable = null, TimeSpan? wait = null,
-        IReadOnlyList<string>? extraArguments = null)
+    internal enum StartResult { Ready, Refused, Failed }
+
+    /// <summary>Starts according to the common launch policy and waits for the pipe.</summary>
+    internal static async Task<StartResult> StartServiceAsync(string pipe, string dataDirectory, string? executable = null, TimeSpan? wait = null,
+        IReadOnlyList<string>? extraArguments = null, Func<string, string, IReadOnlyList<string>, ServiceLaunch.Way>? launch = null,
+        Func<Task<bool>>? ready = null)
     {
         var exe = executable ?? Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exe)) return false;
+        if (string.IsNullOrEmpty(exe)) return StartResult.Failed;
         List<string> args = ["--pipe", pipe, "--data", dataDirectory];
         if (extraArguments is not null) args.AddRange(extraArguments);
-        Console.Error.WriteLine($"gorynych start: starting {exe} {string.Join(' ', args.Select(DetachedProcess.Quote))}");
-        if (!DetachedProcess.Start(exe, args))
-            Console.Error.WriteLine("gorynych start: the process cannot break away from its job; it stays in it");
-        var stream = await ServicePipe.ConnectAsync(pipe, wait ?? TimeSpan.FromSeconds(20));
-        if (stream is null) return false;
+        ServiceLaunch.Way way;
+        try
+        {
+            way = launch is not null ? launch(pipe, exe, args) : ServiceLaunch.Start(pipe, exe, args, true,
+                message => Console.Error.WriteLine($"gorynych start: {message}"),
+                message => Console.Error.WriteLine($"gorynych start: {message}"),
+                () => { if (DataFolder.Refusal(dataDirectory) is { } refusal) throw new InvalidOperationException(refusal); });
+        }
+        catch (ServiceLaunch.RefusedException e)
+        {
+            Console.Error.WriteLine($"gorynych start: {e.Message}; alternatively, let a client start it in the user's session");
+            return StartResult.Refused;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            Console.Error.WriteLine($"gorynych start: {e.Message}");
+            return StartResult.Failed;
+        }
+        if (ready is not null) return await ready() ? StartResult.Ready : StartResult.Failed;
+        var timeout = wait ?? TimeSpan.FromSeconds(20);
+        var stream = await ServicePipe.ConnectAsync(pipe, timeout);
+        if (stream is null)
+        {
+            Console.Error.WriteLine($"gorynych start: {(way == ServiceLaunch.Way.RunTask ? ServiceLaunch.TaskTimeout(pipe, (int)timeout.TotalSeconds) : $"the service did not open its pipe within {timeout.TotalSeconds:0} seconds")}");
+            return StartResult.Failed;
+        }
         await stream.DisposeAsync();
-        return true;
+        return StartResult.Ready;
     }
 }
