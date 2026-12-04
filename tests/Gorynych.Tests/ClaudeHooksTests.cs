@@ -43,6 +43,29 @@ public sealed class ClaudeHooksTests
         }
     }
     [TestMethod]
+    [DataRow("Bash", false)]
+    [DataRow("PowerShell", false)]
+    [DataRow("Bash", true)]
+    [DataRow("PowerShell", true)]
+    public void DeniedShell_NativeResultAloneFinishesTerminal(string tool, bool headless)
+    {
+        var input = new JsonObject { ["command"] = "echo hi" };
+        var denied = ClaudeHooks.ToolCallStatusUpdate("call", ToolCallStatus.Failed, "Denied in Gorynych.", tool, input);
+        var result = headless
+            ? StreamJson.ToolResultUpdate(new StreamJson.ToolResultDetail("call", tool, true, null, "denied"), "echo hi")
+            : ClaudeHooks.ToolCallFinished(new JsonObject { ["tool_use_id"] = "call", ["tool_name"] = tool,
+                ["tool_input"] = input.DeepClone(), ["error"] = "denied" }, true);
+        Assert.AreEqual(ToolCallStatus.Failed, denied.Status);
+        Assert.IsNull(denied.Content, "the synthetic status must preserve the existing content");
+        var updates = new[] { denied, result };
+        Assert.AreEqual(1, updates.Count(u => u.Meta?["terminal_output"] is not null));
+        Assert.AreEqual(1, updates.Count(u => u.Meta?["terminal_exit"] is not null));
+        Assert.AreEqual("call", (string?)result.Meta?["terminal_output"]?["terminal_id"]);
+        Assert.AreEqual("denied", (string?)result.Meta?["terminal_output"]?["data"]);
+        Assert.AreEqual("call", (string?)result.Meta?["terminal_exit"]?["terminal_id"]);
+    }
+
+    [TestMethod]
     [OSCondition(OperatingSystems.Windows, IgnoreMessage = "the recorded hooks carry Windows paths")]
     public void PreToolUse_BecomesAPendingToolCall()
     {

@@ -131,9 +131,9 @@ public static class ClaudeHooks
         var update = new SessionUpdateToolCallUpdate { ToolCallId = toolCallId, Status = status };
         if (tool is "Bash" or "PowerShell")
         {
-            update.Content = CommandBlockContent(tool, input) ?? [];
-            update.Content.Add(new Terminal { TerminalId = toolCallId });
-            update.Meta = TerminalResult(toolCallId, text, null);
+            // The native denied-tool result follows and owns the terminal output and exit.
+            // A status-only update preserves the existing command and terminal content.
+            return update;
         }
         else if (text is not null)
         {
