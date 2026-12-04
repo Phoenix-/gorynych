@@ -236,7 +236,13 @@ sealed class Generator(JsonObject bundle, string version)
         if (s["allOf"] is JsonArray all)
             foreach (var a in all)
                 if (Str(a?["$ref"]) is { } r) CollectProps(defs[RefName(r)], into, exclude);
-        _ = includeUnion;
+        // ImageUserInput uses an untagged anyOf for url versus fileId inside the tagged
+        // image variant. Both fields are optional in C#; Codex validates the chosen variant.
+        if (includeUnion && Str(s["title"]) == "ImageUserInput" && s["anyOf"] is JsonArray imageSources)
+            foreach (var source in imageSources.OfType<JsonObject>())
+                if (source["properties"] is JsonObject alternatives)
+                    foreach (var (name, schema) in alternatives)
+                        if (into.All(p => p.JsonName != name)) into.Add(new Prop(name, schema as JsonObject ?? new JsonObject(), false));
     }
 
     // ---------------------------------------------------------------- type mapping

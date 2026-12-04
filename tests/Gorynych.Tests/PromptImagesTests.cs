@@ -62,6 +62,7 @@ public sealed class PromptImagesTests
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
         { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
         var prompt = new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(
+            new JsonObject { ["type"] = "text", ["text"] = "before" },
             new JsonObject { ["type"] = "image", ["data"] = "AA==", ["mimeType"] = "image/png" }) };
         if (images)
         {
@@ -75,8 +76,35 @@ public sealed class PromptImagesTests
             Assert.AreEqual(JsonRpcException.InvalidParams, e.Code);
             StringAssert.Contains(e.Message, "image");
             Assert.AreEqual(0, adapter.Methods.Count(m => m == AcpMethods.Agent.SessionPrompt));
+            Assert.AreEqual(0, conductor.Feed("s1").Journal.ReadAll().Count,
+                "a capability refusal must not journal the prompt or its end marker");
         }
     }
+    [TestMethod]
+    [DataRow("image", false)]
+    [DataRow("audio", false)]
+    [DataRow("image", true)]
+    [DataRow("audio", true)]
+    public async Task OversizedMediaIsRefusedBeforeForwardOrJournal(string kind, bool steer)
+    {
+        var adapter = Adapter(true);
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "fake");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
+        { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        var before = conductor.Feed("s1").Journal.ReadAll().Select(x => x.ToJsonString()).ToArray();
+        var request = new JsonObject { ["sessionId"] = "s1", ["prompt"] = new JsonArray(
+            new JsonObject { ["type"] = "text", ["text"] = "not journaled" },
+            new JsonObject { ["type"] = kind, ["mimeType"] = kind == "image" ? "image/png" : "audio/wav",
+                ["data"] = new string('A', 27_962_028) }) };
+        var method = steer ? GorynychProtocol.MethodSteering : AcpMethods.Agent.SessionPrompt;
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(method, request));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        StringAssert.Contains(error.Message, "20 MiB");
+        Assert.AreEqual(0, adapter.Methods.Count(m => m == method));
+        CollectionAssert.AreEqual(before, conductor.Feed("s1").Journal.ReadAll().Select(x => x.ToJsonString()).ToArray());
+    }
+
     [TestMethod]
     public async Task MissingExecutableDoesNotBlockInitialize()
     {

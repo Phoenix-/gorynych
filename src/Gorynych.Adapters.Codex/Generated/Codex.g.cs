@@ -1816,6 +1816,10 @@ public sealed partial class ImageUserInput : UserInput
     public ImageUserInput() : base("image") { }
     [JsonPropertyName("detail")]
     public ImageDetail? Detail { get; set; }
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
+    [JsonPropertyName("fileId")]
+    public string? FileId { get; set; }
 }
 
 public sealed partial class LocalImageUserInput : UserInput

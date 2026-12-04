@@ -98,7 +98,7 @@ public sealed class CodexAdapter(CodexAdapterOptions options) : IAgentAdapter
 {
     public string Name => "codex";
     public string DisplayName => "Codex";
-    public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = false, Audio = false, EmbeddedContext = false };
+    public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = true, Audio = false, EmbeddedContext = false };
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct)
     {

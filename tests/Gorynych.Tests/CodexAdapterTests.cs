@@ -536,6 +536,106 @@ public sealed class CodexAdapterTests
     }
 
     [TestMethod]
+    public async Task ImagesInPromptAndSteeringUseDataUrlsInBlockOrder()
+    {
+        var fake = new FakeAppServer();
+        var adapter = new CodexAdapter(Options(fake));
+        Assert.IsTrue(adapter.PromptCapabilities.Image);
+        var (agent, acp) = await DirectAsync(fake);
+        await using var _ = agent;
+        await using var __ = acp;
+        var init = await acp.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, new InitializeRequest { ProtocolVersion = 1 });
+        Assert.IsTrue(init.AgentCapabilities?.PromptCapabilities?.Image);
+        var id = await NewDirectAsync(acp);
+        JsonArray Blocks() => new(new JsonObject { ["type"] = "text", ["text"] = "wait" },
+            new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEiJN9aiGUQ0MQ0kDAJD5/wGaM2eTAAAAAElFTkSuQmCC", ["uri"] = "file:///not-used" },
+            new JsonObject { ["type"] = "text", ["text"] = "after" });
+        var turn = acp.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = id, ["prompt"] = Blocks() });
+        await Until(() => fake.LastTurnId is not null, "turn started");
+        void Check(JsonArray inputs)
+        {
+            Assert.AreEqual("wait", (string?)inputs[0]?["text"]);
+            Assert.AreEqual("image", (string?)inputs[1]?["type"]);
+            Assert.AreEqual("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEiJN9aiGUQ0MQ0kDAJD5/wGaM2eTAAAAAElFTkSuQmCC", (string?)inputs[1]?["url"]);
+            Assert.AreEqual("after", (string?)inputs[2]?["text"]);
+        }
+        Check(fake.Last("turn/start")["input"]!.AsArray());
+        var result = await acp.SendRequestAsync(GorynychProtocol.MethodSteering, new JsonObject { ["sessionId"] = id, ["prompt"] = Blocks() });
+        Assert.AreEqual(AcpSteering.Injected, (string?)result?["outcome"]);
+        Check(fake.Last("turn/steer")["input"]!.AsArray());
+        await acp.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = id });
+        await turn.WaitAsync(Wait);
+    }
+
+    [TestMethod]
+    public async Task InvalidImageIsRefusedBeforeTurnStart()
+    {
+        var fake = new FakeAppServer();
+        var (agent, acp) = await DirectAsync(fake);
+        await using var _ = agent;
+        await using var __ = acp;
+        var id = await NewDirectAsync(acp);
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => acp.SendRequestAsync(AcpMethods.Agent.SessionPrompt,
+            new JsonObject { ["sessionId"] = id, ["prompt"] = new JsonArray(new JsonObject {
+                ["type"] = "image", ["mimeType"] = "image/png", ["data"] = "not base64" }) }));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        Assert.AreEqual(0, fake.All("turn/start").Length);
+    }
+
+    [TestMethod]
+    public async Task ImageWithoutDataIsRefusedEvenWhenItHasAUri()
+    {
+        var fake = new FakeAppServer();
+        var (agent, acp) = await DirectAsync(fake);
+        await using var _ = agent;
+        await using var __ = acp;
+        var id = await NewDirectAsync(acp);
+        foreach (var image in new[] {
+            new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["uri"] = "https://example.test/image.png" },
+            new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = "", ["uri"] = "file:///image.png" } })
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => acp.SendRequestAsync(AcpMethods.Agent.SessionPrompt,
+                new JsonObject { ["sessionId"] = id, ["prompt"] = new JsonArray(image) }));
+            Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+            StringAssert.Contains(error.Message, "data");
+        }
+        Assert.AreEqual(0, fake.All("turn/start").Length);
+    }
+
+    [TestMethod]
+    public void ImageOverTwentyMiBIsRefused()
+    {
+        // 20 MiB + 1 byte, expressed directly as valid base64 without a decoded allocation.
+        var data = new string('A', 27_962_028);
+        var error = Assert.ThrowsExactly<JsonRpcException>(() => CodexAgent.ImageUrl(new ImageContent { MimeType = "image/png", Data = data }));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        StringAssert.Contains(error.Message, "20 MiB");
+    }
+
+    [TestMethod]
+    public async Task Load_ReplaysImageDataAndMarksUnavailableImages()
+    {
+        var fake = new FakeAppServer();
+        var thread = fake.Existing("images", Cwd);
+        thread.Items.Clear();
+        thread.Items.Add(("turn-image", new JsonObject { ["type"] = "userMessage", ["id"] = "message-image", ["content"] = new JsonArray(
+            new JsonObject { ["type"] = "text", ["text"] = "before" },
+            new JsonObject { ["type"] = "image", ["url"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEiJN9aiGUQ0MQ0kDAJD5/wGaM2eTAAAAAElFTkSuQmCC" },
+            new JsonObject { ["type"] = "localImage", ["path"] = "missing.png" },
+            new JsonObject { ["type"] = "text", ["text"] = "after" }) }));
+        await using var conductor = Conductor(fake);
+        await using var client = await ZedAsync(conductor);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = thread.Id, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
+        var blocks = Of(client, "user_message_chunk").Select(x => x["content"]!).ToArray();
+        Assert.AreEqual(4, blocks.Length);
+        Assert.AreEqual("before", (string?)blocks[0]["text"]);
+        Assert.AreEqual("image", (string?)blocks[1]["type"]);
+        Assert.AreEqual("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEiJN9aiGUQ0MQ0kDAJD5/wGaM2eTAAAAAElFTkSuQmCC", (string?)blocks[1]["data"]);
+        StringAssert.Contains((string)blocks[2]["text"]!, "image data unavailable");
+        Assert.AreEqual("after", (string?)blocks[3]["text"]);
+    }
+
+    [TestMethod]
     public async Task Steering_Advertised_AndTurnSteerCarriesTheTurnAndMessageIdentity()
     {
         var fake = new FakeAppServer();

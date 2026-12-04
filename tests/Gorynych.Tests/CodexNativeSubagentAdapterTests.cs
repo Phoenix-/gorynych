@@ -21,7 +21,11 @@ public sealed class CodexNativeSubagentAdapterTests
         var root = fake.Existing("parent", cwd);
         root.Items.Insert(1, ("turn-0", new JsonObject { ["type"] = "subAgentActivity", ["id"] = "spawn",
             ["kind"] = "started", ["agentThreadId"] = "child", ["agentPath"] = "/root/child" }));
-        fake.Existing("child", cwd);
+        var child = fake.Existing("child", cwd);
+        var user = child.Items.Select(x => x.Item).Single(x => (string?)x["type"] == "userMessage");
+        user["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "before" },
+            new JsonObject { ["type"] = "image", ["url"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEiJN9aiGUQ0MQ0kDAJD5/wGaM2eTAAAAAElFTkSuQmCC" },
+            new JsonObject { ["type"] = "text", ["text"] = "after" });
         await using var agent = await new CodexAdapter(new CodexAdapterOptions
         {
             Launch = fake.StartAsync, FindHolders = _ => new Dictionary<string, string>(),
@@ -59,6 +63,12 @@ public sealed class CodexNativeSubagentAdapterTests
         {
             Assert.IsTrue(announce >= 0 && incoming > announce && text > incoming);
             Assert.IsNull(snapshot[incoming]["update"]?["senderSessionId"]);
+            var content = snapshot[incoming]["update"]!["content"]!.AsArray();
+            Assert.AreEqual(3, content.Count);
+            Assert.AreEqual("before", (string?)content[0]?["text"]);
+            Assert.AreEqual("image", (string?)content[1]?["type"]);
+            Assert.AreEqual("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEiJN9aiGUQ0MQ0kDAJD5/wGaM2eTAAAAAElFTkSuQmCC", (string?)content[1]?["data"]);
+            Assert.AreEqual("after", (string?)content[2]?["text"]);
         }
         else
         {
