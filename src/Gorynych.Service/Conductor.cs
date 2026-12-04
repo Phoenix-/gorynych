@@ -3039,6 +3039,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (Draining) throw Restarting();
         var prompt = request.ParamsAs<PromptRequest>();
+        ValidatePromptMediaSize(prompt.Prompt);
         // Client metadata cannot claim service provenance, report identity or assignment ownership.
         if (request.Params is JsonObject raw && raw["_meta"] is JsonObject untrusted)
         {
@@ -3073,9 +3074,11 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonNode? result = null;
         Exception? failure = null;
         var livesOn = false;
+        var contentRefused = false;
         try
         {
-            return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key), ct, messageId, handedSignal);
+            return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key),
+                () => contentRefused = true, ct, messageId, handedSignal);
         }
         catch (IOException e) when (LivesOnInHost(e))
         {
@@ -3115,7 +3118,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // A steer accepted just before the native turn ended is journaled before its end marker.
             if (!IsRestartingRefusal(failure) && !livesOn)
                 await use.Feed.WaitForSteeringAsync();
-            if (!IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException)
+            if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException)
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
@@ -3137,6 +3140,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (Draining) throw Restarting();
         var steering = AcpSteering.Parse(request.Params, image: true, audio: true, embeddedContext: true);
+        ValidatePromptMediaSize(steering.Prompt);
         using var use = await UseAsync(steering.SessionId, ct);
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
@@ -3376,11 +3380,33 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     static string ServicePromptId(string messageId) => "service-" + messageId;
 
+    // Limits each inline image or audio block before it can enter the journal. Validation
+    // uses the base64 text directly and does not allocate the decoded payload.
+    internal const int MaxPromptMediaBytes = 20 * 1024 * 1024;
+
+    static void ValidatePromptMediaSize(IEnumerable<ContentBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            var (kind, data) = block switch
+            {
+                ImageContent image => ("image", image.Data),
+                AudioContent audio => ("audio", audio.Data),
+                _ => (null, null),
+            };
+            if (kind is null) continue;
+            if (!System.Buffers.Text.Base64.IsValid(data.AsSpan(), out var bytes))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, $"The {kind} data must be base64.");
+            if (bytes > MaxPromptMediaBytes)
+                throw new JsonRpcException(JsonRpcException.InvalidParams, $"The {kind} data exceeds the 20 MiB per-block limit.");
+        }
+    }
+
     static bool IsLocalCommand(AgentHost host, PromptRequest prompt) =>
         prompt.Prompt is [TextContent { Text: var text }] && host.LocalCommands.Contains(text.Trim());
 
     async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, Action handed,
-        CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null)
+        Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null)
     {
         var localCommand = IsLocalCommand(HostOf(use.Record), prompt);
         var record = localCommand ? use.Record : Promote(use.Record);
@@ -3425,7 +3451,10 @@ public sealed partial class Conductor : IAsyncDisposable
                     _ => null,
                 };
                 if (unsupported is not null)
+                {
+                    contentRefused();
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
+                }
             }
             if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
             // A spawned session reports the end of the turn to its parent.
