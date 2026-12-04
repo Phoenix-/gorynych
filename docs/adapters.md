@@ -1429,7 +1429,7 @@ Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kim
 
 ### Command tool display and ACP alignment
 
-ACP v1 has no command field on a tool call. Claude's Bash and PowerShell and DSH's bash and pwsh calls use the description as the free-text `title` (Claude reads `description` before `command_description`). If absent, the command flattened to one line and limited to 120 characters is used, then the tool name. Content starts with the full command in a fenced `sh` or `powershell` block, with a fence longer than any backtick run in the command; output follows. Every replacement content update retains the block, including errors and replay, and permission requests use the same presentation.
+ACP v1 has no command field on a tool call. Claude's Bash and PowerShell and DSH's bash and pwsh calls use the description as the free-text `title` (Claude reads `description` before `command_description`). If absent, the command flattened to one line and limited to 120 characters is used, then the tool name. Content starts with the full command in a fenced `sh` or `powershell` block, with a fence longer than any backtick run in the command; output follows. Every replacement content update retains the block, including errors and replay, and permission requests use the same presentation. The one exception: a history catch-up after a service restart no longer knows the commands of calls that were still running, so their results show output only.
 
 A possible v1 follow-up is the de-facto `_meta.terminal_info`, `terminal_output` (or `terminal_output_delta`), and `terminal_exit` extension used by codex-acp and claude-agent-acp when `clientCapabilities._meta.terminal_output` is declared; Zed renders it. Gorynych does not implement it.
 
