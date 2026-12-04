@@ -76,7 +76,8 @@ public sealed class ClaudeHooksTests
         Assert.AreEqual("Sleep 15 seconds then echo slept", pre.Title);
         var post = ClaudeHooks.ToolCallFinished(First(events, "PostToolUse", "Bash"), failed: false);
         Assert.AreEqual("```sh\nsleep 15 && echo slept\n```", ((TextContent)((Content)post.Content![0]).ContentValue).Text);
-        Assert.AreEqual("slept", ((TextContent)((Content)post.Content![1]).ContentValue).Text);
+        Assert.AreEqual(pre.ToolCallId, ((Terminal)post.Content![1]).TerminalId);
+        Assert.AreEqual("slept", (string?)post.Meta?["terminal_output"]?["data"]);
     }
 
     [TestMethod]

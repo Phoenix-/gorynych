@@ -845,8 +845,26 @@ public sealed class CodexAdapterTests
         Assert.AreEqual(Cwd, (string?)call["rawInput"]!["cwd"]);
         Assert.IsFalse(call.ContainsKey("locations"));
         var end = Of(zed, "tool_call_update").Last();
-        Assert.AreEqual(("completed", "hi\n"), ((string?)end["status"], (string?)end["content"]![0]!["content"]!["text"]));
+        Assert.AreEqual(("completed", "```\nhi\n\n```"), ((string?)end["status"], (string?)end["content"]![0]!["content"]!["text"]));
         Assert.AreEqual(0, (int?)end["rawOutput"]!["exitCode"]);
+    }
+
+    [TestMethod]
+    public async Task CommandOutput_UsesTerminalForCapableClient()
+    {
+        var fake = new FakeAppServer();
+        await using var conductor = Conductor(fake);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: NotForThisAgent, terminalOutput: true);
+        client.Approve = _ => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "accept" });
+        var id = await NewAsync(client);
+        await PromptAsync(client, id, "run");
+        var call = Of(client, "tool_call").Single();
+        var end = Of(client, "tool_call_update").Last();
+        var callId = (string?)call["toolCallId"];
+        Assert.AreEqual(callId, (string?)call["_meta"]?["terminal_info"]?["terminal_id"]);
+        Assert.AreEqual(callId, (string?)end["content"]?[0]?["terminalId"]);
+        Assert.AreEqual("hi\n", (string?)end["_meta"]?["terminal_output"]?["data"]);
+        Assert.AreEqual(0, (int?)end["_meta"]?["terminal_exit"]?["exit_code"]);
     }
 
     [TestMethod]
@@ -1189,7 +1207,8 @@ public sealed class CodexAdapterTests
             zed.Kinds().Where(k => k is "user_message_chunk" or "agent_thought_chunk" or "tool_call" or "agent_message_chunk").ToArray());
         Assert.AreEqual(("t1-u1", "Fix the flaky test"), ((string?)Of(zed, "user_message_chunk")[0]["messageId"], (string?)Of(zed, "user_message_chunk")[0]["content"]!["text"]));
         Assert.AreEqual("t1-msg1", (string?)Of(zed, "agent_message_chunk")[0]["messageId"]);
-        Assert.AreEqual("completed", (string?)Of(zed, "tool_call")[0]["status"]);
+        Assert.AreEqual("in_progress", (string?)Of(zed, "tool_call")[0]["status"]);
+        Assert.AreEqual("completed", (string?)Of(zed, "tool_call_update")[0]["status"]);
         Assert.IsTrue(zed.Snapshot().All(u => u["_meta"]?["gorynych/origin"] is null), "a first import is just that: not marked native");
         var listed = fake.Last("thread/turns/list");
         Assert.AreEqual(("desc", "full"), ((string?)listed["sortDirection"], (string?)listed["itemsView"]), "history read through the supported full turn view");

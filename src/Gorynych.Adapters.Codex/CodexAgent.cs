@@ -1400,6 +1400,12 @@ sealed partial class CodexAgent : IAsyncDisposable
 
     static IEnumerable<SessionUpdate> ReplayOf(ThreadItem item)
     {
+        if (item is CommandExecutionThreadItem command)
+        {
+            if (ToolCallOf(command, done: false) is { } call) yield return call;
+            if (ToolCallDoneOf(command) is { } done) yield return done;
+            yield break;
+        }
         if (item is UserMessageThreadItem user)
         {
             foreach (var content in UserContent(user))

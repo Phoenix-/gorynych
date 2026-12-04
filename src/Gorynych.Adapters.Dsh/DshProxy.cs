@@ -293,6 +293,7 @@ internal sealed class DshProxy
     async Task UpdateAsync(JsonObject message)
     {
         var sessionId = Str(message["params"]?["sessionId"]);
+        JsonObject? initialOutput = null;
         if (message["params"]?["update"] is JsonObject update && sessionId is not null)
         {
             switch (Str(update["sessionUpdate"]))
@@ -306,6 +307,11 @@ internal sealed class DshProxy
                     lock (gate) cwd = live.GetValueOrDefault(sessionId) is { Length: > 0 } folder ? folder : null;
                     var tool = new DshTool(sessionId, callId, name, update["rawInput"]?.DeepClone(), cwd);
                     lock (gate) tools[(sessionId, callId)] = tool;
+                    if (name is "bash" or "pwsh" && update["content"] is JsonArray initial && initial.Count > 0)
+                    {
+                        initialOutput = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = callId, ["content"] = initial.DeepClone() };
+                        ShellResult(initialOutput, tool, false);
+                    }
                     Describe(update, tool);
                     break;
                 case "tool_call_update" when Str(update["toolCallId"]) is { } callId:
@@ -316,7 +322,7 @@ internal sealed class DshProxy
                         existing = tools.GetValueOrDefault((sessionId, callId));
                         if (finished) tools.Remove((sessionId, callId));
                     }
-                    if (existing is not null && update["content"] is JsonArray) AddCommandBlock(update, existing);
+                    if (existing is not null && existing.Name is "bash" or "pwsh") ShellResult(update, existing, finished);
                     if (!finished) break;
                     // DSH ends a call whose question it dropped (a cancel) without withdrawing the question.
                     await WithdrawAsync(q => q.Session == sessionId && q.Call == callId);
@@ -324,6 +330,12 @@ internal sealed class DshProxy
             }
         }
         await ToServiceAsync(message);
+        if (initialOutput is not null)
+        {
+            var follow = (JsonObject)message.DeepClone();
+            follow["params"]!["update"] = initialOutput;
+            await ToServiceAsync(follow);
+        }
     }
 
     /// <summary>
@@ -336,15 +348,36 @@ internal sealed class DshProxy
         call["title"] = DshMap.TitleOf(tool.Name, tool.Input);
         if (call["locations"] is null && DshMap.LocationsOf(tool.Name, tool.Input, tool.Cwd) is { } locations) call["locations"] = locations;
         if (call["content"] is null && DshMap.DiffOf(tool.Name, tool.Input, tool.Cwd) is { } diff) call["content"] = new JsonArray(diff);
-        AddCommandBlock(call, tool);
+        if (tool.Name is "bash" or "pwsh")
+        {
+            call["content"] = ShellContent(tool);
+            var info = new JsonObject { ["terminal_id"] = tool.ToolCallId };
+            if (DshMap.LocationsOf(tool.Name, tool.Input, tool.Cwd)?[0]?["path"] is JsonNode cwd) info["cwd"] = cwd.DeepClone();
+            var meta = call["_meta"] as JsonObject ?? new JsonObject();
+            meta["terminal_info"] = info;
+            call["_meta"] = meta.Parent is null ? meta : meta.DeepClone();
+        }
     }
 
-    static void AddCommandBlock(JsonObject call, DshTool tool)
+    static JsonArray ShellContent(DshTool tool)
     {
-        if (DshMap.CommandBlockOf(tool) is not { } commandBlock) return;
-        if (call["content"] is not JsonArray content) call["content"] = content = [];
-        if (content.Count > 0 && JsonNode.DeepEquals(content[0], commandBlock)) return;
-        content.Insert(0, commandBlock);
+        var result = new JsonArray();
+        if (DshMap.CommandBlockOf(tool) is { } block) result.Add((JsonNode)block);
+        result.Add((JsonNode)new JsonObject { ["type"] = "terminal", ["terminalId"] = tool.ToolCallId });
+        return result;
+    }
+
+    static void ShellResult(JsonObject update, DshTool tool, bool finished)
+    {
+        var text = update["content"] is JsonArray content
+            ? string.Join("\n", content.Select(x => (string?)x?["content"]?["text"]).Where(x => x is not null)) : null;
+        if (text is null && !finished) return;
+        tool.Output = text ?? tool.Output;
+        update["content"] = ShellContent(tool);
+        var meta = update["_meta"] as JsonObject ?? new JsonObject();
+        if (tool.Output is not null) meta["terminal_output"] = new JsonObject { ["terminal_id"] = tool.ToolCallId, ["data"] = tool.Output };
+        if (finished) meta["terminal_exit"] = new JsonObject { ["terminal_id"] = tool.ToolCallId, ["exit_code"] = null, ["signal"] = null };
+        if (meta.Parent is null) update["_meta"] = meta;
     }
 
     /// <summary>

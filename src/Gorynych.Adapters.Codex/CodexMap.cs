@@ -85,6 +85,11 @@ static class CodexMap
             _ => null,
         };
         if (call is not null && done) call.Content = ResultContent(item) ?? call.Content;
+        if (call is not null && item is CommandExecutionThreadItem command)
+        {
+            call.Content = [new Terminal { TerminalId = command.Id }];
+            call.Meta = new JsonObject { ["terminal_info"] = new JsonObject { ["terminal_id"] = command.Id, ["cwd"] = command.Cwd } };
+        }
         return call;
     }
 
@@ -94,7 +99,12 @@ static class CodexMap
         if (ToolCallOf(item, done: true) is not { } call) return null;
         var update = new SessionUpdateToolCallUpdate { ToolCallId = call.ToolCallId, Status = call.Status, Content = call.Content };
         if (item is CommandExecutionThreadItem c)
+        {
             update.RawOutput = new JsonObject { ["exitCode"] = c.ExitCode, ["output"] = c.AggregatedOutput };
+            update.Meta = new JsonObject {
+                ["terminal_output"] = new JsonObject { ["terminal_id"] = c.Id, ["data"] = c.AggregatedOutput ?? "" },
+                ["terminal_exit"] = new JsonObject { ["terminal_id"] = c.Id, ["exit_code"] = c.ExitCode, ["signal"] = null } };
+        }
         if (item is McpToolCallThreadItem { Result: { } r }) update.RawOutput = ToNode(r, CodexJsonContext.Default.McpToolCallResult);
         return update;
     }

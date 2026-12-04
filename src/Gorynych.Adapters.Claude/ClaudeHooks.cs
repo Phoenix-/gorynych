@@ -82,7 +82,7 @@ public static class ClaudeHooks
     {
         var tool = (string?)e["tool_name"] ?? "tool";
         var input = e["tool_input"] as JsonObject;
-        return new ToolCall
+        var call = new ToolCall
         {
             ToolCallId = (string?)e["tool_use_id"] ?? Guid.NewGuid().ToString("N"),
             Title = ToolTitle(tool, input),
@@ -93,6 +93,13 @@ public static class ClaudeHooks
             RawInput = input?.DeepClone(),
             Locations = Locations(input),
         };
+        if (tool is "Bash" or "PowerShell")
+        {
+            call.Content ??= [];
+            call.Content.Add(new Terminal { TerminalId = call.ToolCallId });
+            call.Meta = TerminalInfo(call.ToolCallId, (string?)e["cwd"]);
+        }
+        return call;
     }
 
     public static SessionUpdateToolCallUpdate ToolCallFinished(JsonObject e, bool failed)
@@ -105,7 +112,13 @@ public static class ClaudeHooks
             RawOutput = (e["tool_response"] ?? e["error"])?.DeepClone(),
         };
         var text = failed ? (string?)e["error"] : OutputText(tool, e["tool_response"]);
-        if (!string.IsNullOrEmpty(text))
+        if (tool is "Bash" or "PowerShell")
+        {
+            update.Content = CommandBlockContent(tool, e["tool_input"] as JsonObject) ?? [];
+            update.Content.Add(new Terminal { TerminalId = update.ToolCallId });
+            update.Meta = TerminalResult(update.ToolCallId, text, e["tool_response"] is JsonObject response ? (int?)response["exitCode"] : null);
+        }
+        else if (!string.IsNullOrEmpty(text))
         {
             update.Content = CommandBlockContent(tool, e["tool_input"] as JsonObject) ?? [];
             update.Content.Add(new Content { ContentValue = new TextContent { Text = Truncate(text, 4000) } });
@@ -116,12 +129,32 @@ public static class ClaudeHooks
     public static SessionUpdateToolCallUpdate ToolCallStatusUpdate(string toolCallId, ToolCallStatus status, string? text = null, string? tool = null, JsonObject? input = null)
     {
         var update = new SessionUpdateToolCallUpdate { ToolCallId = toolCallId, Status = status };
-        if (text is not null)
+        if (tool is "Bash" or "PowerShell")
+        {
+            update.Content = CommandBlockContent(tool, input) ?? [];
+            update.Content.Add(new Terminal { TerminalId = toolCallId });
+            update.Meta = TerminalResult(toolCallId, text, null);
+        }
+        else if (text is not null)
         {
             update.Content = CommandBlockContent(tool ?? "", input) ?? [];
             update.Content.Add(new Content { ContentValue = new TextContent { Text = text } });
         }
         return update;
+    }
+
+    static JsonObject TerminalInfo(string id, string? cwd)
+    {
+        var info = new JsonObject { ["terminal_id"] = id };
+        if (!string.IsNullOrEmpty(cwd)) info["cwd"] = cwd;
+        return new JsonObject { ["terminal_info"] = info };
+    }
+
+    static JsonObject TerminalResult(string id, string? text, int? exitCode)
+    {
+        var meta = new JsonObject { ["terminal_exit"] = new JsonObject { ["terminal_id"] = id, ["exit_code"] = exitCode, ["signal"] = null } };
+        if (text is not null) meta["terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = text };
+        return meta;
     }
 
     /// <summary>
@@ -165,6 +198,8 @@ public static class ClaudeHooks
     {
         var tool = (string?)e["tool_name"] ?? "tool";
         var input = e["tool_input"] as JsonObject;
+        var content = CommandBlockContent(tool, input);
+        if (tool is "Bash" or "PowerShell") { content ??= []; content.Add(new Terminal { TerminalId = toolCallId }); }
         return new RequestPermissionRequest
         {
             SessionId = sessionId,
@@ -172,7 +207,8 @@ public static class ClaudeHooks
             {
                 ToolCallId = toolCallId,
                 Title = ToolTitle(tool, input),
-                Content = CommandBlockContent(tool, input),
+                Content = content,
+                Meta = tool is "Bash" or "PowerShell" ? TerminalInfo(toolCallId, (string?)e["cwd"]) : null,
                 Kind = KindOf(tool),
                 Status = ToolCallStatus.Pending,
                 RawInput = input?.DeepClone(),
@@ -383,7 +419,9 @@ public static class ClaudeHooks
 
     static string? OutputText(string tool, JsonNode? response)
     {
-        if (tool is not ("Bash" or "PowerShell") || response is not JsonObject r) return null;
+        if (tool is not ("Bash" or "PowerShell")) return null;
+        if (response is JsonValue value && value.TryGetValue<string>(out var plain)) return plain;
+        if (response is not JsonObject r) return null;
         var stdout = (string?)r["stdout"];
         var stderr = (string?)r["stderr"];
         return string.IsNullOrEmpty(stderr) ? stdout : $"{stdout}\n{stderr}".Trim();

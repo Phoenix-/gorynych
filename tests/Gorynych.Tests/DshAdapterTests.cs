@@ -386,13 +386,14 @@ public sealed partial class DshAdapterTests
         JsonObject[] updates;
         lock (service.Updates) updates = [.. service.Updates];
         var a = updates.Where(u => (string?)u["toolCallId"] == "a").ToArray();
-        CollectionAssert.AreEqual(new[] { "initial", "partial", "output" }, a.Select(u => (string?)u["content"]![1]!["content"]!["text"]).ToArray());
+        CollectionAssert.AreEqual(new[] { "initial", "partial", "output" }, a.Skip(1).Select(u => (string?)u["_meta"]!["terminal_output"]!["data"]).ToArray());
         Assert.IsTrue(a.All(u => (string?)u["content"]![0]!["content"]!["text"] == "```sh\nls\n```"));
+        Assert.IsTrue(a.All(u => (string?)u["content"]![1]!["terminalId"] == "a"));
         Assert.AreEqual("reject-once", (string?)answer?["outcome"]?["optionId"]);
         Assert.AreEqual("```powershell\ntest\n```", (string?)Last(service, "b")["content"]![0]!["content"]!["text"]);
-        Assert.AreEqual("denied", (string?)Last(service, "b")["content"]![1]!["content"]!["text"]);
+        Assert.AreEqual("denied", (string?)Last(service, "b")["_meta"]!["terminal_output"]!["data"]);
         Assert.AreEqual("```sh\ntrue\n```", (string?)Last(service, "c")["content"]![0]!["content"]!["text"]);
-        Assert.AreEqual("ok", (string?)Last(service, "c")["content"]![1]!["content"]!["text"]);
+        Assert.AreEqual("ok", (string?)Last(service, "c")["_meta"]!["terminal_output"]!["data"]);
     }
 
     [TestMethod]
