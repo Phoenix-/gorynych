@@ -521,6 +521,8 @@ public sealed partial class ClaudeHeadlessTests
             TestCompletionLedgerPath = ledgerPath,
             PeerServerCommand = [serviceExe, "peers", "--pipe", pipe] }, [adapter]);
         launcher.Service = service;
+        var policyDiagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        service.CompletionPolicyDiagnosticForTests = policyDiagnostics.Enqueue;
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(service, pipe, stop.Token);
         await using var client = await TestClient.ConnectAsync(service);
         Process? peer = null; JsonRpcConnection? mcp = null; var nativeClosed = false;
@@ -629,8 +631,20 @@ public sealed partial class ClaudeHeadlessTests
                     service.CompletionPolicyAbortResultForTests = null;
                     await client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch, patch.DeepClone());
                 }
-                else if (mutation is "membership" or "committed") await client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch,
-                    new JsonObject { ["sessionId"] = parent, ["patch"] = new JsonObject { [GorynychProtocol.MetaGroup] = null } });
+                else if (mutation is "membership" or "committed")
+                {
+                    try { await client.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch,
+                        new JsonObject { ["sessionId"] = parent, ["patch"] = new JsonObject { [GorynychProtocol.MetaGroup] = null } }); }
+                    catch (JsonRpcException e) when (mutation == "committed")
+                    {
+                        var current = service.ReplyMailbox.ReadCompletionReminder("owner-assignment", parent, child, generation);
+                        var attempt = current is null ? null : new CompletionHostLedger(ledgerPath).ReadAttempt(current.AttemptId);
+                        var refusalPath = Path.Combine(dir, "guarded-abort-refusals");
+                        var hostRefusals = File.Exists(refusalPath) ? File.ReadAllText(refusalPath) : "none";
+                        Assert.Fail($"{e.Message}; claim={current}, hostAttempt={attempt}, request={pending.Status}, " +
+                            $"routeCurrent={service.Agents["claude"].RouteOf(child)?.Current}, hostRefusals={hostRefusals}, policy=[{string.Join("; ", policyDiagnostics)}]");
+                    }
+                }
                 else if (mutation == "group_delete") await client.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsDelete,
                     new JsonObject { ["projectKey"] = "project", ["groupId"] = "group" });
                 else if (mutation == "mode") await SetModeAsync(client, child, "default");

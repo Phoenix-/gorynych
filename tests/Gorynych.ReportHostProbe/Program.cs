@@ -62,6 +62,7 @@ if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, va
             var write = capture.WriteFrame;
             capture.WriteFrame = frame => { if (frame[0] == 3) throw new IOException("Injected peer capture seal failure"); write(frame); };
         } : null,
+        GuardedAbortRefusedForTests = reason => File.AppendAllText(Path.Combine(cwd, "guarded-abort-refusals"), reason + "\n"),
         BeforeProducerEvidence = hostMode == "peer-host" && File.Exists(Path.Combine(cwd, "fail-peer-evidence")) ? () =>
         {
             File.WriteAllText(Path.Combine(cwd, "peer-evidence-failed"), "");

@@ -207,7 +207,17 @@ public sealed partial class AhpFaceTests
         var chatUri = AhpNames.ChatOf(sessionUri);
         await vscode.SubscribeAsync(chatUri);
         subscribed.SetResult();
-        await LinkHarness.Until(() => state.Lifecycle == SessionLifecycle.Ready || vscode.Of<SessionReadyAction>(sessionUri).Length > 0, "the session is ready");
+        try
+        {
+            await LinkHarness.Until(() => state.Lifecycle == SessionLifecycle.Ready || vscode.Of<SessionReadyAction>(sessionUri).Length > 0, "the session is ready");
+        }
+        catch (AssertFailedException e)
+        {
+            var actions = string.Join(", ", vscode.Actions(sessionUri).Select(a => a.Action.Value?.GetType().Name ?? "null"));
+            var chatActions = string.Join(", ", vscode.Actions(chatUri).Select(a => a.Action.Value?.GetType().Name ?? "null"));
+            Assert.Fail($"{e.Message}; nativeId={nativeId}, snapshotLifecycle={state.Lifecycle}, answer={answerReached.Task.Status}, " +
+                $"subscribed={subscribed.Task.Status}, retained={retained.Task.Status}, sessionActions=[{actions}], chatActions=[{chatActions}]");
+        }
         var id = nativeId!;
         Message? Draft() => vscode.Of<ChatDraftChangedAction>(chatUri).LastOrDefault()?.Draft;
         await LinkHarness.Until(() => Draft()?.Model?.Id == "large", "the model reported");

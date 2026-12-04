@@ -16,6 +16,7 @@ public sealed partial class Conductor
     CompletionReminderRecovery? completionIntentRecord;
     internal Func<Task>? BeforeCompletionPolicyAbortForTests { get; set; }
     internal Func<string, string>? CompletionPolicyAbortResultForTests { get; set; }
+    internal Action<string>? CompletionPolicyDiagnosticForTests { get; set; }
     internal Func<Task>? AfterCompletionOwnerClaimForTests { get; set; }
     static JsonRpcException CompletionPilotBusy() => new(JsonRpcException.InvalidRequest, "Completion pilot mutation busy or unresolved; retry later");
     // Caller holds completionPilotGate. A durable terminal transport fact ends the
@@ -37,7 +38,7 @@ public sealed partial class Conductor
             if (method is not (GorynychProtocol.MethodGroupsDelete or GorynychProtocol.MethodAttributesPatch or "test-only/participant-policy" or "internal/service-policy")) return null;
             if (method == GorynychProtocol.MethodAttributesPatch &&
                 (parameters?["patch"] is not JsonObject patch || !patch.ContainsKey(GorynychProtocol.MetaGroup))) return null;
-            try { RefreshCompletionIntent(); } catch (InvalidOperationException) { throw CompletionPilotBusy(); }
+            try { RefreshCompletionIntent(); } catch (InvalidOperationException e) { CompletionPolicyDiagnosticForTests?.Invoke($"refresh failed: {e.Message}"); throw CompletionPilotBusy(); }
             string? project = null, group = null, participant = null;
             if (method == GorynychProtocol.MethodGroupsDelete)
             {
@@ -50,7 +51,8 @@ public sealed partial class Conductor
                 if (participant is null) return null;
             }
             var pending = mailbox.CompletionReminderPending(project, group, participant);
-            if (pending.Unknown || pending.Items.Count > 1) throw CompletionPilotBusy();
+            if (pending.Unknown || pending.Items.Count > 1)
+            { CompletionPolicyDiagnosticForTests?.Invoke($"pending: unknown={pending.Unknown}, count={pending.Items.Count}"); throw CompletionPilotBusy(); }
             var selected = pending.Items.SingleOrDefault();
             // Scope also fences a prospective claim while a matching metadata mutation runs.
             var inScope = false;
@@ -66,8 +68,9 @@ public sealed partial class Conductor
                 }
             }
             if (selected is null && !inScope) return null;
-            if (completionMembershipMutation) throw CompletionPilotBusy();
-            if (completionRevokeIntent is not null && selected?.AttemptId != completionRevokeIntent) throw CompletionPilotBusy();
+            if (completionMembershipMutation) { CompletionPolicyDiagnosticForTests?.Invoke("membership mutation already active"); throw CompletionPilotBusy(); }
+            if (completionRevokeIntent is not null && selected?.AttemptId != completionRevokeIntent)
+            { CompletionPolicyDiagnosticForTests?.Invoke($"revoke intent {completionRevokeIntent} differs from {selected?.AttemptId}"); throw CompletionPilotBusy(); }
             completionMembershipMutation = true; fenced = true;
             if (selected is not null) { completionRevokeIntent = selected.AttemptId; completionIntentRecord = selected; }
             return selected;
@@ -84,7 +87,11 @@ public sealed partial class Conductor
         {
             var current = mailbox.ReadCompletionRecovery(saved.AssignmentId, saved.Owner, saved.Assignee, saved.Generation, saved.AttemptId);
             if (completionRevokeIntent != saved.AttemptId || current is null ||
-                current with { Disposition = saved.Disposition } != saved) throw CompletionPilotBusy();
+                current with { Disposition = saved.Disposition } != saved)
+            {
+                CompletionPolicyDiagnosticForTests?.Invoke($"confirm changed: intent={completionRevokeIntent}, saved={saved}, current={current}");
+                throw CompletionPilotBusy();
+            }
             if (current.Disposition is "not_sent" or "native_ended" or "native_failed" or "native_cancelled")
             { completionRevokeIntent = null; completionIntentRecord = null; return; }
             if (verdict == "confirmed_precommit")
@@ -96,7 +103,11 @@ public sealed partial class Conductor
                     outcome == "not_sent" && mailbox.SettleCompletionReminder(saved.Source, saved.AssignmentId, saved.Owner, saved.Assignee,
                         saved.Generation, saved.OriginalRevision, saved.AttemptId, CompletionReminderSettlement.ProvenNotSent))) throw CompletionPilotBusy();
             }
-            else if (verdict != "already_committed") throw CompletionPilotBusy();
+            else if (verdict != "already_committed")
+            {
+                CompletionPolicyDiagnosticForTests?.Invoke($"confirm verdict: {verdict ?? "null"}, saved={saved}");
+                throw CompletionPilotBusy();
+            }
             // Transport order is established independently of whether the caller's
             // subsequent policy mutation succeeds. The active gate still prevents claims.
             completionRevokeIntent = null; completionIntentRecord = null;
@@ -123,15 +134,16 @@ public sealed partial class Conductor
     internal async Task<string> AbortCompletionPolicyAsync(string owner, string id, string assignee,
         string generation, string attempt, CancellationToken ct = default)
     {
+        string Unresolved(string reason) { CompletionPolicyDiagnosticForTests?.Invoke(reason); return "unresolved"; }
         var saved = mailbox.ReadCompletionRecovery(id, owner, assignee, generation, attempt);
-        if (saved is null) return "unresolved";
+        if (saved is null) return Unresolved("missing recovery");
         var b = saved.Binding;
         if (b.ProducerPid is not { } pid || b.ProducerStart is not { } start ||
             !CompletionReminderBinding.CanonicalProducerStart(start) ||
             store.Get(assignee) is not { Deleted: false, Agent: "claude" } session ||
             !agents.TryGetValue(session.Agent, out var host) || host.RouteOf(assignee) is not { Current: true } route || route.Rpc.IsClosed ||
             route.HostId != b.HostId || route.Generation?.Key != b.HostGeneration || route.ProcessId != pid || route.CompletionProcessStart != start)
-            return "unresolved";
+            return Unresolved("producer route or identity unavailable");
         var identity = CompletionHostLedger.Identity("delegation", id, owner, assignee, generation, saved.OriginalRevision,
             attempt, b, saved.Stream, saved.Number);
         try
@@ -142,9 +154,9 @@ public sealed partial class Conductor
                 new JsonObject { ["_meta"] = identity.DeepClone() }, timeout.Token);
             if (host.RouteOf(assignee) != route || route.Rpc.IsClosed || mailbox.ReadCompletionRecovery(id, owner, assignee, generation, attempt) != saved ||
                 response?["_meta"] is not JsonObject row || row["abortState"] is not null ||
-                (string?)row["attemptId"] != attempt || row["identity"] is not JsonObject actual) return "unresolved";
+                (string?)row["attemptId"] != attempt || row["identity"] is not JsonObject actual) return Unresolved($"route, recovery or abort response changed: response={response}");
             foreach (var field in identity)
-                if (!JsonNode.DeepEquals(actual[field.Key], field.Value)) return "unresolved";
+                if (!JsonNode.DeepEquals(actual[field.Key], field.Value)) return Unresolved($"abort identity mismatch at {field.Key}");
             var verdict = (string?)row["abortVerdict"] is "confirmed_precommit" or "already_committed"
                 ? (string)row["abortVerdict"]! : "unresolved";
             if (verdict == "confirmed_precommit" && (string?)row["abortOrigin"] == "adapter")
@@ -159,7 +171,7 @@ public sealed partial class Conductor
             return CompletionPolicyAbortResultForTests?.Invoke(verdict) ?? verdict;
         }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonRpcException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
-        { ct.ThrowIfCancellationRequested(); return "unresolved"; }
+        { ct.ThrowIfCancellationRequested(); return Unresolved($"abort exception: {e.GetType().Name}: {e.Message}"); }
     }
 
     internal async Task CompletionUserCancelAsync(string session, JsonNode? parameters)
