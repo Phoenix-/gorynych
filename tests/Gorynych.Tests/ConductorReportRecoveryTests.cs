@@ -523,6 +523,38 @@ public sealed class ConductorReportRecoveryTests
 
 
     [TestMethod]
+    public async Task ConcurrentConductorsSerializeImportOfSameReport()
+    {
+        var directory = TestDirs.New(); var agent = new TurnAgent("turns");
+        await using var first = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "import-first" }, [agent]);
+        await using var second = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "import-second" }, [agent]);
+        var id = first.ReportStorage.Reserve(new ReportIdentity("test-concurrent-import", "child", "parent", ReportCause.User)).ReportId;
+        using (var capture = first.ReportStorage.OpenCapture(id))
+        {
+            capture.Append("native result"); capture.Seal("ended");
+        }
+        using var entered = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
+        var contended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.BeforeReportImportForTests = () => { entered.Set(); if (!release.Wait(Wait)) throw new IOException("import barrier timed out"); };
+        second.ReportImportContendedForTests = () => contended.TrySetResult();
+        var one = Task.Run(() => first.ImportReport(id));
+        Task? two = null;
+        try
+        {
+            Assert.IsTrue(await Task.Run(() => entered.Wait(Wait)));
+            two = Task.Run(() => second.ImportReport(id));
+            var observed = await Task.WhenAny(contended.Task, two).WaitAsync(Wait);
+            Assert.AreSame(contended.Task, observed, "the second importer must encounter the held import lock");
+            Assert.IsFalse(two.IsCompleted, "the second importer waits for the first");
+        }
+        finally { release.Set(); }
+        await Task.WhenAll(one, two!).WaitAsync(Wait);
+        var result = second.ReportStorage.GetReport(id);
+        Assert.IsTrue(result.ProducerAck);
+        Assert.AreEqual("native result", second.ReportStorage.Read(id, "child").Text);
+    }
+
+    [TestMethod]
     [Timeout(120_000, CooperativeCancellation = true)]
     [DataRow(true)]
     [DataRow(false)]

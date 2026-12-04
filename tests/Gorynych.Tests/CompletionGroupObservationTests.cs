@@ -250,7 +250,13 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual(ownerCount, File.Exists(ownerInputPath) ? TestDirs.FakeInputLines(ownerInputPath).Length : 0,
                 "observation does not send to the coordinator");
         }
-        finally { await client.DisposeAsync(); await service.DisposeAsync(); await launcher.CloseNativeGracefully(); }
+        finally
+        {
+            // Disposing the conductor can stop the host. Close its native process while the
+            // test's command channel is still alive, then dispose the service regardless.
+            try { await launcher.CloseNativeGracefully(); }
+            finally { await client.DisposeAsync(); await service.DisposeAsync(); }
+        }
     }
 
     [TestMethod]

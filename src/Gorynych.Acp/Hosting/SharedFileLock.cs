@@ -12,8 +12,34 @@ public sealed class SharedFileLock : IDisposable
 
     SharedFileLock(FileStream stream) => this.stream = stream;
 
+    /// <summary>A revision shared by users of this lock; zero when no revision has been written.</summary>
+    public long Revision
+    {
+        get
+        {
+            Span<byte> bytes = stackalloc byte[8];
+            stream.Position = 0;
+            return stream.Read(bytes) == bytes.Length ? System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(bytes) : 0;
+        }
+    }
+
+    /// <summary>Invalidates cached state before changing protected data.</summary>
+    public void AdvanceRevision()
+    {
+        var revision = checked(Revision + 1);
+        Span<byte> bytes = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(bytes, revision);
+        stream.Position = 0;
+        stream.Write(bytes);
+        stream.SetLength(bytes.Length);
+        stream.Flush();
+    }
+
     /// <summary>Waits up to five seconds for the lock on <paramref name="path"/>, else throws <see cref="IOException"/>.</summary>
-    public static SharedFileLock Acquire(string path)
+    public static SharedFileLock Acquire(string path) => Acquire(path, null);
+
+    /// <summary>As <see cref="Acquire(string)"/>, notifying the caller after a failed lock attempt.</summary>
+    public static SharedFileLock Acquire(string path, Action? onContention)
     {
         var lockPath = path + ".lock";
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(lockPath))!);
@@ -26,6 +52,7 @@ public sealed class SharedFileLock : IDisposable
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
+                if (e is IOException) onContention?.Invoke();
                 if (DateTime.UtcNow >= deadline)
                     throw new IOException($"Could not lock {lockPath} within {Timeout.TotalSeconds:0} seconds; another process holds it: {e.Message}", e);
                 Thread.Sleep(5);

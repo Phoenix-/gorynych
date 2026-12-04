@@ -836,9 +836,16 @@ public sealed partial class ClaudeHeadlessTests
             var route = service.Agents["claude"].RouteOf(child)!; Assert.AreEqual(launcher.Pid, route.ProcessId);
             var generation = (string)service.ReplyMailbox.FindAssignment("recovery-assignment", parent)!["generation"]!;
             var prompt = "service-delegation-" + generation + "-recovery-assignment";
-            var observed = await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostClaudePromptObservation,
-                new JsonObject { ["_meta"] = new JsonObject { ["sessionId"] = child, ["promptId"] = prompt } });
-            var witness = observed!["_meta"]!; Assert.AreEqual("observed", (string?)witness["state"]);
+            JsonNode? observed = null;
+            var observationDeadline = System.Diagnostics.Stopwatch.StartNew();
+            do
+            {
+                observed = await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostClaudePromptObservation,
+                    new JsonObject { ["_meta"] = new JsonObject { ["sessionId"] = child, ["promptId"] = prompt } });
+                if ((string?)observed?["_meta"]?["state"] == "observed") break;
+                await Task.Delay(20);
+            } while (observationDeadline.Elapsed < TimeSpan.FromSeconds(10));
+            var witness = observed!["_meta"]!; Assert.AreEqual("observed", (string?)witness["state"], $"scenario {scenario}: {observed}");
             const string text = "Please record an explicit outcome or continuation.";
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
             var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), prompt,

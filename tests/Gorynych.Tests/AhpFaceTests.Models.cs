@@ -165,7 +165,7 @@ public sealed partial class AhpFaceTests
         {
             Draft = UserMessage("half a thought", new ModelSelection { Id = "small" }),
         }), null, CancellationToken.None);
-        await Task.Delay(300);
+        await LinkHarness.Until(() => Draft()?.Model?.Id == "small", "the pick is applied");
         Assert.AreEqual("small", Draft()?.Model?.Id, "the pick stays");
         await Send(vscode, chatUri, "t1", "Smaller", new ModelSelection { Id = "small" });
         await TurnEndedAsync(vscode, chatUri, "t1");
@@ -179,21 +179,36 @@ public sealed partial class AhpFaceTests
         await using var rig = await Rig.StartAsync();
         rig.Kimi.ReportsModes = true;
         rig.Kimi.ReportsModels = true;
-        // As Claude's "default" before it reports "opus": the answer says "small", the agent "large" right after.
-        rig.Kimi.BeforeNew = id =>
+        // Subscribe before the face applies the new-session answer and its subsequent update.
+        string? nativeId = null;
+        var answerReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscribed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Kimi.BeforeNew = id => { nativeId = id; return Task.CompletedTask; };
+        rig.Face.UnclaimedUpdateForTests = (id, update) =>
         {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(50);
-                lock (rig.Kimi.ModelsChosen) rig.Kimi.ModelsChosen[id] = "large";
-                await rig.Kimi.Adapter.Current!.Update(id, new ConfigOptionUpdate { ConfigOptions = [ModelOption("large"), ModeOption("ask")] });
-            });
-            return Task.CompletedTask;
+            if (id == nativeId && (string?)update["sessionUpdate"] == "config_option_update") retained.TrySetResult();
         };
-        // The face takes the answer once the window has subscribed to the chat, so the window sees the new offer come.
-        rig.Face.NewAnswered = () => Task.Delay(500);
+        rig.Face.NewAnswered = async () =>
+        {
+            answerReached.TrySetResult();
+            await subscribed.Task.WaitAsync(Wait);
+            var id = nativeId ?? throw new InvalidOperationException("Missing native session ID");
+            lock (rig.Kimi.ModelsChosen) rig.Kimi.ModelsChosen[id] = "large";
+            await rig.Kimi.Adapter.Current!.Update(id, new ConfigOptionUpdate { ConfigOptions = [ModelOption("large"), ModeOption("ask")] });
+            await retained.Task.WaitAsync(Wait);
+        };
         await using var vscode = await rig.ConnectAsync();
-        var (_, chatUri, id) = await CreateAsync(rig, vscode, "kimi");
+        var sessionUri = $"ahp-session:/{Guid.NewGuid()}";
+        await vscode.Client.RequestAsync<CreateSessionParams, ListSessionsResult>("createSession", new CreateSessionParams
+        { Channel = sessionUri, Provider = "kimi" }, CancellationToken.None).WaitAsync(Wait);
+        await answerReached.Task.WaitAsync(Wait);
+        var state = (await vscode.SubscribeAsync(sessionUri)).State.Session!;
+        var chatUri = AhpNames.ChatOf(sessionUri);
+        await vscode.SubscribeAsync(chatUri);
+        subscribed.SetResult();
+        await LinkHarness.Until(() => state.Lifecycle == SessionLifecycle.Ready || vscode.Of<SessionReadyAction>(sessionUri).Length > 0, "the session is ready");
+        var id = nativeId!;
         Message? Draft() => vscode.Of<ChatDraftChangedAction>(chatUri).LastOrDefault()?.Draft;
         await LinkHarness.Until(() => Draft()?.Model?.Id == "large", "the model reported");
 
@@ -201,7 +216,7 @@ public sealed partial class AhpFaceTests
         {
             Draft = UserMessage("", new ModelSelection { Id = "small" }),
         }), null, CancellationToken.None);
-        await Task.Delay(300);
+        await LinkHarness.Until(() => Draft()?.Model?.Id == "small", "the pick is applied");
         Assert.AreEqual("small", Draft()?.Model?.Id, "the pick stays");
         await Send(vscode, chatUri, "t1", "Hello", new ModelSelection { Id = "small" });
         await TurnEndedAsync(vscode, chatUri, "t1");

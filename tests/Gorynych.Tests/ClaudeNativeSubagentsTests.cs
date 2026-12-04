@@ -25,8 +25,11 @@ public sealed class ClaudeNativeSubagentsTests
         parent[0]["parentUuid"] = null;
         parent[1]["parentUuid"] = parent[0]["uuid"]!.DeepClone();
         File.WriteAllLines(rootPath, parent.Select(x => x.ToJsonString()));
+        // Claude may still have the child transcript open for append while replay reads it.
+        using var childWriter = new FileStream(Path.Combine(childDir, $"agent-{task}.jsonl"), FileMode.Open, FileAccess.Write, FileShare.Read);
         var result = await TranscriptHistory.ReadAsync(rootPath, null,
             update => { sent.Add((root, update)); return Task.CompletedTask; }, observe: replay.ObserveAsync);
+        childWriter.Dispose();
         Assert.IsNotNull(result);
         var announcement = sent.FindIndex(x => x.Id == root && x.Update.Tag == "subagent_update");
         Assert.IsTrue(announcement >= 0);

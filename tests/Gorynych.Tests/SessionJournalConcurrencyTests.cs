@@ -1,0 +1,255 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class SessionJournalConcurrencyTests
+{
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ReaderDoesNotRewriteAnAppendStillBeingWritten(bool legacy)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var first = "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"first\"},\"_meta\":{\"gorynych/position\":\"1\"}}\n";
+        var second = "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"second\"},\"_meta\":{\"gorynych/position\":\"2\"}}\n";
+        if (legacy) first = first.Replace(",\"_meta\":{\"gorynych/position\":\"1\"}", "");
+        File.WriteAllText(path, first, new UTF8Encoding(false));
+        using var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        var bytes = Encoding.UTF8.GetBytes(second);
+        writer.Write(bytes.AsSpan(0, bytes.Length / 2)); writer.Flush();
+        var reader = new SessionJournal(path, 100);
+        Assert.AreEqual(1, reader.ReadAll().Count);
+        writer.Write(bytes.AsSpan(bytes.Length / 2)); writer.Flush();
+        CollectionAssert.AreEqual(new[] { "first", "second" }, reader.ReadAll().Select(x => (string?)x["content"]?["text"]).ToArray());
+    }
+
+    [TestMethod]
+    public async Task IndependentWritersAndReaderKeepEveryCommittedEntry()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var first = new SessionJournal(path, 1000);
+        var second = new SessionJournal(path, 1000);
+        var reader = new SessionJournal(path, 1000);
+        using var start = new ManualResetEventSlim();
+        Task Write(SessionJournal journal, string prefix) => Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 100; i++)
+                journal.Append(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = prefix + i,
+                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = prefix + i } });
+        });
+        var one = Write(first, "a"); var two = Write(second, "b");
+        start.Set();
+        while (!one.IsCompleted || !two.IsCompleted)
+        {
+            var snapshot = reader.ReadAll();
+            var positions = snapshot.Select(SessionJournal.PositionOf).ToArray();
+            Assert.AreEqual(positions.Length, positions.Distinct().Count());
+            await Task.Yield();
+        }
+        await Task.WhenAll(one, two).WaitAsync(TimeSpan.FromSeconds(30));
+        var entries = reader.ReadAll();
+        Assert.AreEqual(200, entries.Count);
+        CollectionAssert.AreEqual(Enumerable.Range(1, 200).Select(i => (long)i).ToArray(),
+            entries.Select(SessionJournal.PositionOf).ToArray());
+        Assert.AreEqual(200, entries.Select(e => (string?)e["messageId"]).Distinct().Count());
+    }
+
+    [TestMethod]
+    public void CrashedTornTailIsRepairedBeforeTheNextAppend()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        File.WriteAllText(path, "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}\n{\"sessionUpdate\":", new UTF8Encoding(false));
+        var journal = new SessionJournal(path, 100);
+        Assert.AreEqual(1, journal.ReadAll().Count);
+        journal.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var reloaded = new SessionJournal(path, 100).ReadAll();
+        CollectionAssert.AreEqual(new long[] { 1, 2 }, reloaded.Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public async Task ReaderSurvivesConcurrentCompactionAndAtomicReplacement()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 32);
+        var reader = new SessionJournal(path, 32);
+        var writing = Task.Run(() =>
+        {
+            for (var i = 0; i < 200; i++)
+                writer.Append(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m" + i,
+                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = "line " + i } });
+        });
+        while (!writing.IsCompleted)
+        {
+            var positions = reader.ReadAll().Select(SessionJournal.PositionOf).ToArray();
+            Assert.IsTrue(positions.SequenceEqual(positions.Order()));
+            Assert.AreEqual(positions.Length, positions.Distinct().Count());
+            await Task.Yield();
+        }
+        await writing.WaitAsync(TimeSpan.FromSeconds(30));
+        var final = reader.ReadAll();
+        Assert.AreEqual(200, SessionJournal.PositionOf(final[^1]));
+        CollectionAssert.AreEqual(writer.ReadAll().Select(SessionJournal.PositionOf).ToArray(),
+            final.Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void FirstBatchOverTheLimitIsCompacted()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 16);
+        var entries = Enumerable.Range(1, 17).Select(_ => (JsonNode)new JsonObject { ["sessionUpdate"] = "plan" }).ToArray();
+        journal.AppendMany(entries);
+        Assert.IsTrue(journal.Trimmed);
+        Assert.AreEqual(12, journal.ReadAll().Count);
+        CollectionAssert.AreEqual(Enumerable.Range(6, 12).Select(i => (long)i).ToArray(),
+            new SessionJournal(path, 16).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void CompactionDoesNotOverwriteAnOlderWritersCompletedAppend()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 1);
+        for (var i = 0; i < 16; i++) journal.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        journal.BeforeWrite = _ => File.AppendAllText(path,
+            "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"17\"}}\n", new UTF8Encoding(false));
+        Assert.ThrowsExactly<IOException>(() => journal.Append(new JsonObject { ["sessionUpdate"] = "plan" }));
+        CollectionAssert.AreEqual(Enumerable.Range(1, 17).Select(i => (long)i).ToArray(), new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void AppendAfterReadDoesNotMakeAnOldSnapshotLookCurrent()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var one = "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}\n";
+        var two = "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"}}\n";
+        File.WriteAllText(path, one, new UTF8Encoding(false));
+        var reader = new SessionJournal(path, 100);
+        reader.AfterReadForTests = () => { reader.AfterReadForTests = null; File.AppendAllText(path, two, new UTF8Encoding(false)); };
+        Assert.AreEqual(1, reader.ReadAll().Count);
+        CollectionAssert.AreEqual(new long[] { 1, 2 }, reader.ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void SameSizeAndTimestampReplacementStillInvalidatesAnotherReadersCache()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100);
+        var reader = new SessionJournal(path, 100);
+        JsonObject Entry(int seq) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
+            ["_meta"] = new JsonObject { [Gorynych.Acp.Hosting.GorynychProtocol.MetaHostSeq] = $"host/{seq}" } };
+        writer.Append(Entry(1));
+        Assert.AreEqual(1, reader.LastHostSeq("host"));
+        var before = new FileInfo(path); var length = before.Length; var timestamp = before.LastWriteTimeUtc;
+        writer.Replace([Entry(2)], DateTimeOffset.UtcNow, null, false);
+        Assert.AreEqual(length, new FileInfo(path).Length);
+        File.SetLastWriteTimeUtc(path, timestamp);
+        Assert.AreEqual(timestamp, File.GetLastWriteTimeUtc(path));
+        Assert.AreEqual(2, reader.LastHostSeq("host"));
+    }
+
+    [TestMethod]
+    public void CompletedTailAfterSnapshotIsNeverDiscardedByRecovery()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var one = "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}\n";
+        var two = "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"}}\n";
+        File.WriteAllText(path, one, new UTF8Encoding(false));
+        var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        var bytes = Encoding.UTF8.GetBytes(two);
+        writer.Write(bytes.AsSpan(0, bytes.Length / 2)); writer.Flush();
+        try
+        {
+            var reader = new SessionJournal(path, 100);
+            reader.AfterReadForTests = () =>
+            {
+                reader.AfterReadForTests = null;
+                writer.Write(bytes.AsSpan(bytes.Length / 2)); writer.Flush(); writer.Dispose();
+            };
+            Assert.AreEqual(2, reader.LastPosition, "guarded recovery must re-read after the old writer completes");
+            var result = reader.ReadAll();
+            CollectionAssert.AreEqual(new long[] { 1, 2 }, result.Select(SessionJournal.PositionOf).ToArray());
+            CollectionAssert.AreEqual(new long[] { 1, 2 }, new SessionJournal(path, 100).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+        }
+        finally { writer.Dispose(); }
+    }
+
+    [TestMethod]
+    public void CollidingJournalDoesNotInvalidateAnUnchangedCachedJournal()
+    {
+        var dir = TestDirs.New();
+        var first = new SessionJournal(Path.Combine(dir, "first.jsonl"), 100);
+        var lockField = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var lockPath = (string)lockField.GetValue(first)!;
+        SessionJournal? second = null;
+        for (var i = 0; i < 10000; i++)
+        {
+            var candidate = new SessionJournal(Path.Combine(dir, $"other-{i}.jsonl"), 100);
+            if ((string)lockField.GetValue(candidate)! == lockPath) { second = candidate; break; }
+        }
+        Assert.IsNotNull(second);
+        first.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var reads = 0; first.AfterReadForTests = () => reads++;
+        second.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        first.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        Assert.AreEqual(0, reads, "another journal in the same lock slot must not invalidate this cache");
+        Assert.AreEqual(2, first.ReadAll().Count);
+    }
+
+    [TestMethod]
+    public void LegacyGlobalRevisionAndAppendAreObserved()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "journal.jsonl");
+        var writer = new SessionJournal(path, 100); var reader = new SessionJournal(path, 100);
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        Assert.AreEqual(1, reader.ReadAll().Count);
+        var lockField = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var lockFile = (string)lockField.GetValue(writer)! + ".lock";
+        // The earlier build increments only the stripe and appends without a per-journal revision.
+        using (var legacy = new FileStream(lockFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            legacy.SetLength(8);
+            File.AppendAllText(path, "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"}}\n", new UTF8Encoding(false));
+        }
+        var reads = 0; reader.AfterReadForTests = () => reads++;
+        Assert.AreEqual(2, reader.ReadAll().Count);
+        Assert.AreEqual(1, reads, "a legacy append changes file metadata and invalidates the cached snapshot");
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        CollectionAssert.AreEqual(new long[] { 1, 2, 3 }, reader.ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void DeletedAndRecreatedJournalInvalidatesCachedReader()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100); var reader = new SessionJournal(path, 100);
+        JsonObject Entry(int seq) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m",
+            ["_meta"] = new JsonObject { [Gorynych.Acp.Hosting.GorynychProtocol.MetaHostSeq] = $"host/{seq}" } };
+        writer.Append(Entry(1));
+        Assert.AreEqual(1, reader.LastHostSeq("host"));
+        var original = new FileInfo(path); var length = original.Length; var timestamp = original.LastWriteTimeUtc;
+        writer.Delete();
+        new SessionJournal(path, 100).Append(Entry(2));
+        Assert.AreEqual(length, new FileInfo(path).Length);
+        File.SetLastWriteTimeUtc(path, timestamp);
+        Assert.AreEqual(2, reader.LastHostSeq("host"));
+    }
+
+    [TestMethod]
+    public async Task OrdinaryReplayDoesNotWaitForJournalLock()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100);
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var field = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        using var held = Gorynych.Acp.Hosting.SharedFileLock.Acquire((string)field.GetValue(writer)!);
+        var reader = new SessionJournal(path, 100);
+        var rows = await Task.Run(reader.ReadAll).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.AreEqual(1, rows.Count);
+    }
+
+}

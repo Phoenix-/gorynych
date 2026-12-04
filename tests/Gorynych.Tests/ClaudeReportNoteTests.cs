@@ -103,9 +103,9 @@ public sealed partial class ClaudeHeadlessTests
     [Timeout(120_000, CooperativeCancellation = true)]
     public async Task ReportNote_ExplicitCancelAndCapacityNeverReplayInput()
     {
-        await using var rig = await NoteRig(limit: 1, stallMs: 250);
+        await using var rig = await NoteRig(limit: 1, stallMs: 30_000);
         var report = NewReportId(); var attempt = NewReportId();
-        var slow = rig.Prompt("slow hold");
+        var slow = rig.Prompt("slow hold-until-interrupt");
         await Until(() => rig.Updates.Any(u => (string?)u["title"] is { } t && t.Contains("sleep", StringComparison.Ordinal)));
         var receipt = Receipt(await rig.Send(report, attempt, "queued report"));
         var uuid = (string)receipt["nativeMessageId"]!;
@@ -115,6 +115,7 @@ public sealed partial class ClaudeHeadlessTests
         await slow;
         var dropped = await WaitStatus(rig, report, attempt, s => (string?)s["state"] == "dropped");
         Assert.AreEqual(false, (bool?)dropped["taken"]); StringAssert.Contains((string?)dropped["dropReason"], "cancelled");
+        await Until(() => InputCount(rig.Session, uuid) == 1);
         Assert.AreEqual(1, InputCount(rig.Session, uuid));
         var retry = Receipt(await rig.Send(report, attempt, "queued report"));
         Assert.AreEqual("dropped", (string?)retry["state"]); Assert.AreEqual(1, InputCount(rig.Session, uuid));
