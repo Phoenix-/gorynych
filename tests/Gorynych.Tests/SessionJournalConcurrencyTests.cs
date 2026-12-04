@@ -565,13 +565,21 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public void ReplaceDoesNotOverwriteAnOldWriterThatCreatesTheJournalBeforePublication()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ReplaceDoesNotOverwriteAnOldWriterThatCreatesTheJournalBeforePublication(bool hadTrimmed)
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var writer = new SessionJournal(path, 100);
+        var writer = new SessionJournal(path, 16) { NativeMark = "old-mark" };
+        if (hadTrimmed) File.WriteAllText(path + ".trimmed", "old-trimmed");
         writer.BeforeReplacePublishForTests = () => File.WriteAllText(path, "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}\n", new UTF8Encoding(false));
-        Assert.ThrowsExactly<IOException>(() => writer.Replace([new JsonObject { ["sessionUpdate"] = "plan" }], DateTimeOffset.UtcNow, null, false));
+        var entries = Enumerable.Range(0, 17).Select(_ => (JsonNode)new JsonObject { ["sessionUpdate"] = "plan" }).ToArray();
+        Assert.ThrowsExactly<IOException>(() => writer.Replace(entries, DateTimeOffset.UtcNow, "new-mark", !hadTrimmed));
         Assert.AreEqual(1, new SessionJournal(path, 100).ReadAll().Count);
+        Assert.AreEqual("old-mark", writer.NativeMark);
+        Assert.AreEqual("old-mark", new SessionJournal(path, 100).NativeMark);
+        Assert.AreEqual(hadTrimmed, File.Exists(path + ".trimmed"));
+        if (hadTrimmed) Assert.AreEqual("old-trimmed", File.ReadAllText(path + ".trimmed"));
         Assert.AreEqual(0, Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp").Length);
     }
 

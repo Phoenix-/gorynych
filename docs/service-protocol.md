@@ -1520,8 +1520,9 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   starts `[Gorynych: <agent>'s own history of this session no longer holds what this session
   showed before …]`, followed by the agent's history as it is now. Messages that are still there
   keep their `messageId`. The journal it replaces is kept next to it as
-  `<journal>.<UTC time>-<n>.before`, the last three, and deleted with the session; the new mark
-  is written first, so a crash in between does not import it twice. The notice is the
+  `<journal>.<UTC time>-<n>.before`, the last three, and deleted with the session. The new mark
+  is written after the journal is published, so a failed publication does not advance it. A crash
+  between publication and the mark can cause the history to be imported again. The notice is the
   service's own entry: clients get it, the agent never does. (An ACP `notice` update is live
   only and not replayed, so it cannot stand in a journal.)
 - **Failing open.** An adapter that cannot read its history answers without `gorynych/replay`,

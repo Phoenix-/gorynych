@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -15,7 +17,7 @@ namespace Gorynych.Service;
 /// with each one appended and is never given twice: a client that resumes the session after one
 /// gets what follows it (<see cref="ReadAfter"/>).
 /// </summary>
-public sealed class SessionJournal
+public sealed partial class SessionJournal
 {
     static readonly JsonSerializerOptions LineOptions = Gorynych.Acp.AcpJson.TextOptions;
     static readonly HashSet<string> ChunkKinds = ["agent_message_chunk", "agent_thought_chunk", "user_message_chunk"];
@@ -469,9 +471,9 @@ public sealed class SessionJournal
     /// <summary>
     /// Replaces the journal with <paramref name="entries"/> (the agent's history imported again),
     /// keeping the one it replaces next to it as <c>&lt;journal&gt;.&lt;UTC time&gt;-&lt;n&gt;.before</c>, the
-    /// last <see cref="KeptHistoryCount"/> of them. The new <paramref name="mark"/> is written first:
-    /// a crash before the journal is written then leaves the earlier journal and a mark past it,
-    /// which a later open finds nothing after, rather than a second import. <paramref name="trimmed"/>
+    /// last <see cref="KeptHistoryCount"/> of them. The new <paramref name="mark"/> and trimmed
+    /// marker are written after publication, so a failed publication leaves them unchanged.
+    /// <paramref name="trimmed"/>
     /// says that the entries are only the end of the history. Every entry gets a new position past
     /// the old ones, on the object passed: the clients get them all again as new.
     /// </summary>
@@ -515,16 +517,9 @@ public sealed class SessionJournal
                     var kept = KeptHistories();
                     for (var i = 0; i < kept.Count - KeptHistoryCount; i++) File.Delete(kept[i]);
                 }
-                if (mark is not null)
-                {
-                    AtomicFile.WriteAllText(MarkPath, mark, Encoding.UTF8);
-                    this.mark = mark; markRead = true;
-                }
                 var all = list.Select(e => e.ToJsonString(LineOptions)).ToList();
                 turns = list.Any(IsTurn);
-                File.Delete(TrimmedPath);
-                if (trimmed) try { File.WriteAllText(TrimmedPath, ""); } catch (IOException) { }
-                if (all.Count > maxEntries) Compact(all);
+                var compactTrimmed = all.Count > maxEntries && Compact(all, writeMarker: false);
                 EvictMedia(all);
                 var output = string.Join("\n", all) + "\n";
                 if (guard is not null) AtomicFile.ReplaceExistingText(path, output, Encoding.UTF8);
@@ -537,10 +532,19 @@ public sealed class SessionJournal
                     {
                         File.WriteAllText(temporary, output, Encoding.UTF8);
                         BeforeReplacePublishForTests?.Invoke();
-                        File.Move(temporary, path, overwrite: false);
+                        if (OperatingSystem.IsWindows()) File.Move(temporary, path, overwrite: false);
+                        else if (Link(temporary, path) != 0)
+                            throw new IOException("Could not publish journal", new Win32Exception(Marshal.GetLastPInvokeError()));
                     }
                     finally { if (File.Exists(temporary)) File.Delete(temporary); }
                 }
+                if (mark is not null)
+                {
+                    AtomicFile.WriteAllText(MarkPath, mark, Encoding.UTF8);
+                    this.mark = mark; markRead = true;
+                }
+                File.Delete(TrimmedPath);
+                if (trimmed || compactTrimmed) try { File.WriteAllText(TrimmedPath, ""); } catch (IOException) { }
                 lines = all;
                 mediaCount = all.Sum(line => CountMedia(TryParse(line)));
                 RememberVersion(held);
@@ -554,6 +558,9 @@ public sealed class SessionJournal
         }
         if (changed) TurnPresenceChanged?.Invoke();
     }
+
+    [LibraryImport("libc", EntryPoint = "link", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int Link(string source, string destination);
 
     // Stripe serializes colliding journals. Their own revision files isolate cache invalidation.
     sealed class JournalLease(SharedFileLock stripe, FileStream journal, string revisionPath) : IDisposable
@@ -876,7 +883,7 @@ public sealed class SessionJournal
         else throw new InvalidOperationException("Media block has no content parent");
     }
 
-    void Compact(List<string> all)
+    bool Compact(List<string> all, bool writeMarker = true)
     {
         // First merge streamed text chunks; that alone usually shrinks a journal a lot. The newest
         // entries stay as they are, so a client resuming after one finds it under its position.
@@ -895,14 +902,16 @@ public sealed class SessionJournal
         if (pending is not null) merged.Add(pending.ToJsonString(LineOptions));
         // Then drop the oldest entries down to three quarters of the limit.
         var keep = maxEntries * 3 / 4;
-        if (merged.Count > keep)
+        var trimmed = merged.Count > keep;
+        if (trimmed)
         {
             merged.RemoveRange(0, merged.Count - keep);
-            try { File.WriteAllText(TrimmedPath, ""); }
+            if (writeMarker) try { File.WriteAllText(TrimmedPath, ""); }
             catch (IOException) { }
         }
         all.Clear();
         all.AddRange(merged);
+        return trimmed;
     }
 
     static bool IsTextChunk(JsonObject o) =>
