@@ -4,6 +4,7 @@ using Gorynych.Adapters.Claude;
 using Gorynych.Adapters.Codex;
 using Gorynych.Adapters.Dsh;
 using Gorynych.Adapters.Omp;
+using Gorynych.Adapters.Upstream;
 using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
@@ -133,6 +134,7 @@ ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId
 if (Gorynych.Outside.DetachedProcess.KillOnCloseJob() is { } job) ServiceLog.Warn($"service: {job}");
 
 var adapters = Adapters(line, dataDirectory);
+foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
 // What a management command stopped before this start stays stopped: a service restart or an
 // update must not bring a disabled adapter back on its own (see `Gorynych.Service start`).
 var managed = ManagementState.Read(dataDirectory);
@@ -170,7 +172,7 @@ await using var conductor = new Conductor(new ConductorOptions
     Hosts = hosts,
     HostToken = hostToken,
     // A host of another build, or with other options for its adapter, is stale: its sessions move once idle.
-    HostGeneration = hosted ? a => new Gorynych.Service.Hosts.HostGeneration(serviceBuild, AdapterArguments(line, a)) : null,
+    HostGeneration = hosted ? a => Generation(line, a, serviceBuild, adapters) : null,
     SessionHosts = new HashSet<string>(["claude"], StringComparer.Ordinal),
     DataFolderOpen = closed is { Failed: true } ? closed.Value.Said : null,
     StoppedAgents = stoppedAgents,
@@ -251,6 +253,8 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
     new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
+    new UpstreamAdapter("claude-acp", line.Value("--claude-acp-executable"), Path.Combine(dataDirectory, "claude-acp"), ServiceLog.Info),
+    new UpstreamAdapter("codex-acp", line.Value("--codex-acp-executable"), Path.Combine(dataDirectory, "codex-acp"), ServiceLog.Info),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = line.Value("--omp-executable"), Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
     {
@@ -272,6 +276,8 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
         "codex" => ([], ["--peer-turn-replies"]),
         "dsh" => ([], ["--no-peers"]),
         "omp" => (["--omp-executable"], ["--no-peers"]),
+        "claude-acp" => (["--claude-acp-executable"], []),
+        "codex-acp" => (["--codex-acp-executable"], []),
         _ => ([], []),
     };
     if ((adapter is "claude" or "codex") && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
@@ -280,6 +286,17 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
     foreach (var flag in mine.Flags)
         if (line.Flag(flag) && !args.Contains(flag) && !(flag == "--peer-turn-replies" && line.Flag("--no-peer-turn-replies"))) args.Add(flag);
     return args;
+}
+
+static Gorynych.Service.Hosts.HostGeneration? Generation(CommandLine line, string adapter, string build, IEnumerable<IAgentAdapter> adapters)
+{
+    var args = AdapterArguments(line, adapter);
+    if (adapters.FirstOrDefault(a => a.Name == adapter) is IGenerationIdentity identity)
+    {
+        if (identity.GenerationIdentity is not { } value) return null;
+        args.Add("upstream:" + value);
+    }
+    return new Gorynych.Service.Hosts.HostGeneration(build, args);
 }
 
 // host --adapter <name> [--pipe] [--data] [adapter options]: runs one adapter for the service on --pipe,
@@ -296,7 +313,10 @@ static async Task<int> HostCommand(CommandLine line)
     // files rather than take the build from the service: a service on its way out of an update starts
     // the executable now in place, which is the new one (about 25 ms for the 27 MB Native AOT build).
     var (build, buildTook) = Gorynych.Service.Hosts.HostGeneration.ReadAtStart(m => ServiceLog.Warn($"host {adapterName}: {m}"));
-    var generation = new Gorynych.Service.Hosts.HostGeneration(build, AdapterArguments(line, adapterName));
+    var adapters = Adapters(line, data, hosted: true);
+    var adapter = adapters.Single(a => a.Name == adapterName);
+    if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
+    var generation = Generation(line, adapterName, build, adapters);
     using var instance = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions);
     try
     {
@@ -314,7 +334,6 @@ static async Task<int> HostCommand(CommandLine line)
         ServiceLog.Error($"host {adapterName}: no {Gorynych.Service.Hosts.HostNames.TokenPath(data)}; the service writes it before it starts a host");
         return 1;
     }
-    var adapter = Adapters(line, data, hosted: true).Single(a => a.Name == adapterName);
     AgentInstance agent;
     try
     {

@@ -3,6 +3,7 @@ using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
+using Gorynych.Adapters.Upstream;
 
 namespace Gorynych.Tests;
 
@@ -16,6 +17,74 @@ namespace Gorynych.Tests;
 public sealed class HostUpdateTests
 {
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
+
+    sealed class IdentityTurnAgent(TurnAgent agent, UpstreamAdapter identity) : IAgentAdapter, IGenerationIdentity
+    {
+        public string Name => agent.Name;
+        public string DisplayName => agent.DisplayName;
+        public string? GenerationIdentity => identity.GenerationIdentity;
+        public void RefreshGenerationIdentity() => identity.RefreshGenerationIdentity();
+        public Task<AgentInstance> StartAsync(CancellationToken ct) => agent.StartAsync(ct);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task PackageIdentityChange_MovesIdleAndWaitsForRunningTurn()
+    {
+        var data = TestDirs.New();
+        var bin = Path.Combine(data, "node_modules", ".bin");
+        var package = Path.Combine(data, "node_modules", "@agentclientprotocol", "codex-acp");
+        Directory.CreateDirectory(bin);
+        Directory.CreateDirectory(Path.Combine(package, "dist"));
+        var path = Path.Combine(bin, "codex-acp.cmd");
+        var entry = Path.Combine(package, "dist", "index.js");
+        File.WriteAllText(path, "stable npm shim");
+        File.WriteAllText(Path.Combine(package, "package.json"), "{\"name\":\"@agentclientprotocol/codex-acp\",\"version\":\"1\"}");
+        File.WriteAllText(entry, "package version one");
+        var identity = new UpstreamAdapter("codex-acp", path, data);
+        var agent = new TurnAgent("turns") { Closes = true };
+        var adapter = new IdentityTurnAgent(agent, identity);
+        adapter.RefreshGenerationIdentity(); adapter.RefreshGenerationIdentity();
+        var oldIdentity = adapter.GenerationIdentity;
+        Assert.IsNotNull(oldIdentity);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? busy = null;
+        agent.During = async (_, sid, ct) => { if (sid == busy) await release.Task.WaitAsync(ct); };
+        var hosts = new InProcessHosts(_ => adapter) { Generations = true, Options = _ => [adapter.GenerationIdentity!] };
+        await using var service = hosts.Conductor(data, adapter);
+        hosts.Service = service;
+        await using var zed = new LinkHarness(service);
+        try
+        {
+            await zed.InitializeAsync().WaitAsync(Wait);
+            busy = await zed.NewSessionAsync().WaitAsync(Wait);
+            var idle = await zed.NewSessionAsync().WaitAsync(Wait);
+            Assert.AreEqual("end_turn", (string?)(await zed.PromptAsync(idle, "idle-first").WaitAsync(Wait))!["stopReason"]);
+            var active = zed.PromptAsync(busy, "busy-first");
+            await LinkHarness.Until(() => zed.Text().Contains("started:busy-first"), "busy turn started");
+            var oldHost = hosts["turns"];
+            var oldLink = service.Agents["turns"].Links.Single();
+            Assert.IsTrue(oldLink.Current);
+            File.WriteAllText(entry, "package version two changed");
+            adapter.RefreshGenerationIdentity();
+            Assert.IsTrue(oldLink.Current, "a single sample must not mark the host stale");
+            adapter.RefreshGenerationIdentity();
+            Assert.AreNotEqual(oldIdentity, adapter.GenerationIdentity);
+            Assert.IsFalse(oldLink.Current, "the package update marks the running host stale");
+            Assert.AreEqual(0, agent.InstanceOf(busy));
+            Assert.IsFalse(active.IsCompleted, "the active turn remains on the old host");
+            Assert.AreEqual("end_turn", (string?)(await zed.PromptAsync(idle, "idle-second").WaitAsync(Wait))!["stopReason"]);
+            Assert.AreNotEqual(0, agent.InstanceOf(idle), "idle session moved before its next prompt");
+            Assert.AreEqual(0, agent.InstanceOf(busy));
+            Assert.IsFalse(oldHost.Run.IsCompleted, "old host retains the active turn");
+            var next = zed.PromptAsync(busy, "busy-second");
+            release.TrySetResult();
+            Assert.AreEqual("end_turn", (string?)(await active.WaitAsync(Wait))!["stopReason"]);
+            Assert.AreEqual("end_turn", (string?)(await next.WaitAsync(Wait))!["stopReason"]);
+            Assert.AreNotEqual(0, agent.InstanceOf(busy), "the next turn ran in a new host");
+        }
+        finally { release.TrySetResult(); }
+    }
 
     /// <summary>A service with hosts of the build "build-1", a fake agent that closes sessions, and Zed on the link.</summary>
     sealed class Rig : IAsyncDisposable

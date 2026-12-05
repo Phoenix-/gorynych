@@ -38,6 +38,7 @@ internal static partial class SessionReader
         public string? ToolKind { get; set; }
         public string? Status { get; set; }
         public JsonObject? RawInput { get; set; }
+        public string? Agent { get; init; }
         public string Cursor { get; set; } = "";
         public bool IsMessage => Kind is "user_message_chunk" or "agent_message_chunk";
     }
@@ -46,10 +47,10 @@ internal static partial class SessionReader
     /// <param name="limit">Messages per page, 1 to <see cref="MaxLimit"/>.</param>
     /// <param name="budget">At most this many characters of text, filled from the newest message
     /// backwards; a message that does not fit is cut in the middle, and the page always has one.</param>
-    public static Page Read(IReadOnlyList<JsonNode> journal, string? cursor, int limit, bool thoughts, int? budget = null)
+    public static Page Read(IReadOnlyList<JsonNode> journal, string? cursor, int limit, bool thoughts, int? budget = null, string? agent = null)
     {
         limit = Math.Clamp(limit, 1, MaxLimit);
-        var items = Items(journal);
+        var items = Items(journal, agent);
         var messages = items.Where(i => i.IsMessage).ToList();
         var ids = messages.Where(m => m.MessageId is not null).GroupBy(m => m.MessageId!).ToDictionary(g => g.Key, g => g.Count());
         bool Unique(Item m) => m.MessageId is { } id && ids[id] == 1;
@@ -116,12 +117,16 @@ internal static partial class SessionReader
         return new Page(updates, start > 0 ? messages[start].Cursor : null, messages.Count, end > start ? start + 1 : 0, end - start);
     }
 
-    static int Cost(Item i) => i.Kind == "tool_call"
-        ? (i.Title?.Length ?? 0) + 20 + (PeerInput(i)?.Sum(p => p.Value is JsonValue v && v.TryGetValue<string>(out var s) ? s.Length : 0) ?? 0)
-        : i.Text.Length;
+    static int Cost(Item i)
+    {
+        if (i.Kind != "tool_call") return i.Text.Length;
+        var input = PeerInput(i);
+        if (i.Agent == "codex-acp" && input?["arguments"] is JsonObject arguments) input = arguments;
+        return (i.Title?.Length ?? 0) + 20 + (input?.Sum(p => p.Value is JsonValue v && v.TryGetValue<string>(out var s) ? s.Length : 0) ?? 0);
+    }
 
     /// <summary>Messages, thoughts and tool calls in journal order, the chunks of one message merged.</summary>
-    static List<Item> Items(IReadOnlyList<JsonNode> journal)
+    static List<Item> Items(IReadOnlyList<JsonNode> journal, string? agent)
     {
         var items = new List<Item>();
         var tools = new Dictionary<string, Item>(StringComparer.Ordinal);
@@ -150,7 +155,7 @@ internal static partial class SessionReader
                     var id = (string?)u["toolCallId"] ?? "";
                     if (!tools.TryGetValue(id, out var tool))
                     {
-                        tool = new Item("tool_call", index) { ToolCallId = id, Meta = u["_meta"]?.DeepClone() as JsonObject };
+                        tool = new Item("tool_call", index) { ToolCallId = id, Meta = u["_meta"]?.DeepClone() as JsonObject, Agent = agent };
                         tools[id] = tool;
                         items.Add(tool);
                     }
@@ -214,13 +219,15 @@ internal static partial class SessionReader
     /// </summary>
     static JsonObject? PeerInput(Item i)
     {
-        if (i.RawInput is not { } raw || PeerTool(i.Title) is not { } tool) return null;
+        if (i.RawInput is not { } raw || PeerTool(i.Title, i.Agent, raw, i.Meta) is not { } tool) return null;
+        var codexInput = i.Agent == "codex-acp" && (string?)raw["server"] == "gorynych" && raw["arguments"] is JsonObject;
+        if (codexInput) raw = (JsonObject)raw["arguments"]!;
         var kept = new JsonObject();
         foreach (var (key, value) in raw)
             kept[key] = value is JsonValue v && v.TryGetValue<string>(out var text) && (tool, key) is not (("reply", "text") or ("ask_agent", "question") or ("send_message", "text") or ("reply_message", "text"))
                 ? CutAtWord(text, PeerInputLimit)
                 : value?.DeepClone();
-        return kept;
+        return codexInput ? new JsonObject { ["server"] = "gorynych", ["tool"] = tool, ["arguments"] = kept } : kept;
     }
 
     /// <summary>
@@ -251,8 +258,20 @@ internal static partial class SessionReader
     }
 
     /// <summary>The gorynych server's tool a title names whose input says what a session decided; null for any other.</summary>
-    public static string? PeerTool(string? title) =>
-        ToolName(title) is ("ask_agent" or "reply" or "send_message" or "reply_message" or "spawn_session" or "archive_session" or "restore_session", "gorynych") and var (tool, _) ? tool : null;
+    public static string? PeerTool(string? title, string? agent = null, JsonObject? input = null, JsonObject? meta = null)
+    {
+        var named = ToolName(title);
+        var tool = named.Server == "gorynych" ? named.Tool : null;
+        if (tool is null && agent is "claude-acp" or "codex-acp")
+        {
+            if (title is not null && title.StartsWith("gorynych: ", StringComparison.Ordinal)) tool = title[10..];
+            else if (agent == "claude-acp" && (string?)meta?["claudeCode"]?["toolName"] is { } native && native.StartsWith("mcp__gorynych__", StringComparison.Ordinal)) tool = native[15..];
+            else if (agent == "codex-acp" && (string?)input?["server"] == "gorynych") tool = (string?)input?["tool"];
+        }
+        if (tool is "ask_agent" or "reply" or "send_message" or "reply_message" or "spawn_session" or "archive_session" or "restore_session") return tool;
+        return agent is "claude-acp" or "codex-acp" && tool is not null &&
+            GorynychProtocol.PeerTools.Contains("mcp__gorynych__" + tool, StringComparer.Ordinal) ? tool : null;
+    }
 
     [GeneratedRegex("^mcp__(.+?)__(.+)$")]
     private static partial Regex McpName();

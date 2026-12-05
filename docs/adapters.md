@@ -1106,6 +1106,9 @@ close, delete and shutdown. The service asks once per session (the overlay keeps
 
 ## Oh My Pi
 
+Follow-up: omp does not yet have a host-owned process containment boundary for the whole
+agent tree after an early wrapper exit or host crash.
+
 The adapter starts `omp --mode acp --config <data>/omp/gorynych.yml` in its own data folder.
 The executable is found on PATH or set with `--omp-executable`. At adapter startup a
 five-second, fail-open `omp --version` check warns for unknown or unchecked versions; 19.3.0
@@ -1436,3 +1439,63 @@ Gorynych implements the de-facto v1 `_meta.terminal_info`, `terminal_output`, an
 When known, `terminal_info` includes the full `command` and absolute `cwd`, corresponding to ACP v2 `terminal_update.command` and `terminal_update.cwd`. Our Zed fork displays the command from this metadata.
 
 ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/terminal-output.mdx) is Preview since 2026-11-20. Agent-owned display-only terminals are referenced by `terminalId` in tool-call content. `terminal_update` carries `command` (SHOULD on the first update), absolute `cwd`, and optional `size`; base64 `terminal_output_chunk` events and snapshots support output and replay. A `command` permission subject requires `command` and `cwd`. Client-owned `terminal/create` is removed. The [v2 security guidance](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/tool-calls.mdx) says clients SHOULD present titles as agent-authored text and show commands in full; auto-approval SHOULD NOT rely only on title or description. When moving to v2, map Bash and PowerShell to display terminals with command and cwd, and permissions to the command subject.
+
+## Claude ACP (preview)
+
+`claude-acp` runs the upstream `claude-agent-acp` executable from PATH, or from
+`--claude-acp-executable`, over stdio. It sets `CLAUDE_CODE_EXECUTABLE` to the installed
+`claude` on PATH (Claude Code 2.1.328 or newer is required). Startup warns, without refusing,
+when the bounded version check does not identify the checked version, 0.115.0.
+
+This is an early preview. The service removes durable permission choices such as
+`allow-with-updates` and Skill rules before pre-approval or display; Claude's
+`exit-plan-*` choices that set the current session's mode remain available. It supplies
+the gorynych peer tools through `allowedTools`, recognizes their upstream titles and marks
+`bypassPermissions` full access. On new, load and resume, peer instructions go through
+`_meta.claudeCode.options.systemPrompt` as `{type: "preset", preset: "claude_code", append: ...}`:
+the installed adapter spreads these SDK options after its own computed prompt, so the explicit
+preset retains Claude Code's default instructions and appends the peer instructions. The service
+does not send ACP `systemPrompt` to this adapter, whose advertised ACP mode is override only.
+Existing preset append text and other options are kept; a conflicting replacement is refused.
+
+## Codex ACP (preview)
+
+`codex-acp` runs the upstream `codex-acp` executable from PATH, or from
+`--codex-acp-executable`, over stdio. It sets `CODEX_PATH` to the installed `codex` on PATH,
+so upstream does not choose its bundled executable. Startup warns, without refusing, when
+its bounded version check does not identify the checked version, 2.13.0.
+
+This is an early preview. The service removes persistent exec-policy, network-policy and
+MCP approval choices, while retaining known turn- and session-scoped choices. It recognizes
+upstream peer-tool titles and marks `agent-full-access` full access. Peer instructions are
+sent as ACP `systemPrompt` in append mode on new, load and resume. Upstream refuses changing
+them on a loaded session unless it is idle and persisted (and has no running background
+terminal); that native error is relayed, not retried without the instructions.
+
+Both previews retain one-time allow and reject options, except known persistent allow IDs;
+only checked session-scoped persistent-kind IDs are retained. Other persistent-kind options
+are omitted, and an answer selecting an omitted option is cancelled. A request without a
+one-time reject is cancelled rather than shown or pre-approved.
+
+When either preview reopens a session, the service compares the last config options it has in
+memory with the agent's answer, reapplies differences model first, and checks each answer before
+the session takes work. If restoration fails it closes the reopened session and reports the error.
+The configuration is not persisted by the service across a complete stop with no surviving host;
+when no previous state is available, the native values are used. `--no-peers` omits the peer
+instructions. Replay alignment and peer-result parsing remain to be built, and neither adapter
+has been run through the live service matrix.
+
+Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.
+The generation includes the executable path and its fingerprint, plus package metadata and
+entry point for a recognized npm package. Identity is sampled on the host maintenance tick,
+and a change is published after two matching samples; read failures retain the last identity.
+Old hosts move sessions when idle using the usual
+host update protocol. Windows npm `.cmd` shims are launched through `cmd.exe`. The proxy
+neither edits native configuration nor performs authentication.
+
+On Windows the upstream process is assigned to a host-owned kill-on-close Job object; the
+job closes on adapter disposal or wrapper exit. On Unix it runs in its own process group,
+which is killed on disposal or wrapper exit. Linux requires `setsid`; macOS uses the system
+Perl's `POSIX::setsid`. The Windows process starts before assignment to the job: a child
+started in that interval, or a host crash in that interval, can escape containment. Unix
+host-crash cleanup is not established.

@@ -417,3 +417,46 @@ Candidates for upstream PRs: an append mode in `claude-agent-acp`, a read-only o
 
 Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (Codex, plus
 6,300 generated).
+
+### Upstream ACP previews in Gorynych
+
+The standalone upstream audit below does not establish service integration. Both preview
+adapters have a stdio launch path and a bounded version warning; their remaining matrix is
+unchecked until the service matrix is run. Persistent permission choices are filtered, while
+known turn- and session-scoped choices remain available.
+
+| Feature | Claude ACP preview | Codex ACP preview |
+| --- | --- | --- |
+| C1 | ❔ | ❔ |
+| C2 | ❔ | ❔ |
+| C3 | ❔ | ❔ |
+| C4 | ❔ | ❔ |
+| C5 | ❔ | ❔ |
+| C6 | ❔ | ❔ |
+| C7 | ❔ | ❔ |
+| C8 | ❔ | ❔ |
+| C9 | ❔ | ❔ |
+| C10 | ❔ | ❔ |
+| C11 | ❔ | ❔ |
+| C12 | ❔ | ❔ |
+| P1 | ❔ | ❔ |
+| P2 | ❔ | ❔ |
+| P3 | ❔ | ❔ |
+| P4 | ❔ | ❔ |
+| P5 | ❔ | ❔ |
+| P6 | ❔ | ❔ |
+| P7 | ❔ | ❔ |
+| P8 | ❔ | ❔ |
+| P9 | ❔ | ❔ |
+| F1 | ❔ | ❔ |
+| F2 | ❔ | ❔ |
+| F3 | ❔ | ❔ |
+| F4 | ❔ | ❔ |
+| F5 | ❔ | ❔ |
+| F6 | ❔ | ❔ |
+| F7 | ❔ | ❔ |
+| F8 | ❔ | ❔ |
+| F9 | ❔ | ❔ |
+| F10 | ❔ | ❔ |
+| F11 | ❔ | ❔ |
+| F12 | ❔ | ❔ |
