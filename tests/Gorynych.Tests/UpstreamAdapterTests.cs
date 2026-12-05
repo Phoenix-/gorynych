@@ -237,4 +237,35 @@ public sealed class UpstreamAdapterTests
         adapter.RefreshGenerationIdentity(); adapter.RefreshGenerationIdentity();
         Assert.AreNotEqual(old, adapter.GenerationIdentity);
     }
+
+    [TestMethod]
+    public void NpmLinkOutsideNodeModulesTracksOnlyMatchingPackage()
+    {
+        var root = TestDirs.New();
+        var bin = Path.Combine(root, "global", "bin");
+        var package = Path.Combine(root, "work", "linked-checkout");
+        var dist = Path.Combine(package, "dist");
+        Directory.CreateDirectory(bin);
+        Directory.CreateDirectory(dist);
+        var entry = Path.Combine(dist, "index.js");
+        var metadata = Path.Combine(package, "package.json");
+        var unrelated = Path.Combine(dist, "package.json");
+        File.WriteAllText(entry, "entry");
+        File.WriteAllText(metadata, "{\"name\":\"@agentclientprotocol/codex-acp\",\"version\":\"1\"}");
+        File.WriteAllText(unrelated, "{\"name\":\"other\",\"version\":\"1\"}");
+        var shim = Path.Combine(bin, "codex-acp");
+        try { File.CreateSymbolicLink(shim, entry); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        { Assert.Inconclusive("Creating a symbolic link is unavailable: " + e.Message); }
+        var adapter = new UpstreamAdapter("codex-acp", shim, root);
+        adapter.RefreshGenerationIdentity(); adapter.RefreshGenerationIdentity();
+        var first = adapter.GenerationIdentity;
+        Assert.IsNotNull(first);
+        File.WriteAllText(unrelated, "{\"name\":\"other\",\"version\":\"changed\"}");
+        adapter.RefreshGenerationIdentity(); adapter.RefreshGenerationIdentity();
+        Assert.AreEqual(first, adapter.GenerationIdentity, "unrelated nested metadata is ignored");
+        File.WriteAllText(metadata, "{\"name\":\"@agentclientprotocol/codex-acp\",\"version\":\"22\"}");
+        adapter.RefreshGenerationIdentity(); adapter.RefreshGenerationIdentity();
+        Assert.AreNotEqual(first, adapter.GenerationIdentity, "the linked package update changes identity");
+    }
 }

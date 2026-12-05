@@ -41,23 +41,32 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
             path = Path.GetFullPath(path);
             var files = new List<string> { path };
             var folder = Path.GetDirectoryName(path)!;
-            var candidates = new List<string>();
+            var candidates = new List<(string Package, string Entry)>();
             var filename = Path.GetFileName(path);
-            if (string.Equals(filename, Bin, StringComparison.OrdinalIgnoreCase) || string.Equals(filename, Bin + ".cmd", StringComparison.OrdinalIgnoreCase))
+            var resolved = new FileInfo(path).ResolveLinkTarget(true)?.FullName;
+            if (resolved is not null)
             {
-                candidates.Add(Path.GetFullPath(Path.Combine(folder, "..", "@agentclientprotocol", Bin)));
-                candidates.Add(Path.Combine(folder, "node_modules", "@agentclientprotocol", Bin));
+                // npm link can target a checkout outside node_modules, with any package entry path.
+                var directory = new DirectoryInfo(Path.GetDirectoryName(resolved)!);
+                for (var depth = 0; directory is not null && depth < 8; depth++, directory = directory.Parent)
+                    candidates.Add((directory.FullName, resolved));
             }
-            var target = new FileInfo(path).ResolveLinkTarget(true)?.FullName ?? path;
-            if (Path.GetFileName(target) == "index.js")
+            else if (Path.GetFileName(path) == "index.js")
             {
-                var dir = new DirectoryInfo(Path.GetDirectoryName(target)!);
+                var dir = new DirectoryInfo(Path.GetDirectoryName(path)!);
                 if (dir.Name == "dist" && dir.Parent is { } package && package.Name == Bin &&
                     package.Parent?.Name == "@agentclientprotocol" && package.Parent.Parent?.Name == "node_modules")
-                    candidates.Add(package.FullName);
+                    candidates.Add((package.FullName, path));
+            }
+            if (string.Equals(filename, Bin, StringComparison.OrdinalIgnoreCase) || string.Equals(filename, Bin + ".cmd", StringComparison.OrdinalIgnoreCase))
+            {
+                var local = Path.GetFullPath(Path.Combine(folder, "..", "@agentclientprotocol", Bin));
+                var global = Path.Combine(folder, "node_modules", "@agentclientprotocol", Bin);
+                candidates.Add((local, Path.Combine(local, "dist", "index.js")));
+                candidates.Add((global, Path.Combine(global, "dist", "index.js")));
             }
             var foundPackage = false;
-            foreach (var package in candidates)
+            foreach (var (package, entry) in candidates)
             {
                 var metadata = Path.Combine(package, "package.json");
                 if (!File.Exists(metadata)) continue;
@@ -65,7 +74,7 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
                 if (!document.RootElement.TryGetProperty("name", out var packageName) ||
                     packageName.GetString() != "@agentclientprotocol/" + Bin) continue;
                 files.Add(metadata);
-                files.Add(Path.Combine(package, "dist", "index.js"));
+                files.Add(entry);
                 lock (identityGate) knownPackage = package;
                 foundPackage = true;
                 break;
