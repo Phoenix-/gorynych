@@ -1131,7 +1131,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         runKind = null;
     }
 
-    readonly Dictionary<string, string> toolTitles = [];
+    readonly Dictionary<string, JsonObject> toolTitles = [];
     readonly Queue<string> toolTitleOrder = new();
 
     /// <summary>
@@ -1140,13 +1140,19 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// </summary>
     public string? ToolTitle(string toolCallId)
     {
-        lock (toolTitles) return toolTitles.GetValueOrDefault(toolCallId);
+        lock (toolTitles) return (string?)toolTitles.GetValueOrDefault(toolCallId)?["title"];
+    }
+
+    /// <summary>The last published title and structured identity for an approval naming only a call ID.</summary>
+    public JsonObject? ToolIdentity(string toolCallId)
+    {
+        lock (toolTitles) return toolTitles.GetValueOrDefault(toolCallId)?.DeepClone().AsObject();
     }
 
     void RememberToolTitle(JsonObject update)
     {
         if ((string?)update["sessionUpdate"] is not ("tool_call" or "tool_call_update")
-            || (string?)update["toolCallId"] is not { } id || (string?)update["title"] is not { Length: > 0 } title) return;
+            || (string?)update["toolCallId"] is not { Length: > 0 } id) return;
         lock (toolTitles)
         {
             if (!toolTitles.ContainsKey(id))
@@ -1154,9 +1160,20 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 toolTitleOrder.Enqueue(id);
                 if (toolTitleOrder.Count > 64) toolTitles.Remove(toolTitleOrder.Dequeue());
             }
-            toolTitles[id] = title;
+            if (!toolTitles.TryGetValue(id, out var saved) || (string?)update["sessionUpdate"] == "tool_call")
+                toolTitles[id] = saved = new JsonObject();
+            if (update.ContainsKey("title")) saved["title"] = update["title"]?.DeepClone();
+            if (update.ContainsKey("rawInput"))
+                saved["rawInput"] = update["rawInput"] is JsonObject input
+                    ? new JsonObject { ["server"] = IdentityValue(input["server"]), ["tool"] = IdentityValue(input["tool"]) } : null;
+            if (update["_meta"] is JsonObject meta && meta.ContainsKey("claudeCode"))
+                saved["_meta"] = new JsonObject { ["claudeCode"] = meta["claudeCode"] is JsonObject claude
+                    ? new JsonObject { ["toolName"] = IdentityValue(claude["toolName"]) } : null };
         }
     }
+
+    static JsonNode? IdentityValue(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) && text.Length <= 128
+        ? JsonValue.Create(text) : null;
 
     /// <summary>
     /// Sends an update to the attached clients that <paramref name="to"/> picks, without journaling

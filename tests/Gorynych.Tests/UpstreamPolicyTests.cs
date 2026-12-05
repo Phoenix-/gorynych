@@ -13,6 +13,51 @@ public sealed class UpstreamPolicyTests
     static string[] Ids(JsonObject request) => request["options"]!.AsArray().Select(x => (string)x!["optionId"]!).ToArray();
 
     [TestMethod]
+    public void UnknownRejectOnceIsRetainedAndMissingRejectFailsClosed()
+    {
+        foreach (var agent in new[] { "claude-acp", "codex-acp" })
+        {
+            var request = Parse("""{"options":[{"optionId":"new-allow","name":"Once","kind":"allow_once"},{"optionId":"new-reject","name":"No","kind":"reject_once"},{"optionId":"allow-with-updates","name":"Persistent disguised","kind":"allow_once"},{"optionId":"never-again","name":"Always","kind":"reject_always"}]}""");
+            var safe = UpstreamPermissionPolicy.Filter(agent, request);
+            CollectionAssert.AreEqual(new[] { "new-allow", "new-reject" }, Ids(safe));
+            Assert.IsTrue(UpstreamPermissionPolicy.HasReject(safe));
+            safe["options"]!.AsArray().Clear();
+            Assert.IsFalse(UpstreamPermissionPolicy.HasReject(safe));
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task InvalidClaudeMetaDoesNotReserveAnOpeningHost()
+    {
+        var adapter = new ScriptedAdapter("claude-acp", (agent, req, ct) => req.Method == AcpMethods.Agent.Initialize
+            ? Task.FromResult(ScriptedAgent.Init()) : throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method));
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", Hosts = hosts, HostToken = InProcessHosts.Token,
+            CleanupQuietPeriod = TimeSpan.Zero, PeerServerCommand = ["fake-peer-server"],
+        }, [adapter]);
+        hosts.Service = conductor;
+        var host = conductor.Agents["claude-acp"];
+        await host.GetAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+        var link = host.Links.Single();
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+                ["_meta"] = Parse("""{"claudeCode":{"options":{"systemPrompt":"replacement"}}}""") }).WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        Assert.AreEqual(0, link.Opening, "invalid metadata must not leave an opening reservation");
+        Assert.IsFalse(adapter.Methods.Contains(AcpMethods.Agent.SessionNew));
+        var stopped = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStop, new JsonObject
+        {
+            ["all"] = false, ["wait"] = true, ["timeoutSeconds"] = 5, ["agents"] = new JsonArray("claude-acp"),
+        }).WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.AreEqual(true, (bool?)stopped?["stopped"]);
+        Assert.AreEqual(0, await hosts["claude-acp"].Run.WaitAsync(TimeSpan.FromSeconds(20)));
+    }
+
+    [TestMethod]
     public void RecordedPeerPermissionShapes_KeepOnlyOnceAndSession()
     {
         // Redacted from claude-turn.jsonl and codex-turn.jsonl in the 0.115.0 / 2.13.0 audit.
@@ -74,6 +119,9 @@ public sealed class UpstreamPolicyTests
         JsonNode? answer = null;
         JsonNode? newMeta = null;
         var peer = false;
+        var contradict = false;
+        var badPublished = false;
+        var omitReject = false;
         var adapter = new ScriptedAdapter(name, async (agent, req, ct) =>
         {
             if (req.Method == AcpMethods.Agent.Initialize) return ScriptedAgent.Init();
@@ -84,20 +132,30 @@ public sealed class UpstreamPolicyTests
             }
             if (req.Method == AcpMethods.Agent.SessionPrompt)
             {
-                if (peer && name == "codex-acp")
+                if (peer)
                     await agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
                     {
                         ["sessionId"] = "fake", ["update"] = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t",
                             ["title"] = "gorynych: send_message", ["kind"] = "execute", ["status"] = "in_progress",
-                            ["rawInput"] = Parse("""{"server":"gorynych","tool":"send_message","arguments":{}}""") },
+                            ["rawInput"] = name == "codex-acp" ? Parse(badPublished ? """{"server":"other","tool":"send_message","arguments":{}}""" : """{"server":"gorynych","tool":"send_message","arguments":{}}""") : new JsonObject(),
+                            ["_meta"] = name == "claude-acp" ? Parse(badPublished ? """{"claudeCode":{"toolName":"Bash"}}""" : """{"claudeCode":{"toolName":"mcp__gorynych__send_message"}}""") : new JsonObject() },
                     });
+                var call = new JsonObject { ["toolCallId"] = "t", ["title"] = peer ? null : "Bash" };
+                if (contradict)
+                {
+                    call["title"] = "gorynych: send_message";
+                    if (name == "codex-acp") call["rawInput"] = Parse("""{"server":"other","tool":"send_message","arguments":{}}""");
+                    else call["_meta"] = Parse("""{"claudeCode":{"toolName":"Bash"}}""");
+                }
+                var options = new JsonArray(
+                    new JsonObject { ["optionId"] = once, ["name"] = "Once", ["kind"] = "allow_once" },
+                    new JsonObject { ["optionId"] = persistent, ["name"] = "Always", ["kind"] = "allow_always" });
+                if (!omitReject) options.Add(new JsonObject { ["optionId"] = "new-reject-id", ["name"] = "No", ["kind"] = "reject_once" });
                 answer = await agent.Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, new JsonObject
                 {
                     ["sessionId"] = "fake",
-                    ["toolCall"] = new JsonObject { ["toolCallId"] = "t", ["title"] = peer ? name == "codex-acp" ? null : "gorynych: send_message" : "Bash" },
-                    ["options"] = new JsonArray(
-                        new JsonObject { ["optionId"] = once, ["name"] = "Once", ["kind"] = "allow_once" },
-                        new JsonObject { ["optionId"] = persistent, ["name"] = "Always", ["kind"] = "allow_always" }),
+                    ["toolCall"] = call,
+                    ["options"] = options,
                 }, ct);
                 return Parse("""{"stopReason":"end_turn"}""");
             }
@@ -111,12 +169,26 @@ public sealed class UpstreamPolicyTests
         if (name == "claude-acp") Assert.IsTrue(newMeta!["claudeCode"]!["options"]!["allowedTools"]!.AsArray().Count > 0);
         JsonObject Prompt() => new() { ["sessionId"] = "fake", ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }) };
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt());
-        CollectionAssert.AreEqual(new[] { once }, client.Approvals.Single().Options.Select(o => o.OptionId).ToArray());
+        CollectionAssert.AreEqual(new[] { once, "new-reject-id" }, client.Approvals.Single().Options.Select(o => o.OptionId).ToArray());
         Assert.AreEqual("cancelled", (string?)answer!["outcome"]!["outcome"], "the client cannot choose a removed option");
         peer = true;
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt());
         Assert.AreEqual(1, client.Approvals.Count, "peer permission was pre-allowed");
         Assert.AreEqual(once, (string?)answer!["outcome"]!["optionId"]);
+        contradict = true;
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt());
+        Assert.AreEqual(2, client.Approvals.Count, "conflicting direct identity must not use the recorded peer identity");
+        Assert.AreEqual("cancelled", (string?)answer!["outcome"]!["outcome"]);
+        contradict = false;
+        badPublished = true;
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt());
+        Assert.AreEqual(3, client.Approvals.Count, "a conflicting published identity must not be pre-approved by ID alone");
+        Assert.AreEqual("cancelled", (string?)answer!["outcome"]!["outcome"]);
+        badPublished = false;
+        omitReject = true;
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt());
+        Assert.AreEqual(3, client.Approvals.Count, "a request without a reject option is not sent or pre-allowed");
+        Assert.AreEqual("cancelled", (string?)answer!["outcome"]!["outcome"]);
     }
 
     [TestMethod]
@@ -144,13 +216,19 @@ public sealed class UpstreamPolicyTests
     {
         var claude = Parse("""{"_meta":{"claudeCode":{"toolName":"mcp__gorynych__send_message"}}}""");
         var codex = Parse("""{"rawInput":{"server":"gorynych","tool":"send_message","arguments":{"text":"hi"}}}""");
-        Assert.IsTrue(Conductor.IsPreAllowedPeer("claude-acp", "gorynych: send_message", null));
-        Assert.IsTrue(Conductor.IsPreAllowedPeer("claude-acp", null, claude));
-        Assert.IsTrue(Conductor.IsPreAllowedPeer("codex-acp", null, codex));
+        Assert.IsFalse(Conductor.IsPreAllowedPeer("claude-acp", "gorynych: send_message", null));
+        Assert.IsFalse(Conductor.IsPreAllowedPeer("claude-acp", null, claude));
+        Assert.IsFalse(Conductor.IsPreAllowedPeer("codex-acp", null, codex));
+        Assert.IsTrue(Conductor.IsPreAllowedPeer("claude-acp", "gorynych: send_message", claude));
+        Assert.IsTrue(Conductor.IsPreAllowedPeer("codex-acp", "gorynych: send_message", codex));
         Assert.IsFalse(Conductor.IsPreAllowedPeer("codex", "gorynych: send_message", codex));
         Assert.IsFalse(Conductor.IsPreAllowedPeer("claude-acp", "gorynych: send_message_extra", null));
         codex["rawInput"]!["server"] = "other";
-        Assert.IsFalse(Conductor.IsPreAllowedPeer("codex-acp", null, codex));
+        Assert.IsFalse(Conductor.IsPreAllowedPeer("codex-acp", "gorynych: send_message", codex));
+        claude["_meta"]!["claudeCode"]!["toolName"] = "Bash";
+        Assert.IsFalse(Conductor.IsPreAllowedPeer("claude-acp", "gorynych: send_message", claude));
+        claude["_meta"]!["claudeCode"]!["toolName"] = "mcp__gorynych__list_agents";
+        Assert.IsFalse(Conductor.IsPreAllowedPeer("claude-acp", "gorynych: send_message", claude));
         Assert.AreEqual("send_message", SessionReader.PeerTool("gorynych: send_message", "codex-acp"));
         Assert.AreEqual("list_agents", SessionReader.PeerTool("gorynych: list_agents", "claude-acp"));
         Assert.IsNull(SessionReader.PeerTool("gorynych: list_agents", "claude"));

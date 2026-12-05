@@ -1472,8 +1472,10 @@ sent as ACP `systemPrompt` in append mode on new, load and resume. Upstream refu
 them on a loaded session unless it is idle and persisted (and has no running background
 terminal); that native error is relayed, not retried without the instructions.
 
-Both previews use an allowlist of the checked versions' option IDs and kinds; unknown options
-are omitted and an answer selecting an omitted option is cancelled.
+Both previews retain one-time allow and reject options, except known persistent allow IDs;
+only checked session-scoped persistent-kind IDs are retained. Other persistent-kind options
+are omitted, and an answer selecting an omitted option is cancelled. A request without a
+one-time reject is cancelled rather than shown or pre-approved.
 
 When either preview reopens a session, the service compares the last config options it has in
 memory with the agent's answer, reapplies differences model first, and checks each answer before

@@ -2116,7 +2116,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (request.Method == AcpMethods.Client.SessionRequestPermission && UpstreamPermissionPolicy.Applies(host.Name) && request.Params is JsonObject permission)
         {
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
-            if (filteredPermission["options"] is not JsonArray { Count: > 0 })
+            if (!UpstreamPermissionPolicy.HasReject(filteredPermission))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
         if (request.Method == AcpMethods.Client.SessionRequestPermission && PreAllowed(host.Name, filteredPermission ?? request.Params, feed) is { } optionId)
@@ -2309,6 +2309,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var choices = ConfigChoicesFor(host.Name,
             ExplicitConfigOptions(request.Meta?[GorynychProtocol.MetaConfigOptions], "gorynych/configOptions on session/new"));
         if (choices.Count > 0) RequireConfigOptions(request, choices);
+        // Validate vendor metadata before reserving a host opening.
+        request.Meta = PeerMetaFor(host, request.Meta);
         var rpc = await host.OpenTargetAsync(null, ct);
         // A stop may have begun while the host was opening: do not create a session in it after all.
         if (IsStopping(host.Name))
@@ -2320,7 +2322,6 @@ public sealed partial class Conductor : IAsyncDisposable
         var managedPeer = options.PeerServerCommand is { Count: > 0 } && !HasClientPeerServer(request.McpServers) && PeerProofSupported(host, rpc);
         request.McpServers = WithPeers(request.McpServers, token, managedPeer);
         request.SystemPrompt = SystemPromptFor(host);
-        request.Meta = PeerMetaFor(host, request.Meta);
         NewSessionResponse response;
         try
         {
@@ -6106,22 +6107,33 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     static string? PreAllowed(string agent, JsonNode? @params, SessionFeed feed)
     {
-        if (AcpJson.FromNode<RequestPermissionRequest>(@params) is not { } request
-            || !IsPreAllowedPeer(agent, request.ToolCall.Title ?? feed.ToolTitle(request.ToolCall.ToolCallId), @params?["toolCall"])) return null;
+        if (AcpJson.FromNode<RequestPermissionRequest>(@params) is not { } request) return null;
+        var call = @params?["toolCall"] as JsonObject;
+        var recorded = feed.ToolIdentity(request.ToolCall.ToolCallId);
+        var title = request.ToolCall.Title ?? (string?)recorded?["title"];
+        if (agent is "claude-acp" or "codex-acp")
+        {
+            var suppliedIdentity = agent == "claude-acp" ? (call?["_meta"] as JsonObject)?.ContainsKey("claudeCode") == true : call?.ContainsKey("rawInput") == true;
+            if (!IsPreAllowedPeer(agent, title, suppliedIdentity ? call : recorded)) return null;
+        }
+        else if (!IsPreAllowedPeer(agent, title, call)) return null;
         return (request.Options.FirstOrDefault(o => o.Kind == PermissionOptionKind.AllowOnce)
             ?? request.Options.FirstOrDefault(o => o.Kind.Value.StartsWith("allow", StringComparison.Ordinal)))?.OptionId;
     }
 
     internal static bool IsPreAllowedPeer(string agent, string? title, JsonNode? call)
     {
-        if (title is not null && PreAllowedTools.Contains(title)) return true;
-        if (agent is not ("claude-acp" or "codex-acp")) return false;
+        if (agent is not ("claude-acp" or "codex-acp")) return title is not null && PreAllowedTools.Contains(title);
         const string prefix = "gorynych: ";
-        if (title is not null && title.StartsWith(prefix, StringComparison.Ordinal) &&
-            PreAllowedTools.Contains("mcp__gorynych__" + title[prefix.Length..])) return true;
-        if (agent == "claude-acp" && (string?)call?["_meta"]?["claudeCode"]?["toolName"] is { } name && PreAllowedTools.Contains(name)) return true;
-        return agent == "codex-acp" && (string?)call?["rawInput"]?["server"] == "gorynych" &&
-            (string?)call?["rawInput"]?["tool"] is { } tool && PreAllowedTools.Contains("mcp__gorynych__" + tool);
+        if (title is null || !title.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var name = "mcp__gorynych__" + title[prefix.Length..];
+        if (!PreAllowedTools.Contains(name)) return false;
+        if (agent == "claude-acp")
+            return (call?["_meta"] as JsonObject)?["claudeCode"] is JsonObject claude && Text(claude["toolName"]) == name;
+        return call?["rawInput"] is JsonObject input && Text(input["server"]) == "gorynych" &&
+            Text(input["tool"]) is { } tool && "mcp__gorynych__" + tool == name;
+
+        static string? Text(JsonNode? value) => value is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
     }
 
     /// <summary>
