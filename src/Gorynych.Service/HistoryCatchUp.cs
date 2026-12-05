@@ -79,8 +79,12 @@ internal static class HistoryCatchUp
                     var (suffix, divergent) = MessageSuffix(mine, theirs);
                     var updates = replayed == Replayed.AfterMark
                         ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
-                    updates.AddRange(suffix);
-                    updates.AddRange(history.Skip(at).Where(u => AnchorId(u) != key && !known.Contains(KnownKey(u))));
+                    foreach (var update in history.Skip(at))
+                        if (AnchorId(update) == key)
+                        {
+                            if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
+                        }
+                        else if (!known.Contains(KnownKey(update))) updates.Add(update);
                     return Appending(updates, native: true, trimmed: replayed == Replayed.AfterMark && dropped, divergent ? "aligned by ID; message content diverged" : "aligned by ID and content");
                 }
                 return Appending(history.Skip(at).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
@@ -99,7 +103,16 @@ internal static class HistoryCatchUp
                 {
                     var mine = parts.Where(p => AnchorId(p) == id).ToList();
                     var (suffix, divergent) = MessageSuffix(mine, theirs);
-                    return Appending(suffix.Concat(history.Skip(from).Where(u => !known.Contains(KnownKey(u)))), native: true, trimmed: false,
+                    var start = history.FindIndex(u => AnchorId(u) == id);
+                    var updates = new List<JsonObject>();
+                    foreach (var update in suffix.Count > 0 ? history.Skip(start).Take(from - start) : [])
+                        if (AnchorId(update) == id)
+                        {
+                            if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
+                        }
+                        else if ((string?)update["sessionUpdate"] != "user_message_chunk" && !known.Contains(KnownKey(update))) updates.Add(update);
+                    updates.AddRange(history.Skip(from).Where(u => !known.Contains(KnownKey(u))));
+                    return Appending(updates, native: true, trimmed: false,
                         why + (divergent ? "; message content diverged" : "; checked matching message"));
                 }
             }
@@ -108,7 +121,7 @@ internal static class HistoryCatchUp
         return Rewritten(journal, history, agent, dropped, why);
     }
 
-    sealed record MessageAtom(JsonObject Update, JsonObject Content, bool Text);
+    sealed record MessageAtom(List<JsonObject> Updates, JsonObject Content, bool Text);
 
     // Coalesce text regardless of stream chunk boundaries; media remains an atomic block.
     static List<MessageAtom> MessageAtoms(List<JsonObject> updates)
@@ -121,13 +134,16 @@ internal static class HistoryCatchUp
             var isText = (string?)content["type"] == "text" && content["text"] is JsonValue &&
                 (bool?)content["_meta"]?["gorynych/mediaEvicted"] != true;
             if (isText && result.LastOrDefault() is { Text: true } previous)
+            {
                 previous.Content["text"] = (string?)previous.Content["text"] + (string?)content["text"];
-            else result.Add(new MessageAtom((JsonObject)update.DeepClone(), content, isText));
+                previous.Updates.Add(update);
+            }
+            else result.Add(new MessageAtom([update], content, isText));
         }
         return result;
     }
 
-    static (List<JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay)
+    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay)
     {
         if (saved.Any(u => u["content"] is not JsonObject) || replay.Any(u => u["content"] is not JsonObject)) return ([], true);
         var mine = MessageAtoms(saved);
@@ -159,14 +175,21 @@ internal static class HistoryCatchUp
                 if (!JsonNode.DeepEquals(left["content"], right["content"])) return ([], true);
             }
         }
-        var suffix = new List<JsonObject>();
+        var suffix = new Dictionary<JsonObject, JsonObject>(ReferenceEqualityComparer.Instance);
         for (; i < theirs.Count; i++)
         {
             var atom = theirs[i];
-            var update = atom.Update.DeepClone().AsObject();
-            update["content"] = atom.Content.DeepClone();
-            if (offset > 0) { update["content"]!["text"] = ((string)atom.Content["text"]!)[offset..]; offset = 0; }
-            suffix.Add(update);
+            foreach (var original in atom.Updates)
+            {
+                var update = original.DeepClone().AsObject();
+                if (atom.Text)
+                {
+                    var text = (string?)update["content"]?["text"] ?? "";
+                    if (offset >= text.Length) { offset -= text.Length; continue; }
+                    if (offset > 0) { update["content"]!["text"] = text[offset..]; offset = 0; }
+                }
+                suffix.Add(original, update);
+            }
         }
         return (suffix, false);
     }

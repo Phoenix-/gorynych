@@ -193,6 +193,24 @@ public sealed class HistoryCatchUpTests
     }
 
     [TestMethod]
+    public void IdAlignment_EmitsNewToolBeforeLaterMessageSuffix()
+    {
+        JsonNode[] journal = [User("q", "u"), Agent("before", "m")];
+        var tool = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "new-tool", ["status"] = "completed" };
+        JsonObject[] replay = [User("q", "u"), Agent("be", "m"), Agent("fore", "m"), tool, Agent("af", "m"), Agent("ter", "m")];
+        foreach (var how in new[] { HistoryCatchUp.Replayed.All, HistoryCatchUp.Replayed.AfterMark })
+        {
+            var plan = HistoryCatchUp.Make(journal, replay, how, "Claude");
+            Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+            CollectionAssert.AreEqual(new[] { "tool_call", "agent_message_chunk", "agent_message_chunk" },
+                plan.Updates.Select(u => (string?)u["sessionUpdate"]).ToArray());
+            Assert.AreEqual("new-tool", (string?)plan.Updates[0]["toolCallId"]);
+            CollectionAssert.AreEqual(new[] { "agent: af", "agent: ter" }, Texts(plan.Updates));
+            Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, how, "Claude").Kind);
+        }
+    }
+
+    [TestMethod]
     public void IdAlignment_EvictedMediaMatchesOriginal()
     {
         JsonObject Media(string id) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = id,
@@ -237,6 +255,19 @@ public sealed class HistoryCatchUpTests
         CollectionAssert.AreEqual(new[] { "agent: lo", "user: next", "agent: done" }, Texts(plan.Updates));
         var again = HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude");
         Assert.AreEqual(HistoryCatchUp.Kind.Nothing, again.Kind);
+    }
+
+    [TestMethod]
+    public void TextFallback_EmitsNewToolBeforeLaterMessageSuffix()
+    {
+        JsonNode[] journal = [User("q", "u"), Agent("before", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        JsonObject[] replay = [User("q", "u"), Agent("before", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "new", ["status"] = "completed" }, Agent("after", "m")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        CollectionAssert.AreEqual(new[] { "tool_call", "agent_message_chunk" }, plan.Updates.Select(u => (string?)u["sessionUpdate"]).ToArray());
+        Assert.AreEqual("new", (string?)plan.Updates[0]["toolCallId"]);
+        Assert.AreEqual("after", (string?)plan.Updates[1]["content"]?["text"]);
+        JsonNode[] complete = [User("q", "u"), Agent("beforeafter", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make(complete, replay, HistoryCatchUp.Replayed.All, "Claude").Kind);
     }
 
     [TestMethod]
