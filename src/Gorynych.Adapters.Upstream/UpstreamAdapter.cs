@@ -122,14 +122,15 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
         log?.Invoke($"{name}: version {version ?? "unknown"}" + (version == expected ? "" : $"; warning: checked against {expected}"));
         var psi = StartInfo(path, dataDirectory);
         psi.Environment[name == "claude-acp" ? "CLAUDE_CODE_EXECUTABLE" : "CODEX_PATH"] = native;
-        var process = Process.Start(psi) ?? throw new InvalidOperationException(Bin + " did not start");
+        var contained = ContainedProcess.Start(psi);
+        var process = contained.Process;
         _ = Task.Run(async () => { string? line; while ((line = await process.StandardError.ReadLineAsync()) is not null) log?.Invoke(name + ": " + line); });
         var exited = process.WaitForExitAsync(CancellationToken.None);
         return new AgentInstance(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, exited, async () =>
         {
             try { process.StandardInput.Close(); } catch (Exception e) when (e is IOException or ObjectDisposedException) { }
-            if (await Task.WhenAny(exited, Task.Delay(6000)) != exited)
-                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            contained.Dispose();
+            await Task.WhenAny(exited, Task.Delay(6000));
             process.Dispose();
         });
     }

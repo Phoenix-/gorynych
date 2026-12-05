@@ -1472,5 +1472,9 @@ Old hosts move sessions when idle using the usual
 host update protocol. Windows npm `.cmd` shims are launched through `cmd.exe`. The proxy
 neither edits native configuration nor performs authentication.
 
-The upstream processes do not yet have a host-owned containment boundary for the whole
-process tree after an early wrapper exit or host crash.
+On Windows the upstream process is assigned to a host-owned kill-on-close Job object; the
+job closes on adapter disposal or wrapper exit. On Unix it runs in its own process group,
+which is killed on disposal or wrapper exit. Linux requires `setsid`; macOS uses the system
+Perl's `POSIX::setsid`. The Windows process starts before assignment to the job: a child
+started in that interval, or a host crash in that interval, can escape containment. Unix
+host-crash cleanup is not established.

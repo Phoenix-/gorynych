@@ -7,6 +7,53 @@ public sealed class UpstreamAdapterTests
 {
     [TestMethod]
     [DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CmdGrandchildDiesOnDisposeOrEarlyWrapperExit(bool earlyExit)
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Windows job containment test");
+        var root = TestDirs.New();
+        var native = Path.Combine(root, "codex.cmd");
+        var shim = Path.Combine(root, "upstream.cmd");
+        var pidFile = Path.Combine(root, "child.pid");
+        File.WriteAllText(native, "@exit /b 0\r\n");
+        var script = "$p=Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 300' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('" + pidFile.Replace("'", "''") + "',[string]$p.Id)";
+        File.WriteAllText(shim, "@echo off\r\nif \"%1\"==\"--version\" (echo 2.13.0 & exit /b 0)\r\npowershell.exe -NoProfile -Command \"" + script + "\"\r\n" + (earlyExit ? "exit /b 0\r\n" : "set /p value=\r\n"));
+        var previous = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", root + Path.PathSeparator + previous);
+            var agent = await new UpstreamAdapter("codex-acp", shim, root).StartAsync(CancellationToken.None);
+            var disposed = false;
+            try
+            {
+            var until = DateTime.UtcNow.AddSeconds(15);
+            while (!File.Exists(pidFile) && DateTime.UtcNow < until) await Task.Delay(50);
+            Assert.IsTrue(File.Exists(pidFile), "grandchild did not start");
+            var pid = int.Parse(await File.ReadAllTextAsync(pidFile));
+            if (!earlyExit)
+            {
+                using var running = System.Diagnostics.Process.GetProcessById(pid);
+                Assert.IsFalse(running.HasExited, "grandchild must be running before disposal");
+            }
+            if (earlyExit) await agent.Exited.WaitAsync(TimeSpan.FromSeconds(10));
+            else { await agent.DisposeAsync(); disposed = true; }
+            until = DateTime.UtcNow.AddSeconds(15);
+            bool alive()
+            {
+                try { using var child = System.Diagnostics.Process.GetProcessById(pid); return !child.HasExited; }
+                catch (ArgumentException) { return false; }
+            }
+            while (alive() && DateTime.UtcNow < until) await Task.Delay(50);
+            Assert.IsFalse(alive(), "grandchild survived its adapter");
+            }
+            finally { if (!disposed) await agent.DisposeAsync(); }
+        }
+        finally { Environment.SetEnvironmentVariable("PATH", previous); }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
     [DataRow("claude-acp", "claude", "CLAUDE_CODE_EXECUTABLE")]
     [DataRow("codex-acp", "codex", "CODEX_PATH")]
     public async Task CmdShimRelaysStdioAndGetsInstalledNativePath(string name, string native, string variable)
