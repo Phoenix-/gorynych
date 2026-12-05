@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Collections.Concurrent;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
@@ -10,6 +11,92 @@ public sealed class UpstreamPromptConfigTests
 {
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
     static JsonObject Parse(string text) => JsonNode.Parse(text)!.AsObject();
+
+    [TestMethod]
+    public async Task LegacyModelChangeKeepsKnownPermissionMode()
+    {
+        var adapter = new ScriptedAdapter("claude-acp", (agent, request, ct) => Task.FromResult<JsonNode?>(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => Parse("""{"sessionId":"fake","configOptions":[{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"manual","options":[{"value":"manual","name":"Manual"}]}]}"""),
+            "session/set_model" => new JsonObject(),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method),
+        }));
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }).WaitAsync(Wait);
+        await client.Rpc.SendRequestAsync("session/set_model", new JsonObject { ["sessionId"] = "fake", ["modelId"] = "haiku" }).WaitAsync(Wait);
+        Assert.IsFalse(conductor.Feed("fake").ReminderModeUncertain);
+    }
+
+    [TestMethod]
+    [DataRow("closed")]
+    [DataRow("late-reattach")]
+    [DataRow("already-live")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ReopenAndNewerManualModeAreSerialized(string routeCase)
+    {
+        var nativeMode = "bypassPermissions";
+        var changes = new ConcurrentQueue<string>();
+        JsonObject State(string mode) => Parse("""{"configOptions":[{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"VALUE","options":[{"value":"manual","name":"Manual"},{"value":"bypassPermissions","name":"Full"}]}]}""".Replace("VALUE", mode));
+        var adapter = new ScriptedAdapter("claude-acp", (agent, request, ct) =>
+        {
+            JsonNode? answer = request.Method switch
+            {
+                AcpMethods.Agent.Initialize => ScriptedAgent.Init(resume: true, close: true),
+                AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "fake", ["configOptions"] = State(nativeMode)["configOptions"]!.DeepClone() },
+                AcpMethods.Agent.SessionPrompt => Parse("""{"stopReason":"end_turn"}"""),
+                AcpMethods.Agent.SessionClose => new JsonObject(),
+                AcpMethods.Agent.SessionResume => Reopen(),
+                AcpMethods.Agent.SessionSetConfigOption => SetMode(),
+                _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method),
+            };
+            return Task.FromResult<JsonNode?>(answer);
+            JsonObject Reopen() { nativeMode = "manual"; return State(nativeMode); }
+            JsonObject SetMode() { nativeMode = (string)request.Params!["value"]!; changes.Enqueue(nativeMode); return State(nativeMode); }
+        });
+        await using var conductor = TestDirs.UnloadingAtOnce(TestDirs.New(), adapter);
+        await using var first = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        await using var second = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        var cwd = Path.GetTempPath();
+        await first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }).WaitAsync(Wait);
+        await first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = "fake", ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }) }).WaitAsync(Wait);
+        var host = conductor.Agents["claude-acp"];
+        var rpc = host.RouteOf("fake")!.Rpc;
+        if (routeCase == "already-live") conductor.Feed("fake").RequireReattachedOpen(rpc);
+        else
+        {
+            await first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = "fake" }).WaitAsync(Wait);
+            await LinkHarness.Until(() => !host.IsLive("fake"), "session unloaded before reopen");
+        }
+        var responseArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settingArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waitingAtGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        conductor.BeforeUpstreamConfigRestoreForTests = async () => { responseArrived.TrySetResult(); await release.Task; };
+        conductor.BeforeUpstreamSettingForTests = () => { settingArrived.TrySetResult(); return Task.CompletedTask; };
+        conductor.UpstreamSettingGateWaitForTests = completed => waitingAtGate.TrySetResult(completed);
+        try
+        {
+            var resume = first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = "fake", ["cwd"] = cwd, ["mcpServers"] = new JsonArray() });
+            await responseArrived.Task.WaitAsync(Wait);
+            if (routeCase == "late-reattach") host.MarkLive("fake", rpc);
+            var setting = second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+                new JsonObject { ["sessionId"] = "fake", ["configId"] = "mode", ["value"] = "manual" });
+            await settingArrived.Task.WaitAsync(Wait);
+            if (routeCase == "late-reattach")
+                Assert.IsFalse(await waitingAtGate.Task.WaitAsync(Wait), "the setting has entered the held mode gate");
+            Assert.IsFalse(setting.IsCompleted, "the newer client change waits until the reopen settles");
+            Assert.AreEqual(0, changes.Count, "no restore or client change has reached the agent yet");
+            release.TrySetResult();
+            await resume.WaitAsync(Wait);
+            await setting.WaitAsync(Wait);
+            CollectionAssert.AreEqual(routeCase == "closed" ? new[] { "bypassPermissions", "manual" } : new[] { "manual" }, changes.ToArray());
+            Assert.AreEqual("manual", nativeMode);
+            Assert.AreEqual("manual", (string?)conductor.Feed("fake").State()["configOptions"]![0]!["currentValue"]);
+        }
+        finally { release.TrySetResult(); }
+    }
 
     [TestMethod]
     public void ClaudePresetMergesExistingOptionsWithoutReplacingDefaultPrompt()
