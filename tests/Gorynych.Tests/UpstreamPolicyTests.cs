@@ -79,7 +79,7 @@ public sealed class UpstreamPolicyTests
             JsonNode? result;
             switch (req.Method)
             {
-                case AcpMethods.Agent.Initialize: result = ScriptedAgent.Init(resume: true, load: load, close: true); break;
+                case AcpMethods.Agent.Initialize: result = ScriptedAgent.Init(resume: true, load: true, close: true); break;
                 case AcpMethods.Agent.SessionNew: newParams = req.Params!.DeepClone().AsObject(); result = Parse("""{"sessionId":"fake"}"""); break;
                 case AcpMethods.Agent.SessionResume:
                 case AcpMethods.Agent.SessionLoad: reopenParams = req.Params!.DeepClone().AsObject(); result = new JsonObject(); break;

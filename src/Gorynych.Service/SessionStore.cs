@@ -27,9 +27,6 @@ public sealed class SessionRecord
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 
-    /// <summary>Native list timestamp at which an upstream ACP session's journal was caught up.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public DateTimeOffset? NativeSyncedAt { get; set; }
 
     /// <summary>
     /// Made by <c>session/new</c> and not prompted yet (nor asked for an opinion). Clients such
@@ -371,7 +368,7 @@ public sealed partial class SessionStore
     {
         SessionId = r.SessionId, Agent = r.Agent, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
         AutoTitleAttempted = r.AutoTitleAttempted,
-        CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, NativeSyncedAt = r.NativeSyncedAt, Draft = r.Draft, Deleted = r.Deleted,
+        CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,
         HostSeen = r.HostSeen, HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],
         HostOf = r.HostOf, HostSlot = r.HostSlot, AhpUri = r.AhpUri,

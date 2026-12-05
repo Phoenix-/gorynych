@@ -459,7 +459,7 @@ known turn- and session-scoped choices remain available.
 | P9 | ❔ | ❔ |
 | F1 | ❔ | ❔ |
 | F2 | ❔ | ❔ |
-| F3 | 🟡 full replay aligned by ID, then user text; unchanged native timestamp resumes without replay (fake-agent tests) | 🟡 same; live service catch-up not checked |
+| F3 | 🟡 full replay on each open, aligned by ID then user text (fake-agent tests) | 🟡 same; live service catch-up not checked |
 | F4 | ❔ | ❔ |
 | F5 | ❔ | ❔ |
 | F6 | ❔ | ❔ |

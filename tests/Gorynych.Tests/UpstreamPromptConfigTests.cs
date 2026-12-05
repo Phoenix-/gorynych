@@ -43,11 +43,11 @@ public sealed class UpstreamPromptConfigTests
         {
             JsonNode? answer = request.Method switch
             {
-                AcpMethods.Agent.Initialize => ScriptedAgent.Init(resume: true, close: true),
+                AcpMethods.Agent.Initialize => ScriptedAgent.Init(resume: true, load: true, close: true),
                 AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "fake", ["configOptions"] = State(nativeMode)["configOptions"]!.DeepClone() },
                 AcpMethods.Agent.SessionPrompt => Parse("""{"stopReason":"end_turn"}"""),
                 AcpMethods.Agent.SessionClose => new JsonObject(),
-                AcpMethods.Agent.SessionResume => Reopen(),
+                AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionLoad => Reopen(),
                 AcpMethods.Agent.SessionSetConfigOption => SetMode(),
                 _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method),
             };
@@ -147,7 +147,7 @@ public sealed class UpstreamPromptConfigTests
             switch (request.Method)
             {
                 case AcpMethods.Agent.Initialize:
-                    result = ScriptedAgent.Init(resume: true, load: load, close: true);
+                    result = ScriptedAgent.Init(resume: true, load: true, close: true);
                     result!["agentCapabilities"]!["sessionCapabilities"]!["systemPrompt"] = name == "claude-acp"
                         ? Parse("""{"mode":{"override":{}}}""") : new JsonObject();
                     break;
@@ -232,7 +232,7 @@ public sealed class UpstreamPromptConfigTests
             switch (request.Method)
             {
                 case AcpMethods.Agent.Initialize:
-                    var init = ScriptedAgent.Init(resume: true, load: load, close: true)!;
+                    var init = ScriptedAgent.Init(resume: true, load: true, close: true)!;
                     init["agentCapabilities"]!["sessionCapabilities"]!["systemPrompt"] = new JsonObject();
                     return Task.FromResult<JsonNode?>(init);
                 case AcpMethods.Agent.SessionNew: return Task.FromResult<JsonNode?>(Parse("""{"sessionId":"fake"}"""));
@@ -275,11 +275,11 @@ public sealed class UpstreamPromptConfigTests
         {
             JsonNode? answer = request.Method switch
             {
-                AcpMethods.Agent.Initialize => ScriptedAgent.Init(resume: true, close: true),
+                AcpMethods.Agent.Initialize => ScriptedAgent.Init(resume: true, load: true, close: true),
                 AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "fake", ["configOptions"] = State("default")["configOptions"]!.DeepClone() },
                 AcpMethods.Agent.SessionPrompt => Parse("""{"stopReason":"end_turn"}"""),
                 AcpMethods.Agent.SessionClose => Close(),
-                AcpMethods.Agent.SessionResume => Reopen(),
+                AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionLoad => Reopen(),
                 AcpMethods.Agent.SessionSetConfigOption => restoring ? throw new JsonRpcException(JsonRpcException.InvalidRequest, "model unavailable") : State("haiku"),
                 _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method),
             };

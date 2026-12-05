@@ -1458,7 +1458,8 @@ preset retains Claude Code's default instructions and appends the peer instructi
 does not send ACP `systemPrompt` to this adapter, whose advertised ACP mode is override only.
 Existing preset append text and other options are kept; a conflicting replacement is refused.
 History made outside is caught up using a full `session/load` replay aligned with the journal.
-An unchanged native list timestamp permits `session/resume` without replay.
+Each open replays the whole history, with cost linear in its size; a safe shortcut needs an
+upstream revision or cursor, such as the ACP Session Cursors proposal.
 
 **Peer-turn evidence boundary.** P7 stays off. In `claude-agent-acp` 0.115.0's installed
 `dist/v1/acp-agent.js:3110-3131`, the SDK consumer pulls messages sequentially; lines
@@ -1482,7 +1483,8 @@ sent as ACP `systemPrompt` in append mode on new, load and resume. Upstream refu
 them on a loaded session unless it is idle and persisted (and has no running background
 terminal); that native error is relayed, not retried without the instructions.
 History made outside is caught up using a full `session/load` replay aligned with the journal.
-An unchanged native list timestamp permits `session/resume` without replay.
+Each open replays the whole history, with cost linear in its size; a safe shortcut needs an
+upstream revision or cursor, such as the ACP Session Cursors proposal.
 
 **Peer-turn evidence boundary.** P7 stays off. In `codex-acp` 2.13.0's installed
 `dist/index.js:46048-46062,46087-46108`, session notification handlers are queued in order,

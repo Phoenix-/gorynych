@@ -53,8 +53,9 @@ internal static class HistoryCatchUp
         var history = replay.Where(u => !SubagentRouting.IsPreview(u) && SessionJournal.IsTurnKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
         var known = KnownKeys(journal);
         var parts = journal.OfType<JsonObject>().Where(e => SessionJournal.IsTurnKind((string?)e["sessionUpdate"]) && !IsNotice(e)).ToList();
+        var lastAgent = parts.LastOrDefault(p => IsAgentPart(p) && AnchorId(p) is not null);
         // What the replay dropped came right after the mark, so the journal misses it.
-        if (replayed == Replayed.AfterMark)
+        if (replayed == Replayed.AfterMark && (lastAgent is null || !SessionJournal.IsChunkKind((string?)lastAgent["sessionUpdate"]) || !history.Any(u => AnchorId(u) == AnchorId(lastAgent))))
             return Appending(WithoutPromptAgain(parts, history.Where(u => !known.Contains(KnownKey(u))).ToList()), native: true, trimmed: dropped, "after the mark");
         if (parts.Count == 0) return Appending(history, native: false, trimmed: dropped, "imported"); // the first import is just that
         // A replay without a single turn says nothing about the journal's turns (an empty or
@@ -65,10 +66,61 @@ internal static class HistoryCatchUp
         // First by the ID of the journal's last part of a turn from the agent, from that part's
         // first update. A tool call's later ones (the one that ends it) are then left to what the
         // journal knows: it may have only started the call.
-        if (parts.LastOrDefault(p => IsAgentPart(p) && AnchorId(p) is not null) is { } last)
+        if (lastAgent is { } last)
         {
             var at = history.FindIndex(u => AnchorId(u) == AnchorId(last));
-            if (at >= 0) return Appending(history.Skip(at + 1).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
+            if (at >= 0)
+            {
+                var key = AnchorId(last);
+                if (SessionJournal.IsChunkKind((string?)last["sessionUpdate"]))
+                {
+                    var end = at + 1;
+                    while (end < history.Count && AnchorId(history[end]) == key) end++;
+                    var lastAt = parts.FindLastIndex(p => ReferenceEquals(p, last));
+                    var start = lastAt;
+                    while (start > 0 && AnchorId(parts[start - 1]) == key) start--;
+                    var mine = parts.GetRange(start, lastAt - start + 1);
+                    var theirs = history.GetRange(at, end - at);
+                    static string? Text(List<JsonObject> chunks) => chunks.All(c => (string?)c["content"]?["type"] == "text" && c["content"]?["text"] is JsonValue)
+                        ? string.Concat(chunks.Select(c => (string?)c["content"]?["text"])) : null;
+                    var oldText = Text(mine);
+                    var newText = Text(theirs);
+                    if (oldText is not null && newText is not null && newText.StartsWith(oldText, StringComparison.Ordinal))
+                    {
+                        var updates = replayed == Replayed.AfterMark
+                            ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList())
+                            : new List<JsonObject>();
+                        if (newText.Length > oldText.Length)
+                        {
+                            var suffix = (JsonObject)theirs[^1].DeepClone();
+                            suffix["content"]!["text"] = newText[oldText.Length..];
+                            updates.Add(suffix);
+                        }
+                        updates.AddRange(history.Skip(end).Where(u => !known.Contains(KnownKey(u))));
+                        return Appending(updates, native: true, trimmed: false, "aligned by ID and content");
+                    }
+                    if (oldText is null && newText is null && mine.Count == theirs.Count && mine.Zip(theirs).All(pair => JsonNode.DeepEquals(pair.First["content"], pair.Second["content"])))
+                    {
+                        var before = replayed == Replayed.AfterMark ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
+                        return Appending(before.Concat(history.Skip(end).Where(u => !known.Contains(KnownKey(u)))), native: true, trimmed: false, "aligned by ID and content");
+                    }
+                    // Preserve the rest of the journal, including service-only entries, when
+                    // the native message no longer has the recorded text as a prefix.
+                    var replacement = new List<JsonObject>();
+                    var inserted = false;
+                    foreach (var entry in journal.OfType<JsonObject>())
+                    {
+                        if (AnchorId(entry) == key)
+                        {
+                            if (!inserted) { replacement.AddRange(theirs.Select(Native)); inserted = true; }
+                        }
+                        else replacement.Add((JsonObject)entry.DeepClone());
+                    }
+                    replacement.AddRange(history.Skip(end).Where(u => !known.Contains(KnownKey(u))).Select(Native));
+                    return new Plan(Kind.Replace, replacement, dropped, "the anchored message content changed");
+                }
+                return Appending(history.Skip(at).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
+            }
         }
         // Else by the user messages' text: an agent that gives no IDs (Kimi), or a last part of the
         // journal's that has an ID of the service's (a text Claude gave none).

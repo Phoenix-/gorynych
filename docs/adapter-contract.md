@@ -212,9 +212,9 @@ it is; after an adapter restart, or a `session/close`, it is not.
   whole replay the same way (Kimi); with neither, the journal stays as it is. The service never
   asks for a session its adapter has loaded, and counts the session as loaded only once the
   catch-up is done.
-  For the upstream Claude and Codex previews, the service remembers the native `updatedAt`
-  of a synchronized journal and resumes without replay only when a fresh list entry matches it;
-  an unknown or changed time requires a buffered `session/load` and alignment.
+  The upstream Claude and Codex previews always use a buffered `session/load` and alignment;
+  timestamps cannot close the race with a concurrent outside turn. This costs a linear replay
+  per open until an upstream revision or cursor is available.
 - Opening SHOULD be cheap and start no model call. It MAY start no process either (Claude
   only registers the session; its process starts with the next prompt).
 - Fallback without either: the session cannot be reopened after a restart, and using it fails

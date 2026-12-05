@@ -92,16 +92,15 @@ public sealed class HistoryCatchUpTests
     [TestMethod]
     [DataRow("claude-acp")]
     [DataRow("codex-acp")]
-    public async Task UpstreamOpen_UsesTimestampAndCatchesUp(string name)
+    public async Task UpstreamOpen_AlwaysLoadsAndCatchesUp(string name)
     {
         var agent = new LifecycleAgent(name, canDelete: true) { UpstreamHistory = true };
         await using var conductor = Conductor(agent.Adapter);
         var id = await LeftSessionAsync(conductor, name, "First");
-        Assert.IsNotNull(conductor.Store.Get(id)!.NativeSyncedAt);
         var first = await SeenAsync(conductor, id);
         CollectionAssert.AreEqual(new[] { "user: First", "agent: ok" }, first.Texts);
-        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionResume));
-        Assert.IsFalse(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+        Assert.IsFalse(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionResume));
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
         await conductor.CleanupsIdleAsync();
         agent.AddNativeTurn(id, "Outside", "Done");
         var next = await SeenAsync(conductor, id);
@@ -123,18 +122,55 @@ public sealed class HistoryCatchUpTests
     }
 
     [TestMethod]
-    public async Task UpstreamOpen_FailedLoadKeepsJournalAndMark()
+    public async Task UpstreamOpen_FailedLoadKeepsJournal()
     {
         var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
         await using var conductor = Conductor(agent.Adapter);
         var id = await LeftSessionAsync(conductor, "codex-acp", "First");
         var before = conductor.Feed(id).Journal.ReadAll().Select(x => x.ToJsonString()).ToArray();
-        var mark = conductor.Store.Get(id)!.NativeSyncedAt;
         agent.AddNativeTurn(id, "Outside", "Done");
         agent.FailLoad = true;
         await SeenAsync(conductor, id);
         CollectionAssert.AreEqual(before, conductor.Feed(id).Journal.ReadAll().Select(x => x.ToJsonString()).ToArray());
-        Assert.AreEqual(mark, conductor.Store.Get(id)!.NativeSyncedAt);
+    }
+
+    [TestMethod]
+    public async Task UpstreamFirstRead_FailedLoadDoesNotJournal_AndRetryImports()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true, existing: ["external"]) { UpstreamHistory = true, FailLoad = true };
+        agent.AddNativeTurn("external", "Outside", "Done");
+        await using var conductor = Conductor(agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "reader");
+        async Task<JsonNode?> Read() => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRead, new JsonObject { ["sessionId"] = "external" });
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(Read);
+        Assert.AreEqual(0, conductor.Feed("external").Journal.Count);
+        agent.FailLoad = false;
+        var result = await Read();
+        Assert.IsTrue(result!["updates"]!.ToJsonString().Contains("Outside"));
+        Assert.IsTrue(result["updates"]!.ToJsonString().Contains("Done"));
+        Assert.AreEqual(2, agent.CallsFor("external").Count(x => x == AcpMethods.Agent.SessionLoad));
+    }
+
+    [TestMethod]
+    public void IdAlignment_CompletesPartialMessageAcrossChunkBoundaries()
+    {
+        var journal = new JsonNode[] { User("question", "u"), Agent("hel", "m"), Agent("lo ", "m") };
+        var replay = new[] { User("question", "u"), Agent("hello", "m"), Agent(" world", "m"), User("next", "u2"), Agent("done", "m2") };
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        CollectionAssert.AreEqual(new[] { "agent: world", "user: next", "agent: done" }, Texts(plan.Updates));
+        var again = HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, again.Kind);
+        var afterMark = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.AfterMark, "Claude");
+        CollectionAssert.AreEqual(new[] { "agent: world", "user: next", "agent: done" }, Texts(afterMark.Updates));
+    }
+
+    [TestMethod]
+    public void IdAlignment_DivergentMessageReimportsHistory()
+    {
+        var plan = HistoryCatchUp.Make([User("q", "u"), Agent("wrong", "m")], [User("q", "u"), Agent("right", "m")], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Replace, plan.Kind);
+        Assert.AreEqual("right", (string?)plan.Updates[^1]["content"]?["text"]);
     }
 
     [TestMethod]
