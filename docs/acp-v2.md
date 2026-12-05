@@ -60,7 +60,12 @@ Our Claude and Codex adapters do not use `claude-agent-acp` or `codex-acp`: they
 `claude -p` (stream-json) and `codex app-server` directly and speak ACP only to the
 conductor. The upstream adapters' v2 support therefore changes nothing for us directly; it is a
 reference for how the native events map to v2 (steering, background work, idempotency keys,
-terminal output).
+terminal output). Whether to run them instead of ours was audited on 5 December 2026
+([harness-support.md](harness-support.md#upstream-acp-adapters-for-claude-and-codex)); their v2
+was checked live then: `session/prompt` answered on insertion with a `messageId`, `state_update`
+went `running` to `idle` with the stop reason, and `session/resume` with `replayFrom: {type:
+"start"}` replayed the history and ended with `replay_complete`. If Gorynych adopts them, step 4
+below disappears and the conductor needs its v2 ingest earlier.
 
 | Harness | ACP as it reaches the conductor | v2 status |
 | --- | --- | --- |

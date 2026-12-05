@@ -357,3 +357,63 @@ artifacts, not committed. These are service-level observations, separate from th
 The native audit found gaps in approval forms, provider errors as refusals in 19.3, native delete and title generation in ACP. Steering already exists upstream. The matrix and summary now distinguish native evidence from adapter-level verification.
 
 The probes left a few sessions in omp's own store (folder `D:\tmp\hprobe\ws`).
+
+### Upstream ACP adapters for Claude and Codex
+
+Our Claude and Codex adapters drive `claude -p` (stream-json) and `codex app-server` themselves.
+The ACP project maintains adapters that wrap the same native protocols:
+[`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) (Claude Agent SDK,
+`CLAUDE_CODE_EXECUTABLE` runs the installed CLI, 2.1.328 or newer) and
+[`codex-acp`](https://github.com/agentclientprotocol/codex-acp) (TypeScript over `codex app-server`,
+`CODEX_PATH` runs the installed binary; without it, its own bundled `@openai/codex`). Both serve
+ACP v1 and v2 ([acp-v2.md](acp-v2.md)). This audit asks whether Gorynych could run them as
+external adapters instead of keeping its own.
+
+Checked on 5 December 2026: `claude-agent-acp` 0.115.0 with Claude Code 2.1.332, `codex-acp`
+2.13.0 with Codex 0.173.0, both pointed at the installed binaries, with the minimal client of
+§5 and the stand-in `gorynych` server, in a scratch folder. Cheap models (Haiku, `gpt-6-luna`).
+Every probe session was deleted through ACP afterwards. Not run through the service: what the
+conductor would have to add is marked *conductor*.
+
+| ID | `claude-agent-acp` | `codex-acp` | Compared with ours |
+| --- | --- | --- | --- |
+| C1 | ✅ installed CLI; `settingSources` user, project, local | ✅ with `CODEX_PATH` (must be set); per-session config marks the cwd `trusted` | same, if the binary is always given |
+| C2 | ✅ MCP server under `claude.exe` under the adapter | ✅ under `codex app-server` | same |
+| C3, C5 | ✅ two blocks, `end_turn`; tool calls with titles, input and output | ✅ | same |
+| C4 | ✅ 0.3 s before the turn and mid-tool (38 ms); next prompt answers | ✅ (0.4 s, 39 ms) | same |
+| C6 | 🟡 asks in Manual mode; but `allow_always` adds a rule to `<cwd>/.claude/settings.local.json` (`permissions/effects.js`): *conductor* must not offer it | 🟡 MCP tools ask in read-only; a shell write is refused by the sandbox without a request; `allow_always` offered twice, not traced | Claude worse unless filtered |
+| C7 | ✅ `session/load` and `session/resume` in a fresh process; the model reverts to the default on resume (*conductor* re-applies) | ✅ (a model-mismatch warning on resume) | same |
+| C8 | ✅ native list of the folder, titles and times | ✅ | Claude better: ours lists only sessions it started |
+| C9 | ✅ `claude.exe` exits on close | ✅ threads unload; one `app-server` stays | same |
+| C10 | ✅ model, effort, speed, mode | ✅ model, effort, speed, mode, collaboration mode | same |
+| C12 | ✅ an unprompted session is not listed | ✅ | same |
+| P1 | ✅ per session `mcpServers` | ✅ | same |
+| P2 | ✅ with `_meta.claudeCode.options.allowedTools` (live: no request), or *conductor* pre-allow | *conductor* pre-allow | titles are `gorynych: <tool>`; the pre-allow matcher (`Conductor.PreAllowed`, `SessionReader.PeerTool`) must learn them |
+| P3 | *conductor*: `bypassPermissions` | *conductor*: `agent-full-access` | small |
+| P4 | 🟡 ACP `systemPrompt` is override only; append through vendor `_meta.claudeCode.options` (`extraArgs`, `systemPrompt` preset) | ✅ ACP `systemPrompt` append | Claude via vendor `_meta` |
+| P7 | evidence ✅: result in `content`/`rawOutput`, `_meta.claudeCode.toolName`; ordering before the turn end not proven | evidence ✅: `rawOutput.result.content`, `rawInput.server/tool` | *conductor* parsing, as for omp |
+| P8 | ✅ every chunk | ✅ (5 of 6 in a replay) | same |
+| P9, F5 | ✅ generated title in `session_info_update` and the list | ✅ | same |
+| F1 | ✅ `_session/steering` → `injected`, honoured | ✅ | same |
+| F2 | *conductor* through steering | *conductor* through steering | Codex better than ours (❌) |
+| F3 | 🟡 a turn made with `claude -p --resume` appears on `session/load`; whole replay only (v2 `replayFrom` has only `start`) | 🟡 same with `codex exec resume` | worse: ours catches up from a mark; *conductor* aligns a whole replay, as for Kimi |
+| F4, F6 | ✅ `session/set_title` (Preview), `session/delete` | ✅ | Claude better: ours tombstones |
+| F8, F9 | images advertised; plans in source, not live | same | not checked live |
+| F10 | v2 `state_update` with `background`; `session/status` on v1 | v2 `state_update` with `background` | v2 only |
+| F11 | ❌ two processes resume and both write (the known silent fork) | 🟡 refused: `thread_active_writer`, "in use by another Codex client", holder not named | Codex worse: ours opens read-only and names the holder |
+
+Neither covers the Claude TUI transport, our fallback in case `-p` is restricted on plans.
+Both release often (`claude-agent-acp` 0.113 to 0.115 in eight days), so an adapter host would
+pin and check versions as the omp adapter does. Running them needs Node.js or their standalone
+builds.
+
+**Reading.** Core is met by both except Claude's persistent `allow_always`, which the conductor
+can filter. Peer needs conductor work that omp already needed (peer-tool titles, P3, P7
+parsing), plus Claude's system prompt through vendor `_meta`. Parity loses two things ours has:
+catch-up from a mark (F3) and Codex's read-only open of a held thread (F11); it gains Claude's
+native list and delete, the Codex live-note path through steering, and v2 with no work of ours.
+Candidates for upstream PRs: an append mode in `claude-agent-acp`, a read-only open in
+`codex-acp`, and an incremental cursor in ACP itself (the Session Cursors RFD is a draft).
+
+Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (Codex, plus
+6,300 generated).
