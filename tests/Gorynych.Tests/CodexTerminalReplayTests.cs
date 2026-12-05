@@ -10,13 +10,14 @@ public sealed class CodexTerminalReplayTests
     [TestMethod]
     public void RunningCommandDoesNotExitDuringReplay()
     {
-        var item = new CommandExecutionThreadItem { Id = "a", Command = "echo", Cwd = "C:/", Status = CommandExecutionStatus.InProgress, AggregatedOutput = "partial" };
+        var cwd = OperatingSystem.IsWindows() ? "C:/" : "/";
+        var item = new CommandExecutionThreadItem { Id = "a", Command = "echo", Cwd = cwd, Status = CommandExecutionStatus.InProgress, AggregatedOutput = "partial" };
         var updates = CodexAgent.ReplayOf(item).ToArray();
         Assert.AreEqual(1, updates.Length);
         var call = (ToolCall)updates[0];
         Assert.AreEqual("a", (string?)call.Meta?["terminal_info"]?["terminal_id"]);
         Assert.AreEqual("echo", (string?)call.Meta?["terminal_info"]?["command"]);
-        Assert.AreEqual("C:/", (string?)call.Meta?["terminal_info"]?["cwd"]);
+        Assert.AreEqual(cwd, (string?)call.Meta?["terminal_info"]?["cwd"]);
         item.Status = CommandExecutionStatus.Completed;
         updates = CodexAgent.ReplayOf(item).ToArray();
         Assert.AreEqual(2, updates.Length);
