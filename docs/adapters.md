@@ -1460,6 +1460,14 @@ Existing preset append text and other options are kept; a conflicting replacemen
 History made outside is caught up using a full `session/load` replay aligned with the journal.
 An unchanged native list timestamp permits `session/resume` without replay.
 
+**Peer-turn evidence boundary.** P7 stays off. In `claude-agent-acp` 0.115.0's installed
+`dist/v1/acp-agent.js:3110-3131`, the SDK consumer pulls messages sequentially; lines
+5404-5426 await the mapped notifications, and lines 2907-3005 settle the turn. However,
+lines 2178-2181 explicitly allow deferred tool hooks to publish through the same client;
+`dist/sdk-to-acp.js:257-285,522-524` permits a PostToolUse update after the tool result.
+That does not establish a barrier for every update before the prompt response. Nested calls
+carry `parentToolUseId` where available and must not be attributed to the parent turn.
+
 ## Codex ACP (preview)
 
 `codex-acp` runs the upstream `codex-acp` executable from PATH, or from
@@ -1475,6 +1483,13 @@ them on a loaded session unless it is idle and persisted (and has no running bac
 terminal); that native error is relayed, not retried without the instructions.
 History made outside is caught up using a full `session/load` replay aligned with the journal.
 An unchanged native list timestamp permits `session/resume` without replay.
+
+**Peer-turn evidence boundary.** P7 stays off. In `codex-acp` 2.13.0's installed
+`dist/index.js:46048-46062,46087-46108`, session notification handlers are queued in order,
+and `dist/index.js:58569-58574` drains that queue before the prompt completes. But the queue
+logs and swallows handler errors at lines 46094-46100, so a successful terminal cannot prove
+that every tool update was delivered. Collaboration and subagent items must not be attributed
+to the parent turn.
 
 Both previews retain one-time allow and reject options, except known persistent allow IDs;
 only checked session-scoped persistent-kind IDs are retained. Other persistent-kind options

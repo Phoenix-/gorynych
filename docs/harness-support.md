@@ -400,7 +400,7 @@ neither stability for every kind of update nor service-level F3 integration.
 | P2 | ✅ with `_meta.claudeCode.options.allowedTools` (live: no request), or *conductor* pre-allow | *conductor* pre-allow | titles are `gorynych: <tool>`; the pre-allow matcher (`Conductor.PreAllowed`, `SessionReader.PeerTool`) must learn them |
 | P3 | *conductor*: `bypassPermissions` | *conductor*: `agent-full-access` | small |
 | P4 | 🟡 ACP `systemPrompt` is override only; append through vendor `_meta.claudeCode.options` (`extraArgs`, `systemPrompt` preset) | ✅ ACP `systemPrompt` append | Claude via vendor `_meta` |
-| P7 | evidence ✅: result in `content`/`rawOutput`, `_meta.claudeCode.toolName`; ordering before the turn end not proven | evidence ✅: `rawOutput.result.content`, `rawInput.server/tool` | *conductor* parsing, as for omp |
+| P7 | evidence ✅: result in `content`/`rawOutput`, `_meta.claudeCode.toolName`; deferred tool hooks prevent establishing a complete terminal barrier | evidence ✅: `rawOutput.result.content`, `rawInput.server/tool`; notification handler errors are swallowed | both remain off; see the peer-turn evidence boundaries in [adapters.md](adapters.md#claude-acp-preview) |
 | P8 | ✅ every chunk | ✅ (5 of 6 in a replay) | same |
 | P9, F5 | ✅ generated title in `session_info_update` and the list | ✅ | same |
 | F1 | ✅ `_session/steering` → `injected`, honoured | ✅ | same |
@@ -454,7 +454,7 @@ known turn- and session-scoped choices remain available.
 | P4 | ❔ | ❔ |
 | P5 | ❔ | ❔ |
 | P6 | ❔ | ❔ |
-| P7 | ❔ | ❔ |
+| P7 | ❌ ordered, complete terminal barrier not established; negotiation stays off | ❌ notification handler failures are swallowed; negotiation stays off |
 | P8 | ❔ | ❔ |
 | P9 | ❔ | ❔ |
 | F1 | ❔ | ❔ |
