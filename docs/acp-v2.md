@@ -1,0 +1,160 @@
+# ACP v2: assessment and plan
+
+Status: a plan, agreed in principle on 5 December 2026; nothing implemented. ACP v2 is not
+urgent for Gorynych, but it is the more complete protocol, and several of our `_meta`
+extensions are v2 features under other names. So we move towards it in small steps, each
+useful on its own, and make it the default only once v2 is stable.
+
+## Where v2 stands
+
+Checked on 5 December 2026 against ACP main 69b215b.
+
+- **Preview since 20 November 2026.** The [v2 proposal](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/overview.mdx)
+  and the fifteen RFDs with breaking changes it tracks moved to Preview; Subagent Sessions moved
+  to Completed and is baseline in v2, without a capability. Preview means "ready to build on
+  and not frozen": the RFD suggests Clients keep requesting v2 an opt-in for users while
+  feedback comes in.
+- **Schema.** `schema-v2.0.0-beta.4` (23 November) next to the stable `schema-v1.35.0`; beta.1
+  to beta.4 came within three days. Both versions are published with every release
+  (`schema/v1`, `schema/v2`).
+- **Negotiation per connection.** `initialize` decides the version. An Agent can serve v2 to the
+  Clients that ask for it and v1 to the rest; a Client asking for a version the Agent cannot
+  serve gets `-32022` with the supported versions. The schema ships no conversion between
+  versions: SDKs route each connection to a v1 or a v2 implementation.
+- **Implementations.** The Rust SDK (`unstable_protocol_v2`), the TypeScript SDK
+  (`experimental/v2`), `claude-agent-acp` (serves v2 natively since #1560, 10 November) and
+  `codex-acp` (v2 Preview since #787, 21 November). Zed has a v2 Client behind its `acp-beta`
+  flag. There is still no .NET SDK, so our types stay generated ([acp-types.md](acp-types.md)).
+
+The breaking changes that matter most to us:
+
+- the prompt lifecycle: `session/prompt` answers on insertion with the user message's
+  `messageId`, a prompt sent during work is inserted or held in order rather than refused, and a
+  `state_update` (`running`, `idle`, `requires_action`, `unknown`) carries the stop reason;
+- `session/load` is gone: `session/resume` with an optional `replayFrom` cursor, ended by
+  `replay_complete`;
+- upserts: one `tool_call_update` keyed by `toolCallId`, whole-message updates keyed by
+  `messageId` next to the chunks, item-based `plan_update`, diffs as `git_patch` plus file
+  operations, and a top-level `_meta` on an upsert applied as a patch by key;
+- `messageId` required on chunks; an optional `idempotencyKey` on `session/prompt`;
+- background work (`paused`, `tool_call/cancel`, `terminal/cancel`, a `background` list), and
+  display-only Agent-owned terminals; Client `fs/*` and `terminal/*` are removed;
+- session modes removed in favour of config options;
+- permissions carry a `title` and an optional `subject` (`tool_call` or `command` with its cwd);
+- capability cleanup: one `capabilities` field, `info` instead of `clientInfo`/`agentInfo`,
+  object support markers, `session.mcp.stdio`, `auth/login` and `auth/logout`.
+
+## Where ACP runs in Gorynych
+
+| Link | Our role | What v2 means there |
+| --- | --- | --- |
+| Zed, `gorynych-test`, other ACP clients → service (through the bridge or the pipe) | Agent | The main face for v2: negotiate per connection, serve v2 when asked |
+| conductor → Claude and Codex adapters (in process) | Client | Internal; ours to change at any time, both ends are in this repository |
+| conductor → external harness (`omp --mode acp`; Kimi, DSH frozen) | Client | Whatever the harness speaks; v1 for the foreseeable future |
+| AHP face | — | Not ACP; it reads the conductor's model, so it follows the internal changes |
+| machine peers, `gorynych-outside` | — | Our own protocol and MCP; not affected |
+
+## Harness support
+
+Our Claude and Codex adapters do not use `claude-agent-acp` or `codex-acp`: they drive
+`claude -p` (stream-json) and `codex app-server` directly and speak ACP only to the
+conductor. The upstream adapters' v2 support therefore changes nothing for us directly; it is a
+reference for how the native events map to v2 (steering, background work, idempotency keys,
+terminal output). Whether to run them instead of ours was audited on 5 December 2026
+([harness-support.md](harness-support.md#upstream-acp-adapters-for-claude-and-codex)); their v2
+was checked live then: `session/prompt` answered on insertion with a `messageId`, `state_update`
+went `running` to `idle` with the stop reason, and `session/resume` with `replayFrom: {type:
+"start"}` replayed the history and ended with `replay_complete`. If Gorynych adopts them, step 4
+below disappears and the conductor needs its v2 ingest earlier.
+
+| Harness | ACP as it reaches the conductor | v2 status |
+| --- | --- | --- |
+| Claude (headless, TUI) | our adapter | ours to do; the native side already has insertion, steering and message IDs |
+| Codex | our adapter | ours to do; the app-server has turn IDs, steering and background state |
+| Oh My Pi 19.x | `omp --mode acp`, own hand-written ACP library (`packages/utils/src/acp`, `PROTOCOL_VERSION = 1`) | **v1 only.** Upstream closed its Background Work request ([can1357/oh-my-pi#19354](https://github.com/can1357/oh-my-pi/issues/19354), 27 November) to revisit "when the protocol stabilizes"; [#21729](https://github.com/can1357/oh-my-pi/issues/21729) (subagent details, cancelling async jobs) is open and points at v2's `background` list |
+| Kimi, DSH | — | not assessed: both are frozen |
+
+So the conductor stays a v1 Client towards omp for the foreseeable future, and must keep a v1
+ingest path in any design.
+
+## What v2 replaces among our extensions
+
+| Ours | v2 |
+| --- | --- |
+| `session/load` with the journal's replay; `_meta["gorynych/replayFrom"]` on `session/resume`, `_gorynych/catch_up` | `session/resume` with `replayFrom`, `replay_complete` |
+| `gorynych/promptId`, `_gorynych/steer_accepted`, `_gorynych/turn_ended`, insertion as acceptance for peer messages | prompt lifecycle: `messageId` on insertion, prompts held or inserted during work, `state_update` |
+| `_gorynych/status` / `gorynych/status` (running, waiting) | `state_update` |
+| retries of peer messages | `idempotencyKey` |
+| `gorynych/backgroundWork` (already v2-shaped) | `background` on state snapshots, `paused`, `tool_call/cancel` |
+| spawn and the parent link, as shown to a client | subagent sessions (`subagent_update`, `session_message`) |
+| our message IDs on chunks | required `messageId` |
+| shell approvals titled by their command | permission `subject: command` with cwd; display terminals ([adapters.md](adapters.md#command-tool-display-and-acp-alignment)) |
+
+These stay ours whatever the version: archive (`session-archive` RFD still a draft),
+`session/status` (draft), `sessions_changed`, session interactivity
+([proposal](proposals/acp-session-interactivity.md)), the peer tools (opinions, messages,
+reports, assignments), host restarts. `session/set_title` reached Preview on 3 December and is
+additive in both versions, so it does not wait for v2.
+
+## Decisions
+
+1. **The conductor's model of a session is v2-shaped.** Updates are upserts keyed by
+   `toolCallId`, `messageId` and `planId`; the turn is a `state_update` stream; `_meta` on an
+   upsert is a patch. v2 carries more than v1, so v1 is produced from it by a per-connection
+   down-conversion that remembers which tool calls a client has seen (first upsert →
+   `tool_call`, later → `tool_call_update`; `plan_update` → `plan`; the idle state's stop reason
+   → the `session/prompt` result). Ingest from a v1 harness up-converts with the conductor's
+   own state, which it already keeps: the turn it started, the chunk IDs it assigns.
+2. **The journal stores v2-shaped records with a version mark.** Existing v1 journals are not
+   rewritten: records without the mark are read as v1 and upgraded on read. The journal's
+   media budget and positions (`gorynych/position`) stay as they are.
+3. **Version is chosen per client connection.** The service answers `initialize` with the
+   highest version both sides support. While v2 is Preview, a v2 answer needs a service flag
+   (`--acp-v2`); without it the service answers v1 as now. The bridge passes the version through
+   unchanged.
+4. **No second set of extensions.** On a v2 connection, a `gorynych/*` key or `_gorynych/*`
+   method that v2 replaces (the table above) is not sent. The rest keep their names.
+5. **External harnesses negotiate too.** The conductor asks a harness for v2 when it has the v2
+   ingest for it, and falls back to v1 on `-32022` or a v1 answer. Until omp ships v2 this is v1.
+
+## Plan
+
+Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
+
+0. **v1 to a stable release.** Generate from `schema-v1.35.0` instead of `main-7441d10` plus the
+   subagent overlay: `systemPrompt` and subagents are in the stable schema now. Useful without
+   v2, and it puts both versions on the same release.
+1. **v2 types.** `tools/Gorynych.AcpGen` also generates the v2 schema of the same release into its
+   own namespace (`Gorynych.Acp.V2`), pinned to `schema-v2.0.0-beta.4`. No behaviour change; an
+   AOT publish proves the size and trimming are fine.
+2. **v2-shaped model and journal** (decisions 1 and 2). Split in two:
+   - 2a: tool calls, messages and plans as upserts; the v1 down-conversion; journal records
+     with the version mark and the read-time upgrade. Exit: the existing suites pass, and a
+     round-trip test (v1 in, v2 model, v1 out) reproduces today's replays.
+   - 2b: the turn as `state_update`, insertion acknowledgement, held prompts, idempotency keys,
+     background work, in the model; mapped to today's v1 extensions on the way out.
+3. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
+   (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),
+   `replay_complete`, subagents for spawned children, config options in place of modes.
+   Checked with `gorynych-test` speaking v2 and with Zed's `acp-beta` v2 Client; the Zed fork's
+   Gorynych additions move to its v2 path.
+4. **Claude and Codex adapters on v2.** They speak v2 to the conductor and pass what their
+   native protocols already give (insertion, message IDs, background work, display terminals);
+   `claude-agent-acp` and `codex-acp` serve as references for the mappings.
+5. **When v2 is stable.** v2 becomes the default answer; `docs/adapter-contract.md` is written
+   against v2, with v1 as the ingest for external harnesses; the replaced extensions are
+   retired from v1 connections after one release. omp moves to v2 when upstream does.
+
+Each step bumps the pinned beta to the current one, and the docs (`acp-types.md`,
+`service-protocol.md`, `adapter-contract.md`, `external-clients.md`) change with the code.
+
+## Open questions
+
+- How much of 2b a v1 client can see: held prompts and insertion acknowledgements have no v1
+  shape beyond our current extensions.
+- The `_meta` patch rule changes how a replayed upsert's `gorynych/*` keys combine; the
+  journal's replay must apply it, not just resend records.
+- Whether our Zed fork's flags can reach Zed's v2 Client without patching it further, and
+  whether upstream Zed has moved v2 out of `acp-beta` by the time step 3 lands.
+- Reverse-DNS extension keys (ACP's extensibility rules): still waiting for a domain; a v2 connection is a
+  natural moment to switch, but not a requirement.
