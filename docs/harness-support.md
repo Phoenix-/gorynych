@@ -375,6 +375,15 @@ Checked on 5 December 2026: `claude-agent-acp` 0.115.0 with Claude Code 2.1.332,
 Every probe session was deleted through ACP afterwards. Not run through the service: what the
 conductor would have to add is marked *conductor*.
 
+**F3 replay IDs, 6 December 2026.** In a separate two-turn probe for each adapter, two
+`session/load` calls in fresh adapter processes returned the same user and agent message IDs;
+the agent message IDs also matched live. Live output had different chunk boundaries, and no
+live user message chunks were observed. A separate MCP tool-call turn on each adapter showed
+the same durable tool call IDs in live output and both replays (two calls for Claude, one for
+Codex). Codex also emitted a `guardian_assessment` tool call live which neither replay
+contained. All four probe sessions were deleted through `session/delete`. This establishes
+neither stability for every kind of update nor service-level F3 integration.
+
 | ID | `claude-agent-acp` | `codex-acp` | Compared with ours |
 | --- | --- | --- | --- |
 | C1 | ✅ installed CLI; `settingSources` user, project, local | ✅ with `CODEX_PATH` (must be set); per-session config marks the cwd `trusted` | same, if the binary is always given |
