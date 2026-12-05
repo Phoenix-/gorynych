@@ -37,7 +37,9 @@ public sealed class HostLink
     public HostGeneration? Generation { get; init; }
 
     /// <summary>Of the generation the conductor would start now: new sessions open in it. A stale one only keeps its own until they move.</summary>
-    public bool Current { get; init; }
+    bool current;
+    internal Func<bool>? CheckCurrent { get; init; }
+    public bool Current { get => CheckCurrent?.Invoke() ?? current; init => current = value; }
 
     /// <summary>A host for one session (Claude), not the adapter's.</summary>
     public bool ForSession { get; init; }
@@ -518,6 +520,8 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             ProcessStart = ProcessStartedAt(hello.ProcessId),
             CompletionProcessStart = ProcessIncarnation.Read(hello.ProcessId),
             Current = expected is null || expected.Same(hello.Generation),
+            CheckCurrent = Name is "claude-acp" or "codex-acp"
+                ? () => Expected is not { } now || now.Same(hello.Generation) : null,
             ForSession = hello.Slot.Contains('.'),
         };
         lock (linksGate)

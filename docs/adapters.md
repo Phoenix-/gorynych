@@ -1436,3 +1436,33 @@ Gorynych implements the de-facto v1 `_meta.terminal_info`, `terminal_output`, an
 When known, `terminal_info` includes the full `command` and absolute `cwd`, corresponding to ACP v2 `terminal_update.command` and `terminal_update.cwd`. Our Zed fork displays the command from this metadata.
 
 ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/terminal-output.mdx) is Preview since 2026-11-20. Agent-owned display-only terminals are referenced by `terminalId` in tool-call content. `terminal_update` carries `command` (SHOULD on the first update), absolute `cwd`, and optional `size`; base64 `terminal_output_chunk` events and snapshots support output and replay. A `command` permission subject requires `command` and `cwd`. Client-owned `terminal/create` is removed. The [v2 security guidance](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/tool-calls.mdx) says clients SHOULD present titles as agent-authored text and show commands in full; auto-approval SHOULD NOT rely only on title or description. When moving to v2, map Bash and PowerShell to display terminals with command and cwd, and permissions to the command subject.
+
+## Claude ACP (preview)
+
+`claude-acp` runs the upstream `claude-agent-acp` executable from PATH, or from
+`--claude-acp-executable`, over stdio. It sets `CLAUDE_CODE_EXECUTABLE` to the installed
+`claude` on PATH (Claude Code 2.1.328 or newer is required). Startup warns, without refusing,
+when the bounded version check does not identify the checked version, 0.115.0.
+
+This is an early preview. Approval filtering, peer tool recognition and instructions,
+full-access marking, config restoration, replay alignment and peer-result parsing are not
+implemented. In particular, upstream `allow_always` can write project-local Claude settings;
+choose a one-time option. No live service matrix has been run.
+
+## Codex ACP (preview)
+
+`codex-acp` runs the upstream `codex-acp` executable from PATH, or from
+`--codex-acp-executable`, over stdio. It sets `CODEX_PATH` to the installed `codex` on PATH,
+so upstream does not choose its bundled executable. Startup warns, without refusing, when
+its bounded version check does not identify the checked version, 2.13.0.
+
+This is an early preview. Approval policy, peer tool recognition and instructions,
+full-access marking, config restoration, replay alignment and peer-result parsing are not
+implemented. Some upstream persistent approval options can change future policy; prefer
+one-time options. No live service matrix has been run.
+
+Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.
+The generation includes the executable path and its fingerprint, plus package metadata and
+entry point for a standard npm bin shim. Old hosts move sessions when idle using the usual
+host update protocol. Windows npm `.cmd` shims are launched through `cmd.exe`. The proxy
+neither edits native configuration nor performs authentication.
