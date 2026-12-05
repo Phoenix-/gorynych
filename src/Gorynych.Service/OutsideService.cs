@@ -240,7 +240,7 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
                     }
                     var (tool, server) = SessionReader.ToolName((string?)u["title"]);
                     text.Append("\n   · tool: ").Append(server is null ? tool : $"{tool} ({server})")
-                        .Append(" · ").Append((string?)u["status"] ?? "pending").Append(PeerDetail(u));
+                        .Append(" · ").Append((string?)u["status"] ?? "pending").Append(PeerDetail(u, read.Record.Agent));
                     break;
             }
         }
@@ -260,9 +260,10 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
     /// come whole, their further lines indented under the tool line; the task is on one line, cut
     /// as <c>_gorynych/read</c> cut it. Empty for other tools, and without input (Kimi may give none).
     /// </summary>
-    static string PeerDetail(JsonNode u)
+    static string PeerDetail(JsonNode u, string agent)
     {
-        if (u["rawInput"] is not JsonObject input || SessionReader.PeerTool((string?)u["title"]) is not { } tool) return "";
+        if (u["rawInput"] is not JsonObject input || SessionReader.PeerTool((string?)u["title"], agent, input, u["_meta"] as JsonObject) is not { } tool) return "";
+        if (agent == "codex-acp" && (string?)input["server"] == "gorynych" && input["arguments"] is JsonObject arguments) input = arguments;
         string? Field(string key) => input[key] is JsonValue v && v.TryGetValue<string>(out var s) && s.Trim().Length > 0 ? OneLine(s) : null;
         string? Message(string key) => input[key] is JsonValue v && v.TryGetValue<string>(out var s) && s.Trim().Length > 0 ? Indented(s) : null;
         var detail = tool switch

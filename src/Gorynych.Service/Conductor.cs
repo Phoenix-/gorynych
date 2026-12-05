@@ -1715,7 +1715,10 @@ public sealed partial class Conductor : IAsyncDisposable
             if (@params?["sessionStates"] is JsonObject states)
                 foreach (var (id, configuration) in states)
                     if (!removed.ContainsKey(id) && store.Get(id) is { } record && record.Agent == host.Name)
+                    {
+                        UpstreamAcp.MarkFullAccess(host.Name, configuration);
                         Feed(id).CaptureState(configuration);
+                    }
             if (@params?["sessionActivities"] is JsonObject activities)
                 foreach (var (id, activity) in activities)
                     if (!removed.ContainsKey(id) && store.Get(id) is { } record && record.Agent == host.Name && activity is JsonObject snapshot)
@@ -1782,6 +1785,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (method == AcpMethods.Client.SessionUpdate)
         {
             if (@params!["update"] is not JsonObject update) return;
+            UpstreamAcp.MarkFullAccess(host.Name, update);
             if (root is not null || SubagentRouting.IsPreview(update))
             {
                 if (host.Name is not ("codex" or "claude") || store.Get(feed.SessionId) is not { Deleted: false } owner || owner.Agent != host.Name) return;
@@ -2108,7 +2112,14 @@ public sealed partial class Conductor : IAsyncDisposable
             source is not null && (source.IsClosed || host.RouteOf(root) is { } route && route.Rpc != source)))
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "The native child does not belong to this adapter connection.");
         var feed = Feed(root ?? sessionId);
-        if (request.Method == AcpMethods.Client.SessionRequestPermission && PreAllowed(request.Params, feed) is { } optionId)
+        JsonObject? filteredPermission = null;
+        if (request.Method == AcpMethods.Client.SessionRequestPermission && UpstreamPermissionPolicy.Applies(host.Name) && request.Params is JsonObject permission)
+        {
+            filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
+            if (filteredPermission["options"] is not JsonArray { Count: > 0 })
+                return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
+        }
+        if (request.Method == AcpMethods.Client.SessionRequestPermission && PreAllowed(host.Name, filteredPermission ?? request.Params, feed) is { } optionId)
         {
             ServiceLog.Info($"{host.Name} {sessionId}: allowed {(string?)request.Params?["toolCall"]?["title"] ?? (string?)request.Params?["toolCall"]?["toolCallId"]} without asking");
             return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new SelectedPermissionOutcome { OptionId = optionId } });
@@ -2138,7 +2149,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 var client = await feed.WaitForClientAsync(c => c.Accepts(request.Method) && (root is null || c.Subagents.RootOf(sessionId) == root), ct);
                 try
                 {
-                    var outgoing = request;
+                    var outgoing = filteredPermission is null ? request : request with { Params = filteredPermission };
                     if (root is not null && client.Subagents.RootOf(sessionId) != root && request.Params is JsonObject original)
                     {
                         var fallback = (JsonObject)original.DeepClone();
@@ -2150,7 +2161,10 @@ public sealed partial class Conductor : IAsyncDisposable
                     var parameters = outgoing.Params?.DeepClone();
                     if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && !client.TakesTerminalOutput && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.TerminalOutputFallback(call);
-                    return await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
+                    var answer = await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
+                    if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
+                        return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
+                    return answer;
                 }
                 catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
                 {
@@ -2306,10 +2320,17 @@ public sealed partial class Conductor : IAsyncDisposable
         var managedPeer = options.PeerServerCommand is { Count: > 0 } && !HasClientPeerServer(request.McpServers) && PeerProofSupported(host, rpc);
         request.McpServers = WithPeers(request.McpServers, token, managedPeer);
         request.SystemPrompt = SystemPromptFor(host);
+        request.Meta = UpstreamAcp.AddPeerTools(host.Name, request.Meta);
         NewSessionResponse response;
         try
         {
             response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, request, ct);
+            if (host.Name is "claude-acp" or "codex-acp")
+            {
+                var marked = AcpJson.ToNode(response);
+                UpstreamAcp.MarkFullAccess(host.Name, marked);
+                response = AcpJson.FromNode<NewSessionResponse>(marked)!;
+            }
             // Keep a dedicated host occupied before DoneOpening can reap empty hosts.
             host.MarkLive(response.SessionId, rpc);
         }
@@ -2517,6 +2538,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 ["configId"] = choice.Id,
                 ["value"] = choice.Value,
             }, ct);
+            UpstreamAcp.MarkFullAccess(host.Name, answer);
             if (answer?["configOptions"] is not JsonArray options)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest,
                     $"{host.DisplayName} answered session/set_config_option for \"{choice.Id}\" without its complete configOptions; the session was not started.");
@@ -2710,7 +2732,7 @@ public sealed partial class Conductor : IAsyncDisposable
             var resume = new ResumeSessionRequest
             {
                 SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
-                Meta = meta.Count > 0 ? meta : null,
+                Meta = UpstreamAcp.AddPeerTools(host.Name, meta.Count > 0 ? meta : null),
             };
             if (host.ReplaysFrom) feed.BeginHistoryImport(rpc);
             if (host.ReplaysFrom && collect) feed.BeginReplay(feed.Journal.MaxEntries);
@@ -2747,6 +2769,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     AcpJson.ToNode(new LoadSessionRequest
                     {
                         SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
+                        Meta = UpstreamAcp.AddPeerTools(host.Name, null),
                     }), ct);
             }
             finally
@@ -2762,6 +2785,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         // A replacement reattach and an older open completion serialize here. An old
         // response cannot overwrite the new route's native-open authority or state.
+        UpstreamAcp.MarkFullAccess(host.Name, opened);
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
         var taken = false;
         if (!host.ApplyOpenState(record.SessionId, rpc, () => feed.ApplyNativeOpen(rpc, readOnly is not null, () =>
@@ -3712,6 +3736,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 catch { use.Feed.InvalidateReminderMode(); throw; }
             }
             else response = await rpc.SendRequestAsync(request.Method, request.Params?.DeepClone(), ct);
+            UpstreamAcp.MarkFullAccess(use.Record.Agent, response);
             // A change one client made reaches the session's other clients as if its agent had said it (an AHP client
             // and Zed on one session, say): the session's state, not its history, so not journaled.
             switch (request.Method)
@@ -4391,7 +4416,7 @@ public sealed partial class Conductor : IAsyncDisposable
             (IsFullAccess(state) ? ". The child can run commands and write files outside this folder without approval." : "");
     }
 
-    static async Task SetChildModeAsync(JsonRpcConnection rpc, string id, SessionFeed feed, string mode, CancellationToken ct)
+    static async Task SetChildModeAsync(JsonRpcConnection rpc, string id, SessionFeed feed, string mode, string agent, CancellationToken ct)
     {
         var choices = ChildModes(feed.State()).ToArray();
         var matches = choices.Where(m => NativeModeId(m.Value) == mode).ToArray();
@@ -4404,6 +4429,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var response = await rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
                 new JsonObject { ["sessionId"] = id, ["configId"] = configId, ["value"] = mode }, ct);
+            UpstreamAcp.MarkFullAccess(agent, response);
             feed.CaptureState(response);
             if (!(response?["configOptions"] as JsonArray ?? []).OfType<JsonObject>()
                 .Any(o => (string?)o["id"] == configId && (string?)o["currentValue"] == mode))
@@ -4583,6 +4609,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // Session setup uses the agent's defaults. Config options and an explicit mode are applied
         // and checked before publishing or prompting it.
         var newSession = new NewSessionRequest { Cwd = cwd, McpServers = WithPeers([], token, PeerProofSupported(host, rpc)), SystemPrompt = SystemPromptFor(host) };
+        newSession.Meta = UpstreamAcp.AddPeerTools(host.Name, newSession.Meta);
         RequireConfigOptions(newSession, configChoices);
         var creating = await rpc.StartRequestAsync(AcpMethods.Agent.SessionNew, AcpJson.ToNode(newSession),
             CancellationToken.None);
@@ -4590,6 +4617,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             created = await creating.WaitAsync(ct);
+            UpstreamAcp.MarkFullAccess(host.Name, created);
         }
         catch (OperationCanceledException)
         {
@@ -4644,7 +4672,7 @@ public sealed partial class Conductor : IAsyncDisposable
             });
             if (mode is not null)
             {
-                await SetChildModeAsync(rpc, id, feed, mode, ct);
+                await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
                 await confirm!(feed.State());
                 if (store.Get(parent.SessionId) is not { Deleted: false })
                     throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
@@ -5243,7 +5271,7 @@ public sealed partial class Conductor : IAsyncDisposable
             try { await LoadHistoryAsync(use, ct); }
             catch (Exception e) when (e is JsonRpcException or IOException) { throw new UnreadableException(use.Record, e); }
         }
-        var page = SessionReader.Read(feed.Journal.ReadAll().Where(u => !SubagentRouting.IsPreview(u)).ToList(), cursor, limit, thoughts, budget);
+        var page = SessionReader.Read(feed.Journal.ReadAll().Where(u => !SubagentRouting.IsPreview(u)).ToList(), cursor, limit, thoughts, budget, use.Record.Agent);
         return new SessionRead(store.Get(sessionId) ?? use.Record, host.IsLive(sessionId), page, feed.TurnGate.CurrentCount == 0, feed.Journal.Trimmed);
     }
 
@@ -5269,7 +5297,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 var opened = await rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest
                 {
                     SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
+                    Meta = UpstreamAcp.AddPeerTools(host.Name, null),
                 }), ct) as JsonObject;
+                UpstreamAcp.MarkFullAccess(host.Name, opened);
                 host.MarkLive(record.SessionId, rpc);
                 use.Feed.CaptureState(opened);
                 ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
@@ -6020,13 +6050,24 @@ public sealed partial class Conductor : IAsyncDisposable
     /// The option to choose for a pre-allowed gorynych tool, or null to ask the person. A request that
     /// names its tool call by ID alone, as ACP allows, is matched by the title the call was published with.
     /// </summary>
-    static string? PreAllowed(JsonNode? @params, SessionFeed feed)
+    static string? PreAllowed(string agent, JsonNode? @params, SessionFeed feed)
     {
         if (AcpJson.FromNode<RequestPermissionRequest>(@params) is not { } request
-            || (request.ToolCall.Title ?? feed.ToolTitle(request.ToolCall.ToolCallId)) is not { } title
-            || !PreAllowedTools.Contains(title)) return null;
+            || !IsPreAllowedPeer(agent, request.ToolCall.Title ?? feed.ToolTitle(request.ToolCall.ToolCallId), @params?["toolCall"])) return null;
         return (request.Options.FirstOrDefault(o => o.Kind == PermissionOptionKind.AllowOnce)
             ?? request.Options.FirstOrDefault(o => o.Kind.Value.StartsWith("allow", StringComparison.Ordinal)))?.OptionId;
+    }
+
+    internal static bool IsPreAllowedPeer(string agent, string? title, JsonNode? call)
+    {
+        if (title is not null && PreAllowedTools.Contains(title)) return true;
+        if (agent is not ("claude-acp" or "codex-acp")) return false;
+        const string prefix = "gorynych: ";
+        if (title is not null && title.StartsWith(prefix, StringComparison.Ordinal) &&
+            PreAllowedTools.Contains("mcp__gorynych__" + title[prefix.Length..])) return true;
+        if (agent == "claude-acp" && (string?)call?["_meta"]?["claudeCode"]?["toolName"] is { } name && PreAllowedTools.Contains(name)) return true;
+        return agent == "codex-acp" && (string?)call?["rawInput"]?["server"] == "gorynych" &&
+            (string?)call?["rawInput"]?["tool"] is { } tool && PreAllowedTools.Contains("mcp__gorynych__" + tool);
     }
 
     /// <summary>

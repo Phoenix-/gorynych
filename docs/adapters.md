@@ -1447,10 +1447,12 @@ ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclien
 `claude` on PATH (Claude Code 2.1.328 or newer is required). Startup warns, without refusing,
 when the bounded version check does not identify the checked version, 0.115.0.
 
-This is an early preview. Approval filtering, peer tool recognition and instructions,
-full-access marking, config restoration, replay alignment and peer-result parsing are not
-implemented. In particular, upstream `allow_always` can write project-local Claude settings;
-choose a one-time option. No live service matrix has been run.
+This is an early preview. The service removes durable permission choices such as
+`allow-with-updates` and Skill rules before pre-approval or display; Claude's
+`exit-plan-*` choices that set the current session's mode remain available. It supplies
+the gorynych peer tools through `allowedTools`, recognizes their upstream titles and marks
+`bypassPermissions` full access. Peer system instructions, config restoration, replay
+alignment and peer-result parsing remain to be built. No live service matrix has been run.
 
 ## Codex ACP (preview)
 
@@ -1459,10 +1461,14 @@ choose a one-time option. No live service matrix has been run.
 so upstream does not choose its bundled executable. Startup warns, without refusing, when
 its bounded version check does not identify the checked version, 2.13.0.
 
-This is an early preview. Approval policy, peer tool recognition and instructions,
-full-access marking, config restoration, replay alignment and peer-result parsing are not
-implemented. Some upstream persistent approval options can change future policy; prefer
-one-time options. No live service matrix has been run.
+This is an early preview. The service removes persistent exec-policy, network-policy and
+MCP approval choices, while retaining known turn- and session-scoped choices. It recognizes
+upstream peer-tool titles and marks `agent-full-access` full access. Peer system instructions,
+config restoration, replay alignment and peer-result parsing remain to be built. No live
+service matrix has been run.
+
+Both previews use an allowlist of the checked versions' option IDs and kinds; unknown options
+are omitted and an answer selecting an omitted option is cancelled.
 
 Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.
 The generation includes the executable path and its fingerprint, plus package metadata and

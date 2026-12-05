@@ -422,7 +422,8 @@ Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (C
 
 The standalone upstream audit below does not establish service integration. Both preview
 adapters have a stdio launch path and a bounded version warning; their remaining matrix is
-unchecked until the service matrix is run. `allow_always` is not filtered in this stage.
+unchecked until the service matrix is run. Persistent permission choices are filtered, while
+known turn- and session-scoped choices remain available.
 
 | Feature | Claude ACP preview | Codex ACP preview |
 | --- | --- | --- |
