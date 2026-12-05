@@ -1,10 +1,80 @@
 using Gorynych.Adapters.Upstream;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using System.Text.Json.Nodes;
 
 namespace Gorynych.Tests;
 
 [TestClass]
 public sealed class UpstreamAdapterTests
 {
+    [TestMethod]
+    [DoNotParallelize]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FakeUpstream_LifecycleThroughConductor()
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Windows npm shim fixture");
+        var root = TestDirs.New();
+        var native = Path.Combine(root, "codex.cmd");
+        var shim = Path.Combine(root, "upstream.cmd");
+        var script = Path.Combine(root, "fake.js");
+        var closed = Path.Combine(root, "closed.txt");
+        File.WriteAllText(native, "@exit /b 0\r\n");
+        File.WriteAllText(shim, "@echo off\r\nnode \"" + script + "\" %*\r\n");
+        File.WriteAllText(script, """
+            const fs = require('fs');
+            if (process.argv.includes('--version')) { console.log('2.13.0'); process.exit(0); }
+            const send = x => process.stdout.write(JSON.stringify(x) + '\n');
+            let pending = null;
+            require('readline').createInterface({ input: process.stdin }).on('line', line => {
+              const m = JSON.parse(line), p = m.params || {};
+              const reply = result => send({ jsonrpc:'2.0', id:m.id, result });
+              const update = update => send({jsonrpc:'2.0', method:'session/update', params:{sessionId:p.sessionId, update}});
+              switch (m.method) {
+              case 'initialize': reply({protocolVersion:1, agentCapabilities:{sessionCapabilities:{close:{}, resume:{}}}}); break;
+              case 'session/new': reply({sessionId:'fake-session'}); break;
+              case 'session/prompt':
+                pending = m.id;
+                update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'hello '}});
+                update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'world'}});
+                update({sessionUpdate:'tool_call',toolCallId:'tool-1',title:'Example tool',kind:'other',status:'completed'});
+                break;
+              case 'session/cancel': if (pending !== null) { send({jsonrpc:'2.0',id:pending,result:{stopReason:'cancelled'}}); pending = null; } break;
+              case 'session/close': fs.writeFileSync(process.env.FAKE_CLOSED, 'closed'); reply({}); break;
+              default: if (m.id !== undefined) send({jsonrpc:'2.0',id:m.id,error:{code:-32601,message:m.method}});
+              }
+            });
+            """);
+        var previousPath = Environment.GetEnvironmentVariable("PATH");
+        var previousMarker = Environment.GetEnvironmentVariable("FAKE_CLOSED");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", root + Path.PathSeparator + previousPath);
+            Environment.SetEnvironmentVariable("FAKE_CLOSED", closed);
+            var adapter = new UpstreamAdapter("codex-acp", shim, root);
+            await using var conductor = TestDirs.UnloadingAtOnce(root, adapter);
+            await using var client = await TestClient.ConnectAsync(conductor, agent: "codex-acp");
+            var session = (string)(await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+                new JsonObject { ["cwd"] = root, ["mcpServers"] = new JsonArray() }).WaitAsync(TimeSpan.FromSeconds(20)))!["sessionId"]!;
+            var prompt = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
+            {
+                ["sessionId"] = session, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }),
+            });
+            await LinkHarness.Until(() => client.Snapshot().Any(u => (string?)u["toolCallId"] == "tool-1"), "fake tool call");
+            var updates = client.Snapshot();
+            Assert.AreEqual("hello world", string.Concat(updates.Where(u => (string?)u["sessionUpdate"] == "agent_message_chunk").Select(u => (string?)u["content"]?["text"])));
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = session });
+            Assert.AreEqual("cancelled", (string?)(await prompt.WaitAsync(TimeSpan.FromSeconds(20)))!["stopReason"]);
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = session }).WaitAsync(TimeSpan.FromSeconds(20));
+            await LinkHarness.Until(() => File.Exists(closed), "session/close reached fake upstream");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", previousPath);
+            Environment.SetEnvironmentVariable("FAKE_CLOSED", previousMarker);
+        }
+    }
+
     [TestMethod]
     [DoNotParallelize]
     [DataRow(false)]

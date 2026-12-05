@@ -56,6 +56,7 @@ public sealed partial class ContainedProcess : IDisposable
         try
         {
             process = Process.Start(info) ?? throw new InvalidOperationException("Contained process did not start");
+            // A child started before this assignment, or a host crash in this interval, can escape the job.
             if (job is not null && !AssignProcessToJobObject(job, process.SafeHandle))
                 throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not assign process to its job");
             if (job is null)
