@@ -1451,8 +1451,12 @@ This is an early preview. The service removes durable permission choices such as
 `allow-with-updates` and Skill rules before pre-approval or display; Claude's
 `exit-plan-*` choices that set the current session's mode remain available. It supplies
 the gorynych peer tools through `allowedTools`, recognizes their upstream titles and marks
-`bypassPermissions` full access. Peer system instructions, config restoration, replay
-alignment and peer-result parsing remain to be built. No live service matrix has been run.
+`bypassPermissions` full access. On new, load and resume, peer instructions go through
+`_meta.claudeCode.options.systemPrompt` as `{type: "preset", preset: "claude_code", append: ...}`:
+the installed adapter spreads these SDK options after its own computed prompt, so the explicit
+preset retains Claude Code's default instructions and appends the peer instructions. The service
+does not send ACP `systemPrompt` to this adapter, whose advertised ACP mode is override only.
+Existing preset append text and other options are kept; a conflicting replacement is refused.
 
 ## Codex ACP (preview)
 
@@ -1463,12 +1467,21 @@ its bounded version check does not identify the checked version, 2.13.0.
 
 This is an early preview. The service removes persistent exec-policy, network-policy and
 MCP approval choices, while retaining known turn- and session-scoped choices. It recognizes
-upstream peer-tool titles and marks `agent-full-access` full access. Peer system instructions,
-config restoration, replay alignment and peer-result parsing remain to be built. No live
-service matrix has been run.
+upstream peer-tool titles and marks `agent-full-access` full access. Peer instructions are
+sent as ACP `systemPrompt` in append mode on new, load and resume. Upstream refuses changing
+them on a loaded session unless it is idle and persisted (and has no running background
+terminal); that native error is relayed, not retried without the instructions.
 
 Both previews use an allowlist of the checked versions' option IDs and kinds; unknown options
 are omitted and an answer selecting an omitted option is cancelled.
+
+When either preview reopens a session, the service compares the last config options it has in
+memory with the agent's answer, reapplies differences model first, and checks each answer before
+the session takes work. If restoration fails it closes the reopened session and reports the error.
+The configuration is not persisted by the service across a complete stop with no surviving host;
+when no previous state is available, the native values are used. `--no-peers` omits the peer
+instructions. Replay alignment and peer-result parsing remain to be built, and neither adapter
+has been run through the live service matrix.
 
 Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.
 The generation includes the executable path and its fingerprint, plus package metadata and

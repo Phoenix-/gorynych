@@ -2320,7 +2320,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var managedPeer = options.PeerServerCommand is { Count: > 0 } && !HasClientPeerServer(request.McpServers) && PeerProofSupported(host, rpc);
         request.McpServers = WithPeers(request.McpServers, token, managedPeer);
         request.SystemPrompt = SystemPromptFor(host);
-        request.Meta = UpstreamAcp.AddPeerTools(host.Name, request.Meta);
+        request.Meta = PeerMetaFor(host, request.Meta);
         NewSessionResponse response;
         try
         {
@@ -2625,6 +2625,55 @@ public sealed partial class Conductor : IAsyncDisposable
             ? AcpJson.FromNode<SetSessionConfigOptionResponse>(new JsonObject { ["configOptions"] = options.DeepClone() })?.ConfigOptions
             : null;
 
+    /// <summary>Restores the last observed upstream selections before a reopened session takes work.</summary>
+    async Task<JsonObject?> RestoreUpstreamConfigAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
+        JsonObject saved, JsonObject? opened, CancellationToken ct)
+    {
+        if (host.Name is not ("claude-acp" or "codex-acp") || saved["configOptions"] is not JsonArray oldOptions) return opened;
+        var choices = oldOptions.OfType<JsonObject>()
+            .Where(o => (string?)o["type"] == "select" && (string?)o["id"] is { Length: > 0 } && (string?)o["currentValue"] is not null)
+            .OrderBy(o => (string?)o["category"] == "model" ? 0 : 1)
+            .Select(o => new SessionConfigChoice((string)o["id"]!, (string)o["currentValue"]!)).ToArray();
+        if (choices.Length == 0) return opened;
+        if (opened?["configOptions"] is not JsonArray)
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not report configOptions on reopen; saved choices could not be restored.");
+        var state = opened.DeepClone().AsObject();
+        foreach (var choice in choices)
+        {
+            if (!host.ApplyOpenState(sessionId, rpc, () => true))
+                throw new IOException("The session's host route changed while restoring configuration.");
+            var current = ConfigOption(state, choice.Id);
+            if ((string?)current?["currentValue"] == choice.Value) continue;
+            if (current is null || (string?)current["type"] != "select" || !ConfigValues(current).Contains(choice.Value, StringComparer.Ordinal))
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} cannot restore config option {choice.Id} = {choice.Value} on reopen.");
+            var answer = await rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+                new JsonObject { ["sessionId"] = sessionId, ["configId"] = choice.Id, ["value"] = choice.Value }, ct);
+            if (!host.ApplyOpenState(sessionId, rpc, () => true))
+                throw new IOException("The session's host route changed while restoring configuration.");
+            UpstreamAcp.MarkFullAccess(host.Name, answer);
+            if (answer?["configOptions"] is not JsonArray next)
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not report configOptions when restoring {choice.Id}.");
+            state["configOptions"] = next.DeepClone();
+            if ((string?)ConfigOption(state, choice.Id)?["currentValue"] != choice.Value)
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not confirm the restored value of {choice.Id}.");
+        }
+        return state;
+    }
+
+    async Task<JsonObject?> RestoreUpstreamConfigOrCloseAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
+        SessionFeed feed, JsonObject saved, JsonObject? opened, CancellationToken ct)
+    {
+        try { return await RestoreUpstreamConfigAsync(host, rpc, sessionId, saved, opened, ct); }
+        catch
+        {
+            feed.CaptureState(saved);
+            if (host.CanClose)
+                try { using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10)); await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = sessionId }, stop.Token); }
+                catch (Exception e) when (e is IOException or OperationCanceledException or JsonRpcException) { ServiceLog.Warn($"{host.Name} {sessionId}: close after config restore failed: {e.Message}"); }
+            throw;
+        }
+    }
+
     /// <summary>
     /// <c>gorynych/ahpUri</c> of a <c>session/new</c>: an <c>ahp-session:/</c> URI of one path segment, at most
     /// 512 characters; null for none or anything else, which is not kept.
@@ -2712,6 +2761,7 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct)
     {
         var feed = Feed(record.SessionId);
+        var savedConfig = feed.State();
         JsonNode? opened;
         HistoryCatchUp.Replayed? replayed = null;
         string? newMark = null;
@@ -2732,7 +2782,7 @@ public sealed partial class Conductor : IAsyncDisposable
             var resume = new ResumeSessionRequest
             {
                 SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
-                Meta = UpstreamAcp.AddPeerTools(host.Name, meta.Count > 0 ? meta : null),
+                Meta = PeerMetaFor(host, meta.Count > 0 ? meta : null),
             };
             if (host.ReplaysFrom) feed.BeginHistoryImport(rpc);
             if (host.ReplaysFrom && collect) feed.BeginReplay(feed.Journal.MaxEntries);
@@ -2769,7 +2819,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     AcpJson.ToNode(new LoadSessionRequest
                     {
                         SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
-                        Meta = UpstreamAcp.AddPeerTools(host.Name, null),
+                        Meta = PeerMetaFor(host, null),
                     }), ct);
             }
             finally
@@ -2786,6 +2836,8 @@ public sealed partial class Conductor : IAsyncDisposable
         // A replacement reattach and an older open completion serialize here. An old
         // response cannot overwrite the new route's native-open authority or state.
         UpstreamAcp.MarkFullAccess(host.Name, opened);
+        if (host.Name is "claude-acp" or "codex-acp")
+            opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, feed, savedConfig, opened as JsonObject, ct);
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
         var taken = false;
         if (!host.ApplyOpenState(record.SessionId, rpc, () => feed.ApplyNativeOpen(rpc, readOnly is not null, () =>
@@ -4609,7 +4661,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // Session setup uses the agent's defaults. Config options and an explicit mode are applied
         // and checked before publishing or prompting it.
         var newSession = new NewSessionRequest { Cwd = cwd, McpServers = WithPeers([], token, PeerProofSupported(host, rpc)), SystemPrompt = SystemPromptFor(host) };
-        newSession.Meta = UpstreamAcp.AddPeerTools(host.Name, newSession.Meta);
+        newSession.Meta = PeerMetaFor(host, newSession.Meta);
         RequireConfigOptions(newSession, configChoices);
         var creating = await rpc.StartRequestAsync(AcpMethods.Agent.SessionNew, AcpJson.ToNode(newSession),
             CancellationToken.None);
@@ -5294,12 +5346,14 @@ public sealed partial class Conductor : IAsyncDisposable
             var rpc = await host.OpenTargetAsync(record.SessionId, ct);
             try
             {
+                var savedConfig = use.Feed.State();
                 var opened = await rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest
                 {
                     SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
-                    Meta = UpstreamAcp.AddPeerTools(host.Name, null),
+                    Meta = PeerMetaFor(host, null),
                 }), ct) as JsonObject;
                 UpstreamAcp.MarkFullAccess(host.Name, opened);
+                opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, use.Feed, savedConfig, opened, ct);
                 host.MarkLive(record.SessionId, rpc);
                 use.Feed.CaptureState(opened);
                 ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
@@ -6255,9 +6309,12 @@ public sealed partial class Conductor : IAsyncDisposable
     /// every <c>session/new</c>, <c>session/load</c> and <c>session/resume</c>.
     /// </summary>
     SystemPrompt? SystemPromptFor(AgentHost host) =>
-        host.TakesSystemPrompt && options.PeerServerCommand is { Count: > 0 }
+        host.Name != "claude-acp" && host.TakesSystemPrompt && options.PeerServerCommand is { Count: > 0 }
             ? new SystemPrompt { Mode = SystemPromptMode.Append, Content = [new TextContent { Text = PeersServer.SystemPrompt }] }
             : null;
+
+    JsonObject? PeerMetaFor(AgentHost host, JsonObject? meta) =>
+        UpstreamAcp.AddPeerTools(host.Name, meta, options.PeerServerCommand is { Count: > 0 } ? PeersServer.SystemPrompt : null);
 
     /// <summary>
     /// The service does not advertise <c>sessionCapabilities.systemPrompt</c> to its clients yet, so a

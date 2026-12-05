@@ -28,7 +28,7 @@ internal static class UpstreamAcp
                     }
     }
 
-    public static JsonObject? AddPeerTools(string agent, JsonObject? meta)
+    public static JsonObject? AddPeerTools(string agent, JsonObject? meta, string? peerInstructions = null)
     {
         if (agent != "claude-acp") return meta;
         var result = meta?.DeepClone().AsObject() ?? new JsonObject();
@@ -38,6 +38,31 @@ internal static class UpstreamAcp
             return parent[key] as JsonObject ?? throw new JsonRpcException(JsonRpcException.InvalidParams, $"_meta.{key} must be an object");
         }
         var options = Object(Object(result, "claudeCode"), "options");
+        if (peerInstructions is not null)
+        {
+            // Upstream computes its preset from _meta.systemPrompt or AIR before options are
+            // spread over it. Carry that computed append forward when no SDK option overrides it.
+            if (options["systemPrompt"] is null)
+            {
+                if (result["systemPrompt"] is JsonObject legacyPreset)
+                    options["systemPrompt"] = legacyPreset.DeepClone();
+                else if (result["systemPrompt"] is JsonValue legacyValue && legacyValue.TryGetValue<string>(out var replacement) && replacement.Length > 0)
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, "_meta.systemPrompt cannot replace the Claude Code preset");
+                else if (result["jetbrains"] is JsonObject jetbrains && jetbrains["air"] is JsonObject air &&
+                    air["customInstructions"] is JsonValue value && value.TryGetValue<string>(out var custom) && custom.Length > 0)
+                    options["systemPrompt"] = new JsonObject { ["append"] = custom };
+            }
+            if (options["systemPrompt"] is not null && options["systemPrompt"] is not JsonObject)
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "claudeCode.options.systemPrompt must be a Claude Code preset");
+            var prompt = Object(options, "systemPrompt");
+            if ((prompt["type"] is not null && (string?)prompt["type"] != "preset") ||
+                (prompt["preset"] is not null && (string?)prompt["preset"] != "claude_code"))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "claudeCode.options.systemPrompt must be a Claude Code preset");
+            prompt["type"] = "preset";
+            prompt["preset"] = "claude_code";
+            var previous = (string?)prompt["append"];
+            prompt["append"] = string.IsNullOrEmpty(previous) ? peerInstructions : previous + "\n\n" + peerInstructions;
+        }
         if (options["allowedTools"] is null) options["allowedTools"] = new JsonArray();
         var tools = options["allowedTools"] as JsonArray ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "allowedTools must be an array");
         foreach (var name in GorynychProtocol.PeerTools)
