@@ -174,6 +174,18 @@ public sealed class HistoryCatchUpTests
     }
 
     [TestMethod]
+    public void TextFallback_CompletesPartialMessageWhenLastToolIsMissing()
+    {
+        JsonNode[] journal = [User("q", "u"), Agent("hel", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        JsonObject[] replay = [User("q", "u"), Agent("hello", "m"), User("next", "u2"), Agent("done", "m2")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        CollectionAssert.AreEqual(new[] { "agent: lo", "user: next", "agent: done" }, Texts(plan.Updates));
+        var again = HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, again.Kind);
+    }
+
+    [TestMethod]
     public async Task UpstreamOpen_ListFailureForcesLoad()
     {
         var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };

@@ -76,10 +76,7 @@ internal static class HistoryCatchUp
                 {
                     var end = at + 1;
                     while (end < history.Count && AnchorId(history[end]) == key) end++;
-                    var lastAt = parts.FindLastIndex(p => ReferenceEquals(p, last));
-                    var start = lastAt;
-                    while (start > 0 && AnchorId(parts[start - 1]) == key) start--;
-                    var mine = parts.GetRange(start, lastAt - start + 1);
+                    var mine = parts.Where(p => AnchorId(p) == key).ToList();
                     var theirs = history.GetRange(at, end - at);
                     static string? Text(List<JsonObject> chunks) => chunks.All(c => (string?)c["content"]?["type"] == "text" && c["content"]?["text"] is JsonValue)
                         ? string.Concat(chunks.Select(c => (string?)c["content"]?["text"])) : null;
@@ -125,7 +122,53 @@ internal static class HistoryCatchUp
         // Else by the user messages' text: an agent that gives no IDs (Kimi), or a last part of the
         // journal's that has an ID of the service's (a text Claude gave none).
         var (next, why) = AfterUserTexts(parts, history);
-        if (next is { } from) return Appending(history.Skip(from).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, why);
+        if (next is { } from)
+        {
+            // A missing later tool ID can force text alignment even though the last agent
+            // message itself is present under a stable ID and was only partly journaled.
+            var message = parts.LastOrDefault(p => (string?)p["sessionUpdate"] is "agent_message_chunk" or "agent_thought_chunk" && AnchorId(p) is not null);
+            if (from > 0 && message is not null && AnchorId(message) is { } id)
+            {
+                var at = history.FindLastIndex(from - 1, from, u => AnchorId(u) == id);
+                if (at >= 0)
+                {
+                    var end = at + 1;
+                    while (at > 0 && AnchorId(history[at - 1]) == id) at--;
+                    var mine = parts.Where(p => AnchorId(p) == id).ToList();
+                    var theirs = history.GetRange(at, end - at);
+                    if (mine.All(c => (string?)c["content"]?["type"] == "text") && theirs.All(c => (string?)c["content"]?["type"] == "text"))
+                    {
+                        var oldText = string.Concat(mine.Select(c => (string?)c["content"]?["text"]));
+                        var newText = string.Concat(theirs.Select(c => (string?)c["content"]?["text"]));
+                        if (newText.StartsWith(oldText, StringComparison.Ordinal))
+                        {
+                            var updates = new List<JsonObject>();
+                            if (newText.Length > oldText.Length)
+                            {
+                                var suffix = (JsonObject)theirs[^1].DeepClone();
+                                suffix["content"]!["text"] = newText[oldText.Length..];
+                                updates.Add(suffix);
+                            }
+                            updates.AddRange(history.Skip(from).Where(u => !known.Contains(KnownKey(u))));
+                            return Appending(updates, native: true, trimmed: false, why + "; completed matching message");
+                        }
+                        var replacement = new List<JsonObject>();
+                        var inserted = false;
+                        foreach (var entry in journal.OfType<JsonObject>())
+                        {
+                            if (AnchorId(entry) == id)
+                            {
+                                if (!inserted) { replacement.AddRange(theirs.Select(Native)); inserted = true; }
+                            }
+                            else replacement.Add((JsonObject)entry.DeepClone());
+                        }
+                        replacement.AddRange(history.Skip(from).Where(u => !known.Contains(KnownKey(u))).Select(Native));
+                        return new Plan(Kind.Replace, replacement, dropped, why + "; matching message changed");
+                    }
+                }
+            }
+            return Appending(history.Skip(from).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, why);
+        }
         return Rewritten(journal, history, agent, dropped, why);
     }
 
