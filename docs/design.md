@@ -767,7 +767,8 @@ last acknowledged one, and send the pending requests again. So it is built once.
     holds a prompt in flight until the mark of its turn's end (`gorynych/promptId`), and fails
     any other with an error. ACP has no message IDs to deliver once by, so the bridge keeps
     IDs of its own toward each side.
-  - Still open: v2's own `replayFrom` and `session/attach`, to move to once they are stable.
+  - Still open: v2's own `replayFrom` and `session/attach`, to move to once they are stable
+    ([ACP v2 plan](acp-v2.md)).
 - To align with later:
   - v2 of the transport RFD;
   - a proposed `session/attach` with delta sync after a message ID (not yet checked).
