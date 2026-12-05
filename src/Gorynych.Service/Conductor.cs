@@ -3002,7 +3002,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 default:
                     if (subagentHistory.Count > 0) await feed.AppendHistoryAsync(subagentHistory, dropped);
                     SetMark(feed, mark);
-                    if (replayed == HistoryCatchUp.Replayed.All) ServiceLog.Info($"{host.Name} {feed.SessionId}: nothing to add to the journal ({plan.Why})");
+                    if (replayed == HistoryCatchUp.Replayed.All || plan.Why.Contains("diverged", StringComparison.Ordinal)) ServiceLog.Info($"{host.Name} {feed.SessionId}: nothing to add to the journal ({plan.Why})");
                     break;
             }
             return true;

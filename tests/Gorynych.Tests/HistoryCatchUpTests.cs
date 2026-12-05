@@ -161,16 +161,70 @@ public sealed class HistoryCatchUpTests
         CollectionAssert.AreEqual(new[] { "agent: world", "user: next", "agent: done" }, Texts(plan.Updates));
         var again = HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude");
         Assert.AreEqual(HistoryCatchUp.Kind.Nothing, again.Kind);
+        JsonNode[] different = [User("q", "u"), Agent("wrong", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        var divergent = HistoryCatchUp.Make(different, [User("q", "u"), Agent("hello", "m")], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, divergent.Kind);
+        StringAssert.Contains(divergent.Why, "diverged");
         var afterMark = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.AfterMark, "Claude");
         CollectionAssert.AreEqual(new[] { "agent: world", "user: next", "agent: done" }, Texts(afterMark.Updates));
+        Assert.IsTrue(HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.AfterMark, "Claude", dropped: true).Trimmed);
     }
 
     [TestMethod]
-    public void IdAlignment_DivergentMessageReimportsHistory()
+    public void IdAlignment_DivergentMessageKeepsJournal()
     {
         var plan = HistoryCatchUp.Make([User("q", "u"), Agent("wrong", "m")], [User("q", "u"), Agent("right", "m")], HistoryCatchUp.Replayed.All, "Claude");
-        Assert.AreEqual(HistoryCatchUp.Kind.Replace, plan.Kind);
-        Assert.AreEqual("right", (string?)plan.Updates[^1]["content"]?["text"]);
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, plan.Kind);
+        StringAssert.Contains(plan.Why, "diverged");
+        var continued = HistoryCatchUp.Make([User("q", "u"), Agent("wrong", "m")],
+            [User("q", "u"), Agent("right", "m"), User("next", "u2"), Agent("done", "m2")], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, continued.Kind);
+        CollectionAssert.AreEqual(new[] { "user: next", "agent: done" }, Texts(continued.Updates));
+    }
+
+    [TestMethod]
+    public void IdAlignment_InterleavedMessageSegmentsAreNotRepeated()
+    {
+        var tool = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t", ["status"] = "completed" };
+        JsonNode[] journal = [User("q", "u"), Agent("before", "m"), tool, Agent("after", "m")];
+        JsonObject[] replay = [User("q", "u"), Agent("before", "m"), tool.DeepClone().AsObject(), Agent("after", "m")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, plan.Kind);
+    }
+
+    [TestMethod]
+    public void IdAlignment_EvictedMediaMatchesOriginal()
+    {
+        JsonObject Media(string id) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = id,
+            ["content"] = new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = Convert.ToBase64String(new byte[768]) } };
+        var original = Media("m");
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "journal.jsonl"), 100, maxBytes: 1500);
+        journal.AppendMany([original, Media("other"), Media("third")]);
+        var evicted = journal.ReadAll()[0];
+        Assert.IsTrue(SessionJournal.HasEvictedMedia(evicted.AsObject()));
+        var plan = HistoryCatchUp.Make([evicted], [original], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, plan.Kind);
+        Assert.IsFalse(plan.Why.Contains("diverged"));
+    }
+
+    [TestMethod]
+    public async Task PartialRepair_PreservesPositionsAndSendsOnlySuffix()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "viewer");
+        var id = await NewPromptedAsync(client, "codex-acp", "First");
+        var feed = conductor.Feed(id);
+        feed.Journal.Append(Agent("hello ", "partial"));
+        var before = feed.Journal.ReadAll().Select(x => (JsonNode)x.DeepClone()).ToArray();
+        var plan = HistoryCatchUp.Make(before, [User("First"), Agent("hello", "partial"), Agent(" world", "partial")], HistoryCatchUp.Replayed.All, "Codex");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        var seen = client.Snapshot().Length;
+        await feed.AppendHistoryAsync(plan.Updates);
+        await LinkHarness.Until(() => client.Snapshot().Length > seen, "suffix received");
+        CollectionAssert.AreEqual(new[] { "agent: world" }, Texts(client.Snapshot().Skip(seen)));
+        var after = feed.Journal.ReadAll();
+        CollectionAssert.AreEqual(before.Select(SessionJournal.PositionOf).ToArray(), after.Take(before.Length).Select(SessionJournal.PositionOf).ToArray());
     }
 
     [TestMethod]
