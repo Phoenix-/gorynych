@@ -180,6 +180,7 @@ public sealed partial class Conductor : IAsyncDisposable
     const string AttributesKey = GorynychProtocol.MetaAttributes;
     readonly string journalDirectory;
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, byte> upstreamIncomplete = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
     readonly MachinePeers machinePeers;
@@ -2786,8 +2787,14 @@ public sealed partial class Conductor : IAsyncDisposable
         HistoryCatchUp.Replayed? replayed = null;
         string? newMark = null;
         (List<JsonObject> Updates, bool Dropped) history = ([], false);
-        var collect = feed.Journal.HasTurns;
-        if (host.CanResume && (host.ReplaysFrom || !host.CanLoad))
+        var upstream = host.Name is "claude-acp" or "codex-acp";
+        var nativeAt = upstream ? await UpstreamNativeTimeAsync(host, rpc, record, ct) : null;
+        var syncedAt = upstream ? store.Get(record.SessionId)?.NativeSyncedAt : null;
+        var unchanged = upstream && nativeAt is not null && syncedAt == nativeAt;
+        // Upstream replay must be buffered even on first import: a failed load must not
+        // leave its partial replay in the journal.
+        var collect = upstream || feed.Journal.HasTurns;
+        if (host.CanResume && (unchanged || host.ReplaysFrom || !host.CanLoad))
         {
             var mark = host.ReplaysFrom ? feed.Journal.NativeMark : null;
             var meta = new JsonObject();
@@ -2832,7 +2839,7 @@ public sealed partial class Conductor : IAsyncDisposable
         else if (host.CanLoad)
         {
             feed.BeginHistoryImport(rpc);
-            if (collect) feed.BeginReplay(feed.Journal.MaxEntries);
+            if (collect) feed.BeginReplay(feed.Journal.MaxEntries, all: upstream);
             try
             {
                 opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
@@ -2842,12 +2849,23 @@ public sealed partial class Conductor : IAsyncDisposable
                         Meta = PeerMetaFor(host, null),
                     }), ct);
             }
+            catch
+            {
+                if (upstream) upstreamIncomplete[record.SessionId] = 0;
+                throw;
+            }
             finally
             {
                 if (collect) history = feed.EndReplay();
                 feed.EndHistoryImport(rpc);
             }
             replayed = HistoryCatchUp.Replayed.All;
+            if (upstream)
+                foreach (var update in history.Updates.Where(u => !SessionJournal.IsTurnKind(TextOf(u["sessionUpdate"])) && !SubagentRouting.IsPreview(u)))
+                {
+                    if (SessionJournal.IsCommands(update)) await feed.PublishCommandsAsync(update);
+                    else if (!feed.IsRepeatedTitle(update)) await feed.PublishAsync(update, except: null, () => Remember(host, record.SessionId, update));
+                }
         }
         else
         {
@@ -2870,7 +2888,18 @@ public sealed partial class Conductor : IAsyncDisposable
         }))) throw new IOException("The session's host route changed while it was opening.");
         try
         {
-            if (replayed is { } how && collect) await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
+            if (replayed is { } how && collect)
+            {
+                var caughtUp = await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
+                if (upstream)
+                {
+                    // An empty replay proves nothing about an existing journal.
+                    if (!history.Updates.Any(u => SessionJournal.IsTurnKind(TextOf(u["sessionUpdate"]))) && feed.Journal.HasTurns) caughtUp = false;
+                    if (caughtUp) upstreamIncomplete.TryRemove(record.SessionId, out _);
+                    else upstreamIncomplete[record.SessionId] = 0;
+                    store.Update(record.SessionId, host.Name, r => r.NativeSyncedAt = caughtUp ? nativeAt : null);
+                }
+            }
             else if (newMark is not null) SetMark(feed, newMark); // imported as it came
         }
         finally
@@ -2963,7 +2992,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Applies what the agent replayed of its own history to the journal, then keeps its new mark. Never fails the open.</summary>
-    async Task CatchUpAsync(AgentHost host, SessionFeed feed, List<JsonObject> history, bool dropped, HistoryCatchUp.Replayed replayed, string? mark)
+    async Task<bool> CatchUpAsync(AgentHost host, SessionFeed feed, List<JsonObject> history, bool dropped, HistoryCatchUp.Replayed replayed, string? mark)
     {
         try
         {
@@ -2993,10 +3022,12 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (replayed == HistoryCatchUp.Replayed.All) ServiceLog.Info($"{host.Name} {feed.SessionId}: nothing to add to the journal ({plan.Why})");
                     break;
             }
+            return true;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             ServiceLog.Warn($"{host.Name} {feed.SessionId}: the journal could not be caught up: {e.Message}");
+            return false;
         }
     }
 
@@ -4162,6 +4193,18 @@ public sealed partial class Conductor : IAsyncDisposable
         return null;
     }
 
+    // Unknown, malformed and failed lists all force a full replay on the next open.
+    static async Task<DateTimeOffset?> UpstreamNativeTimeAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct)
+    {
+        if (!host.CanList) return null;
+        try { return ParseTime((await FindNativeAsync(rpc, record, ct))?.UpdatedAt); }
+        catch (Exception e) when (e is IOException or JsonRpcException or InvalidOperationException)
+        {
+            ServiceLog.Warn($"{host.Name} {record.SessionId}: native timestamp unavailable: {e.Message}");
+            return null;
+        }
+    }
+
     /// <summary>
     /// Closes the session in its agent if it is open there, which stops its turn; an agent without
     /// close gets a cancel. True when it is open nowhere now: the agent answered the close, or said it
@@ -4174,6 +4217,11 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (host.RouteOf(sessionId) is not { } on) return true;
         rpc = on.Rpc;
+        var upstream = host.Name is "claude-acp" or "codex-acp";
+        var record = upstream ? store.Get(sessionId) : null;
+        var idle = upstream && !upstreamIncomplete.ContainsKey(sessionId) && feeds.TryGetValue(sessionId, out var feed) && !feed.TurnRunning;
+        var nativeAt = idle && record is not null ? await UpstreamNativeTimeAsync(host, rpc, record, ct) : null;
+        if (upstream) store.Update(sessionId, host.Name, r => r.NativeSyncedAt = null);
         try
         {
             if (options.Hosts is null) CancelLocalNativeReport(sessionId, "service");
@@ -4198,6 +4246,8 @@ public sealed partial class Conductor : IAsyncDisposable
             return false;
         }
         host.MarkClosed(sessionId);
+        if (upstream && idle && nativeAt is not null)
+            store.Update(sessionId, host.Name, r => r.NativeSyncedAt = nativeAt);
         return true;
     }
 

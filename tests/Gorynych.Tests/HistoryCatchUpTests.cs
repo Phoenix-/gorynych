@@ -90,6 +90,65 @@ public sealed class HistoryCatchUpTests
     static string? Origin(JsonObject update) => (string?)update["_meta"]?[GorynychProtocol.MetaOrigin];
 
     [TestMethod]
+    [DataRow("claude-acp")]
+    [DataRow("codex-acp")]
+    public async Task UpstreamOpen_UsesTimestampAndCatchesUp(string name)
+    {
+        var agent = new LifecycleAgent(name, canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, name, "First");
+        Assert.IsNotNull(conductor.Store.Get(id)!.NativeSyncedAt);
+        var first = await SeenAsync(conductor, id);
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok" }, first.Texts);
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionResume));
+        Assert.IsFalse(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+        await conductor.CleanupsIdleAsync();
+        agent.AddNativeTurn(id, "Outside", "Done");
+        var next = await SeenAsync(conductor, id);
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok", "user: Outside", "agent: Done" }, next.Texts);
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+        await conductor.CleanupsIdleAsync();
+        CollectionAssert.AreEqual(next.Texts, (await SeenAsync(conductor, id)).Texts);
+    }
+
+    [TestMethod]
+    public async Task UpstreamOpen_MissingLastIdFallsBackToText()
+    {
+        var agent = new LifecycleAgent("claude-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "claude-acp", "First");
+        conductor.Feed(id).Journal.Append(Agent("extra", "missing-id"));
+        agent.AddNativeTurn(id, "Outside", "Done");
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok", "agent: extra", "user: Outside", "agent: Done" }, (await SeenAsync(conductor, id)).Texts);
+    }
+
+    [TestMethod]
+    public async Task UpstreamOpen_FailedLoadKeepsJournalAndMark()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "codex-acp", "First");
+        var before = conductor.Feed(id).Journal.ReadAll().Select(x => x.ToJsonString()).ToArray();
+        var mark = conductor.Store.Get(id)!.NativeSyncedAt;
+        agent.AddNativeTurn(id, "Outside", "Done");
+        agent.FailLoad = true;
+        await SeenAsync(conductor, id);
+        CollectionAssert.AreEqual(before, conductor.Feed(id).Journal.ReadAll().Select(x => x.ToJsonString()).ToArray());
+        Assert.AreEqual(mark, conductor.Store.Get(id)!.NativeSyncedAt);
+    }
+
+    [TestMethod]
+    public async Task UpstreamOpen_ListFailureForcesLoad()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "codex-acp", "First");
+        agent.BeforeList = () => throw new JsonRpcException(JsonRpcException.InternalError, "list failed");
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok" }, (await SeenAsync(conductor, id)).Texts);
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+    }
+
+    [TestMethod]
     public async Task ATurnMadeOutside_IsAddedOnce_InItsPlace_BeforeTheNextTurnTheServiceRuns()
     {
         var codex = new LifecycleAgent("codex", canDelete: true) { KeepsHistory = true };

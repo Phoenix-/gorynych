@@ -1457,6 +1457,8 @@ the installed adapter spreads these SDK options after its own computed prompt, s
 preset retains Claude Code's default instructions and appends the peer instructions. The service
 does not send ACP `systemPrompt` to this adapter, whose advertised ACP mode is override only.
 Existing preset append text and other options are kept; a conflicting replacement is refused.
+History made outside is caught up using a full `session/load` replay aligned with the journal.
+An unchanged native list timestamp permits `session/resume` without replay.
 
 ## Codex ACP (preview)
 
@@ -1471,6 +1473,8 @@ upstream peer-tool titles and marks `agent-full-access` full access. Peer instru
 sent as ACP `systemPrompt` in append mode on new, load and resume. Upstream refuses changing
 them on a loaded session unless it is idle and persisted (and has no running background
 terminal); that native error is relayed, not retried without the instructions.
+History made outside is caught up using a full `session/load` replay aligned with the journal.
+An unchanged native list timestamp permits `session/resume` without replay.
 
 Both previews retain one-time allow and reject options, except known persistent allow IDs;
 only checked session-scoped persistent-kind IDs are retained. Other persistent-kind options
@@ -1482,7 +1486,7 @@ memory with the agent's answer, reapplies differences model first, and checks ea
 the session takes work. If restoration fails it closes the reopened session and reports the error.
 The configuration is not persisted by the service across a complete stop with no surviving host;
 when no previous state is available, the native values are used. `--no-peers` omits the peer
-instructions. Replay alignment and peer-result parsing remain to be built, and neither adapter
+instructions. Peer-result parsing remains to be built, and neither adapter
 has been run through the live service matrix.
 
 Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.

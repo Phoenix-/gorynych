@@ -703,7 +703,7 @@ sealed class LifecycleAgent
                         ProtocolVersion = 1,
                         AgentCapabilities = new AgentCapabilities
                         {
-                            LoadSession = LoadsWithoutIds,
+                            LoadSession = LoadsWithoutIds || UpstreamHistory,
                             SessionCapabilities = new SessionCapabilities
                             {
                                 List = new SessionListCapabilities(),
@@ -736,7 +736,7 @@ sealed class LifecycleAgent
                     lock (sessions)
                         return AcpJson.ToNode(new ListSessionsResponse
                         {
-                            Sessions = sessions.Select(s => new SessionInfo { SessionId = s, Cwd = ListCwd, Title = this.titles.GetValueOrDefault(s) }).ToList(),
+                            Sessions = sessions.Select(s => new SessionInfo { SessionId = s, Cwd = ListCwd, Title = this.titles.GetValueOrDefault(s), UpdatedAt = UpstreamHistory ? NativeTime(s) : null }).ToList(),
                         });
                 case AcpMethods.Agent.SessionPrompt:
                     // Text, and a link as the Claude adapter writes one.
@@ -753,11 +753,11 @@ sealed class LifecycleAgent
                     if (BeforePrompt is { } beforePrompt) await beforePrompt(sessionId!);
                     if (DuringPrompt is { } during) await during(agent, sessionId!);
                     lock (sessions) this.titles.TryAdd(sessionId!, blocks[0]);
-                    var turn = KeepsHistory || LoadsWithoutIds ? $"t{Interlocked.Increment(ref nativeTurns)}" : null;
+                    var turn = KeepsHistory || LoadsWithoutIds || UpstreamHistory ? $"t{Interlocked.Increment(ref nativeTurns)}" : null;
                     if (AnswerUpdates is { } updates)
                         foreach (var u in updates) await agent.Update(sessionId!, u);
                     else if (Answer is { } answer)
-                        await agent.Update(sessionId!, new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = answer }, MessageId = KeepsHistory ? turn + "-answer" : null });
+                        await agent.Update(sessionId!, new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = answer }, MessageId = KeepsHistory || UpstreamHistory ? turn + "-answer" : null });
                     // Its turn goes into its own history, the prompt under the service's ID as Codex keeps it.
                     if (turn is not null) Record(sessionId!, turn, text, (string?)req.Params?["_meta"]?[GorynychProtocol.MetaMessageId], Answer);
                     var prompted = AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn })!.AsObject();
@@ -789,8 +789,13 @@ sealed class LifecycleAgent
                     }
                     return resumed;
                 }
-                case AcpMethods.Agent.SessionLoad when LoadsWithoutIds:
-                    foreach (var u in TurnsAfter(sessionId!, null).Turns.SelectMany(t => t.Updates)) await SendUpdateAsync(agent, sessionId!, u);
+                case AcpMethods.Agent.SessionLoad when LoadsWithoutIds || UpstreamHistory:
+                    if (FailLoad) await SendUpdateAsync(agent, sessionId!, new JsonObject { ["sessionUpdate"] = "usage_update", ["used"] = 1, ["size"] = 100 });
+                    foreach (var u in TurnsAfter(sessionId!, null).Turns.SelectMany(t => t.Updates))
+                    {
+                        await SendUpdateAsync(agent, sessionId!, u);
+                        if (FailLoad) throw new JsonRpcException(JsonRpcException.InternalError, "load failed");
+                    }
                     return WithModes([], sessionId!);
                 case AcpMethods.Agent.SessionSetConfigOption when OnSetConfig is { } onSetConfig && await onSetConfig((string)req.Params!["configId"]!, req.Params["value"]):
                     return WithModes([], sessionId!);
@@ -973,6 +978,9 @@ sealed class LifecycleAgent
     /// Kimi does (it advertises <c>loadSession</c>). Set before the first use.
     /// </summary>
     public bool LoadsWithoutIds { get; set; }
+    public bool UpstreamHistory { get; set; }
+    public bool FailLoad { get; set; }
+    string NativeTime(string id) { lock (history) return DateTimeOffset.UnixEpoch.AddSeconds(history.GetValueOrDefault(id)?.Count ?? 0).ToString("O"); }
 
     /// <summary>With <see cref="KeepsHistory"/>: answers a replay without <c>gorynych/replay</c>, as an adapter that cannot read the history.</summary>
     public bool HistoryUnreadable { get; set; }
@@ -986,14 +994,14 @@ sealed class LifecycleAgent
         {
             new() { ["sessionUpdate"] = "user_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = user } },
         };
-        if (KeepsHistory) updates[0]["messageId"] = userId ?? turn + "-user";
+        if (KeepsHistory || UpstreamHistory) updates[0]["messageId"] = userId ?? turn + "-user";
         // Kimi replays a user message with a system reminder of its own after the text.
         if (LoadsWithoutIds) updates.Add(new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "<system-reminder> Plan mode is the exception. </system-reminder>" } });
         if (answer is not null)
             for (var i = 0; i < answerChunks; i++) // the answer, then its further chunks of one message: " 1", " 2", …
             {
                 updates.Add(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = i == 0 ? answer : $" {i}" } });
-                if (KeepsHistory) updates[^1]["messageId"] = turn + "-answer";
+                if (KeepsHistory || UpstreamHistory) updates[^1]["messageId"] = turn + "-answer";
             }
         lock (history)
         {

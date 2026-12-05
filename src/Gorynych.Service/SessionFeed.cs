@@ -265,6 +265,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(15);
 
     Queue<JsonObject>? replay; // under clientsGate
+    bool replayAll;
     int replayLimit;
     bool replayDropped;
 
@@ -384,11 +385,12 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// sent. Only the last <paramref name="limit"/> are kept (the journal could keep no more);
     /// anything else (a title, the commands, usage) is published as usual.
     /// </summary>
-    public void BeginReplay(int limit)
+    public void BeginReplay(int limit, bool all = false)
     {
         lock (clientsGate)
         {
             replay = new Queue<JsonObject>();
+            replayAll = all;
             replayLimit = Math.Max(1, limit);
             replayDropped = false;
         }
@@ -397,10 +399,10 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// <summary>Keeps <paramref name="update"/> aside while a replay is collected; false otherwise.</summary>
     public bool CollectReplay(JsonObject update)
     {
-        if (!SessionJournal.IsTurnKind((string?)update["sessionUpdate"]) && !SubagentRouting.IsPreview(update)) return false;
         lock (clientsGate)
         {
             if (replay is null) return false;
+            if (!replayAll && !SessionJournal.IsTurnKind((string?)update["sessionUpdate"]) && !SubagentRouting.IsPreview(update)) return false;
             replay.Enqueue(update);
             if (replay.Count > replayLimit)
             {
