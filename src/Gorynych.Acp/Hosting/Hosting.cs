@@ -19,6 +19,13 @@ public interface IAgentAdapter
     Task<AgentInstance> StartAsync(CancellationToken ct);
 }
 
+/// <summary>Optional external program identity, sampled away from session operations.</summary>
+public interface IGenerationIdentity
+{
+    string? GenerationIdentity { get; }
+    void RefreshGenerationIdentity();
+}
+
 /// <summary>A running agent: the ACP byte streams and a way to stop it.</summary>
 public sealed class AgentInstance(Stream input, Stream output, Task exited, Func<ValueTask> stop) : IAsyncDisposable
 {

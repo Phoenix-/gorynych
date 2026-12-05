@@ -1106,6 +1106,9 @@ close, delete and shutdown. The service asks once per session (the overlay keeps
 
 ## Oh My Pi
 
+Follow-up: omp does not yet have a host-owned process containment boundary for the whole
+agent tree after an early wrapper exit or host crash.
+
 The adapter starts `omp --mode acp --config <data>/omp/gorynych.yml` in its own data folder.
 The executable is found on PATH or set with `--omp-executable`. At adapter startup a
 five-second, fail-open `omp --version` check warns for unknown or unchecked versions; 19.3.0
@@ -1463,6 +1466,11 @@ one-time options. No live service matrix has been run.
 
 Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.
 The generation includes the executable path and its fingerprint, plus package metadata and
-entry point for a standard npm bin shim. Old hosts move sessions when idle using the usual
+entry point for a recognized npm package. Identity is sampled on the host maintenance tick,
+and a change is published after two matching samples; read failures retain the last identity.
+Old hosts move sessions when idle using the usual
 host update protocol. Windows npm `.cmd` shims are launched through `cmd.exe`. The proxy
 neither edits native configuration nor performs authentication.
+
+The upstream processes do not yet have a host-owned containment boundary for the whole
+process tree after an early wrapper exit or host crash.

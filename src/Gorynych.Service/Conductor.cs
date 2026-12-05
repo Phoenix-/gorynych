@@ -539,7 +539,10 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 await Task.Delay(options.MoveSweep, cleanupStop.Token);
                 foreach (var host in agents.Values)
+                {
+                    host.RefreshGenerationIdentity();
                     if (host.Links.Any(l => !l.Current)) await MoveIdleAsync(host);
+                }
             }
         }
         catch (OperationCanceledException) { }

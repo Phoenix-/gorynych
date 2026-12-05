@@ -94,6 +94,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     public string Name => adapter.Name;
     public string DisplayName => adapter.DisplayName;
     public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
+    internal void RefreshGenerationIdentity() => (adapter as IGenerationIdentity)?.RefreshGenerationIdentity();
 
     IHostLauncher? Hosts => conductor.Hosts;
 
@@ -520,7 +521,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             ProcessStart = ProcessStartedAt(hello.ProcessId),
             CompletionProcessStart = ProcessIncarnation.Read(hello.ProcessId),
             Current = expected is null || expected.Same(hello.Generation),
-            CheckCurrent = Name is "claude-acp" or "codex-acp"
+            CheckCurrent = adapter is IGenerationIdentity
                 ? () => Expected is not { } now || now.Same(hello.Generation) : null,
             ForSession = hello.Slot.Contains('.'),
         };
