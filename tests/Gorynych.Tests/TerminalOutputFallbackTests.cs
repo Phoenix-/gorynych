@@ -19,7 +19,7 @@ public sealed class TerminalOutputFallbackTests
     [TestMethod]
     public void DropsTerminalBeforeOutput()
     {
-        var update = JsonNode.Parse("""{"content":[{"type":"terminal","terminalId":"t"}],"_meta":{"terminal_info":{"terminal_id":"t"}}}""")!.AsObject();
+        var update = JsonNode.Parse("""{"content":[{"type":"terminal","terminalId":"t"}],"_meta":{"terminal_info":{"terminal_id":"t","cwd":"/tmp","command":"echo hi"}}}""")!.AsObject();
         SessionFeed.TerminalOutputFallback(update);
         Assert.AreEqual(0, update["content"]!.AsArray().Count);
         Assert.IsNull(update["_meta"]);

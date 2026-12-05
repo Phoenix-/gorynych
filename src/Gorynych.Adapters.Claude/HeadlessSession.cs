@@ -146,7 +146,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         Id = id;
         Cwd = cwd;
         this.resume = resume;
-        nativeSubagents = new ClaudeNativeSubagents(id, agent.ClientMarksSubagentLive);
+        nativeSubagents = new ClaudeNativeSubagents(id, agent.ClientMarksSubagentLive, cwd);
         Token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
     }
 
@@ -1456,7 +1456,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     if (id is not null) streamed.Add(id);
                     await EmitAsync(ClaudeHooks.TextChunk(text, id ?? Guid.NewGuid().ToString()));
                 }
-                foreach (var (call, tool, input) in StreamJson.ToolUses(m))
+                foreach (var (call, tool, input) in StreamJson.ToolUses(m, Cwd))
                 {
                     toolNames[call.ToolCallId] = tool;
                     if (ClaudeHooks.ShellCommand(tool, input) is { } command) toolCommands[call.ToolCallId] = command;

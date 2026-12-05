@@ -118,7 +118,7 @@ public static class StreamJson
         string.Concat(Blocks(assistant).Where(b => (string?)b["type"] == "text").Select(b => (string?)b["text"] ?? ""));
 
     /// <summary>The <c>tool_use</c> blocks of an <c>assistant</c> message, as ACP tool calls, with the tool's name and input.</summary>
-    public static IEnumerable<(ToolCall Call, string Tool, JsonObject? Input)> ToolUses(JsonObject assistant)
+    public static IEnumerable<(ToolCall Call, string Tool, JsonObject? Input)> ToolUses(JsonObject assistant, string? cwd = null)
     {
         foreach (var block in Blocks(assistant).Where(b => (string?)b["type"] == "tool_use"))
         {
@@ -129,6 +129,7 @@ public static class StreamJson
                 ["tool_name"] = tool,
                 ["tool_input"] = input?.DeepClone(),
                 ["tool_use_id"] = (string?)block["id"],
+                ["cwd"] = (string?)assistant["cwd"] ?? cwd,
             });
             yield return (call, tool, input);
         }

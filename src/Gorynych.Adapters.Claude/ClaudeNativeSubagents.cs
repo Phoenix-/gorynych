@@ -6,7 +6,7 @@ using Gorynych.Acp.Hosting;
 namespace Gorynych.Adapters.Claude;
 
 /// <summary>Correlates Claude's observed Agent calls, task IDs and run IDs. Reader-thread only.</summary>
-internal sealed class ClaudeNativeSubagents(string root, bool markLive)
+internal sealed class ClaudeNativeSubagents(string root, bool markLive, string? cwd = null)
 {
     sealed record Call(string Parent, JsonObject Input);
     sealed class Child(string id, string parent)
@@ -157,7 +157,7 @@ internal sealed class ClaudeNativeSubagents(string root, bool markLive)
                 owner.Run.Answered();
                 await send(owner.Id, new SessionUpdateAgentMessageChunk { MessageId = messageId, Content = new TextContent { Text = answer } });
             }
-            foreach (var (call, tool, input) in StreamJson.ToolUses(frame))
+            foreach (var (call, tool, input) in StreamJson.ToolUses(frame, cwd))
             {
                 owner.Tools[call.ToolCallId] = tool;
                 if (ClaudeHooks.ShellCommand(tool, input) is { } command) owner.Commands[call.ToolCallId] = command;

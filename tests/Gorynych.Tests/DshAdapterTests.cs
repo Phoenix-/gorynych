@@ -344,6 +344,8 @@ public sealed partial class DshAdapterTests
         Assert.AreEqual("execute", (string?)pwsh["kind"]);
         Assert.AreEqual("List files", (string?)pwsh["title"]);
         Assert.AreEqual("Get-ChildItem", (string?)pwsh["rawInput"]!["command"]);
+        Assert.AreEqual("Get-ChildItem", (string?)pwsh["_meta"]?["terminal_info"]?["command"]);
+        Assert.AreEqual(Path.GetFullPath(Work), (string?)pwsh["_meta"]?["terminal_info"]?["cwd"]);
         Assert.AreEqual("```powershell\nGet-ChildItem\n```", (string?)pwsh["content"]![0]!["content"]!["text"]);
         Assert.AreEqual(Path.GetFullPath(Work), (string?)pwsh["locations"]![0]!["path"]);
         var write = Last(service, "c2");

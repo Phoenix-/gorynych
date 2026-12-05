@@ -345,6 +345,7 @@ internal sealed class DshProxy
         {
             call["content"] = ShellContent(tool);
             var info = new JsonObject { ["terminal_id"] = tool.ToolCallId };
+            if (tool.Input?["command"] is JsonNode command) info["command"] = command.DeepClone();
             if (DshMap.LocationsOf(tool.Name, tool.Input, tool.Cwd)?[0]?["path"] is JsonNode cwd) info["cwd"] = cwd.DeepClone();
             var meta = call["_meta"] as JsonObject ?? new JsonObject();
             meta["terminal_info"] = info;

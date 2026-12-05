@@ -97,7 +97,7 @@ public static class ClaudeHooks
         {
             call.Content ??= [];
             call.Content.Add(new Terminal { TerminalId = call.ToolCallId });
-            call.Meta = TerminalInfo(call.ToolCallId, (string?)e["cwd"]);
+            call.Meta = TerminalInfo(call.ToolCallId, (string?)e["cwd"], ShellCommand(tool, input));
         }
         return call;
     }
@@ -143,10 +143,11 @@ public static class ClaudeHooks
         return update;
     }
 
-    static JsonObject TerminalInfo(string id, string? cwd)
+    static JsonObject TerminalInfo(string id, string? cwd, string? command)
     {
         var info = new JsonObject { ["terminal_id"] = id };
-        if (!string.IsNullOrEmpty(cwd)) info["cwd"] = cwd;
+        if (!string.IsNullOrEmpty(cwd) && Path.IsPathFullyQualified(cwd)) info["cwd"] = cwd;
+        if (command is not null) info["command"] = command;
         return new JsonObject { ["terminal_info"] = info };
     }
 
@@ -208,7 +209,7 @@ public static class ClaudeHooks
                 ToolCallId = toolCallId,
                 Title = ToolTitle(tool, input),
                 Content = content,
-                Meta = tool is "Bash" or "PowerShell" ? TerminalInfo(toolCallId, (string?)e["cwd"]) : null,
+                Meta = tool is "Bash" or "PowerShell" ? TerminalInfo(toolCallId, (string?)e["cwd"], ShellCommand(tool, input)) : null,
                 Kind = KindOf(tool),
                 Status = ToolCallStatus.Pending,
                 RawInput = input?.DeepClone(),
