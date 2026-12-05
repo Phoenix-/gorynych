@@ -15,6 +15,8 @@ public sealed class CodexTerminalReplayTests
         Assert.AreEqual(1, updates.Length);
         var call = (ToolCall)updates[0];
         Assert.AreEqual("a", (string?)call.Meta?["terminal_info"]?["terminal_id"]);
+        Assert.AreEqual("echo", (string?)call.Meta?["terminal_info"]?["command"]);
+        Assert.AreEqual("C:/", (string?)call.Meta?["terminal_info"]?["cwd"]);
         item.Status = CommandExecutionStatus.Completed;
         updates = CodexAgent.ReplayOf(item).ToArray();
         Assert.AreEqual(2, updates.Length);

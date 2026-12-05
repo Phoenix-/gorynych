@@ -88,7 +88,9 @@ static class CodexMap
         if (call is not null && item is CommandExecutionThreadItem command)
         {
             call.Content = [new Terminal { TerminalId = command.Id }];
-            call.Meta = new JsonObject { ["terminal_info"] = new JsonObject { ["terminal_id"] = command.Id, ["cwd"] = command.Cwd } };
+            var info = new JsonObject { ["terminal_id"] = command.Id, ["command"] = CommandTitle(command) };
+            if (!string.IsNullOrEmpty(command.Cwd) && Path.IsPathFullyQualified(command.Cwd)) info["cwd"] = command.Cwd;
+            call.Meta = new JsonObject { ["terminal_info"] = info };
         }
         return call;
     }

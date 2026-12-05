@@ -750,12 +750,15 @@ internal static class TranscriptHistory
         foreach (var entry in chain)
         {
             List<SessionUpdate> updates;
+            var knownCommands = new Dictionary<string, string>(commands);
+            string? cwd = null;
             try
             {
                 var bytes = new byte[entry.Length];
                 file.Position = entry.Start;
                 file.ReadExactly(bytes);
                 if (JsonNode.Parse(bytes) is not JsonObject json) continue;
+                cwd = Str(json["cwd"]);
                 if (observe is not null) await observe(json);
                 updates = UpdatesOf(json, entry.Uuid!, tools, commands, tasks);
             }
@@ -770,9 +773,12 @@ internal static class TranscriptHistory
                 if (update is SessionUpdateToolCallUpdate result && result.Meta?["terminal_output"] is not null && terminals.Add(result.ToolCallId))
                 {
                     var command = result.Content?.OfType<Content>().FirstOrDefault();
+                    var info = new JsonObject { ["terminal_id"] = result.ToolCallId };
+                    if (knownCommands.TryGetValue(result.ToolCallId, out var shellCommand)) info["command"] = shellCommand;
+                    if (cwd is not null && Path.IsPathFullyQualified(cwd)) info["cwd"] = cwd;
                     var announcement = new ToolCall { ToolCallId = result.ToolCallId, Title = "Shell command", Kind = ToolKind.Execute,
                         Status = ToolCallStatus.InProgress, Content = command is null ? [new Terminal { TerminalId = result.ToolCallId }] : [command, new Terminal { TerminalId = result.ToolCallId }],
-                        Meta = new JsonObject { ["terminal_info"] = new JsonObject { ["terminal_id"] = result.ToolCallId } } };
+                        Meta = new JsonObject { ["terminal_info"] = info } };
                     await send(announcement);
                     sent++;
                 }
@@ -824,7 +830,7 @@ internal static class TranscriptHistory
                             updates.Add(ClaudeHooks.TextChunk(text, id));
                             break;
                         case "tool_use":
-                            foreach (var (call, tool, input) in StreamJson.ToolUses(new JsonObject { ["message"] = new JsonObject { ["content"] = new JsonArray(block.DeepClone()) } }))
+                            foreach (var (call, tool, input) in StreamJson.ToolUses(new JsonObject { ["message"] = new JsonObject { ["content"] = new JsonArray(block.DeepClone()) } }, Str(json["cwd"])))
                             {
                                 tools[call.ToolCallId] = tool;
                                 if (ClaudeHooks.ShellCommand(tool, input) is { } command) commands[call.ToolCallId] = command;
