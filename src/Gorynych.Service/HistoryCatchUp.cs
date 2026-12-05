@@ -53,8 +53,9 @@ internal static class HistoryCatchUp
         var history = replay.Where(u => !SubagentRouting.IsPreview(u) && SessionJournal.IsTurnKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
         var known = KnownKeys(journal);
         var parts = journal.OfType<JsonObject>().Where(e => SessionJournal.IsTurnKind((string?)e["sessionUpdate"]) && !IsNotice(e)).ToList();
+        var lastAgent = parts.LastOrDefault(p => IsAgentPart(p) && AnchorId(p) is not null);
         // What the replay dropped came right after the mark, so the journal misses it.
-        if (replayed == Replayed.AfterMark)
+        if (replayed == Replayed.AfterMark && (lastAgent is null || !SessionJournal.IsChunkKind((string?)lastAgent["sessionUpdate"]) || !history.Any(u => AnchorId(u) == AnchorId(lastAgent))))
             return Appending(WithoutPromptAgain(parts, history.Where(u => !known.Contains(KnownKey(u))).ToList()), native: true, trimmed: dropped, "after the mark");
         if (parts.Count == 0) return Appending(history, native: false, trimmed: dropped, "imported"); // the first import is just that
         // A replay without a single turn says nothing about the journal's turns (an empty or
@@ -65,16 +66,132 @@ internal static class HistoryCatchUp
         // First by the ID of the journal's last part of a turn from the agent, from that part's
         // first update. A tool call's later ones (the one that ends it) are then left to what the
         // journal knows: it may have only started the call.
-        if (parts.LastOrDefault(p => IsAgentPart(p) && AnchorId(p) is not null) is { } last)
+        if (lastAgent is { } last)
         {
             var at = history.FindIndex(u => AnchorId(u) == AnchorId(last));
-            if (at >= 0) return Appending(history.Skip(at + 1).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
+            if (at >= 0)
+            {
+                var key = AnchorId(last);
+                if (SessionJournal.IsChunkKind((string?)last["sessionUpdate"]))
+                {
+                    var mine = parts.Where(p => AnchorId(p) == key).ToList();
+                    var theirs = history.Where(p => AnchorId(p) == key).ToList();
+                    var (suffix, divergent) = MessageSuffix(mine, theirs);
+                    var updates = replayed == Replayed.AfterMark
+                        ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
+                    foreach (var update in history.Skip(at))
+                        if (AnchorId(update) == key)
+                        {
+                            if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
+                        }
+                        else if (!known.Contains(KnownKey(update))) updates.Add(update);
+                    return Appending(updates, native: true, trimmed: replayed == Replayed.AfterMark && dropped, divergent ? "aligned by ID; message content diverged" : "aligned by ID and content");
+                }
+                return Appending(history.Skip(at).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
+            }
         }
         // Else by the user messages' text: an agent that gives no IDs (Kimi), or a last part of the
         // journal's that has an ID of the service's (a text Claude gave none).
         var (next, why) = AfterUserTexts(parts, history);
-        if (next is { } from) return Appending(history.Skip(from).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, why);
+        if (next is { } from)
+        {
+            var message = parts.LastOrDefault(p => (string?)p["sessionUpdate"] is "agent_message_chunk" or "agent_thought_chunk" && AnchorId(p) is not null);
+            if (from > 0 && message is not null && AnchorId(message) is { } id)
+            {
+                var theirs = history.Take(from).Where(p => AnchorId(p) == id).ToList();
+                if (theirs.Count > 0)
+                {
+                    var mine = parts.Where(p => AnchorId(p) == id).ToList();
+                    var (suffix, divergent) = MessageSuffix(mine, theirs);
+                    var start = history.FindIndex(u => AnchorId(u) == id);
+                    var updates = new List<JsonObject>();
+                    foreach (var update in suffix.Count > 0 ? history.Skip(start).Take(from - start) : [])
+                        if (AnchorId(update) == id)
+                        {
+                            if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
+                        }
+                        else if ((string?)update["sessionUpdate"] != "user_message_chunk" && !known.Contains(KnownKey(update))) updates.Add(update);
+                    updates.AddRange(history.Skip(from).Where(u => !known.Contains(KnownKey(u))));
+                    return Appending(updates, native: true, trimmed: false,
+                        why + (divergent ? "; message content diverged" : "; checked matching message"));
+                }
+            }
+            return Appending(history.Skip(from).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, why);
+        }
         return Rewritten(journal, history, agent, dropped, why);
+    }
+
+    sealed record MessageAtom(List<JsonObject> Updates, JsonObject Content, bool Text);
+
+    // Coalesce text regardless of stream chunk boundaries; media remains an atomic block.
+    static List<MessageAtom> MessageAtoms(List<JsonObject> updates)
+    {
+        var result = new List<MessageAtom>();
+        foreach (var update in updates)
+        {
+            if (update["content"] is not JsonObject original) continue;
+            var content = original.DeepClone().AsObject();
+            var isText = (string?)content["type"] == "text" && content["text"] is JsonValue &&
+                (bool?)content["_meta"]?["gorynych/mediaEvicted"] != true;
+            if (isText && result.LastOrDefault() is { Text: true } previous)
+            {
+                previous.Content["text"] = (string?)previous.Content["text"] + (string?)content["text"];
+                previous.Updates.Add(update);
+            }
+            else result.Add(new MessageAtom([update], content, isText));
+        }
+        return result;
+    }
+
+    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay)
+    {
+        if (saved.Any(u => u["content"] is not JsonObject) || replay.Any(u => u["content"] is not JsonObject)) return ([], true);
+        var mine = MessageAtoms(saved);
+        var theirs = MessageAtoms(replay);
+        var i = 0;
+        var offset = 0;
+        for (; i < mine.Count; i++)
+        {
+            if (i >= theirs.Count) return ([], true);
+            var a = mine[i]; var b = theirs[i];
+            if (a.Text && b.Text)
+            {
+                var oldText = (string?)a.Content["text"] ?? "";
+                var newText = (string?)b.Content["text"] ?? "";
+                if (!newText.StartsWith(oldText, StringComparison.Ordinal)) return ([], true);
+                if (oldText.Length < newText.Length)
+                {
+                    if (i != mine.Count - 1) return ([], true);
+                    offset = oldText.Length;
+                    break;
+                }
+            }
+            else
+            {
+                var left = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = a.Content.DeepClone() };
+                var right = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = b.Content.DeepClone() };
+                SessionJournal.NormalizeMediaForDedup(left, right);
+                SessionJournal.NormalizeMediaForDedup(right, left);
+                if (!JsonNode.DeepEquals(left["content"], right["content"])) return ([], true);
+            }
+        }
+        var suffix = new Dictionary<JsonObject, JsonObject>(ReferenceEqualityComparer.Instance);
+        for (; i < theirs.Count; i++)
+        {
+            var atom = theirs[i];
+            foreach (var original in atom.Updates)
+            {
+                var update = original.DeepClone().AsObject();
+                if (atom.Text)
+                {
+                    var text = (string?)update["content"]?["text"] ?? "";
+                    if (offset >= text.Length) { offset -= text.Length; continue; }
+                    if (offset > 0) { update["content"]!["text"] = text[offset..]; offset = 0; }
+                }
+                suffix.Add(original, update);
+            }
+        }
+        return (suffix, false);
     }
 
     static Plan Appending(IEnumerable<JsonObject> updates, bool native, bool trimmed, string why)

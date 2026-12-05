@@ -375,6 +375,15 @@ Checked on 5 December 2026: `claude-agent-acp` 0.115.0 with Claude Code 2.1.332,
 Every probe session was deleted through ACP afterwards. Not run through the service: what the
 conductor would have to add is marked *conductor*.
 
+**F3 replay IDs, 6 December 2026.** In a separate two-turn probe for each adapter, two
+`session/load` calls in fresh adapter processes returned the same user and agent message IDs;
+the agent message IDs also matched live. Live output had different chunk boundaries, and no
+live user message chunks were observed. A separate MCP tool-call turn on each adapter showed
+the same durable tool call IDs in live output and both replays (two calls for Claude, one for
+Codex). Codex also emitted a `guardian_assessment` tool call live which neither replay
+contained. All four probe sessions were deleted through `session/delete`. This establishes
+neither stability for every kind of update nor service-level F3 integration.
+
 | ID | `claude-agent-acp` | `codex-acp` | Compared with ours |
 | --- | --- | --- | --- |
 | C1 | ✅ installed CLI; `settingSources` user, project, local | ✅ with `CODEX_PATH` (must be set); per-session config marks the cwd `trusted` | same, if the binary is always given |
@@ -391,7 +400,7 @@ conductor would have to add is marked *conductor*.
 | P2 | ✅ with `_meta.claudeCode.options.allowedTools` (live: no request), or *conductor* pre-allow | *conductor* pre-allow | titles are `gorynych: <tool>`; the pre-allow matcher (`Conductor.PreAllowed`, `SessionReader.PeerTool`) must learn them |
 | P3 | *conductor*: `bypassPermissions` | *conductor*: `agent-full-access` | small |
 | P4 | 🟡 ACP `systemPrompt` is override only; append through vendor `_meta.claudeCode.options` (`extraArgs`, `systemPrompt` preset) | ✅ ACP `systemPrompt` append | Claude via vendor `_meta` |
-| P7 | evidence ✅: result in `content`/`rawOutput`, `_meta.claudeCode.toolName`; ordering before the turn end not proven | evidence ✅: `rawOutput.result.content`, `rawInput.server/tool` | *conductor* parsing, as for omp |
+| P7 | evidence ✅: result in `content`/`rawOutput`, `_meta.claudeCode.toolName`; deferred tool hooks prevent establishing a complete terminal barrier | evidence ✅: `rawOutput.result.content`, `rawInput.server/tool`; notification handler errors are swallowed | both remain off; see the peer-turn evidence boundaries in [adapters.md](adapters.md#claude-acp-preview) |
 | P8 | ✅ every chunk | ✅ (5 of 6 in a replay) | same |
 | P9, F5 | ✅ generated title in `session_info_update` and the list | ✅ | same |
 | F1 | ✅ `_session/steering` → `injected`, honoured | ✅ | same |
@@ -445,12 +454,12 @@ known turn- and session-scoped choices remain available.
 | P4 | ❔ | ❔ |
 | P5 | ❔ | ❔ |
 | P6 | ❔ | ❔ |
-| P7 | ❔ | ❔ |
+| P7 | ❌ ordered, complete terminal barrier not established; negotiation stays off | ❌ notification handler failures are swallowed; negotiation stays off |
 | P8 | ❔ | ❔ |
 | P9 | ❔ | ❔ |
 | F1 | ❔ | ❔ |
 | F2 | ❔ | ❔ |
-| F3 | ❔ | ❔ |
+| F3 | 🟡 full replay on each open, aligned by ID then user text (fake-agent tests) | 🟡 same; live service catch-up not checked |
 | F4 | ❔ | ❔ |
 | F5 | ❔ | ❔ |
 | F6 | ❔ | ❔ |

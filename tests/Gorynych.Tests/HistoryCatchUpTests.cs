@@ -90,6 +90,198 @@ public sealed class HistoryCatchUpTests
     static string? Origin(JsonObject update) => (string?)update["_meta"]?[GorynychProtocol.MetaOrigin];
 
     [TestMethod]
+    [DataRow("claude-acp")]
+    [DataRow("codex-acp")]
+    public async Task UpstreamOpen_AlwaysLoadsAndCatchesUp(string name)
+    {
+        var agent = new LifecycleAgent(name, canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, name, "First");
+        var first = await SeenAsync(conductor, id);
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok" }, first.Texts);
+        Assert.IsFalse(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionResume));
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+        await conductor.CleanupsIdleAsync();
+        agent.AddNativeTurn(id, "Outside", "Done");
+        var next = await SeenAsync(conductor, id);
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok", "user: Outside", "agent: Done" }, next.Texts);
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+        await conductor.CleanupsIdleAsync();
+        CollectionAssert.AreEqual(next.Texts, (await SeenAsync(conductor, id)).Texts);
+    }
+
+    [TestMethod]
+    public async Task UpstreamOpen_MissingLastIdFallsBackToText()
+    {
+        var agent = new LifecycleAgent("claude-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "claude-acp", "First");
+        conductor.Feed(id).Journal.Append(Agent("extra", "missing-id"));
+        agent.AddNativeTurn(id, "Outside", "Done");
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok", "agent: extra", "user: Outside", "agent: Done" }, (await SeenAsync(conductor, id)).Texts);
+    }
+
+    [TestMethod]
+    public async Task UpstreamOpen_FailedLoadKeepsJournal()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "codex-acp", "First");
+        var before = conductor.Feed(id).Journal.ReadAll().Select(x => x.ToJsonString()).ToArray();
+        agent.AddNativeTurn(id, "Outside", "Done");
+        agent.FailLoad = true;
+        await SeenAsync(conductor, id);
+        CollectionAssert.AreEqual(before, conductor.Feed(id).Journal.ReadAll().Select(x => x.ToJsonString()).ToArray());
+    }
+
+    [TestMethod]
+    public async Task UpstreamFirstRead_FailedLoadDoesNotJournal_AndRetryImports()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true, existing: ["external"]) { UpstreamHistory = true, FailLoad = true };
+        agent.AddNativeTurn("external", "Outside", "Done");
+        await using var conductor = Conductor(agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "reader");
+        async Task<JsonNode?> Read() => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRead, new JsonObject { ["sessionId"] = "external" });
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(Read);
+        Assert.AreEqual(0, conductor.Feed("external").Journal.Count);
+        agent.FailLoad = false;
+        var result = await Read();
+        Assert.IsTrue(result!["updates"]!.ToJsonString().Contains("Outside"));
+        Assert.IsTrue(result["updates"]!.ToJsonString().Contains("Done"));
+        Assert.AreEqual(2, agent.CallsFor("external").Count(x => x == AcpMethods.Agent.SessionLoad));
+    }
+
+    [TestMethod]
+    public void IdAlignment_CompletesPartialMessageAcrossChunkBoundaries()
+    {
+        var journal = new JsonNode[] { User("question", "u"), Agent("hel", "m"), Agent("lo ", "m") };
+        var replay = new[] { User("question", "u"), Agent("hello", "m"), Agent(" world", "m"), User("next", "u2"), Agent("done", "m2") };
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        CollectionAssert.AreEqual(new[] { "agent: world", "user: next", "agent: done" }, Texts(plan.Updates));
+        var again = HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, again.Kind);
+        JsonNode[] different = [User("q", "u"), Agent("wrong", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        var divergent = HistoryCatchUp.Make(different, [User("q", "u"), Agent("hello", "m")], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, divergent.Kind);
+        StringAssert.Contains(divergent.Why, "diverged");
+        var afterMark = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.AfterMark, "Claude");
+        CollectionAssert.AreEqual(new[] { "agent: world", "user: next", "agent: done" }, Texts(afterMark.Updates));
+        Assert.IsTrue(HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.AfterMark, "Claude", dropped: true).Trimmed);
+    }
+
+    [TestMethod]
+    public void IdAlignment_DivergentMessageKeepsJournal()
+    {
+        var plan = HistoryCatchUp.Make([User("q", "u"), Agent("wrong", "m")], [User("q", "u"), Agent("right", "m")], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, plan.Kind);
+        StringAssert.Contains(plan.Why, "diverged");
+        var continued = HistoryCatchUp.Make([User("q", "u"), Agent("wrong", "m")],
+            [User("q", "u"), Agent("right", "m"), User("next", "u2"), Agent("done", "m2")], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, continued.Kind);
+        CollectionAssert.AreEqual(new[] { "user: next", "agent: done" }, Texts(continued.Updates));
+    }
+
+    [TestMethod]
+    public void IdAlignment_InterleavedMessageSegmentsAreNotRepeated()
+    {
+        var tool = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t", ["status"] = "completed" };
+        JsonNode[] journal = [User("q", "u"), Agent("before", "m"), tool, Agent("after", "m")];
+        JsonObject[] replay = [User("q", "u"), Agent("before", "m"), tool.DeepClone().AsObject(), Agent("after", "m")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, plan.Kind);
+    }
+
+    [TestMethod]
+    public void IdAlignment_EmitsNewToolBeforeLaterMessageSuffix()
+    {
+        JsonNode[] journal = [User("q", "u"), Agent("before", "m")];
+        var tool = new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "new-tool", ["status"] = "completed" };
+        JsonObject[] replay = [User("q", "u"), Agent("be", "m"), Agent("fore", "m"), tool, Agent("af", "m"), Agent("ter", "m")];
+        foreach (var how in new[] { HistoryCatchUp.Replayed.All, HistoryCatchUp.Replayed.AfterMark })
+        {
+            var plan = HistoryCatchUp.Make(journal, replay, how, "Claude");
+            Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+            CollectionAssert.AreEqual(new[] { "tool_call", "agent_message_chunk", "agent_message_chunk" },
+                plan.Updates.Select(u => (string?)u["sessionUpdate"]).ToArray());
+            Assert.AreEqual("new-tool", (string?)plan.Updates[0]["toolCallId"]);
+            CollectionAssert.AreEqual(new[] { "agent: af", "agent: ter" }, Texts(plan.Updates));
+            Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, how, "Claude").Kind);
+        }
+    }
+
+    [TestMethod]
+    public void IdAlignment_EvictedMediaMatchesOriginal()
+    {
+        JsonObject Media(string id) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = id,
+            ["content"] = new JsonObject { ["type"] = "image", ["mimeType"] = "image/png", ["data"] = Convert.ToBase64String(new byte[768]) } };
+        var original = Media("m");
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "journal.jsonl"), 100, maxBytes: 1500);
+        journal.AppendMany([original, Media("other"), Media("third")]);
+        var evicted = journal.ReadAll()[0];
+        Assert.IsTrue(SessionJournal.HasEvictedMedia(evicted.AsObject()));
+        var plan = HistoryCatchUp.Make([evicted], [original], HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, plan.Kind);
+        Assert.IsFalse(plan.Why.Contains("diverged"));
+    }
+
+    [TestMethod]
+    public async Task PartialRepair_PreservesPositionsAndSendsOnlySuffix()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "viewer");
+        var id = await NewPromptedAsync(client, "codex-acp", "First");
+        var feed = conductor.Feed(id);
+        feed.Journal.Append(Agent("hello ", "partial"));
+        var before = feed.Journal.ReadAll().Select(x => (JsonNode)x.DeepClone()).ToArray();
+        var plan = HistoryCatchUp.Make(before, [User("First"), Agent("hello", "partial"), Agent(" world", "partial")], HistoryCatchUp.Replayed.All, "Codex");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        var seen = client.Snapshot().Length;
+        await feed.AppendHistoryAsync(plan.Updates);
+        await LinkHarness.Until(() => client.Snapshot().Length > seen, "suffix received");
+        CollectionAssert.AreEqual(new[] { "agent: world" }, Texts(client.Snapshot().Skip(seen)));
+        var after = feed.Journal.ReadAll();
+        CollectionAssert.AreEqual(before.Select(SessionJournal.PositionOf).ToArray(), after.Take(before.Length).Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    public void TextFallback_CompletesPartialMessageWhenLastToolIsMissing()
+    {
+        JsonNode[] journal = [User("q", "u"), Agent("hel", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        JsonObject[] replay = [User("q", "u"), Agent("hello", "m"), User("next", "u2"), Agent("done", "m2")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        CollectionAssert.AreEqual(new[] { "agent: lo", "user: next", "agent: done" }, Texts(plan.Updates));
+        var again = HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, again.Kind);
+    }
+
+    [TestMethod]
+    public void TextFallback_EmitsNewToolBeforeLaterMessageSuffix()
+    {
+        JsonNode[] journal = [User("q", "u"), Agent("before", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        JsonObject[] replay = [User("q", "u"), Agent("before", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "new", ["status"] = "completed" }, Agent("after", "m")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude");
+        CollectionAssert.AreEqual(new[] { "tool_call", "agent_message_chunk" }, plan.Updates.Select(u => (string?)u["sessionUpdate"]).ToArray());
+        Assert.AreEqual("new", (string?)plan.Updates[0]["toolCallId"]);
+        Assert.AreEqual("after", (string?)plan.Updates[1]["content"]?["text"]);
+        JsonNode[] complete = [User("q", "u"), Agent("beforeafter", "m"), new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "gone", ["status"] = "completed" }];
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make(complete, replay, HistoryCatchUp.Replayed.All, "Claude").Kind);
+    }
+
+    [TestMethod]
+    public async Task UpstreamOpen_ListFailureForcesLoad()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "codex-acp", "First");
+        agent.BeforeList = () => throw new JsonRpcException(JsonRpcException.InternalError, "list failed");
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok" }, (await SeenAsync(conductor, id)).Texts);
+        Assert.IsTrue(agent.CallsFor(id).Contains(AcpMethods.Agent.SessionLoad));
+    }
+
+    [TestMethod]
     public async Task ATurnMadeOutside_IsAddedOnce_InItsPlace_BeforeTheNextTurnTheServiceRuns()
     {
         var codex = new LifecycleAgent("codex", canDelete: true) { KeepsHistory = true };

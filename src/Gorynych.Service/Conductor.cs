@@ -2786,8 +2786,11 @@ public sealed partial class Conductor : IAsyncDisposable
         HistoryCatchUp.Replayed? replayed = null;
         string? newMark = null;
         (List<JsonObject> Updates, bool Dropped) history = ([], false);
-        var collect = feed.Journal.HasTurns;
-        if (host.CanResume && (host.ReplaysFrom || !host.CanLoad))
+        var upstream = host.Name is "claude-acp" or "codex-acp";
+        // Upstream replay must be buffered even on first import: a failed load must not
+        // leave its partial replay in the journal.
+        var collect = upstream || feed.Journal.HasTurns;
+        if (host.CanResume && !upstream && (host.ReplaysFrom || !host.CanLoad))
         {
             var mark = host.ReplaysFrom ? feed.Journal.NativeMark : null;
             var meta = new JsonObject();
@@ -2832,7 +2835,7 @@ public sealed partial class Conductor : IAsyncDisposable
         else if (host.CanLoad)
         {
             feed.BeginHistoryImport(rpc);
-            if (collect) feed.BeginReplay(feed.Journal.MaxEntries);
+            if (collect) feed.BeginReplay(feed.Journal.MaxEntries, all: upstream);
             try
             {
                 opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
@@ -2848,6 +2851,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.EndHistoryImport(rpc);
             }
             replayed = HistoryCatchUp.Replayed.All;
+            if (upstream)
+                foreach (var update in history.Updates.Where(u => !SessionJournal.IsTurnKind(TextOf(u["sessionUpdate"])) && !SubagentRouting.IsPreview(u)))
+                {
+                    if (SessionJournal.IsCommands(update)) await feed.PublishCommandsAsync(update);
+                    else if (!feed.IsRepeatedTitle(update)) await feed.PublishAsync(update, except: null, () => Remember(host, record.SessionId, update));
+                }
         }
         else
         {
@@ -2870,7 +2879,10 @@ public sealed partial class Conductor : IAsyncDisposable
         }))) throw new IOException("The session's host route changed while it was opening.");
         try
         {
-            if (replayed is { } how && collect) await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
+            if (replayed is { } how && collect)
+            {
+                await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
+            }
             else if (newMark is not null) SetMark(feed, newMark); // imported as it came
         }
         finally
@@ -2963,7 +2975,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Applies what the agent replayed of its own history to the journal, then keeps its new mark. Never fails the open.</summary>
-    async Task CatchUpAsync(AgentHost host, SessionFeed feed, List<JsonObject> history, bool dropped, HistoryCatchUp.Replayed replayed, string? mark)
+    async Task<bool> CatchUpAsync(AgentHost host, SessionFeed feed, List<JsonObject> history, bool dropped, HistoryCatchUp.Replayed replayed, string? mark)
     {
         try
         {
@@ -2990,13 +3002,15 @@ public sealed partial class Conductor : IAsyncDisposable
                 default:
                     if (subagentHistory.Count > 0) await feed.AppendHistoryAsync(subagentHistory, dropped);
                     SetMark(feed, mark);
-                    if (replayed == HistoryCatchUp.Replayed.All) ServiceLog.Info($"{host.Name} {feed.SessionId}: nothing to add to the journal ({plan.Why})");
+                    if (replayed == HistoryCatchUp.Replayed.All || plan.Why.Contains("diverged", StringComparison.Ordinal)) ServiceLog.Info($"{host.Name} {feed.SessionId}: nothing to add to the journal ({plan.Why})");
                     break;
             }
+            return true;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             ServiceLog.Warn($"{host.Name} {feed.SessionId}: the journal could not be caught up: {e.Message}");
+            return false;
         }
     }
 
@@ -5393,6 +5407,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 try
                 {
                     var savedConfig = use.Feed.State();
+                    if (guardConfig)
+                    {
+                        await OpenCoreAsync(host, rpc, record, savedConfig, ct);
+                        ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
+                        return;
+                    }
                     var opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest
                     {
                         SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),

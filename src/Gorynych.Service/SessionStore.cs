@@ -27,6 +27,7 @@ public sealed class SessionRecord
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 
+
     /// <summary>
     /// Made by <c>session/new</c> and not prompted yet (nor asked for an opinion). Clients such
     /// as Zed create sessions eagerly, so the service deletes a draft when it is closed or its
