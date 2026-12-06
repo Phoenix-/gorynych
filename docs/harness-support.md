@@ -431,35 +431,39 @@ Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (C
 
 The standalone upstream audit below does not establish service integration. Both preview
 adapters have a stdio launch path and a bounded version warning; their remaining matrix is
-unchecked until the service matrix is run. Persistent permission choices are filtered, while
+unchecked until the service matrix is run. Live checks through the installed service on 6 December 2026
+(build 5d2f668, `claude-agent-acp` 0.115.0, `codex-acp` 2.13.0, spawned children on Haiku and
+`gpt-6-luna`) are marked below; a Gorynych update in between moved an idle `claude-acp` session to
+the new host with its history and peer instructions. C4, C6, F1, F7, F9 and C11 still need a
+client such as Zed. Persistent permission choices are filtered, while
 known turn- and session-scoped choices remain available.
 
 | Feature | Claude ACP preview | Codex ACP preview |
 | --- | --- | --- |
-| C1 | ❔ | ❔ |
+| C1 | ✅ installed `claude`/`codex` passed per launch (`CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`); nothing written to the harness configuration | ✅ installed `claude`/`codex` passed per launch (`CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`); nothing written to the harness configuration |
 | C2 | ❔ | ❔ |
-| C3 | ❔ | ❔ |
+| C3 | ✅ live via service: a spawned child's two-block first prompt ended `end_turn` | ✅ live via service: a spawned child's two-block first prompt ended `end_turn` |
 | C4 | ❔ | ❔ |
 | C5 | ❔ | ❔ |
 | C6 | ❔ | ❔ |
 | C7 | ❔ | ❔ |
 | C8 | ❔ | ❔ |
 | C9 | ❔ | ❔ |
-| C10 | ❔ | ❔ |
+| C10 | ✅ live via service: spawn set and confirmed the model (and Codex effort) | ✅ live via service: spawn set and confirmed the model (and Codex effort) |
 | C11 | ❔ | ❔ |
 | C12 | ❔ | ❔ |
-| P1 | ❔ | ❔ |
-| P2 | ❔ | ❔ |
+| P1 | ✅ live via service, also after an unload and an update | ✅ live via service, also after an unload and an update |
+| P2 | ✅ live via service: `list_agents` and `reply_message` ran without an approval | ✅ live via service: `list_agents` and `reply_message` ran without an approval |
 | P3 | ❔ | ❔ |
-| P4 | ❔ | ❔ |
-| P5 | ❔ | ❔ |
-| P6 | ❔ | ❔ |
+| P4 | ✅ live via service: ACP `systemPrompt` append; the peer text and Claude Code's own prompt both present | ✅ live via service: ACP `systemPrompt` append |
+| P5 | ✅ live via service: an unloaded child woke for a message and quoted its earlier turn | ✅ live via service: an unloaded child woke for a message and quoted its earlier turn |
+| P6 | ✅ live via service: messages became turns; `reply_message` reached the sender, then the turn report (P7 off) | ✅ live via service: messages became turns; `reply_message` reached the sender, then the turn report (P7 off) |
 | P7 | ❌ ordered, complete terminal barrier not established; negotiation stays off | ❌ notification handler failures are swallowed; negotiation stays off |
 | P8 | ❔ | ❔ |
 | P9 | ❔ | ❔ |
 | F1 | ❔ | ❔ |
 | F2 | ❔ | ❔ |
-| F3 | 🟡 full replay on each open, aligned by ID then user text (fake-agent tests) | 🟡 same; live service catch-up not checked |
+| F3 | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) |
 | F4 | ❔ | ❔ |
 | F5 | ❔ | ❔ |
 | F6 | ❔ | ❔ |
