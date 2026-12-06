@@ -28,7 +28,7 @@ public sealed class HostReportCaptureTests
         public readonly TaskCompletionSource<JsonNode?> SteeringRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource TerminalDeferred = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool HoldHistory;
-        public Harness(ReportStore? store, Action<ReportCapture>? opened = null, int buffer = 2)
+        public Harness(ReportStore? store, Action<ReportCapture>? opened = null, int buffer = 2, bool peerHost = false)
         {
             var wire = new DuplexLink();
             Agent = new JsonRpcConnection(wire.AgentEnd.Input, wire.AgentEnd.Output, "capture-agent");
@@ -66,13 +66,13 @@ public sealed class HostReportCaptureTests
             Conductor.NotificationHandler = (method, p) => { if (method == GorynychProtocol.MethodTurnEnded) Ends.Enqueue(p!.DeepClone().AsObject()); return Task.CompletedTask; };
             Conductor.Start();
             Host = new AdapterHost(instance, _ => Task.FromResult<(Stream, Stream)>((link.ClientEnd.Input, link.ClientEnd.Output)),
-                new AdapterHostOptions { Adapter = "fake", Token = "test", ReportStore = store, CaptureOpened = opened, BufferLimit = buffer,
+                new AdapterHostOptions { Adapter = peerHost ? "claude-acp" : "fake", HostId = "test-host", PeerTerminal = peerHost, Token = "test", ReportStore = store, CaptureOpened = opened, BufferLimit = buffer,
                     TerminalDeferredForTests = () => TerminalDeferred.TrySetResult() });
             Run = Host.RunAsync();
         }
         public async Task<JsonNode?> Initialize()
         {
-            var result = await Conductor.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1 }).WaitAsync(Wait);
+            var result = await Conductor.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject() }).WaitAsync(Wait);
             await Conductor.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = new JsonObject() }).WaitAsync(Wait);
             return result;
         }
@@ -90,6 +90,68 @@ public sealed class HostReportCaptureTests
     }
     static ReportIdentity Identity(string child, string prompt) => new(prompt, child, "parent", ReportCause.User, prompt);
     static Task Until(Func<bool> condition, string why) => LinkHarness.Until(condition, why).WaitAsync(Wait);
+
+    [TestMethod]
+    public async Task DeferredPeerTerminalIgnoresLaterReplyEvidence()
+    {
+        var source = Guid.NewGuid().ToString("N");
+        var route = new PeerTurnIdentity(source, 1, "sender", "s", $"service-peer-1-{source}");
+        var store = new ReportStore(TestDirs.New());
+        var id = store.Reserve(new ReportIdentity($"peer:1:{source}", "s", null, ReportCause.Peer, route.PromptId, MessageId: source, HostId: "test-host", PeerRoute: route)).ReportId;
+        await using var h = new Harness(store, peerHost: true); await h.Initialize();
+        var prompt = h.Prompt("s", route.PromptId, id);
+        await Until(() => h.Responses.ContainsKey("s"), "native prompt");
+        await h.Update("s", "agent_message_chunk", "original");
+        var steer = h.Conductor.SendRequestAsync(GorynychProtocol.MethodSteering, new JsonObject { ["sessionId"] = "s" });
+        await h.SteeringEntered.Task.WaitAsync(Wait);
+        h.Responses["s"].SetResult(new JsonObject { ["stopReason"] = "end_turn" });
+        await h.TerminalDeferred.Task.WaitAsync(Wait);
+        var before = (long)h.Host.Report()["seq"]!;
+        var meta = new JsonObject { ["claudeCode"] = new JsonObject { ["toolName"] = "mcp__gorynych__reply_message" } };
+        async Task Update(JsonObject update) => await h.Agent.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject { ["sessionId"] = "s", ["update"] = update });
+        await Update(new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "late", ["title"] = "gorynych: reply_message", ["rawInput"] = new JsonObject { ["message_id"] = source }, ["_meta"] = meta.DeepClone() });
+        await Update(new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "late", ["status"] = "completed", ["rawOutput"] = new JsonObject { ["status"] = "accepted", ["messageId"] = Guid.NewGuid().ToString("N") }, ["_meta"] = meta.DeepClone() });
+        await Until(() => (long)h.Host.Report()["seq"]! >= before + 2, "later evidence processed");
+        h.SteeringRelease.SetResult(new JsonObject { ["outcome"] = "injected" });
+        await steer.WaitAsync(Wait); await prompt.WaitAsync(Wait);
+        var report = store.GetReport(id);
+        Assert.IsNotNull(report.PeerEvidence); Assert.IsNull(report.PeerEvidence.AcceptedMessageId);
+        using var capture = store.OpenCapture(id); Assert.AreEqual("original", capture.Snapshot().Text);
+
+        var source2 = Guid.NewGuid().ToString("N");
+        var route2 = new PeerTurnIdentity(source2, 2, "sender", "s", $"service-peer-2-{source2}");
+        var id2 = store.Reserve(new ReportIdentity($"peer:2:{source2}", "s", null, ReportCause.Peer, route2.PromptId, MessageId: source2, HostId: "test-host", PeerRoute: route2)).ReportId;
+        var oldResponse = h.Responses["s"];
+        var next = h.Prompt("s", route2.PromptId, id2);
+        await Until(() => h.Prompts.Count == 2 && !ReferenceEquals(oldResponse, h.Responses["s"]), "next native prompt");
+        await h.Update("s", "agent_message_chunk", "possibly autonomous");
+        h.Responses["s"].SetResult(new JsonObject { ["stopReason"] = "end_turn" });
+        await next.WaitAsync(Wait);
+        Assert.IsNull(store.GetReport(id2).PeerEvidence, "a turn overlapping autonomous output has no complete evidence");
+    }
+
+    [TestMethod]
+    public async Task DeferredTerminalFreezesCaptureBeforeLaterUpdates()
+    {
+        var store = new ReportStore(TestDirs.New());
+        var id = store.Reserve(Identity("s", "p")).ReportId;
+        await using var h = new Harness(store); await h.Initialize();
+        var prompt = h.Prompt("s", "p", id);
+        await Until(() => h.Responses.ContainsKey("s"), "native prompt");
+        await h.Update("s", "agent_message_chunk", "original");
+        var steer = h.Conductor.SendRequestAsync(GorynychProtocol.MethodSteering, new JsonObject { ["sessionId"] = "s" });
+        await h.SteeringEntered.Task.WaitAsync(Wait);
+        h.Responses["s"].SetResult(new JsonObject { ["stopReason"] = "end_turn" });
+        await h.TerminalDeferred.Task.WaitAsync(Wait);
+        var before = (long)h.Host.Report()["seq"]!;
+        await h.Update("s", "tool_call");
+        await h.Update("s", "agent_message_chunk", "later turn");
+        await Until(() => (long)h.Host.Report()["seq"]! >= before + 2, "later updates processed");
+        h.SteeringRelease.SetResult(new JsonObject { ["outcome"] = "started_new_turn" });
+        await steer.WaitAsync(Wait); await prompt.WaitAsync(Wait);
+        using var capture = store.OpenCapture(id);
+        Assert.AreEqual("original", capture.Snapshot().Text);
+    }
 
     [TestMethod]
     [DataRow(false, "unknown")]

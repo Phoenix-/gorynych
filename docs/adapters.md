@@ -1471,9 +1471,15 @@ the hook callback. The receipt is mapped from `tool_result` (`dist/sdk-to-acp.js
 not advertise the subagents RFD or AIR form to this adapter; upstream holds the parent while
 its subagents run (`:445-456,2640-2703`). Cancelled or torn-down turns do not prove absence.
 Background shell follow-ups and task notifications are separate work. The upstream 600-second
-hook timeout can still hide a receipt and produce a duplicate automatic result, rather than
-lose a result. A failed tool update also permits the automatic result; a transport error whose
-acceptance was actually lost can likewise cause a duplicate.
+hook timeout can hide a receipt: a missing receipt for an observed call or malformed evidence
+produces `outcome_unknown` and no automatic answer, so the sender may receive no result. If
+the call itself is not observed, an automatic answer can instead duplicate an explicit reply.
+A failed tool update permits
+the automatic result; if acceptance was actually lost to a transport error, this can duplicate
+an explicit reply. Evidence and captured text freeze at the native terminal even when its
+delivery waits for a steer. Unattributable root output crossing into a later prompt makes
+that later turn's evidence incomplete; this conservative uncertainty remains for that session
+until the host exits.
 
 ## Codex ACP (preview)
 

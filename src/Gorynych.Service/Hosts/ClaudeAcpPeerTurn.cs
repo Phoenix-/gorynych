@@ -6,11 +6,10 @@ namespace Gorynych.Service.Hosts;
 // Host-observed ACP evidence for one admitted turn. Called under the host's ordered state lock.
 internal sealed class ClaudeAcpPeerTurn(string sourceMessageId)
 {
-    sealed class Call { public string? Trigger; }
+    sealed class Call { public string? Trigger; public string? Status; public string? Accepted; }
     readonly Dictionary<string, Call> calls = new(StringComparer.Ordinal);
     readonly HashSet<string> children = new(StringComparer.Ordinal);
     bool incomplete;
-    string? accepted;
     internal string TurnId { get; } = Guid.NewGuid().ToString("D");
 
     static string? Text(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
@@ -50,11 +49,20 @@ internal sealed class ClaudeAcpPeerTurn(string sourceMessageId)
         if (update["rawInput"] is JsonObject input && Text(input["message_id"]) is { } trigger)
         {
             if (trigger.Length is 0 or > 256) incomplete = true;
+            else if (call.Status is not null && call.Trigger != trigger) incomplete = true;
             else call.Trigger = trigger;
         }
         var status = Text(update["status"]);
+        if (call.Status is not null)
+        {
+            if (status is not null && status != call.Status) incomplete = true;
+            var laterReceipt = Receipt(update["rawOutput"]) ?? Receipt(update["content"]);
+            if (laterReceipt is not null && (call.Accepted is null || laterReceipt.Count != 2 ||
+                Text(laterReceipt["status"]) != "accepted" || Text(laterReceipt["messageId"]) != call.Accepted)) incomplete = true;
+            return;
+        }
         if (status is not ("completed" or "failed")) return;
-        calls.Remove(id);
+        call.Status = status;
         if (status == "failed") return;
         if (call.Trigger is null) { incomplete = true; return; }
         if (call.Trigger != sourceMessageId) return;
@@ -62,8 +70,7 @@ internal sealed class ClaudeAcpPeerTurn(string sourceMessageId)
         if (receipt is null || receipt.Count != 2 || Text(receipt["status"]) != "accepted" || Text(receipt["messageId"]) is not { } messageId ||
             !Guid.TryParseExact(messageId, "N", out _) || messageId != messageId.ToLowerInvariant())
         { incomplete = true; return; }
-        if (accepted is not null && accepted != messageId) incomplete = true;
-        else accepted = messageId;
+        call.Accepted = messageId;
     }
 
     static JsonObject? Receipt(JsonNode? node)
@@ -73,7 +80,7 @@ internal sealed class ClaudeAcpPeerTurn(string sourceMessageId)
                 if (Receipt(item) is { } found) return found;
         if (node is JsonObject obj)
         {
-            if (Text(obj["status"]) == "accepted") return obj;
+            if (Text(obj["status"]) == "accepted" || obj.ContainsKey("status") && obj.ContainsKey("messageId")) return obj;
             if (obj["content"] is { } content && Receipt(content) is { } found) return found;
             if (Text(obj["text"]) is { Length: > 0 and <= 4096 } text)
                 try { return JsonNode.Parse(text) as JsonObject; } catch (JsonException) { }
@@ -83,7 +90,10 @@ internal sealed class ClaudeAcpPeerTurn(string sourceMessageId)
 
     internal bool Complete(out string? acceptedMessageId)
     {
-        acceptedMessageId = accepted;
-        return !incomplete && calls.Count == 0;
+        var accepted = calls.Values.Where(c => c.Accepted is not null).Select(c => c.Accepted!).Distinct(StringComparer.Ordinal).ToArray();
+        acceptedMessageId = accepted.Length == 1 ? accepted[0] : null;
+        return !incomplete && calls.Values.All(c => c.Status is not null) && accepted.Length <= 1;
     }
+
+    internal void Invalidate() => incomplete = true;
 }

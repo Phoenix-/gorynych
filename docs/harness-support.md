@@ -400,7 +400,7 @@ neither stability for every kind of update nor service-level F3 integration.
 | P2 | ✅ with `_meta.claudeCode.options.allowedTools` (live: no request), or *conductor* pre-allow | *conductor* pre-allow | titles are `gorynych: <tool>`; the pre-allow matcher (`Conductor.PreAllowed`, `SessionReader.PeerTool`) must learn them |
 | P3 | *conductor*: `bypassPermissions` | *conductor*: `agent-full-access` | small |
 | P4 | ✅ ACP `systemPrompt` append; override is additionally advertised | ✅ ACP `systemPrompt` append | same standard append path |
-| P7 | 🟡 ordered foreground receipt; negotiated host settlement tested with a fake agent; 600-second hook timeout can duplicate a result | ❌ notification handler failures are swallowed ([issue #849](https://github.com/agentclientprotocol/codex-acp/issues/849)) | Claude enabled; Codex remains off |
+| P7 | 🟡 ordered foreground receipt; negotiated host settlement tested with a fake agent; incomplete evidence yields `outcome_unknown` with no automatic answer; a failed update after lost acceptance may duplicate | ❌ notification handler failures are swallowed ([issue #849](https://github.com/agentclientprotocol/codex-acp/issues/849)) | Claude enabled; Codex remains off |
 | P8 | ✅ every chunk | ✅ (5 of 6 in a replay) | same |
 | P9, F5 | ✅ generated title in `session_info_update` and the list | ✅ | same |
 | F1 | ✅ `_session/steering` → `injected`, honoured | ✅ | same |
@@ -458,7 +458,7 @@ known turn- and session-scoped choices remain available.
 | P4 | ✅ live via service: ACP `systemPrompt` append; the peer text and Claude Code's own prompt both present | ✅ live via service: ACP `systemPrompt` append |
 | P5 | ✅ live via service: an unloaded child woke for a message and quoted its earlier turn | ✅ live via service: an unloaded child woke for a message and quoted its earlier turn |
 | P6 | ✅ live via service: messages became turns; `reply_message` reached the sender, then the turn report (P7 off) | ✅ live via service: messages became turns; `reply_message` reached the sender, then the turn report (P7 off) |
-| P7 | 🟡 fake upstream: explicit receipt, automatic answer, failed call, nested call and cancellation; hook timeout may duplicate | ❌ notification handler failures are swallowed; negotiation stays off |
+| P7 | 🟡 fake upstream: explicit receipt, automatic answer, failed call, nested call and cancellation; incomplete evidence yields `outcome_unknown` without an automatic answer; an unobserved call or lost acceptance on a failed call may duplicate | ❌ notification handler failures are swallowed; negotiation stays off |
 | P8 | ❔ | ❔ |
 | P9 | ❔ | ❔ |
 | F1 | ❔ | ❔ |

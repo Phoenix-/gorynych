@@ -109,6 +109,8 @@ public sealed class AdapterHost
     readonly Dictionary<string, (Connection Owner, string Prompt, long Admission)> claudeObservations = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> idleAdmissions = new(StringComparer.Ordinal); // under state; one per live session
     bool nativeClaudeAcpPeerSafe; // capabilities actually forwarded at the agent's first initialize
+    readonly HashSet<string> claudeAcpTerminalSessions = new(StringComparer.Ordinal);
+    readonly HashSet<string> claudeAcpAmbiguousSessions = new(StringComparer.Ordinal);
     long nextIdleAdmission;
     string? noteReceiptFailure;
     readonly SemaphoreSlim sendGate = new(1, 1); // what goes to the conductor in the agent's order, and the switch to the next one
@@ -274,7 +276,10 @@ public sealed class AdapterHost
         if (!released)
             lock (state)
                 if (forwarded.TryGetValue(key, out var arriving) && arriving.Method == AcpMethods.Agent.SessionPrompt)
+                {
                     arriving.TerminalReceived = true;
+                    if (options.Adapter == "claude-acp" && arriving.SessionId is { } finished) claudeAcpTerminalSessions.Add(finished);
+                }
         Forwarded? request;
         await sendGate.WaitAsync();
         try
@@ -1645,6 +1650,8 @@ public sealed class AdapterHost
                 SteerOrigin = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaSteerOrigin]) : null,
                 Prompt = method == GorynychProtocol.MethodSteering ? @params?["prompt"]?.DeepClone() as JsonArray : null,
                 };
+                if (sessionId is not null && claudeAcpAmbiguousSessions.Contains(sessionId))
+                    forwarded[key].ClaudeAcpPeer?.Invalidate();
                 // Transfer to forwarded while holding the same lock used by admission.
                 lease?.Release();
               }
@@ -1705,7 +1712,18 @@ public sealed class AdapterHost
         if (session is not null && subagents.RootOf(session) is null && update is JsonObject ownUpdate)
             CaptureNativeUpdate(session, ownUpdate);
         if (session is null) return;
-        var request = forwarded.Values.FirstOrDefault(f => f.Method == AcpMethods.Agent.SessionPrompt && f.SessionId == session && f.Capture is not null);
+        var candidates = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt && f.SessionId == session && f.Capture is not null && !f.TerminalReceived).ToArray();
+        if (options.Adapter == "claude-acp" && update is JsonObject root &&
+            Text(root["_meta"]?["claudeCode"]?["parentToolUseId"]) is not { Length: > 0 } &&
+            type is "agent_message_chunk" or "tool_call" or "tool_call_update")
+        {
+            if ((candidates.Length == 0 && claudeAcpTerminalSessions.Contains(session)) || candidates.Length > 1 ||
+                (candidates.Length != 0 && forwarded.Values.Any(f => f.SessionId == session && f.Method == AcpMethods.Agent.SessionPrompt && f.TerminalReceived)))
+                claudeAcpAmbiguousSessions.Add(session);
+            if (claudeAcpAmbiguousSessions.Contains(session))
+                foreach (var candidate in candidates) candidate.ClaudeAcpPeer?.Invalidate();
+        }
+        var request = candidates.Length == 1 ? candidates[0] : null;
         if (request?.Capture is null) return;
         if (options.Adapter == "claude-acp" && update is JsonObject acpUpdate)
         {
