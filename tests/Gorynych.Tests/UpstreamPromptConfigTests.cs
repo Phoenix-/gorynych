@@ -99,23 +99,20 @@ public sealed class UpstreamPromptConfigTests
     }
 
     [TestMethod]
-    public void ClaudePresetMergesExistingOptionsWithoutReplacingDefaultPrompt()
+    public void ClaudePeerToolsPreserveClientSystemPromptMetadata()
     {
         var meta = Parse("""{"claudeCode":{"options":{"allowedTools":["existing"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"existing instructions","excludeDynamicSections":true}}},"other":1}""");
-        var actual = UpstreamAcp.AddPeerTools("claude-acp", meta, "peer instructions")!;
+        var actual = UpstreamAcp.AddPeerTools("claude-acp", meta)!;
         var options = actual["claudeCode"]!["options"]!;
         Assert.AreEqual("preset", (string?)options["systemPrompt"]!["type"]);
         Assert.AreEqual("claude_code", (string?)options["systemPrompt"]!["preset"]);
-        Assert.AreEqual("existing instructions\n\npeer instructions", (string?)options["systemPrompt"]!["append"]);
+        Assert.AreEqual("existing instructions", (string?)options["systemPrompt"]!["append"]);
         Assert.AreEqual(true, (bool?)options["systemPrompt"]!["excludeDynamicSections"]);
         Assert.AreEqual(1, (int)actual["other"]!);
         Assert.AreEqual("existing instructions", (string?)meta["claudeCode"]!["options"]!["systemPrompt"]!["append"]);
-        Assert.ThrowsExactly<JsonRpcException>(() => UpstreamAcp.AddPeerTools("claude-acp", Parse("""{"claudeCode":{"options":{"systemPrompt":"replacement"}}}"""), "peer instructions"));
-        var legacy = UpstreamAcp.AddPeerTools("claude-acp", Parse("""{"systemPrompt":{"append":"legacy"}}"""), "peer instructions")!;
-        Assert.AreEqual("legacy\n\npeer instructions", (string?)legacy["claudeCode"]!["options"]!["systemPrompt"]!["append"]);
-        var air = UpstreamAcp.AddPeerTools("claude-acp", Parse("""{"jetbrains":{"air":{"customInstructions":"air"}}}"""), "peer instructions")!;
-        Assert.AreEqual("air\n\npeer instructions", (string?)air["claudeCode"]!["options"]!["systemPrompt"]!["append"]);
-        Assert.ThrowsExactly<JsonRpcException>(() => UpstreamAcp.AddPeerTools("claude-acp", Parse("""{"systemPrompt":"replacement"}"""), "peer instructions"));
+        var replacement = UpstreamAcp.AddPeerTools("claude-acp", Parse("""{"claudeCode":{"options":{"systemPrompt":"replacement"}},"systemPrompt":"legacy"}"""))!;
+        Assert.AreEqual("replacement", (string?)replacement["claudeCode"]!["options"]!["systemPrompt"]);
+        Assert.AreEqual("legacy", (string?)replacement["systemPrompt"]);
     }
 
     [TestMethod]
@@ -176,7 +173,9 @@ public sealed class UpstreamPromptConfigTests
         var cwd = Path.GetTempPath();
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
         {
-            ["cwd"] = cwd, ["mcpServers"] = new JsonArray(), ["_meta"] = new JsonObject { ["preserve"] = true },
+            ["cwd"] = cwd, ["mcpServers"] = new JsonArray(), ["_meta"] = name == "claude-acp"
+                ? Parse("""{"preserve":true,"claudeCode":{"options":{"systemPrompt":"client value"}}}""")
+                : new JsonObject { ["preserve"] = true },
         }).WaitAsync(Wait);
         foreach (var (id, value) in new[] { ("model", "haiku"), ("effort", "low"), ("mode", mode) })
             await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
@@ -196,23 +195,16 @@ public sealed class UpstreamPromptConfigTests
         Assert.AreEqual(mode, (string?)reopened["configOptions"]![2]!["currentValue"]);
         Assert.AreEqual(true, (bool?)reopened["configOptions"]![2]!["options"]![1]!["_meta"]!["gorynych/fullAccess"]);
         Assert.AreEqual(true, (bool?)newRequest!["_meta"]!["preserve"]);
+        if (name == "claude-acp") Assert.AreEqual("client value", (string?)newRequest["_meta"]!["claudeCode"]!["options"]!["systemPrompt"]);
         foreach (var request in new[] { newRequest!, reopenRequest! })
         {
             if (name == "claude-acp")
             {
-                Assert.IsNull(request["systemPrompt"], "Claude's ACP prompt is override only");
                 var options = request["_meta"]!["claudeCode"]!["options"]!;
                 Assert.IsTrue(options["allowedTools"]!.AsArray().Any(x => (string?)x == "mcp__gorynych__send_message"));
-                var prompt = options["systemPrompt"];
-                if (!peers) Assert.IsNull(prompt);
-                else
-                {
-                    Assert.AreEqual("preset", (string?)prompt!["type"]);
-                    Assert.AreEqual("claude_code", (string?)prompt["preset"]);
-                    Assert.AreEqual(PeersServer.SystemPrompt, (string?)prompt["append"]);
-                }
+                if (!ReferenceEquals(request, newRequest)) Assert.IsNull(options["systemPrompt"]);
             }
-            else if (!peers) Assert.IsNull(request["systemPrompt"]);
+            if (!peers) Assert.IsNull(request["systemPrompt"]);
             else
             {
                 Assert.AreEqual("append", (string?)request["systemPrompt"]!["mode"]);

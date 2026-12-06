@@ -45,7 +45,7 @@ public sealed class UpstreamPolicyTests
         await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
         var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
             new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
-                ["_meta"] = Parse("""{"claudeCode":{"options":{"systemPrompt":"replacement"}}}""") }).WaitAsync(TimeSpan.FromSeconds(20)));
+                ["_meta"] = Parse("""{"claudeCode":{"options":{"allowedTools":"invalid"}}}""") }).WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
         Assert.AreEqual(0, link.Opening, "invalid metadata must not leave an opening reservation");
         Assert.IsFalse(adapter.Methods.Contains(AcpMethods.Agent.SessionNew));
@@ -98,6 +98,7 @@ public sealed class UpstreamPolicyTests
             ["_meta"] = Parse("""{"claudeCode":{"options":{"allowedTools":["existing"]}},"preserve":true}"""),
         });
         Assert.AreEqual(true, (bool?)newParams!["_meta"]!["preserve"]);
+        Assert.IsNull(newParams["systemPrompt"], "an agent without the capability gets no systemPrompt");
         var tools = newParams["_meta"]!["claudeCode"]!["options"]!["allowedTools"]!.AsArray();
         Assert.IsTrue(tools.Any(x => (string?)x == "existing"));
         Assert.IsTrue(tools.Any(x => (string?)x == "mcp__gorynych__send_message"));
@@ -108,6 +109,7 @@ public sealed class UpstreamPolicyTests
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = "fake" });
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = "fake", ["cwd"] = cwd, ["mcpServers"] = new JsonArray() });
         Assert.IsNotNull(reopenParams, load ? "session/load" : "session/resume");
+        Assert.IsNull(reopenParams["systemPrompt"]);
         Assert.IsTrue(reopenParams["_meta"]!["claudeCode"]!["options"]!["allowedTools"]!.AsArray().Any(x => (string?)x == "mcp__gorynych__send_message"));
     }
 

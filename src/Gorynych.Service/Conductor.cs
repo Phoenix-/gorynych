@@ -6389,12 +6389,12 @@ public sealed partial class Conductor : IAsyncDisposable
     /// every <c>session/new</c>, <c>session/load</c> and <c>session/resume</c>.
     /// </summary>
     SystemPrompt? SystemPromptFor(AgentHost host) =>
-        host.Name != "claude-acp" && host.TakesSystemPrompt && options.PeerServerCommand is { Count: > 0 }
+        host.TakesSystemPrompt && options.PeerServerCommand is { Count: > 0 }
             ? new SystemPrompt { Mode = SystemPromptMode.Append, Content = [new TextContent { Text = PeersServer.SystemPrompt }] }
             : null;
 
     JsonObject? PeerMetaFor(AgentHost host, JsonObject? meta) =>
-        UpstreamAcp.AddPeerTools(host.Name, meta, options.PeerServerCommand is { Count: > 0 } ? PeersServer.SystemPrompt : null);
+        UpstreamAcp.AddPeerTools(host.Name, meta);
 
     /// <summary>
     /// The service does not advertise <c>sessionCapabilities.systemPrompt</c> to its clients yet, so a

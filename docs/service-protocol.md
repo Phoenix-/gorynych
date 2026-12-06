@@ -678,8 +678,7 @@ never in the text. The journal keeps the text exactly as the agent got it.
   [Child sessions](#child-sessions) and [Reports](#reports).
 - The peer instructions, sent as the session's ACP `systemPrompt` (`append`) on every
   `session/new`, `session/load` and `session/resume` to an adapter that accepts append mode
-  (including Codex ACP). Claude ACP advertises override only and receives the instructions in
-  its vendor SDK preset instead ([adapters.md](adapters.md#claude-acp-preview)); Kimi 2.5.2
+  (including Claude ACP and Codex ACP; [adapters.md](adapters.md#claude-acp-preview)); Kimi 2.5.2
   does not advertise this capability and learns from the MCP server and request texts:
 
   ```

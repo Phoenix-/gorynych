@@ -1451,12 +1451,11 @@ This is an early preview. The service removes durable permission choices such as
 `allow-with-updates` and Skill rules before pre-approval or display; Claude's
 `exit-plan-*` choices that set the current session's mode remain available. It supplies
 the gorynych peer tools through `allowedTools`, recognizes their upstream titles and marks
-`bypassPermissions` full access. On new, load and resume, peer instructions go through
-`_meta.claudeCode.options.systemPrompt` as `{type: "preset", preset: "claude_code", append: ...}`:
-the installed adapter spreads these SDK options after its own computed prompt, so the explicit
-preset retains Claude Code's default instructions and appends the peer instructions. The service
-does not send ACP `systemPrompt` to this adapter, whose advertised ACP mode is override only.
-Existing preset append text and other options are kept; a conflicting replacement is refused.
+`bypassPermissions` full access. On new, load and resume, peer instructions use ACP
+`systemPrompt` in append mode; Claude advertises append and the optional override mode, but
+the service never requests override. A client's `_meta.claudeCode.options.systemPrompt` is
+passed through untouched. The installed adapter spreads those SDK options after its computed
+ACP prompt, so a client-provided option can replace that prompt, including peer instructions.
 History made outside is caught up using a full `session/load` replay aligned with the journal.
 Each open replays the whole history, with cost linear in its size; a safe shortcut needs an
 upstream revision or cursor, such as the ACP Session Cursors proposal.

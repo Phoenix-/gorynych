@@ -399,7 +399,7 @@ neither stability for every kind of update nor service-level F3 integration.
 | P1 | ✅ per session `mcpServers` | ✅ | same |
 | P2 | ✅ with `_meta.claudeCode.options.allowedTools` (live: no request), or *conductor* pre-allow | *conductor* pre-allow | titles are `gorynych: <tool>`; the pre-allow matcher (`Conductor.PreAllowed`, `SessionReader.PeerTool`) must learn them |
 | P3 | *conductor*: `bypassPermissions` | *conductor*: `agent-full-access` | small |
-| P4 | 🟡 ACP `systemPrompt` is override only; append through vendor `_meta.claudeCode.options` (`extraArgs`, `systemPrompt` preset) | ✅ ACP `systemPrompt` append | Claude via vendor `_meta` |
+| P4 | ✅ ACP `systemPrompt` append; override is additionally advertised | ✅ ACP `systemPrompt` append | same standard append path |
 | P7 | evidence ✅: result in `content`/`rawOutput`, `_meta.claudeCode.toolName`; deferred tool hooks prevent establishing a complete terminal barrier | evidence ✅: `rawOutput.result.content`, `rawInput.server/tool`; notification handler errors are swallowed | both remain off; see the peer-turn evidence boundaries in [adapters.md](adapters.md#claude-acp-preview) |
 | P8 | ✅ every chunk | ✅ (5 of 6 in a replay) | same |
 | P9, F5 | ✅ generated title in `session_info_update` and the list | ✅ | same |
@@ -418,11 +418,11 @@ builds.
 
 **Reading.** Core is met by both except Claude's persistent `allow_always`, which the conductor
 can filter. Peer needs conductor work that omp already needed (peer-tool titles, P3, P7
-parsing), plus Claude's system prompt through vendor `_meta`. Parity loses two things ours has:
+parsing). Both use ACP `systemPrompt` append. Parity loses two things ours has:
 catch-up from a mark (F3) and Codex's read-only open of a held thread (F11); it gains Claude's
 native list and delete, the Codex live-note path through steering, and v2 with no work of ours.
-Candidates for upstream PRs: an append mode in `claude-agent-acp`, a read-only open in
-`codex-acp`, and an incremental cursor in ACP itself (the Session Cursors RFD is a draft).
+Candidates for upstream PRs: a read-only open in `codex-acp`, and an incremental cursor in
+ACP itself (the Session Cursors RFD is a draft).
 
 Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (Codex, plus
 6,300 generated).
