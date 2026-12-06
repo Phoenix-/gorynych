@@ -280,7 +280,7 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
         "codex-acp" => (["--codex-acp-executable"], []),
         _ => ([], []),
     };
-    if ((adapter is "claude" or "codex") && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
+    if ((adapter is "claude" or "codex" or "claude-acp") && !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
     foreach (var name in mine.Values)
         if (line.Value(name) is { } value) args.AddRange([name, value]);
     foreach (var flag in mine.Flags)

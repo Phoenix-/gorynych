@@ -108,6 +108,7 @@ public sealed class AdapterHost
     readonly Dictionary<string, IdleEligibility> idleEligibility = new(StringComparer.Ordinal); // under state
     readonly Dictionary<string, (Connection Owner, string Prompt, long Admission)> claudeObservations = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> idleAdmissions = new(StringComparer.Ordinal); // under state; one per live session
+    bool nativeClaudeAcpPeerSafe; // capabilities actually forwarded at the agent's first initialize
     long nextIdleAdmission;
     string? noteReceiptFailure;
     readonly SemaphoreSlim sendGate = new(1, 1); // what goes to the conductor in the agent's order, and the switch to the next one
@@ -1468,6 +1469,8 @@ public sealed class AdapterHost
             {
                 if (message["params"] is not JsonObject initParams) message["params"] = initParams = new JsonObject();
                 if (initParams["_meta"] is not JsonObject initMeta) initParams["_meta"] = initMeta = new JsonObject();
+                connection.ClaudeAcpPeerSafe = options.Adapter == "claude-acp" && initParams["clientCapabilities"] is JsonObject caps &&
+                    caps.All(p => p.Key is "fs" or "terminal" or "elicitation");
                 initMeta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
                 if (options.PeerTerminal && options.ReportStore is not null && (options.Adapter is "claude" or "codex"))
                     initMeta[GorynychProtocol.CapPeerTerminalReceiver] = true;
@@ -1503,7 +1506,7 @@ public sealed class AdapterHost
                 {
                     known = initialize;
                     forward = known is null && !initializing;
-                    if (forward) initializing = true;
+                    if (forward) { initializing = true; nativeClaudeAcpPeerSafe = connection.ClaudeAcpPeerSafe; }
                 }
                 if (known is null && !forward)
                 {
@@ -1601,17 +1604,20 @@ public sealed class AdapterHost
                     // not proof that this reservation was never handed off.
                     provenUnstarted = false;
                     capture = options.ReportStore.OpenReservedCapture(reportId, session, prompt);
-                    if (options.PeerTerminal && (options.Adapter is "claude" or "codex") &&
-                        initialize?["_meta"]?[GorynychProtocol.CapPeerTerminalAdapter] is JsonValue capability &&
-                        capability.TryGetValue<bool>(out var supported) && supported)
+                    if (options.PeerTerminal && (options.Adapter == "claude-acp" && nativeClaudeAcpPeerSafe && connection.ClaudeAcpPeerSafe ||
+                        options.Adapter is ("claude" or "codex") && initialize?["_meta"]?[GorynychProtocol.CapPeerTerminalAdapter] is JsonValue capability &&
+                        capability.TryGetValue<bool>(out var supported) && supported))
                     {
                         var reserved = options.ReportStore.GetReport(reportId);
                         if (reserved.Identity.PeerRoute is { } exact && reserved.Identity.HostId == options.HostId &&
                             reserved.Identity.HostGeneration == options.Generation?.Key && exact.Recipient == session && exact.PromptId == prompt)
                         {
                             peerRoute = exact;
-                            if (@params!["_meta"] is not JsonObject peerMeta) @params["_meta"] = peerMeta = new JsonObject();
-                            peerMeta[GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sourceMessageId"] = exact.MessageId };
+                            if (options.Adapter != "claude-acp")
+                            {
+                                if (@params!["_meta"] is not JsonObject peerMeta) @params["_meta"] = peerMeta = new JsonObject();
+                                peerMeta[GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sourceMessageId"] = exact.MessageId };
+                            }
                         }
                     }
                     provenUnstarted = true;
@@ -1624,7 +1630,7 @@ public sealed class AdapterHost
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 GuardedAttempt = guardedAttempt, GuardedIdentity = guardedIdentity, GuardedEpoch = guardedEpoch, GuardedWriteAdmission = guardedWriteAdmission, GuardedAckRevision = guardedAckRevision, GuardedRetireRevision = guardedRetireRevision, GuardedIsAbort = guardedIsAbort,
                 ClaudeObservationAdmission = observationAdmission,
-                ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture,
+                ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, ClaudeAcpPeer = options.Adapter == "claude-acp" && peerRoute is not null ? new ClaudeAcpPeerTurn(peerRoute.MessageId) : null, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
                 NoteAckUuid = noteAckUuid, NoteAckRevision = noteAckRevision,
                 Delivery = method == AcpMethods.Agent.SessionPrompt && Text(@params?["_meta"]?[GorynychProtocol.MetaOrigin]) == "report"
@@ -1698,9 +1704,15 @@ public sealed class AdapterHost
         var type = Text(update?["sessionUpdate"]);
         if (session is not null && subagents.RootOf(session) is null && update is JsonObject ownUpdate)
             CaptureNativeUpdate(session, ownUpdate);
-        if (session is null || type is not ("agent_message_chunk" or "tool_call")) return;
+        if (session is null) return;
         var request = forwarded.Values.FirstOrDefault(f => f.Method == AcpMethods.Agent.SessionPrompt && f.SessionId == session && f.Capture is not null);
         if (request?.Capture is null) return;
+        if (options.Adapter == "claude-acp" && update is JsonObject acpUpdate)
+        {
+            request.ClaudeAcpPeer?.Observe(acpUpdate);
+            if (Text(acpUpdate["_meta"]?["claudeCode"]?["parentToolUseId"]) is { Length: > 0 }) return;
+        }
+        if (type is not ("agent_message_chunk" or "tool_call")) return;
         if (request.CaptureFailure is not null && type != "tool_call") return;
         try
         {
@@ -1857,6 +1869,9 @@ public sealed class AdapterHost
         PeerProducerEvidence? peerEvidence = null;
         var meta = response["result"]?["_meta"] as JsonObject;
         var peer = meta?[GorynychProtocol.MetaPeerTerminal] as JsonObject;
+        if (request.PeerRoute is { } acpRoute && request.ClaudeAcpPeer is { } acp && outcome == "ended" && error is null && request.CancelOrigin is null &&
+            acp.Complete(out var accepted))
+            peerEvidence = new PeerProducerEvidence(acpRoute.PromptId, acp.TurnId, options.HostId, accepted, HostObservedAcp: true);
         // This is meaningful only for the exact host-opened reservation and negotiated adapter.
         if (request.PeerRoute is { } route && peer is { Count: 6 } && outcome == "ended" && error is null &&
             Text(peer["sessionId"]) == route.Recipient && Text(peer["promptId"]) == route.PromptId &&
@@ -2003,7 +2018,8 @@ public sealed class AdapterHost
         meta.Remove(GorynychProtocol.CapPeerTerminalAdapter);
         meta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
         meta.Remove(GorynychProtocol.CapHostPeerTerminal);
-        if (options.PeerTerminal && (options.Adapter is "claude" or "codex") && options.ReportStore is not null && peerAdapter)
+        if (options.PeerTerminal && options.ReportStore is not null &&
+            (options.Adapter == "claude-acp" && nativeClaudeAcpPeerSafe && connection.ClaudeAcpPeerSafe || options.Adapter is ("claude" or "codex") && peerAdapter))
             meta[GorynychProtocol.CapHostPeerTerminal] = true;
         meta.Remove(GorynychProtocol.CapHostCompletionGuarded);
         var guardedAdapter = meta[GorynychProtocol.CapCompletionGuardedAdapter] is JsonValue tv && tv.TryGetValue<bool>(out var ts) && ts;
@@ -2230,6 +2246,7 @@ public sealed class AdapterHost
         public long ClaudeObservationEpoch { get; init; }
         public string? ReportId { get; init; }
         public PeerTurnIdentity? PeerRoute { get; init; }
+        public ClaudeAcpPeerTurn? ClaudeAcpPeer { get; init; }
         public string? NoteStatusReport { get; init; }
         public string? NoteAttempt { get; init; }
         public string? NoteDigest { get; init; }
@@ -2303,6 +2320,7 @@ public sealed class AdapterHost
         public bool AcceptsCompletionGuarded;
         public long CompletionGuardedEpoch;
         public bool AcceptsClaudeObservation;
+        public bool ClaudeAcpPeerSafe;
         public long ClaudeObservationEpoch;
         public bool IsLost => Lost.IsCancellationRequested;
     }

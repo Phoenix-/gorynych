@@ -18,7 +18,7 @@ internal sealed record ReportDeliveryClaim(string AttemptId, string Parent, stri
     bool? ReceiptAckPending = null, bool? ReceiptConflict = null, int? HostProcessId = null, string? HostProcessStart = null,
     string? ReceiptReleaseReason = null);
 // Created only by a negotiated trusted producing host; null means unknown, never no-reply.
-internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, string Stream, string? AcceptedMessageId);
+internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, string Stream, string? AcceptedMessageId, bool HostObservedAcp = false);
 internal sealed record ReportReceipt(string ReportId, string Status, bool Created = false);
 internal sealed record ReportPage(string ReportId, ReportIdentity Identity, string Text, string? NextCursor, string Status,
     string? DispositionReason, string Outcome, string? Error, bool HasText, string? IncompleteReason, long TotalBytes,
@@ -204,23 +204,23 @@ internal sealed partial class ReportStore
     static PeerProducerEvidence? PeerEvidenceFrom(JsonNode? node)
     {
         if (node is null) return null;
-        if (node is not JsonObject value || value.Count != 5 || (int?)value["version"] != 1 ||
+        if (node is not JsonObject value || value.Count != 5 || (int?)value["version"] is not (1 or 2) ||
             value["promptId"] is not JsonValue p || !p.TryGetValue<string>(out var prompt) || string.IsNullOrWhiteSpace(prompt) || prompt.Length > 512 ||
-            value["nativeUuid"] is not JsonValue u || !u.TryGetValue<string>(out var uuid) || !Guid.TryParseExact(uuid, "D", out _) || uuid != uuid.ToLowerInvariant() ||
+            value[(int?)value["version"] == 2 ? "hostTurnId" : "nativeUuid"] is not JsonValue u || !u.TryGetValue<string>(out var uuid) || !Guid.TryParseExact(uuid, "D", out _) || uuid != uuid.ToLowerInvariant() ||
             value["stream"] is not JsonValue st || !st.TryGetValue<string>(out var stream) || string.IsNullOrWhiteSpace(stream) || stream.Length > 256 ||
             !value.ContainsKey("acceptedMessageId")) throw new InvalidDataException("Invalid peer producer evidence");
         string? accepted = null;
         if (value["acceptedMessageId"] is { } id && (id is not JsonValue v || !v.TryGetValue<string>(out accepted) ||
             !Guid.TryParseExact(accepted, "N", out _) || accepted != accepted.ToLowerInvariant())) throw new InvalidDataException("Invalid accepted peer ID");
-        return new(prompt, uuid, stream, accepted);
+        return new(prompt, uuid, stream, accepted, (int?)value["version"] == 2);
     }
     internal static bool IsValidPeerEvidence(PeerProducerEvidence evidence)
     {
         try { return PeerEvidenceFrom(PeerEvidenceNode(evidence)) is not null; }
         catch (Exception e) when (e is InvalidDataException or InvalidOperationException or ArgumentException) { return false; }
     }
-    static JsonObject PeerEvidenceNode(PeerProducerEvidence evidence) => new() { ["version"] = 1, ["promptId"] = evidence.PromptId,
-        ["nativeUuid"] = evidence.NativeUuid, ["stream"] = evidence.Stream, ["acceptedMessageId"] = evidence.AcceptedMessageId };
+    static JsonObject PeerEvidenceNode(PeerProducerEvidence evidence) => new() { ["version"] = evidence.HostObservedAcp ? 2 : 1, ["promptId"] = evidence.PromptId,
+        [evidence.HostObservedAcp ? "hostTurnId" : "nativeUuid"] = evidence.NativeUuid, ["stream"] = evidence.Stream, ["acceptedMessageId"] = evidence.AcceptedMessageId };
 
     static ReportDeliveryClaim? DeliveryFrom(JsonNode? value, string? parent) => value is null ? null : new(
         (string)value["attemptId"]!, parent ?? throw new InvalidDataException("A parent delivery requires its original parent"), (string)value["messageId"]!, (string)value["promptId"]!,

@@ -1428,7 +1428,7 @@ TUI and unsupported transports refuse before report-note handoff so a future con
 its queued fallback. Current report delivery is unchanged pending C3.
 
 
-Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kimi, DSH and Claude TUI remain on the existing path: a complete correlated accepted MCP receipt has not been established for their tool updates. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
+Hosted Codex, headless Claude and Claude ACP can provide turn-bound peer reply evidence. Kimi, DSH and Claude TUI remain on the existing path: a complete correlated accepted MCP receipt has not been established for their tool updates. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
 
 ### Command tool display and ACP alignment
 
@@ -1460,13 +1460,20 @@ History made outside is caught up using a full `session/load` replay aligned wit
 Each open replays the whole history, with cost linear in its size; a safe shortcut needs an
 upstream revision or cursor, such as the ACP Session Cursors proposal.
 
-**Peer-turn evidence boundary.** P7 stays off. In `claude-agent-acp` 0.115.0's installed
-`dist/v1/acp-agent.js:3110-3131`, the SDK consumer pulls messages sequentially; lines
-5404-5426 await the mapped notifications, and lines 2907-3005 settle the turn. However,
-lines 2178-2181 explicitly allow deferred tool hooks to publish through the same client;
-`dist/sdk-to-acp.js:257-285,522-524` permits a PostToolUse update after the tool result.
-That does not establish a barrier for every update before the prompt response. Nested calls
-carry `parentToolUseId` where available and must not be attributed to the parent turn.
+**Peer-turn evidence boundary.** P7 is enabled on negotiated hosted routes with the managed
+peer server. The host tracks the exact `gorynych: reply_message` title and
+`claudeCode.toolName`, its input and its completed receipt; `parentToolUseId` calls are excluded.
+In `claude-agent-acp` 0.115.0, `dist/tools.js:280-295` awaits the PostToolUse callback,
+`dist/sdk-to-acp.js:267-283` awaits its update, and the Agent SDK's `sdk.mjs:174,177` awaits
+the hook callback. The receipt is mapped from `tool_result` (`dist/sdk-to-acp.js:345-355,454-483`,
+`dist/tool-calls/renderer.js:338-370`), and the consumer awaits its update
+(`dist/v1/acp-agent.js:5404-5425`) before settling the turn (`:2907-3005`). The service does
+not advertise the subagents RFD or AIR form to this adapter; upstream holds the parent while
+its subagents run (`:445-456,2640-2703`). Cancelled or torn-down turns do not prove absence.
+Background shell follow-ups and task notifications are separate work. The upstream 600-second
+hook timeout can still hide a receipt and produce a duplicate automatic result, rather than
+lose a result. A failed tool update also permits the automatic result; a transport error whose
+acceptance was actually lost can likewise cause a duplicate.
 
 ## Codex ACP (preview)
 
@@ -1489,8 +1496,8 @@ upstream revision or cursor, such as the ACP Session Cursors proposal.
 `dist/index.js:46048-46062,46087-46108`, session notification handlers are queued in order,
 and `dist/index.js:58569-58574` drains that queue before the prompt completes. But the queue
 logs and swallows handler errors at lines 46094-46100, so a successful terminal cannot prove
-that every tool update was delivered. Collaboration and subagent items must not be attributed
-to the parent turn.
+that every tool update was delivered ([upstream issue #849](https://github.com/agentclientprotocol/codex-acp/issues/849)).
+Collaboration and subagent items must not be attributed to the parent turn.
 
 Both previews retain one-time allow and reject options, except known persistent allow IDs;
 only checked session-scoped persistent-kind IDs are retained. Other persistent-kind options
@@ -1502,7 +1509,7 @@ memory with the agent's answer, reapplies differences model first, and checks ea
 the session takes work. If restoration fails it closes the reopened session and reports the error.
 The configuration is not persisted by the service across a complete stop with no surviving host;
 when no previous state is available, the native values are used. `--no-peers` omits the peer
-instructions. Peer-result parsing remains to be built, and neither adapter
+instructions. Codex ACP peer-result parsing remains to be built, and neither adapter
 has been run through the live service matrix.
 
 Both adapters share a build-time proxy and run in adapter-wide hosts, one per generation.

@@ -101,14 +101,16 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
-    public void PeerProducerEvidenceAndTerminalAreAtomicImmutableAndSurviveReopen()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void PeerProducerEvidenceAndTerminalAreAtomicImmutableAndSurviveReopen(bool hostObservedAcp)
     {
         var directory = TestDirs.New(); var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         var route = new PeerTurnIdentity("message", 17, "sender", "worker", "service-peer-17-message");
         var identity = new ReportIdentity("peer:17:message", "worker", null, ReportCause.Peer, PromptId: route.PromptId,
             MessageId: route.MessageId, HostId: "original-host", HostGeneration: "generation", PeerRoute: route);
         var id = store.Reserve(identity).ReportId;
-        var proof = new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", "0123456789abcdef0123456789abcdef");
+        var proof = new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", "0123456789abcdef0123456789abcdef", hostObservedAcp);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordProducerEvidence(id, "foreign-host", "ended", null, null, proof));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordProducerEvidence(id, "original-host", "ended", null, null, proof with { PromptId = "foreign" }));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordProducerEvidence(id, "original-host", "ended", "contradiction", null, proof));
