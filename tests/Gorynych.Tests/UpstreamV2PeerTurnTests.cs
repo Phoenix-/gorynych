@@ -215,6 +215,23 @@ public sealed class UpstreamV2PeerTurnTests
     }
 
     [TestMethod]
+    [DataRow("other-message", true)]
+    [DataRow("current-message", false)]
+    [DataRow(null, false)]
+    public void UnfinishedSubagentReplyBlocksOnlyWhenItMayTargetCurrentMessage(string? trigger, bool complete)
+    {
+        var receipt = new UpstreamV2PeerReceipt("current-message");
+        var update = new JsonObject
+        {
+            ["toolCallId"] = "reply", ["name"] = "mcp__gorynych__reply_message", ["status"] = "pending",
+            ["rawInput"] = new JsonObject { ["message_id"] = trigger },
+        };
+        receipt.ObserveTool("background-child", update);
+        Assert.AreEqual(complete, receipt.TryGetAcceptedMessage(out var accepted));
+        Assert.IsNull(accepted);
+    }
+
+    [TestMethod]
     [DataRow(false, true, true, false)]
     [DataRow(true, false, true, false)]
     [DataRow(true, true, false, false)]

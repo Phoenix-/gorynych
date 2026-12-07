@@ -83,7 +83,8 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
     public bool TryGetAcceptedMessage(out string? message)
     {
         message = accepted;
-        return !incomplete && calls.Values.All(call => call.Settled);
+        return !incomplete && calls.Values.All(call => call.Settled ||
+            call.Trigger is { Length: > 0 and <= 256 } trigger && trigger != sourceMessageId);
     }
 
     static bool IsMessageId(string value) =>
