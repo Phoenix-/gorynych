@@ -51,8 +51,8 @@ say that the child is awaiting replies. An acknowledgement need not be acknowled
 
 ## Steer or queue
 
-**Status:** steer/queue delivery, batching, consent and fallback are built. The turn report's
-inserted-message list and unread detection remain planned.
+**Status:** steer/queue delivery, batching, consent, fallback, turn-report lists and unread
+detection are built for the hosts described below.
 
 Why: a coordinator's correction used to wait for the end of the child's running turn. The
 child kept working on its old instructions, and its next report was about the wrong thing.
@@ -117,7 +117,8 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 - **The turn's report.** A steered message belongs to the turn in whose stream it was journaled,
   by position, not by when its acknowledgement arrived (a late acknowledgement can follow the
   turn's last step). That turn's report to the parent lists the messages inserted into it, so a
-  coordinator can tell whether a report was written before or after its correction.
+  coordinator can tell whether a report was written before or after its correction. A message
+  whose acceptance is recovered after a restart stays uncertain and is not listed.
 - **Unread messages.** Insertion is not proof that the model read the message: Codex, for one,
   commits pending input at a normal turn end without another model call
   ([steering.md](steering.md#codex)). If a turn ends with no agent step after a message inserted

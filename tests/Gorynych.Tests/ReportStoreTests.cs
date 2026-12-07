@@ -6,6 +6,22 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class ReportStoreTests
 {
+    [TestMethod]
+    public void SteeredMessagesPersistWithAdmissionAndCannotChangeAfterPublication()
+    {
+        var directory = TestDirs.New();
+        var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        var id = store.Reserve(Identity("steered")).ReportId;
+        var messages = new[] { new ReportSteeredMessage("one", "alice"), new ReportSteeredMessage("two", "bob") };
+        Assert.IsTrue(store.TryRecordSteeredMessages(id, messages));
+        Assert.IsTrue(store.TryRecordSteeredMessages(id, messages));
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.TryRecordSteeredMessages(id, [new("one", "other")]));
+        store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        using (var capture = Sealed(store, id, "done")) store.Commit(id, capture);
+        Assert.IsFalse(store.TryRecordSteeredMessages(id, [new("three", "alice")]));
+        CollectionAssert.AreEqual(messages, store.Read(id, "parent").SteeredMessages!.ToArray());
+    }
+
     static ReportIdentity Identity(string turn) => new(turn, "child", "parent", ReportCause.Delegation, "prompt", "assignment", "message");
     static ReportCapture Sealed(ReportStore store, string id, string text)
     {

@@ -280,6 +280,38 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task UnreadBatchBlocksLaterSteerFromSameSender()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            service.ReplyMailbox.Accept("unread", sender.Id, target.Id, "earlier", delivery: "steer");
+            var batch = service.ReplyMailbox.SteerCandidates(target.Id);
+            Assert.IsTrue(service.ReplyMailbox.ClaimSteerBatch(batch));
+            service.ReplyMailbox.MarkSteerBatchDelivered(batch, target.Id, new("old-turn", "host", "1"));
+            service.ReplyMailbox.SettleSteerReadCheck(target.Id, "unread", false);
+            await Send(client, sender, target.Id, "later", "later-steer", delivery: "steer");
+            await Task.Delay(200);
+            Assert.IsTrue(target.Steers.IsEmpty);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("earlier")) && target.Prompts.Any(p => p.Contains("later")), "ordered queued turns").WaitAsync(Wait);
+            var turns = target.Prompts.ToArray();
+            Assert.IsTrue(Array.FindIndex(turns, p => p.Contains("earlier")) < Array.FindIndex(turns, p => p.Contains("later")));
+            Assert.IsTrue(target.Steers.IsEmpty);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task RestartedSteerBatchIsFailedOnceWithOneNotice()
     {
         var dir = TestDirs.New(); var sender = new Peer("alpha"); var target = new Peer("beta");

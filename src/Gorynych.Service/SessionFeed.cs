@@ -326,6 +326,64 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         lock (clientsGate) return ids.Contains(messageId);
     }
 
+    /// <summary>A prompt's ordered host boundary. Unsupported or unproven boundaries are not P7.</summary>
+    internal sealed record AgentTurnBoundary(string PromptId, string HostId, bool HasP7);
+
+    /// <summary>
+    /// Whether this ordered turn made a visible agent step after a steered journal entry.
+    /// A missing boundary, lost entry or untrusted order is unknown, not an unread message.
+    /// </summary>
+    internal bool? AgentStepAfter(string position, AgentTurnBoundary turn)
+    {
+        if (!turn.HasP7 || Journal.Trimmed || string.IsNullOrEmpty(turn.PromptId) || string.IsNullOrEmpty(turn.HostId) ||
+            !SessionJournal.TryParsePosition(position, out var insertedAt) || insertedAt <= 0) return null;
+        var rows = Journal.ReadAll().OfType<JsonObject>().ToArray();
+        if (Journal.Trimmed) return null;
+        var inserted = Array.FindIndex(rows, row => SessionJournal.PositionOf(row) == insertedAt);
+        if (inserted < 0 || rows[inserted]["_meta"] is not JsonObject insertedMeta ||
+            insertedMeta[GorynychProtocol.MetaSteered] is not JsonValue sv || !sv.TryGetValue<bool>(out var isSteered) || !isSteered ||
+            !HostPosition(rows[inserted], turn.HostId, out var insertSequence)) return null;
+        var start = -1;
+        for (var i = 0; i < inserted; i++)
+            if ((JournalText(rows[i]["sessionUpdate"]) == "user_message_chunk" ||
+                 JournalText(rows[i]["sessionUpdate"]) == "session_info_update" && rows[i]["_meta"] is JsonObject marker && JournalText(marker[GorynychProtocol.MetaAgentTurn]) == "started") &&
+                rows[i]["_meta"] is JsonObject startMeta && JournalText(startMeta[GorynychProtocol.MetaPromptId]) == turn.PromptId &&
+                !(startMeta[GorynychProtocol.MetaSteered] is JsonValue startSteered && startSteered.TryGetValue<bool>(out var isStartSteered) && isStartSteered)) start = i;
+        if (start < 0) return null;
+        for (var i = start + 1; i < inserted; i++)
+            if (rows[i]["_meta"] is JsonObject previousMeta && JournalText(previousMeta[GorynychProtocol.MetaAgentTurn]) == "ended") return null;
+        for (var i = inserted + 1; i < rows.Length; i++)
+        {
+            var row = rows[i];
+            if (JournalText(row["sessionUpdate"]) == "user_message_chunk" && row["_meta"] is JsonObject nextMeta &&
+                JournalText(nextMeta[GorynychProtocol.MetaPromptId]) is { Length: > 0 } nextPrompt && nextPrompt != turn.PromptId &&
+                !(nextMeta[GorynychProtocol.MetaSteered] is JsonValue nextSteered && nextSteered.TryGetValue<bool>(out var isNextSteered) && isNextSteered))
+                return null;
+            if (row["_meta"] is not JsonObject endMeta || JournalText(endMeta[GorynychProtocol.MetaAgentTurn]) != "ended") continue;
+            if (JournalText(endMeta[GorynychProtocol.MetaPromptId]) != turn.PromptId ||
+                !HostPosition(row, turn.HostId, out var endSequence) || endSequence <= insertSequence) return null;
+            var unknownStep = false;
+            for (var j = inserted + 1; j < i; j++)
+            {
+                var step = rows[j];
+                if (JournalText(step["sessionUpdate"]) is not ("agent_message_chunk" or "agent_thought_chunk" or "tool_call")) continue;
+                if (!HostPosition(step, turn.HostId, out var stepSequence)) { unknownStep = true; continue; }
+                if (stepSequence > insertSequence && stepSequence < endSequence) return true;
+            }
+            return unknownStep ? null : false;
+        }
+        return null;
+    }
+
+    static bool HostPosition(JsonObject row, string expectedHost, out long sequence)
+    {
+        sequence = 0;
+        return row["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaHostSeq] is JsonValue value && value.TryGetValue<string>(out var text) &&
+            SessionJournal.TryParseHostSeq(text, out var host, out sequence) && host == expectedHost;
+    }
+
+    static string? JournalText(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
     /// <summary>
     /// Journals a confirmed accepted steer as one user message (its blocks share
     /// <paramref name="messageId"/>) and publishes it to the clients except <paramref name="except"/>.
@@ -333,19 +391,22 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// The acceptance record's place in the host stream goes on the first
     /// block, so the journal itself remembers the cursor.
     /// </summary>
-    public async Task<string?> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
-        ClientConnection? except, Action remember)
+    internal sealed record SteeredTurn(string PromptId);
+    internal sealed record JournaledSteer(string? Position, SteeredTurn? Turn);
+
+    public async Task<JournaledSteer> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
+        ClientConnection? except, Action remember, Action<SteeredTurn?, string>? onJournaled = null)
     {
         await steerGate.WaitAsync();
         try
         {
-            if (Retired) return null;
+            if (Retired) return new(null, null);
             var ids = SteeredIds();
             bool already;
             lock (clientsGate) already = ids.Contains(messageId);
-            if (already) return Journal.ReadAll().OfType<JsonObject>()
+            if (already) return new(Journal.ReadAll().OfType<JsonObject>()
                     .Where(row => (string?)row["messageId"] == messageId && (bool?)row["_meta"]?[GorynychProtocol.MetaSteered] == true)
-                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault();
+                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault(), null);
             for (var i = 0; i < blocks.Count; i++)
             {
                 var meta = blocks[i]["_meta"] as JsonObject ?? [];
@@ -356,7 +417,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             await gate.WaitAsync();
             try
             {
-                if (Retired) return null;
+                if (Retired) return new(null, null);
                 foreach (var block in blocks)
                 {
                     StampMessageId(block);
@@ -364,17 +425,21 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 }
                 Journal.AppendMany(blocks);
                 lock (clientsGate) ids.Add(messageId);
+                var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
+                var prompts = HandedPromptIds();
+                var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0]) : null;
+                if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
                 foreach (var client in Clients())
                     if (!ReferenceEquals(client, except))
                         foreach (var block in blocks)
                             if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(block.DeepClone()))) break;
+                return new(position, turn);
             }
             finally
             {
                 gate.Release();
             }
-            return (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
         }
         finally
         {

@@ -20,9 +20,11 @@ internal sealed record ReportDeliveryClaim(string AttemptId, string Parent, stri
 // Created only by a negotiated trusted producing host; null means unknown, never no-reply.
 internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, string Stream, string? AcceptedMessageId);
 internal sealed record ReportReceipt(string ReportId, string Status, bool Created = false);
+internal sealed record ReportSteeredMessage(string MessageId, string Sender);
 internal sealed record ReportPage(string ReportId, ReportIdentity Identity, string Text, string? NextCursor, string Status,
     string? DispositionReason, string Outcome, string? Error, bool HasText, string? IncompleteReason, long TotalBytes,
-    string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null, string CancelReason = "unknown")
+    string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null, string CancelReason = "unknown",
+    IReadOnlyList<ReportSteeredMessage>? SteeredMessages = null)
 {
     internal string NativeOutcome => Identity.Cause == ReportCause.Native && Outcome == "cancelled" ? "interrupted" : Outcome;
 }
@@ -668,6 +670,34 @@ internal sealed partial class ReportStore
         }
     }
 
+    // Admission metadata is mutable only until the producer publishes the report.
+    // A replay of the same accepted message is harmless; conflicting senders are not.
+    internal bool TryRecordSteeredMessages(string id, IReadOnlyList<ReportSteeredMessage> messages)
+    {
+        ValidateId(id);
+        using (AcquireManifest())
+        {
+            var entries = Load(); var item = Find(entries, id);
+            if ((string?)item["status"] != "reserved") return false;
+            var list = item["steeredMessages"] as JsonArray ?? new JsonArray();
+            foreach (var message in messages)
+            {
+                ArgumentException.ThrowIfNullOrWhiteSpace(message.MessageId);
+                ArgumentException.ThrowIfNullOrWhiteSpace(message.Sender);
+                var previous = list.OfType<JsonObject>().FirstOrDefault(e => (string?)e["messageId"] == message.MessageId);
+                if (previous is not null)
+                {
+                    if ((string?)previous["sender"] != message.Sender) throw new InvalidOperationException("Conflicting steered message sender");
+                    continue;
+                }
+                list.Add((JsonNode)new JsonObject { ["messageId"] = message.MessageId, ["sender"] = message.Sender });
+            }
+            if (item["steeredMessages"] is null) item["steeredMessages"] = list;
+            Save(entries);
+            return true;
+        }
+    }
+
     internal void RecordEndJournaled(string id)
     {
         ValidateId(id);
@@ -929,7 +959,8 @@ internal sealed partial class ReportStore
             while (end < data.Length && (data[end] & 0xC0) == 0x80) end--;
             return new(id, IdentityFrom(item["identity"]), Utf8.GetString(data, offset, end - offset), end < data.Length ? $"{id}:{end}" : null,
                 (string)item["status"]!, (string?)item["reason"], ReportTerminalOutcome.Normalize((string)item["outcome"]!)!, (string?)item["error"], (bool)item["hasText"]!, (string?)item["incompleteReason"], data.Length,
-                (string?)item["captureConfidenceReason"], DeliveryFrom(item["delivery"], (string)item["identity"]!["parent"]!), ReportTerminalOutcome.CancelReason((string?)item["outcome"]));
+                (string?)item["captureConfidenceReason"], DeliveryFrom(item["delivery"], (string)item["identity"]!["parent"]!), ReportTerminalOutcome.CancelReason((string?)item["outcome"]),
+                (item["steeredMessages"] as JsonArray)?.OfType<JsonObject>().Select(e => new ReportSteeredMessage((string)e["messageId"]!, (string)e["sender"]!)).ToArray());
         }
     }
 }

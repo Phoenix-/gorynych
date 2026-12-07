@@ -68,6 +68,7 @@ public sealed partial class Conductor
         internal string? PromptId => Identity.PromptId;
         internal TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource EndReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int TerminalDeferred;
         internal object Gate { get; } = new();
     }
 
@@ -284,6 +285,8 @@ public sealed partial class Conductor
     static async Task RequireImportedAsync(ReportAdmission? admission)
     {
         if (admission is null) return;
+        if (!admission.Completion.Task.IsCompleted && Volatile.Read(ref admission.TerminalDeferred) != 0)
+            await admission.Completion.Task;
         if (!admission.Completion.Task.IsCompleted)
             throw new ReportPersistenceException($"Report {admission.Id} has no confirmed terminal import; native handoff is uncertain.");
         await admission.Completion.Task;

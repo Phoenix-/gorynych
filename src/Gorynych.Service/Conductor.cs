@@ -209,6 +209,20 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly ConcurrentDictionary<string, string> sessionTokens = new(StringComparer.Ordinal); // session -> token
     readonly ConcurrentDictionary<string, PendingOpinion> pendingOpinions = new(StringComparer.Ordinal); // message_id -> request
     readonly ConcurrentDictionary<string, ClientConnection> steerOrigins = new(StringComparer.Ordinal); // internal token -> sender, for a host record
+    readonly ConcurrentDictionary<string, SteerJournalCallback> steerCallbacks = new(StringComparer.Ordinal);
+    sealed class SteerJournalCallback(Action<SessionFeed.SteeredTurn?, string>? callback)
+    {
+        internal SessionFeed.SteeredTurn? Turn;
+        internal string? Position;
+        internal Exception? Failure;
+        internal void Journaled(SessionFeed.SteeredTurn? turn, string position)
+        {
+            Turn = turn; Position = position;
+            try { callback?.Invoke(turn, position); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
+            { Failure = e; }
+        }
+    }
     // askId -> a question an asker named: one this service asks (Own), or one an earlier service asked that a host answers or answered
     readonly ConcurrentDictionary<string, Reclaim> reclaims = new(StringComparer.Ordinal);
     readonly System.Diagnostics.Stopwatch sinceStart = System.Diagnostics.Stopwatch.StartNew();
@@ -917,6 +931,16 @@ public sealed partial class Conductor : IAsyncDisposable
         if ((string?)report["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         var feed = Feed(sessionId);
         var hostSeq = (string?)report["_meta"]?[GorynychProtocol.MetaHostSeq];
+        if (!hostSeqTaken && feed.HasSteeringInFlight &&
+            !(hostSeq is not null && SessionJournal.TryParseHostSeq(hostSeq, out var existingHost, out var existingSequence) &&
+              existingSequence <= feed.HostCursor(existingHost)))
+        {
+            // Report import also publishes its preview; it must wait for the journal callback.
+            var deferredAdmission = admittedReports.Values.FirstOrDefault(a => a.Session == sessionId && a.PromptId == (string?)report["promptId"]);
+            if (deferredAdmission is not null) Volatile.Write(ref deferredAdmission.TerminalDeferred, 1);
+            Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true); }));
+            return;
+        }
         if (!ImportTerminal(report, sessionId)) return; // no cursor or end mark before durable import and ACK
         try
         {
@@ -944,17 +968,6 @@ public sealed partial class Conductor : IAsyncDisposable
             // touch the current turn's mark, activity or adopted-turn state.
             return;
         }
-        if (!hostSeqTaken && feed.HasSteeringInFlight)
-        {
-            // A steer accepted just before the native turn ended is journaled first: the end marker
-            // waits for it, outside this read loop, which must keep taking the host's messages.
-            Track(Task.Run(async () =>
-            {
-                await feed.WaitForSteeringAsync();
-                await OnTurnEndedAsync(host, report, hostSeqTaken: true);
-            }));
-            return;
-        }
         var promptId = (string?)report["promptId"];
         var result = report["result"];
         Exception? failure = report["error"] is JsonObject error
@@ -972,7 +985,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 // from replay after a service restart.
                 var deliveryTerminal = report["_meta"]?[GorynychProtocol.MetaReportDelivery] is not null ||
                     reports.FindDeliveryByPrompt(sessionId, promptId).Length != 0;
-                var marked = await MarkPromptEndAsync(feed, promptId, result, failure, deliveryTerminal ? null : hostSeq);
+                if (deliveryTerminal && !ObserveReportDeliveryTerminal(report, sessionId, promptId, hostSeq))
+                    throw new InvalidOperationException("Report delivery terminal lacks matching durable host correlation");
+                var marked = await MarkPromptEndAsync(feed, promptId, result, failure, hostSeq);
                 if (!marked && !feed.HasEndMark(promptId)) throw new InvalidOperationException("terminal journal mark failed");
                 var matching = reports.FindByPrompt(sessionId, promptId).Where(item => item.ProducerAck).ToArray();
                 var reportId = (string?)report["_meta"]?[GorynychProtocol.MetaReportId];
@@ -3375,9 +3390,9 @@ public sealed partial class Conductor : IAsyncDisposable
     internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
         InsertOrigin Origin, InsertIdleBehavior IdleBehavior, string? PromptId = null,
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
-        JsonObject? ForwardedParams = null);
+        JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null);
     internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
-        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null);
+        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null);
 
     const string SteerMailboxMeta = "gorynych/steerMailboxMeta";
 
@@ -3457,6 +3472,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var messageId = request.MessageId;
         var origin = Guid.NewGuid().ToString("N");
         if (request.Except is not null) steerOrigins[origin] = request.Except;
+        var journalCallback = new SteerJournalCallback(request.OnJournaled);
+        steerCallbacks[origin] = journalCallback;
         // Also expire origins on refusals, transport failures and cancellation.
         ForgetSteerOriginSoon(origin);
         meta[GorynychProtocol.MetaMessageId] = messageId;
@@ -3507,9 +3524,11 @@ public sealed partial class Conductor : IAsyncDisposable
             case AcpSteering.StartedNewTurn:
                 if (outcome == AcpSteering.StartedNewTurn)
                     ServiceLog.Warn($"{host.Name} {steering.SessionId}: the adapter started a turn despite idleBehavior promptRequired; its message is kept as accepted, and is not sent again");
-                var position = await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: request.Except);
+                var journaled = await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: request.Except, journalCallback);
+                if (journalCallback.Failure is { } journalFailure)
+                    throw new IOException("Steered message was journaled but its delivery metadata could not be saved.", journalFailure);
                 return new(outcome == AcpSteering.Injected ? InsertOutcome.Injected : InsertOutcome.StartedNewTurn,
-                    messageId, position, outcome == AcpSteering.StartedNewTurn ? request.PromptId : null);
+                    messageId, journaled.Position, outcome == AcpSteering.StartedNewTurn ? request.PromptId : null, Turn: journalCallback.Turn ?? journaled.Turn);
             case AcpSteering.PromptRequired:
                 if (request.IdleBehavior == InsertIdleBehavior.PromptRequired) return new(InsertOutcome.PromptRequired, messageId);
                 // The client did not opt in: the shared extension's legacy idle fallback owns the turn.
@@ -3532,7 +3551,7 @@ public sealed partial class Conductor : IAsyncDisposable
         $"The steering result is unknown: the message may or may not have joined the turn, so it is not sent again. {e.Message}");
 
     void ForgetSteerOriginSoon(string origin) => _ = Task.Delay(TimeSpan.FromMinutes(1)).ContinueWith(
-        finished => steerOrigins.TryRemove(origin, out _), TaskScheduler.Default);
+        finished => { steerOrigins.TryRemove(origin, out _); steerCallbacks.TryRemove(origin, out _); }, TaskScheduler.Default);
 
     /// <summary>
     /// The shared extension's legacy idle start, used only for a client that did not send
@@ -3568,7 +3587,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Journals one accepted steer with its blocks as one ACP user message.</summary>
-    async Task<string?> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId, string? hostSeq, ClientConnection? except)
+    async Task<SessionFeed.JournaledSteer> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId, string? hostSeq, ClientConnection? except, SteerJournalCallback? callback = null)
     {
         var blocks = new List<JsonObject>(steering.Prompt.Count);
         foreach (var block in steering.Prompt)
@@ -3580,7 +3599,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 Content = block, MessageId = messageId, Meta = meta.Count > 0 ? meta : null,
             })!.AsObject());
         }
-        return await feed.PublishSteeredAsync(blocks, messageId, hostSeq, except, () => store.Touch(steering.SessionId));
+        return await feed.PublishSteeredAsync(blocks, messageId, hostSeq, except, () => store.Touch(steering.SessionId), callback is null ? null : callback.Journaled);
     }
 
     /// <summary>
@@ -3619,9 +3638,10 @@ public sealed partial class Conductor : IAsyncDisposable
         var hostSeq = (string?)record["_meta"]?[GorynychProtocol.MetaHostSeq];
         var origin = (string?)record["origin"];
         var except = origin is not null && steerOrigins.TryGetValue(origin, out var sender) ? sender : null;
+        var callback = origin is not null && steerCallbacks.TryGetValue(origin, out var registered) ? registered : null;
         var feed = Feed(sessionId);
         if (hostSeq is not null && !feed.TakeFromHost(hostSeq)) return;
-        await PublishSteeredAsync(feed, steering, messageId, hostSeq, except);
+        await PublishSteeredAsync(feed, steering, messageId, hostSeq, except, callback);
     }
 
     /// <summary>
@@ -3654,6 +3674,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!feed.ClaimEndMark(promptId))
         {
             ServiceLog.Info($"{feed.SessionId}: the end of prompt {promptId} is marked already");
+            TrySettleSteeredReadChecks(feed, promptId);
             return false;
         }
         var meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = "ended", [GorynychProtocol.MetaPromptId] = promptId };
@@ -3673,7 +3694,6 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(), except: null, () => { });
-            return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -3681,6 +3701,8 @@ public sealed partial class Conductor : IAsyncDisposable
             ServiceLog.Warn($"{feed.SessionId}: the end of prompt {promptId} could not be journaled: {e.Message}");
             return false;
         }
+        TrySettleSteeredReadChecks(feed, promptId);
+        return true;
         }
         finally { feed.EndMarkGate.Release(); }
     }

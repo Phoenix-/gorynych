@@ -6,6 +6,67 @@ namespace Gorynych.Tests;
 public class MailboxStoreTests
 {
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    [DataRow(null)]
+    public void SteerReadCheckSurvivesRestartAndSettlesBatchAtomically(bool? step)
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var store = new MailboxStore(path, 2);
+        store.Accept("one", "alice", "bob", "first", delivery: "queue");
+        store.Accept("two", "alice", "bob", "second", delivery: "steer");
+        var batch = store.SteerCandidates("bob");
+        Assert.IsTrue(store.ClaimSteerBatch(batch));
+        store.MarkSteerBatchDelivered(batch, "bob", new("prompt", "host", "1"));
+        store = new MailboxStore(path, 2);
+        Assert.AreEqual(2, store.PendingSteerReadChecks().Count);
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("three", "alice", "bob", "third"));
+        var writes = 0;
+        var write = store.WriteFile;
+        store.WriteFile = (name, contents) => { writes++; write(name, contents); };
+        store.SettleSteerReadCheck("bob", "two", step);
+        Assert.AreEqual(1, writes);
+        store = new MailboxStore(path, 2);
+        Assert.AreEqual(0, store.PendingSteerReadChecks().Count);
+        Assert.AreEqual(step == false ? 2 : 0, store.Read("bob", 0, 10, pendingOnly: true).Count);
+        if (step == false) Assert.AreEqual("two", (string?)store.Find("one")!["unreadBatch"]);
+    }
+
+    [TestMethod]
+    public void SteerReadCheckSettlementFailureLeavesTheWholeBatchProtected()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var store = new MailboxStore(path, 2);
+        store.Accept("one", "alice", "bob", "first", delivery: "queue");
+        store.Accept("two", "alice", "bob", "second", delivery: "steer");
+        var batch = store.SteerCandidates("bob");
+        Assert.IsTrue(store.ClaimSteerBatch(batch));
+        store.MarkSteerBatchDelivered(batch, "bob", new("prompt", "host", "1"));
+        store.WriteFile = (_, _) => throw new IOException("failed save");
+        Assert.ThrowsExactly<IOException>(() => store.SettleSteerReadCheck("bob", "two", false));
+        Assert.AreEqual(2, store.PendingSteerReadChecks().Count);
+        var recovered = new MailboxStore(path, 2);
+        Assert.AreEqual(2, recovered.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, recovered.Read("bob", 0, 10, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
+    public void SteerReadCheckBecomesUncertainWhenResponseIsLost()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var store = new MailboxStore(path);
+        store.Accept("one", "alice", "bob", "first", delivery: "steer");
+        var batch = store.SteerCandidates("bob");
+        Assert.IsTrue(store.ClaimSteerBatch(batch));
+        store.MarkSteerBatchDelivered(batch, "bob", new("prompt", "host", "1"));
+        store.FailSteerBatch(batch, "bob", "response lost", "alice");
+        var recovered = new MailboxStore(path);
+        Assert.AreEqual(0, recovered.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, recovered.Read("bob", 0, 10, pendingOnly: true).Count);
+        Assert.AreEqual(1, recovered.Read("alice", 0, 10).Count);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void SteerBatchSettlesAtomicallyWithAtMostOneFailureNotice(bool uncertain)
