@@ -70,4 +70,93 @@ public sealed class SharedNativeGuardTests
         Assert.AreEqual(1, results.Count(x => x));
         Assert.AreEqual(1, a.Methods.Count(m => m == AcpMethods.Agent.SessionLoad) + b.Methods.Count(m => m == AcpMethods.Agent.SessionLoad));
     }
+
+    [TestMethod]
+    public async Task MachineMessageUsesOwnerAfterWaitingForUse()
+    {
+        var a = Adapter("claude"); var b = Adapter("claude-acp");
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), a, b);
+        conductor.Store.Update("shared", "claude", r => r.Cwd = Path.GetTempPath());
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        conductor.BeforeMachineMessageUseForTests = async () => { reached.SetResult(); await release.Task; };
+        var request = new JsonRpcRequest(JsonValue.Create(1)!, "_gorynych/peer/send", new JsonObject {
+            ["sessionId"] = "shared", ["text"] = "hello", ["from"] = new JsonObject { ["sessionId"] = "sender", ["agent"] = "claude", ["machine"] = "peer" },
+            ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = Guid.NewGuid().ToString("N") }
+        });
+        var pending = conductor.ReceiveMachineMessageAsync("peer", request, CancellationToken.None);
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+        release.SetResult();
+        await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual("claude-acp", conductor.Store.Get("shared")!.Agent);
+        Assert.IsFalse(a.Methods.Contains(AcpMethods.Agent.SessionLoad));
+    }
+
+    [TestMethod]
+    public async Task SwitchDropsOldConfigAndPropagatesOpenFailure()
+    {
+        var a = Adapter("claude");
+        var b = new ScriptedAdapter("claude-acp", (_, req, _) => req.Method switch {
+            AcpMethods.Agent.Initialize => Task.FromResult(ScriptedAgent.Init(load: true, close: true)),
+            AcpMethods.Agent.SessionLoad => throw new JsonRpcException(JsonRpcException.InvalidRequest, "new driver failed"),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        });
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), a, b);
+        conductor.Store.Update("shared", "claude", r => r.Cwd = Path.GetTempPath());
+        await using (var first = await TestClient.ConnectAsync(conductor, agent: "claude"))
+        {
+            await first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+            await first.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = "shared", Prompt = [new TextContent { Text = "before" }] });
+        }
+        conductor.Feed("shared").CaptureState(new JsonObject { ["configOptions"] = new JsonArray(new JsonObject { ["id"] = "old-only", ["type"] = "select", ["currentValue"] = "x" }) });
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
+        StringAssert.Contains(error.Message, "new driver failed");
+        Assert.IsNull(conductor.Feed("shared").State()["configOptions"]);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
+    }
+
+    sealed class ReconnectingHost : Gorynych.Service.Hosts.IHostLauncher
+    {
+        public bool Alive { get; set; }
+        public bool IsAlive(string adapter, string slot) => Alive && adapter == "claude";
+        public void Launch(string adapter, string slot) => throw new InvalidOperationException();
+    }
+
+    [TestMethod]
+    public async Task DeadHostIsSettledButReconnectingHostRefuses()
+    {
+        var launcher = new ReconnectingHost { Alive = true };
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", Hosts = launcher }, [Adapter("claude"), Adapter("claude-acp")]);
+        var record = conductor.Store.Update("shared", "claude", r => { r.Cwd = Path.GetTempPath(); r.HostOf = "old-host"; r.HostSlot = ""; })!;
+        var feed = conductor.Feed("shared");
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => conductor.SwitchDriverAsync(record, feed, "claude-acp", CancellationToken.None));
+        Assert.AreEqual("claude", conductor.Store.Get("shared")!.Agent);
+        launcher.Alive = false;
+        var switched = await conductor.SwitchDriverAsync(record, feed, "claude-acp", CancellationToken.None);
+        Assert.AreEqual("claude-acp", switched.Agent);
+        Assert.IsNull(switched.HostOf);
+    }
+
+    [TestMethod]
+    public async Task ExplicitAgentSwitchesFromUnscopedClientWithoutRestoringOldOptions()
+    {
+        var a = Adapter("claude");
+        var b = new ScriptedAdapter("claude-acp", (_, req, _) => req.Method switch {
+            AcpMethods.Agent.Initialize => Task.FromResult(ScriptedAgent.Init(load: true, close: true)),
+            AcpMethods.Agent.SessionLoad => Task.FromResult<JsonNode?>(new JsonObject { ["configOptions"] = new JsonArray() }),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        });
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), a, b);
+        conductor.Store.Update("shared", "claude", r => r.Cwd = Path.GetTempPath());
+        conductor.Feed("shared").CaptureState(new JsonObject { ["configOptions"] = new JsonArray(new JsonObject { ["id"] = "old-only", ["type"] = "select", ["currentValue"] = "x" }) });
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var request = Load();
+        request.Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "claude-acp" };
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(request));
+        Assert.AreEqual("claude-acp", conductor.Store.Get("shared")!.Agent);
+        Assert.IsFalse(b.Methods.Contains(AcpMethods.Agent.SessionSetConfigOption));
+    }
 }

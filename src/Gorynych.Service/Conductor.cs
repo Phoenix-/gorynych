@@ -160,6 +160,7 @@ public sealed class ConductorOptions
 /// </summary>
 public sealed partial class Conductor : IAsyncDisposable
 {
+    internal Func<Task>? BeforeMachineMessageUseForTests { get; set; }
     readonly ConductorOptions options;
     readonly Dictionary<string, AgentHost> agents = new(StringComparer.Ordinal);
     readonly SessionStore store;
@@ -619,6 +620,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var turnTaken = false;
         try
         {
+            if (store.Get(sessionId)?.Agent != host.Name) return Move.Done;
             if (!holdingTurn)
             {
                 if (!feed.TurnGate.Wait(0)) return Move.Wait;
@@ -2897,6 +2899,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = options.DeepClone() },
                 except: null, () => { }, journal: false);
         await SetInteractivityAsync(feed, readOnly, rpc);
+        feed.SwitchedOpenSucceeded();
         return opened as JsonObject;
     }
 
@@ -3036,7 +3039,7 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) when (e is JsonRpcException or IOException)
         {
             // A session the journal has never seen has its history only in an agent that loads: as before, the error is the answer.
-            if (feed.Journal.Count == 0 && host.CanLoad) throw;
+            if (use.Switched || feed.SwitchedOpenPending || (feed.Journal.Count == 0 && host.CanLoad)) throw;
             // The history is still worth showing even if the agent cannot take the session now.
             ServiceLog.Warn($"{host.Name}: cannot reopen {record.SessionId}: {e.Message}");
             response = [];
@@ -3954,11 +3957,12 @@ public sealed partial class Conductor : IAsyncDisposable
     /// A registered operation on a session (see <see cref="UseAsync"/>); disposing it ends the
     /// registration, then lets the conductor close the session if nothing holds it any more.
     /// </summary>
-    internal sealed class SessionUse(SessionFeed feed, SessionRecord record, Action ended) : IDisposable
+    internal sealed class SessionUse(SessionFeed feed, SessionRecord record, Action ended, bool switched = false) : IDisposable
     {
         int done;
         public SessionFeed Feed { get; } = feed;
         public SessionRecord Record { get; } = record;
+        public bool Switched { get; } = switched;
 
         public void Dispose()
         {
@@ -3983,13 +3987,14 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
+            var previousAgent = record.Agent;
             record = await SwitchDriverAsync(record, feed, requestedAgent, ct);
             lock (maintenanceGate)
             {
                 if (IsStopping(record.Agent)) throw Unavailable(record.Agent);
                 feed.EnterUse();
             }
-            return new SessionUse(feed, record, () => IdleFromNow(sessionId));
+            return new SessionUse(feed, record, () => IdleFromNow(sessionId), previousAgent != record.Agent);
         }
         finally
         {
@@ -4004,7 +4009,7 @@ public sealed partial class Conductor : IAsyncDisposable
     // Called with LifeGate held, before registering the new use. Existing uses and clients
     // hold the old driver; closing it and changing the durable owner form one transaction
     // with respect to other session uses.
-    async Task<SessionRecord> SwitchDriverAsync(SessionRecord record, SessionFeed feed, string? requested, CancellationToken ct)
+    internal async Task<SessionRecord> SwitchDriverAsync(SessionRecord record, SessionFeed feed, string? requested, CancellationToken ct)
     {
         if (requested is null || requested == record.Agent || !SameFamily(requested, record.Agent)) return record;
         JsonRpcException Refusal() => new(JsonRpcException.InvalidParams,
@@ -4016,8 +4021,14 @@ public sealed partial class Conductor : IAsyncDisposable
             throw Refusal();
         if (await HoldCompletionForCleanupAsync(record.SessionId, ct)) throw Refusal();
         var old = HostOf(record);
-        // A host from before the conductor restart may still be reconnecting. Never
-        // transfer ownership while its native session or unfinished prompts are uncertain.
+        // Settle a recorded host only when it is confirmed gone. A live but disconnected
+        // host must reattach before ownership can be transferred.
+        if (record.HostOf is not null && old.RouteOf(record.SessionId) is null &&
+            !old.HasUnattachedHost(record) && !old.HostIsAround(record))
+        {
+            await SettleGoneAsync(old, record);
+            record = store.Get(record.SessionId) ?? throw NotFound(record.SessionId);
+        }
         if (record.HostPrompts is { Count: > 0 } || old.HasUnattachedHost(record) ||
             (record.HostOf is not null && old.RouteOf(record.SessionId) is null)) throw Refusal();
         if (old.RouteOf(record.SessionId) is { } route)
@@ -4034,7 +4045,9 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         try
         {
-            return store.Update(record.SessionId, record.Agent, r => { r.Agent = requested; r.HostOf = null; r.HostSlot = null; r.HostSeen = null; }, durable: true) ?? throw NotFound(record.SessionId);
+            var switched = store.Update(record.SessionId, record.Agent, r => { r.Agent = requested; r.HostOf = null; r.HostSlot = null; r.HostSeen = null; }, durable: true) ?? throw NotFound(record.SessionId);
+            feed.ClearConfiguration();
+            return switched;
         }
         catch (IOException e)
         {

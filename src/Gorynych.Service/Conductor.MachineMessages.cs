@@ -163,10 +163,11 @@ public sealed partial class Conductor
         }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
 
-        if (store.Get(target) is not { Deleted: false, Archived: false } record)
+        if (store.Get(target) is not { Deleted: false, Archived: false })
             throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
+        if (BeforeMachineMessageUseForTests is { } beforeUse) await beforeUse();
         using var use = await UseAsync(target, ct);
-        await EnsureLiveAsync(record, ct);
+        await EnsureLiveAsync(use.Record, ct);
         if (use.Feed.ReadOnly is { } readOnly) throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
         await archiveGate.WaitAsync(ct);
         try
