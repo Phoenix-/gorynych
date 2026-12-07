@@ -150,7 +150,14 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    state: a turn is complete when its
    `idle` state arrives after the updates it ordered. Checked live through the service, then
    P7 negotiated on for `claude-acp`; for `codex-acp` also after
-   [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
+   [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849). Steered mail
+   ([messaging.md](messaging.md)) gets its full semantics for these hosts here: the conductor's
+   `InsertMessageAsync` uses v2 `session/prompt` insertion (with `delivery` once ACP PR #1261
+   lands), an inserted message is bound to the turn in whose `running`…`idle` span its user
+   message (by `messageId`) appears, not to the time of its acknowledgement, and the turn report
+   lists it; a message inserted but followed by no agent step before `idle` is treated as unread
+   and delivered as an ordinary turn. Until then they take steered mail as insertion-as-acceptance
+   only, without report binding or the unread check.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
    (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),
    `replay_complete`, subagents for spawned children, config options in place of modes.
