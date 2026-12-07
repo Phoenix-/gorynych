@@ -153,7 +153,10 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      **2b.1 implemented:** the journal model represents recorded turn boundaries as
      `state_update` with `running` and `idle` (including the stop reason when known).
      `AgentStepAfter` uses that state and still requires a completed P7 boundary.
-     Insertion and background work remain for later stages.
+     2b.2 records insertions (message id, idempotency key, how the acknowledgement was seen)
+     in the journal model. Held prompts and background work move into step 3: they are modelled
+     against the live v2 stream of `claude-acp` rather than from the schema alone (reordered
+     7 December 2026, after 2b.2 showed that model shapes guessed ahead of real v2 data go unused).
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
    (decision 5) and maps their stream into the model of step 2: insertion acknowledgements,
    `state_update` as the turn's end. Its `background` snapshot replaces the v1 AIR async-task
@@ -169,6 +172,14 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    lists it; a message inserted but followed by no agent step before `idle` is treated as unread
    and delivered as an ordinary turn. Until then they take steered mail as insertion-as-acceptance
    only, without report binding or the unread check.
+   Split so that each stage can be switched off by a flag:
+   - 3a: negotiate v2 with `claude-acp` behind a service flag and ingest its stream into the
+     model; v1 clients see the same as before. Held prompts enter the model here, as the stream
+     shows them. Versioned v2 journal writes may be enabled from here on (decision 2).
+   - 3b: P7 for `claude-acp` from the `idle` state; steered mail bound to the turn, listed in
+     the report, and the unread check.
+   - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`.
+   - 3d: the same for `codex-acp`, P7 after codex-acp#849.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
    (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),
    `replay_complete`, subagents for spawned children, config options in place of modes.
