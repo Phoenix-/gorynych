@@ -5672,6 +5672,7 @@ internal sealed class SetSessionConfigOptionRequestJsonConverter : JsonConverter
         {
             "boolean" => obj.Deserialize(AcpJsonContext.Default.SetSessionConfigOptionRequestBoolean),
             null => obj.Deserialize(AcpJsonContext.Default.SetSessionConfigOptionRequestValueId),
+            _ when obj["value"] is JsonValue value && value.TryGetValue<string>(out _) => obj.Deserialize(AcpJsonContext.Default.SetSessionConfigOptionRequestValueId),
             _ => new SetSessionConfigOptionRequest.Unknown(tag, obj),
         };
     }

@@ -1,7 +1,7 @@
 # ACP v2: assessment and plan
 
 Status: a plan, agreed in principle on 5 December 2026 and reordered on 7 December around the
-upstream agents; step 0 implemented. ACP v2 is not
+upstream agents; steps 0 and 1 implemented. ACP v2 is not
 urgent for Gorynych, but it is the more complete protocol, and several of our `_meta`
 extensions are v2 features under other names. So we move towards it in small steps, each
 useful on its own, and make it the default only once v2 is stable.
@@ -134,7 +134,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
 0. **Done — v1 to a stable release.** Generate from `schema-v1.35.0` instead of `main-7441d10` plus the
    subagent overlay: `systemPrompt` and subagents are in the stable schema now. Useful without
    v2, and it puts both versions on the same release.
-1. **v2 types.** `tools/Gorynych.AcpGen` also generates the v2 schema of the same release into its
+1. **Done — v2 types.** `tools/Gorynych.AcpGen` also generates the v2 schema of the same release into its
    own namespace (`Gorynych.Acp.V2`), pinned to `schema-v2.0.0-beta.4`. No behaviour change; an
    AOT publish proves the size and trimming are fine.
 2. **v2-shaped model and journal** (decisions 1 and 2). Split in two:

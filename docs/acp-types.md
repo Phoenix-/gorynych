@@ -1,6 +1,6 @@
 # ACP types
 
-`Gorynych.Acp` carries the Agent Client Protocol v1 types and a JSON-RPC 2.0 connection.
+`Gorynych.Acp` carries the Agent Client Protocol v1 and v2 types and a JSON-RPC 2.0 connection.
 
 ## Why generated
 
@@ -16,9 +16,10 @@ To move to a new schema release, add its folder and run:
 
 ```
 dotnet run --project tools/Gorynych.AcpGen -- . v1.35.0
+dotnet run --project tools/Gorynych.AcpGen -- . v2.0.0-beta.4
 ```
 
-The output, `src/Gorynych.Acp/Generated/Acp.g.cs`, is checked in.
+The outputs, `src/Gorynych.Acp/Generated/Acp.g.cs` and `Acp.V2.g.cs`, are checked in. V2 lives in `Gorynych.Acp.V2` with its own `AcpV2JsonContext`; it is not used by the service yet. The v2 pin is [schema-v2.0.0-beta.4](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v2.0.0-beta.4), the latest beta checked on 7 December 2026.
 
 The default pin is `v1.35.0`, from [schema-v1.35.0](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.35.0). It includes client system prompts and the subagent session definitions and variants previously supplied by our preview overlay. The overlay's `Usage` definition is no longer needed: the release's idle state does not reference it. No preview overlay remains. These types alone do not enable subagents.
 
@@ -35,8 +36,11 @@ The default pin is `v1.35.0`, from [schema-v1.35.0](https://github.com/agentclie
     definition the derived class (`TextContent : ContentBlock`, `ToolCall : SessionUpdate`);
   - other variants get a class named base + variant (`SessionUpdateAgentMessageChunk`);
   - a variant without the discriminator (`McpServerStdio`) is chosen when the property is absent;
-  - an unrecognized discriminator yields `Base.Unknown`, which keeps the raw JSON and writes
+  - v1 config option values accept an unknown discriminator with a string value as `value_id`; v2 instead keeps unknown types as raw extensions;
+  - an unrecognized discriminator otherwise yields `Base.Unknown`, which keeps the raw JSON and writes
     it back unchanged, so a conductor can forward variants it does not know.
+- V2 `state_update` combines its outer `sessionUpdate` discriminator with the nested
+  `state` union in a `SessionUpdateStateUpdate.State` property.
 - An untagged union of objects is flattened into one class with every variant's properties.
 - Anything else (`RequestId`, `ElicitationContentValue`, extension payloads) stays `JsonNode`.
 - All metadata is source-generated (`AcpJsonContext`), so the library is Native AOT

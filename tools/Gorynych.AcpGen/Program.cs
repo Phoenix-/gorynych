@@ -1,9 +1,9 @@
-// Generates the ACP v1 protocol types of Gorynych.Acp from the official JSON schema release.
+// Generates ACP v1 or v2 protocol types of Gorynych.Acp from the official JSON schema release.
 //
 //   dotnet run --project tools/Gorynych.AcpGen [-- <repo root> <schema version>]
 //
 // Reads schema/acp/<version>/schema.json and meta.json and writes
-// src/Gorynych.Acp/Generated/Acp.g.cs. The mapping rules are documented in docs/acp-types.md.
+// src/Gorynych.Acp/Generated/Acp.g.cs or Acp.V2.g.cs. The mapping rules are documented in docs/acp-types.md.
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -12,8 +12,9 @@ var version = args.Length > 1 ? args[1] : "v1.35.0";
 var schemaDir = Path.Combine(root, "schema", "acp", version);
 var schema = JsonNode.Parse(File.ReadAllText(Path.Combine(schemaDir, "schema.json")))!.AsObject();
 var meta = JsonNode.Parse(File.ReadAllText(Path.Combine(schemaDir, "meta.json")))!.AsObject();
-var output = Path.Combine(root, "src", "Gorynych.Acp", "Generated", "Acp.g.cs");
-var code = new Generator(schema, meta, version).Run();
+var isV2 = meta["version"]!.GetValue<int>() == 2;
+var output = Path.Combine(root, "src", "Gorynych.Acp", "Generated", isV2 ? "Acp.V2.g.cs" : "Acp.g.cs");
+var code = new Generator(schema, meta, version, isV2).Run();
 File.WriteAllText(output, code.ReplaceLineEndings("\n"));
 Console.WriteLine($"wrote {output} ({code.Length} chars)");
 
@@ -37,7 +38,7 @@ sealed record EnumShape(List<string> Values) : Shape;
 sealed record ClassShape(List<Prop> Props) : Shape;
 sealed record UnionShape(string Discriminator, List<Prop> BaseProps, List<Variant> Variants) : Shape;
 
-sealed class Generator(JsonObject schema, JsonObject meta, string version)
+sealed class Generator(JsonObject schema, JsonObject meta, string version, bool isV2)
 {
     // Message envelopes are handled by the JSON-RPC layer, extension payloads stay raw JSON.
     static readonly HashSet<string> Envelopes =
@@ -68,7 +69,7 @@ sealed class Generator(JsonObject schema, JsonObject meta, string version)
         Line("using System.Text.Json.Nodes;");
         Line("using System.Text.Json.Serialization;");
         Line();
-        Line("namespace Gorynych.Acp;");
+        Line(isV2 ? "namespace Gorynych.Acp.V2;" : "namespace Gorynych.Acp;");
         Line();
         EmitMethods();
         var serializable = new List<string>();
@@ -83,7 +84,7 @@ sealed class Generator(JsonObject schema, JsonObject meta, string version)
             }
         }
         EmitContext(serializable);
-        return sb.ToString();
+        return isV2 ? sb.ToString().Replace("AcpJsonContext", "AcpV2JsonContext") : sb.ToString();
     }
 
     // ---------------------------------------------------------------- analysis
@@ -193,6 +194,9 @@ sealed class Generator(JsonObject schema, JsonObject meta, string version)
             {
                 var props = new List<Prop>();
                 CollectProps(v, props, forceOptional: false, exclude: disc);
+                // Idle's stopReason is itself a flattened union; retain error details too.
+                if (isV2 && name == "StateUpdate" && tag == "idle")
+                    CollectProps(defs["ErrorStopReason"]!.AsObject(), props, forceOptional: true, exclude: null);
                 props.RemoveAll(p => baseProps.Any(b => b.JsonName == p.JsonName));
                 var className = name + Pascal(label);
                 if (defs.ContainsKey(className)) className += "Variant";
@@ -322,14 +326,35 @@ sealed class Generator(JsonObject schema, JsonObject meta, string version)
         Summary(Str(def["description"]));
         if (Str(def["x-method"]) is { } method)
             Line($"/// <remarks>Method <c>{method}</c>, {Str(def["x-side"])} side.</remarks>");
+        if (isV2 && name == "SessionUpdateStateUpdate")
+            Line("[JsonConverter(typeof(SessionUpdateStateUpdateJsonConverter))]");
         var modifiers = isAbstractBase ? "public abstract partial class" : "public sealed partial class";
         Line(baseName is null ? $"{modifiers} {name}" : $"{modifiers} {name} : {baseName}");
         Line("{");
         if (variant is not null)
             Line($"    public {name}() : base({(variant.Tag is null ? "null" : $"\"{variant.Tag}\"")}) {{ }}");
         foreach (var p in props) EmitProp(name, p);
+        if (isV2 && name == "SessionUpdateStateUpdate")
+            Line("    [JsonIgnore] public StateUpdate State { get; set; } = null!;");
         Line("}");
         Line();
+        if (isV2 && name == "SessionUpdateStateUpdate")
+        {
+            Line("internal sealed class SessionUpdateStateUpdateJsonConverter : JsonConverter<SessionUpdateStateUpdate>");
+            Line("{");
+            Line("    public override SessionUpdateStateUpdate? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)");
+            Line("    {");
+            Line("        var obj = JsonNode.Parse(ref reader) as JsonObject ?? throw new JsonException();");
+            Line("        return new SessionUpdateStateUpdate { State = obj.Deserialize(AcpJsonContext.Default.StateUpdate)! };");
+            Line("    }");
+            Line("    public override void Write(Utf8JsonWriter writer, SessionUpdateStateUpdate value, JsonSerializerOptions options)");
+            Line("    {");
+            Line("        var body = JsonSerializer.SerializeToNode(value.State, AcpJsonContext.Default.StateUpdate);");
+            Line("        AcpJson.WriteTagged(writer, \"sessionUpdate\", value.Tag, body);");
+            Line("    }");
+            Line("}");
+            Line();
+        }
     }
 
     void EmitProp(string owner, Prop p)
@@ -392,6 +417,10 @@ sealed class Generator(JsonObject schema, JsonObject meta, string version)
             Line($"            \"{v.Tag}\" => obj.Deserialize(AcpJsonContext.Default.{v.ClassName}),");
         if (defaultVariant is not null)
             Line($"            null => obj.Deserialize(AcpJsonContext.Default.{defaultVariant.ClassName}),");
+        // v1's value_id explicitly accepts an unknown discriminator with a string value.
+        // v2 instead requires type=id and reserves unknown types as raw extensions.
+        if (name == "SetSessionConfigOptionRequest" && defaultVariant is not null)
+            Line($"            _ when obj[\"value\"] is JsonValue value && value.TryGetValue<string>(out _) => obj.Deserialize(AcpJsonContext.Default.{defaultVariant.ClassName}),");
         Line($"            _ => new {name}.Unknown(tag, obj),");
         Line("        };");
         Line("    }");
