@@ -1739,7 +1739,25 @@ every agent, and the service never writes an agent's own files for it.
 
 ## Unloading idle sessions
 
-A scoped client may switch the driver; an explicit `_meta["gorynych/agent"]` naming the other family member is a deliberate switch request from any client. Either may switch the driver of a shared native session between `claude` and `claude-acp` or between `codex` and `codex-acp`. The conductor closes an idle old driver before durably changing the owner and opening the new one. Active work, pending requests, an attached old-scope client, or an unsuccessful close instead produces a JSON-RPC `InvalidParams` error naming the current agent and asking the user to close it there or wait. Unscoped requests without an explicit agent use the current owner. Until the new driver opens successfully, the service persists a pending-open marker with the owner and propagates open errors even when the journal has history, including after a restart. A successful open clears the marker durably. Catalog listing never changes ownership; the journal remains shared.
+A client scoped to the other member of a shared native session's family (`claude` and
+`claude-acp`, or `codex` and `codex-acp`) prefers that adapter for load, resume, and prompt.
+If the session is idle and can move, the conductor closes it in the current adapter, saves
+the new owner, and opens it there. If a transfer is blocked, the client uses the current owner
+with the same replay, live updates, configuration, prompts, cancellation, and approvals as an
+unscoped client. An attached client holds the current owner regardless of the client's scope.
+A later open can try the transfer again after all clients detach and the session is idle.
+
+An explicit `_meta["gorynych/agent"]` naming the other family member requests a transfer from any
+client. If the current owner cannot release the session, the request returns a JSON-RPC
+`InvalidParams` error naming the current agent and asking the user to close it there or wait.
+Unscoped requests without an explicit agent use the current owner. The service persists a
+pending-open marker with the new owner and propagates open errors until the new driver opens
+successfully, even when the journal has history and after a restart. A successful open clears
+the marker durably. The conductor carries over the previous driver's selected `model`,
+`model_config`, and `thought_level` values when the new driver advertises the same category
+and value. It applies the model first and checks the updated options for dependent values.
+Unavailable or rejected choices are logged and the session still opens. Per-agent defaults
+apply only on creation. Catalog listing never changes ownership. The journal remains shared.
 
 A session stays loaded in its agent while a client has it open or something uses it. Once it is
 **idle**, with no turn running and no operation registered, and no client is attached, the

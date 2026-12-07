@@ -2572,7 +2572,7 @@ public sealed partial class Conductor : IAsyncDisposable
     static IEnumerable<string> ConfigValues(JsonObject option) =>
         (option["options"] as JsonArray ?? []).OfType<JsonObject>()
             .SelectMany(o => o["options"] is JsonArray grouped ? grouped.OfType<JsonObject>() : [o])
-            .Select(o => (string?)o["value"]).OfType<string>();
+            .Select(o => TextOf(o["value"])).OfType<string>();
 
     /// <summary>
     /// The choice checked against the option the agent advertises in <paramref name="state"/>: it
@@ -2627,6 +2627,76 @@ public sealed partial class Conductor : IAsyncDisposable
         state["configOptions"] is JsonArray options
             ? AcpJson.FromNode<SetSessionConfigOptionResponse>(new JsonObject { ["configOptions"] = options.DeepClone() })?.ConfigOptions
             : null;
+
+    static Dictionary<string, string[]> CaptureSwitchedModelChoices(JsonObject state) =>
+        ConfigOptions(state)
+            .Where(o => TextOf(o["type"]) == "select" && SessionConfigOptions.AllowedCategories.Contains(TextOf(o["category"]) ?? ""))
+            .GroupBy(o => TextOf(o["category"])!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Select(o => TextOf(o["currentValue"])).OfType<string>().Distinct(StringComparer.Ordinal).ToArray(),
+                StringComparer.Ordinal);
+
+    // Re-read the advertised choices after setting the model, since its reasoning options can change.
+    async Task<JsonObject?> RestoreSwitchedModelChoicesAsync(AgentHost host, JsonRpcConnection rpc,
+        string sessionId, JsonObject? opened, CancellationToken ct)
+    {
+        if (store.Get(sessionId) is not { SwitchedOpenPending: true, SwitchedModelChoices: { Count: > 0 } choices } record ||
+            record.Agent != host.Name) return opened;
+        var state = opened?.DeepClone().AsObject() ?? new JsonObject();
+        var usedOptions = new HashSet<string>(StringComparer.Ordinal);
+        var readOnly = ReadOnlyOf(state["_meta"]) is not null;
+        foreach (var (category, values) in choices.OrderBy(pair => pair.Key == "model" ? 0 : 1))
+        foreach (var value in values)
+        {
+            void Skip(string reason) =>
+                ServiceLog.Warn($"{host.Name} {sessionId}: could not carry over {category} = {value}: {reason}");
+
+            if (readOnly)
+            {
+                Skip("the session opened read-only");
+                continue;
+            }
+            var option = ConfigOptions(state).FirstOrDefault(o =>
+                TextOf(o["category"]) == category && TextOf(o["type"]) == "select" &&
+                TextOf(o["id"]) is { Length: > 0 } id && !usedOptions.Contains(id) &&
+                ConfigValues(o).Contains(value, StringComparer.Ordinal));
+            if (option is null)
+            {
+                Skip("no matching option advertises this value");
+                continue;
+            }
+            var configId = TextOf(option["id"])!;
+            usedOptions.Add(configId);
+            if (TextOf(option["currentValue"]) == value) continue;
+            if (!host.ApplyOpenState(sessionId, rpc, () => true))
+            {
+                Skip("the host route changed");
+                return state;
+            }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                // Once sent, wait for the setting to settle before exposing the session for prompts.
+                var pending = await rpc.StartRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+                    new JsonObject { ["sessionId"] = sessionId, ["configId"] = configId, ["value"] = value }, CancellationToken.None);
+                var answer = await pending;
+                if (answer is not JsonObject change || change["configOptions"] is not JsonArray next)
+                {
+                    Skip("the adapter did not return configOptions");
+                    continue;
+                }
+                UpstreamAcp.MarkFullAccess(host.Name, change);
+                state["configOptions"] = next.DeepClone();
+                if (TextOf(ConfigOption(state, configId)?["currentValue"]) != value)
+                    Skip("the adapter did not confirm the value");
+            }
+            catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException or InvalidOperationException ||
+                e is OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                Skip(e.Message);
+            }
+        }
+        return state;
+    }
 
     /// <summary>Restores the last observed upstream selections before a reopened session takes work.</summary>
     async Task<JsonObject?> RestoreUpstreamConfigAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
@@ -2877,7 +2947,9 @@ public sealed partial class Conductor : IAsyncDisposable
         UpstreamAcp.MarkFullAccess(host.Name, opened);
         if (host.Name is ("claude-acp" or "codex-acp") && BeforeUpstreamConfigRestoreForTests is { } beforeRestore)
             await beforeRestore();
-        if (savedConfig is not null && host.RouteOf(record.SessionId) is null)
+        if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
+            opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened as JsonObject, ct);
+        else if (savedConfig is not null && host.RouteOf(record.SessionId) is null)
             opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, feed, savedConfig, opened as JsonObject, ct);
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
         var taken = false;
@@ -3029,7 +3101,7 @@ public sealed partial class Conductor : IAsyncDisposable
         Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
         RefuseSystemPrompt(request.SystemPrompt);
-        using var use = await UseAsync(request.SessionId, ct, (string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
         var record = use.Record;
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
@@ -3069,7 +3141,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var after = ReplayFrom(request.Meta?[GorynychProtocol.MetaReplayFrom]);
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
-        using var use = await UseAsync(request.SessionId, ct, (string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var (rpc, opened) = await EnsureLiveAsync(use.Record, ct);
@@ -3198,7 +3270,7 @@ public sealed partial class Conductor : IAsyncDisposable
             prompt.Meta[GorynychProtocol.MetaPromptId] = promptId;
             if (request.Params is JsonObject forwarded) forwarded["_meta"] = prompt.Meta.DeepClone();
         }
-        using var use = await UseAsync(prompt.SessionId, ct, (string?)prompt.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
+        using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
         var key = use.Feed.BeginPrompt(promptId);
         // A restart that began while this prompt found its session saw nothing in progress: refused
@@ -3985,7 +4057,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// never unloaded under it. While a discard, deletion or unload of the session is under way
     /// this waits for its outcome; a session that is gone by then is not found.
     /// </summary>
-    async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null)
+    async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null,
+        bool preferCurrentOwnerIfBlocked = false)
     {
         await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
@@ -3994,7 +4067,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
-            record = await SwitchDriverAsync(record, feed, requestedAgent, ct);
+            record = await SwitchDriverAsync(record, feed, requestedAgent, ct, preferCurrentOwnerIfBlocked);
             lock (maintenanceGate)
             {
                 if (IsStopping(record.Agent)) throw Unavailable(record.Agent);
@@ -4008,6 +4081,12 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
+    Task<SessionUse> UseClientSessionAsync(ClientConnection client, string sessionId, JsonObject? meta, CancellationToken ct)
+    {
+        var explicitAgent = (string?)meta?[GorynychProtocol.MetaAgent];
+        return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null);
+    }
+
     static readonly string[][] SharedNativeFamilies = [["claude", "claude-acp"], ["codex", "codex-acp"]];
 
     static bool SameFamily(string a, string b) => a == b || SharedNativeFamilies.Any(f => f.Contains(a) && f.Contains(b));
@@ -4015,17 +4094,26 @@ public sealed partial class Conductor : IAsyncDisposable
     // Called with LifeGate held, before registering the new use. Existing uses and clients
     // hold the old driver; closing it and changing the durable owner form one transaction
     // with respect to other session uses.
-    internal async Task<SessionRecord> SwitchDriverAsync(SessionRecord record, SessionFeed feed, string? requested, CancellationToken ct)
+    internal async Task<SessionRecord> SwitchDriverAsync(SessionRecord record, SessionFeed feed, string? requested, CancellationToken ct,
+        bool preferCurrentOwnerIfBlocked = false)
     {
         if (requested is null || requested == record.Agent || !SameFamily(requested, record.Agent)) return record;
-        JsonRpcException Refusal() => new(JsonRpcException.InvalidParams,
-            $"Session {record.SessionId} is in use by {record.Agent}; close it there or wait for its work to finish, then try again.");
+        SessionRecord Blocked()
+        {
+            if (preferCurrentOwnerIfBlocked) return record;
+            throw new JsonRpcException(JsonRpcException.InvalidParams,
+                $"Session {record.SessionId} is in use by {record.Agent}; close it there or wait for its work to finish, then try again.");
+        }
         if (!agents.ContainsKey(requested)) throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent {requested}");
-        if (IsStopping(requested)) throw Unavailable(requested);
-        if (feed.Users > 0 || feed.Clients().Any(c => c.AgentScope is null || c.AgentScope == record.Agent) ||
+        if (IsStopping(requested))
+        {
+            if (preferCurrentOwnerIfBlocked) return record;
+            throw Unavailable(requested);
+        }
+        if (record.SwitchedOpenPending || feed.Users > 0 || feed.Clients().Length > 0 ||
             feed.TurnRunning || feed.PendingRequests > 0 || feed.Asking > 0 || feed.HasBackgroundWork || feed.HasSteeringInFlight)
-            throw Refusal();
-        if (await HoldCompletionForCleanupAsync(record.SessionId, ct)) throw Refusal();
+            return Blocked();
+        if (await HoldCompletionForCleanupAsync(record.SessionId, ct)) return Blocked();
         var old = HostOf(record);
         // Settle a recorded host only when it is confirmed gone. A live but disconnected
         // host must reattach before ownership can be transferred.
@@ -4036,22 +4124,31 @@ public sealed partial class Conductor : IAsyncDisposable
             record = store.Get(record.SessionId) ?? throw NotFound(record.SessionId);
         }
         if (record.HostPrompts is { Count: > 0 } || old.HasUnattachedHost(record) ||
-            (record.HostOf is not null && old.RouteOf(record.SessionId) is null)) throw Refusal();
+            (record.HostOf is not null && old.RouteOf(record.SessionId) is null)) return Blocked();
+        var modelChoices = CaptureSwitchedModelChoices(feed.State());
         if (old.RouteOf(record.SessionId) is { } route)
         {
-            if (!route.CanClose || !OpensElsewhere(route, feed)) throw Refusal();
+            if (!route.CanClose || !OpensElsewhere(route, feed)) return Blocked();
             await feed.OpenGate.WaitAsync(ct);
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
-                if (!await CloseInAgentAsync(old, route.Rpc, record.SessionId, ct, timeout.Token)) throw Refusal();
+                if (!await CloseInAgentAsync(old, route.Rpc, record.SessionId, ct, timeout.Token)) return Blocked();
             }
             finally { feed.OpenGate.Release(); }
         }
         try
         {
-            var switched = store.Update(record.SessionId, record.Agent, r => { r.Agent = requested; r.SwitchedOpenPending = true; r.HostOf = null; r.HostSlot = null; r.HostSeen = null; }, durable: true) ?? throw NotFound(record.SessionId);
+            var switched = store.Update(record.SessionId, record.Agent, r =>
+            {
+                r.Agent = requested;
+                r.SwitchedOpenPending = true;
+                r.SwitchedModelChoices = modelChoices.Count > 0 ? modelChoices : null;
+                r.HostOf = null;
+                r.HostSlot = null;
+                r.HostSeen = null;
+            }, durable: true) ?? throw NotFound(record.SessionId);
             feed.ClearConfiguration();
             return switched;
         }
@@ -4059,7 +4156,15 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Update keeps its change in memory on a write failure. Restore the old owner
             // so no later request can open the new driver without durable ownership.
-            store.Update(record.SessionId, record.Agent, r => { r.Agent = record.Agent; r.SwitchedOpenPending = record.SwitchedOpenPending; r.HostOf = record.HostOf; r.HostSlot = record.HostSlot; r.HostSeen = record.HostSeen; });
+            store.Update(record.SessionId, record.Agent, r =>
+            {
+                r.Agent = record.Agent;
+                r.SwitchedOpenPending = record.SwitchedOpenPending;
+                r.SwitchedModelChoices = record.SwitchedModelChoices;
+                r.HostOf = record.HostOf;
+                r.HostSlot = record.HostSlot;
+                r.HostSeen = record.HostSeen;
+            });
             throw new JsonRpcException(JsonRpcException.InternalError, $"Could not save the session owner: {e.Message}");
         }
     }
@@ -4069,10 +4174,21 @@ public sealed partial class Conductor : IAsyncDisposable
     void CompleteSwitchedOpen(SessionRecord record)
     {
         if (store.Get(record.SessionId) is not { SwitchedOpenPending: true } current || current.Agent != record.Agent) return;
-        try { store.Update(record.SessionId, record.Agent, r => r.SwitchedOpenPending = false, durable: true); }
+        try
+        {
+            store.Update(record.SessionId, record.Agent, r =>
+            {
+                r.SwitchedOpenPending = false;
+                r.SwitchedModelChoices = null;
+            }, durable: true);
+        }
         catch (IOException e)
         {
-            store.Update(record.SessionId, record.Agent, r => r.SwitchedOpenPending = true);
+            store.Update(record.SessionId, record.Agent, r =>
+            {
+                r.SwitchedOpenPending = true;
+                r.SwitchedModelChoices = current.SwitchedModelChoices;
+            });
             throw new JsonRpcException(JsonRpcException.InternalError, $"Could not save the opened session owner: {e.Message}");
         }
     }
@@ -5487,10 +5603,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 var rpc = await host.OpenTargetAsync(record.SessionId, ct);
                 try
                 {
-                    var savedConfig = use.Feed.State();
                     if (guardConfig)
                     {
-                        await OpenCoreAsync(host, rpc, record, savedConfig, ct);
+                        await OpenCoreAsync(host, rpc, record, use.Feed.State(), ct);
                         ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
                         return;
                     }
@@ -5500,8 +5615,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         Meta = PeerMetaFor(host, null),
                     }), ct) as JsonObject;
                     UpstreamAcp.MarkFullAccess(host.Name, opened);
-                    if (guardConfig && host.IsLive(record.SessionId)) return;
-                    opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, use.Feed, savedConfig, opened, ct);
+                    opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened, ct);
                     host.MarkLive(record.SessionId, rpc);
                     use.Feed.CaptureState(opened);
                     CompleteSwitchedOpen(record);

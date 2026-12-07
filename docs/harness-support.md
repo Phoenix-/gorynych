@@ -429,7 +429,14 @@ Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (C
 
 ### Upstream ACP previews in Gorynych
 
-The service shares one session owner between `claude` and `claude-acp`, and between `codex` and `codex-acp`. Opening through the other adapter switches an idle session after closing it in the current adapter; a busy or attached session is refused. Lists still show each adapter's native catalog and do not switch ownership. This guard covers the service, not native sessions open in other applications.
+The service shares one session owner between `claude` and `claude-acp`, and between
+`codex` and `codex-acp`. A client scoped to the other adapter can take over an idle session
+after the current adapter closes it. If the session is busy, attached, or otherwise cannot
+move, the client attaches to the current adapter. An explicit request to change adapters
+still returns an error when the transfer is blocked. An idle transfer carries over model
+and reasoning choices that the new adapter advertises in the same ACP category. Lists
+show each adapter's native catalog without changing ownership. The guard applies to the
+service's own adapters.
 
 The standalone upstream audit below does not establish service integration. Both preview
 adapters have a stdio launch path and a bounded version warning; their remaining matrix is
