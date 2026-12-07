@@ -1366,7 +1366,8 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     { current.PeerEvidenceIncomplete = true; continue; }
                     try
                     {
-                        if (JsonNode.Parse(text) is not JsonObject receipt || receipt.Count != 2 ||
+                        if (JsonNode.Parse(text) is not JsonObject receipt ||
+                            !(receipt.Count == 2 || receipt.Count == 3 && receipt["delivery"] is JsonValue dv && dv.TryGetValue<string>(out var delivery) && delivery is "steer" or "queue") ||
                             receipt["status"] is not JsonValue status || !status.TryGetValue<string>(out var state) || state != "accepted" ||
                             receipt["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var accepted) ||
                             !Guid.TryParseExact(accepted, "N", out _) || accepted != accepted.ToLowerInvariant())

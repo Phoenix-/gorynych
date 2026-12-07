@@ -46,6 +46,52 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task MailboxSteer_HostRecoveryPreservesProvenance()
+    {
+        var data = TestDirs.New();
+        var release = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agent = new ScriptedAdapter("a", (_, request, _) => request.Method switch
+        {
+            AcpMethods.Agent.Initialize => Task.FromResult(Init()),
+            AcpMethods.Agent.SessionNew => Task.FromResult(NewSession("mail-host")),
+            GorynychProtocol.MethodSteering => Wait(),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        });
+        Task<JsonNode?> Wait() { entered.TrySetResult(); return release.Task; }
+        var hosts = new InProcessHosts(_ => agent);
+        var service = hosts.Conductor(data, agent);
+        hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var sid = await NewAsync(client);
+        hosts.WireOf(hosts["a"]).HoldBackFromService(_ => true);
+        var insertion = service.InsertMessageAsync(new Conductor.InsertRequest(sid,
+            [new TextContent { Text = "mail text" }], "mailbox-recovery", new Conductor.MailboxInsertOrigin("mail-id"),
+            Conductor.InsertIdleBehavior.PromptRequired, Meta: new JsonObject
+            {
+                [GorynychProtocol.MetaMailboxMessage] = "mail-id", [GorynychProtocol.MetaOrigin] = "peer",
+                [GorynychProtocol.MetaSender] = "sender", [GorynychProtocol.MetaFromSessionId] = "sender",
+            }), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        release.SetResult(AcpSteering.Result(AcpSteering.Injected));
+        await LinkHarness.Until(() => (hosts["a"].Host.Report()["buffered"] as JsonArray)?.Any(n => (string?)n == sid) == true,
+            "host acceptance buffered");
+        var restart = await HostTests.RestartAsync(service);
+        Assert.AreEqual(true, (bool?)restart["restarted"]);
+        await HostTests.GoneAsync(service, null, hosts);
+        await using var next = HostTests.Next(data, hosts, null, agent);
+        await LinkHarness.Until(() => next.Feed(sid).Journal.SteeredMessageIds().Contains("mailbox-recovery"), "recovered mailbox steer");
+        var row = next.Feed(sid).Journal.ReadAll().OfType<JsonObject>().Single(e => (string?)e["messageId"] == "mailbox-recovery");
+        Assert.AreEqual("mail-id", (string?)row["_meta"]?[GorynychProtocol.MetaMailboxMessage]);
+        Assert.AreEqual("peer", (string?)row["_meta"]?[GorynychProtocol.MetaOrigin]);
+        Assert.AreEqual("sender", (string?)row["_meta"]?[GorynychProtocol.MetaSender]);
+        Assert.AreEqual("sender", (string?)row["_meta"]?[GorynychProtocol.MetaFromSessionId]);
+        Assert.AreEqual(true, (bool?)row["_meta"]?[GorynychProtocol.MetaSteered]);
+        _ = insertion;
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     [Timeout(60_000, CooperativeCancellation = true)]

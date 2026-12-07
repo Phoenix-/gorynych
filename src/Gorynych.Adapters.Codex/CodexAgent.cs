@@ -351,7 +351,8 @@ sealed class CodexThread
                      IsExactPeerRefusalText(json, trigger) || IsExactPeerRefusalText(call.Error?.Message, trigger)))
                 { refused = true; return null; }
                 if (call.Status.Value != "completed" || call.Error is not null || json is not { Length: > 0 and <= 4096 }) return null;
-                if (JsonNode.Parse(json) is not JsonObject receipt || receipt.Count != 2 || PeerText(receipt["status"]) != "accepted" ||
+                if (JsonNode.Parse(json) is not JsonObject receipt ||
+                    !(receipt.Count == 2 || receipt.Count == 3 && PeerText(receipt["delivery"]) is "steer" or "queue") || PeerText(receipt["status"]) != "accepted" ||
                     PeerText(receipt["messageId"]) is not { } accepted || !Guid.TryParseExact(accepted, "N", out _) ||
                     accepted != accepted.ToLowerInvariant()) return null;
                 return new(Id, peerPromptId, nativeTurn, turnEpoch, call.Id, trigger, accepted);

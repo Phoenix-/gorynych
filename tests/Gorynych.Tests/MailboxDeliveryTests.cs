@@ -17,24 +17,31 @@ public sealed class MailboxDeliveryTests
         public string Id => name + "-session";
         public string Token = "";
         public readonly ConcurrentQueue<string> Prompts = new();
+        public readonly ConcurrentQueue<string> Steers = new();
+        public bool SupportsSteer;
+        public Func<JsonRpcRequest, Task<JsonNode?>> Steer = _ => Task.FromResult<JsonNode?>(AcpSteering.Result(AcpSteering.Injected));
         public Func<ScriptedAgent, PromptRequest, string, Task> Prompt = (_, _, _) => Task.CompletedTask;
         public ScriptedAdapter Adapter() => new(name, async (agent, request, ct) =>
         {
             switch (request.Method)
             {
-                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init(resume: false, load: true);
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init(resume: false, load: true, steering: SupportsSteer);
                 case AcpMethods.Agent.SessionList: return AcpJson.ToNode(new ListSessionsResponse { Sessions = [] });
                 case AcpMethods.Agent.SessionNew:
                     var args = request.Params!["mcpServers"]!.AsArray().First(x => (string?)x!["name"] == "gorynych")!["args"]!.AsArray();
                     Token = (string)args[args.Count - 1]!;
                     return AcpJson.ToNode(new NewSessionResponse { SessionId = Id });
                 case AcpMethods.Agent.SessionLoad: return AcpJson.ToNode(new LoadSessionResponse());
+                case AcpMethods.Agent.SessionSetMode: return new JsonObject();
                 case AcpMethods.Agent.SessionPrompt:
                     var p = request.ParamsAs<PromptRequest>();
                     var text = ((TextContent)p.Prompt[0]).Text;
                     Prompts.Enqueue(text);
                     await Prompt(agent, p, text);
                     return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering:
+                    Steers.Enqueue((string)request.Params!["prompt"]![0]!["text"]!);
+                    return await Steer(request);
                 default: throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
             }
         });
@@ -50,13 +57,431 @@ public sealed class MailboxDeliveryTests
                 new NewSessionRequest { Cwd = Path.GetTempPath(), Meta = new JsonObject { [GorynychProtocol.MetaAgent] = p.Id.Replace("-session", "") } });
     }
 
-    static Task<JsonNode?> Send(TestClient client, Peer sender, string target, string text, string? id = null, bool reply = false) =>
+    static Task<JsonNode?> Send(TestClient client, Peer sender, string target, string text, string? id = null, bool reply = false, string? delivery = null) =>
         client.Rpc.SendRequestAsync(reply ? GorynychProtocol.MethodReplyMessage : GorynychProtocol.MethodSendMessage, new JsonObject
         {
             [reply ? "messageId" : "sessionId"] = target, ["text"] = text,
+            ["delivery"] = delivery,
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = sender.Token,
                 [GorynychProtocol.MetaMessageRequestId] = id ?? Guid.NewGuid().ToString("N") },
         });
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_HostLostAfterAuthorityDoesNotDeadlockModeOrDelivery()
+    {
+        var ids = 0;
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authority = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAuthority = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ScriptedAdapter("a", async (_, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init(resume: false, load: true, steering: true);
+                case AcpMethods.Agent.SessionNew: return AcpJson.ToNode(new NewSessionResponse { SessionId = "host-session-" + Interlocked.Increment(ref ids) });
+                case AcpMethods.Agent.SessionLoad: return AcpJson.ToNode(new LoadSessionResponse());
+                case AcpMethods.Agent.SessionSetMode: return new JsonObject();
+                case AcpMethods.Agent.SessionPrompt:
+                    var text = (string?)request.Params?["prompt"]?[0]?["text"];
+                    if (text == "busy") { busy.TrySetResult(); await releaseTurn.Task.WaitAsync(ct); }
+                    if (text?.Contains("route-change-mail", StringComparison.Ordinal) == true) delivered.TrySetResult();
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+        var hosts = new InProcessHosts(_ => adapter);
+        hosts.SessionHosts.Add("a");
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> NewSession() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "a" } })).SessionId;
+        var target = await NewSession(); var other = await NewSession();
+        var host = service.Agents["a"];
+        var targetRoute = host.RouteOf(target)!;
+        var otherRoute = host.RouteOf(other)!;
+        Assert.AreNotSame(targetRoute.Rpc, otherRoute.Rpc);
+        var targetHost = hosts.Of("a").Single(h => h.Slot == targetRoute.Slot);
+        service.AfterSteerClaimForTests = async () => { authority.TrySetResult(); await releaseAuthority.Task.WaitAsync(Wait); };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await service.AcceptMailboxAsync("outside:route-test", target, "route-change-mail", "route-change-id", false,
+                CancellationToken.None, requestedDelivery: "steer");
+            await authority.Task.WaitAsync(Wait);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("route-change-id")?["started"]);
+            hosts.WireOf(targetHost).Break();
+            await targetHost.Agent.DisposeAsync().AsTask().WaitAsync(Wait);
+            await LinkHarness.Until(() => host.RouteOf(target) is null && host.RouteOf(other)?.Rpc == otherRoute.Rpc,
+                "target host lost while another host remains").WaitAsync(Wait);
+            Assert.IsTrue(host.Steers);
+            releaseAuthority.TrySetResult();
+            var mode = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
+                new JsonObject { ["sessionId"] = target, ["modeId"] = "ask" });
+            await mode.WaitAsync(Wait);
+            await delivered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("route-change-id")?["delivered"] == true,
+                "queued mail completed").WaitAsync(Wait);
+            Assert.IsNull(service.ReplyMailbox.Find("route-change-id")?["error"]);
+        }
+        finally
+        {
+            releaseAuthority.TrySetResult(); releaseTurn.TrySetResult();
+            try { await running.WaitAsync(Wait); } catch (Exception) { }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_ModeChangeBeforeAuthorityRequiresConsent()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        service.Feed(target.Id).CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "ask",
+            ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "ask", ["name"] = "Ask" },
+                new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } }) } });
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var before = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approval = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await releaseTurn.Task; } };
+        service.BeforeSteerAuthorityForTests = async () => { before.TrySetResult(); await releaseCheck.Task; };
+        client.Approve = _ => { asked.TrySetResult(); return approval.Task; };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await Send(client, sender, target.Id, "correction", "mode-race", delivery: "steer");
+            await before.Task.WaitAsync(Wait);
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
+                new JsonObject { ["sessionId"] = target.Id, ["modeId"] = "full" }).WaitAsync(Wait);
+            releaseCheck.TrySetResult();
+            await asked.Task.WaitAsync(Wait);
+            Assert.IsTrue(target.Steers.IsEmpty, "steer waits for consent after the mode changed");
+            approval.TrySetResult(new SelectedPermissionOutcome { OptionId = "ask" });
+            await LinkHarness.Until(() => !target.Steers.IsEmpty, "steer after approval").WaitAsync(Wait);
+        }
+        finally { releaseCheck.TrySetResult(); approval.TrySetResult(new RequestPermissionOutcomeCancelled()); releaseTurn.TrySetResult(); await running.WaitAsync(Wait); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_HoldsModeGateUntilInsertionAnswer()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var endTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkedAuthority = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowSteer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var steerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answerSteer = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { turnStarted.TrySetResult(); await endTurn.Task; } };
+        target.Steer = _ => { steerEntered.TrySetResult(); return answerSteer.Task; };
+        service.AfterSteerAuthorityForTests = async () => { checkedAuthority.TrySetResult(); await allowSteer.Task; };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await turnStarted.Task.WaitAsync(Wait);
+            await Send(client, sender, target.Id, "correction", "held-mode", delivery: "steer");
+            await checkedAuthority.Task.WaitAsync(Wait);
+            var mode = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
+                new JsonObject { ["sessionId"] = target.Id, ["modeId"] = "full" });
+            allowSteer.TrySetResult(); await steerEntered.Task.WaitAsync(Wait);
+            await Task.Delay(150);
+            Assert.IsFalse(mode.IsCompleted, "mode cannot change before the adapter answers the insertion");
+            answerSteer.TrySetResult(AcpSteering.Result(AcpSteering.Injected));
+            await mode.WaitAsync(Wait);
+        }
+        finally { allowSteer.TrySetResult(); answerSteer.TrySetResult(AcpSteering.PromptRequiredResult()); endTurn.TrySetResult(); await running.WaitAsync(Wait); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredContinuationDoesNotReopenCompletedAssignmentFromStalePumpHead()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = false; });
+        service.Store.CommitSpawnAssignment(child.Id, "stale-assignment");
+        var generation = (string)service.Store.FindSpawnAssignment("stale-assignment", parent.Id)!["generation"]!;
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await release.Task; } };
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "stale-head") waiting.TrySetResult(); };
+        service.BeforeSteerDispatchForTests = () => waiting.Task.WaitAsync(Wait);
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await Send(client, parent, child.Id, "continuation", "stale-head");
+            await waiting.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("stale-head")?["delivered"] == true, "continuation steered").WaitAsync(Wait);
+            service.Store.TransitionSpawnAssignment(child.Id, "stale-assignment", parent.Id, 1, "finish", "completed", "done", generation: generation);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => !service.MailboxRunningForTests(child.Id), "stale pump exited").WaitAsync(Wait);
+            var assignment = service.Store.FindSpawnAssignment("stale-assignment", child.Id)!;
+            Assert.AreEqual("completed", (string?)assignment["status"]);
+            Assert.AreEqual(generation, (string?)assignment["generation"]);
+            Assert.AreEqual(0, child.Prompts.Count(p => p.Contains("continuation")));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteerDoesNotTakeEarlierForcedQueueReopening()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child);
+        service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = false; });
+        service.Store.CommitSpawnAssignment(child.Id, "reopen-task");
+        var generation = (string)service.Store.FindSpawnAssignment("reopen-task", parent.Id)!["generation"]!;
+        service.Store.TransitionSpawnAssignment(child.Id, "reopen-task", parent.Id, 1, "finish", "completed", "done", generation: generation);
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            var first = await Send(client, parent, child.Id, "reopen work", "forced-reopen", delivery: "steer");
+            Assert.AreEqual("queue", (string?)first?["delivery"]);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("forced-reopen")?["forcedQueue"]);
+            var second = await Send(client, parent, child.Id, "later correction", "after-reopen", delivery: "steer");
+            Assert.AreEqual("steer", (string?)second?["delivery"]);
+            await Task.Delay(200);
+            Assert.IsTrue(child.Steers.IsEmpty);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => child.Prompts.Any(p => p.Contains("reopen work")) &&
+                child.Prompts.Any(p => p.Contains("later correction")), "ordered queued turns").WaitAsync(Wait);
+            var turns = child.Prompts.ToArray();
+            Assert.IsTrue(Array.FindIndex(turns, p => p.Contains("reopen work")) < Array.FindIndex(turns, p => p.Contains("later correction")));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RestartedSteerBatchIsFailedOnceWithOneNotice()
+    {
+        var dir = TestDirs.New(); var sender = new Peer("alpha"); var target = new Peer("beta");
+        var service = Create(dir, sender, target);
+        var client = await TestClient.ConnectAsync(service);
+        await New(client, sender, target);
+        service.Store.Update(sender.Id, "alpha", r => r.Draft = false, durable: true);
+        service.Store.Update(target.Id, "beta", r => r.Draft = false, durable: true);
+        service.ReplyMailbox.Accept("batch-one", sender.Id, target.Id, "first", delivery: "queue");
+        service.ReplyMailbox.Accept("batch-two", sender.Id, target.Id, "second", delivery: "steer");
+        var batch = service.ReplyMailbox.SteerCandidates(target.Id);
+        Assert.IsTrue(service.ReplyMailbox.ClaimSteerBatch(batch));
+        Assert.AreEqual("batch-two", (string?)service.ReplyMailbox.Find("batch-one")?["steerBatch"]);
+        await client.DisposeAsync(); await service.DisposeAsync();
+        await using var next = Create(dir, sender, target);
+        await LinkHarness.Until(() => (bool?)next.ReplyMailbox.Find("batch-one")?["delivered"] == true &&
+            (bool?)next.ReplyMailbox.Find("batch-two")?["delivered"] == true, "uncertain batch settled").WaitAsync(Wait);
+        var rows = next.ReplyMailbox.Read(sender.Id, 0, 100);
+        var notices = rows.Where(row => (string?)row["sender"] == "service" && ((string?)row["text"])?.Contains("processing is uncertain") == true).ToArray();
+        Assert.AreEqual(1, notices.Length);
+        Assert.IsTrue(target.Prompts.IsEmpty, "uncertain batch is never replayed");
+    }
+
+    [TestMethod]
+    [DataRow("injected")]
+    [DataRow("promptRequired")]
+    [DataRow("refused")]
+    [DataRow("uncertain")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_RunningTurn_HandlesOutcomeWithoutDuplicate(string outcome)
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        target.Steer = _ => outcome switch
+        {
+            "refused" => throw AcpSteering.Refused("turnNotSteerable", "not now"),
+            "uncertain" => throw new JsonRpcException(JsonRpcException.InternalError, "lost response"),
+            _ => Task.FromResult<JsonNode?>(AcpSteering.Result(outcome)),
+        };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { started.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await started.Task.WaitAsync(Wait);
+            var receipt = await Send(client, sender, target.Id, "correction", "steer-id", delivery: "steer");
+            Assert.AreEqual("steer", (string?)receipt?["delivery"]);
+            await LinkHarness.Until(() => !target.Steers.IsEmpty, "steer reached adapter").WaitAsync(Wait);
+            if (outcome is "injected" or "uncertain")
+            {
+                await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("steer-id")?["delivered"] == true, "steer settled").WaitAsync(Wait);
+                Assert.IsFalse(running.IsCompleted);
+            }
+            else
+                await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("steer-id")?["started"] != true, "steer returned to queue").WaitAsync(Wait);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            if (outcome is "promptRequired" or "refused")
+                await LinkHarness.Until(() => target.Prompts.Any(t => t.Contains("correction")), "queued fallback").WaitAsync(Wait);
+            await service.BackgroundTurnsIdleAsync();
+            Assert.AreEqual(outcome is "promptRequired" or "refused" ? 1 : 0, target.Prompts.Count(t => t.Contains("correction")));
+            var rows = service.Feed(target.Id).Journal.ReadAll().OfType<JsonObject>().Where(u => (string?)u["_meta"]?[GorynychProtocol.MetaMailboxMessage] == "steer-id").ToList();
+            if (outcome == "injected") { Assert.AreEqual(1, rows.Count); Assert.AreEqual(true, (bool?)rows[0]["_meta"]?[GorynychProtocol.MetaSteered]); }
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_BatchesEarlierSameSenderWithoutTakingOtherSender()
+    {
+        var sender = new Peer("alpha"); var other = new Peer("gamma"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, other, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, other, target);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { started.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await started.Task.WaitAsync(Wait);
+            await Send(client, sender, target.Id, "first", "batch-first", delivery: "queue");
+            await Send(client, other, target.Id, "foreign", "batch-other", delivery: "queue");
+            await Send(client, sender, target.Id, "second", "batch-second", delivery: "steer");
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("batch-second")?["delivered"] == true, "batch delivered").WaitAsync(Wait);
+            var inserted = target.Steers.Single();
+            Assert.IsTrue(inserted.IndexOf("first", StringComparison.Ordinal) < inserted.IndexOf("second", StringComparison.Ordinal));
+            Assert.IsFalse(inserted.Contains("foreign", StringComparison.Ordinal));
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("batch-first")?["delivered"]);
+            Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("batch-other")?["delivered"]);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(t => t.Contains("foreign")), "foreign queued message").WaitAsync(Wait);
+            Assert.IsFalse(target.Prompts.Any(t => t.Contains("first") || t.Contains("second")));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_IdleStartsOrdinaryTurnAndDefaultsFollowRelationship()
+    {
+        var parent = new Peer("alpha"); var child = new Peer("beta") { SupportsSteer = true }; var peer = new Peer("gamma");
+        await using var service = Create(TestDirs.New(), parent, child, peer);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child, peer);
+        service.Store.Update(child.Id, "beta", r => r.ParentSessionId = parent.Id);
+        var childReceipt = await Send(client, parent, child.Id, "child work", "child-default");
+        var peerReceipt = await Send(client, parent, peer.Id, "peer work", "peer-default");
+        Assert.AreEqual("steer", (string?)childReceipt?["delivery"]);
+        Assert.AreEqual("queue", (string?)peerReceipt?["delivery"]);
+        await LinkHarness.Until(() => child.Prompts.Any(t => t.Contains("child work")), "idle child prompt").WaitAsync(Wait);
+        var reply = await Send(client, child, "child-default", "reply", "reply-default", reply: true);
+        Assert.AreEqual("steer", (string?)reply?["delivery"]);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_UnsupportedAdapterLeavesMessageQueued()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { started.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await started.Task.WaitAsync(Wait);
+            await Send(client, sender, target.Id, "later", "unsupported-steer", delivery: "steer");
+            await Task.Delay(150);
+            Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("unsupported-steer")?["started"]);
+            Assert.IsTrue(target.Steers.IsEmpty);
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(t => t.Contains("later")), "unsupported steer queued").WaitAsync(Wait);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_DoesNotTakeEarlierAutomaticPeerResult()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { entered.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await entered.Task.WaitAsync(Wait);
+            var source = service.ReplyMailbox.Accept("result-source", target.Id, sender.Id, "question");
+            var route = new PeerTurnIdentity("result-source", (long)source["sequence"]!, target.Id, sender.Id, "peer-prompt");
+            Assert.IsTrue(service.ReplyMailbox.TryMarkStarted("result-source", sender.Id, route.Sequence, route));
+            service.ReplyMailbox.MarkDelivered("result-source", sender.Id);
+            var result = service.ReplyMailbox.SettlePeerTurn(route, "ended", "automatic result", producerEvidenceComplete: true);
+            Assert.AreEqual("automatic_reply_accepted", (string?)result["state"]);
+            await Send(client, sender, target.Id, "later correction", "after-result", delivery: "steer");
+            await Task.Delay(150);
+            Assert.IsTrue(target.Steers.IsEmpty, "an automatic result remains queued and cannot be batched into a steer");
+            release.TrySetResult(); await running.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(t => t.Contains("automatic result")) &&
+                target.Prompts.Any(t => t.Contains("later correction")), "queued result and correction").WaitAsync(Wait);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_FullAccessConsentPrecedesInsertion()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        service.Feed(target.Id).CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "full",
+            ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } }) } });
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var permission = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Approve = _ => { asked.TrySetResult(); return permission.Task; };
+        target.Prompt = async (_, _, text) => { if (text == "busy") { started.TrySetResult(); await release.Task; } };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await started.Task.WaitAsync(Wait);
+            var sending = Send(client, sender, target.Id, "approved correction", "approved-steer", delivery: "steer");
+            await asked.Task.WaitAsync(Wait);
+            Assert.IsTrue(target.Steers.IsEmpty);
+            permission.TrySetResult(new SelectedPermissionOutcome { OptionId = "ask" });
+            await sending.WaitAsync(Wait);
+            await LinkHarness.Until(() => !target.Steers.IsEmpty, "approved steer").WaitAsync(Wait);
+        }
+        finally { permission.TrySetResult(new RequestPermissionOutcomeCancelled()); release.TrySetResult(); await running.WaitAsync(Wait); }
+    }
 
     [TestMethod]
     public async Task ReopeningOpenDelegationDoesNotWakeParentOrDeliverPendingMessage()

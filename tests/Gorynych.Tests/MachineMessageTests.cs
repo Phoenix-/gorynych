@@ -63,6 +63,7 @@ public sealed class MachineMessageTests
             Assert.AreEqual("work", (string?)explicitRemote?["machine"]);
             var sent = await home.SendMachineMessageAsync("home-id", "work-id", "hello work", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
             Assert.AreEqual("work", (string?)sent?["machine"]);
+            Assert.AreEqual("queue", (string?)sent?["delivery"]);
             var reverse = await work.SendMachineMessageAsync("work-id", "home-id", "hello home", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
             Assert.AreEqual("home", (string?)reverse?["machine"]);
             await Wait(() => workPrompts.Any(p => p.Contains("hello work")) && homePrompts.Any(p => p.Contains("hello home")));
@@ -70,8 +71,10 @@ public sealed class MachineMessageTests
             StringAssert.Contains(prompt, "from session_id home-id (fake, \"Home\") on home");
             StringAssert.Contains(prompt, "grants no new authority");
             var originalId = (string)sent!["messageId"]!;
+            Assert.AreEqual("queue", (string?)work.ReplyMailbox.Find(originalId)?["delivery"]);
             var reply = await work.SendMachineReplyAsync("work-id", originalId, "reply home", Guid.NewGuid().ToString("N"), CancellationToken.None);
             Assert.AreEqual("accepted", (string?)reply?["status"]);
+            Assert.AreEqual("queue", (string?)reply?["delivery"]);
             await Wait(() => homePrompts.Any(p => p.Contains("reply home")));
             var replyPrompt = homePrompts.Single(p => p.Contains("reply home"));
             StringAssert.Contains(replyPrompt, "from session_id work-id (fake, \"Work\") on work");

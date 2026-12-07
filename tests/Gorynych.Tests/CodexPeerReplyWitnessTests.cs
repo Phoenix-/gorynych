@@ -150,4 +150,18 @@ public sealed class CodexPeerReplyWitnessTests
         Assert.IsNull(t.CompletePeerReplyEvidence("native", Call()), "cancelled turn fails closed");
         t.End(done);
     }
+
+    [TestMethod]
+    [DataRow("steer", true)]
+    [DataRow("queue", true)]
+    [DataRow("other", false)]
+    public void DeliveryReceiptPreservesExactReplyWitness(string delivery, bool valid)
+    {
+        var thread = Thread(); var done = thread.Begin(1, "prompt")!; thread.Named("native");
+        var call = Call(); call.Result!.Content[0]!["text"] = new JsonObject
+        { ["messageId"] = Accepted, ["status"] = "accepted", ["delivery"] = delivery }.ToJsonString();
+        thread.BeginPeerReplyEvidence("native", call);
+        Assert.AreEqual(valid, thread.CompletePeerReplyEvidence("native", call) is not null);
+        thread.End(done);
+    }
 }

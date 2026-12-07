@@ -51,7 +51,8 @@ say that the child is awaiting replies. An acknowledgement need not be acknowled
 
 ## Steer or queue
 
-**Status:** specified on 7 December 2026, not built.
+**Status:** steer/queue delivery, batching, consent and fallback are built. The turn report's
+inserted-message list and unread detection remain planned.
 
 Why: a coordinator's correction used to wait for the end of the child's running turn. The
 child kept working on its old instructions, and its next report was about the wrong thing.

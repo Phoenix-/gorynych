@@ -342,6 +342,7 @@ public sealed class AdapterHost
                     };
                     if (request.PromptId is { } promptId) report["promptId"] = promptId;
                     if (request.SteerOrigin is { } origin) report["origin"] = origin;
+                    if (request.SteerMailboxMeta is { } mailboxMeta) report["mailboxMeta"] = mailboxMeta.DeepClone();
                     ended = Number(Notification(GorynychProtocol.MethodSteerAccepted, report));
                 }
             }
@@ -1673,6 +1674,7 @@ public sealed class AdapterHost
                 From = Text(@params?["_meta"]?[GorynychProtocol.MetaFromSessionId]),
                 MessageId = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaMessageId]) : null,
                 SteerOrigin = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaSteerOrigin]) : null,
+                SteerMailboxMeta = method == GorynychProtocol.MethodSteering ? @params?["_meta"]?["gorynych/steerMailboxMeta"]?.DeepClone() as JsonObject : null,
                 Prompt = method == GorynychProtocol.MethodSteering ? @params?["prompt"]?.DeepClone() as JsonArray : null,
                 };
                 // Transfer to forwarded while holding the same lock used by admission.
@@ -2294,6 +2296,9 @@ public sealed class AdapterHost
 
         /// <summary>For a steer: the conductor's internal sender token, kept with the acceptance.</summary>
         public string? SteerOrigin { get; init; }
+
+        /// <summary>Trusted mailbox provenance for replaying an accepted steer.</summary>
+        public JsonObject? SteerMailboxMeta { get; init; }
 
         /// <summary>For a steer: its content, kept so the next conductor journals what was accepted.</summary>
         public JsonArray? Prompt { get; init; }

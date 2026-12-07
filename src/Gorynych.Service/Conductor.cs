@@ -3371,13 +3371,15 @@ public sealed partial class Conductor : IAsyncDisposable
     internal sealed record ClientInsertOrigin(ClientConnection Client, long Sequence) : InsertOrigin;
     internal sealed record MailboxInsertOrigin(string MessageReference) : InsertOrigin;
     internal enum InsertIdleBehavior { PromptRequired, StartTurn }
-    internal enum InsertOutcome { Injected, StartedNewTurn, PromptRequired, Refused, Uncertain }
+    internal enum InsertOutcome { Injected, StartedNewTurn, PromptRequired, Refused, Uncertain, RouteChanged }
     internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
         InsertOrigin Origin, InsertIdleBehavior IdleBehavior, string? PromptId = null,
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
         JsonObject? ForwardedParams = null);
     internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
         string? PromptId = null, string? Reason = null, JsonRpcException? Error = null);
+
+    const string SteerMailboxMeta = "gorynych/steerMailboxMeta";
 
     internal async Task<JsonNode?> SteeringAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
     {
@@ -3405,6 +3407,21 @@ public sealed partial class Conductor : IAsyncDisposable
         if (Draining) throw Restarting();
         ValidatePromptMediaSize(request.Blocks);
         using var use = await UseAsync(request.SessionId, ct);
+        return await InsertMessageCoreAsync(request, use, null, ct);
+    }
+
+    // The mailbox already owns this session use and its mode gate. Never open or retake a
+    // session here: OpenAsync needs that same gate. A changed route is a definite non-handoff.
+    async Task<InsertResult> InsertMessageOnRouteAsync(InsertRequest request, SessionUse use, JsonRpcConnection rpc, CancellationToken ct)
+    {
+        if (request.IdleBehavior != InsertIdleBehavior.PromptRequired)
+            throw new InvalidOperationException("A pinned insertion cannot start a fallback turn.");
+        ValidatePromptMediaSize(request.Blocks);
+        return await InsertMessageCoreAsync(request, use, rpc, ct);
+    }
+
+    async Task<InsertResult> InsertMessageCoreAsync(InsertRequest request, SessionUse use, JsonRpcConnection? pinnedRpc, CancellationToken ct)
+    {
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
         var feed = use.Feed;
@@ -3412,7 +3429,9 @@ public sealed partial class Conductor : IAsyncDisposable
             return new(InsertOutcome.Refused, request.MessageId, Reason: "notSupported", Error: AcpSteering.Refused("notSupported", "This session's agent does not support steering."));
         if (feed.OpenedReadOnly)
             return new(InsertOutcome.Refused, request.MessageId, Reason: "turnNotSteerable", Error: AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer."));
-        var (rpc, _) = await EnsureLiveAsync(use.Record, ct);
+        var rpc = pinnedRpc ?? (await EnsureLiveAsync(use.Record, ct)).Rpc;
+        if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
+            return new(InsertOutcome.RouteChanged, request.MessageId);
         var capabilities = host.PromptCapabilitiesFor(rpc);
         var forwarded = request.ForwardedParams?.DeepClone().AsObject() ?? new JsonObject
         {
@@ -3420,6 +3439,16 @@ public sealed partial class Conductor : IAsyncDisposable
             ["prompt"] = new JsonArray(request.Blocks.Select(b => AcpJson.ToNode<ContentBlock>(b)).ToArray()),
         };
         var meta = forwarded["_meta"] as JsonObject ?? request.Meta?.DeepClone().AsObject() ?? [];
+        // Only conductor-created mailbox insertions may supply journal provenance.
+        meta.Remove(SteerMailboxMeta);
+        if (request.Origin is MailboxInsertOrigin && request.Meta is { } mailboxMeta)
+        {
+            var provenance = new JsonObject();
+            foreach (var name in new[] { GorynychProtocol.MetaMailboxMessage, GorynychProtocol.MetaOrigin,
+                GorynychProtocol.MetaSender, GorynychProtocol.MetaFromSessionId })
+                if (mailboxMeta[name] is { } value) provenance[name] = value.DeepClone();
+            meta[SteerMailboxMeta] = provenance;
+        }
         if (request.PromptId is not null) meta[GorynychProtocol.MetaPromptId] = request.PromptId;
         forwarded["_meta"] = meta;
         var steering = AcpSteering.Parse(forwarded, image: capabilities?.Image == true,
@@ -3441,6 +3470,8 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             ct.ThrowIfCancellationRequested();
+            if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
+                return new(InsertOutcome.RouteChanged, messageId);
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
@@ -3542,7 +3573,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var blocks = new List<JsonObject>(steering.Prompt.Count);
         foreach (var block in steering.Prompt)
         {
-            var meta = new JsonObject();
+            var meta = steering.Meta?[SteerMailboxMeta]?.DeepClone() as JsonObject ?? new JsonObject();
             if (steering.PromptId is not null) meta[GorynychProtocol.MetaPromptId] = steering.PromptId;
             blocks.Add(AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
             {
@@ -3569,6 +3600,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             var meta = new JsonObject();
+            if (record["mailboxMeta"] is JsonObject mailboxMeta) meta[SteerMailboxMeta] = mailboxMeta.DeepClone();
             if (record["promptId"] is JsonValue promptId && promptId.TryGetValue<string>(out var clientPromptId) && clientPromptId.Length > 0)
                 meta[GorynychProtocol.MetaPromptId] = clientPromptId;
             if (record["origin"] is JsonValue originValue && originValue.TryGetValue<string>(out var token) && token.Length > 0)

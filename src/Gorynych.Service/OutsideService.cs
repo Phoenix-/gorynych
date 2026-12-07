@@ -158,7 +158,8 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
             var id = meta is null ? null : Text(meta, GorynychProtocol.MetaMessageRequestId);
             if (id is null || !Guid.TryParseExact(id, "N", out _))
                 throw new ToolInputException("A valid message request ID is required from the Gorynych shim.");
-            result = await conductor.AcceptMailboxAsync(sender, target, text, id, reply, ct);
+            result = await conductor.AcceptMailboxAsync(sender, target, text, id, reply, ct,
+                requestedDelivery: Conductor.MailboxDelivery(args["delivery"]));
         }
         return result?.ToJsonString(Gorynych.Acp.AcpJson.TextOptions) ?? throw new JsonRpcException(JsonRpcException.InternalError, "Mailbox returned no result");
     }

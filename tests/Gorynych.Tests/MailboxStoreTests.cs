@@ -6,6 +6,31 @@ namespace Gorynych.Tests;
 public class MailboxStoreTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SteerBatchSettlesAtomicallyWithAtMostOneFailureNotice(bool uncertain)
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var store = new MailboxStore(path);
+        store.Accept("one", "alice", "bob", "first", delivery: "queue");
+        store.Accept("two", "alice", "bob", "second", delivery: "steer");
+        var batch = store.SteerCandidates("bob");
+        Assert.IsTrue(store.ClaimSteerBatch(batch));
+        Assert.IsFalse(store.TryMarkStarted("one", "bob", (long)batch[0]["sequence"]!, onlyUnstarted: true));
+        var writes = 0;
+        var write = store.WriteFile;
+        store.WriteFile = (name, contents) => { writes++; write(name, contents); };
+        if (uncertain) store.FailSteerBatch(batch, "bob", "unknown handoff", "alice");
+        else store.MarkSteerBatchDelivered(batch, "bob");
+        Assert.AreEqual(1, writes);
+        var recovered = new MailboxStore(path);
+        Assert.AreEqual(0, recovered.Read("bob", 0, 10, pendingOnly: true).Count);
+        var notices = recovered.Read("alice", 0, 10);
+        Assert.AreEqual(uncertain ? 1 : 0, notices.Count);
+        if (uncertain) StringAssert.Contains((string?)notices[0]["text"], "unknown handoff");
+    }
+
+    [TestMethod]
     public void DelegationRetrySurvivesRestartAndCannotCollideWithOrdinaryMessages()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
