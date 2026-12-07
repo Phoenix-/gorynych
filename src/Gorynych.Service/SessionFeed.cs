@@ -390,19 +390,22 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// The acceptance record's place in the host stream goes on the first
     /// block, so the journal itself remembers the cursor.
     /// </summary>
-    public async Task<string?> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
-        ClientConnection? except, Action remember)
+    internal sealed record SteeredTurn(string PromptId);
+    internal sealed record JournaledSteer(string? Position, SteeredTurn? Turn);
+
+    public async Task<JournaledSteer> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
+        ClientConnection? except, Action remember, Action<SteeredTurn?, string>? onJournaled = null)
     {
         await steerGate.WaitAsync();
         try
         {
-            if (Retired) return null;
+            if (Retired) return new(null, null);
             var ids = SteeredIds();
             bool already;
             lock (clientsGate) already = ids.Contains(messageId);
-            if (already) return Journal.ReadAll().OfType<JsonObject>()
+            if (already) return new(Journal.ReadAll().OfType<JsonObject>()
                     .Where(row => (string?)row["messageId"] == messageId && (bool?)row["_meta"]?[GorynychProtocol.MetaSteered] == true)
-                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault();
+                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault(), null);
             for (var i = 0; i < blocks.Count; i++)
             {
                 var meta = blocks[i]["_meta"] as JsonObject ?? [];
@@ -413,7 +416,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             await gate.WaitAsync();
             try
             {
-                if (Retired) return null;
+                if (Retired) return new(null, null);
                 foreach (var block in blocks)
                 {
                     StampMessageId(block);
@@ -421,17 +424,21 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 }
                 Journal.AppendMany(blocks);
                 lock (clientsGate) ids.Add(messageId);
+                var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
+                var prompts = HandedPromptIds();
+                var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0]) : null;
+                if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
                 foreach (var client in Clients())
                     if (!ReferenceEquals(client, except))
                         foreach (var block in blocks)
                             if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(block.DeepClone()))) break;
+                return new(position, turn);
             }
             finally
             {
                 gate.Release();
             }
-            return (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
         }
         finally
         {

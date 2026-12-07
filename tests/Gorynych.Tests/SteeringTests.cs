@@ -46,6 +46,60 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    [DataRow("claude")]
+    [DataRow("codex")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_FastTurnEndWaitsForReportAdmission(string name)
+    {
+        var ids = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var continueCallback = new ManualResetEventSlim();
+        var adapter = new ScriptedAdapter(name, async (_, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return Init();
+                case AcpMethods.Agent.SessionNew: return NewSession("fast-" + Interlocked.Increment(ref ids));
+                case AcpMethods.Agent.SessionPrompt:
+                    started.TrySetResult(); await release.Task.WaitAsync(ct);
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var conductor = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = conductor;
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var parent = await NewAsync(client, name); var child = await NewAsync(client, name);
+        conductor.Store.Update(child, name, r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        conductor.Store.Update(parent, name, r => r.Archived = true);
+        conductor.BeforeSteerJournalCallbackForTests = () =>
+        {
+            release.TrySetResult(); inCallback.TrySetResult();
+            if (!continueCallback.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("callback was not released");
+        };
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child, Prompt = [new TextContent { Text = "work" }],
+                Meta = new JsonObject { [GorynychProtocol.MetaPromptId] = "fast-turn" } });
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await conductor.AcceptMailboxAsync(parent, child, "correction", "fast-mail", false, CancellationToken.None, requestedDelivery: "steer");
+            await inCallback.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            continueCallback.Set();
+            await prompt.WaitAsync(TimeSpan.FromSeconds(10));
+            var report = conductor.ReportStorage.List(child).Items.Single();
+            var page = conductor.ReportStorage.Read(report.ReportId, parent);
+            Assert.AreEqual("fast-mail", page.SteeredMessages!.Single().MessageId);
+            Assert.AreEqual(parent, page.SteeredMessages!.Single().Sender);
+            Assert.AreEqual("fast-turn", (string?)conductor.ReplyMailbox.Find("fast-mail")?["readCheck"]?["promptId"]);
+        }
+        finally { continueCallback.Set(); release.TrySetResult(); }
+    }
+
+    [TestMethod]
     [DataRow("claude", true)]
     [DataRow("claude", false)]
     [DataRow("codex", true)]
@@ -80,7 +134,16 @@ public sealed class SteeringTests
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.AreEqual(AcpSteering.Injected, Outcome(await Steer(client, sid, "correction")));
+            SessionFeed.SteeredTurn? seenTurn = null; string? seenPosition = null; var calls = 0;
+            var inserted = await conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
+                [new TextContent { Text = "correction" }], "steer-callback", new Conductor.MailboxInsertOrigin("mail"),
+                Conductor.InsertIdleBehavior.PromptRequired, OnJournaled: (turn, position) =>
+                { seenTurn = turn; seenPosition = position; calls++; }), CancellationToken.None);
+            Assert.AreEqual(Conductor.InsertOutcome.Injected, inserted.Outcome);
+            Assert.AreEqual(1, calls);
+            Assert.AreEqual("ordered-turn", seenTurn?.PromptId);
+            Assert.AreEqual(seenPosition, inserted.JournalPosition);
+            Assert.AreEqual(seenTurn, inserted.Turn);
             release.TrySetResult(); await prompt.WaitAsync(TimeSpan.FromSeconds(10));
             var feed = conductor.Feed(sid);
             await LinkHarness.Until(() => feed.HasEndMark("ordered-turn"), "turn end");

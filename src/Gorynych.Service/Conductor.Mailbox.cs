@@ -15,6 +15,7 @@ public sealed partial class Conductor
     internal Func<Task>? BeforeSteerDispatchForTests { get; set; }
     internal Func<Task>? AfterSteerAuthorityForTests { get; set; }
     internal Func<Task>? AfterSteerClaimForTests { get; set; }
+    internal Action? BeforeSteerJournalCallbackForTests { get; set; }
     internal Action<string>? BeforeMailboxTurnGateForTests { get; set; }
     internal Func<Task>? AfterMailboxResponseForTests { get; set; }
     internal Func<Task>? BeforeCoordinatorModeWaitForTests { get; set; }
@@ -329,20 +330,36 @@ public sealed partial class Conductor
                     var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "peer", [GorynychProtocol.MetaSender] = sender.StartsWith("outside:", StringComparison.Ordinal) ? "outside_agent" : sender,
                         [GorynychProtocol.MetaMailboxMessage] = id };
                     if (!sender.StartsWith("outside:", StringComparison.Ordinal)) meta[GorynychProtocol.MetaFromSessionId] = sender;
+                    var route = HostOf(use.Record).RouteOf(recipient);
+                    var p7Host = use.Record.Agent is "claude" or "codex" && route?.Rpc == rpc ? route.HostId : null;
+                    var recorded = false;
+                    void OnJournaled(SessionFeed.SteeredTurn? turn, string position)
+                    {
+                        if (p7Host is null || turn is null) return;
+                        BeforeSteerJournalCallbackForTests?.Invoke();
+                        var report = reports.FindByPrompt(recipient, turn.PromptId)
+                            .SingleOrDefault(r => r.Identity.HostId == p7Host && r.Status == "reserved");
+                        if (report is not null)
+                            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, (string)e["sender"]!)).ToArray());
+                        mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position));
+                        recorded = true;
+                    }
                     InsertResult result;
                     try
                     {
                         result = await InsertMessageOnRouteAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
-                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta), use, rpc, cleanupStop.Token);
+                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta, OnJournaled: OnJournaled), use, rpc, cleanupStop.Token);
                     }
                     catch (Exception e)
                     {
+                        if (recorded) { completed = true; return; }
                         var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
                         mailbox.FailSteerBatch(batch, recipient, e.Message, notify);
                         if (notify is not null) QueueMailbox(notify);
                         return;
                     }
-                    if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
+                    if (recorded) completed = true;
+                    else if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
                     {
                         mailbox.MarkSteerBatchDelivered(batch, recipient);
                         completed = true;
