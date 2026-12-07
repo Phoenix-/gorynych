@@ -261,6 +261,15 @@ public sealed partial class SessionJournal
         lock (gate) return ProjectV1(ReadRaw());
     }
 
+    internal JsonObject[] ReadModel()
+    {
+        lock (gate)
+        {
+            var reader = new JournalUpdateFormat.ModelReader();
+            return ReadRaw().OfType<JsonObject>().Select(reader.Read).ToArray();
+        }
+    }
+
     List<JsonNode> ReadRaw()
     {
         if (ReadSnapshot() is { } snapshot) return snapshot;

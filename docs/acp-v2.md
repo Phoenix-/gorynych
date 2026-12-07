@@ -148,8 +148,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Stage 2a.1 adds the [update converters](#update-converters) and replay fixtures.
      Stage 2a.2 uses v2 updates in memory and keeps the v1 writer for rollback.
      Stage 2a.3 moves live delivery to the shared model.
-   - 2b: the turn as `state_update`, insertion acknowledgement, held prompts, idempotency keys,
-     background work, in the model; mapped to today's v1 extensions on the way out.
+   - 2b: foreground turns, insertion acknowledgement, held prompts, idempotency keys and
+     background work in the model, projected to the current v1 face.
+     **2b.1 implemented:** the journal model represents recorded turn boundaries as
+     `state_update` with `running` and `idle` (including the stop reason when known).
+     `AgentStepAfter` uses that state and still requires a completed P7 boundary.
+     Insertion and background work remain for later stages.
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
    (decision 5) and maps their stream into the model of step 2: insertion acknowledgements,
    `state_update` as the turn's end. Its `background` snapshot replaces the v1 AIR async-task
@@ -250,6 +254,15 @@ HistoryCatchUp compares the projected v1 view with the agent's native v1 replay.
 This keeps its anchors, message-ID alignment and media-placeholder comparisons in
 one representation. Live clients continue to receive the original v1 update with
 its assigned position. Steered message rows retain their existing fields.
+
+A marker-only v1 turn event becomes `state_update` in the model. The v1 projector
+restores the original `session_info_update` and `gorynych/agentTurn` from its state.
+A non-steered user chunk with a prompt ID supplies a companion `running` snapshot
+at the same position. The chunk remains intact and replay keeps its positions.
+For an idle turn the stop reason is carried by the state, including `error` when
+the legacy end marker contains an RPC error. Historical v1 and stage 2a v2 rows
+derive the same boundaries on read. Turn-state conversion leaves the default v1
+writer and the insertion callback order in place.
 
 ## Open questions
 

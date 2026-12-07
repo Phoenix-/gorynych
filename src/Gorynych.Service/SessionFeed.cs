@@ -337,7 +337,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     {
         if (!turn.HasP7 || Journal.Trimmed || string.IsNullOrEmpty(turn.PromptId) || string.IsNullOrEmpty(turn.HostId) ||
             !SessionJournal.TryParsePosition(position, out var insertedAt) || insertedAt <= 0) return null;
-        var rows = Journal.ReadAll().OfType<JsonObject>().ToArray();
+        var rows = Journal.ReadModel();
         if (Journal.Trimmed) return null;
         var inserted = Array.FindIndex(rows, row => SessionJournal.PositionOf(row) == insertedAt);
         if (inserted < 0 || rows[inserted]["_meta"] is not JsonObject insertedMeta ||
@@ -345,13 +345,13 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             !HostPosition(rows[inserted], turn.HostId, out var insertSequence)) return null;
         var start = -1;
         for (var i = 0; i < inserted; i++)
-            if ((JournalText(rows[i]["sessionUpdate"]) == "user_message_chunk" ||
-                 JournalText(rows[i]["sessionUpdate"]) == "session_info_update" && rows[i]["_meta"] is JsonObject marker && JournalText(marker[GorynychProtocol.MetaAgentTurn]) == "started") &&
+            if (JournalUpdateFormat.V1Kind(rows[i]) is ("user_message_chunk" or "session_info_update") &&
+                JournalText(JournalUpdateFormat.TurnState(rows[i])?["state"]) == "running" &&
                 rows[i]["_meta"] is JsonObject startMeta && JournalText(startMeta[GorynychProtocol.MetaPromptId]) == turn.PromptId &&
                 !(startMeta[GorynychProtocol.MetaSteered] is JsonValue startSteered && startSteered.TryGetValue<bool>(out var isStartSteered) && isStartSteered)) start = i;
         if (start < 0) return null;
         for (var i = start + 1; i < inserted; i++)
-            if (rows[i]["_meta"] is JsonObject previousMeta && JournalText(previousMeta[GorynychProtocol.MetaAgentTurn]) == "ended") return null;
+            if (JournalText(JournalUpdateFormat.TurnState(rows[i])?["state"]) == "idle") return null;
         for (var i = inserted + 1; i < rows.Length; i++)
         {
             var row = rows[i];
@@ -359,14 +359,14 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 JournalText(nextMeta[GorynychProtocol.MetaPromptId]) is { Length: > 0 } nextPrompt && nextPrompt != turn.PromptId &&
                 !(nextMeta[GorynychProtocol.MetaSteered] is JsonValue nextSteered && nextSteered.TryGetValue<bool>(out var isNextSteered) && isNextSteered))
                 return null;
-            if (row["_meta"] is not JsonObject endMeta || JournalText(endMeta[GorynychProtocol.MetaAgentTurn]) != "ended") continue;
-            if (JournalText(endMeta[GorynychProtocol.MetaPromptId]) != turn.PromptId ||
+            if (JournalText(JournalUpdateFormat.TurnState(row)?["state"]) != "idle") continue;
+            if (row["_meta"] is not JsonObject endMeta || JournalText(endMeta[GorynychProtocol.MetaPromptId]) != turn.PromptId ||
                 !HostPosition(row, turn.HostId, out var endSequence) || endSequence <= insertSequence) return null;
             var unknownStep = false;
             for (var j = inserted + 1; j < i; j++)
             {
                 var step = rows[j];
-                if (JournalText(step["sessionUpdate"]) is not ("agent_message_chunk" or "agent_thought_chunk" or "tool_call")) continue;
+                if (JournalUpdateFormat.V1Kind(step) is not ("agent_message_chunk" or "agent_thought_chunk" or "tool_call")) continue;
                 if (!HostPosition(step, turn.HostId, out var stepSequence)) { unknownStep = true; continue; }
                 if (stepSequence > insertSequence && stepSequence < endSequence) return true;
             }
