@@ -179,7 +179,7 @@ internal sealed class UpstreamV2Session
                             break;
                         case "idle":
                             if (turn.Ran || turn.ObservedUser is not null || turn.NativeMessageId is not null)
-                                turn.TerminalState = row;
+                                turn.TerminalState ??= row;
                             CompletePrompt(turn);
                             break;
                     }

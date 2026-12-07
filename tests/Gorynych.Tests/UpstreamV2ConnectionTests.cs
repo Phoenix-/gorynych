@@ -88,6 +88,7 @@ public sealed class UpstreamV2ConnectionTests
                     {
                         await cancelled.Task.WaitAsync(token);
                         await EndAsync();
+                        await Update("""{"sessionUpdate":"state_update","state":"idle","background":null}""");
                     }
                     else
                     {
