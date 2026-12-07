@@ -574,6 +574,15 @@ public sealed class AdapterHost
                 Configuration(created).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is not null && request.SessionId is { } opened:
+                if (airTasks?.Snapshot(opened) is { } airSnapshot)
+                {
+                    if (result["_meta"] is not JsonObject meta) result["_meta"] = meta = new JsonObject();
+                    meta["gorynych/airOpenSnapshot"] = new JsonObject
+                    {
+                        ["sequence"] = $"{options.HostId}/{++seq}",
+                        ["tasks"] = airSnapshot,
+                    };
+                }
                 live.Add(opened);
                 Configuration(opened).Capture(result);
                 break;

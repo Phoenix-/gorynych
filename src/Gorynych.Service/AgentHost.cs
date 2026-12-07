@@ -212,8 +212,12 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
                     var importing = conductor.Feed(sessionId).IsHistoryImport(rpc);
                     if ((RouteOf(sessionId)?.Rpc != rpc && !importing) || !airTasks.AcceptLiveUpdate(sessionId, update, importing))
                         return Task.CompletedTask;
-                    if (airTasks.Apply(sessionId, update) is not { } activity) return Task.CompletedTask;
-                    args["update"] = activity;
+                    return airTasks.Synchronized(() =>
+                    {
+                        if (airTasks.Apply(sessionId, update) is not { } activity) return Task.CompletedTask;
+                        args["update"] = activity;
+                        return conductor.OnAgentNotificationAsync(this, method, p, rpc);
+                    });
                 }
                 else UpstreamAirTasks.StripTaskMarker(update);
             }
@@ -764,6 +768,17 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             link.Sessions.Add(sessionId);
             pinned.Remove(sessionId);
         }
+    }
+
+    internal void ApplyAirSnapshot(string sessionId, JsonRpcConnection rpc, Action<JsonArray> apply)
+    {
+        UpstreamAirTasks? tasks;
+        lock (linksGate) tasks = links.FirstOrDefault(l => l.Rpc == rpc)?.AirTasks;
+        tasks?.Synchronized(() =>
+        {
+            if (tasks.Snapshot(sessionId) is { } snapshot) apply(snapshot);
+            return true;
+        });
     }
 
     internal void EndAirImport(string sessionId, JsonRpcConnection rpc)

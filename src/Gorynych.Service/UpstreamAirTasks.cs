@@ -8,6 +8,7 @@ internal sealed class UpstreamAirTasks(string agent)
 {
     readonly Lock gate = new();
     readonly HashSet<string> replayEnded = new(StringComparer.Ordinal);
+    readonly HashSet<string> verifiedImports = new(StringComparer.Ordinal);
     readonly Dictionary<string, Dictionary<string, string?>> sessions = new(StringComparer.Ordinal);
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
@@ -36,7 +37,11 @@ internal sealed class UpstreamAirTasks(string agent)
 
     internal void EndImport(string sessionId)
     {
-        lock (gate) replayEnded.Remove(sessionId);
+        lock (gate)
+        {
+            if (replayEnded.Remove(sessionId)) verifiedImports.Add(sessionId);
+            else verifiedImports.Remove(sessionId);
+        }
     }
 
     internal void Forget(string sessionId)
@@ -44,6 +49,7 @@ internal sealed class UpstreamAirTasks(string agent)
         lock (gate)
         {
             replayEnded.Remove(sessionId);
+            verifiedImports.Remove(sessionId);
             sessions.Remove(sessionId);
         }
     }
@@ -108,6 +114,30 @@ internal sealed class UpstreamAirTasks(string agent)
                 ["sessionUpdate"] = "session_info_update",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaBackgroundKnown] = references },
             };
+        }
+    }
+
+    internal T Synchronized<T>(Func<T> action)
+    {
+        lock (gate) return action();
+    }
+
+    internal JsonArray? Snapshot(string sessionId)
+    {
+        lock (gate)
+        {
+            if (agent == "claude-acp" && !verifiedImports.Contains(sessionId)) return null;
+            var references = new JsonArray();
+            if (!sessions.TryGetValue(sessionId, out var tasks)) return references;
+            var tools = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (task, toolCall) in tasks)
+            {
+                JsonNode reference = !string.IsNullOrWhiteSpace(toolCall) && tools.Add(toolCall)
+                    ? new JsonObject { ["type"] = "tool_call", ["toolCallId"] = toolCall }
+                    : new JsonObject { ["type"] = "air_task", ["_meta"] = new JsonObject { ["asyncTaskId"] = task } };
+                references.Add(reference);
+            }
+            return references;
         }
     }
 

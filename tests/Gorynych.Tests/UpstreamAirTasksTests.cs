@@ -39,10 +39,9 @@ public sealed class UpstreamAirTasksTests
                     Assert.IsTrue(air?["capabilities"] is JsonArray replayCaps && replayCaps.Any(v => (string?)v == "loadReplayEnd"));
                 return ScriptedAgent.Init(load: true, resume: false, close: true);
             case AcpMethods.Agent.SessionLoad:
-                if (!sendOnLoad) return new JsonObject();
                 if (name == "claude-acp")
                 {
-                    await Send(agent, Spawn("replayed", "shell", "old-call"));
+                    if (sendOnLoad) await Send(agent, Spawn("replayed", "shell", "old-call"));
                     await Send(agent, new JsonObject
                     {
                         ["sessionUpdate"] = "session_info_update",
@@ -52,7 +51,7 @@ public sealed class UpstreamAirTasksTests
                         } },
                     });
                 }
-                await Send(agent, Spawn("live", name == "claude-acp" ? "monitor" : "shell", null));
+                if (sendOnLoad) await Send(agent, Spawn("live", name == "claude-acp" ? "monitor" : "shell", null));
                 return new JsonObject();
             case AcpMethods.Agent.SessionClose:
                 return new JsonObject();
@@ -152,5 +151,27 @@ public sealed class UpstreamAirTasksTests
         {
             await service.DisposeAsync();
         }
+    }
+
+    [TestMethod]
+    [DataRow("claude-acp", false)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", false)]
+    [DataRow("codex-acp", true)]
+    public async Task ReopenAfterProcessExitReconcilesKnownTasks(string name, bool reannounce)
+    {
+        var adapter = Adapter(name, sendOnLoad: reannounce);
+        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        Add(service, name);
+        await using var client = await TestClient.ConnectAsync(service, agent: name);
+        await Load(client);
+        if (!reannounce) await Send(adapter.Current!, Spawn("old", "shell", "old-call"));
+        await LinkHarness.Until(() => service.Feed(Session).HasBackgroundWork, "first process has a task");
+        await adapter.Current!.Rpc.DisposeAsync();
+        await LinkHarness.Until(() => service.Feed(Session).Activity.Snapshot()["backgroundKnown"] is null, "lost connection reports unknown");
+        Assert.IsTrue(service.Feed(Session).HasBackgroundWork, "disconnect must retain the pin");
+        await Load(client);
+        Assert.AreEqual(reannounce ? 1 : 0, Known(service));
+        Assert.AreEqual(reannounce, service.Feed(Session).HasBackgroundWork);
     }
 }

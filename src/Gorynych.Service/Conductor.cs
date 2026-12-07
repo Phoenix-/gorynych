@@ -2972,6 +2972,22 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!host.MarkLiveFromOpen(record.SessionId, rpc))
                 throw new IOException("The session's host route changed while it was opening.");
         }
+        // The host stamps its post-load AIR snapshot in the same order as live task events.
+        // A later event wins if it arrived before this response was processed.
+        if (UpstreamAirTasks.Supports(host.Name))
+        {
+            var meta = (opened as JsonObject)?["_meta"] as JsonObject;
+            if (meta?["gorynych/airOpenSnapshot"] is JsonObject observed)
+            {
+                if (TextOf(observed["sequence"]) is { } sequence && feed.TakeFromHost(sequence))
+                    NativeKnownBackground(feed, observed["tasks"]);
+                meta.Remove("gorynych/airOpenSnapshot");
+            }
+            else if (this.options.Hosts is null && host.RouteOf(record.SessionId)?.Rpc == rpc)
+            {
+                host.ApplyAirSnapshot(record.SessionId, rpc, snapshot => NativeKnownBackground(feed, snapshot));
+            }
+        }
         // What the other app made meanwhile is in the journal and with the clients first; then, taken
         // after it was open for reading only, the options its agent could not say then (Codex reports
         // a thread's settings only once it loads it), and the flag.
