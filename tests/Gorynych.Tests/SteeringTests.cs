@@ -46,6 +46,107 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RestartClearsReadCheckWhenTurnCannotBeFound()
+    {
+        var data = TestDirs.New();
+        var mailbox = new MailboxStore(Path.Combine(data, "mailbox.json"));
+        mailbox.Accept("orphaned", "alice", "missing-session", "text", delivery: "steer");
+        var batch = mailbox.SteerCandidates("missing-session");
+        Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
+        mailbox.MarkSteerBatchDelivered(batch, "missing-session", new("missing-turn", "host", "1"));
+        var adapter = new ScriptedAdapter("a", (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject()));
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "read-check-recovery" }, [adapter]);
+        Assert.AreEqual(0, conductor.ReplyMailbox.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, conductor.ReplyMailbox.Read("missing-session", 0, 10, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RestartFindsUnreadSteerInFinishedJournal()
+    {
+        var data = TestDirs.New(); var recipient = "missing-session";
+        var journal = new SessionJournal(Path.Combine(data, "journal", SessionJournal.FileNameFor(recipient)), 100);
+        var steered = new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["messageId"] = "mailbox-recovered", ["_meta"] = new JsonObject
+        { [GorynychProtocol.MetaSteered] = true, [GorynychProtocol.MetaHostSeq] = "host/2" } };
+        journal.AppendMany([new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "turn" } },
+            steered, new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject
+            { [GorynychProtocol.MetaPromptId] = "turn", [GorynychProtocol.MetaAgentTurn] = "ended", [GorynychProtocol.MetaHostSeq] = "host/3" } }]);
+        var mailbox = new MailboxStore(Path.Combine(data, "mailbox.json"));
+        mailbox.Accept("recovered", "service", recipient, "text", delivery: "steer");
+        var batch = mailbox.SteerCandidates(recipient);
+        Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
+        mailbox.MarkSteerBatchDelivered(batch, recipient, new("turn", "host", SessionJournal.FormatPosition(SessionJournal.PositionOf(steered))));
+        var adapter = new ScriptedAdapter("a", (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject()));
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "read-check-ended" }, [adapter]);
+        var recovered = conductor.ReplyMailbox.Find("recovered")!;
+        Assert.IsNull(recovered["readCheck"]);
+        Assert.AreEqual("recovered", (string?)recovered["unreadBatch"]);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RestartDoesNotReplaySteeredBatchWhoseResponseWasLost()
+    {
+        var data = TestDirs.New();
+        var mailbox = new MailboxStore(Path.Combine(data, "mailbox.json"));
+        mailbox.Accept("one", "outside:alice", "missing-session", "first", delivery: "queue");
+        mailbox.Accept("two", "outside:alice", "missing-session", "second", delivery: "steer");
+        var batch = mailbox.SteerCandidates("missing-session");
+        Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
+        mailbox.MarkSteerBatchDelivered(batch, "missing-session", new("missing-turn", "host", "1", AwaitingResponse: true));
+        var adapter = new ScriptedAdapter("a", (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject()));
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "read-check-uncertain" }, [adapter]);
+        Assert.AreEqual(0, conductor.ReplyMailbox.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, conductor.ReplyMailbox.Read("missing-session", 0, 10, pendingOnly: true).Count);
+        var notices = conductor.ReplyMailbox.Read("outside:alice", 0, 10);
+        Assert.AreEqual(1, notices.Count);
+        StringAssert.Contains((string?)notices[0]["text"], "uncertain");
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_WithoutP7DoesNotRetryOrListMessages()
+    {
+        var ids = 0; var prompts = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ScriptedAdapter("claude-acp", async (_, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return Init();
+                case AcpMethods.Agent.SessionNew: return NewSession("upstream-" + Interlocked.Increment(ref ids));
+                case AcpMethods.Agent.SessionPrompt:
+                    Interlocked.Increment(ref prompts); started.TrySetResult(); await release.Task.WaitAsync(ct);
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var conductor = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = conductor;
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var parent = await NewAsync(client, "claude-acp"); var child = await NewAsync(client, "claude-acp");
+        conductor.Store.Update(child, "claude-acp", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        conductor.Store.Update(parent, "claude-acp", r => r.Archived = true);
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child, Prompt = [new TextContent { Text = "work" }] });
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await conductor.AcceptMailboxAsync(parent, child, "correction", "upstream-mail", false, CancellationToken.None, requestedDelivery: "steer");
+            await LinkHarness.Until(() => (bool?)conductor.ReplyMailbox.Find("upstream-mail")?["delivered"] == true, "upstream insertion").WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsNull(conductor.ReplyMailbox.Find("upstream-mail")?["readCheck"]);
+            release.TrySetResult(); await prompt.WaitAsync(TimeSpan.FromSeconds(10));
+            var report = conductor.ReportStorage.List(child).Items.Single();
+            Assert.IsNull(conductor.ReportStorage.Read(report.ReportId, parent).SteeredMessages);
+            Assert.AreEqual(1, Volatile.Read(ref prompts));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     [DataRow("claude", false)]
     [DataRow("claude", true)]
     [DataRow("codex", false)]
@@ -57,6 +158,7 @@ public sealed class SteeringTests
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var inCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? retryText = null; string? retryMessageId = null;
         using var continueCallback = new ManualResetEventSlim();
         var adapter = new ScriptedAdapter(name, async (agent, request, ct) =>
         {
@@ -66,6 +168,7 @@ public sealed class SteeringTests
                 case AcpMethods.Agent.SessionNew: return NewSession("fast-" + Interlocked.Increment(ref ids));
                 case AcpMethods.Agent.SessionPrompt:
                     var number = Interlocked.Increment(ref prompts);
+                    if (number == 2) { retryText = (string?)request.Params?["prompt"]?[0]?["text"]; retryMessageId = (string?)request.Params?["_meta"]?[GorynychProtocol.MetaMessageId]; }
                     started.TrySetResult(); await release.Task.WaitAsync(ct);
                     if (number == 1 && stepAfter) await agent.Update((string)request.Params!["sessionId"]!, new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "step" } });
                     return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
@@ -99,7 +202,12 @@ public sealed class SteeringTests
             Assert.AreEqual("fast-mail", page.SteeredMessages!.Single().MessageId);
             Assert.AreEqual(parent, page.SteeredMessages!.Single().Sender);
             await LinkHarness.Until(() => conductor.ReplyMailbox.PendingSteerReadChecks().Count == 0, "read check settled").WaitAsync(TimeSpan.FromSeconds(10));
-            if (!stepAfter) await LinkHarness.Until(() => Volatile.Read(ref prompts) >= 2, "unread mail turn").WaitAsync(TimeSpan.FromSeconds(10));
+            if (!stepAfter)
+            {
+                await LinkHarness.Until(() => retryText is not null, "unread mail turn").WaitAsync(TimeSpan.FromSeconds(10));
+                StringAssert.Contains(retryText, "Unread message inserted in the previous turn");
+                Assert.AreEqual("mailbox-fast-mail", retryMessageId);
+            }
             else Assert.AreEqual(1, Volatile.Read(ref prompts));
             Assert.AreEqual(1, conductor.Feed(child).Journal.ReadAll().OfType<JsonObject>().Count(row => (string?)row["messageId"] == "mailbox-fast-mail" && (string?)row["sessionUpdate"] == "user_message_chunk"));
         }

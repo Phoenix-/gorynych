@@ -34,6 +34,14 @@ public sealed partial class Conductor
         foreach (var group in mailbox.PendingSteerReadChecks().GroupBy(e => (Recipient: (string)e["recipient"]!, Batch: (string)e["steerBatch"]!)))
         {
             var check = group.First()["readCheck"]!;
+            if ((bool?)check["awaitingResponse"] == true)
+            {
+                var batch = group.ToArray(); var sender = (string)batch[0]["sender"]!;
+                var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                mailbox.FailSteerBatch(batch, group.Key.Recipient, "Delivery was interrupted after handoff began; processing is uncertain. It was not replayed.", notify);
+                if (notify is not null) QueueMailbox(notify);
+                continue;
+            }
             var prompt = (string)check["promptId"]!;
             var feed = Feed(group.Key.Recipient);
             if (!feed.HasEndMark(prompt) && store.Get(group.Key.Recipient)?.HostPrompts?.Contains(prompt) == true) continue;
@@ -58,7 +66,9 @@ public sealed partial class Conductor
     {
         var batches = mailbox.PendingSteerReadChecks().Where(e => (string?)e["recipient"] == feed.SessionId &&
             (string?)e["readCheck"]?["promptId"] == promptId).GroupBy(e => (string)e["steerBatch"]!);
-        foreach (var batch in batches) SettleSteeredReadCheck(feed, batch.First(), hasEnd: true);
+        foreach (var batch in batches)
+            if ((bool?)batch.First()["readCheck"]?["awaitingResponse"] != true)
+                SettleSteeredReadCheck(feed, batch.First(), hasEnd: true);
     }
 
     void ReevaluateCoordinatorSupervision(bool afterRestart = false)
@@ -367,9 +377,11 @@ public sealed partial class Conductor
                             .SingleOrDefault(r => r.Identity.HostId == p7Host && r.Status == "reserved");
                         if (report is not null)
                             reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, (string)e["sender"]!)).ToArray());
-                        mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position));
+                        mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position, AwaitingResponse: true));
                         recorded = true;
                     }
+                    // The terminal must not settle readCheck until the adapter response is durable.
+                    using var settlement = use.Feed.BeginSteering();
                     InsertResult result;
                     try
                     {
@@ -386,6 +398,7 @@ public sealed partial class Conductor
                     if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
                     {
                         if (!recorded) mailbox.MarkSteerBatchDelivered(batch, recipient);
+                        else mailbox.ConfirmSteerReadCheck(recipient, id);
                         completed = true;
                     }
                     else if (recorded)

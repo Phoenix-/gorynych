@@ -476,9 +476,9 @@ dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md
    with `session/load`: each steered user message appeared exactly once, with the final reply
    retained. This history check exercised ACP replay; a separate GUI reopen was not automated.
 4. **The AHP face — planned**, with its step 2, including pending-slot replacement during delivery.
-5. **Steered mail — in progress** ([messaging.md](messaging.md#steer-or-queue)). The v1
-   `InsertMessageAsync`, mail-tool `delivery`, batching and queue fallbacks are built. Still to do:
-   the report list and unread detection on hosts with P7. `claude-acp` and
+5. **Steered mail — built** ([messaging.md](messaging.md#steer-or-queue)). The v1
+   `InsertMessageAsync`, mail-tool `delivery`, batching, queue fallbacks, report list and unread
+   detection on hosts with P7 are built. `claude-acp` and
    `codex-acp` steer from the start with acceptance on insertion. Their report list and unread
    detection come in ACP v2 step 3.
 

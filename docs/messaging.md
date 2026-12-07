@@ -51,8 +51,8 @@ say that the child is awaiting replies. An acknowledgement need not be acknowled
 
 ## Steer or queue
 
-**Status:** steer/queue delivery, batching, consent and fallback are built. The turn report's
-inserted-message list and unread detection remain planned.
+**Status:** steer/queue delivery, batching, consent, fallback, turn-report lists and unread
+detection are built for the hosts described below.
 
 Why: a coordinator's correction used to wait for the end of the child's running turn. The
 child kept working on its old instructions, and its next report was about the wrong thing.
