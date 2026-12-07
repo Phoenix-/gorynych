@@ -84,7 +84,10 @@ public sealed class SteeringTests
         }));
         string sid;
         await using (var client = await TestClient.ConnectAsync(conductor))
+        {
             sid = await NewAsync(client);
+            conductor.Store.Update(sid, "a", record => record.Draft = false, durable: true);
+        }
         await LinkHarness.Until(() => conductor.Feed(sid).Clients().Length == 0, "client disconnected");
         Assert.AreEqual(0, conductor.Feed(sid).Clients().Length);
         var result = await conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
