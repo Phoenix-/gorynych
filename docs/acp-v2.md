@@ -177,6 +177,14 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    - 3a: negotiate v2 with `claude-acp` behind a service flag and ingest its stream into the
      model; v1 clients see the same as before. Held prompts enter the model here, as the stream
      shows them. Versioned v2 journal writes may be enabled from here on (decision 2).
+     **3a.1 implemented:** the upstream handshake offers v2 with v1 compatibility fields.
+     A v1 answer completes the handshake on that connection; `-32022` retries with the
+     original v1 request. Fake upstream tests exercise both outcomes and a native v2 reply.
+     A stdio initialize check against claude-agent-acp 0.115.0 selected v1 and v2 on
+     separate connections.
+     **3a.2 pending:** enable the service flag, include it in host generations, map native
+     v2 sessions and updates, and compare the two paths live. Service connections still
+     initialize with v1, and the journal still writes v1.
    - 3b: P7 for `claude-acp` from the `idle` state; steered mail bound to the turn, listed in
      the report, and the unread check.
    - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`.
