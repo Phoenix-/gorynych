@@ -571,7 +571,7 @@ public sealed partial class ClaudeHeadlessTests
             else
                 await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
             await Until(() => !service.Feed(child).AgentTurnRunning);
-            await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.Cause == ReportCause.Native), "native turn report");
+            await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.Cause == ReportCause.Native && x.Status != "reserved"), "published native turn report");
             var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
             var page = service.ReportStorage.Read(report.ReportId, parent);
             Assert.AreEqual("interrupted", page.NativeOutcome);
