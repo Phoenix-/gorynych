@@ -14,7 +14,7 @@ public sealed class AcpTypesTests
         Assert.AreEqual("fast", ((SetSessionConfigOptionRequestValueId)text).Value);
         var boolean = JsonSerializer.Deserialize("""{"sessionId":"s","configId":"flag","type":"boolean","value":true}""", AcpJsonContext.Default.SetSessionConfigOptionRequest)!;
         Assert.IsTrue(((SetSessionConfigOptionRequestBoolean)boolean).Value);
-        Assert.IsInstanceOfType<SetSessionConfigOptionRequest.Unknown>(JsonSerializer.Deserialize("""{"sessionId":"s","configId":"x","type":"future","value":"x"}""", AcpJsonContext.Default.SetSessionConfigOptionRequest));
+        Assert.AreEqual("x", ((SetSessionConfigOptionRequestValueId)JsonSerializer.Deserialize("""{"sessionId":"s","configId":"x","type":"future","value":"x"}""", AcpJsonContext.Default.SetSessionConfigOptionRequest)!).Value);
     }
 
     [TestMethod]
