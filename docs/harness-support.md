@@ -429,6 +429,8 @@ Our adapters are about 8,400 lines (Claude, with the TUI transport) and 4,200 (C
 
 ### Upstream ACP previews in Gorynych
 
+The service shares one session owner between `claude` and `claude-acp`, and between `codex` and `codex-acp`. Opening through the other adapter switches an idle session after closing it in the current adapter; a busy or attached session is refused. Lists still show each adapter's native catalog and do not switch ownership. This guard covers the service, not native sessions open in other applications.
+
 The standalone upstream audit below does not establish service integration. Both preview
 adapters have a stdio launch path and a bounded version warning; their remaining matrix is
 unchecked until the service matrix is run. Live checks through the installed service on 6 December 2026

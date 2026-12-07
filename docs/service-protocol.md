@@ -1739,6 +1739,8 @@ every agent, and the service never writes an agent's own files for it.
 
 ## Unloading idle sessions
 
+A scoped client, or a request with `_meta["gorynych/agent"]`, may switch the driver of a shared native session between `claude` and `claude-acp` or between `codex` and `codex-acp`. The conductor closes an idle old driver before durably changing the owner and opening the new one. Active work, pending requests, an attached old-scope client, or an unsuccessful close instead produces a JSON-RPC `InvalidParams` error naming the current agent and asking the user to close it there or wait. Unscoped requests without an explicit agent use the current owner. Catalog listing never changes ownership; the journal remains shared.
+
 A session stays loaded in its agent while a client has it open or something uses it. Once it is
 **idle**, with no turn running and no operation registered, and no client is attached, the
 service closes it in its agent (`session/close`) after `--unload-after` minutes (10 by

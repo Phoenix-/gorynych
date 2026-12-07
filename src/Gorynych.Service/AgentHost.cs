@@ -836,6 +836,18 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             await conductor.SettleGoneAsync(this, record);
     }
 
+    // An adapter-wide host from before a restart may own a session even when an old
+    // record has no HostOf. Refuse transfers until that host has reattached.
+    internal bool HasUnattachedHost(SessionRecord record)
+    {
+        if (Hosts is not { } hosts) return false;
+        HashSet<string> slots = [""];
+        if (record.HostSlot is { } slot) slots.Add(slot);
+        lock (linksGate)
+            slots.ExceptWith(links.Where(l => !l.Rpc.IsClosed).Select(l => l.Slot));
+        return slots.Any(s => hosts.IsAlive(Name, s));
+    }
+
     /// <summary>Whether the host a record names (<see cref="SessionRecord.HostOf"/>) is connected, or runs and may come.</summary>
     internal bool HostIsAround(SessionRecord record)
     {
