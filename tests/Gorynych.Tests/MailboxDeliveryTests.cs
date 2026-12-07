@@ -68,6 +68,77 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMail_HostLostAfterAuthorityDoesNotDeadlockModeOrDelivery()
+    {
+        var ids = 0;
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authority = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAuthority = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ScriptedAdapter("a", async (_, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init(resume: false, load: true, steering: true);
+                case AcpMethods.Agent.SessionNew: return AcpJson.ToNode(new NewSessionResponse { SessionId = "host-session-" + Interlocked.Increment(ref ids) });
+                case AcpMethods.Agent.SessionLoad: return AcpJson.ToNode(new LoadSessionResponse());
+                case AcpMethods.Agent.SessionSetMode: return new JsonObject();
+                case AcpMethods.Agent.SessionPrompt:
+                    var text = (string?)request.Params?["prompt"]?[0]?["text"];
+                    if (text == "busy") { busy.TrySetResult(); await releaseTurn.Task.WaitAsync(ct); }
+                    if (text?.Contains("route-change-mail", StringComparison.Ordinal) == true) delivered.TrySetResult();
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+        var hosts = new InProcessHosts(_ => adapter);
+        hosts.SessionHosts.Add("a");
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> NewSession() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "a" } })).SessionId;
+        var target = await NewSession(); var other = await NewSession();
+        var host = service.Agents["a"];
+        var targetRoute = host.RouteOf(target)!;
+        var otherRoute = host.RouteOf(other)!;
+        Assert.AreNotSame(targetRoute.Rpc, otherRoute.Rpc);
+        var targetHost = hosts.Of("a").Single(h => h.Slot == targetRoute.Slot);
+        service.AfterSteerClaimForTests = async () => { authority.TrySetResult(); await releaseAuthority.Task.WaitAsync(Wait); };
+        var running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await service.AcceptMailboxAsync("outside:route-test", target, "route-change-mail", "route-change-id", false,
+                CancellationToken.None, requestedDelivery: "steer");
+            await authority.Task.WaitAsync(Wait);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("route-change-id")?["started"]);
+            hosts.WireOf(targetHost).Break();
+            await targetHost.Agent.DisposeAsync().AsTask().WaitAsync(Wait);
+            await LinkHarness.Until(() => host.RouteOf(target) is null && host.RouteOf(other)?.Rpc == otherRoute.Rpc,
+                "target host lost while another host remains").WaitAsync(Wait);
+            Assert.IsTrue(host.Steers);
+            releaseAuthority.TrySetResult();
+            var mode = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
+                new JsonObject { ["sessionId"] = target, ["modeId"] = "ask" });
+            await mode.WaitAsync(Wait);
+            await delivered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("route-change-id")?["delivered"] == true,
+                "queued mail completed").WaitAsync(Wait);
+            Assert.IsNull(service.ReplyMailbox.Find("route-change-id")?["error"]);
+        }
+        finally
+        {
+            releaseAuthority.TrySetResult(); releaseTurn.TrySetResult();
+            try { await running.WaitAsync(Wait); } catch (Exception) { }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task SteeredMail_ModeChangeBeforeAuthorityRequiresConsent()
     {
         var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };

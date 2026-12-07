@@ -14,6 +14,7 @@ public sealed partial class Conductor
     internal Func<Task>? BeforeSteerAuthorityForTests { get; set; }
     internal Func<Task>? BeforeSteerDispatchForTests { get; set; }
     internal Func<Task>? AfterSteerAuthorityForTests { get; set; }
+    internal Func<Task>? AfterSteerClaimForTests { get; set; }
     internal Action<string>? BeforeMailboxTurnGateForTests { get; set; }
     internal Func<Task>? AfterMailboxResponseForTests { get; set; }
     internal Func<Task>? BeforeCoordinatorModeWaitForTests { get; set; }
@@ -285,8 +286,11 @@ public sealed partial class Conductor
                 // A definite unsupported host never takes a handoff claim: a restart here must
                 // leave this message queued rather than turn it into an uncertain delivery.
                 if (!HostOf(use.Record).Steers || use.Feed.OpenedReadOnly) return;
+                // Open or recover before the mode gate: OpenAsync itself takes that gate.
+                var (rpc, _) = await EnsureLiveAsync(use.Record, cleanupStop.Token);
                 if (BeforeSteerAuthorityForTests is { } beforeAuthority) await beforeAuthority();
                 await use.Feed.ReminderModeGate.WaitAsync(cleanupStop.Token);
+                var modeHeld = true;
                 try
                 {
                     var approved = new HashSet<string>(StringComparer.Ordinal);
@@ -308,11 +312,18 @@ public sealed partial class Conductor
                         approved.Add((string)item["id"]!);
                     }
                     if (AfterSteerAuthorityForTests is { } afterAuthority) await afterAuthority();
+                    if (HostOf(use.Record).RouteOf(recipient)?.Rpc != rpc)
+                    {
+                        use.Feed.ReminderModeGate.Release(); modeHeld = false;
+                        QueueMailbox(recipient);
+                        return;
+                    }
                     var spawn = batch.FirstOrDefault(e => (bool?)e["spawnAssignment"] == true);
                     bool Claim() => mailbox.ClaimSteerBatch(batch);
                     var claimed = spawn is null ? Claim() : store.ClaimSpawnContinuation(recipient, sender, (string)spawn["assignmentId"]!,
                         (string)spawn["assignmentGeneration"]!, Claim, (long)spawn["sequence"]!);
                     if (!claimed) return;
+                    if (AfterSteerClaimForTests is { } afterClaim) await afterClaim();
                     var id = (string)selected["id"]!;
                     var text = string.Join("\n\n", batch.Select(e => InboxPrompt(e, recipient)));
                     var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "peer", [GorynychProtocol.MetaSender] = sender.StartsWith("outside:", StringComparison.Ordinal) ? "outside_agent" : sender,
@@ -321,8 +332,8 @@ public sealed partial class Conductor
                     InsertResult result;
                     try
                     {
-                        result = await InsertMessageAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
-                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta), cleanupStop.Token);
+                        result = await InsertMessageOnRouteAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
+                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta), use, rpc, cleanupStop.Token);
                     }
                     catch (Exception e)
                     {
@@ -336,8 +347,12 @@ public sealed partial class Conductor
                         mailbox.MarkSteerBatchDelivered(batch, recipient);
                         completed = true;
                     }
-                    else if (result.Outcome is InsertOutcome.PromptRequired or InsertOutcome.Refused)
+                    else if (result.Outcome is InsertOutcome.PromptRequired or InsertOutcome.Refused or InsertOutcome.RouteChanged)
                     {
+                        if (result.Outcome == InsertOutcome.RouteChanged)
+                        {
+                            use.Feed.ReminderModeGate.Release(); modeHeld = false;
+                        }
                         mailbox.ReleaseSteerBatch(batch);
                         QueueMailbox(recipient);
                     }
@@ -349,7 +364,7 @@ public sealed partial class Conductor
                         completed = true;
                     }
                 }
-                finally { use.Feed.ReminderModeGate.Release(); }
+                finally { if (modeHeld) use.Feed.ReminderModeGate.Release(); }
             }
             finally { gate.Release(); }
         }

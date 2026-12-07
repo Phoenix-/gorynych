@@ -3371,7 +3371,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal sealed record ClientInsertOrigin(ClientConnection Client, long Sequence) : InsertOrigin;
     internal sealed record MailboxInsertOrigin(string MessageReference) : InsertOrigin;
     internal enum InsertIdleBehavior { PromptRequired, StartTurn }
-    internal enum InsertOutcome { Injected, StartedNewTurn, PromptRequired, Refused, Uncertain }
+    internal enum InsertOutcome { Injected, StartedNewTurn, PromptRequired, Refused, Uncertain, RouteChanged }
     internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
         InsertOrigin Origin, InsertIdleBehavior IdleBehavior, string? PromptId = null,
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
@@ -3407,6 +3407,21 @@ public sealed partial class Conductor : IAsyncDisposable
         if (Draining) throw Restarting();
         ValidatePromptMediaSize(request.Blocks);
         using var use = await UseAsync(request.SessionId, ct);
+        return await InsertMessageCoreAsync(request, use, null, ct);
+    }
+
+    // The mailbox already owns this session use and its mode gate. Never open or retake a
+    // session here: OpenAsync needs that same gate. A changed route is a definite non-handoff.
+    async Task<InsertResult> InsertMessageOnRouteAsync(InsertRequest request, SessionUse use, JsonRpcConnection rpc, CancellationToken ct)
+    {
+        if (request.IdleBehavior != InsertIdleBehavior.PromptRequired)
+            throw new InvalidOperationException("A pinned insertion cannot start a fallback turn.");
+        ValidatePromptMediaSize(request.Blocks);
+        return await InsertMessageCoreAsync(request, use, rpc, ct);
+    }
+
+    async Task<InsertResult> InsertMessageCoreAsync(InsertRequest request, SessionUse use, JsonRpcConnection? pinnedRpc, CancellationToken ct)
+    {
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
         var feed = use.Feed;
@@ -3414,7 +3429,9 @@ public sealed partial class Conductor : IAsyncDisposable
             return new(InsertOutcome.Refused, request.MessageId, Reason: "notSupported", Error: AcpSteering.Refused("notSupported", "This session's agent does not support steering."));
         if (feed.OpenedReadOnly)
             return new(InsertOutcome.Refused, request.MessageId, Reason: "turnNotSteerable", Error: AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer."));
-        var (rpc, _) = await EnsureLiveAsync(use.Record, ct);
+        var rpc = pinnedRpc ?? (await EnsureLiveAsync(use.Record, ct)).Rpc;
+        if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
+            return new(InsertOutcome.RouteChanged, request.MessageId);
         var capabilities = host.PromptCapabilitiesFor(rpc);
         var forwarded = request.ForwardedParams?.DeepClone().AsObject() ?? new JsonObject
         {
@@ -3453,6 +3470,8 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             ct.ThrowIfCancellationRequested();
+            if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
+                return new(InsertOutcome.RouteChanged, messageId);
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
