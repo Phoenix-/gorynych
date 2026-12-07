@@ -261,12 +261,13 @@ internal sealed partial class MailboxStore
             .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
     }
 
-    internal void MarkSteerBatchDelivered(IReadOnlyList<JsonObject> batch, string recipient) => FinishSteerBatch(batch, recipient, null, null);
+    internal sealed record SteerReadCheck(string PromptId, string HostId, string Position);
+    internal void MarkSteerBatchDelivered(IReadOnlyList<JsonObject> batch, string recipient, SteerReadCheck? readCheck = null) => FinishSteerBatch(batch, recipient, null, null, readCheck);
 
     internal void FailSteerBatch(IReadOnlyList<JsonObject> batch, string recipient, string reason, string? notify) =>
         FinishSteerBatch(batch, recipient, reason, notify);
 
-    void FinishSteerBatch(IReadOnlyList<JsonObject> batch, string recipient, string? reason, string? notify)
+    void FinishSteerBatch(IReadOnlyList<JsonObject> batch, string recipient, string? reason, string? notify, SteerReadCheck? readCheck = null)
     {
         lock (gate)
         {
@@ -280,6 +281,8 @@ internal sealed partial class MailboxStore
                 if (row is null || (bool?)row["started"] != true || (bool?)row["delivered"] == true)
                     throw new InvalidOperationException("Steered batch changed during handoff");
                 row["delivered"] = true;
+                if (readCheck is not null)
+                    row["readCheck"] = new JsonObject { ["promptId"] = readCheck.PromptId, ["hostId"] = readCheck.HostId, ["position"] = readCheck.Position };
                 if (reason is not null) row["error"] = reason.Length > MaxTextLength - 1500 ? reason[..(MaxTextLength - 1500)] + "..." : reason;
                 ApplyWaitDelivery(waits, row, reason is null ? "delivered" : "uncertain");
                 if (assigned[(string)row["id"]!] is JsonObject assignment) assignment["delivery"] = reason is null ? "delivered" : "uncertain";
@@ -304,6 +307,32 @@ internal sealed partial class MailboxStore
                 }
             }
             Save(copy, sequence, trimmed, waits: waits, assigned: assigned);
+        }
+    }
+
+    internal IReadOnlyList<JsonObject> PendingSteerReadChecks() { lock (gate) return entries.OfType<JsonObject>()
+        .Where(e => e["readCheck"] is JsonObject).Select(e => e.DeepClone().AsObject()).ToArray(); }
+
+    // Settle all members of one insertion together. Unknown must not cause replay.
+    internal void SettleSteerReadCheck(string recipient, string batchId, bool? agentStepAfter)
+    {
+        lock (gate)
+        {
+            var copy = entries.DeepClone().AsArray();
+            var rows = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+                (string?)e["steerBatch"] == batchId && e["readCheck"] is JsonObject).ToArray();
+            if (rows.Length == 0) return;
+            foreach (var row in rows)
+            {
+                row.Remove("readCheck");
+                if (agentStepAfter != false) continue;
+                row["delivered"] = false;
+                row.Remove("started");
+                row["delivery"] = "queue";
+                row["unreadBatch"] = batchId;
+                row.Remove("steerBatch");
+            }
+            Save(copy, next);
         }
     }
 
