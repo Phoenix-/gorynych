@@ -199,8 +199,34 @@ in the existing replay buffer, written before the steering response. Reuse the e
 framing, numbering, acknowledgements, and replay; there is no additional client-facing recovery
 API in this work.
 
-Agents do not steer each other: an agent reaches a running session through live notes
-([adapter-contract.md](adapter-contract.md#64-the-live-note-path)), which stay as they are.
+### Steered mail
+
+Agents steer each other through the mailbox: `send_message` and `reply_message` with
+`delivery: "steer"`, the default from a parent to its own child and for a reply
+([messaging.md](messaging.md#steer-or-queue)). The conductor does it with the same core as the
+client's `_session/steering`, moved out of the client request handler into one primitive:
+
+```text
+InsertMessageAsync(sessionId, blocks, messageId, origin, idleBehavior)
+  → Injected | StartedNewTurn | PromptRequired | Refused(notSupported | turnNotSteerable) | Uncertain
+```
+
+The client's `_session/steering` and mailbox delivery both call it. The mailbox always passes
+`promptRequired` and, on `PromptRequired`, runs its ordinary turn. For now the primitive sends
+the v1 `_session/steering` to every host. In ACP v2 step 3 ([acp-v2.md](acp-v2.md)) it sends v2
+`session/prompt` insertion to the upstream agents, with `delivery` once
+[ACP #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) lands.
+
+A steered message belongs to the turn in whose stream it is journaled, never to the turn that
+happens to be running when its acknowledgement arrives. With adapter hosts that is the order of
+`_gorynych/steer_accepted` and `_gorynych/turn_ended` in the host's numbered stream; with v2,
+the `running`…`idle` span its user message's `messageId` appears in. That closes the race in
+which a message accepted just before the last step is lost from the report or starts an
+unobserved turn ([oh-my-pi#16490](https://github.com/can1357/oh-my-pi/issues/16490) is that
+bug in another harness).
+
+A child's report into its parent's running turn is not steered mail. It stays on the live-note
+path ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)).
 
 ## The adapters
 
@@ -447,6 +473,11 @@ dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md
    with `session/load`: each steered user message appeared exactly once, with the final reply
    retained. This history check exercised ACP replay; a separate GUI reopen was not automated.
 4. **The AHP face — planned**, with its step 2, including pending-slot replacement during delivery.
+5. **Steered mail — planned** ([messaging.md](messaging.md#steer-or-queue)). First, on v1:
+   the `InsertMessageAsync` primitive, `delivery` on the mail tools, the batch, the fallbacks to
+   the queue, and the report list and unread detection on hosts with P7. `claude-acp` and
+   `codex-acp` steer from the start with acceptance on insertion. Their report list and unread
+   detection come in ACP v2 step 3.
 
 Steps 1 and 2 are documented as they land: the extension in
 [service-protocol.md](service-protocol.md#extensions), the adapter rules in

@@ -29,11 +29,12 @@ pending separate review; session activity reporting remains. See
 
 ## Delivery and authority
 
-This first implementation serializes delivery through ordinary ACP `session/prompt`
-turns, including for adapters that support steering. Messages wait for an occupied turn;
-they never cancel a tool or turn. Idle recipients are opened and started automatically.
-Replies are new correlated messages and wake their original sender in the same way.
-The message names its sender and ID, and a reply also names the original ID.
+A message reaches an idle recipient as an ordinary ACP `session/prompt` turn, and the
+recipient is opened and started automatically. A busy recipient gets it in one of two ways,
+described in [Steer or queue](#steer-or-queue): it joins the running turn (steered), or it
+waits for that turn to end. Delivery never cancels a tool or a turn. Replies are new
+correlated messages and wake their original sender in the same way. The message names its
+sender and ID, and a reply also names the original ID.
 
 Fresh child reports direct the parent to `send_message` for further authorized work or discussion.
 
@@ -47,6 +48,86 @@ messages or journal sender labels.
 An agent with no independent work ends its turn; later messages resume it. Turn completion
 does not declare task completion. Child reports still describe completed turns, which may
 say that the child is awaiting replies. An acknowledgement need not be acknowledged again.
+
+## Steer or queue
+
+**Status:** specified on 7 December 2026, not built.
+
+Why: a coordinator's correction used to wait for the end of the child's running turn. The
+child kept working on its old instructions, and its next report was about the wrong thing.
+
+`send_message` and `reply_message` take an optional `delivery: "steer" | "queue"`. The
+names follow ACP's open proposal for prompts sent while the agent works
+([agentclientprotocol/agent-client-protocol#1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261),
+`delivery: "steer" | "queue"` on `session/prompt`), so the tool maps onto that field if it lands (issue #69).
+
+- **`steer`**: if the recipient's turn is running, the message joins it at the agent's next
+  safe input boundary (normally after running tools finish), through
+  [steering](steering.md). If no turn runs, it starts an ordinary turn.
+- **`queue`**: the message waits for the running turn to end and then starts its own turn.
+
+The defaults follow the sender's relation to the recipient:
+
+| Message | Default | Why |
+| --- | --- | --- |
+| `send_message` to the sender's own immediate child | `steer` | the child's work is the parent's assignment; a correction is about that work |
+| `reply_message` | `steer` | the recipient asked; its running work is usually waiting for the answer |
+| any other `send_message`, from a session or an outside agent | `queue` | a new request from someone else gets its own turn and its own [peer-turn result](delegation-and-task-lifecycle.md#peer-turn-results) |
+| a machine peer's message, a service notice, a reminder, a coordinator inbox batch, a child's report | `queue`, not selectable | unchanged by this work; a report into the parent's running turn is the separate live-note path ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)) |
+
+A sender may still pass `steer` to a peer, saying the message concerns the recipient's
+current work. The message then has no turn of its own, so it gets no automatic peer-turn
+result; an explicit `reply_message` still works. A `queue` to a child is allowed too.
+
+Other systems behave the same way. Claude Code's own cross-session messages are always read
+between tool calls of an active turn, and a subagent takes its launcher's messages as task
+direction, mid-task corrections included
+([cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md),
+[subagents](https://code.claude.com/docs/en/sub-agents.md)). Oh My Pi's `steer_subagent`
+steers a running subagent at its next step boundary and starts a turn for an idle one
+([omp RPC](https://github.com/can1357/oh-my-pi/blob/main/docs/rpc.md)).
+
+### Delivery rules
+
+- **One path.** The mailbox calls the conductor's message-insertion primitive, the same one
+  that serves a client's `_session/steering` ([steering.md](steering.md#steered-mail)), always
+  with `idleBehavior: "promptRequired"`. `promptRequired` sends the message through the
+  ordinary mailbox turn, with its report admission, assignment link and peer-turn rules.
+- **What stays `queue` whatever was asked.** A message that needs a turn of its own: a
+  delegation or spawn continuation whose assignment is terminal (it reopens with a new
+  generation), and a legacy `expectReply` ask. A recipient whose agent does not steer
+  (`notSupported`: Kimi and DeepSeek Harness until issue #70, the Claude TUI) or whose turn cannot take it now
+  (`turnNotSteerable`: Codex `/review` or a manual compaction, omp with a request open)
+  keeps the message in its queue place. These are definite refusals, so there is no doubt
+  about delivery.
+- **Order.** A steered message takes along the earlier queued messages from the same sender
+  to the same recipient, inserted as one batch in their order. Without that, "drop item 2"
+  would overtake the message that gave item 2. Messages from other senders are not taken along
+  and stay queued.
+- **Authority.** The envelope, the "not from the user" wording and the full-access consent are
+  those of a queued message. Consent is asked before insertion, and steering never answers
+  an open approval or question: those stay open, and the agent takes the message when it
+  continues.
+- **Acceptance.** `injected` marks the mailbox entry delivered (insertion as acceptance, as in
+  the ACP v2 prompt lifecycle). The journal gets one `user_message_chunk` with
+  `gorynych/mailboxMessage`, the sender fields of a queued message and `gorynych/steered: true`.
+  A lost or malformed answer is an uncertain delivery, reported like an interrupted
+  handoff and not replayed.
+- **The turn's report.** A steered message belongs to the turn in whose stream it was journaled,
+  by position, not by when its acknowledgement arrived (a late acknowledgement can follow the
+  turn's last step). That turn's report to the parent lists the messages inserted into it, so a
+  coordinator can tell whether a report was written before or after its correction.
+- **Unread messages.** Insertion is not proof that the model read the message: Codex, for one,
+  commits pending input at a normal turn end without another model call
+  ([steering.md](steering.md#codex)). If a turn ends with no agent step after a message inserted
+  into it, the mailbox delivers that message again as an ordinary turn, marked as an unread
+  message rather than as a new one, with the same message ID so it is journaled and reported once.
+- **Which hosts get all of this.** Our Claude headless and Codex adapters have the ordered
+  turn end (P7) these rules need. `claude-acp` and `codex-acp` steer today, but without P7 their
+  steered messages count as delivered on insertion only: no list in the report and no unread
+  detection. They get both in ACP v2 step 3 ([acp-v2.md](acp-v2.md); issue #68).
+- **The result.** `send_message` still returns on acceptance. Its result says which delivery
+  applies, so a sender relying on the default can see it.
 
 ## Outside agents
 
