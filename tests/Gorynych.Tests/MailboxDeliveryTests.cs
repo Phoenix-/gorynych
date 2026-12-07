@@ -417,6 +417,14 @@ public sealed class MailboxDeliveryTests
     public async Task SteeredMail_IdleStartsOrdinaryTurnAndDefaultsFollowRelationship()
     {
         var parent = new Peer("alpha"); var child = new Peer("beta") { SupportsSteer = true }; var peer = new Peer("gamma");
+        // The adapter is idle until this prompt arrives; it cannot inject into that turn yet.
+        child.Steer = _ => Task.FromResult<JsonNode?>(AcpSteering.PromptRequiredResult());
+        var childPrompt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.Prompt = (_, _, text) =>
+        {
+            if (text.Contains("child work", StringComparison.Ordinal)) childPrompt.TrySetResult();
+            return Task.CompletedTask;
+        };
         await using var service = Create(TestDirs.New(), parent, child, peer);
         await using var client = await TestClient.ConnectAsync(service); await New(client, parent, child, peer);
         service.Store.Update(child.Id, "beta", r => r.ParentSessionId = parent.Id);
@@ -424,9 +432,47 @@ public sealed class MailboxDeliveryTests
         var peerReceipt = await Send(client, parent, peer.Id, "peer work", "peer-default");
         Assert.AreEqual("steer", (string?)childReceipt?["delivery"]);
         Assert.AreEqual("queue", (string?)peerReceipt?["delivery"]);
-        await LinkHarness.Until(() => child.Prompts.Any(t => t.Contains("child work")), "idle child prompt").WaitAsync(Wait);
+        try { await childPrompt.Task.WaitAsync(TimeSpan.FromSeconds(30)); }
+        catch (TimeoutException)
+        {
+            var item = service.ReplyMailbox.Find("child-default");
+            Assert.Fail($"Idle child prompt did not arrive; mailbox={item?.ToJsonString() ?? "missing"}; " +
+                $"turnGate={service.Feed(child.Id).TurnGate.CurrentCount}; steeringAttempts={child.Steers.Count}");
+        }
         var reply = await Send(client, child, "child-default", "reply", "reply-default", reply: true);
         Assert.AreEqual("steer", (string?)reply?["delivery"]);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task IdleSteerRacingPumpFallsBackToOrdinaryTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        target.Steer = _ => Task.FromResult<JsonNode?>(AcpSteering.PromptRequiredResult());
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var pumpAtClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var steerClaimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releasePump = new ManualResetEventSlim();
+        var entered = 0;
+        service.BeforeSteerDispatchForTests = () => pumpAtClaim.Task.WaitAsync(Wait);
+        service.BeforeMailboxMarkStarted = () =>
+        {
+            if (Interlocked.Exchange(ref entered, 1) != 0) return;
+            pumpAtClaim.TrySetResult();
+            if (!releasePump.Wait(Wait)) throw new TimeoutException("pump barrier");
+        };
+        service.AfterSteerClaimForTests = () => { steerClaimed.TrySetResult(); return Task.CompletedTask; };
+        try
+        {
+            await Send(client, sender, target.Id, "idle-race", "idle-race-id", delivery: "steer");
+            await steerClaimed.Task.WaitAsync(Wait);
+            releasePump.Set();
+            await LinkHarness.Until(() => target.Prompts.Any(text => text.Contains("idle-race")), "idle prompt after steer race", ms: 30000).WaitAsync(TimeSpan.FromSeconds(35));
+            Assert.AreEqual(1, target.Steers.Count);
+            Assert.AreEqual(1, target.Prompts.Count(text => text.Contains("idle-race")));
+        }
+        finally { releasePump.Set(); }
     }
 
     [TestMethod]
