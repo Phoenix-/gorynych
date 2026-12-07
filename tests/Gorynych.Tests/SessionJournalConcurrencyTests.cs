@@ -166,29 +166,33 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public void ByteBudgetEvictsOldAudioAsATextPlaceholder()
+    [DataRow(false, 1500)]
+    [DataRow(true, 1600)]
+    public void ByteBudgetEvictsOldAudioAsATextPlaceholder(bool writeV2Records, int budget)
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var journal = new SessionJournal(path, 100, maxBytes: 1500);
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
         journal.AppendMany([Media("old-audio", "audio"), Media("new-image")]);
         var replay = journal.ReadAll();
         Assert.AreEqual("text", (string?)replay[0]["content"]?["type"]);
         StringAssert.Contains((string)replay[0]["content"]!["text"]!, "[audio audio/wav,");
         Assert.AreEqual("image", (string?)replay[1]["content"]?["type"]);
-        Assert.IsTrue(new FileInfo(path).Length <= 1500);
+        Assert.IsTrue(new FileInfo(path).Length <= budget);
     }
 
     [TestMethod]
-    public void ByteBudgetEvictsEvenATinyOlderImageBeforeANewerOne()
+    [DataRow(false, 512)]
+    [DataRow(true, 600)]
+    public void ByteBudgetEvictsEvenATinyOlderImageBeforeANewerOne(bool writeV2Records, int budget)
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var journal = new SessionJournal(path, 100, maxBytes: 512);
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
         var tiny = Media("tiny"); tiny["content"]!["data"] = "AA==";
         journal.AppendMany([tiny, Media("new")]);
         var replay = journal.ReadAll();
         Assert.AreEqual("text", (string?)replay[0]["content"]?["type"]);
         Assert.AreEqual("text", (string?)replay[1]["content"]?["type"]);
-        Assert.IsTrue(new FileInfo(path).Length <= 512);
+        Assert.IsTrue(new FileInfo(path).Length <= budget);
     }
 
     [TestMethod]
@@ -248,11 +252,13 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public async Task ReaderSurvivesConcurrentMediaEviction()
+    [DataRow(false, 10000)]
+    [DataRow(true, 11500)]
+    public async Task ReaderSurvivesConcurrentMediaEviction(bool writeV2Records, int budget)
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var writer = new SessionJournal(path, 100, maxBytes: 10000);
-        var reader = new SessionJournal(path, 100, maxBytes: 10000);
+        var writer = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
+        var reader = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
         var writing = Task.Run(() => { for (var i = 0; i < 35; i++) writer.Append(Media($"m{i}")); });
         while (!writing.IsCompleted)
         {
@@ -266,7 +272,7 @@ public sealed class SessionJournalConcurrencyTests
         Assert.AreEqual(35, final.Count);
         Assert.AreEqual("text", (string?)final[0]["content"]?["type"]);
         Assert.AreEqual("image", (string?)final[^1]["content"]?["type"]);
-        Assert.IsTrue(new FileInfo(path).Length <= 10000);
+        Assert.IsTrue(new FileInfo(path).Length <= budget);
     }
 
     [TestMethod]
