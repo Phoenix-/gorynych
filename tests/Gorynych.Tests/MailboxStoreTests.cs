@@ -51,6 +51,22 @@ public class MailboxStoreTests
     }
 
     [TestMethod]
+    public void SteerReadCheckBecomesUncertainWhenResponseIsLost()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var store = new MailboxStore(path);
+        store.Accept("one", "alice", "bob", "first", delivery: "steer");
+        var batch = store.SteerCandidates("bob");
+        Assert.IsTrue(store.ClaimSteerBatch(batch));
+        store.MarkSteerBatchDelivered(batch, "bob", new("prompt", "host", "1"));
+        store.FailSteerBatch(batch, "bob", "response lost", "alice");
+        var recovered = new MailboxStore(path);
+        Assert.AreEqual(0, recovered.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, recovered.Read("bob", 0, 10, pendingOnly: true).Count);
+        Assert.AreEqual(1, recovered.Read("alice", 0, 10).Count);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void SteerBatchSettlesAtomicallyWithAtMostOneFailureNotice(bool uncertain)

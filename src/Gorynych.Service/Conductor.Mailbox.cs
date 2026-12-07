@@ -352,16 +352,21 @@ public sealed partial class Conductor
                     }
                     catch (Exception e)
                     {
-                        if (recorded) { completed = true; return; }
                         var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
                         mailbox.FailSteerBatch(batch, recipient, e.Message, notify);
                         if (notify is not null) QueueMailbox(notify);
                         return;
                     }
-                    if (recorded) completed = true;
-                    else if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
+                    if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
                     {
-                        mailbox.MarkSteerBatchDelivered(batch, recipient);
+                        if (!recorded) mailbox.MarkSteerBatchDelivered(batch, recipient);
+                        completed = true;
+                    }
+                    else if (recorded)
+                    {
+                        var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                        mailbox.FailSteerBatch(batch, recipient, result.Error?.Message ?? "Delivery is uncertain.", notify);
+                        if (notify is not null) QueueMailbox(notify);
                         completed = true;
                     }
                     else if (result.Outcome is InsertOutcome.PromptRequired or InsertOutcome.Refused or InsertOutcome.RouteChanged)

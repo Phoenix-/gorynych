@@ -278,9 +278,11 @@ internal sealed partial class MailboxStore
             {
                 var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] &&
                     (long?)e["sequence"] == (long?)expected["sequence"] && (string?)e["recipient"] == recipient);
-                if (row is null || (bool?)row["started"] != true || (bool?)row["delivered"] == true)
+                if (row is null || (bool?)row["started"] != true ||
+                    ((bool?)row["delivered"] == true && !(reason is not null && row["readCheck"] is JsonObject)))
                     throw new InvalidOperationException("Steered batch changed during handoff");
                 row["delivered"] = true;
+                if (reason is not null) row.Remove("readCheck");
                 if (readCheck is not null)
                     row["readCheck"] = new JsonObject { ["promptId"] = readCheck.PromptId, ["hostId"] = readCheck.HostId, ["position"] = readCheck.Position };
                 if (reason is not null) row["error"] = reason.Length > MaxTextLength - 1500 ? reason[..(MaxTextLength - 1500)] + "..." : reason;
