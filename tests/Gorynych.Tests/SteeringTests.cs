@@ -46,6 +46,128 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task InsertMessage_LegacyIdle_ReturnsStartedPromptAndPosition()
+    {
+        var dir = TestDirs.New();
+        await using var conductor = TestDirs.Conductor(dir, new ScriptedAdapter("a", (_, request, _) => Task.FromResult(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => Init(),
+            AcpMethods.Agent.SessionNew => NewSession("insert-idle"),
+            GorynychProtocol.MethodSteering => AcpSteering.PromptRequiredResult(),
+            AcpMethods.Agent.SessionPrompt => AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn }),
+            _ => new JsonObject(),
+        } as JsonNode)));
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var sid = await NewAsync(client);
+        var connection = conductor.Feed(sid).Clients().Single();
+        var result = await conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
+            [new TextContent { Text = "idle" }], "idle-id", new Conductor.ClientInsertOrigin(connection, 0),
+            Conductor.InsertIdleBehavior.StartTurn), CancellationToken.None);
+        Assert.AreEqual(Conductor.InsertOutcome.StartedNewTurn, result.Outcome);
+        Assert.AreEqual("service-idle-id", result.PromptId);
+        var row = conductor.Feed(sid).Journal.ReadAll().OfType<JsonObject>().Single(u => (string?)u["messageId"] == "idle-id");
+        Assert.AreEqual((string?)row["_meta"]?[GorynychProtocol.MetaPosition], result.JournalPosition);
+        Assert.IsNotNull(result.JournalPosition);
+    }
+
+    [TestMethod]
+    [DataRow("injected")]
+    [DataRow("promptRequired")]
+    [DataRow("notSupported")]
+    [DataRow("turnNotSteerable")]
+    [DataRow("uncertain")]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task InsertMessage_WithMailboxOrigin_ReturnsAdapterOutcome(string outcome)
+    {
+        var dir = TestDirs.New();
+        JsonNode? forwarded = null;
+        var calls = 0;
+        await using var conductor = TestDirs.Conductor(dir, new ScriptedAdapter("a", (_, request, _) =>
+        {
+            if (request.Method == AcpMethods.Agent.Initialize) return Task.FromResult(Init(outcome != "notSupported"));
+            if (request.Method == AcpMethods.Agent.SessionNew) return Task.FromResult(NewSession("insert"));
+            if (request.Method == GorynychProtocol.MethodSteering)
+            {
+                calls++;
+                forwarded = request.Params?.DeepClone();
+                if (outcome == "turnNotSteerable") throw AcpSteering.Refused(outcome, "refused");
+                if (outcome == "uncertain") throw new JsonRpcException(JsonRpcException.InternalError, "lost");
+                return Task.FromResult<JsonNode?>(AcpSteering.Result(outcome));
+            }
+            return Task.FromResult<JsonNode?>(new JsonObject());
+        }));
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var sid = await NewAsync(client);
+        var result = await conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
+            [new TextContent { Text = "mail" }], "mail-id", new Conductor.MailboxInsertOrigin("mail-ref"),
+            Conductor.InsertIdleBehavior.PromptRequired, IdempotencyKey: "not-on-wire",
+            Meta: new JsonObject { ["custom"] = "value" }), CancellationToken.None);
+        Assert.AreEqual("mail-id", result.MessageId);
+        var expected = outcome switch
+        {
+            "injected" => Conductor.InsertOutcome.Injected,
+            "promptRequired" => Conductor.InsertOutcome.PromptRequired,
+            "uncertain" => Conductor.InsertOutcome.Uncertain,
+            _ => Conductor.InsertOutcome.Refused,
+        };
+        Assert.AreEqual(expected, result.Outcome);
+        if (expected == Conductor.InsertOutcome.Refused) Assert.AreEqual(outcome, result.Reason);
+        Assert.AreEqual(outcome == "notSupported" ? 0 : 1, calls);
+        if (forwarded is not null)
+        {
+            Assert.AreEqual("promptRequired", (string?)forwarded["_meta"]?[GorynychProtocol.MetaSteering]?["idleBehavior"]);
+            Assert.AreEqual("value", (string?)forwarded["_meta"]?["custom"]);
+            Assert.IsFalse(forwarded.ToJsonString().Contains("not-on-wire"));
+        }
+        var rows = conductor.Feed(sid).Journal.ReadAll().OfType<JsonObject>().ToList();
+        if (outcome == "injected")
+        {
+            var row = rows.Single();
+            Assert.AreEqual((string?)row["_meta"]?[GorynychProtocol.MetaPosition], result.JournalPosition);
+            Assert.IsNotNull(result.JournalPosition);
+            await LinkHarness.Until(() => client.Snapshot().Any(u => (string?)u["content"]?["text"] == "mail"), "mail broadcast");
+        }
+        else Assert.AreEqual(0, rows.Count);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task InsertMessage_ReturnsPositionOfEarlierHostAcceptance()
+    {
+        var dir = TestDirs.New();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var conductor = TestDirs.Conductor(dir, new ScriptedAdapter("a", (_, request, _) => request.Method switch
+        {
+            AcpMethods.Agent.Initialize => Task.FromResult(Init()),
+            AcpMethods.Agent.SessionNew => Task.FromResult(NewSession("insert-host")),
+            GorynychProtocol.MethodSteering => Wait(),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        }));
+        Task<JsonNode?> Wait() { entered.TrySetResult(); return release.Task; }
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var sid = await NewAsync(client);
+        var insert = conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
+            [new TextContent { Text = "host first" }], "host-first", new Conductor.MailboxInsertOrigin("ref"),
+            Conductor.InsertIdleBehavior.PromptRequired), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var method = typeof(Conductor).GetMethod("OnSteerAcceptedAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)method.Invoke(conductor, [new JsonObject
+        {
+            ["sessionId"] = sid, ["messageId"] = "host-first",
+            ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "host first" }),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = "host/1" },
+        }])!;
+        var row = conductor.Feed(sid).Journal.ReadAll().OfType<JsonObject>().Single();
+        release.SetResult(AcpSteering.Result(AcpSteering.Injected));
+        var result = await insert;
+        Assert.AreEqual((string?)row["_meta"]?[GorynychProtocol.MetaPosition], result.JournalPosition);
+        Assert.IsNotNull(result.JournalPosition);
+        Assert.AreEqual(1, conductor.Feed(sid).Journal.ReadAll().Count);
+    }
+
+    [TestMethod]
     public async Task CapabilityAndSessionFlag_AreAdvertisedOnlyWhenTheAgentSteers()
     {
         var dir = TestDirs.New();
