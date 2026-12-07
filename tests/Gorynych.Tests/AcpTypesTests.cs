@@ -8,6 +8,16 @@ namespace Gorynych.Tests;
 public sealed class AcpTypesTests
 {
     [TestMethod]
+    public void ConfigOption_DefaultStringAndBooleanVariants()
+    {
+        var text = JsonSerializer.Deserialize("""{"sessionId":"s","configId":"model","value":"fast"}""", AcpJsonContext.Default.SetSessionConfigOptionRequest)!;
+        Assert.AreEqual("fast", ((SetSessionConfigOptionRequestValueId)text).Value);
+        var boolean = JsonSerializer.Deserialize("""{"sessionId":"s","configId":"flag","type":"boolean","value":true}""", AcpJsonContext.Default.SetSessionConfigOptionRequest)!;
+        Assert.IsTrue(((SetSessionConfigOptionRequestBoolean)boolean).Value);
+        Assert.IsInstanceOfType<SetSessionConfigOptionRequest.Unknown>(JsonSerializer.Deserialize("""{"sessionId":"s","configId":"x","type":"future","value":"x"}""", AcpJsonContext.Default.SetSessionConfigOptionRequest));
+    }
+
+    [TestMethod]
     public void SubagentPreviewCapability_RoundTripsPresence()
     {
         var capable = JsonSerializer.Deserialize("""{"subagents":{}}""", AcpJsonContext.Default.ClientCapabilities)!;

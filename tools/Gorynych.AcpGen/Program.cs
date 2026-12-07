@@ -8,23 +8,9 @@ using System.Text;
 using System.Text.Json.Nodes;
 
 var root = args.Length > 0 ? Path.GetFullPath(args[0]) : FindRepoRoot();
-var version = args.Length > 1 ? args[1] : "main-7441d10";
+var version = args.Length > 1 ? args[1] : "v1.35.0";
 var schemaDir = Path.Combine(root, "schema", "acp", version);
 var schema = JsonNode.Parse(File.ReadAllText(Path.Combine(schemaDir, "schema.json")))!.AsObject();
-// Only the subagent preview is overlaid; the rest remains the pinned stable schema.
-var previewPath = Path.Combine(schemaDir, "schema.preview.json");
-if (File.Exists(previewPath))
-{
-    var preview = JsonNode.Parse(File.ReadAllText(previewPath))!.AsObject();
-    var defs = schema["$defs"]!.AsObject();
-    foreach (var (name, definition) in preview["$defs"]!.AsObject())
-        if (!defs.ContainsKey(name)) defs.Add(name, definition!.DeepClone());
-    defs["ClientCapabilities"]!["properties"]!["subagents"] = preview["clientSubagents"]!.DeepClone();
-    var updates = defs["SessionUpdate"]!["oneOf"]!.AsArray();
-    foreach (var update in preview["sessionUpdates"]!.AsArray()) updates.Add(update!.DeepClone());
-    var toolContent = defs["ToolCallContent"]!["oneOf"]!.AsArray();
-    foreach (var content in preview["toolCallContent"]!.AsArray()) toolContent.Add(content!.DeepClone());
-}
 var meta = JsonNode.Parse(File.ReadAllText(Path.Combine(schemaDir, "meta.json")))!.AsObject();
 var output = Path.Combine(root, "src", "Gorynych.Acp", "Generated", "Acp.g.cs");
 var code = new Generator(schema, meta, version).Run();
@@ -192,7 +178,7 @@ sealed class Generator(JsonObject schema, JsonObject meta, string version)
         {
             var tag = Str(v["properties"]?[disc]?["const"]);
             var title = Str(v["title"]);
-            if (tag is null && (title == "other" || v["not"] is not null)) continue; // caught by Unknown
+            if (tag is null && (title == "other" || (title is null && v["not"] is not null))) continue; // caught by Unknown
             var label = tag ?? title ?? throw new NotSupportedException($"{name}: untitled default variant");
             var ownProps = v["properties"] is JsonObject vp ? vp.Count(kv => kv.Key != disc) : 0;
             var refs = (v["allOf"] as JsonArray)?.Select(a => Str(a?["$ref"])).OfType<string>().Select(RefName).ToList() ?? [];
