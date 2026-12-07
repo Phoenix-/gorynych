@@ -49,6 +49,7 @@ public sealed class HostLink
     internal string? CompletionProcessStart { get; init; }
 
     internal readonly HashSet<string> Sessions = new(StringComparer.Ordinal); // under the AgentHost's linksGate
+    internal UpstreamAirTasks? AirTasks { get; init; }
     internal int Opening; // opens on their way to it; under linksGate
     internal bool Stopping; // under linksGate
 
@@ -155,6 +156,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             Fs = new FileSystemCapabilities { ReadTextFile = false, WriteTextFile = false },
             Terminal = false,
+            Meta = Hosts is null ? UpstreamAirTasks.ClientMeta(Name) : null,
             // The service relays forms to a client that declared them.
             Elicitation = new ElicitationCapabilities { Form = new ElicitationFormCapabilities() },
             Subagents = Name is "codex" or "claude" ? new SubagentCapabilities() : null,
@@ -196,7 +198,31 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             Log = m => ServiceLog.Warn(m),
         };
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
-        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc);
+        var airTasks = UpstreamAirTasks.Supports(Name) ? new UpstreamAirTasks(Name) : null;
+        rpc.NotificationHandler = (method, p) =>
+        {
+            if (airTasks is not null && method == AcpMethods.Client.SessionUpdate && p is JsonObject args &&
+                args["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId) &&
+                args["update"] is JsonObject update)
+            {
+                if (UpstreamAirTasks.IsTaskUpdate(update) || UpstreamAirTasks.IsReplayEnd(update))
+                {
+                    if (conductor.Store.Get(sessionId) is not { Deleted: false } owner || owner.Agent != Name)
+                        return Task.CompletedTask;
+                    var importing = conductor.Feed(sessionId).IsHistoryImport(rpc);
+                    if ((RouteOf(sessionId)?.Rpc != rpc && !importing) || !airTasks.AcceptLiveUpdate(sessionId, update, importing))
+                        return Task.CompletedTask;
+                    return airTasks.Synchronized(() =>
+                    {
+                        if (airTasks.Apply(sessionId, update) is not { } activity) return Task.CompletedTask;
+                        args["update"] = activity;
+                        return conductor.OnAgentNotificationAsync(this, method, p, rpc);
+                    });
+                }
+                else UpstreamAirTasks.StripTaskMarker(update);
+            }
+            return conductor.OnAgentNotificationAsync(this, method, p, rpc);
+        };
         rpc.Start();
         InitializeResponse init;
         try
@@ -210,7 +236,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             throw;
         }
         ServiceLog.Info($"{Name}: initialized {init.AgentInfo?.Name} {init.AgentInfo?.Version}");
-        var link = new HostLink(rpc, init) { Current = true };
+        var link = new HostLink(rpc, init) { Current = true, AirTasks = airTasks };
         var previous = instance;
         List<HostLink> old;
         lock (linksGate)
@@ -744,10 +770,31 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         }
     }
 
+    internal void ApplyAirSnapshot(string sessionId, JsonRpcConnection rpc, Action<JsonArray> apply)
+    {
+        UpstreamAirTasks? tasks;
+        lock (linksGate) tasks = links.FirstOrDefault(l => l.Rpc == rpc)?.AirTasks;
+        tasks?.Synchronized(() =>
+        {
+            if (tasks.Snapshot(sessionId) is { } snapshot) apply(snapshot);
+            return true;
+        });
+    }
+
+    internal void EndAirImport(string sessionId, JsonRpcConnection rpc)
+    {
+        lock (linksGate) links.FirstOrDefault(l => l.Rpc == rpc)?.AirTasks?.EndImport(sessionId);
+    }
+
     public void MarkClosed(string sessionId)
     {
         lock (linksGate)
-            if (route.Remove(sessionId, out var link)) { conductor.InvalidateBackgroundEvidence(sessionId, link.Rpc); link.Sessions.Remove(sessionId); }
+            if (route.Remove(sessionId, out var link))
+            {
+                conductor.InvalidateBackgroundEvidence(sessionId, link.Rpc);
+                link.Sessions.Remove(sessionId);
+                link.AirTasks?.Forget(sessionId);
+            }
         Reap();
     }
 

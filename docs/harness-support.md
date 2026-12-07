@@ -408,7 +408,7 @@ neither stability for every kind of update nor service-level F3 integration.
 | F3 | 🟡 a turn made with `claude -p --resume` appears on `session/load`; whole replay only (v2 `replayFrom` has only `start`) | 🟡 same with `codex exec resume` | worse: ours catches up from a mark; *conductor* aligns a whole replay, as for Kimi |
 | F4, F6 | ✅ `session/set_title` (Preview), `session/delete` | ✅ | Claude better: ours tombstones |
 | F8, F9 | images advertised; plans in source, not live | same | not checked live |
-| F10 | v2 `state_update` with `background`; `session/status` on v1 | v2 `state_update` with `background` | v2 only |
+| F10 | v1 AIR `asyncTasks` for reported tasks; `session/status` does not report background | v1 AIR `asyncTasks` for background terminals | v2 `state_update.background` is the standard snapshot for both |
 | F11 | ❌ two processes resume and both write (the known silent fork) | 🟡 refused: `thread_active_writer`, "in use by another Codex client", holder not named | Codex worse: ours opens read-only and names the holder |
 
 Neither covers the Claude TUI transport, our fallback in case `-p` is restricted on plans.
@@ -479,6 +479,21 @@ known turn- and session-scoped choices remain available.
 | F7 | ❔ | ❔ |
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
-| F10 | ❔ | ❔ |
+| F10 | 🟡 v1 AIR lifecycle mapped to known background work, fake tested | 🟡 v1 AIR background terminals mapped to known background work, fake tested |
 | F11 | ❔ | ❔ |
 | F12 | ❔ | ❔ |
+
+On v1 the service opts into AIR `asyncTasks` for both previews. The installed Claude ACP
+0.115.0 runtime emits AIR tasks for background Bash, workflows, and Monitor when the SDK
+reports them. Claude can also emit synthetic tasks for autonomous turns. The service uses
+Claude's `loadReplayEnd` marker to ignore history. Codex ACP 2.13.0 reports background
+terminals from app-server and re-announces active terminals on load. See the upstream
+[Claude AIR contract](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.115.0/docs/air-extensions.md#async-tasks)
+and [Codex AIR contract](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/air-extensions.md#async-tasks).
+
+The complete list of observed AIR tasks goes into `backgroundKnown`. It keeps the session
+and host alive during cleanup and rotation until the tasks end. An empty AIR list clears
+its own hold; other work remains unknown. The service consumes the vendor events before
+client delivery and retains the current list in host state, independently of journal replay.
+This protects work the v1 adapter emits as AIR events. It does not infer a comprehensive
+background inventory from tool calls, or subscribe to native subagent sessions.

@@ -2972,6 +2972,22 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!host.MarkLiveFromOpen(record.SessionId, rpc))
                 throw new IOException("The session's host route changed while it was opening.");
         }
+        // The host stamps its post-load AIR snapshot in the same order as live task events.
+        // A later event wins if it arrived before this response was processed.
+        if (UpstreamAirTasks.Supports(host.Name))
+        {
+            var meta = (opened as JsonObject)?["_meta"] as JsonObject;
+            if (meta?["gorynych/airOpenSnapshot"] is JsonObject observed)
+            {
+                if (TextOf(observed["sequence"]) is { } sequence && feed.TakeFromHost(sequence))
+                    NativeKnownBackground(feed, observed["tasks"]);
+                meta.Remove("gorynych/airOpenSnapshot");
+            }
+            else if (this.options.Hosts is null && host.RouteOf(record.SessionId)?.Rpc == rpc)
+            {
+                host.ApplyAirSnapshot(record.SessionId, rpc, snapshot => NativeKnownBackground(feed, snapshot));
+            }
+        }
         // What the other app made meanwhile is in the journal and with the clients first; then, taken
         // after it was open for reading only, the options its agent could not say then (Codex reports
         // a thread's settings only once it loads it), and the flag.
@@ -2988,8 +3004,15 @@ public sealed partial class Conductor : IAsyncDisposable
         if (host.Name is not ("claude-acp" or "codex-acp")) return await rpc.SendRequestAsync(method, parameters, ct);
         // Once handed to the adapter, keep the mode gate until the native open settles.
         ct.ThrowIfCancellationRequested();
-        var pending = await rpc.StartRequestAsync(method, parameters, CancellationToken.None);
-        return await pending;
+        try
+        {
+            var pending = await rpc.StartRequestAsync(method, parameters, CancellationToken.None);
+            return await pending;
+        }
+        finally
+        {
+            if (TextOf(parameters?["sessionId"]) is { } sessionId) host.EndAirImport(sessionId, rpc);
+        }
     }
 
     /// <summary>
@@ -5351,6 +5374,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Closes a session nothing holds in its agent, if the agent can; under the session's life gate.</summary>
     async Task CloseUnheldAsync(string sessionId, Func<AgentHost, string> why)
     {
+        if (feeds.TryGetValue(sessionId, out var feed) && feed.HasBackgroundWork) return;
         if (store.Get(sessionId) is not { } record || !agents.TryGetValue(record.Agent, out var host)) return;
         if (host.RouteOf(sessionId) is not { CanClose: true } on) return;
         lock (completionPilotGate)

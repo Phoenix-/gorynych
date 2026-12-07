@@ -145,7 +145,9 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      background work, in the model; mapped to today's v1 extensions on the way out.
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
    (decision 5) and maps their stream into the model of step 2: insertion acknowledgements,
-   `state_update` as the turn's end. P7 for them rests on it: a turn is complete when its
+   `state_update` as the turn's end. Its `background` snapshot replaces the v1 AIR async-task
+   projection into `backgroundKnown` for these connections. P7 for them rests on the terminal
+   state: a turn is complete when its
    `idle` state arrives after the updates it ordered. Checked live through the service, then
    P7 negotiated on for `claude-acp`; for `codex-acp` also after
    [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).

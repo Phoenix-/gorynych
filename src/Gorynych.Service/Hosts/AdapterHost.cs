@@ -125,6 +125,7 @@ public sealed class AdapterHost
     readonly HashSet<string> live = new(StringComparer.Ordinal);
     readonly Dictionary<string, SessionConfiguration> configurations = new(StringComparer.Ordinal);
     readonly Dictionary<string, JsonObject> activities = new(StringComparer.Ordinal);
+    readonly UpstreamAirTasks? airTasks;
     sealed class NativeReport(string child, string parent, string key)
     {
         public readonly string Child = child, Parent = parent, Key = key;
@@ -150,6 +151,7 @@ public sealed class AdapterHost
         this.agent = agent;
         this.connect = connect;
         this.options = options;
+        if (UpstreamAirTasks.Supports(options.Adapter)) airTasks = new(options.Adapter);
     }
 
     public string HostId => options.HostId;
@@ -556,6 +558,8 @@ public sealed class AdapterHost
     void Track(Forwarded request, JsonObject response)
     {
         var result = response["result"] as JsonObject;
+        if (airTasks is not null && request.SessionId is { } importing && IsHistoryOperation(request.Method))
+            airTasks.EndImport(importing);
         switch (request.Method)
         {
             case AcpMethods.Agent.Initialize when result is not null:
@@ -570,10 +574,20 @@ public sealed class AdapterHost
                 Configuration(created).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is not null && request.SessionId is { } opened:
+                if (airTasks?.Snapshot(opened) is { } airSnapshot)
+                {
+                    if (result["_meta"] is not JsonObject meta) result["_meta"] = meta = new JsonObject();
+                    meta["gorynych/airOpenSnapshot"] = new JsonObject
+                    {
+                        ["sequence"] = $"{options.HostId}/{++seq}",
+                        ["tasks"] = airSnapshot,
+                    };
+                }
                 live.Add(opened);
                 Configuration(opened).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is null && request.SessionId is { } failed && !live.Contains(failed):
+                airTasks?.Forget(failed);
                 activities.Remove(failed);
                 configurations.Remove(failed);
                 break;
@@ -590,6 +604,7 @@ public sealed class AdapterHost
                 live.Remove(closed);
                 subagents.Forget(closed);
                 configurations.Remove(closed);
+                airTasks?.Forget(closed);
                 activities.Remove(closed);
                 break;
         }
@@ -781,6 +796,19 @@ public sealed class AdapterHost
             string line;
             lock (state)
             {
+                if (airTasks is not null && Text(message["method"]) == AcpMethods.Client.SessionUpdate &&
+                    message["params"] is JsonObject args && Text(args["sessionId"]) is { } sessionId &&
+                    args["update"] is JsonObject update)
+                {
+                    if (UpstreamAirTasks.IsTaskUpdate(update) || UpstreamAirTasks.IsReplayEnd(update))
+                    {
+                        var importing = forwarded.Values.Any(f => f.SessionId == sessionId && IsHistoryOperation(f.Method));
+                        if ((!live.Contains(sessionId) && !importing) || !airTasks.AcceptLiveUpdate(sessionId, update, importing)) return;
+                        if (airTasks.Apply(sessionId, update) is not { } activity) return;
+                        args["update"] = activity;
+                    }
+                    else UpstreamAirTasks.StripTaskMarker(update);
+                }
                 CaptureUpdate(message);
                 line = Number(message);
             }
@@ -1504,6 +1532,14 @@ public sealed class AdapterHost
                     known = initialize;
                     forward = known is null && !initializing;
                     if (forward) initializing = true;
+                }
+                if (forward && airTasks is not null)
+                {
+                    // Older hosts must not negotiate frames they cannot retain while disconnected.
+                    if (message["params"]!["clientCapabilities"] is not JsonObject capabilities)
+                        message["params"]!["clientCapabilities"] = capabilities = new JsonObject();
+                    if (capabilities["_meta"] is not JsonObject metadata) capabilities["_meta"] = metadata = new JsonObject();
+                    metadata["jetbrains"] = UpstreamAirTasks.ClientMeta(options.Adapter)!["jetbrains"]!.DeepClone();
                 }
                 if (known is null && !forward)
                 {
