@@ -345,7 +345,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             !HostPosition(rows[inserted], turn.HostId, out var insertSequence)) return null;
         var start = -1;
         for (var i = 0; i < inserted; i++)
-            if (JournalText(rows[i]["sessionUpdate"]) == "user_message_chunk" &&
+            if ((JournalText(rows[i]["sessionUpdate"]) == "user_message_chunk" ||
+                 JournalText(rows[i]["sessionUpdate"]) == "session_info_update" && rows[i]["_meta"] is JsonObject marker && JournalText(marker[GorynychProtocol.MetaAgentTurn]) == "started") &&
                 rows[i]["_meta"] is JsonObject startMeta && JournalText(startMeta[GorynychProtocol.MetaPromptId]) == turn.PromptId &&
                 !(startMeta[GorynychProtocol.MetaSteered] is JsonValue startSteered && startSteered.TryGetValue<bool>(out var isStartSteered) && isStartSteered)) start = i;
         if (start < 0) return null;

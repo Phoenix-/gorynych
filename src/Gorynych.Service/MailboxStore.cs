@@ -315,6 +315,13 @@ internal sealed partial class MailboxStore
     internal IReadOnlyList<JsonObject> PendingSteerReadChecks() { lock (gate) return entries.OfType<JsonObject>()
         .Where(e => e["readCheck"] is JsonObject).Select(e => e.DeepClone().AsObject()).ToArray(); }
 
+    internal IReadOnlyList<JsonObject> UnreadSteerBatch(string recipient, string batchId)
+    {
+        lock (gate) return entries.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+            (string?)e["unreadBatch"] == batchId && (bool?)e["delivered"] != true)
+            .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
+    }
+
     // Settle all members of one insertion together. Unknown must not cause replay.
     internal void SettleSteerReadCheck(string recipient, string batchId, bool? agentStepAfter)
     {

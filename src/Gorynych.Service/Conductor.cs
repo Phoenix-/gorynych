@@ -985,8 +985,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 // from replay after a service restart.
                 var deliveryTerminal = report["_meta"]?[GorynychProtocol.MetaReportDelivery] is not null ||
                     reports.FindDeliveryByPrompt(sessionId, promptId).Length != 0;
-                var marked = await MarkPromptEndAsync(feed, promptId, result, failure, deliveryTerminal ? null : hostSeq);
+                if (deliveryTerminal && !ObserveReportDeliveryTerminal(report, sessionId, promptId, hostSeq))
+                    throw new InvalidOperationException("Report delivery terminal lacks matching durable host correlation");
+                var marked = await MarkPromptEndAsync(feed, promptId, result, failure, hostSeq);
                 if (!marked && !feed.HasEndMark(promptId)) throw new InvalidOperationException("terminal journal mark failed");
+                SettleSteeredReadChecks(feed, promptId);
                 var matching = reports.FindByPrompt(sessionId, promptId).Where(item => item.ProducerAck).ToArray();
                 var reportId = (string?)report["_meta"]?[GorynychProtocol.MetaReportId];
                 var persisted = reportId is null ? matching.SingleOrDefault() : matching.FirstOrDefault(item => item.ReportId == reportId);

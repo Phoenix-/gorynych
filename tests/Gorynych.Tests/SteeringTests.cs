@@ -46,24 +46,28 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
-    [DataRow("claude")]
-    [DataRow("codex")]
+    [DataRow("claude", false)]
+    [DataRow("claude", true)]
+    [DataRow("codex", false)]
+    [DataRow("codex", true)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task SteeredMail_FastTurnEndWaitsForReportAdmission(string name)
+    public async Task SteeredMail_FastTurnEndWaitsForReportAdmission(string name, bool stepAfter)
     {
-        var ids = 0;
+        var ids = 0; var prompts = 0;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var inCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var continueCallback = new ManualResetEventSlim();
-        var adapter = new ScriptedAdapter(name, async (_, request, ct) =>
+        var adapter = new ScriptedAdapter(name, async (agent, request, ct) =>
         {
             switch (request.Method)
             {
                 case AcpMethods.Agent.Initialize: return Init();
                 case AcpMethods.Agent.SessionNew: return NewSession("fast-" + Interlocked.Increment(ref ids));
                 case AcpMethods.Agent.SessionPrompt:
+                    var number = Interlocked.Increment(ref prompts);
                     started.TrySetResult(); await release.Task.WaitAsync(ct);
+                    if (number == 1 && stepAfter) await agent.Update((string)request.Params!["sessionId"]!, new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "step" } });
                     return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
                 case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
                 default: return new JsonObject();
@@ -90,11 +94,14 @@ public sealed class SteeringTests
             await inCallback.Task.WaitAsync(TimeSpan.FromSeconds(10));
             continueCallback.Set();
             await prompt.WaitAsync(TimeSpan.FromSeconds(10));
-            var report = conductor.ReportStorage.List(child).Items.Single();
+            var report = conductor.ReportStorage.List(child).Items.Single(r => r.Identity.PromptId == "fast-turn");
             var page = conductor.ReportStorage.Read(report.ReportId, parent);
             Assert.AreEqual("fast-mail", page.SteeredMessages!.Single().MessageId);
             Assert.AreEqual(parent, page.SteeredMessages!.Single().Sender);
-            Assert.AreEqual("fast-turn", (string?)conductor.ReplyMailbox.Find("fast-mail")?["readCheck"]?["promptId"]);
+            await LinkHarness.Until(() => conductor.ReplyMailbox.PendingSteerReadChecks().Count == 0, "read check settled").WaitAsync(TimeSpan.FromSeconds(10));
+            if (!stepAfter) await LinkHarness.Until(() => Volatile.Read(ref prompts) >= 2, "unread mail turn").WaitAsync(TimeSpan.FromSeconds(10));
+            else Assert.AreEqual(1, Volatile.Read(ref prompts));
+            Assert.AreEqual(1, conductor.Feed(child).Journal.ReadAll().OfType<JsonObject>().Count(row => (string?)row["messageId"] == "mailbox-fast-mail" && (string?)row["sessionUpdate"] == "user_message_chunk"));
         }
         finally { continueCallback.Set(); release.TrySetResult(); }
     }
