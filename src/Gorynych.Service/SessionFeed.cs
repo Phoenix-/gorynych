@@ -1653,10 +1653,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     {
         try
         {
-            if (method == AcpMethods.Client.SessionUpdate && !client.TakesTerminalOutput && @params?["update"] is JsonObject)
+            if (method == AcpMethods.Client.SessionUpdate && @params?["update"] is JsonObject update &&
+                (!client.TakesTerminalOutput || update["_meta"] is JsonObject meta && meta.ContainsKey(TerminalProjection)))
             {
                 @params = @params.DeepClone();
-                TerminalOutputFallback((JsonObject)@params["update"]!);
+                ProjectTerminalOutput((JsonObject)@params["update"]!, client.TakesTerminalOutput);
             }
             await client.Rpc.SendNotificationAsync(method, @params).WaitAsync(SendTimeout);
             return true;
@@ -1671,6 +1672,28 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             }
             return false;
         }
+    }
+
+    // A v2 terminal frame stores a normal v1 snapshot for replay and a private
+    // suffix for clients that can append to a display terminal.
+    internal const string TerminalProjection = "gorynych/terminalProjection";
+
+    internal static void ProjectTerminalOutput(JsonObject update, bool takesTerminalOutput)
+    {
+        if (!takesTerminalOutput)
+        {
+            TerminalOutputFallback(update);
+            return;
+        }
+        if (update["_meta"] is not JsonObject meta || !meta.Remove(TerminalProjection, out var projection))
+            return;
+        if (meta.Remove("terminal_output", out var snapshot) && snapshot is JsonObject output &&
+            projection is JsonObject incremental && incremental["data"] is JsonValue data)
+        {
+            output["data"] = data.DeepClone();
+            meta[(bool?)incremental["delta"] == true ? "terminal_output_delta" : "terminal_output"] = output;
+        }
+        if (meta.Count == 0) update.Remove("_meta");
     }
 
     internal static void TerminalOutputFallback(JsonObject update)
@@ -1692,6 +1715,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         meta.Remove("terminal_output");
         meta.Remove("terminal_output_delta");
         meta.Remove("terminal_exit");
+        meta.Remove(TerminalProjection);
         if (meta.Count == 0) update.Remove("_meta");
     }
 

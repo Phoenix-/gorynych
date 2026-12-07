@@ -2183,8 +2183,8 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
                         return await FormFallback.AskAsync(client, outgoing, ct);
                     var parameters = outgoing.Params?.DeepClone();
-                    if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && !client.TakesTerminalOutput && parameters?["toolCall"] is JsonObject call)
-                        SessionFeed.TerminalOutputFallback(call);
+                    if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
+                        SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
                     var answer = await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
                     if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
                         return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
@@ -2404,7 +2404,7 @@ public sealed partial class Conductor : IAsyncDisposable
         response.Meta[GorynychProtocol.MetaAgent] = host.Name;
         if (ahpUri is not null) response.Meta[GorynychProtocol.MetaAhpUri] = ahpUri;
         response.Meta[GorynychProtocol.MetaSessionState] = feed.Activity.Snapshot();
-        response.Meta[GorynychProtocol.MetaSessionSteering] = host.Steers;
+        response.Meta[GorynychProtocol.MetaSessionSteering] = host.SteersOn(rpc);
         ServiceLog.Info($"{host.Name}: new session {response.SessionId} in {request.Cwd}");
         return response;
     }
@@ -3171,7 +3171,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex");
         await NoticeOnOpenAsync(feed, client);
-        return WithLinkState(response, feed, position, host.Steers);
+        return WithLinkState(response, feed, position, host.SteersOn(host.RouteOf(record.SessionId)?.Rpc));
     }
 
     /// <summary>
@@ -3223,7 +3223,7 @@ public sealed partial class Conductor : IAsyncDisposable
         activity["sessionId"] = request.SessionId;
         client.Notify(GorynychProtocol.MethodSessionState, activity);
         // An already open session gets the state the agent last reported, so every client sees its switches.
-        return WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.Steers);
+        return WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.SteersOn(rpc));
     }
 
     // ACP v1 treats state sent before the load/resume answer as historical. Ask the
@@ -3442,13 +3442,16 @@ public sealed partial class Conductor : IAsyncDisposable
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
         var feed = use.Feed;
-        if (!host.Steers)
-            return new(InsertOutcome.Refused, request.MessageId, Reason: "notSupported", Error: AcpSteering.Refused("notSupported", "This session's agent does not support steering."));
+        InsertResult Unsupported() => new(InsertOutcome.Refused, request.MessageId, Reason: "notSupported",
+            Error: AcpSteering.Refused("notSupported", "This session's agent does not support steering."));
+        if (!host.PrefersUpstreamV2 && !host.SteersOn(pinnedRpc ?? host.RouteOf(request.SessionId)?.Rpc))
+            return Unsupported();
         if (feed.OpenedReadOnly)
             return new(InsertOutcome.Refused, request.MessageId, Reason: "turnNotSteerable", Error: AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer."));
         var rpc = pinnedRpc ?? (await EnsureLiveAsync(use.Record, ct)).Rpc;
         if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
             return new(InsertOutcome.RouteChanged, request.MessageId);
+        if (host.Name == "claude-acp" && !host.SteersOn(rpc)) return Unsupported();
         var capabilities = host.PromptCapabilitiesFor(rpc);
         var forwarded = request.ForwardedParams?.DeepClone().AsObject() ?? new JsonObject
         {

@@ -9,6 +9,8 @@ internal sealed class UpstreamAirTasks(string agent)
     readonly Lock gate = new();
     readonly HashSet<string> replayEnded = new(StringComparer.Ordinal);
     readonly HashSet<string> verifiedImports = new(StringComparer.Ordinal);
+    readonly HashSet<string> nativePresenceObserved = new(StringComparer.Ordinal);
+    const string NativePresenceId = "gorynych/native-v2-background";
     readonly Dictionary<string, Dictionary<string, string?>> sessions = new(StringComparer.Ordinal);
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
@@ -30,6 +32,19 @@ internal sealed class UpstreamAirTasks(string agent)
     internal static bool IsTaskUpdate(JsonObject update) =>
         Text(update["sessionUpdate"]) is "async_task_spawned" or "async_task_progress" or "async_task_state_update";
 
+    // Claude ACP v2 reports background presence only through state updates. Feed that
+    // presence through the existing AIR hold without exposing a native task inventory.
+    internal static JsonObject NativeV2Presence(bool active) => new()
+    {
+        ["sessionUpdate"] = "async_task_state_update",
+        ["asyncTaskId"] = NativePresenceId,
+        ["state"] = active ? "running" : "completed",
+    };
+
+    bool IsNativeV2Presence(JsonObject update) =>
+        agent == "claude-acp" && Text(update["asyncTaskId"]) == NativePresenceId &&
+        Text(update["sessionUpdate"]) == "async_task_state_update";
+
     internal static bool IsReplayEnd(JsonObject update) =>
         update["_meta"] is JsonObject meta && meta["jetbrains"] is JsonObject vendor &&
         vendor["air"] is JsonObject air && air["loadReplayEnd"] is JsonValue end &&
@@ -50,6 +65,7 @@ internal sealed class UpstreamAirTasks(string agent)
         {
             replayEnded.Remove(sessionId);
             verifiedImports.Remove(sessionId);
+            nativePresenceObserved.Remove(sessionId);
             sessions.Remove(sessionId);
         }
     }
@@ -65,7 +81,8 @@ internal sealed class UpstreamAirTasks(string agent)
                 if (importing) replayEnded.Add(sessionId);
                 return false;
             }
-            return agent != "claude-acp" || !importing || replayEnded.Contains(sessionId);
+            // The v2 compatibility link emits presence only after native replay_complete.
+            return IsNativeV2Presence(update) || agent != "claude-acp" || !importing || replayEnded.Contains(sessionId);
         }
     }
 
@@ -78,7 +95,19 @@ internal sealed class UpstreamAirTasks(string agent)
         {
             sessions.TryGetValue(sessionId, out var tasks);
             var kind = Text(update["sessionUpdate"]);
-            if (kind == "async_task_spawned")
+            if (IsNativeV2Presence(update))
+            {
+                var state = Text(update["state"]);
+                if (state is not ("running" or "completed")) return null;
+                var first = nativePresenceObserved.Add(sessionId);
+                if (state == "running")
+                {
+                    if (tasks is null) sessions[sessionId] = tasks = new(StringComparer.Ordinal);
+                    if (!tasks.TryAdd(id, null) && !first) return null;
+                }
+                else if (tasks?.Remove(id) != true && !first) return null;
+            }
+            else if (kind == "async_task_spawned")
             {
                 if (tasks is null) sessions[sessionId] = tasks = new(StringComparer.Ordinal);
                 if (tasks.TryGetValue(id, out var existing) && (tool is null || tool == existing)) return null;
@@ -101,14 +130,14 @@ internal sealed class UpstreamAirTasks(string agent)
             // the observed subset, and becomes empty once its last known task reaches a terminal state.
             var references = new JsonArray();
             var tools = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var (task, toolCall) in tasks)
+            foreach (var (task, toolCall) in tasks ?? [])
             {
                 JsonNode reference = !string.IsNullOrWhiteSpace(toolCall) && tools.Add(toolCall)
                     ? new JsonObject { ["type"] = "tool_call", ["toolCallId"] = toolCall }
                     : new JsonObject { ["type"] = "air_task", ["_meta"] = new JsonObject { ["asyncTaskId"] = task } };
                 references.Add(reference);
             }
-            if (tasks.Count == 0) sessions.Remove(sessionId);
+            if (tasks?.Count == 0) sessions.Remove(sessionId);
             return new JsonObject
             {
                 ["sessionUpdate"] = "session_info_update",
@@ -126,7 +155,7 @@ internal sealed class UpstreamAirTasks(string agent)
     {
         lock (gate)
         {
-            if (agent == "claude-acp" && !verifiedImports.Contains(sessionId)) return null;
+            if (agent == "claude-acp" && !verifiedImports.Contains(sessionId) && !nativePresenceObserved.Contains(sessionId)) return null;
             var references = new JsonArray();
             if (!sessions.TryGetValue(sessionId, out var tasks)) return references;
             var tools = new HashSet<string>(StringComparer.Ordinal);

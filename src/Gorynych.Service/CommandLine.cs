@@ -66,6 +66,7 @@ internal sealed class CommandLine
           --default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp
           --omp-executable <path>
           --claude-acp-executable <path>  --codex-acp-executable <path>
+          --upstream-acp-v2                     negotiate preview ACP v2 with claude-acp (default off)
           --claude-model <model>
           --unload-after <minutes>              how long an idle session with no client stays loaded (default 10)
           --claude-transport headless|tui
@@ -97,7 +98,7 @@ internal sealed class CommandLine
 
     /// <summary>The adapters a host runs, as the service names them.</summary>
     public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp", "claude-acp", "codex-acp"];
-    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies"];
+    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--upstream-acp-v2"];
 
     readonly List<(string Name, string? Value)> options = [];
 
@@ -198,7 +199,7 @@ internal sealed class CommandLine
                 known = (["--pipe", "--timeout"], ["--no-wait", "--force"]);
                 break;
             case "host":
-                known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies"]);
+                known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", "--upstream-acp-v2"]);
                 break;
             case "peers":
                 known = (["--pipe", "--token", "--channel-url", "--reply-url"], ["--peer-turn-replies"]);

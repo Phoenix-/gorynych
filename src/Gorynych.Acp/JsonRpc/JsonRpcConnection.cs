@@ -67,7 +67,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     readonly Stream input;
     readonly Stream output;
     readonly SemaphoreSlim writeGate = new(1, 1);
-    sealed record PendingResponse(TaskCompletionSource<JsonNode?> Completion, Action? OnReceipt);
+    sealed record PendingResponse(TaskCompletionSource<JsonNode?> Completion, Action<JsonNode?>? OnReceipt);
     readonly ConcurrentDictionary<long, PendingResponse> pending = new();
     readonly ConcurrentDictionary<string, CancellationTokenSource> incoming = new();
     readonly CancellationTokenSource lifetime = new();
@@ -140,10 +140,15 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     /// Lets a caller order the request against later messages without waiting for the answer.
     /// </summary>
     public Task<Task<JsonNode?>> StartRequestAsync(string method, JsonNode? @params, CancellationToken ct = default) =>
-        StartRequestObservedAsync(method, @params, null, ct);
+        StartRequestWithResultObserverAsync(method, @params, null, ct);
 
     /// <summary>Samples a successful response on the reader before completing its task. The callback must be cheap and nonblocking.</summary>
-    public async Task<Task<JsonNode?>> StartRequestObservedAsync(string method, JsonNode? @params, Action? onReceipt, CancellationToken ct = default)
+    public Task<Task<JsonNode?>> StartRequestObservedAsync(string method, JsonNode? @params, Action? onReceipt, CancellationToken ct = default) =>
+        StartRequestWithResultObserverAsync(method, @params, onReceipt is null ? null : _ => onReceipt(), ct);
+
+    /// <summary>Observes the result on the reader before it can dispatch later messages. The callback must be cheap and nonblocking.</summary>
+    public async Task<Task<JsonNode?>> StartRequestWithResultObserverAsync(string method, JsonNode? @params,
+        Action<JsonNode?>? onReceipt, CancellationToken ct = default)
     {
         var id = Interlocked.Increment(ref nextId);
         var tcs = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -315,7 +320,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             {
                 var result = message["result"];
                 message.Remove("result");
-                try { pendingResponse.OnReceipt?.Invoke(); }
+                try { pendingResponse.OnReceipt?.Invoke(result); }
                 catch (Exception e) { Log?.Invoke($"{Name}: response receipt observer failed: {e}"); }
                 tcs.TrySetResult(result);
             }

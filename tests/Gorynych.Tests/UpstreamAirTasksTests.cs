@@ -153,6 +153,102 @@ public sealed class UpstreamAirTasksTests
         }
     }
 
+    sealed class ProjectedAdapter(IAgentAdapter native) : IAgentAdapter
+    {
+        public string Name => native.Name;
+        public string DisplayName => native.DisplayName;
+        public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
+            UpstreamV2Adapter.Project(await native.StartAsync(ct), Name);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task HostedV2BackgroundPresenceKeepsDetachedSessionOnItsOldHostUntilCleared()
+    {
+        const string name = "claude-acp";
+        var dir = TestDirs.New();
+        var native = new ScriptedAdapter(name, async (agent, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return new JsonObject
+                    {
+                        ["protocolVersion"] = 2,
+                        ["info"] = new JsonObject { ["name"] = "fake", ["version"] = "2" },
+                        ["capabilities"] = new JsonObject { ["session"] = new JsonObject() },
+                    };
+                case "session/resume":
+                    await Send(agent, new JsonObject
+                    {
+                        ["sessionUpdate"] = "state_update", ["state"] = "idle",
+                        ["background"] = new JsonArray(new JsonObject { ["type"] = "tool_call", ["toolCallId"] = "historical" }),
+                    });
+                    await Send(agent, new JsonObject { ["sessionUpdate"] = "replay_complete" });
+                    return new JsonObject();
+                case "session/close":
+                    return new JsonObject();
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = new InProcessHosts(_ => adapter) { Generations = true };
+        var service = hosts.Conductor(dir, adapter);
+        hosts.Service = service;
+
+        try
+        {
+            Add(service, name);
+            await using (var client = await TestClient.ConnectAsync(service, agent: name))
+                await Load(client);
+            Assert.IsNull(Known(service), "A historical state does not establish a live background observation");
+
+            var first = hosts[name];
+            var agent = native.Current!;
+            await Send(agent, new JsonObject
+            {
+                ["sessionUpdate"] = "state_update", ["state"] = "idle",
+                ["background"] = new JsonArray(new JsonObject { ["type"] = "tool_call", ["toolCallId"] = "active" }),
+            });
+            await LinkHarness.Until(() => service.Feed(Session).HasBackgroundWork, "native background presence holds the old host");
+            Assert.AreEqual(1, Known(service));
+            Assert.IsNull(service.Feed(Session).Activity.Snapshot()["background"]);
+
+            await Send(agent, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null });
+            await Send(agent, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle" });
+            await Send(agent, new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = "observed" });
+            await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().Any(row => (string?)row["title"] == "observed"),
+                "states without a background list have passed");
+            await service.CleanupsIdleAsync();
+            Assert.IsTrue(service.Feed(Session).HasBackgroundWork);
+            Assert.IsFalse(native.Methods.Contains("session/close"));
+
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            hosts.Build = "build-2";
+            service = hosts.Conductor(dir, adapter);
+            hosts.Service = service;
+            await LinkHarness.Until(() => service.Agents[name].IsStale(Session) && service.Feed(Session).HasBackgroundWork,
+                "the old v2 host reattaches with its background hold");
+            Assert.AreEqual(Conductor.Move.Stay, await service.TryMoveAsync(Session, false, CancellationToken.None));
+
+            await Send(agent, new JsonObject
+            {
+                ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = new JsonArray(),
+            });
+            await LinkHarness.Until(() => first.Run.IsCompleted, "old host retires after the native list clears");
+            Assert.IsFalse(service.Feed(Session).HasBackgroundWork);
+            Assert.IsFalse(HostTests.Journal(service, Session).Any(row =>
+                (string?)row["sessionUpdate"] is "state_update" or "async_task_state_update" ||
+                row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is not null));
+        }
+        finally
+        {
+            await service.DisposeAsync();
+        }
+    }
+
     [TestMethod]
     [DataRow("claude-acp", false)]
     [DataRow("claude-acp", true)]

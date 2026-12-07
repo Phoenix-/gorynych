@@ -54,6 +54,12 @@ internal sealed class V2ToV1Updates
     readonly HashSet<string> toolsSeen = new(StringComparer.Ordinal);
     readonly UpdateMetadata metadata = new();
 
+    // A native permission subject patches the tool before the client's answer, but
+    // it does not consume the announcement we send for the first notification.
+    internal void ApplyToolMetadata(JsonObject update) => metadata.PatchToSnapshot(update);
+
+    internal bool HasSeenTool(string toolCallId) => toolsSeen.Contains(toolCallId);
+
     public JsonObject Convert(JsonObject row, string? journalV1Kind = null)
     {
         var update = row.DeepClone().AsObject();
@@ -220,7 +226,15 @@ internal static class UpdateDiffs
                 UpdateMetadata.Text(legacy["path"]) is { Length: > 0 } &&
                 UpdateMetadata.Text(legacy["newText"]) is not null)
                 content[i] = legacy.DeepClone();
-            // A native v2 diff does not carry the full before/after text v1 needs.
+            // A Git patch can contain selected hunks only. Preserve the patch as visible v1
+            // tool text instead of presenting those hunks as complete before/after files.
+            else if (diff["patch"] is JsonObject patch && UpdateMetadata.Text(patch["format"]) == "git_patch" &&
+                     UpdateMetadata.Text(patch["text"]) is { Length: > 0 } text)
+                content[i] = new JsonObject
+                {
+                    ["type"] = "content",
+                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+                };
             else content.RemoveAt(i);
         }
     }

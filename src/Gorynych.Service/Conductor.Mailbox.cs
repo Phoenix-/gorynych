@@ -353,9 +353,11 @@ public sealed partial class Conductor
                 using var use = await UseAsync(recipient, cleanupStop.Token);
                 // A definite unsupported host never takes a handoff claim: a restart here must
                 // leave this message queued rather than turn it into an uncertain delivery.
-                if (!HostOf(use.Record).Steers || use.Feed.OpenedReadOnly) return;
+                var host = HostOf(use.Record);
+                if (use.Feed.OpenedReadOnly || !host.SteersOn(host.RouteOf(recipient)?.Rpc)) return;
                 // Open or recover before the mode gate: OpenAsync itself takes that gate.
                 var (rpc, _) = await EnsureLiveAsync(use.Record, cleanupStop.Token);
+                if (host.Name == "claude-acp" && !host.SteersOn(rpc)) return;
                 if (BeforeSteerAuthorityForTests is { } beforeAuthority) await beforeAuthority();
                 await use.Feed.ReminderModeGate.WaitAsync(cleanupStop.Token);
                 var modeHeld = true;
