@@ -255,6 +255,7 @@ public sealed class SharedNativeGuardTests
                 await original.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
                 await original.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = "shared", Prompt = [new TextContent { Text = "before" }] });
             }
+            first.Feed("shared").CaptureState(new JsonObject { ["configOptions"] = new JsonArray(Select("model", "model", "saved", "saved")) });
             await using var target = await TestClient.ConnectAsync(first, agent: "claude-acp");
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
             Assert.IsTrue(first.Store.Get("shared")!.SwitchedOpenPending);
@@ -268,6 +269,7 @@ public sealed class SharedNativeGuardTests
         await using (var second = TestDirs.Conductor(dir, Adapter("claude"), Failing()))
         {
             Assert.IsTrue(second.Store.Get("shared")!.SwitchedOpenPending);
+            CollectionAssert.AreEqual(new[] { "saved" }, second.Store.Get("shared")!.SwitchedModelChoices!["model"]);
             await using var target = await TestClient.ConnectAsync(second, agent: "claude-acp");
             var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
             StringAssert.Contains(error.Message, "new driver failed");
@@ -283,4 +285,94 @@ public sealed class SharedNativeGuardTests
         await using var client = await TestClient.ConnectAsync(fourth, agent: "claude-acp");
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())); // normal journal fallback is available again
     }
+
+    [TestMethod]
+    [DataRow("codex", "codex-acp")]
+    [DataRow("codex-acp", "codex")]
+    public async Task SwitchCarriesModelChoicesByCategoryAndValue(string oldName, string newName)
+    {
+        var old = new ScriptedAdapter(oldName, (_, req, _) => Task.FromResult(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(load: true, resume: false, close: true),
+            AcpMethods.Agent.SessionLoad => new JsonObject
+            {
+                ["configOptions"] = new JsonArray(
+                    Select("old-effort", "thought_level", "high", "high"),
+                    Select("old-model", "model", "gpt-6.1-terra", "gpt-6.1-terra"),
+                    Select("old-context", "model_config", "large", "large"),
+                    Select("old-unsupported", "model_config", "unavailable", "unavailable"),
+                    Select("old-mode", "mode", "full-access", "full-access"))
+            },
+            AcpMethods.Agent.SessionClose => new JsonObject(),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+
+        var settings = new List<(string Id, string Value)>();
+        var loadedModel = "gpt-6.2-sol";
+        var loadedEffort = "medium";
+        var next = new ScriptedAdapter(newName, (_, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case AcpMethods.Agent.Initialize:
+                    return Task.FromResult(ScriptedAgent.Init(load: true, resume: false, close: true));
+                case AcpMethods.Agent.SessionLoad:
+                    break;
+                case AcpMethods.Agent.SessionSetConfigOption:
+                    var config = ((string)req.Params!["configId"]!, (string)req.Params["value"]!);
+                    settings.Add(config);
+                    switch (config.Item1)
+                    {
+                        case "new-model": loadedModel = config.Item2; break;
+                        case "new-effort": loadedEffort = config.Item2; break;
+                        case "new-context":
+                            if (newName == "codex") return Task.FromResult<JsonNode?>(JsonValue.Create("unexpected response"));
+                            throw new JsonRpcException(JsonRpcException.InvalidParams, "Context change refused");
+                        default: Assert.Fail($"Unexpected option {config.Item1}"); break;
+                    }
+                    break;
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+            return Task.FromResult<JsonNode?>(new JsonObject
+            {
+                ["configOptions"] = new JsonArray(
+                    Select("new-model", "model", loadedModel, "gpt-6.2-sol", "gpt-6.1-terra"),
+                    Select("new-effort", "thought_level", loadedEffort, loadedModel == "gpt-6.1-terra" ? "high" : "medium"),
+                    Select("new-context", "model_config", "small", "small", "large"),
+                    Select("new-mode", "mode", "ask", "ask", "full-access", "unavailable"))
+            });
+        });
+
+        var defaults = SessionDefaults.Parse(new JsonObject
+        {
+            ["agents"] = new JsonObject
+            {
+                [newName] = new JsonObject { ["configOptions"] = new JsonObject { ["new-model"] = "gpt-6.2-sol", ["new-effort"] = "medium" } },
+            },
+        }.ToJsonString());
+        await using var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", SessionDefaults = defaults,
+        }, [old, next]);
+        conductor.Store.Update("shared", oldName, r => r.Cwd = Path.GetTempPath());
+        await using (var original = await TestClient.ConnectAsync(conductor, agent: oldName))
+            await original.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+
+        await using var target = await TestClient.ConnectAsync(conductor, agent: newName);
+        var response = await target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+        var current = response!["configOptions"]!.AsArray().ToDictionary(o => (string)o!["id"]!, o => (string)o!["currentValue"]!);
+        CollectionAssert.AreEqual(new[] { ("new-model", "gpt-6.1-terra"), ("new-effort", "high"), ("new-context", "large") }, settings);
+        Assert.AreEqual("gpt-6.1-terra", current["new-model"]);
+        Assert.AreEqual("high", current["new-effort"]);
+        Assert.AreEqual("small", current["new-context"]);
+        Assert.AreEqual("ask", current["new-mode"]);
+        Assert.IsNull(conductor.Store.Get("shared")!.SwitchedModelChoices);
+    }
+
+    static JsonObject Select(string id, string category, string value, params string[] available) => new()
+    {
+        ["id"] = id, ["name"] = id, ["type"] = "select", ["category"] = category, ["currentValue"] = value,
+        ["options"] = new JsonArray(available.Select(v => (JsonNode)new JsonObject { ["value"] = v, ["name"] = v }).ToArray()),
+    };
 }

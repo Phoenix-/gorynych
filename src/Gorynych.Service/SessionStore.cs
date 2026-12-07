@@ -13,6 +13,10 @@ public sealed class SessionRecord
     /// <summary>A changed driver must open successfully before journal-only fallback is allowed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SwitchedOpenPending { get; set; }
+
+    /// <summary>Selected model values from the previous driver, grouped by ACP category.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string[]>? SwitchedModelChoices { get; set; }
     public string Cwd { get; set; } = "";
     public string? Title { get; set; }
 
@@ -370,6 +374,7 @@ public sealed partial class SessionStore
     static SessionRecord Clone(SessionRecord r) => new()
     {
         SessionId = r.SessionId, Agent = r.Agent, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
+        SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,

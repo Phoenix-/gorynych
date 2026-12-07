@@ -1753,7 +1753,11 @@ client. If the current owner cannot release the session, the request returns a J
 Unscoped requests without an explicit agent use the current owner. The service persists a
 pending-open marker with the new owner and propagates open errors until the new driver opens
 successfully, even when the journal has history and after a restart. A successful open clears
-the marker durably. Catalog listing never changes ownership. The journal remains shared.
+the marker durably. The conductor carries over the previous driver's selected `model`,
+`model_config`, and `thought_level` values when the new driver advertises the same category
+and value. It applies the model first and checks the updated options for dependent values.
+Unavailable or rejected choices are logged and the session still opens. Per-agent defaults
+apply only on creation. Catalog listing never changes ownership. The journal remains shared.
 
 A session stays loaded in its agent while a client has it open or something uses it. Once it is
 **idle**, with no turn running and no operation registered, and no client is attached, the
