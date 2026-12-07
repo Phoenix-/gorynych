@@ -243,7 +243,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         var promptId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaPromptId]);
         var receipt = source is { Length: > 0 and <= 256 } && promptId is { Length: > 0 }
             ? new UpstreamV2PeerReceipt(source) : null;
-        var exchange = session.BeginPrompt(receipt);
+        var exchange = session.BeginPrompt(peerTerminal ? promptId : null, receipt);
         try
         {
             var legacyMessageId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaMessageId]);
@@ -318,19 +318,33 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             return;
         }
         if (UpdateMetadata.Text(args?["sessionId"]) is not { } id || args?["update"] is not JsonObject update) return;
+        var owner = subagents.RootOf(id);
         if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
         {
-            var root = subagents.RootOf(id) ?? id;
+            var root = owner ?? id;
             if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))
-                subagents.Announce(id, child, root);
+            {
+                var newlyDeclared = subagents.RootOf(child) is null;
+                if (subagents.Announce(id, child, root) && newlyDeclared && sessions.TryGetValue(root, out var rootSession))
+                    rootSession.DeclarePeerChild(owner is null ? null : id, child);
+            }
         }
+        if (owner is not null && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update" &&
+            sessions.TryGetValue(owner, out var ownerSession))
+            ownerSession.ObservePeerChildTool(id, update);
+
         var session = Session(id);
         foreach (var projection in session.Updates(update))
-            await SendUpdateAsync(id, projection);
+            await SendUpdateAsync(id, projection.Update, projection.CapturePromptId);
         // Replay and completion promises must run after the v1 projections are queued on the wire.
         session.ObserveBoundary(update);
     }
 
-    Task SendUpdateAsync(string sessionId, JsonObject update) =>
-        local.SendNotificationAsync(Update, new JsonObject { ["sessionId"] = sessionId, ["update"] = update });
+    Task SendUpdateAsync(string sessionId, JsonObject update, string? capturePromptId = null)
+    {
+        var parameters = new JsonObject { ["sessionId"] = sessionId, ["update"] = update };
+        if (capturePromptId is not null)
+            parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaBoundReportPrompt] = capturePromptId };
+        return local.SendNotificationAsync(Update, parameters);
+    }
 }

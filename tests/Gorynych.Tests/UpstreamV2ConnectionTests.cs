@@ -330,7 +330,7 @@ public sealed class UpstreamV2ConnectionTests
         StringAssert.Contains(patch, "+const value = 2;");
 
         var session = new UpstreamV2Session();
-        var tool = session.Updates(native).Single();
+        var tool = session.Updates(native).Single().Update;
         Assert.AreEqual(patch, (string?)tool["content"]?[0]?["content"]?["text"]);
         var journal = new SessionJournal(Path.Combine(TestDirs.New(), "journal.jsonl"), 8);
         journal.Append(tool);

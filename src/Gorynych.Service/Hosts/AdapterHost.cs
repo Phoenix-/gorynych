@@ -1590,6 +1590,7 @@ public sealed class AdapterHost
         var reportId = method == AcpMethods.Agent.SessionPrompt ? Text(@params?["_meta"]?[GorynychProtocol.MetaReportId]) : null;
         ReportCapture? capture = null;
         PeerTurnIdentity? peerRoute = null;
+        var requireBoundCapture = false;
         if (method == AcpMethods.Agent.SessionPrompt && @params?["_meta"] is JsonObject callerMeta)
             callerMeta.Remove(GorynychProtocol.MetaPeerTerminal);
         var provenUnstarted = reportId is not null;
@@ -1642,6 +1643,7 @@ public sealed class AdapterHost
                         initialize?["_meta"]?[GorynychProtocol.CapPeerTerminalAdapter] is JsonValue capability &&
                         capability.TryGetValue<bool>(out var supported) && supported)
                     {
+                        requireBoundCapture = options.Adapter == "claude-acp";
                         var reserved = options.ReportStore.GetReport(reportId);
                         if (reserved.Identity.PeerRoute is { } exact && reserved.Identity.HostId == options.HostId &&
                             reserved.Identity.HostGeneration == options.Generation?.Key && exact.Recipient == session && exact.PromptId == prompt)
@@ -1661,7 +1663,7 @@ public sealed class AdapterHost
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 GuardedAttempt = guardedAttempt, GuardedIdentity = guardedIdentity, GuardedEpoch = guardedEpoch, GuardedWriteAdmission = guardedWriteAdmission, GuardedAckRevision = guardedAckRevision, GuardedRetireRevision = guardedRetireRevision, GuardedIsAbort = guardedIsAbort,
                 ClaudeObservationAdmission = observationAdmission,
-                ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture,
+                ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
                 NoteAckUuid = noteAckUuid, NoteAckRevision = noteAckRevision,
                 Delivery = method == AcpMethods.Agent.SessionPrompt && Text(@params?["_meta"]?[GorynychProtocol.MetaOrigin]) == "report"
@@ -1731,14 +1733,19 @@ public sealed class AdapterHost
     void CaptureUpdate(JsonObject message)
     {
         if (Text(message["method"]) != AcpMethods.Client.SessionUpdate) return;
-        var session = Text(message["params"]?["sessionId"]);
-        var update = message["params"]?["update"];
+        var args = message["params"] as JsonObject;
+        var envelopeMeta = args?["_meta"] as JsonObject;
+        var boundPrompt = Text(envelopeMeta?[GorynychProtocol.MetaBoundReportPrompt]);
+        if (envelopeMeta?.Remove(GorynychProtocol.MetaBoundReportPrompt) == true && envelopeMeta.Count == 0) args!.Remove("_meta");
+        var session = Text(args?["sessionId"]);
+        var update = args?["update"];
         var type = Text(update?["sessionUpdate"]);
         if (session is not null && subagents.RootOf(session) is null && update is JsonObject ownUpdate)
             CaptureNativeUpdate(session, ownUpdate);
         if (session is null || type is not ("agent_message_chunk" or "tool_call")) return;
         var request = forwarded.Values.FirstOrDefault(f => f.Method == AcpMethods.Agent.SessionPrompt && f.SessionId == session && f.Capture is not null);
         if (request?.Capture is null) return;
+        if (request.RequireBoundCapture && (boundPrompt is null || boundPrompt != request.PromptId)) return;
         if (request.CaptureFailure is not null && type != "tool_call") return;
         try
         {
@@ -2276,6 +2283,7 @@ public sealed class AdapterHost
         public JsonObject? Delivery { get; init; }
         public string TurnKind { get; init; } = "unknown";
         public ReportCapture? Capture { get; set; }
+        public bool RequireBoundCapture { get; init; }
         public string? CaptureFailure { get; set; }
         public string? CancelOrigin { get; set; }
         public bool TerminalReceived { get; set; }

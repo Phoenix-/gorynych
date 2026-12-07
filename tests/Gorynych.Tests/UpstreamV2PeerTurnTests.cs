@@ -15,6 +15,8 @@ public sealed class UpstreamV2PeerTurnTests
     [TestMethod]
     [DataRow("automatic", "automatic_reply_accepted")]
     [DataRow("explicit", "explicit_reply_accepted")]
+    [DataRow("subagent", "explicit_reply_accepted")]
+    [DataRow("previous", "automatic_reply_accepted")]
     [DataRow("unresolved", "outcome_unknown")]
     [DataRow("cancel", "cancelled")]
     [Timeout(60000, CooperativeCancellation = true)]
@@ -28,7 +30,7 @@ public sealed class UpstreamV2PeerTurnTests
         string? recipient = null;
         string? accepted = null;
         Func<string, Task<JsonNode?>> replyMessage = null!;
-        var native = new ScriptedAdapter(Name, (agent, req, _) =>
+        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
         {
             switch (req.Method)
             {
@@ -39,17 +41,26 @@ public sealed class UpstreamV2PeerTurnTests
                         return Task.CompletedTask;
                     };
                     Assert.IsNull(req.Params?["_meta"]?[GorynychProtocol.CapPeerTerminalReceiver]);
-                    return Task.FromResult<JsonNode?>(Row("""{"protocolVersion":2,"info":{"name":"fake-claude","version":"2"},"capabilities":{"session":{}}}"""));
+                    return Row("""{"protocolVersion":2,"info":{"name":"fake-claude","version":"2"},"capabilities":{"session":{}}}""");
                 case "session/new":
-                    return Task.FromResult<JsonNode?>(new JsonObject { ["sessionId"] = Guid.NewGuid().ToString("D") });
+                    return new JsonObject { ["sessionId"] = Guid.NewGuid().ToString("D") };
                 case "session/prompt":
                     Assert.IsNull(req.Params?["_meta"]?[GorynychProtocol.MetaPeerTerminal]);
                     var session = (string)req.Params!["sessionId"]!;
                     var message = Guid.NewGuid().ToString("D");
+                    Task Update(JsonObject update, string? owner = null) => agent.Rpc.SendNotificationAsync("session/update",
+                        new JsonObject { ["sessionId"] = owner ?? session, ["update"] = update });
+                    if (session == recipient && scenario == "previous")
+                    {
+                        // This output is still public but it belongs to the preceding foreground.
+                        await Update(Row("""{"sessionUpdate":"state_update","state":"running"}"""));
+                        await Update(Row("""{"sessionUpdate":"agent_message_chunk","messageId":"old-chunk","content":{"type":"text","text":"old streamed text"}}"""));
+                        await Update(Row("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}"""));
+                        // The projector buffers complete messages until it can rule out duplicate chunks.
+                        await Update(Row("""{"sessionUpdate":"agent_message","messageId":"old-message","content":[{"type":"text","text":"old buffered text"}]}"""));
+                    }
                     req.AfterResult(async () =>
                     {
-                        Task Update(JsonObject update) => agent.Rpc.SendNotificationAsync("session/update",
-                            new JsonObject { ["sessionId"] = session, ["update"] = update });
                         if (session == recipient)
                         {
                             await Update(Row("""{"sessionUpdate":"session_info_update","title":"Before foreground work"}"""));
@@ -59,19 +70,28 @@ public sealed class UpstreamV2PeerTurnTests
                         await Update(Row("""{"sessionUpdate":"state_update","state":"running"}"""));
                         await Update(new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = message });
                         if (session == recipient && scenario == "cancel") await cancelled.Task.WaitAsync(ct);
-                        if (session == recipient && scenario is "explicit" or "unresolved")
+                        if (session == recipient && scenario is "explicit" or "subagent" or "unresolved")
                         {
-                            await Update(Row("""{"sessionUpdate":"tool_call_update","toolCallId":"reply","name":"mcp__gorynych__reply_message","status":"pending","title":"reply","rawInput":{}}"""));
-                            await Update(new JsonObject
+                            var child = scenario == "subagent" ? "declared-child" : null;
+                            if (child is not null)
+                                await Update(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child });
+                            Task ReplyUpdate(JsonObject update)
+                            {
+                                if (child is not null)
+                                    update["_meta"] = new JsonObject { ["claudeCode"] = new JsonObject { ["parentToolUseId"] = "task-tool" } };
+                                return Update(update, child);
+                            }
+                            await ReplyUpdate(Row("""{"sessionUpdate":"tool_call_update","toolCallId":"reply","name":"mcp__gorynych__reply_message","status":"pending","title":"reply","rawInput":{}}"""));
+                            await ReplyUpdate(new JsonObject
                             {
                                 ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "reply",
                                 ["rawInput"] = new JsonObject { ["message_id"] = source, ["text"] = "explicit answer" },
                             });
-                            if (scenario == "explicit")
+                            if (scenario != "unresolved")
                             {
                                 var receipt = await replyMessage(source);
                                 accepted = (string)receipt!["messageId"]!;
-                                await Update(new JsonObject
+                                await ReplyUpdate(new JsonObject
                                 {
                                     ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "reply", ["status"] = "completed",
                                     ["rawOutput"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = receipt.ToJsonString() }),
@@ -86,7 +106,7 @@ public sealed class UpstreamV2PeerTurnTests
                             ["stopReason"] = session == recipient && scenario == "cancel" ? "cancelled" : "end_turn", ["background"] = new JsonArray(),
                         });
                     });
-                    return Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = message });
+                    return new JsonObject { ["messageId"] = message };
                 default:
                     throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
             }
@@ -157,12 +177,20 @@ public sealed class UpstreamV2PeerTurnTests
             $"Producer evidence: {report.PeerEvidence}");
         Assert.IsTrue(report.ProducerAck);
         Assert.AreEqual(scenario == "cancel" ? "cancelled" : "ended", report.Outcome);
-        if (scenario is "automatic" or "explicit")
+        if (scenario is "automatic" or "explicit" or "subagent" or "previous")
         {
             Assert.IsNotNull(report.PeerEvidence);
             Assert.AreEqual(reserved.Identity.PromptId, report.PeerEvidence.PromptId);
             Assert.AreEqual(accepted, report.PeerEvidence.AcceptedMessageId);
             Assert.AreEqual("foreground answer", service.ReportStorage.Read(report.ReportId, parent).Text);
+            var reply = service.ReplyMailbox.Read(parent, 0, 100, false).Single(row => (string?)row["replyTo"] == source);
+            Assert.AreEqual(accepted is null ? "foreground answer" : "explicit answer", (string?)reply["text"]);
+            if (scenario == "previous")
+            {
+                var journal = feed.Journal.ReadAll();
+                Assert.IsTrue(journal.Any(row => (string?)row["content"]?["text"] == "old streamed text"));
+                Assert.IsTrue(journal.Any(row => (string?)row["content"]?["text"] == "old buffered text"));
+            }
         }
         else Assert.IsNull(report.PeerEvidence);
     }

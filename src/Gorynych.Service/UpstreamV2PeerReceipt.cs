@@ -7,7 +7,8 @@ namespace Gorynych.Service;
 internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
 {
     const string ReplyTool = "mcp__gorynych__reply_message";
-    readonly Dictionary<string, ReplyCall> calls = new(StringComparer.Ordinal);
+    readonly Dictionary<(string? Child, string Tool), ReplyCall> calls = new();
+    readonly HashSet<string> children = new(StringComparer.Ordinal);
     bool incomplete;
     string? accepted;
 
@@ -20,14 +21,21 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
 
     public void Invalidate() => incomplete = true;
 
-    public void ObserveTool(JsonObject update)
+    public void DeclareChild(string? parent, string child)
     {
-        if (incomplete) return;
+        if (incomplete || (parent is not null && !children.Contains(parent))) return;
+        if (children.Count >= 64) { Invalidate(); return; }
+        children.Add(child);
+    }
+
+    public void ObserveTool(string? child, JsonObject update)
+    {
+        if (incomplete || (child is not null && !children.Contains(child))) return;
         var claude = (update["_meta"] as JsonObject)?["claudeCode"] as JsonObject;
-        if (claude?["parentToolUseId"] is not null) return;
+        if (child is null && claude?["parentToolUseId"] is not null) return;
         var name = UpdateMetadata.Text(update["name"]) ?? UpdateMetadata.Text(claude?["toolName"]);
         var id = UpdateMetadata.Text(update["toolCallId"]);
-        if (id is null || !calls.TryGetValue(id, out var call))
+        if (id is null || !calls.TryGetValue((child, id), out var call))
         {
             if (name != ReplyTool) return;
             if (id is not { Length: > 0 and <= 256 } || calls.Count >= 64)
@@ -35,7 +43,7 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
                 Invalidate();
                 return;
             }
-            calls.Add(id, call = new ReplyCall());
+            calls.Add((child, id), call = new ReplyCall());
         }
         else if (name is not null && name != ReplyTool)
         {

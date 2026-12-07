@@ -291,6 +291,8 @@ public static class GorynychProtocol
     public const string CapPeerTerminalAdapter = "gorynych/peerTerminalAdapter";
     public const string CapHostPeerTerminal = "gorynych/hostPeerTerminal";
     public const string MetaPeerTerminal = "gorynych/peerTerminal";
+    // Private to the adapter-host update envelope, stripped before buffering or forwarding.
+    public const string MetaBoundReportPrompt = "gorynych/boundReportPrompt";
     public const string CapClaudeObservationReceiver = "gorynych/claudeObservationReceiver";
     public const string CapClaudePromptObservation = "gorynych/claudePromptObservation";
     public const string CapHostClaudePromptObservation = "gorynych/hostClaudePromptObservation";

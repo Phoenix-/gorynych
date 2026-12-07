@@ -203,8 +203,9 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      and upstream support for insert-only delivery.
    - 3b (implemented): Hosted `claude-acp` negotiates P7 on ACP v2 when peer-turn replies
      are enabled. The bound foreground `idle` follows projected updates and seals the
-     turn. Reply receipts are matched to the originating mail in the foreground tool
-     stream; ambiguous evidence settles unknown. V1 and v1 fallback keep P7 off.
+     turn. Report text comes from the bound prompt's foreground updates. Reply receipts
+     are matched to the originating mail, including receipts from subagents declared
+     during that prompt. Ambiguous evidence settles unknown. V1 and v1 fallback keep P7 off.
      Steered mail still queues on v2. Its turn binding, report listing, and unread check
      wait for upstream insert-only delivery.
    - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`. Until then,
