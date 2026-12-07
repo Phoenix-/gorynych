@@ -11,6 +11,10 @@ public sealed partial class Conductor
     MailboxStore mailbox = null!;
     internal MailboxStore ReplyMailbox => mailbox;
     internal Action? BeforeMailboxMarkStarted { get; set; }
+    internal Func<Task>? BeforeSteerAuthorityForTests { get; set; }
+    internal Func<Task>? BeforeSteerDispatchForTests { get; set; }
+    internal Func<Task>? AfterSteerAuthorityForTests { get; set; }
+    internal Action<string>? BeforeMailboxTurnGateForTests { get; set; }
     internal Func<Task>? AfterMailboxResponseForTests { get; set; }
     internal Func<Task>? BeforeCoordinatorModeWaitForTests { get; set; }
     internal Action? BeforeCoordinatorArchiveWaitForTests { get; set; }
@@ -132,7 +136,8 @@ public sealed partial class Conductor
         if (reply && original?.Recipient != sender)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "No retained message with this ID was addressed to you.");
         var target = reply ? original!.Value.Sender : targetOrMessage;
-        var delivery = expectReply || delegation && !spawnContinuation || target.StartsWith("outside:", StringComparison.Ordinal)
+        var forcedQueue = expectReply || delegation && !spawnContinuation || target.StartsWith("outside:", StringComparison.Ordinal);
+        var delivery = forcedQueue
             ? "queue" : requestedDelivery ?? (reply || parentMessage || spawnContinuation ? "steer" : "queue");
         if (sender == target) throw new JsonRpcException(JsonRpcException.InvalidParams, "Send to another session, not yourself.");
         if (!reply && target.StartsWith("outside:", StringComparison.Ordinal))
@@ -161,7 +166,8 @@ public sealed partial class Conductor
             JsonObject Accept(JsonObject? assignment) => mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null,
                 approved, delegation, expectReply, schedule, coordinatorLifecycle: delegation && !spawnContinuation,
                 spawnAssignment: assignment, parentMessage: parentMessage,
-                delivery: assignment?["previousGeneration"] is not null ? "queue" : delivery);
+                delivery: assignment?["previousGeneration"] is not null ? "queue" : delivery,
+                forcedQueue: forcedQueue || assignment?["previousGeneration"] is not null);
             if (spawnContinuation) store.AcceptSpawnContinuation(target, sender, assignment => Accept(assignment));
             else Accept(null);
         }
@@ -260,6 +266,7 @@ public sealed partial class Conductor
         var completed = false;
         try
         {
+            if (BeforeSteerDispatchForTests is { } beforeDispatch) await beforeDispatch();
             await gate.WaitAsync(cleanupStop.Token);
             try
             {
@@ -272,57 +279,77 @@ public sealed partial class Conductor
                 var batch = pending.Where(e => (string?)e["sender"] == sender && (long)e["sequence"]! <= sequence && (bool?)e["started"] != true).ToArray();
                 if (batch.Any(e => MailboxStore.IsCoordinatorItem(e) || (bool?)e["expectReply"] == true ||
                     (bool?)e["delegation"] == true && (bool?)e["spawnAssignment"] != true || e["machineOrigin"] is not null ||
-                    (bool?)e["peerAutoReply"] == true || e["reminderFor"] is not null || (string?)e["sender"] == "service")) return;
+                    (bool?)e["peerAutoReply"] == true || e["reminderFor"] is not null || (string?)e["sender"] == "service" ||
+                    (bool?)e["forcedQueue"] == true || e["previousAssignmentGeneration"] is not null)) return;
                 using var use = await UseAsync(recipient, cleanupStop.Token);
                 // A definite unsupported host never takes a handoff claim: a restart here must
                 // leave this message queued rather than turn it into an uncertain delivery.
                 if (!HostOf(use.Record).Steers || use.Feed.OpenedReadOnly) return;
-                foreach (var item in batch)
-                    if (!sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(recipient) && !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true)
-                    {
-                        try { await ConfirmAskIntoFullAccessAsync(sender, use.Record, (string)item["text"]!, cleanupStop.Token); }
-                        catch (JsonRpcException e) { FailMailbox(item, e.Message, uncertain: false); return; }
-                    }
-                var spawn = batch.FirstOrDefault(e => (bool?)e["spawnAssignment"] == true);
-                bool Claim() => mailbox.ClaimSteerBatch(batch);
-                var claimed = spawn is null ? Claim() : store.ClaimSpawnContinuation(recipient, sender, (string)spawn["assignmentId"]!,
-                    (string)spawn["assignmentGeneration"]!, Claim, (long)spawn["sequence"]!);
-                if (!claimed) return;
-                var id = (string)selected["id"]!;
-                var text = string.Join("\n\n", batch.Select(e => InboxPrompt(e, recipient)));
-                var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "peer", [GorynychProtocol.MetaSender] = sender.StartsWith("outside:", StringComparison.Ordinal) ? "outside_agent" : sender,
-                    [GorynychProtocol.MetaMailboxMessage] = id };
-                if (!sender.StartsWith("outside:", StringComparison.Ordinal)) meta[GorynychProtocol.MetaFromSessionId] = sender;
-                InsertResult result;
+                if (BeforeSteerAuthorityForTests is { } beforeAuthority) await beforeAuthority();
+                await use.Feed.ReminderModeGate.WaitAsync(cleanupStop.Token);
                 try
                 {
-                    result = await InsertMessageAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
-                        new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta), cleanupStop.Token);
+                    var approved = new HashSet<string>(StringComparer.Ordinal);
+                    while (true)
+                    {
+                        var item = batch.FirstOrDefault(e => !sender.StartsWith("outside:", StringComparison.Ordinal) &&
+                            InFullAccess(recipient) && !InFullAccess(sender) && (bool?)e["approvedFullAccess"] != true &&
+                            !approved.Contains((string)e["id"]!));
+                        if (item is null) break;
+                        use.Feed.ReminderModeGate.Release();
+                        JsonRpcException? refusal = null;
+                        try { await ConfirmAskIntoFullAccessAsync(sender, use.Record, (string)item["text"]!, cleanupStop.Token); }
+                        catch (JsonRpcException e) { refusal = e; }
+                        finally { await use.Feed.ReminderModeGate.WaitAsync(CancellationToken.None); }
+                        if (refusal is not null)
+                        {
+                            FailMailbox(item, refusal.Message, uncertain: false); return;
+                        }
+                        approved.Add((string)item["id"]!);
+                    }
+                    if (AfterSteerAuthorityForTests is { } afterAuthority) await afterAuthority();
+                    var spawn = batch.FirstOrDefault(e => (bool?)e["spawnAssignment"] == true);
+                    bool Claim() => mailbox.ClaimSteerBatch(batch);
+                    var claimed = spawn is null ? Claim() : store.ClaimSpawnContinuation(recipient, sender, (string)spawn["assignmentId"]!,
+                        (string)spawn["assignmentGeneration"]!, Claim, (long)spawn["sequence"]!);
+                    if (!claimed) return;
+                    var id = (string)selected["id"]!;
+                    var text = string.Join("\n\n", batch.Select(e => InboxPrompt(e, recipient)));
+                    var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "peer", [GorynychProtocol.MetaSender] = sender.StartsWith("outside:", StringComparison.Ordinal) ? "outside_agent" : sender,
+                        [GorynychProtocol.MetaMailboxMessage] = id };
+                    if (!sender.StartsWith("outside:", StringComparison.Ordinal)) meta[GorynychProtocol.MetaFromSessionId] = sender;
+                    InsertResult result;
+                    try
+                    {
+                        result = await InsertMessageAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
+                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta), cleanupStop.Token);
+                    }
+                    catch (Exception e)
+                    {
+                        var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                        mailbox.FailSteerBatch(batch, recipient, e.Message, notify);
+                        if (notify is not null) QueueMailbox(notify);
+                        return;
+                    }
+                    if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
+                    {
+                        mailbox.MarkSteerBatchDelivered(batch, recipient);
+                        completed = true;
+                    }
+                    else if (result.Outcome is InsertOutcome.PromptRequired or InsertOutcome.Refused)
+                    {
+                        mailbox.ReleaseSteerBatch(batch);
+                        QueueMailbox(recipient);
+                    }
+                    else
+                    {
+                        var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                        mailbox.FailSteerBatch(batch, recipient, result.Error?.Message ?? "Delivery is uncertain.", notify);
+                        if (notify is not null) QueueMailbox(notify);
+                        completed = true;
+                    }
                 }
-                catch (Exception e)
-                {
-                    var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
-                    mailbox.FailSteerBatch(batch, recipient, e.Message, notify);
-                    if (notify is not null) QueueMailbox(notify);
-                    return;
-                }
-                if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
-                {
-                    mailbox.MarkSteerBatchDelivered(batch, recipient);
-                    completed = true;
-                }
-                else if (result.Outcome is InsertOutcome.PromptRequired or InsertOutcome.Refused)
-                {
-                    mailbox.ReleaseSteerBatch(batch);
-                    QueueMailbox(recipient);
-                }
-                else
-                {
-                    var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
-                    mailbox.FailSteerBatch(batch, recipient, result.Error?.Message ?? "Delivery is uncertain.", notify);
-                    if (notify is not null) QueueMailbox(notify);
-                    completed = true;
-                }
+                finally { use.Feed.ReminderModeGate.Release(); }
             }
             finally { gate.Release(); }
         }
@@ -359,6 +386,16 @@ public sealed partial class Conductor
                 if (item is null) break;
                 try
                 {
+                    if ((bool?)item["started"] == true && (string?)item["steerBatch"] is { Length: > 0 } batchId)
+                    {
+                        var batch = mailbox.StartedSteerBatch(recipient, batchId);
+                        if (batch.Count == 0) continue;
+                        var sender = (string)batch[0]["sender"]!;
+                        var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                        mailbox.FailSteerBatch(batch, recipient, "Delivery was interrupted after handoff began; processing is uncertain. It was not replayed.", notify);
+                        if (notify is not null) QueueMailbox(notify);
+                        continue;
+                    }
                     if ((bool?)item["started"] == true)
                         throw new IOException("Delivery was interrupted after handoff began; processing is uncertain. It was not replayed.");
                     await DeliverMailboxTurnAsync(item, cleanupStop.Token);
@@ -427,7 +464,25 @@ public sealed partial class Conductor
         using var use = suppliedUse ?? await UseAsync(recipient, ct);
         var rpc = suppliedRpc ?? (await EnsureLiveAsync(use.Record, ct)).Item1;
         var feed = use.Feed;
-        if (!suppliedGates) await feed.TurnGate.WaitAsync(ct);
+        if (!suppliedGates)
+        {
+            BeforeMailboxTurnGateForTests?.Invoke(id);
+            await feed.TurnGate.WaitAsync(ct);
+            try
+            {
+                if (!MailboxStore.IsCoordinatorNotice(item))
+                {
+                    var current = mailbox.Find(id);
+                    if (current is null || (long?)current["sequence"] != (long?)item["sequence"] ||
+                        (bool?)current["started"] == true || (bool?)current["delivered"] == true)
+                    {
+                        feed.TurnGate.Release();
+                        return;
+                    }
+                }
+            }
+            catch { feed.TurnGate.Release(); throw; }
+        }
         var forwardHeld = suppliedGates;
         feed.Activity.Begin();
         string? promptId = null;

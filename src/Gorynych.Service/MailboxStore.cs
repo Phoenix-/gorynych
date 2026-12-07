@@ -76,7 +76,7 @@ internal sealed partial class MailboxStore
     // cannot be reused with different contents, including a different sender or recipient.
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
-        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false, string delivery = "queue")
+        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false, string delivery = "queue", bool forcedQueue = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -124,11 +124,12 @@ internal sealed partial class MailboxStore
                 }
             }
             if (parentMessage) item["parentMessage"] = true;
+            if (forcedQueue) item["forcedQueue"] = true;
             if (expectReply) item["expectReply"] = true;
             replacement.Add((JsonNode)item);
             var peerAcceptance = RecordPeerAcceptance(replacement, requestId, sender, recipient, replyTo, next + 1);
             var waits = AdmitOrResolveWait(requestId, sender, recipient, text, replyTo, expectReply, schedule);
-            if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) { item["coordinatorReply"] = true; item["delivery"] = "queue"; }
+            if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) { item["coordinatorReply"] = true; item["delivery"] = "queue"; item["forcedQueue"] = true; }
             var admitted = delegation && spawnAssignment is null ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
             Save(replacement, next + 1, trimmed, waits, admitted,
                 completionClaimId: peerAcceptance ? "peer-accept:" + requestId : null);
@@ -225,11 +226,13 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var copy = entries.DeepClone().AsArray();
+            var batchId = (string)batch[^1]["id"]!;
             foreach (var expected in batch)
             {
                 var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"]);
                 if (row is null || !JsonNode.DeepEquals(row, expected) || (bool?)row["started"] == true || (bool?)row["delivered"] == true) return false;
                 row["started"] = true;
+                row["steerBatch"] = batchId;
             }
             Save(copy, next);
             return true;
@@ -244,10 +247,18 @@ internal sealed partial class MailboxStore
             foreach (var expected in batch)
             {
                 var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] && (long?)e["sequence"] == (long?)expected["sequence"]);
-                if (row is not null && (bool?)row["delivered"] != true) row.Remove("started");
+                if (row is not null && (bool?)row["delivered"] != true) { row.Remove("started"); row.Remove("steerBatch"); }
             }
             Save(copy, next);
         }
+    }
+
+    internal IReadOnlyList<JsonObject> StartedSteerBatch(string recipient, string batchId)
+    {
+        lock (gate) return entries.OfType<JsonObject>()
+            .Where(e => (string?)e["recipient"] == recipient && (string?)e["steerBatch"] == batchId &&
+                (bool?)e["started"] == true && (bool?)e["delivered"] != true)
+            .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
     }
 
     internal void MarkSteerBatchDelivered(IReadOnlyList<JsonObject> batch, string recipient) => FinishSteerBatch(batch, recipient, null, null);
