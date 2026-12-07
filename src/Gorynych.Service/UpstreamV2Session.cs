@@ -52,11 +52,6 @@ internal sealed class UpstreamV2Session
             terminalState = null;
         }
 
-        public void DeclareChild(string? parent, string child)
-        {
-            if (IsBound) receipt?.DeclareChild(parent, child);
-        }
-
         public void ObserveTool(string? child, JsonObject row)
         {
             if (IsBound) receipt?.ObserveTool(child, row);
@@ -137,12 +132,6 @@ internal sealed class UpstreamV2Session
     public bool ProjectPermission(JsonObject permission)
     {
         lock (gate) return updates.ProjectPermission(permission);
-    }
-
-    public void DeclarePeerChild(string? parent, string child)
-    {
-        lock (gate)
-            if (replay is null || replay.Task.IsCompleted) prompt?.DeclareChild(parent, child);
     }
 
     public void ObservePeerChildTool(string child, JsonObject row)

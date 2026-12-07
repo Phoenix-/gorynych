@@ -16,6 +16,7 @@ public sealed class UpstreamV2PeerTurnTests
     [DataRow("automatic", "automatic_reply_accepted")]
     [DataRow("explicit", "explicit_reply_accepted")]
     [DataRow("subagent", "explicit_reply_accepted")]
+    [DataRow("resumed-subagent", "explicit_reply_accepted")]
     [DataRow("previous", "automatic_reply_accepted")]
     [DataRow("unresolved", "outcome_unknown")]
     [DataRow("cancel", "cancelled")]
@@ -27,6 +28,10 @@ public sealed class UpstreamV2PeerTurnTests
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var source = Guid.NewGuid().ToString("N");
+        const string childId = "declared-child";
+        const string launchChild = "Launch the child in this earlier prompt.";
+        var resumesChild = scenario == "resumed-subagent";
+        var usesChild = scenario == "subagent" || resumesChild;
         string? recipient = null;
         string? accepted = null;
         Func<string, Task<JsonNode?>> replyMessage = null!;
@@ -48,6 +53,7 @@ public sealed class UpstreamV2PeerTurnTests
                     Assert.IsNull(req.Params?["_meta"]?[GorynychProtocol.MetaPeerTerminal]);
                     var session = (string)req.Params!["sessionId"]!;
                     var message = Guid.NewGuid().ToString("D");
+                    var firstChildPrompt = resumesChild && (string?)req.Params?["prompt"]?[0]?["text"] == launchChild;
                     Task Update(JsonObject update, string? owner = null) => agent.Rpc.SendNotificationAsync("session/update",
                         new JsonObject { ["sessionId"] = owner ?? session, ["update"] = update });
                     if (session == recipient && scenario == "previous")
@@ -61,7 +67,7 @@ public sealed class UpstreamV2PeerTurnTests
                     }
                     req.AfterResult(async () =>
                     {
-                        if (session == recipient)
+                        if (session == recipient && !firstChildPrompt)
                         {
                             await Update(Row("""{"sessionUpdate":"session_info_update","title":"Before foreground work"}"""));
                             await Update(Row("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"tool_call","toolCallId":"background"}]}"""));
@@ -70,11 +76,18 @@ public sealed class UpstreamV2PeerTurnTests
                         await Update(Row("""{"sessionUpdate":"state_update","state":"running"}"""));
                         await Update(new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = message });
                         if (session == recipient && scenario == "cancel") await cancelled.Task.WaitAsync(ct);
-                        if (session == recipient && scenario is "explicit" or "subagent" or "unresolved")
+                        if (firstChildPrompt)
                         {
-                            var child = scenario == "subagent" ? "declared-child" : null;
-                            if (child is not null)
+                            await Update(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = childId });
+                            await Update(Row("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}"""), childId);
+                        }
+                        else if (session == recipient && (usesChild || scenario is "explicit" or "unresolved"))
+                        {
+                            var child = usesChild ? childId : null;
+                            if (child is not null && !resumesChild)
                                 await Update(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child });
+                            if (resumesChild)
+                                await Update(Row("""{"sessionUpdate":"state_update","state":"running"}"""), childId);
                             Task ReplyUpdate(JsonObject update)
                             {
                                 if (child is not null)
@@ -127,6 +140,12 @@ public sealed class UpstreamV2PeerTurnTests
         }
         var parent = await NewSession();
         recipient = await NewSession();
+        if (resumesChild)
+        {
+            var first = await client.Rpc.RequestAsync<PromptRequest, PromptResponse>("session/prompt",
+                new PromptRequest { SessionId = recipient, Prompt = [new TextContent { Text = launchChild }] }, ct);
+            Assert.AreEqual(StopReason.EndTurn, first.StopReason);
+        }
         replyMessage = async id =>
         {
             await using var peer = await TestClient.ConnectAsync(service, agent: Name);
@@ -177,7 +196,7 @@ public sealed class UpstreamV2PeerTurnTests
             $"Producer evidence: {report.PeerEvidence}");
         Assert.IsTrue(report.ProducerAck);
         Assert.AreEqual(scenario == "cancel" ? "cancelled" : "ended", report.Outcome);
-        if (scenario is "automatic" or "explicit" or "subagent" or "previous")
+        if (usesChild || scenario is "automatic" or "explicit" or "previous")
         {
             Assert.IsNotNull(report.PeerEvidence);
             Assert.AreEqual(reserved.Identity.PromptId, report.PeerEvidence.PromptId);

@@ -323,12 +323,10 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         {
             var root = owner ?? id;
             if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))
-            {
-                var newlyDeclared = subagents.RootOf(child) is null;
-                if (subagents.Announce(id, child, root) && newlyDeclared && sessions.TryGetValue(root, out var rootSession))
-                    rootSession.DeclarePeerChild(owner is null ? null : id, child);
-            }
+                subagents.Announce(id, child, root);
         }
+        // SendMessage can resume a child under its existing ID. Ownership is
+        // connection-wide, while the root prompt bounds which tool updates count.
         if (owner is not null && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update" &&
             sessions.TryGetValue(owner, out var ownerSession))
             ownerSession.ObservePeerChildTool(id, update);

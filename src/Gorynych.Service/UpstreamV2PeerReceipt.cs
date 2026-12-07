@@ -8,7 +8,6 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
 {
     const string ReplyTool = "mcp__gorynych__reply_message";
     readonly Dictionary<(string? Child, string Tool), ReplyCall> calls = new();
-    readonly HashSet<string> children = new(StringComparer.Ordinal);
     bool incomplete;
     string? accepted;
 
@@ -21,16 +20,9 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
 
     public void Invalidate() => incomplete = true;
 
-    public void DeclareChild(string? parent, string child)
-    {
-        if (incomplete || (parent is not null && !children.Contains(parent))) return;
-        if (children.Count >= 64) { Invalidate(); return; }
-        children.Add(child);
-    }
-
     public void ObserveTool(string? child, JsonObject update)
     {
-        if (incomplete || (child is not null && !children.Contains(child))) return;
+        if (incomplete) return;
         var claude = (update["_meta"] as JsonObject)?["claudeCode"] as JsonObject;
         if (child is null && claude?["parentToolUseId"] is not null) return;
         var name = UpdateMetadata.Text(update["name"]) ?? UpdateMetadata.Text(claude?["toolName"]);
