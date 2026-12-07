@@ -3029,7 +3029,7 @@ public sealed partial class Conductor : IAsyncDisposable
         Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
         RefuseSystemPrompt(request.SystemPrompt);
-        using var use = await UseAsync(request.SessionId, ct, (string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
         var record = use.Record;
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
@@ -3069,7 +3069,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var after = ReplayFrom(request.Meta?[GorynychProtocol.MetaReplayFrom]);
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
-        using var use = await UseAsync(request.SessionId, ct, (string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var (rpc, opened) = await EnsureLiveAsync(use.Record, ct);
@@ -3198,7 +3198,7 @@ public sealed partial class Conductor : IAsyncDisposable
             prompt.Meta[GorynychProtocol.MetaPromptId] = promptId;
             if (request.Params is JsonObject forwarded) forwarded["_meta"] = prompt.Meta.DeepClone();
         }
-        using var use = await UseAsync(prompt.SessionId, ct, (string?)prompt.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
+        using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
         var key = use.Feed.BeginPrompt(promptId);
         // A restart that began while this prompt found its session saw nothing in progress: refused
@@ -3985,7 +3985,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// never unloaded under it. While a discard, deletion or unload of the session is under way
     /// this waits for its outcome; a session that is gone by then is not found.
     /// </summary>
-    async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null)
+    async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null,
+        bool preferCurrentOwnerIfBlocked = false)
     {
         await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
@@ -3994,7 +3995,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
-            record = await SwitchDriverAsync(record, feed, requestedAgent, ct);
+            record = await SwitchDriverAsync(record, feed, requestedAgent, ct, preferCurrentOwnerIfBlocked);
             lock (maintenanceGate)
             {
                 if (IsStopping(record.Agent)) throw Unavailable(record.Agent);
@@ -4008,6 +4009,12 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
+    Task<SessionUse> UseClientSessionAsync(ClientConnection client, string sessionId, JsonObject? meta, CancellationToken ct)
+    {
+        var explicitAgent = (string?)meta?[GorynychProtocol.MetaAgent];
+        return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null);
+    }
+
     static readonly string[][] SharedNativeFamilies = [["claude", "claude-acp"], ["codex", "codex-acp"]];
 
     static bool SameFamily(string a, string b) => a == b || SharedNativeFamilies.Any(f => f.Contains(a) && f.Contains(b));
@@ -4015,17 +4022,26 @@ public sealed partial class Conductor : IAsyncDisposable
     // Called with LifeGate held, before registering the new use. Existing uses and clients
     // hold the old driver; closing it and changing the durable owner form one transaction
     // with respect to other session uses.
-    internal async Task<SessionRecord> SwitchDriverAsync(SessionRecord record, SessionFeed feed, string? requested, CancellationToken ct)
+    internal async Task<SessionRecord> SwitchDriverAsync(SessionRecord record, SessionFeed feed, string? requested, CancellationToken ct,
+        bool preferCurrentOwnerIfBlocked = false)
     {
         if (requested is null || requested == record.Agent || !SameFamily(requested, record.Agent)) return record;
-        JsonRpcException Refusal() => new(JsonRpcException.InvalidParams,
-            $"Session {record.SessionId} is in use by {record.Agent}; close it there or wait for its work to finish, then try again.");
+        SessionRecord Blocked()
+        {
+            if (preferCurrentOwnerIfBlocked) return record;
+            throw new JsonRpcException(JsonRpcException.InvalidParams,
+                $"Session {record.SessionId} is in use by {record.Agent}; close it there or wait for its work to finish, then try again.");
+        }
         if (!agents.ContainsKey(requested)) throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent {requested}");
-        if (IsStopping(requested)) throw Unavailable(requested);
-        if (feed.Users > 0 || feed.Clients().Any(c => c.AgentScope is null || c.AgentScope == record.Agent) ||
+        if (IsStopping(requested))
+        {
+            if (preferCurrentOwnerIfBlocked) return record;
+            throw Unavailable(requested);
+        }
+        if (record.SwitchedOpenPending || feed.Users > 0 || feed.Clients().Length > 0 ||
             feed.TurnRunning || feed.PendingRequests > 0 || feed.Asking > 0 || feed.HasBackgroundWork || feed.HasSteeringInFlight)
-            throw Refusal();
-        if (await HoldCompletionForCleanupAsync(record.SessionId, ct)) throw Refusal();
+            return Blocked();
+        if (await HoldCompletionForCleanupAsync(record.SessionId, ct)) return Blocked();
         var old = HostOf(record);
         // Settle a recorded host only when it is confirmed gone. A live but disconnected
         // host must reattach before ownership can be transferred.
@@ -4036,16 +4052,16 @@ public sealed partial class Conductor : IAsyncDisposable
             record = store.Get(record.SessionId) ?? throw NotFound(record.SessionId);
         }
         if (record.HostPrompts is { Count: > 0 } || old.HasUnattachedHost(record) ||
-            (record.HostOf is not null && old.RouteOf(record.SessionId) is null)) throw Refusal();
+            (record.HostOf is not null && old.RouteOf(record.SessionId) is null)) return Blocked();
         if (old.RouteOf(record.SessionId) is { } route)
         {
-            if (!route.CanClose || !OpensElsewhere(route, feed)) throw Refusal();
+            if (!route.CanClose || !OpensElsewhere(route, feed)) return Blocked();
             await feed.OpenGate.WaitAsync(ct);
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
-                if (!await CloseInAgentAsync(old, route.Rpc, record.SessionId, ct, timeout.Token)) throw Refusal();
+                if (!await CloseInAgentAsync(old, route.Rpc, record.SessionId, ct, timeout.Token)) return Blocked();
             }
             finally { feed.OpenGate.Release(); }
         }

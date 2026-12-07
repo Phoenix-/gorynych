@@ -9,7 +9,8 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class SharedNativeGuardTests
 {
-    static ScriptedAdapter Adapter(string name) => new(name, async (agent, req, ct) =>
+    static ScriptedAdapter Adapter(string name, Func<ScriptedAgent, PromptRequest, CancellationToken, Task>? onPrompt = null)
+        => new(name, async (agent, req, ct) =>
     {
         switch (req.Method)
         {
@@ -19,7 +20,8 @@ public sealed class SharedNativeGuardTests
             case AcpMethods.Agent.SessionResume:
             case AcpMethods.Agent.SessionClose: return new JsonObject();
             case AcpMethods.Agent.SessionPrompt:
-                await agent.Update("shared", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = name } });
+                if (onPrompt is not null) await onPrompt(agent, req.ParamsAs<PromptRequest>(), ct);
+                else await agent.Update("shared", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = name } });
                 return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
             default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
         }
@@ -40,7 +42,9 @@ public sealed class SharedNativeGuardTests
             await using var second = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
             var list = await second.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
             Assert.AreEqual("claude", (string?)list.Sessions.Single().Meta![GorynychProtocol.MetaAgent]);
-            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
+            var explicitLoad = Load();
+            explicitLoad.Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "claude-acp" };
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(explicitLoad)));
             StringAssert.Contains(error.Message, "claude");
             StringAssert.Contains(error.Message, "close");
         }
@@ -61,14 +65,86 @@ public sealed class SharedNativeGuardTests
         await using var first = await TestClient.ConnectAsync(conductor, agent: "claude");
         await using var second = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
         await first.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
-        async Task<bool> Open(TestClient client)
-        {
-            try { await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())); return true; }
-            catch (JsonRpcException) { return false; }
-        }
-        var results = await Task.WhenAll(Open(first), Open(second));
-        Assert.AreEqual(1, results.Count(x => x));
+        Task<JsonNode?> Open(TestClient client) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+        await Task.WhenAll(Open(first), Open(second));
         Assert.AreEqual(1, a.Methods.Count(m => m == AcpMethods.Agent.SessionLoad) + b.Methods.Count(m => m == AcpMethods.Agent.SessionLoad));
+    }
+
+    [TestMethod]
+    [DataRow(AcpMethods.Agent.SessionLoad)]
+    [DataRow(AcpMethods.Agent.SessionResume)]
+    public async Task FamilyClientAttachesToRunningDriverAndKeepsItAfterTurn(string method)
+    {
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Adapter("codex", async (agent, prompt, ct) =>
+        {
+            if (((TextContent)prompt.Prompt[0]).Text == "first")
+            {
+                await agent.Update("shared", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "before attach;" } });
+                running.SetResult();
+                await release.Task.WaitAsync(ct);
+                await agent.Update("shared", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "after attach;" } });
+            }
+            else
+            {
+                var response = await agent.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(
+                    AcpMethods.Client.SessionRequestPermission, new RequestPermissionRequest
+                    {
+                        SessionId = "shared",
+                        ToolCall = new ToolCallUpdate { ToolCallId = "approval", Title = "Run a command" },
+                        Options = [new PermissionOption { OptionId = "allow", Name = "Allow", Kind = PermissionOptionKind.AllowOnce }],
+                    }, ct);
+                Assert.AreEqual("allow", ((SelectedPermissionOutcome)response.Outcome).OptionId);
+                await agent.Update("shared", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "follow-up;" } });
+            }
+        });
+        var b = Adapter("codex-acp");
+        var wait = TimeSpan.FromSeconds(10);
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), a, b);
+        conductor.Store.Update("shared", "codex", r => r.Cwd = Path.GetTempPath());
+        await using var viewer = await TestClient.ConnectAsync(conductor, agent: "codex-acp");
+        await using (var original = await TestClient.ConnectAsync(conductor, agent: "codex"))
+        {
+            var turn = SendPrompt(original, "first");
+            try
+            {
+                await running.Task.WaitAsync(wait);
+                await LinkHarness.Until(() => original.Text().Contains("before attach;", StringComparison.Ordinal), "the first update");
+                conductor.Feed("shared").CaptureState(new JsonObject
+                {
+                    ["modes"] = new JsonObject { ["currentModeId"] = "codex-mode" },
+                    ["configOptions"] = new JsonArray(new JsonObject { ["id"] = "codex-option" }),
+                });
+                var parameters = AcpJson.ToNode(Load())!.AsObject();
+                if (method == AcpMethods.Agent.SessionResume)
+                    parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaReplayFrom] = new JsonObject { ["type"] = "start" } };
+                var response = await viewer.Rpc.SendRequestAsync(method, parameters).WaitAsync(wait);
+                Assert.AreEqual("codex-mode", (string?)response?["modes"]?["currentModeId"]);
+                Assert.AreEqual("codex-option", (string?)response?["configOptions"]?[0]?["id"]);
+                StringAssert.Contains(viewer.Text(), "before attach;");
+                await viewer.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = "shared" });
+                using var deadline = new CancellationTokenSource(wait);
+                while (true)
+                {
+                    lock (a.Methods)
+                        if (a.Methods.Contains(AcpMethods.Agent.SessionCancel)) break;
+                    await Task.Delay(10, deadline.Token);
+                }
+            }
+            finally { release.TrySetResult(); }
+            await turn.WaitAsync(wait);
+        }
+        await SendPrompt(viewer, "second").WaitAsync(wait);
+        Assert.AreEqual("before attach;after attach;follow-up;", viewer.Text());
+        Assert.AreEqual(1, viewer.Approvals.Count);
+        Assert.AreEqual("codex", conductor.Store.Get("shared")!.Agent);
+        Assert.IsFalse(a.Methods.Contains(AcpMethods.Agent.SessionClose));
+        Assert.IsFalse(b.Methods.Contains(AcpMethods.Agent.SessionLoad));
+
+        static Task<PromptResponse> SendPrompt(TestClient client, string text) =>
+            client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = "shared", Prompt = [new TextContent { Text = text }] });
     }
 
     [TestMethod]
@@ -134,6 +210,8 @@ public sealed class SharedNativeGuardTests
         var feed = conductor.Feed("shared");
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => conductor.SwitchDriverAsync(record, feed, "claude-acp", CancellationToken.None));
         Assert.AreEqual("claude", conductor.Store.Get("shared")!.Agent);
+        var existing = await conductor.SwitchDriverAsync(record, feed, "claude-acp", CancellationToken.None, preferCurrentOwnerIfBlocked: true);
+        Assert.AreEqual("claude", existing.Agent);
         launcher.Alive = false;
         var switched = await conductor.SwitchDriverAsync(record, feed, "claude-acp", CancellationToken.None);
         Assert.AreEqual("claude-acp", switched.Agent);
@@ -180,6 +258,12 @@ public sealed class SharedNativeGuardTests
             await using var target = await TestClient.ConnectAsync(first, agent: "claude-acp");
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
             Assert.IsTrue(first.Store.Get("shared")!.SwitchedOpenPending);
+
+            // The old scope follows the pending owner, and receives its actual open error.
+            await using var oldScope = await TestClient.ConnectAsync(first, agent: "claude");
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => oldScope.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
+            StringAssert.Contains(error.Message, "new driver failed");
+            Assert.AreEqual("claude-acp", first.Store.Get("shared")!.Agent);
         }
         await using (var second = TestDirs.Conductor(dir, Adapter("claude"), Failing()))
         {
