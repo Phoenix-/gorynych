@@ -2718,23 +2718,31 @@ public sealed partial class Conductor : IAsyncDisposable
             var quieter = feed.Quieter;
             var move = await TryMoveAsync(record.SessionId, holdingTurn, ct);
             if (move == Move.Done) break;
-            if (move == Move.Stay || !holdingTurn) return (stale.Rpc, null);
+            if (move == Move.Stay || !holdingTurn)
+            {
+                if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
+                    throw new JsonRpcException(JsonRpcException.InternalError, $"Session {record.SessionId} must finish opening after its driver changed; wait for its host to become available and try again.");
+                return (stale.Rpc, null);
+            }
             await Task.WhenAny(quieter, Task.Delay(MoveRetry, ct));
             ct.ThrowIfCancellationRequested();
         }
-        if (host.RouteOf(record.SessionId) is { } on) return (on.Rpc, null);
+        if (host.RouteOf(record.SessionId) is { } on && store.Get(record.SessionId)?.SwitchedOpenPending != true) return (on.Rpc, null);
         if (!wasOpen) await host.AwaitHostOfAsync(record, ct);
         var gate = feed.OpenGate;
         await gate.WaitAsync(ct);
         try
         {
-            if (host.RouteOf(record.SessionId) is { } open) return (open.Rpc, null);
+            if (host.RouteOf(record.SessionId) is { } open)
+                return store.Get(record.SessionId)?.SwitchedOpenPending == true
+                    ? (open.Rpc, await OpenAsync(host, open.Rpc, record, ct)) : (open.Rpc, null);
             var rpc = await host.OpenTargetAsync(record.SessionId, ct);
             // A host that came back with it open while this waited for a host: it is open there.
             if (host.RouteOf(record.SessionId) is { } came)
             {
                 host.DoneOpening(rpc);
-                return (came.Rpc, null);
+                return store.Get(record.SessionId)?.SwitchedOpenPending == true
+                    ? (came.Rpc, await OpenAsync(host, came.Rpc, record, ct)) : (came.Rpc, null);
             }
             try
             {
@@ -2899,7 +2907,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = options.DeepClone() },
                 except: null, () => { }, journal: false);
         await SetInteractivityAsync(feed, readOnly, rpc);
-        feed.SwitchedOpenSucceeded();
+        CompleteSwitchedOpen(record);
         return opened as JsonObject;
     }
 
@@ -3039,7 +3047,7 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) when (e is JsonRpcException or IOException)
         {
             // A session the journal has never seen has its history only in an agent that loads: as before, the error is the answer.
-            if (use.Switched || feed.SwitchedOpenPending || (feed.Journal.Count == 0 && host.CanLoad)) throw;
+            if (store.Get(record.SessionId)?.SwitchedOpenPending == true || (feed.Journal.Count == 0 && host.CanLoad)) throw;
             // The history is still worth showing even if the agent cannot take the session now.
             ServiceLog.Warn($"{host.Name}: cannot reopen {record.SessionId}: {e.Message}");
             response = [];
@@ -3957,12 +3965,11 @@ public sealed partial class Conductor : IAsyncDisposable
     /// A registered operation on a session (see <see cref="UseAsync"/>); disposing it ends the
     /// registration, then lets the conductor close the session if nothing holds it any more.
     /// </summary>
-    internal sealed class SessionUse(SessionFeed feed, SessionRecord record, Action ended, bool switched = false) : IDisposable
+    internal sealed class SessionUse(SessionFeed feed, SessionRecord record, Action ended) : IDisposable
     {
         int done;
         public SessionFeed Feed { get; } = feed;
         public SessionRecord Record { get; } = record;
-        public bool Switched { get; } = switched;
 
         public void Dispose()
         {
@@ -3987,14 +3994,13 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
-            var previousAgent = record.Agent;
             record = await SwitchDriverAsync(record, feed, requestedAgent, ct);
             lock (maintenanceGate)
             {
                 if (IsStopping(record.Agent)) throw Unavailable(record.Agent);
                 feed.EnterUse();
             }
-            return new SessionUse(feed, record, () => IdleFromNow(sessionId), previousAgent != record.Agent);
+            return new SessionUse(feed, record, () => IdleFromNow(sessionId));
         }
         finally
         {
@@ -4045,7 +4051,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         try
         {
-            var switched = store.Update(record.SessionId, record.Agent, r => { r.Agent = requested; r.HostOf = null; r.HostSlot = null; r.HostSeen = null; }, durable: true) ?? throw NotFound(record.SessionId);
+            var switched = store.Update(record.SessionId, record.Agent, r => { r.Agent = requested; r.SwitchedOpenPending = true; r.HostOf = null; r.HostSlot = null; r.HostSeen = null; }, durable: true) ?? throw NotFound(record.SessionId);
             feed.ClearConfiguration();
             return switched;
         }
@@ -4053,8 +4059,21 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Update keeps its change in memory on a write failure. Restore the old owner
             // so no later request can open the new driver without durable ownership.
-            store.Update(record.SessionId, record.Agent, r => { r.Agent = record.Agent; r.HostOf = record.HostOf; r.HostSlot = record.HostSlot; r.HostSeen = record.HostSeen; });
+            store.Update(record.SessionId, record.Agent, r => { r.Agent = record.Agent; r.SwitchedOpenPending = record.SwitchedOpenPending; r.HostOf = record.HostOf; r.HostSlot = record.HostSlot; r.HostSeen = record.HostSeen; });
             throw new JsonRpcException(JsonRpcException.InternalError, $"Could not save the session owner: {e.Message}");
+        }
+    }
+
+    // A failed durable write leaves Update's mutation in memory. Restore the pending
+    // marker so every later load still refuses journal-only fallback until it is saved.
+    void CompleteSwitchedOpen(SessionRecord record)
+    {
+        if (store.Get(record.SessionId) is not { SwitchedOpenPending: true } current || current.Agent != record.Agent) return;
+        try { store.Update(record.SessionId, record.Agent, r => r.SwitchedOpenPending = false, durable: true); }
+        catch (IOException e)
+        {
+            store.Update(record.SessionId, record.Agent, r => r.SwitchedOpenPending = true);
+            throw new JsonRpcException(JsonRpcException.InternalError, $"Could not save the opened session owner: {e.Message}");
         }
     }
 
@@ -5485,6 +5504,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, use.Feed, savedConfig, opened, ct);
                     host.MarkLive(record.SessionId, rpc);
                     use.Feed.CaptureState(opened);
+                    CompleteSwitchedOpen(record);
                     ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
                 }
                 finally

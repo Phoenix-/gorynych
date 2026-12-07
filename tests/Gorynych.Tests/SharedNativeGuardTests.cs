@@ -159,4 +159,44 @@ public sealed class SharedNativeGuardTests
         Assert.AreEqual("claude-acp", conductor.Store.Get("shared")!.Agent);
         Assert.IsFalse(b.Methods.Contains(AcpMethods.Agent.SessionSetConfigOption));
     }
+
+    [TestMethod]
+    public async Task FailedFirstOpenAfterSwitchStillFailsAfterRestart()
+    {
+        var dir = TestDirs.New();
+        ScriptedAdapter Failing() => new("claude-acp", (_, req, _) => req.Method switch {
+            AcpMethods.Agent.Initialize => Task.FromResult(ScriptedAgent.Init(load: true, close: true)),
+            AcpMethods.Agent.SessionLoad => throw new JsonRpcException(JsonRpcException.InvalidRequest, "new driver failed"),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        });
+        await using (var first = TestDirs.Conductor(dir, Adapter("claude"), Failing()))
+        {
+            first.Store.Update("shared", "claude", r => r.Cwd = Path.GetTempPath());
+            await using (var original = await TestClient.ConnectAsync(first, agent: "claude"))
+            {
+                await original.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+                await original.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = "shared", Prompt = [new TextContent { Text = "before" }] });
+            }
+            await using var target = await TestClient.ConnectAsync(first, agent: "claude-acp");
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
+            Assert.IsTrue(first.Store.Get("shared")!.SwitchedOpenPending);
+        }
+        await using (var second = TestDirs.Conductor(dir, Adapter("claude"), Failing()))
+        {
+            Assert.IsTrue(second.Store.Get("shared")!.SwitchedOpenPending);
+            await using var target = await TestClient.ConnectAsync(second, agent: "claude-acp");
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())));
+            StringAssert.Contains(error.Message, "new driver failed");
+        }
+        await using (var third = TestDirs.Conductor(dir, Adapter("claude"), Adapter("claude-acp")))
+        {
+            await using var target = await TestClient.ConnectAsync(third, agent: "claude-acp");
+            await target.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load()));
+            Assert.IsFalse(third.Store.Get("shared")!.SwitchedOpenPending);
+        }
+        await using var fourth = TestDirs.Conductor(dir, Adapter("claude"), Failing());
+        Assert.IsFalse(fourth.Store.Get("shared")!.SwitchedOpenPending);
+        await using var client = await TestClient.ConnectAsync(fourth, agent: "claude-acp");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(Load())); // normal journal fallback is available again
+    }
 }

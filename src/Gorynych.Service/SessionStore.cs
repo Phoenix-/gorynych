@@ -10,6 +10,9 @@ public sealed class SessionRecord
 {
     public string SessionId { get; set; } = "";
     public string Agent { get; set; } = "";
+    /// <summary>A changed driver must open successfully before journal-only fallback is allowed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SwitchedOpenPending { get; set; }
     public string Cwd { get; set; } = "";
     public string? Title { get; set; }
 
@@ -366,7 +369,7 @@ public sealed partial class SessionStore
 
     static SessionRecord Clone(SessionRecord r) => new()
     {
-        SessionId = r.SessionId, Agent = r.Agent, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
+        SessionId = r.SessionId, Agent = r.Agent, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,

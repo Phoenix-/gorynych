@@ -814,10 +814,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// Takes the session state from an agent's response (<c>session/new</c>, <c>session/load</c>,
     /// <c>session/resume</c>, <c>session/set_config_option</c>): the fields it has replace ours.
     /// </summary>
-    int switchedOpenPending;
-    internal bool SwitchedOpenPending => Volatile.Read(ref switchedOpenPending) != 0;
-    internal void ClearConfiguration() { configuration.Clear(); InvalidateReminderMode(); Volatile.Write(ref switchedOpenPending, 1); }
-    internal void SwitchedOpenSucceeded() => Volatile.Write(ref switchedOpenPending, 0);
+    internal void ClearConfiguration() { configuration.Clear(); InvalidateReminderMode(); }
 
     public void CaptureState(JsonNode? response)
     {
