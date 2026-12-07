@@ -186,9 +186,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      part of the Claude upstream host generation. A host keeps its negotiated version
      when a conductor reconnects, and idle sessions move through the usual generation
      handoff. The compatibility link maps native message IDs, tool and plan updates,
-     permissions, config options, and history into the existing model and v1 face. A v2
-     prompt's acknowledgement supplies the native message ID. The v1 prompt response
-     waits for the foreground idle state and uses its stop reason. Held submissions
+     permissions, config options, and history into the existing model and v1 face.
+     Permissions from declared native subagents go to the owning v1 session. Git patches
+     without full before-and-after files appear as patch text, and terminal frames are
+     published as output arrives. A v2 prompt's acknowledgement supplies the native
+     message ID. The v1 prompt response uses the idle state after foreground work began.
+     Held submissions
      are tracked as awaiting acknowledgement until the upstream exposes them. AIR
      continues to drive the background display. The on-disk writer stays v1.
 

@@ -51,6 +51,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
 internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream)
 {
     readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
+    readonly SubagentRouting subagents = new();
     readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     sealed record PromptWrite(long Sequence)
@@ -81,7 +83,8 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         upstream.RequestArrived = request =>
         {
             if (IsV2 && request.Method == AcpMethods.Client.SessionRequestPermission &&
-                request.Params is JsonObject permission && UpdateMetadata.Text(permission["sessionId"]) is { } id)
+                request.Params is JsonObject permission && UpdateMetadata.Text(permission["sessionId"]) is { } id &&
+                openSessions.ContainsKey(subagents.RootOf(id) ?? id))
                 Session(id).ProjectPermission(permission);
         };
         upstream.RequestHandler = ClientRequestAsync;
@@ -140,17 +143,26 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         }
 
         if (request.Method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume)
-            UpstreamV2Projection.UpgradeMcpServers(parameters);
-        var result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
-        if (request.Method == AcpMethods.Agent.SessionClose && sessionId is not null)
-            sessions.TryRemove(sessionId, out _);
-        if (request.Method == AcpMethods.Agent.SessionDelete && sessionId is not null)
-            sessions.TryRemove(sessionId, out _);
-        if (request.Method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume)
         {
-            var id = sessionId ?? UpdateMetadata.Text(result?["sessionId"]);
-            return OpenResult(result, id, request);
+            UpstreamV2Projection.UpgradeMcpServers(parameters);
+            var opening = sessionId is not null && openSessions.TryAdd(sessionId, 0);
+            try
+            {
+                var opened = await upstream.SendRequestAsync(request.Method, request.Params, ct);
+                var id = sessionId ?? UpdateMetadata.Text(opened?["sessionId"]);
+                if (id is not null) openSessions.TryAdd(id, 0);
+                return OpenResult(opened, id, request);
+            }
+            catch
+            {
+                if (opening) ForgetSession(sessionId!);
+                throw;
+            }
         }
+
+        var result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
+        if (sessionId is not null && request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
+            ForgetSession(sessionId);
         return result;
     }
 
@@ -174,6 +186,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     {
         var sessionId = (string)parameters["sessionId"]!;
         var replay = session.BeginReplay();
+        var opening = openSessions.TryAdd(sessionId, 0);
         try
         {
             parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
@@ -183,7 +196,22 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             if (result is JsonObject obj) obj["sessionId"] = sessionId;
             return OpenResult(result, sessionId, request);
         }
+        catch
+        {
+            if (opening) ForgetSession(sessionId);
+            throw;
+        }
         finally { session.EndReplay(); }
+    }
+
+    void ForgetSession(string id)
+    {
+        openSessions.TryRemove(id, out _);
+        sessions.TryRemove(id, out _);
+        foreach (var child in sessions.Keys)
+            if (subagents.RootOf(child) == id)
+                sessions.TryRemove(child, out _);
+        subagents.Forget(id);
     }
 
     async Task<JsonNode?> SendPromptAsync(string sessionId, JsonRpcRequest request, CancellationToken ct)
@@ -237,8 +265,18 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     async Task<JsonNode?> ClientRequestAsync(JsonRpcRequest request, CancellationToken ct)
     {
         var args = request.Params;
-        if (IsV2 && request.Method == AcpMethods.Client.SessionRequestPermission && args?["toolCall"] is not JsonObject)
-            return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+        if (IsV2)
+        {
+            var sessionId = UpdateMetadata.Text(args?["sessionId"]);
+            var root = sessionId is null ? null : subagents.RootOf(sessionId);
+            // The v1 client may have only the owning session attached. The native
+            // request still receives its answer on the original JSON-RPC ID.
+            if (root is not null && args is JsonObject parameters) parameters["sessionId"] = root;
+            if (request.Method == AcpMethods.Client.SessionRequestPermission &&
+                (args?["toolCall"] is not JsonObject || (root ?? sessionId) is not { } owner ||
+                 !openSessions.ContainsKey(owner)))
+                return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+        }
         return await local.SendRequestAsync(request.Method, args, ct);
     }
 
@@ -250,6 +288,12 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             return;
         }
         if (UpdateMetadata.Text(args?["sessionId"]) is not { } id || args?["update"] is not JsonObject update) return;
+        if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
+        {
+            var root = subagents.RootOf(id) ?? id;
+            if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))
+                subagents.Announce(id, child, root);
+        }
         var session = Session(id);
         foreach (var projection in session.Updates(update))
             await SendUpdateAsync(id, projection);

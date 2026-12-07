@@ -3444,7 +3444,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var feed = use.Feed;
         InsertResult Unsupported() => new(InsertOutcome.Refused, request.MessageId, Reason: "notSupported",
             Error: AcpSteering.Refused("notSupported", "This session's agent does not support steering."));
-        if (host.Name != "claude-acp" && !host.SteersOn(pinnedRpc ?? host.RouteOf(request.SessionId)?.Rpc))
+        if (!host.PrefersUpstreamV2 && !host.SteersOn(pinnedRpc ?? host.RouteOf(request.SessionId)?.Rpc))
             return Unsupported();
         if (feed.OpenedReadOnly)
             return new(InsertOutcome.Refused, request.MessageId, Reason: "turnNotSteerable", Error: AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer."));

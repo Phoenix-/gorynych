@@ -149,8 +149,12 @@ public sealed class UpstreamV2ConnectionTests
         Assert.AreEqual("cancelled", (string?)(await prompt)?["stopReason"]);
         Assert.IsFalse(seen.Any(row => (string?)row["sessionUpdate"] is "state_update" or "user_message_chunk"));
         var tools = seen.Where(row => (string?)row["toolCallId"] == "tool").ToArray();
-        CollectionAssert.AreEqual(new[] { "tool_call", "tool_call_update" }, tools.Select(tool => (string?)tool["sessionUpdate"]).ToArray());
+        CollectionAssert.AreEqual(new[] { "tool_call", "tool_call_update", "tool_call_update" },
+            tools.Select(tool => (string?)tool["sessionUpdate"]).ToArray());
         Assert.AreEqual("ok\n", (string?)tools[1]["_meta"]?["terminal_output"]?["data"]);
+        Assert.IsNull(tools[1]["status"], "The terminal frame is published before the next tool update");
+        Assert.AreEqual("completed", (string?)tools[2]["status"]);
+        Assert.IsNull(tools[2]["_meta"]?["terminal_output"]);
 
         seen.Clear();
         var loaded = await client.SendRequestAsync("session/load", Object("""{"sessionId":"session"}"""), ct);
@@ -158,4 +162,133 @@ public sealed class UpstreamV2ConnectionTests
         CollectionAssert.AreEqual(new[] { "user_message_chunk", "tool_call" }, seen.Select(row => (string?)row["sessionUpdate"]).ToArray());
         Assert.AreEqual("legacy-user", (string?)seen.First()["messageId"]);
     }
+
+    [TestMethod]
+    public async Task DeclaredSubagentPermissionUsesTheOpenedRoot()
+    {
+        var (clientRpc, localRpc) = Link();
+        var (upstreamRpc, fakeRpc) = Link();
+        await using var client = clientRpc;
+        await using var local = localRpc;
+        await using var upstream = upstreamRpc;
+        await using var fake = fakeRpc;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = limit.Token;
+        var asked = new ConcurrentQueue<string?>();
+        client.RequestHandler = (req, _) =>
+        {
+            asked.Enqueue((string?)req.Params?["sessionId"]);
+            return Task.FromResult<JsonNode?>(Object("""{"outcome":{"outcome":"selected","optionId":"allow"}}"""));
+        };
+        fake.RequestHandler = (req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => Object("""{"protocolVersion":2,"info":{"name":"fake-claude","version":"fake"},"capabilities":{"session":{}}}"""),
+            "session/new" => Object("""{"sessionId":"root"}"""),
+            "session/close" => new JsonObject(),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        });
+
+        fake.Start();
+        new UpstreamV2Connection(local, upstream).Start();
+        client.Start();
+        await client.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"}}"""), ct);
+        await client.SendRequestAsync("session/new", new JsonObject(), ct);
+
+        Task Declare(string parent, string child) => fake.SendNotificationAsync("session/update", new JsonObject
+        {
+            ["sessionId"] = parent,
+            ["update"] = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child },
+        });
+        Task<JsonNode?> Ask(string id)
+        {
+            var parameters = Object("""
+                {"title":"Allow?","subject":{"type":"tool_call","toolCall":{"toolCallId":"tool"}},
+                "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}
+                """);
+            parameters["sessionId"] = id;
+            return fake.SendRequestAsync("session/request_permission", parameters, ct);
+        }
+
+        await Declare("root", "child");
+        await Declare("child", "grandchild");
+        var selected = await Ask("grandchild");
+        Assert.AreEqual("allow", (string?)selected?["outcome"]?["optionId"]);
+        Assert.AreEqual("cancelled", (string?)(await Ask("undeclared"))?["outcome"]?["outcome"]);
+        await client.SendRequestAsync("session/close", Object("""{"sessionId":"root"}"""), ct);
+        Assert.AreEqual("cancelled", (string?)(await Ask("grandchild"))?["outcome"]?["outcome"]);
+        CollectionAssert.AreEqual(new[] { "root" }, asked.ToArray());
+    }
+
+    [TestMethod]
+    public async Task AcknowledgedPromptIgnoresBackgroundIdleUntilForegroundRun()
+    {
+        var session = new UpstreamV2Session();
+        var turn = session.BeginPrompt();
+        session.Updates(Object("""{"sessionUpdate":"user_message","messageId":"native-user"}"""));
+        session.Accept(turn, "native-user", "legacy-user");
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""));
+        Assert.IsFalse(turn.Idle.Task.IsCompleted);
+
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}"""));
+        var result = UpstreamV2Projection.PromptResult(await turn.Idle.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.AreEqual("cancelled", (string?)result["stopReason"]);
+    }
+
+    [TestMethod]
+    public void UpstreamGitPatchStaysVisibleInPermissionAndJournalReplay()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "UpstreamV2", "edit-with-permission.jsonl");
+        var frames = File.ReadLines(path).Select(Object).ToArray();
+        var native = frames[0]["payload"]!["update"]!.AsObject();
+        var permission = frames[1]["payload"]!.AsObject();
+        var patch = (string)native["content"]![0]!["patch"]!["text"]!;
+        StringAssert.Contains(patch, "-const value = 1;");
+        StringAssert.Contains(patch, "+const value = 2;");
+
+        var session = new UpstreamV2Session();
+        var tool = session.Updates(native).Single();
+        Assert.AreEqual(patch, (string?)tool["content"]?[0]?["content"]?["text"]);
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "journal.jsonl"), 8);
+        journal.Append(tool);
+        Assert.AreEqual(patch, (string?)journal.ReadAll().Single()["content"]?[0]?["content"]?["text"]);
+        Assert.IsTrue(session.ProjectPermission(permission));
+        Assert.AreEqual(patch, (string?)permission["toolCall"]?["content"]?[0]?["content"]?["text"]);
+    }
+
+    [TestMethod]
+    public void TerminalFramesPublishSnapshotsAndChunksWithoutASecondToolUpdate()
+    {
+        var updates = new UpstreamV2Updates();
+        Assert.IsNull(updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool"}""")));
+        var tool = updates.Convert(Object("""{"sessionUpdate":"tool_call_update","toolCallId":"tool","title":"Run"}"""));
+        Assert.AreEqual("tool", (string?)tool?["_meta"]?["terminal_info"]?["terminal_id"]);
+
+        var snapshot = updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool","output":{"data":"b25lCg=="}}"""));
+        Assert.AreEqual("tool_call_update", (string?)snapshot?["sessionUpdate"]);
+        Assert.AreEqual("one\n", (string?)snapshot?["_meta"]?["terminal_output"]?["data"]);
+        var delta = updates.Convert(Object("""{"sessionUpdate":"terminal_output_chunk","terminalId":"tool","data":"dHdvCg=="}"""));
+        Assert.AreEqual("two\n", (string?)delta?["_meta"]?["terminal_output_delta"]?["data"]);
+        Assert.IsNull(updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool","output":{"data":"b25lCnR3bwo="}}""")));
+        var exit = updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool","exitStatus":{"exitCode":0}}"""));
+        Assert.AreEqual(0, (int?)exit?["_meta"]?["terminal_exit"]?["exit_code"]);
+        Assert.IsNull(exit?["_meta"]?["terminal_output"]);
+    }
+
+    [TestMethod]
+    public async Task FlagOffUnsupportedClaudeSteeringDoesNotOpenSession()
+    {
+        var adapter = new ScriptedAdapter("claude-acp", (_, req, _) => Task.FromResult<JsonNode?>(
+            req.Method == "initialize" ? ScriptedAgent.Init(load: true) : new JsonObject()));
+        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        service.Store.Update("closed", adapter.Name, record => record.Cwd = Path.GetTempPath());
+        var result = await service.InsertMessageAsync(new Conductor.InsertRequest(
+            "closed", [new TextContent { Text = "steer" }], "message", new Conductor.MailboxInsertOrigin("mail"),
+            Conductor.InsertIdleBehavior.PromptRequired), CancellationToken.None);
+
+        Assert.AreEqual(Conductor.InsertOutcome.Refused, result.Outcome);
+        Assert.AreEqual("notSupported", result.Reason);
+        Assert.IsNull(adapter.Current, "The flag-off path must not start or load an unsupported adapter");
+    }
+
 }

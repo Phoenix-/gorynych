@@ -177,9 +177,10 @@ internal sealed class UpstreamV2Session
                         case "requires_action":
                             turn.Ran = true;
                             break;
-                        case "idle":
-                            if (turn.Ran || turn.ObservedUser is not null || turn.NativeMessageId is not null)
-                                turn.TerminalState ??= row;
+                        case "idle" when turn.Ran:
+                            // An acknowledgement can be followed by an idle background update
+                            // before this prompt has entered foreground work.
+                            turn.TerminalState ??= row;
                             CompletePrompt(turn);
                             break;
                     }
@@ -211,8 +212,7 @@ internal sealed class UpstreamV2Updates
         {
             case "terminal_update":
             case "terminal_output_chunk":
-                if (UpdateMetadata.Text(row["terminalId"]) is { } terminalId) TrackTerminal(terminalId, row);
-                return null;
+                return UpdateMetadata.Text(row["terminalId"]) is { } terminalId ? ProjectTerminal(terminalId, row) : null;
             case "cursor_update":
                 return null; // a native sequence cursor is not a Gorynych journal position
             case "plan_removed":
@@ -262,7 +262,7 @@ internal sealed class UpstreamV2Updates
             var ended = UpdateMetadata.Text(call["status"]) is "completed" or "failed";
             if (terminals.TryGetValue(tool, out var terminal))
             {
-                terminal.Apply(tool, call);
+                if (!terminal.Announced) terminal.Publish(tool, call);
                 if (terminal.Exited && ended) terminals.Remove(tool);
             }
             if (ended) toolContent.Remove(tool);
@@ -289,51 +289,84 @@ internal sealed class UpstreamV2Updates
         return true;
     }
 
-    void TrackTerminal(string id, JsonObject row)
+    JsonObject? ProjectTerminal(string id, JsonObject row)
     {
         if (!terminals.TryGetValue(id, out var terminal))
         {
             if (terminals.Count >= 256) terminals.Remove(terminals.Keys.First());
             terminals[id] = terminal = new DisplayTerminal();
         }
-        terminal.Observe(row);
+
+        var (output, delta, exited) = terminal.Observe(row);
+        // Claude names display terminals after their tool call. Until the tool is
+        // announced, save the terminal data for the real announcement.
+        if (!converter.HasSeenTool(id) || terminal.Announced && output is null && !exited)
+            return null;
+
+        var tool = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = id };
+        terminal.Publish(id, tool, output, delta, exited);
+        return tool;
     }
 
     sealed class DisplayTerminal
     {
         const int DisplayLimit = 64 * 1024;
         string? text;
+        string? cwd;
         JsonObject? exit;
-        bool announced;
+        public bool Announced { get; private set; }
         public bool Exited => exit is not null;
 
-        public void Observe(JsonObject row)
+        public (string? Output, bool Delta, bool Exited) Observe(JsonObject row)
         {
-            if (UpdateMetadata.Text(row["output"]?["data"]) is { } snapshot)
-                text = Decode(snapshot);
-            else if (UpdateMetadata.Text(row["data"]) is { } chunk && Decode(chunk) is { } delta)
-                text += delta;
-            if (text?.Length > DisplayLimit) text = text[..DisplayLimit];
+            cwd ??= UpdateMetadata.Text(row["cwd"]);
+            string? output = null;
+            var delta = false;
+            if (UpdateMetadata.Text(row["output"]?["data"]) is { } snapshot && Decode(snapshot) is { } decoded)
+            {
+                var bounded = decoded.Length <= DisplayLimit ? decoded : decoded[..DisplayLimit];
+                // v1 terminals append output. If v2 repeats a snapshot, send only
+                // the suffix that has not already been displayed.
+                var previous = text ?? "";
+                output = bounded.StartsWith(previous, StringComparison.Ordinal) ? bounded[previous.Length..] : bounded;
+                text = bounded;
+            }
+            else if (UpdateMetadata.Text(row["data"]) is { } chunk && Decode(chunk) is { } decodedChunk)
+            {
+                output = decodedChunk[..Math.Min(decodedChunk.Length, DisplayLimit - (text?.Length ?? 0))];
+                text += output;
+                delta = true;
+            }
+
+            var exited = false;
             if (row["exitStatus"] is JsonObject status)
             {
-                exit = new JsonObject();
-                if (status["exitCode"] is { } code) exit["exit_code"] = code.DeepClone();
-                if (status["signal"] is { } signal) exit["signal"] = signal.DeepClone();
+                var next = new JsonObject();
+                if (status["exitCode"] is { } code) next["exit_code"] = code.DeepClone();
+                if (status["signal"] is { } signal) next["signal"] = signal.DeepClone();
+                exited = !JsonNode.DeepEquals(exit, next);
+                exit = next;
             }
+            return (output is { Length: > 0 } ? output : null, delta, exited);
         }
 
-        public void Apply(string id, JsonObject tool)
+        public void Publish(string id, JsonObject tool, string? output = null, bool delta = false, bool exited = false)
         {
-            if (announced && !Exited) return;
             var meta = tool["_meta"] as JsonObject;
             if (meta is null) tool["_meta"] = meta = [];
-            if (!announced)
+            if (!Announced)
             {
-                meta["terminal_info"] = new JsonObject { ["terminal_id"] = id };
-                announced = true;
+                var info = new JsonObject { ["terminal_id"] = id };
+                if (cwd is not null) info["cwd"] = cwd;
+                meta["terminal_info"] = info;
+                output = text;
+                delta = false;
+                exited = Exited;
+                Announced = true;
             }
-            if (text is not null) meta["terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = text };
-            if (exit is not null)
+            if (output is not null)
+                meta[delta ? "terminal_output_delta" : "terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = output };
+            if (exited && exit is not null)
             {
                 var terminalExit = exit.DeepClone().AsObject();
                 terminalExit["terminal_id"] = id;
@@ -341,7 +374,8 @@ internal sealed class UpstreamV2Updates
             }
             var content = tool["content"] as JsonArray;
             if (content is null) tool["content"] = content = [];
-            if (!content.OfType<JsonObject>().Any(entry => UpdateMetadata.Text(entry["type"]) == "terminal"))
+            if (!content.OfType<JsonObject>().Any(entry =>
+                    UpdateMetadata.Text(entry["type"]) == "terminal" && UpdateMetadata.Text(entry["terminalId"]) == id))
                 content.Add((JsonNode)new JsonObject { ["type"] = "terminal", ["terminalId"] = id });
         }
 
