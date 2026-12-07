@@ -15,6 +15,28 @@ internal static class JournalUpdateFormat
     const string GeneratedId = "generatedMessageId";
     const string NullMetaKeys = "nullMetaKeys";
     const string CompanionState = "turnState";
+    const string Insertion = "insertion";
+
+    internal enum InsertionEvidence { Response, Recovered }
+    internal readonly record struct InsertionDetails(InsertionEvidence Evidence, string? IdempotencyKey);
+
+    static void AddInsertion(JsonObject update, JsonObject format, InsertionDetails? details)
+    {
+        if (format.ContainsKey(Insertion) ||
+            UpdateMetadata.Text(update["sessionUpdate"]) != "user_message_chunk" ||
+            UpdateMetadata.Text(update["messageId"]) is not { Length: > 0 } id ||
+            update["_meta"] is not JsonObject meta ||
+            meta[GorynychProtocol.MetaSteered] is not JsonValue flag ||
+            !flag.TryGetValue<bool>(out var steered) || !steered) return;
+
+        var insertion = new JsonObject { ["messageId"] = id };
+        if (details is { } known)
+        {
+            insertion["evidence"] = known.Evidence == InsertionEvidence.Response ? "response" : "recovered";
+            if (known.IdempotencyKey is { } key) insertion["idempotencyKey"] = key;
+        }
+        format[Insertion] = insertion;
+    }
 
     static JsonObject? FormatOf(JsonObject row) =>
         row[Marker] is JsonObject format && format[Version] is JsonValue value &&
@@ -89,7 +111,7 @@ internal static class JournalUpdateFormat
 
         public void Observe(JsonObject row) => For(row).RememberJournalRow(LegacyShape(row));
 
-        public JsonObject Encode(JsonObject row)
+        public JsonObject Encode(JsonObject row, InsertionDetails? insertion = null)
         {
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
             var update = For(row).Convert(row);
@@ -126,6 +148,7 @@ internal static class JournalUpdateFormat
                     format[CompanionState] = state;
                 }
             }
+            AddInsertion(update, format, insertion);
             update[Marker] = format;
             return update;
         }
@@ -137,8 +160,9 @@ internal static class JournalUpdateFormat
 
         public JsonObject Read(JsonObject row)
         {
-            if (FormatOf(row) is null) return upgrade.Encode(row);
+            if (FormatOf(row) is not { } format) return upgrade.Encode(row);
             upgrade.Observe(row);
+            AddInsertion(row, format, details: null); // early v2 rows have no insertion evidence
             return row;
         }
     }

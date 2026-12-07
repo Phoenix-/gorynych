@@ -395,7 +395,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     internal sealed record JournaledSteer(string? Position, SteeredTurn? Turn);
 
     public async Task<JournaledSteer> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
-        ClientConnection? except, Action remember, Action<SteeredTurn?, string>? onJournaled = null)
+        ClientConnection? except, Action remember, JournalUpdateFormat.InsertionDetails insertion,
+        Action<SteeredTurn?, string>? onJournaled = null)
     {
         await steerGate.WaitAsync();
         try
@@ -423,7 +424,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                     StampMessageId(block);
                     RememberToolTitle(block);
                 }
-                Journal.AppendMany(blocks);
+                Journal.AppendMany(blocks, insertion);
                 lock (clientsGate) ids.Add(messageId);
                 var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
                 var prompts = HandedPromptIds();

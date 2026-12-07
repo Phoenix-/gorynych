@@ -143,7 +143,9 @@ public sealed partial class SessionJournal
     /// Appends several updates with one write (and at most one compaction). Each gets its position
     /// in its <c>_meta</c> here, on the object passed, so what is sent after it carries it too.
     /// </summary>
-    public void AppendMany(IReadOnlyList<JsonNode> updates)
+    public void AppendMany(IReadOnlyList<JsonNode> updates) => AppendMany(updates, insertion: null);
+
+    internal void AppendMany(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion)
     {
         if (updates.Count == 0) return;
         bool changed;
@@ -158,7 +160,7 @@ public sealed partial class SessionJournal
                 foreach (var update in updates)
                     if (update is JsonObject o) SetPosition(o, ++last);
                 var writer = EncoderFor(all);
-                var normalized = updates.Select(u => ToV2(u, writer)).ToList();
+                var normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
                 var added = SerializeRows(writeV2Records ? normalized : updates);
                 all.AddRange(added);
                 mediaCount += normalized.Sum(CountMedia);
@@ -299,8 +301,8 @@ public sealed partial class SessionJournal
         return encoder = writer;
     }
 
-    static JsonNode ToV2(JsonNode node, JournalUpdateFormat.Writer writer) =>
-        node is JsonObject update ? writer.Encode(update) : node;
+    static JsonNode ToV2(JsonNode node, JournalUpdateFormat.Writer writer, JournalUpdateFormat.InsertionDetails? insertion = null) =>
+        node is JsonObject update ? writer.Encode(update, insertion) : node;
 
     static List<string> SerializeRows(IEnumerable<JsonNode> rows) =>
         rows.Select(row => row.ToJsonString(LineOptions)).ToList();

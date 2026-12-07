@@ -161,9 +161,9 @@ public sealed class SteeringTests
             ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "text" }),
             ["mailboxMeta"] = new JsonObject { [GorynychProtocol.MetaMailboxMessage] = "mail-id", [GorynychProtocol.MetaSender] = "outside_agent" },
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = "host/5" } };
-        var method = typeof(Conductor).GetMethod("OnSteerAcceptedAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)method.Invoke(conductor, [record])!;
-        await (Task)method.Invoke(conductor, [record])!;
+        var host = conductor.Agents["claude"];
+        await conductor.OnAgentNotificationAsync(host, GorynychProtocol.MethodSteerAccepted, record);
+        await conductor.OnAgentNotificationAsync(host, GorynychProtocol.MethodSteerAccepted, record);
         using (var capture = conductor.ReportStorage.OpenCapture(report))
         { capture.Append("done"); capture.Seal("ended"); conductor.ReportStorage.Commit(report, capture); }
         Assert.IsNull(conductor.ReportStorage.Read(report, "parent").SteeredMessages);
@@ -355,12 +355,14 @@ public sealed class SteeringTests
     }
 
     [TestMethod]
-    [DataRow("claude", true)]
-    [DataRow("claude", false)]
-    [DataRow("codex", true)]
-    [DataRow("codex", false)]
+    [DataRow("claude", true, false)]
+    [DataRow("claude", false, false)]
+    [DataRow("codex", true, false)]
+    [DataRow("codex", false, false)]
+    [DataRow("claude", true, true)]
+    [DataRow("codex", false, true)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedSteer_AgentStepAfterUsesTheOrderedTurn(string name, bool stepAfter)
+    public async Task HostedSteer_AgentStepAfterUsesTheOrderedTurn(string name, bool stepAfter, bool writeV2Records)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -379,7 +381,7 @@ public sealed class SteeringTests
                 default: return new JsonObject();
             }
         });
-        var hosts = new InProcessHosts(_ => adapter);
+        var hosts = new InProcessHosts(_ => adapter) { WriteV2JournalRecords = writeV2Records };
         await using var conductor = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = conductor;
         await using var client = await TestClient.ConnectAsync(conductor);
         var sid = await NewAsync(client, name);
@@ -392,7 +394,7 @@ public sealed class SteeringTests
             SessionFeed.SteeredTurn? seenTurn = null; string? seenPosition = null; var calls = 0;
             var inserted = await conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
                 [new TextContent { Text = "correction" }], "steer-callback", new Conductor.MailboxInsertOrigin("mail"),
-                Conductor.InsertIdleBehavior.PromptRequired, OnJournaled: (turn, position) =>
+                Conductor.InsertIdleBehavior.PromptRequired, IdempotencyKey: "request-key", OnJournaled: (turn, position) =>
                 { seenTurn = turn; seenPosition = position; calls++; }), CancellationToken.None);
             Assert.AreEqual(Conductor.InsertOutcome.Injected, inserted.Outcome);
             Assert.AreEqual(1, calls);
@@ -407,13 +409,20 @@ public sealed class SteeringTests
             var turn = new SessionFeed.AgentTurnBoundary("ordered-turn", hostId, true);
             Assert.AreEqual(stepAfter, feed.AgentStepAfter((string)row["_meta"]![GorynychProtocol.MetaPosition]!, turn));
             Assert.IsNull(feed.AgentStepAfter((string)row["_meta"]![GorynychProtocol.MetaPosition]!, turn with { HasP7 = false }));
+            var evidence = feed.Journal.ReadModel().Single(m => (string?)m["messageId"] == "steer-callback")
+                [JournalUpdateFormat.Marker]!["insertion"]!;
+            Assert.AreEqual("steer-callback", (string?)evidence["messageId"]);
+            Assert.AreEqual(writeV2Records ? "response" : null, (string?)evidence["evidence"]);
+            Assert.AreEqual(writeV2Records ? "request-key" : null, (string?)evidence["idempotencyKey"]);
         }
         finally { release.TrySetResult(); }
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task MailboxSteer_HostRecoveryPreservesProvenance()
+    public async Task MailboxSteer_HostRecoveryPreservesProvenance(bool writeV2Records)
     {
         var data = TestDirs.New();
         var release = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -426,7 +435,7 @@ public sealed class SteeringTests
             _ => Task.FromResult<JsonNode?>(new JsonObject()),
         });
         Task<JsonNode?> Wait() { entered.TrySetResult(); return release.Task; }
-        var hosts = new InProcessHosts(_ => agent);
+        var hosts = new InProcessHosts(_ => agent) { WriteV2JournalRecords = writeV2Records };
         var service = hosts.Conductor(data, agent);
         hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service);
@@ -434,7 +443,7 @@ public sealed class SteeringTests
         hosts.WireOf(hosts["a"]).HoldBackFromService(_ => true);
         var insertion = service.InsertMessageAsync(new Conductor.InsertRequest(sid,
             [new TextContent { Text = "mail text" }], "mailbox-recovery", new Conductor.MailboxInsertOrigin("mail-id"),
-            Conductor.InsertIdleBehavior.PromptRequired, Meta: new JsonObject
+            Conductor.InsertIdleBehavior.PromptRequired, IdempotencyKey: "mail-id", Meta: new JsonObject
             {
                 [GorynychProtocol.MetaMailboxMessage] = "mail-id", [GorynychProtocol.MetaOrigin] = "peer",
                 [GorynychProtocol.MetaSender] = "sender", [GorynychProtocol.MetaFromSessionId] = "sender",
@@ -454,6 +463,11 @@ public sealed class SteeringTests
         Assert.AreEqual("sender", (string?)row["_meta"]?[GorynychProtocol.MetaSender]);
         Assert.AreEqual("sender", (string?)row["_meta"]?[GorynychProtocol.MetaFromSessionId]);
         Assert.AreEqual(true, (bool?)row["_meta"]?[GorynychProtocol.MetaSteered]);
+        var evidence = next.Feed(sid).Journal.ReadModel().Single(m => (string?)m["messageId"] == "mailbox-recovery")
+            [JournalUpdateFormat.Marker]!["insertion"]!;
+        Assert.AreEqual("mailbox-recovery", (string?)evidence["messageId"]);
+        Assert.AreEqual(writeV2Records ? "recovered" : null, (string?)evidence["evidence"]);
+        Assert.AreEqual(writeV2Records ? "mail-id" : null, (string?)evidence["idempotencyKey"]);
         _ = insertion;
     }
 
@@ -628,13 +642,13 @@ public sealed class SteeringTests
             [new TextContent { Text = "host first" }], "host-first", new Conductor.MailboxInsertOrigin("ref"),
             Conductor.InsertIdleBehavior.PromptRequired), CancellationToken.None);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var method = typeof(Conductor).GetMethod("OnSteerAcceptedAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)method.Invoke(conductor, [new JsonObject
+        var host = conductor.Agents["a"];
+        await conductor.OnAgentNotificationAsync(host, GorynychProtocol.MethodSteerAccepted, new JsonObject
         {
             ["sessionId"] = sid, ["messageId"] = "host-first",
             ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "host first" }),
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = "host/1" },
-        }])!;
+        }, host.RouteOf(sid)?.Rpc);
         var row = conductor.Feed(sid).Journal.ReadAll().OfType<JsonObject>().Single();
         release.SetResult(AcpSteering.Result(AcpSteering.Injected));
         var result = await insert;
