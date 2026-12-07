@@ -1,6 +1,7 @@
 # ACP v2: assessment and plan
 
-Status: step 0 implemented; the remaining steps are planned. ACP v2 is not
+Status: a plan, agreed in principle on 5 December 2026 and reordered on 7 December around the
+upstream agents; step 0 implemented. ACP v2 is not
 urgent for Gorynych, but it is the more complete protocol, and several of our `_meta`
 extensions are v2 features under other names. So we move towards it in small steps, each
 useful on its own, and make it the default only once v2 is stable.
@@ -49,7 +50,8 @@ The breaking changes that matter most to us:
 | Link | Our role | What v2 means there |
 | --- | --- | --- |
 | Zed, `gorynych-test`, other ACP clients → service (through the bridge or the pipe) | Agent | The main face for v2: negotiate per connection, serve v2 when asked |
-| conductor → Claude and Codex adapters (in process) | Client | Internal; ours to change at any time, both ends are in this repository |
+| conductor → `claude-agent-acp`, `codex-acp` (`claude-acp`, `codex-acp`) | Client | Both serve v2 already; the first place the conductor takes v2 |
+| conductor → our Claude and Codex adapters (in process) | Client | Internal; stay v1 while they are kept |
 | conductor → external harness (`omp --mode acp`; Kimi, DSH frozen) | Client | Whatever the harness speaks; v1 for the foreseeable future |
 | AHP face | — | Not ACP; it reads the conductor's model, so it follows the internal changes |
 | machine peers, `gorynych-outside` | — | Our own protocol and MCP; not affected |
@@ -64,13 +66,21 @@ terminal output). Whether to run them instead of ours was audited on 5 December 
 ([harness-support.md](harness-support.md#upstream-acp-adapters-for-claude-and-codex)); their v2
 was checked live then: `session/prompt` answered on insertion with a `messageId`, `state_update`
 went `running` to `idle` with the stop reason, and `session/resume` with `replayFrom: {type:
-"start"}` replayed the history and ended with `replay_complete`. If Gorynych adopts them, step 4
-below disappears and the conductor needs its v2 ingest earlier.
+"start"}` replayed the history and ended with `replay_complete`.
+
+Since 7 December 2026 they are the agents in use: the service runs them as `claude-acp` and
+`codex-acp`, a session switches between them and our adapters by owner
+([service-protocol.md](service-protocol.md)), and the user's Zed shows only them. What still
+keeps our adapters is P7 (the ordered, complete end of a turn that peer turn results need) and
+Codex's read-only open of a held thread ([harness-support.md](harness-support.md#upstream-acp-previews-in-gorynych)).
+v2's prompt lifecycle (`messageId` on insertion, `state_update` with the stop reason) is the
+natural barrier for P7, so the plan below takes v2 from them before it offers v2 to clients,
+and no longer moves our own adapters to v2.
 
 | Harness | ACP as it reaches the conductor | v2 status |
 | --- | --- | --- |
-| Claude (headless, TUI) | our adapter | ours to do; the native side already has insertion, steering and message IDs |
-| Codex | our adapter | ours to do; the app-server has turn IDs, steering and background state |
+| Claude | `claude-agent-acp` (`claude-acp`); our adapter kept for P7 and the TUI | v2 served (checked live 5 December 2026) |
+| Codex | `codex-acp`; our adapter kept for P7 and read-only open | v2 Preview served (checked live 5 December 2026) |
 | Oh My Pi 19.x | `omp --mode acp`, own hand-written ACP library (`packages/utils/src/acp`, `PROTOCOL_VERSION = 1`) | **v1 only.** Upstream closed its Background Work request ([can1357/oh-my-pi#19354](https://github.com/can1357/oh-my-pi/issues/19354), 27 November) to revisit "when the protocol stabilizes"; [#21729](https://github.com/can1357/oh-my-pi/issues/21729) (subagent details, cancelling async jobs) is open and points at v2's `background` list |
 | Kimi, DSH | — | not assessed: both are frozen |
 
@@ -133,17 +143,25 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      round-trip test (v1 in, v2 model, v1 out) reproduces today's replays.
    - 2b: the turn as `state_update`, insertion acknowledgement, held prompts, idempotency keys,
      background work, in the model; mapped to today's v1 extensions on the way out.
-3. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
+3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
+   (decision 5) and maps their stream into the model of step 2: insertion acknowledgements,
+   `state_update` as the turn's end. P7 for them rests on it: a turn is complete when its
+   `idle` state arrives after the updates it ordered. Checked live through the service, then
+   P7 negotiated on for `claude-acp`; for `codex-acp` also after
+   [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
+4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
    (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),
    `replay_complete`, subagents for spawned children, config options in place of modes.
    Checked with `gorynych-test` speaking v2 and with Zed's `acp-beta` v2 Client; the Zed fork's
    Gorynych additions move to its v2 path.
-4. **Claude and Codex adapters on v2.** They speak v2 to the conductor and pass what their
-   native protocols already give (insertion, message IDs, background work, display terminals);
-   `claude-agent-acp` and `codex-acp` serve as references for the mappings.
 5. **When v2 is stable.** v2 becomes the default answer; `docs/adapter-contract.md` is written
-   against v2, with v1 as the ingest for external harnesses; the replaced extensions are
-   retired from v1 connections after one release. omp moves to v2 when upstream does.
+   against v2, with v1 as the ingest for external harnesses and for our own adapters while they
+   are kept; the replaced extensions are retired from v1 connections after one release. omp
+   moves to v2 when upstream does.
+
+Moving our own Claude and Codex adapters to v2 is dropped: once P7 works through the upstream
+agents, ours are kept only as long as something needs them (the TUI transport, Codex's read-only
+open) and stay v1.
 
 Each step bumps the pinned beta to the current one, and the docs (`acp-types.md`,
 `service-protocol.md`, `adapter-contract.md`, `external-clients.md`) change with the code.
