@@ -9,6 +9,8 @@ internal sealed class SessionConfiguration
     readonly JsonObject state = [];
     static readonly string[] Keys = ["configOptions", "modes", "models"];
 
+    public void Clear() { lock (gate) state.Clear(); }
+
     public void Capture(JsonNode? response)
     {
         if (response is not JsonObject o) return;
