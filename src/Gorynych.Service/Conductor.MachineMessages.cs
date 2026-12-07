@@ -34,7 +34,7 @@ public sealed partial class Conductor
         {
             throw new JsonRpcException(JsonRpcException.InternalError, $"The reply was accepted by machine \"{machine}\", but its local confirmation could not be saved. Do not send it again; check with the recipient.");
         }
-        return new JsonObject { ["messageId"] = accepted, ["status"] = "accepted" };
+        return new JsonObject { ["messageId"] = accepted, ["status"] = "accepted", ["delivery"] = "queue" };
     }
 
     async Task SendMachineTurnResultAsync(PeerTurnIdentity turn, JsonObject route, string text, CancellationToken ct)
@@ -96,7 +96,7 @@ public sealed partial class Conductor
         var messageId = await SendMachineWireAsync(canonical, rpc, args, ct);
         try { mailbox.AssociateMachineOutbound(requestId, messageId); }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
-        return new JsonObject { ["messageId"] = messageId, ["status"] = "accepted", ["machine"] = canonical };
+        return new JsonObject { ["messageId"] = messageId, ["status"] = "accepted", ["machine"] = canonical, ["delivery"] = "queue" };
     }
 
     async Task<string> SendMachineWireAsync(string machine, JsonRpcConnection first, JsonObject args, CancellationToken ct)

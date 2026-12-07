@@ -148,7 +148,7 @@ internal static class OutsideTools
         {
             ["name"] = "send_message",
             ["description"] = "Send to an exact session_id. Returns after durable acceptance, without waiting for delivery or an answer. " +
-                "Outside agents must call receive_messages explicitly to get replies; use the returned nextCursor for the next read.",
+                "Use steer to join ongoing work, or queue for a separate turn. Outside agents must call receive_messages explicitly to get replies; use the returned nextCursor for the next read.",
             ["inputSchema"] = new JsonObject
             {
                 ["type"] = "object",
@@ -160,6 +160,7 @@ internal static class OutsideTools
                         ["description"] = "the exact session_id from list_sessions; never an agent name or a title",
                     },
                     ["text"] = new JsonObject { ["type"] = "string", ["description"] = "the message, with the context the other agent needs" },
+                    ["delivery"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("steer", "queue"), ["description"] = "steer joins ongoing work; queue starts a separate turn" },
                 },
                 ["required"] = new JsonArray("session_id", "text"),
             },
@@ -168,10 +169,11 @@ internal static class OutsideTools
         {
             ["name"] = "reply_message",
             ["description"] = "Reply to a received message_id. Returns after durable acceptance, not delivery or processing. " +
-                "Call receive_messages explicitly for further messages; pass the returned nextCursor to the next read.",
+                "Use steer to join ongoing work, or queue for a separate turn. Call receive_messages explicitly for further messages; pass the returned nextCursor to the next read.",
             ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject
             {
                 ["message_id"] = new JsonObject { ["type"] = "string" }, ["text"] = new JsonObject { ["type"] = "string" },
+                ["delivery"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("steer", "queue"), ["description"] = "steer joins ongoing work; queue starts a separate turn" },
             }, ["required"] = new JsonArray("message_id", "text") },
         },
         new JsonObject

@@ -69,7 +69,7 @@ internal sealed partial class MailboxStore
             var sender = "machine:" + MachineHash(peer.ToUpperInvariant() + "\0" + (string?)origin["sessionId"]);
             replacement.Add((JsonNode)new JsonObject { ["id"] = messageId, ["sequence"] = next + 1, ["sender"] = sender,
                 ["recipient"] = recipient, ["text"] = text, ["replyTo"] = inReplyTo, ["peerAutoReply"] = automatic, ["delivered"] = false,
-                ["approvedFullAccess"] = false, ["machineOrigin"] = origin.DeepClone() });
+                ["approvedFullAccess"] = false, ["machineOrigin"] = origin.DeepClone(), ["delivery"] = "queue" });
             receipts[ReceiptKey(peer, key)] = new JsonObject { ["machine"] = peer, ["fingerprint"] = MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId),
                 ["messageId"] = messageId, ["acceptedAt"] = now.ToString("O") };
             Save(replacement, next + 1, trimmed, completionClaimId: "machine-accept:" + messageId, newMachineReceipts: receipts);

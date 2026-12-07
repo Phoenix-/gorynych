@@ -76,7 +76,7 @@ internal sealed partial class MailboxStore
     // cannot be reused with different contents, including a different sender or recipient.
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
-        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false)
+        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false, string delivery = "queue")
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -111,7 +111,7 @@ internal sealed partial class MailboxStore
             }
             var item = new JsonObject { ["id"] = requestId, ["sequence"] = next + 1, ["sender"] = sender,
                 ["recipient"] = recipient, ["text"] = text, ["replyTo"] = replyTo, ["delivered"] = false,
-                ["approvedFullAccess"] = approvedFullAccess };
+                ["approvedFullAccess"] = approvedFullAccess, ["delivery"] = delivery };
             if (delegation)
             {
                 item["delegation"] = true;
@@ -128,7 +128,7 @@ internal sealed partial class MailboxStore
             replacement.Add((JsonNode)item);
             var peerAcceptance = RecordPeerAcceptance(replacement, requestId, sender, recipient, replyTo, next + 1);
             var waits = AdmitOrResolveWait(requestId, sender, recipient, text, replyTo, expectReply, schedule);
-            if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) item["coordinatorReply"] = true;
+            if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) { item["coordinatorReply"] = true; item["delivery"] = "queue"; }
             var admitted = delegation && spawnAssignment is null ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
             Save(replacement, next + 1, trimmed, waits, admitted,
                 completionClaimId: peerAcceptance ? "peer-accept:" + requestId : null);
@@ -212,6 +212,90 @@ internal sealed partial class MailboxStore
 
     internal long LastSequence { get { lock (gate) return next; } }
 
+    // Snapshot candidates in FIFO order. Only ordinary, unstarted mail can join a steer.
+    internal IReadOnlyList<JsonObject> SteerCandidates(string recipient)
+    {
+        lock (gate) return entries.OfType<JsonObject>()
+            .Where(e => (string?)e["recipient"] == recipient && (bool?)e["delivered"] != true)
+            .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
+    }
+
+    internal bool ClaimSteerBatch(IReadOnlyList<JsonObject> batch)
+    {
+        lock (gate)
+        {
+            var copy = entries.DeepClone().AsArray();
+            foreach (var expected in batch)
+            {
+                var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"]);
+                if (row is null || !JsonNode.DeepEquals(row, expected) || (bool?)row["started"] == true || (bool?)row["delivered"] == true) return false;
+                row["started"] = true;
+            }
+            Save(copy, next);
+            return true;
+        }
+    }
+
+    internal void ReleaseSteerBatch(IReadOnlyList<JsonObject> batch)
+    {
+        lock (gate)
+        {
+            var copy = entries.DeepClone().AsArray();
+            foreach (var expected in batch)
+            {
+                var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] && (long?)e["sequence"] == (long?)expected["sequence"]);
+                if (row is not null && (bool?)row["delivered"] != true) row.Remove("started");
+            }
+            Save(copy, next);
+        }
+    }
+
+    internal void MarkSteerBatchDelivered(IReadOnlyList<JsonObject> batch, string recipient) => FinishSteerBatch(batch, recipient, null, null);
+
+    internal void FailSteerBatch(IReadOnlyList<JsonObject> batch, string recipient, string reason, string? notify) =>
+        FinishSteerBatch(batch, recipient, reason, notify);
+
+    void FinishSteerBatch(IReadOnlyList<JsonObject> batch, string recipient, string? reason, string? notify)
+    {
+        lock (gate)
+        {
+            var copy = entries.DeepClone().AsArray();
+            var waits = replyWaits.DeepClone().AsObject();
+            var assigned = assignments.DeepClone().AsObject();
+            foreach (var expected in batch)
+            {
+                var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] &&
+                    (long?)e["sequence"] == (long?)expected["sequence"] && (string?)e["recipient"] == recipient);
+                if (row is null || (bool?)row["started"] != true || (bool?)row["delivered"] == true)
+                    throw new InvalidOperationException("Steered batch changed during handoff");
+                row["delivered"] = true;
+                if (reason is not null) row["error"] = reason.Length > MaxTextLength - 1500 ? reason[..(MaxTextLength - 1500)] + "..." : reason;
+                ApplyWaitDelivery(waits, row, reason is null ? "delivered" : "uncertain");
+                if (assigned[(string)row["id"]!] is JsonObject assignment) assignment["delivery"] = reason is null ? "delivered" : "uncertain";
+            }
+            var sequence = next;
+            var trimmed = trimmedThrough;
+            if (reason is not null && notify is not null)
+            {
+                var id = (string)batch[^1]["id"]!;
+                var notice = "failure-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
+                if (!copy.OfType<JsonObject>().Any(e => (string?)e["id"] == notice))
+                {
+                    while (copy.Count >= capacity)
+                    {
+                        var evict = copy.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable) ??
+                            throw new InvalidOperationException("Mailbox storage is full of pending messages and unresolved turns");
+                        trimmed = Math.Max(trimmed, (long)evict["sequence"]!);
+                        copy.Remove(evict);
+                    }
+                    copy.Add((JsonNode)new JsonObject { ["id"] = notice, ["sequence"] = ++sequence, ["sender"] = "service", ["recipient"] = notify,
+                        ["text"] = $"Delivery notice for a batch ending in message_id {id} to {recipient}: {reason}\nThis is a service notice; no reply is required.", ["delivered"] = false });
+                }
+            }
+            Save(copy, sequence, trimmed, waits: waits, assigned: assigned);
+        }
+    }
+
     internal long TrimmedThrough { get { lock (gate) return trimmedThrough; } }
 
     // Advancing a cursor acknowledges the caller's previous page. Merely generating or
@@ -242,7 +326,7 @@ internal sealed partial class MailboxStore
         if (!TryMarkStarted(id, recipient)) throw new InvalidOperationException("Assignment was cancelled before dispatch");
     }
 
-    internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null)
+    internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null, bool onlyUnstarted = false)
     {
         lock (gate)
         {
@@ -252,7 +336,8 @@ internal sealed partial class MailboxStore
             var item = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id && (string?)e["recipient"] == recipient);
             if (expectedSequence is not null && (long?)item?["sequence"] != expectedSequence) return false;
             if (item is null) throw new InvalidOperationException("Unknown message for recipient");
-            if ((bool?)item["started"] == true) return peerTurn is null || PeerTurnMatches(item, peerTurn);
+            if ((bool?)item["delivered"] == true) return false;
+            if ((bool?)item["started"] == true) return !onlyUnstarted && (peerTurn is null || PeerTurnMatches(item, peerTurn));
             if (peerTurn is not null && !InitializePeerTurn(item, peerTurn)) return false;
             item["started"] = true;
             var updated = WithAssignmentDelivery(id, "started");
