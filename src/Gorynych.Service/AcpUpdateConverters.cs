@@ -54,6 +54,10 @@ internal sealed class V2ToV1Updates
     readonly HashSet<string> toolsSeen = new(StringComparer.Ordinal);
     readonly UpdateMetadata metadata = new();
 
+    // A native permission subject patches the tool before the client's answer, but
+    // it does not consume the announcement we send for the first notification.
+    internal void ApplyToolMetadata(JsonObject update) => metadata.PatchToSnapshot(update);
+
     public JsonObject Convert(JsonObject row, string? journalV1Kind = null)
     {
         var update = row.DeepClone().AsObject();

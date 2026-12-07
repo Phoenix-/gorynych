@@ -253,7 +253,7 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
     new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
-    new UpstreamAdapter("claude-acp", line.Value("--claude-acp-executable"), Path.Combine(dataDirectory, "claude-acp"), ServiceLog.Info),
+    ClaudeAcpAdapter(line, dataDirectory),
     new UpstreamAdapter("codex-acp", line.Value("--codex-acp-executable"), Path.Combine(dataDirectory, "codex-acp"), ServiceLog.Info),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = line.Value("--omp-executable"), Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
@@ -263,6 +263,13 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
         Log = ServiceLog.Info,
     }),
 ];
+
+static IAgentAdapter ClaudeAcpAdapter(CommandLine line, string dataDirectory)
+{
+    var adapter = new UpstreamAdapter("claude-acp", line.Value("--claude-acp-executable"),
+        Path.Combine(dataDirectory, "claude-acp"), ServiceLog.Info);
+    return line.Flag("--upstream-acp-v2") ? new UpstreamV2Adapter(adapter) : adapter;
+}
 
 // The service's options a host needs for its adapter.
 // The options of the service's that an adapter's host runs with: those of that adapter. They are
@@ -276,7 +283,7 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
         "codex" => ([], ["--peer-turn-replies"]),
         "dsh" => ([], ["--no-peers"]),
         "omp" => (["--omp-executable"], ["--no-peers"]),
-        "claude-acp" => (["--claude-acp-executable"], []),
+        "claude-acp" => (["--claude-acp-executable"], ["--upstream-acp-v2"]),
         "codex-acp" => (["--codex-acp-executable"], []),
         _ => ([], []),
     };

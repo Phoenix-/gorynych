@@ -920,6 +920,12 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     /// <summary>The adapter advertises the shared steering extension at its top-level <c>initialize</c> <c>_meta</c>.</summary>
     public bool Steers => AcpSteering.Supports(Info);
 
+    internal bool SteersOn(JsonRpcConnection? rpc)
+    {
+        if (rpc is null || Name != "claude-acp") return Steers;
+        lock (linksGate) return AcpSteering.Supports(links.FirstOrDefault(link => link.Rpc == rpc)?.Info);
+    }
+
     /// <summary>The adapter sets native titles (<c>_gorynych/set_title</c>).</summary>
     public bool CanSetTitle => Flag(GorynychProtocol.CapSetTitle);
 

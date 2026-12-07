@@ -1,0 +1,260 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Adapters.Upstream;
+using V2 = Gorynych.Acp.V2;
+
+namespace Gorynych.Service;
+
+/// <summary>Keeps the native ACP connection inside the adapter lifetime, including conductor reattachment.</summary>
+internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter, IGenerationIdentity
+{
+    public string Name => adapter.Name;
+    public string DisplayName => adapter.DisplayName;
+    public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
+    public string? GenerationIdentity => adapter.GenerationIdentity;
+    public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
+
+    public async Task<AgentInstance> StartAsync(CancellationToken ct)
+    {
+        var native = await adapter.StartAsync(ct);
+        var link = new DuplexLink();
+        var (input, output) = link.AgentEnd;
+        var local = new JsonRpcConnection(input, output, Name + " compatibility");
+        var upstream = new JsonRpcConnection(native.Input, native.Output, Name + " upstream");
+        var connection = new UpstreamV2Connection(local, upstream);
+        connection.Start();
+
+        var service = link.ClientEnd;
+        return new AgentInstance(service.Input, service.Output, RelayExitAsync(),
+            async () =>
+            {
+                await local.DisposeAsync();
+                await upstream.DisposeAsync();
+                await native.DisposeAsync();
+            });
+
+        async Task RelayExitAsync()
+        {
+            await Task.WhenAny(native.Exited, upstream.Completion, local.Completion);
+            await local.DisposeAsync();
+        }
+    }
+}
+
+/// <summary>Projects a negotiated ACP connection onto the host's v1 adapter contract.</summary>
+internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream)
+{
+    readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
+    UpstreamAcpHandshake? handshake;
+    sealed record PromptWrite(long Sequence)
+    {
+        public readonly TaskCompletionSource Written = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+    bool IsV2 => Volatile.Read(ref handshake) is UpstreamAcpHandshake.Version2;
+    const string Initialize = AcpMethods.Agent.Initialize;
+    const string Update = AcpMethods.Client.SessionUpdate;
+
+    UpstreamV2Session Session(string id) => sessions.GetOrAdd(id, _ => new());
+
+    public void Start()
+    {
+        local.RequestHandler = AgentRequestAsync;
+        local.RequestArrived = request =>
+        {
+            if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
+                promptWrites.TryAdd(id, new PromptWrite(request.Sequence));
+        };
+        local.NotificationHandler = async (method, args) =>
+        {
+            if (method == AcpMethods.Agent.SessionCancel && UpdateMetadata.Text(args?["sessionId"]) is { } id &&
+                promptWrites.TryGetValue(id, out var write))
+                await write.Written.Task;
+            await upstream.SendNotificationAsync(method, args);
+        };
+        upstream.RequestArrived = request =>
+        {
+            if (IsV2 && request.Method == AcpMethods.Client.SessionRequestPermission &&
+                request.Params is JsonObject permission && UpdateMetadata.Text(permission["sessionId"]) is { } id)
+                Session(id).ProjectPermission(permission);
+        };
+        upstream.RequestHandler = ClientRequestAsync;
+        upstream.NotificationHandler = ClientNotificationAsync;
+        local.Log = upstream.Log = ServiceLog.Warn;
+        upstream.Start();
+        local.Start();
+    }
+
+    async Task<JsonNode?> AgentRequestAsync(JsonRpcRequest request, CancellationToken ct)
+    {
+        if (request.Method == Initialize)
+        {
+            var v1 = request.ParamsAs<InitializeRequest>();
+            var air = v1.ClientCapabilities?.Meta;
+            var v2 = new V2.ClientCapabilities { Meta = air?.DeepClone().AsObject() };
+            // Both versions support the ordinary form elicitation that the conductor relays.
+            if (v1.ClientCapabilities?.Elicitation?.Form is not null)
+                v2.Elicitation = new V2.ElicitationCapabilities { Form = new V2.ElicitationFormCapabilities() };
+            var selected = await UpstreamAcpHandshake.InitializeAsync(upstream, v1, v2, ct);
+            Volatile.Write(ref handshake, selected);
+            ServiceLog.Info($"claude-acp: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
+            return selected switch
+            {
+                UpstreamAcpHandshake.Version1 one => AcpJson.ToNode(one.Response),
+                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response),
+                _ => throw new InvalidOperationException("Unknown upstream ACP version"),
+            };
+        }
+        var parameters = request.Params as JsonObject;
+        var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
+        if (request.Method == AcpMethods.Agent.SessionPrompt && sessionId is not null)
+        {
+            try
+            {
+                return IsV2
+                    ? await PromptAsync(Session(sessionId), sessionId, request, ct)
+                    : await SendPromptAsync(sessionId, request, ct);
+            }
+            finally { PromptWritten(sessionId, request.Sequence); }
+        }
+        if (!IsV2) return await upstream.SendRequestAsync(request.Method, request.Params, ct);
+        if (request.Method == GorynychProtocol.MethodSteering)
+            throw AcpSteering.Refused("notSupported", "The upstream ACP v2 connection has no insert-only steering operation.");
+
+        switch (request.Method)
+        {
+            case AcpMethods.Agent.SessionLoad when sessionId is not null:
+                return await LoadAsync(Session(sessionId), parameters!, request, ct);
+            case AcpMethods.Agent.SessionSetConfigOption:
+            case AcpMethods.Agent.SessionSetMode:
+            case "session/set_model":
+                var change = UpstreamV2Projection.ConfigRequest(request.Method, parameters);
+                var configured = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionSetConfigOption, change, ct);
+                return UpstreamV2Projection.ConfigResult(configured);
+        }
+
+        if (request.Method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume)
+            UpstreamV2Projection.UpgradeMcpServers(parameters);
+        var result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
+        if (request.Method == AcpMethods.Agent.SessionClose && sessionId is not null)
+            sessions.TryRemove(sessionId, out _);
+        if (request.Method == AcpMethods.Agent.SessionDelete && sessionId is not null)
+            sessions.TryRemove(sessionId, out _);
+        if (request.Method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume)
+        {
+            var id = sessionId ?? UpdateMetadata.Text(result?["sessionId"]);
+            return OpenResult(result, id, request);
+        }
+        return result;
+    }
+
+    JsonNode? OpenResult(JsonNode? result, string? id, JsonRpcRequest request)
+    {
+        UpstreamV2Projection.ConfigResult(result);
+        if (id is not null && result?["availableCommands"] is JsonArray commands)
+        {
+            var update = new JsonObject { ["sessionUpdate"] = "available_commands_update", ["availableCommands"] = commands.DeepClone() };
+            request.AfterResult(() => SendUpdateAsync(id, update));
+        }
+        if (result is JsonObject obj)
+        {
+            obj.Remove("availableCommands");
+            UpstreamV2Projection.AddModes(obj);
+        }
+        return result;
+    }
+
+    async Task<JsonNode?> LoadAsync(UpstreamV2Session session, JsonObject parameters, JsonRpcRequest request, CancellationToken ct)
+    {
+        var sessionId = (string)parameters["sessionId"]!;
+        var replay = session.BeginReplay();
+        try
+        {
+            parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
+            UpstreamV2Projection.UpgradeMcpServers(parameters);
+            var result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
+            await WaitForPeerAsync(replay, ct);
+            if (result is JsonObject obj) obj["sessionId"] = sessionId;
+            return OpenResult(result, sessionId, request);
+        }
+        finally { session.EndReplay(); }
+    }
+
+    async Task<JsonNode?> SendPromptAsync(string sessionId, JsonRpcRequest request, CancellationToken ct)
+    {
+        var result = await upstream.StartRequestAsync(AcpMethods.Agent.SessionPrompt, request.Params, ct);
+        PromptWritten(sessionId, request.Sequence);
+        return await result;
+    }
+
+    void PromptWritten(string sessionId, long sequence)
+    {
+        if (promptWrites.TryGetValue(sessionId, out var write) && write.Sequence == sequence &&
+            promptWrites.TryRemove(new KeyValuePair<string, PromptWrite>(sessionId, write)))
+            write.Written.TrySetResult();
+    }
+
+    async Task<JsonNode> PromptAsync(UpstreamV2Session session, string sessionId, JsonRpcRequest request, CancellationToken ct)
+    {
+        var exchange = session.BeginPrompt();
+        try
+        {
+            JsonNode? result;
+            try { result = await SendPromptAsync(sessionId, request, ct); }
+            catch (JsonRpcException e) when (e.Code == JsonRpcException.RequestCancelled)
+            {
+                return new JsonObject { ["stopReason"] = "cancelled" };
+            }
+            var accepted = result?.Deserialize(V2.AcpV2JsonContext.Default.PromptResponse);
+            if (accepted?.MessageId is not { Length: > 0 } id)
+                throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
+            session.Accept(exchange, id, UpdateMetadata.Text(request.Params?["_meta"]?[GorynychProtocol.MetaMessageId]));
+            var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
+            return UpstreamV2Projection.PromptResult(idle);
+        }
+        finally { session.EndPrompt(exchange); }
+    }
+
+    async Task WaitForPeerAsync(Task result, CancellationToken ct)
+    {
+        var first = await Task.WhenAny(result, upstream.Completion).WaitAsync(ct);
+        if (first != result) throw new IOException("Upstream ACP v2 closed before completing the operation.");
+        await result;
+    }
+
+    async Task<T> WaitForPeerAsync<T>(Task<T> result, CancellationToken ct)
+    {
+        await WaitForPeerAsync((Task)result, ct);
+        return await result;
+    }
+
+    async Task<JsonNode?> ClientRequestAsync(JsonRpcRequest request, CancellationToken ct)
+    {
+        var args = request.Params;
+        if (IsV2 && request.Method == AcpMethods.Client.SessionRequestPermission && args?["toolCall"] is not JsonObject)
+            return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+        return await local.SendRequestAsync(request.Method, args, ct);
+    }
+
+    async Task ClientNotificationAsync(string method, JsonNode? args)
+    {
+        if (!IsV2 || method != Update)
+        {
+            await local.SendNotificationAsync(method, args);
+            return;
+        }
+        if (UpdateMetadata.Text(args?["sessionId"]) is not { } id || args?["update"] is not JsonObject update) return;
+        var session = Session(id);
+        foreach (var projection in session.Updates(update))
+            await SendUpdateAsync(id, projection);
+        // Replay and completion promises must run after the v1 projections are queued on the wire.
+        session.ObserveBoundary(update);
+    }
+
+    Task SendUpdateAsync(string sessionId, JsonObject update) =>
+        local.SendNotificationAsync(Update, new JsonObject { ["sessionId"] = sessionId, ["update"] = update });
+}

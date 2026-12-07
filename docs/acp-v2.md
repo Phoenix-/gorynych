@@ -182,9 +182,23 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      original v1 request. Fake upstream tests exercise both outcomes and a native v2 reply.
      A stdio initialize check against claude-agent-acp 0.115.0 selected v1 and v2 on
      separate connections.
-     **3a.2 pending:** enable the service flag, include it in host generations, map native
-     v2 sessions and updates, and compare the two paths live. Service connections still
-     initialize with v1, and the journal still writes v1.
+     **3a.2 adds `--upstream-acp-v2` for `claude-acp`.** The default is off. The flag is
+     part of the Claude upstream host generation. A host keeps its negotiated version
+     when a conductor reconnects, and idle sessions move through the usual generation
+     handoff. The compatibility link maps native message IDs, tool and plan updates,
+     permissions, config options, and history into the existing model and v1 face. A v2
+     prompt's acknowledgement supplies the native message ID. The v1 prompt response
+     waits for the foreground idle state and uses its stop reason. Held submissions
+     are tracked as awaiting acknowledgement until the upstream exposes them. AIR
+     continues to drive the background display. The on-disk writer stays v1.
+
+     **Steering on a negotiated v2 connection is unavailable.** Claude ACP 0.115.0
+     offers no insert-only operation in v2. The service advertises steering per session
+     route and refuses it definitively on those v2 connections, so mail takes the
+     ordinary queue. V1 connections retain steering, including after a negotiated
+     fallback. Turning this flag on by default waits for [ACP #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261)
+     and upstream support for insert-only delivery. P7 and background snapshots remain
+     in 3b and 3c.
    - 3b: P7 for `claude-acp` from the `idle` state; steered mail bound to the turn, listed in
      the report, and the unread check.
    - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`.
