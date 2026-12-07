@@ -141,6 +141,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    - 2a: tool calls, messages and plans as upserts; the v1 down-conversion; journal records
      with the version mark and the read-time upgrade. Exit: the existing suites pass, and a
      round-trip test (v1 in, v2 model, v1 out) reproduces today's replays.
+     Stage 2a.1 adds the [update converters](#update-converters) and replay fixtures.
+     Stages 2a.2 and 2a.3 put them on the journal and delivery paths.
    - 2b: the turn as `state_update`, insertion acknowledgement, held prompts, idempotency keys,
      background work, in the model; mapped to today's v1 extensions on the way out.
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
@@ -174,6 +176,49 @@ open) and stay v1.
 
 Each step bumps the pinned beta to the current one, and the docs (`acp-types.md`,
 `service-protocol.md`, `adapter-contract.md`, `external-clients.md`) change with the code.
+
+## Update converters
+
+The stage 2a.1 converters take the inner `update` object stored on each journal line.
+The upgrader sees one session in order. The v1 projector sees the updates delivered to
+one client for one session. Callers own these instances and their ordering. The journal
+and client delivery continue to use their existing paths.
+
+- Both v1 tool call variants become v2 `tool_call_update`, keyed by `toolCallId`. Each
+  upsert keeps the row's field patch. Omission leaves a field alone, explicit null
+  clears it, and arrays replace the previous array. The projector sends the first
+  upsert it sees as a v1 `tool_call` and later upserts for that ID as
+  `tool_call_update`. A history slice that starts with an update gets an announcement
+  with an empty title if necessary. A repeated v1 announcement becomes an update.
+- Each legacy `plan` snapshot replaces the entries of one stable session-local items
+  plan. The v1 projector renders an items upsert as a whole `plan` snapshot, losing
+  the plan ID and any metadata carried on the nested plan. Metadata on the outer
+  notification's update stays with that update. Markdown and removal updates retain
+  their original shapes.
+- Chunks keep existing message IDs. An old chunk without one gets a stable ID from
+  its journal position, or its input ordinal if no position exists. It stays a
+  separate chunk because there is no evidence it belongs to its neighbor.
+- For v2 upserts, the upgrader includes each v1 row's metadata values and deletes
+  keys from the previous snapshot that this row omits. A retained suffix can still
+  reconstruct each row's metadata. The projector applies [ACP metadata patches](https://agentclientprotocol.com/protocol/v2/extensibility#metadata-patches)
+  before emitting the full v1 metadata. A missing patch leaves state alone, a null
+  patch clears it, a null key deletes that key, and a concrete value replaces its
+  key whole. Null values within nested objects are ordinary data. Empty or null v1
+  upsert metadata can be omitted on projection. A literal null at the top level
+  inside v1 upsert metadata becomes a deletion under v2 semantics. Chunk metadata
+  is scoped to the chunk. A journal position stays on its own row, including when
+  consecutive records for one entity have different extension keys.
+- In the pinned beta, tool diffs carry a list of changes and an optional text patch.
+  A legacy diff becomes a file change with its original payload in
+  `_meta["gorynych/v1Diff"]` for reconstruction. The projector can recover the v1
+  before/after text from this payload. It skips native v2 diffs that only have a
+  file change or a patch, since those lack the full text required for v1. V2 tool
+  cancellation capabilities are also omitted in v1.
+
+Other update kinds pass through. Legacy mode updates, v2-only notifications and
+the mapping of turn markers to v2 lifecycle events remain for later stages. The
+existing replay selection, including command lists and per-client filtering, belongs
+to the caller. The tests compare the payloads before that selection.
 
 ## Open questions
 

@@ -1,0 +1,3 @@
+{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"[redacted tool title]","kind":"fetch","status":"in_progress","_meta":{"gorynych/hostSeq":"host-1/1","gorynych/position":"1"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","_meta":{"gorynych/hostSeq":"host-1/2","gorynych/position":"2"}}
+{"sessionUpdate":"session_info_update","_meta":{"gorynych/agentTurn":"ended","gorynych/promptId":"prompt-1","gorynych/hostSeq":"host-1/3","gorynych/stopReason":"end_turn","gorynych/position":"3"}}

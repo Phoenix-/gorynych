@@ -1,0 +1,5 @@
+{"sessionUpdate":"agent_message_chunk","messageId":"message-1","content":{"type":"text","text":"[redacted]"},"_meta":{"gorynych/hostSeq":"host-1/1","gorynych/position":"1"}}
+{"sessionUpdate":"agent_message_chunk","messageId":"message-1","content":{"type":"text","text":"[redacted]"},"_meta":{"gorynych/hostSeq":"host-1/2","gorynych/position":"2"}}
+{"sessionUpdate":"agent_message_chunk","messageId":"message-1","content":{"type":"text","text":"[redacted]"},"_meta":{"gorynych/hostSeq":"host-1/3","gorynych/position":"3"}}
+{"sessionUpdate":"user_message_chunk","messageId":"message-2","content":{"type":"text","text":"[redacted]"},"_meta":{"gorynych/promptId":"prompt-1","gorynych/steered":true,"gorynych/hostSeq":"host-1/4","gorynych/position":"4"}}
+{"sessionUpdate":"session_info_update","_meta":{"gorynych/agentTurn":"ended","gorynych/promptId":"prompt-2","gorynych/hostSeq":"host-1/5","gorynych/stopReason":"end_turn","gorynych/position":"5"}}
