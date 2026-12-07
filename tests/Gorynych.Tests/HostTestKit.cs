@@ -55,6 +55,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     public TimeSpan CancelGrace { get; set; } = TimeSpan.FromSeconds(10);
     public long BufferBytes { get; set; } = 32 << 20;
     public bool CaptureReports { get; set; } = true;
+    public bool WriteV2JournalRecords { get; set; } = SessionJournal.WriteV2RecordsByDefault;
     // Host protocol tests can drive the receipt store without the conductor scheduling delivery.
     public ReportStore? HostReportStore { get; set; }
     public Func<string, SessionRecord?>? NativeReportSession { get; set; }
@@ -201,6 +202,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
             HostGeneration = Generations ? a => new HostGeneration(build, options(a)) : null,
             SessionHosts = new HashSet<string>(SessionHosts, StringComparer.Ordinal),
             TakingHost = TakingHost,
+            WriteV2JournalRecords = WriteV2JournalRecords,
         }, names);
     }
 }

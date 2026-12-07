@@ -210,8 +210,10 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly ConcurrentDictionary<string, PendingOpinion> pendingOpinions = new(StringComparer.Ordinal); // message_id -> request
     readonly ConcurrentDictionary<string, ClientConnection> steerOrigins = new(StringComparer.Ordinal); // internal token -> sender, for a host record
     readonly ConcurrentDictionary<string, SteerJournalCallback> steerCallbacks = new(StringComparer.Ordinal);
-    sealed class SteerJournalCallback(Action<SessionFeed.SteeredTurn?, string>? callback)
+    sealed class SteerJournalCallback(Action<SessionFeed.SteeredTurn?, string>? callback, JsonRpcConnection source, string? idempotencyKey)
     {
+        internal JsonRpcConnection Source { get; } = source;
+        internal string? IdempotencyKey { get; } = idempotencyKey;
         internal SessionFeed.SteeredTurn? Turn;
         internal string? Position;
         internal Exception? Failure;
@@ -1792,7 +1794,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (method == GorynychProtocol.MethodSteerAccepted)
         {
-            if (@params is JsonObject record) await OnSteerAcceptedAsync(record);
+            if (@params is JsonObject record) await OnSteerAcceptedAsync(record, source);
             return;
         }
         if (method == GorynychProtocol.MethodAskAnswered)
@@ -3472,7 +3474,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var messageId = request.MessageId;
         var origin = Guid.NewGuid().ToString("N");
         if (request.Except is not null) steerOrigins[origin] = request.Except;
-        var journalCallback = new SteerJournalCallback(request.OnJournaled);
+        var journalCallback = new SteerJournalCallback(request.OnJournaled, rpc, request.IdempotencyKey);
         steerCallbacks[origin] = journalCallback;
         // Also expire origins on refusals, transport failures and cancellation.
         ForgetSteerOriginSoon(origin);
@@ -3524,7 +3526,8 @@ public sealed partial class Conductor : IAsyncDisposable
             case AcpSteering.StartedNewTurn:
                 if (outcome == AcpSteering.StartedNewTurn)
                     ServiceLog.Warn($"{host.Name} {steering.SessionId}: the adapter started a turn despite idleBehavior promptRequired; its message is kept as accepted, and is not sent again");
-                var journaled = await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: request.Except, journalCallback);
+                var journaled = await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: request.Except,
+                    new(JournalUpdateFormat.InsertionEvidence.Response, request.IdempotencyKey), journalCallback);
                 if (journalCallback.Failure is { } journalFailure)
                     throw new IOException("Steered message was journaled but its delivery metadata could not be saved.", journalFailure);
                 return new(outcome == AcpSteering.Injected ? InsertOutcome.Injected : InsertOutcome.StartedNewTurn,
@@ -3587,7 +3590,8 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Journals one accepted steer with its blocks as one ACP user message.</summary>
-    async Task<SessionFeed.JournaledSteer> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId, string? hostSeq, ClientConnection? except, SteerJournalCallback? callback = null)
+    async Task<SessionFeed.JournaledSteer> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId,
+        string? hostSeq, ClientConnection? except, JournalUpdateFormat.InsertionDetails insertion, SteerJournalCallback? callback)
     {
         var blocks = new List<JsonObject>(steering.Prompt.Count);
         foreach (var block in steering.Prompt)
@@ -3599,7 +3603,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 Content = block, MessageId = messageId, Meta = meta.Count > 0 ? meta : null,
             })!.AsObject());
         }
-        return await feed.PublishSteeredAsync(blocks, messageId, hostSeq, except, () => store.Touch(steering.SessionId), callback is null ? null : callback.Journaled);
+        return await feed.PublishSteeredAsync(blocks, messageId, hostSeq, except, () => store.Touch(steering.SessionId),
+            insertion, callback is null ? null : callback.Journaled);
     }
 
     /// <summary>
@@ -3607,7 +3612,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// before the end of the turn it joined, with the sender's connection excluded when it still
     /// belongs to this conductor. A record replayed after a restart is not a new message.
     /// </summary>
-    async Task OnSteerAcceptedAsync(JsonObject record)
+    async Task OnSteerAcceptedAsync(JsonObject record, JsonRpcConnection? source)
     {
         if ((string?)record["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         if ((string?)record["messageId"] is not { Length: > 0 } messageId) return;
@@ -3641,7 +3646,15 @@ public sealed partial class Conductor : IAsyncDisposable
         var callback = origin is not null && steerCallbacks.TryGetValue(origin, out var registered) ? registered : null;
         var feed = Feed(sessionId);
         if (hostSeq is not null && !feed.TakeFromHost(hostSeq)) return;
-        await PublishSteeredAsync(feed, steering, messageId, hostSeq, except, callback);
+        // The host sends this event live before forwarding the RPC response. The same
+        // event on a reattached link has no response from that original request here.
+        var evidence = callback is not null && ReferenceEquals(callback.Source, source)
+            ? JournalUpdateFormat.InsertionEvidence.Response : JournalUpdateFormat.InsertionEvidence.Recovered;
+        // The mailbox uses its message ID as the insertion key. That provenance survives
+        // in the host buffer even when the in-flight request did not survive a restart.
+        var key = callback is not null ? callback.IdempotencyKey
+            : TextOf((record["mailboxMeta"] as JsonObject)?[GorynychProtocol.MetaMailboxMessage]);
+        await PublishSteeredAsync(feed, steering, messageId, hostSeq, except, new(evidence, key), callback);
     }
 
     /// <summary>

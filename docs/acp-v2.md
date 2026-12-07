@@ -153,8 +153,9 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      **2b.1 implemented:** the journal model represents recorded turn boundaries as
      `state_update` with `running` and `idle` (including the stop reason when known).
      `AgentStepAfter` uses that state and still requires a completed P7 boundary.
-     2b.2 records insertions (message id, idempotency key, how the acknowledgement was seen)
-     in the journal model. Held prompts and background work move into step 3: they are modelled
+     **2b.2 implemented:** the journal model records insertions (message ID, idempotency key
+     when present, and how the acknowledgement was seen). Held prompts and background work
+     move into step 3: they are modelled
      against the live v2 stream of `claude-acp` rather than from the schema alone (reordered
      7 December 2026, after 2b.2 showed that model shapes guessed ahead of real v2 data go unused).
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
@@ -274,6 +275,20 @@ For an idle turn the stop reason is carried by the state, including `error` when
 the legacy end marker contains an RPC error. Historical v1 and stage 2a v2 rows
 derive the same boundaries on read. Turn-state conversion leaves the default v1
 writer and the insertion callback order in place.
+
+A steered `user_message_chunk` carries a private `_gorynychJournal.insertion`
+record in the journal model. Chunks of the same insertion share its `messageId`.
+The optional `evidence` is `response` when the service observes the original
+acknowledgement and `recovered` when it reads an acceptance from the host without
+that original request on the same connection. Old v1 and v2 rows carry neither
+evidence nor a key. The record describes the observation. Mailbox delivery and
+reporting still apply their existing rules for uncertain recovery.
+
+The key comes from the original insert request, or from the mailbox message ID in a
+host recovery record since that is the mailbox's request key. It is persisted only
+with the v2 writer enabled. The default v1 writer leaves the original bytes on disk
+and loses the private evidence and key on reload. V1 replay omits the private record
+even when it reads a v2 journal.
 
 ## Open questions
 
