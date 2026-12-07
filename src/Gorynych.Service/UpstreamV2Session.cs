@@ -15,13 +15,65 @@ internal sealed class UpstreamV2Session
     JsonObject? pendingMessage;
     readonly HashSet<(string Kind, string Id)> chunked = [];
 
+    // Owned by the session lock. Foreground work seen before insertion can carry
+    // over to the bound prompt only while that work is still active.
     internal sealed class PromptExchange
     {
+        enum Phase { Pending, PendingRunning, Bound, Running, Done }
+
+        Phase phase;
+        string? boundMessageId;
+        JsonObject? terminalState;
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public string? NativeMessageId;
-        public string? ObservedUser;
-        public string? RunningMessageId;
-        public JsonObject? TerminalState;
+        public string? NativeMessageId { get; private set; }
+
+        public void ObserveInsertion(string messageId)
+        {
+            if (NativeMessageId is null) Bind(messageId);
+        }
+
+        public void Accept(string messageId)
+        {
+            Bind(messageId);
+            NativeMessageId = messageId;
+            CompleteIfReady();
+        }
+
+        void Bind(string messageId)
+        {
+            if (boundMessageId == messageId) return;
+            phase = phase == Phase.PendingRunning ? Phase.Running : Phase.Bound;
+            boundMessageId = messageId;
+            terminalState = null;
+        }
+
+        public void ObserveForeground(JsonObject row)
+        {
+            switch (phase, UpdateMetadata.Text(row["state"]))
+            {
+                case (Phase.Pending, "running" or "requires_action"):
+                    phase = Phase.PendingRunning;
+                    break;
+                case (Phase.PendingRunning, "idle"):
+                    // Without insertion evidence, this ended work may belong to a prior turn.
+                    phase = Phase.Pending;
+                    break;
+                case (Phase.Bound, "running" or "requires_action"):
+                    phase = Phase.Running;
+                    break;
+                case (Phase.Running, "idle"):
+                    phase = Phase.Done;
+                    terminalState = row;
+                    CompleteIfReady();
+                    break;
+            }
+        }
+
+        void CompleteIfReady()
+        {
+            if (NativeMessageId is not null && terminalState is not null)
+                Idle.TrySetResult(terminalState);
+        }
     }
 
     public PromptExchange BeginPrompt()
@@ -38,18 +90,12 @@ internal sealed class UpstreamV2Session
     {
         lock (gate)
         {
-            exchange.NativeMessageId = messageId;
-            if (exchange.RunningMessageId != messageId)
-            {
-                exchange.RunningMessageId = null;
-                exchange.TerminalState = null;
-            }
             if (legacyMessageId is { Length: > 0 })
             {
                 if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
                 legacyUserIds[messageId] = legacyMessageId;
             }
-            CompletePrompt(exchange);
+            exchange.Accept(messageId);
         }
     }
 
@@ -116,12 +162,7 @@ internal sealed class UpstreamV2Session
                 case "user_message_chunk":
                     if (replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
                     {
-                        if (kind == "user_message" && prompt is { NativeMessageId: null } turn && turn.ObservedUser != id)
-                        {
-                            turn.ObservedUser = id;
-                            turn.RunningMessageId = null;
-                            turn.TerminalState = null;
-                        }
+                        if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id);
                         return output; // the conductor has already published the user's prompt
                     }
                     if (kind == "user_message") RememberMessage(row, kind, id);
@@ -180,29 +221,11 @@ internal sealed class UpstreamV2Session
                 case "replay_complete":
                     replay?.TrySetResult();
                     break;
-                case "state_update" when replay is null && prompt is { } turn:
-                    switch (UpdateMetadata.Text(row["state"]))
-                    {
-                        case "running":
-                        case "requires_action":
-                            // Bind foreground work only after seeing the insertion, either
-                            // in the response or in a user_message whose ID it can confirm.
-                            turn.RunningMessageId = turn.NativeMessageId ?? turn.ObservedUser;
-                            break;
-                        case "idle" when turn.RunningMessageId is not null:
-                            turn.TerminalState ??= row;
-                            CompletePrompt(turn);
-                            break;
-                    }
+                case "state_update" when replay is null:
+                    prompt?.ObserveForeground(row);
                     break;
             }
         }
-    }
-
-    static void CompletePrompt(PromptExchange turn)
-    {
-        if (turn.NativeMessageId is { } id && turn.RunningMessageId == id && turn.TerminalState is { } terminal)
-            turn.Idle.TrySetResult(terminal);
     }
 }
 
@@ -269,11 +292,10 @@ internal sealed class UpstreamV2Updates
         if (UpdateMetadata.Text(call["toolCallId"]) is { } tool)
         {
             var ended = UpdateMetadata.Text(call["status"]) is "completed" or "failed";
-            if (terminals.TryGetValue(tool, out var terminal))
-            {
-                if (!terminal.Announced) terminal.Publish(tool, call);
-                if (terminal.Exited && ended) terminals.Remove(tool);
-            }
+            if (terminals.TryGetValue(tool, out var terminal) && !terminal.Announced)
+                terminal.Publish(tool, call);
+            else
+                PreserveTerminalOutput(call);
             if (ended) toolContent.Remove(tool);
         }
         return call;
@@ -290,12 +312,25 @@ internal sealed class UpstreamV2Updates
         patch.Remove("sessionUpdate");
         patch.Remove("capabilities");
         UpdateDiffs.Downgrade(patch);
+        PreserveTerminalOutput(patch);
         if (patch["title"] is null) patch["title"] = request["title"]?.DeepClone();
         request["toolCall"] = patch;
         request.Remove("title");
         request.Remove("description");
         request.Remove("subject");
         return true;
+    }
+
+    void PreserveTerminalOutput(JsonObject tool)
+    {
+        if (tool["content"] is not JsonArray content) return;
+        // The native history can reference an exited terminal again in a later
+        // tool update. Keep its bounded snapshot for the life of this projection.
+        foreach (var item in content.OfType<JsonObject>())
+            if (UpdateMetadata.Text(item["type"]) == "terminal" &&
+                UpdateMetadata.Text(item["terminalId"]) is { } id && terminals.TryGetValue(id, out var terminal) &&
+                terminal.TryAddFallback(id, tool))
+                return;
     }
 
     JsonObject? ProjectTerminal(string id, JsonObject row)
@@ -324,7 +359,17 @@ internal sealed class UpstreamV2Updates
         string? cwd;
         JsonObject? exit;
         public bool Announced { get; private set; }
-        public bool Exited => exit is not null;
+        public bool TryAddFallback(string id, JsonObject tool)
+        {
+            if (text is null) return false;
+            var meta = tool["_meta"] as JsonObject;
+            if (meta is null) tool["_meta"] = meta = [];
+            meta["terminal_output"] = OutputSnapshot(id);
+            meta[SessionFeed.TerminalProjection] = null;
+            return true;
+        }
+
+        JsonObject OutputSnapshot(string id) => new() { ["terminal_id"] = id, ["data"] = text };
 
         public (string? Output, bool Delta, bool Exited) Observe(JsonObject row)
         {
@@ -368,7 +413,7 @@ internal sealed class UpstreamV2Updates
                 var info = new JsonObject { ["terminal_id"] = id };
                 if (cwd is not null) info["cwd"] = cwd;
                 meta["terminal_info"] = info;
-                exited = Exited;
+                exited = exit is not null;
                 Announced = true;
             }
             else if (text is not null && (delta || output != text))
@@ -381,7 +426,7 @@ internal sealed class UpstreamV2Updates
                 };
             }
             if (text is not null)
-                meta["terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = text };
+                meta["terminal_output"] = OutputSnapshot(id);
             if (exited && exit is not null)
             {
                 var terminalExit = exit.DeepClone().AsObject();

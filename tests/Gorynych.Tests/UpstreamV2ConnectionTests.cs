@@ -231,43 +231,77 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
-    public async Task AcknowledgedPromptIgnoresBackgroundIdleUntilForegroundRun()
+    [DataRow("begin running user ack idle", "end_turn")]
+    [DataRow("begin running ack user idle", "end_turn")]
+    [DataRow("begin user running ack idle", "end_turn")]
+    [DataRow("begin user ack running idle", "end_turn")]
+    [DataRow("begin ack user running idle", "end_turn")]
+    [DataRow("begin ack running user idle", "end_turn")]
+    [DataRow("begin running ack idle user", "end_turn")]
+    [DataRow("begin running user-chunk idle background ack", "end_turn")]
+    [DataRow("begin user running idle ack", "end_turn")]
+    [DataRow("begin background running user ack idle background", "end_turn")]
+    [DataRow("begin running background ack background user running idle", "end_turn")]
+    [DataRow("begin ack user background running cancelled", "cancelled")]
+    [DataRow("begin running user cancelled ack", "cancelled")]
+    [DataRow("begin ack requires_action cancelled", "cancelled")]
+    [DataRow("running begin old-idle ack running idle", "end_turn")]
+    [DataRow("running begin running old-idle ack running idle", "end_turn")]
+    [DataRow("begin old-user running old-idle ack running idle", "end_turn")]
+    public async Task PromptCompletionFollowsInsertionAndForegroundOrder(string scenario, string expected)
     {
         var session = new UpstreamV2Session();
-        var turn = session.BeginPrompt();
-        session.Updates(Object("""{"sessionUpdate":"user_message","messageId":"native-user"}"""));
-        session.Accept(turn, "native-user", "legacy-user");
-        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""));
-        Assert.IsFalse(turn.Idle.Task.IsCompleted);
+        UpstreamV2Session.PromptExchange? turn = null;
+        var acknowledged = false;
+        var reachedTerminal = false;
+        foreach (var step in scenario.Split(' '))
+        {
+            switch (step)
+            {
+                case "begin":
+                    turn = session.BeginPrompt();
+                    break;
+                case "user":
+                case "user-chunk":
+                case "old-user":
+                    session.Updates(new JsonObject
+                    {
+                        ["sessionUpdate"] = step == "user-chunk" ? "user_message_chunk" : "user_message",
+                        ["messageId"] = step == "old-user" ? "old" : "new",
+                    });
+                    break;
+                case "ack":
+                    session.Accept(turn!, "new", "legacy");
+                    acknowledged = true;
+                    break;
+                case "running":
+                case "requires_action":
+                    session.ObserveBoundary(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = step });
+                    break;
+                case "background":
+                    session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""));
+                    break;
+                case "old-idle":
+                case "idle":
+                case "cancelled":
+                    session.ObserveBoundary(new JsonObject
+                    {
+                        ["sessionUpdate"] = "state_update", ["state"] = "idle",
+                        ["stopReason"] = step == "old-idle" ? "max_tokens" : step == "cancelled" ? "cancelled" : "end_turn",
+                    });
+                    if (step != "old-idle") reachedTerminal = true;
+                    break;
+                default:
+                    Assert.Fail("Unrecognized scenario step: " + step);
+                    break;
+            }
+            if (turn is not null && !(reachedTerminal && acknowledged))
+                Assert.IsFalse(turn.Idle.Task.IsCompleted, "Completed early after " + step);
+        }
 
-        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
-        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}"""));
+        Assert.IsNotNull(turn);
         var result = UpstreamV2Projection.PromptResult(await turn.Idle.Task.WaitAsync(TimeSpan.FromSeconds(3)));
-        Assert.AreEqual("cancelled", (string?)result["stopReason"]);
-    }
-
-    [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task ForeignForegroundBeforeAcknowledgementCannotCompleteNewPrompt(bool observeForeignMessage)
-    {
-        var running = Object("""{"sessionUpdate":"state_update","state":"running"}""");
-        var oldIdle = Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"max_tokens"}""");
-        var newIdle = Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}""");
-        var session = new UpstreamV2Session();
-        session.ObserveBoundary(running);
-        var turn = session.BeginPrompt();
-        if (observeForeignMessage)
-            session.Updates(Object("""{"sessionUpdate":"user_message","messageId":"old"}"""));
-        session.ObserveBoundary(running);
-        session.ObserveBoundary(oldIdle);
-        session.Accept(turn, "new", "legacy");
-        Assert.IsFalse(turn.Idle.Task.IsCompleted);
-
-        session.ObserveBoundary(running);
-        session.ObserveBoundary(newIdle);
-        var result = UpstreamV2Projection.PromptResult(await turn.Idle.Task.WaitAsync(TimeSpan.FromSeconds(3)));
-        Assert.AreEqual("end_turn", (string?)result["stopReason"]);
+        Assert.AreEqual(expected, (string?)result["stopReason"]);
     }
 
     [TestMethod]
@@ -343,6 +377,52 @@ public sealed class UpstreamV2ConnectionTests
         var lastSaved = feed.Journal.ReadAll().Last(row => (string?)row["toolCallId"] == "tool");
         Assert.AreEqual("one\ntwo\n", (string?)lastSaved["_meta"]?["terminal_output"]?["data"]);
         Assert.IsTrue(lastSaved["_meta"]!.AsObject().ContainsKey(SessionFeed.TerminalProjection));
+    }
+
+    [TestMethod]
+    public async Task PlainClientKeepsTerminalOutputOnTheFinalToolUpdateInUpstreamReplay()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "UpstreamV2", "session-load-replay.jsonl");
+        var frames = File.ReadLines(path).Select(Object).ToArray();
+        var (clientRpc, localRpc) = Link();
+        var (upstreamRpc, fakeRpc) = Link();
+        await using var client = clientRpc;
+        await using var local = localRpc;
+        await using var upstream = upstreamRpc;
+        await using var fake = fakeRpc;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = limit.Token;
+        var seen = new ConcurrentQueue<JsonObject>();
+
+        client.NotificationHandler = (_, args) =>
+        {
+            if (args?["update"] is JsonObject update)
+            {
+                SessionFeed.ProjectTerminalOutput(update, takesTerminalOutput: false);
+                seen.Enqueue(update);
+            }
+            return Task.CompletedTask;
+        };
+        fake.RequestHandler = async (request, _) =>
+        {
+            if (request.Method == "session/resume")
+            {
+                Assert.AreEqual("start", (string?)request.Params?["replayFrom"]?["type"]);
+                foreach (var frame in frames.Where(frame => (string?)frame["kind"] == "notification"))
+                    await fake.SendNotificationAsync((string)frame["method"]!, frame["payload"]!.DeepClone());
+            }
+            return frames.Single(frame => (string?)frame["kind"] == "response" &&
+                                          (string?)frame["method"] == request.Method)["payload"]!.DeepClone();
+        };
+
+        fake.Start();
+        new UpstreamV2Connection(local, upstream).Start();
+        client.Start();
+        await client.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"}}"""), ct);
+        await client.SendRequestAsync("session/load", Object("""{"sessionId":"<session>","cwd":"<cwd>","mcpServers":[]}"""), ct);
+        var lastCall = seen.Last(row => (string?)row["toolCallId"] == "toolu_r_bash");
+        Assert.AreEqual("completed", (string?)lastCall["status"]);
+        Assert.AreEqual("```\napp.ts\n```", (string?)lastCall["content"]?[0]?["content"]?["text"]);
     }
 
     [TestMethod]

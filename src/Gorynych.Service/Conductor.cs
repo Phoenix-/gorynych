@@ -2183,8 +2183,8 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
                         return await FormFallback.AskAsync(client, outgoing, ct);
                     var parameters = outgoing.Params?.DeepClone();
-                    if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && !client.TakesTerminalOutput && parameters?["toolCall"] is JsonObject call)
-                        SessionFeed.TerminalOutputFallback(call);
+                    if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
+                        SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
                     var answer = await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
                     if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
                         return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });

@@ -1657,9 +1657,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 (!client.TakesTerminalOutput || update["_meta"] is JsonObject meta && meta.ContainsKey(TerminalProjection)))
             {
                 @params = @params.DeepClone();
-                var terminalUpdate = (JsonObject)@params["update"]!;
-                if (client.TakesTerminalOutput) ProjectTerminalOutput(terminalUpdate);
-                else TerminalOutputFallback(terminalUpdate);
+                ProjectTerminalOutput((JsonObject)@params["update"]!, client.TakesTerminalOutput);
             }
             await client.Rpc.SendNotificationAsync(method, @params).WaitAsync(SendTimeout);
             return true;
@@ -1680,8 +1678,13 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     // suffix for clients that can append to a display terminal.
     internal const string TerminalProjection = "gorynych/terminalProjection";
 
-    static void ProjectTerminalOutput(JsonObject update)
+    internal static void ProjectTerminalOutput(JsonObject update, bool takesTerminalOutput)
     {
+        if (!takesTerminalOutput)
+        {
+            TerminalOutputFallback(update);
+            return;
+        }
         if (update["_meta"] is not JsonObject meta || !meta.Remove(TerminalProjection, out var projection))
             return;
         if (meta.Remove("terminal_output", out var snapshot) && snapshot is JsonObject output &&
