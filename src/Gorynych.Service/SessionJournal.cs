@@ -50,6 +50,7 @@ public sealed partial class SessionJournal
     internal Action? SharingContentionForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
+    JournalUpdateFormat.Writer? encoder; // under gate and the file lease, for the current snapshot
     (Guid Incarnation, long Version)? loadedRevision;
     long loadedLength = -1;
     DateTime loadedWriteTime;
@@ -111,7 +112,7 @@ public sealed partial class SessionJournal
         }
     }
 
-    static bool IsTurn(JsonNode? node) => node is JsonObject o && TurnKinds.Contains((string?)o["sessionUpdate"] ?? "")
+    static bool IsTurn(JsonNode? node) => node is JsonObject o && TurnKinds.Contains(JournalUpdateFormat.V1Kind(o) ?? "")
         && !(o["_meta"]?[LocalCommandKey] is JsonValue local && local.TryGetValue<bool>(out var isLocal) && isLocal);
 
     /// <summary>A message, thought or user message chunk: the updates that carry a <c>messageId</c>.</summary>
@@ -149,7 +150,8 @@ public sealed partial class SessionJournal
             {
                 foreach (var update in updates)
                     if (update is JsonObject o) SetPosition(o, ++last);
-                var added = updates.Select(u => u.ToJsonString(LineOptions)).ToList();
+                var writer = EncoderFor(all);
+                var added = updates.Select(u => Encode(u, writer)).ToList();
                 all.AddRange(added);
                 mediaCount += updates.Sum(CountMedia);
                 turns |= updates.Any(IsTurn);
@@ -171,6 +173,7 @@ public sealed partial class SessionJournal
                     if (countExceeded) { Compact(all); EvictMedia(all); }
                     else if (evicted is not null) { all.Clear(); all.AddRange(evicted); }
                     mediaCount = all.Sum(line => CountMedia(TryParse(line)));
+                    encoder = null; // forget entities that may no longer be on disk
                 }
                 if (rewrite && !File.Exists(path))
                 {
@@ -222,7 +225,7 @@ public sealed partial class SessionJournal
             {
                 // The write may have failed before or after touching disk. Do not advertise the
                 // speculative in-memory rows; the next read reconciles the actual journal.
-                lines = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
+                lines = null; encoder = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
                 throw;
             }
             changed = hadTurns != turns;
@@ -243,15 +246,44 @@ public sealed partial class SessionJournal
             && v.TryGetValue<string>(out var id) ? id : null)
         .OfType<string>().ToHashSet(StringComparer.Ordinal);
 
+    // V1 view for current clients and readers such as HistoryCatchUp. Keep the disk shape
+    // private so its marker, metadata tombstones and generated legacy IDs do not reach them.
     public List<JsonNode> ReadAll()
     {
-        lock (gate)
-        {
-            if (ReadSnapshot() is { } snapshot) return snapshot;
-            using var held = JournalLock();
-            return Load(held).Select(TryParse).OfType<JsonNode>().ToList();
-        }
+        lock (gate) return ProjectV1(ReadRaw());
     }
+
+    List<JsonNode> ReadRaw()
+    {
+        if (ReadSnapshot() is { } snapshot) return snapshot;
+        using var held = JournalLock();
+        return Load(held).Select(TryParse).OfType<JsonNode>().ToList();
+    }
+
+    static List<JsonNode> ProjectV1(IEnumerable<JsonNode> rows, long? after = null)
+    {
+        var reader = new JournalUpdateFormat.V1Reader();
+        var projected = new List<JsonNode>();
+        foreach (var row in rows)
+        {
+            var update = reader.Project(row);
+            if (after is null || (PositionOf(update) > after && !IsCommands(update)))
+                projected.Add(update);
+        }
+        return projected;
+    }
+
+    JournalUpdateFormat.Writer EncoderFor(List<string> rows)
+    {
+        if (encoder is not null) return encoder;
+        var writer = new JournalUpdateFormat.Writer();
+        foreach (var line in rows)
+            if (TryParse(line) is JsonObject row) writer.Observe(row);
+        return encoder = writer;
+    }
+
+    static string Encode(JsonNode node, JournalUpdateFormat.Writer writer) =>
+        (node is JsonObject update ? writer.Encode(update) : node).ToJsonString(LineOptions);
 
     // The usual replay is a fresh, read-only snapshot: no process lock, repair or revision I/O.
     // Legacy/corrupt complete rows fall back to the guarded recovery path; an unfinished tail
@@ -320,16 +352,7 @@ public sealed partial class SessionJournal
     /// </summary>
     public List<JsonNode> ReadAfter(long position)
     {
-        lock (gate)
-        {
-            var rows = ReadSnapshot();
-            if (rows is null)
-            {
-                using var held = JournalLock();
-                rows = Load(held).Select(TryParse).OfType<JsonNode>().ToList();
-            }
-            return rows.Where(e => PositionOf(e) > position && !IsCommands(e)).ToList();
-        }
+        lock (gate) return ProjectV1(ReadRaw(), position);
     }
 
     /// <summary>An entry's position (<c>_meta["gorynych/position"]</c>), 0 when it has none.</summary>
@@ -408,6 +431,7 @@ public sealed partial class SessionJournal
             using var held = JournalLock();
             held.AdvanceRevision();
             lines = null;
+            encoder = null;
             loadedRevision = null;
             turns = false;
             last = 0;
@@ -517,7 +541,8 @@ public sealed partial class SessionJournal
                     var kept = KeptHistories();
                     for (var i = 0; i < kept.Count - KeptHistoryCount; i++) File.Delete(kept[i]);
                 }
-                var all = list.Select(e => e.ToJsonString(LineOptions)).ToList();
+                var writer = new JournalUpdateFormat.Writer();
+                var all = list.Select(e => Encode(e, writer)).ToList();
                 turns = list.Any(IsTurn);
                 var compactTrimmed = all.Count > maxEntries && Compact(all, writeMarker: false);
                 EvictMedia(all);
@@ -546,13 +571,14 @@ public sealed partial class SessionJournal
                 File.Delete(TrimmedPath);
                 if (trimmed || compactTrimmed) try { File.WriteAllText(TrimmedPath, ""); } catch (IOException) { }
                 lines = all;
+                encoder = null;
                 mediaCount = all.Sum(line => CountMedia(TryParse(line)));
                 RememberVersion(held);
                 changed = hadTurns != turns;
             }
             catch
             {
-                lines = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
+                lines = null; encoder = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
                 throw;
             }
         }
@@ -685,6 +711,7 @@ public sealed partial class SessionJournal
         catch (DirectoryNotFoundException) { text = ""; }
         AfterReadForTests?.Invoke();
         lines = [];
+        encoder = null;
         last = 0;
         turns = false;
         activeTail = false;
@@ -960,6 +987,7 @@ public sealed partial class SessionJournal
         if (!JsonNode.DeepEquals(OwnMeta(into["_meta"]), OwnMeta(next["_meta"]))) return false;
         into["content"]!["text"] = (string?)into["content"]!["text"] + (string?)next["content"]!["text"];
         if (PositionOf(next) is > 0 and var position) SetPosition(into, position);
+        JournalUpdateFormat.CopyFormat(into, next);
         // And at its last part's place in a host's stream, which a host that comes back sends what follows.
         if (next["_meta"]?[HostSeqKey]?.DeepClone() is { } hostSeq && into["_meta"] is JsonObject meta) meta[HostSeqKey] = hostSeq;
         return true;

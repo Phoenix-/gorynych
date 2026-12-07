@@ -142,7 +142,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      with the version mark and the read-time upgrade. Exit: the existing suites pass, and a
      round-trip test (v1 in, v2 model, v1 out) reproduces today's replays.
      Stage 2a.1 adds the [update converters](#update-converters) and replay fixtures.
-     Stages 2a.2 and 2a.3 put them on the journal and delivery paths.
+     Stage 2a.2 stores v2 updates and projects them back to v1 on read. Stage 2a.3
+     moves live delivery to the shared model.
    - 2b: the turn as `state_update`, insertion acknowledgement, held prompts, idempotency keys,
      background work, in the model; mapped to today's v1 extensions on the way out.
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
@@ -181,8 +182,7 @@ Each step bumps the pinned beta to the current one, and the docs (`acp-types.md`
 
 The stage 2a.1 converters take the inner `update` object stored on each journal line.
 The upgrader sees one session in order. The v1 projector sees the updates delivered to
-one client for one session. Callers own these instances and their ordering. The journal
-and client delivery continue to use their existing paths.
+one client for one session. Callers own these instances and their ordering.
 
 - Both v1 tool call variants become v2 `tool_call_update`, keyed by `toolCallId`. Each
   upsert keeps the row's field patch. Omission leaves a field alone, explicit null
@@ -220,12 +220,35 @@ the mapping of turn markers to v2 lifecycle events remain for later stages. The
 existing replay selection, including command lists and per-client filtering, belongs
 to the caller. The tests compare the payloads before that selection.
 
+## Journal records
+
+Stage 2a.2 writes the v2-shaped update as a flat JSONL record with a private
+`_gorynychJournal` marker. For example, a v1 tool update is stored as:
+
+```json
+{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","_meta":{"gorynych/position":"42","example/old":null},"_gorynychJournal":{"version":2,"v1Kind":"tool_call_update"}}
+```
+
+The position and content remain accessible to the existing journal repair, compaction
+and media eviction. The marker counts toward the same on-disk byte budget.
+Ordinary append leaves unmarked rows on disk. A read upgrades these
+rows in memory and projects the mixed stream through a v1 reader. Its state is scoped
+to this replay and to each routed session. The marker keeps the legacy event kind and
+any details the general converter would normalize. For example, a client resuming
+past a tool's announcement still receives a v1 update, and a legacy chunk without an
+ID stays without one in v1 replay. The marker and metadata tombstones stay on disk.
+
+HistoryCatchUp compares the projected v1 view with the agent's native v1 replay.
+This keeps its anchors, message-ID alignment and media-placeholder comparisons in
+one representation. Live clients continue to receive the original v1 update with
+its assigned position. Steered message rows retain their existing fields.
+
 ## Open questions
 
 - How much of 2b a v1 client can see: held prompts and insertion acknowledgements have no v1
   shape beyond our current extensions.
-- The `_meta` patch rule changes how a replayed upsert's `gorynych/*` keys combine; the
-  journal's replay must apply it, not just resend records.
+- Native v2 replay after a cursor will need the metadata state at the cursor when
+  an upsert relies on values set in an earlier record.
 - Whether our Zed fork's flags can reach Zed's v2 Client without patching it further, and
   whether upstream Zed has moved v2 out of `acp-beta` by the time step 3 lands.
 - Reverse-DNS extension keys (ACP's extensibility rules): still waiting for a domain; a v2 connection is a

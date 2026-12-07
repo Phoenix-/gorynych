@@ -43,6 +43,87 @@ public sealed class ResumeTests
     }
 
     [TestMethod]
+    public void MixedJournalProjectsOldAndNewRowsInV1Form()
+    {
+        var path = Path.Combine(TestDirs.New(), SessionJournal.FileNameFor("mixed"));
+        const string oldTool = """{"sessionUpdate":"tool_call","toolCallId":"t","title":"Read","status":"in_progress","_meta":{"gorynych/position":"1","old":true}}""";
+        const string oldChunk = """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"},"_meta":{"gorynych/position":"2"}}""";
+        var oldPrefix = oldTool + "\n" + oldChunk + "\n";
+        File.WriteAllText(path, oldPrefix);
+        var journal = new SessionJournal(path, 100);
+        var delta = JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","_meta":{"literalNull":null}}""")!.AsObject();
+        var plan = JsonNode.Parse("""{"sessionUpdate":"plan","entries":[{"content":"Read","priority":"medium","status":"completed"}]}""")!.AsObject();
+        journal.AppendMany([delta, plan]);
+
+        var disk = File.ReadAllText(path);
+        StringAssert.StartsWith(disk, oldPrefix, "append must leave the v1 prefix alone");
+        var stored = disk.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(2).Select(line => JsonNode.Parse(line)!).ToArray();
+        Assert.AreEqual(2, (int?)stored[0][JournalUpdateFormat.Marker]?["version"]);
+        Assert.AreEqual("tool_call_update", (string?)stored[0]["sessionUpdate"]);
+        Assert.IsTrue(stored[0]["_meta"]!.AsObject().ContainsKey("old"));
+        Assert.IsNull(stored[0]["_meta"]!["old"], "a v2 metadata patch removes a key from the legacy prefix");
+        Assert.AreEqual("plan_update", (string?)stored[1]["sessionUpdate"]);
+        Assert.AreEqual("items", (string?)stored[1]["plan"]?["type"]);
+
+        var replay = new SessionJournal(path, 100).ReadAll();
+        JsonNode?[] expected = [JsonNode.Parse(oldTool), JsonNode.Parse(oldChunk), delta, plan];
+        Assert.AreEqual(expected.Length, replay.Count);
+        for (var i = 0; i < expected.Length; i++)
+            Assert.IsTrue(JsonNode.DeepEquals(expected[i], replay[i]), $"row {i}: {replay[i]}");
+        Assert.IsTrue(JsonNode.DeepEquals(delta, journal.ReadAfter(2)[0]));
+
+        var sameNativeTool = JsonNode.Parse(oldTool)!.AsObject();
+        sameNativeTool.Remove("_meta");
+        var sameNativeDelta = delta.DeepClone().AsObject();
+        sameNativeDelta.Remove("_meta");
+        var catchUp = HistoryCatchUp.Make(replay.Take(3).ToArray(), [sameNativeTool, sameNativeDelta], HistoryCatchUp.Replayed.All, "test");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, catchUp.Kind, catchUp.Why);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task LiveV1ToolPairAndReplayMatch_AfterCursorAndServiceRestart()
+    {
+        var dir = TestDirs.New();
+        string sid;
+        JsonObject call = new() { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t", ["title"] = "Tool", ["status"] = "in_progress" };
+        JsonObject delta = new() { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "t", ["status"] = "completed" };
+        await using (var conductor = TestDirs.Conductor(dir, new TurnAgent("turns")))
+        {
+            await using var a = await TestClient.ConnectAsync(conductor, "a");
+            sid = (await a.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = Path.GetTempPath() })).SessionId;
+            var feed = conductor.Feed(sid);
+            await feed.PublishAsync(call, except: null, remember: () => { });
+            await feed.PublishAsync(delta, except: null, remember: () => { });
+            await LinkHarness.Until(() => a.Snapshot().Count(row => (string?)row["toolCallId"] == "t") == 2, "live tool pair");
+            var live = a.Snapshot().Where(row => (string?)row["toolCallId"] == "t").ToArray();
+            Assert.IsTrue(JsonNode.DeepEquals(call, live[0]));
+            Assert.IsTrue(JsonNode.DeepEquals(delta, live[1]));
+
+            var records = File.ReadLines(Path.Combine(dir, "journal", SessionJournal.FileNameFor(sid)))
+                .Select(line => JsonNode.Parse(line)!)
+                .Where(row => (string?)row["toolCallId"] == "t").ToArray();
+            Assert.AreEqual(2, records.Length);
+            Assert.IsTrue(records.All(row => (string?)row["sessionUpdate"] == "tool_call_update" &&
+                (int?)row[JournalUpdateFormat.Marker]?["version"] == 2));
+        }
+
+        await using var restarted = TestDirs.Conductor(dir, new TurnAgent("turns"));
+        await using var b = await TestClient.ConnectAsync(restarted, "b");
+        await Resume(b, sid, After(SessionJournal.PositionOf(call)));
+        var after = b.Snapshot().Single(row => (string?)row["toolCallId"] == "t");
+        Assert.IsTrue(JsonNode.DeepEquals(delta, after), $"an already seen announcement must not be sent again: {after}");
+
+        await using var c = await TestClient.ConnectAsync(restarted, "c");
+        await Resume(c, sid, new JsonObject { ["type"] = GorynychProtocol.ReplayFromStart });
+        var full = c.Snapshot().Where(row => (string?)row["toolCallId"] == "t").ToArray();
+        Assert.AreEqual(2, full.Length);
+        Assert.IsTrue(JsonNode.DeepEquals(call, full[0]));
+        Assert.IsTrue(JsonNode.DeepEquals(delta, full[1]));
+    }
+
+    [TestMethod]
     public void ReadAfter_GivesWhatFollowsAPosition_ButNoListOfCommands()
     {
         var path = Path.Combine(TestDirs.New(), SessionJournal.FileNameFor("s1"));

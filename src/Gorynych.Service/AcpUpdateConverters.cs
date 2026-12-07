@@ -11,6 +11,9 @@ internal sealed class V1ToV2Updates
     readonly UpdateMetadata metadata = new();
     long ordinal;
 
+    // Journal v2 rows written from v1 carry all current values in each metadata patch.
+    internal void RememberJournalRow(JsonObject row) => metadata.RememberSnapshotKeys(row);
+
     public JsonObject Convert(JsonObject row)
     {
         ordinal++;
@@ -51,23 +54,29 @@ internal sealed class V2ToV1Updates
     readonly HashSet<string> toolsSeen = new(StringComparer.Ordinal);
     readonly UpdateMetadata metadata = new();
 
-    public JsonObject Convert(JsonObject row)
+    public JsonObject Convert(JsonObject row, string? journalV1Kind = null)
     {
         var update = row.DeepClone().AsObject();
         metadata.PatchToSnapshot(update);
         switch (UpdateMetadata.Text(update["sessionUpdate"]))
         {
-            case "tool_call_update" when UpdateMetadata.Text(update["toolCallId"]) is { } id:
-                if (toolsSeen.Add(id))
+            case "tool_call_update":
+                var first = UpdateMetadata.Text(update["toolCallId"]) is { } id && toolsSeen.Add(id);
+                if (journalV1Kind is not null)
+                    update["sessionUpdate"] = journalV1Kind;
+                else
                 {
-                    update["sessionUpdate"] = "tool_call";
-                    // A replay can start after the announcement, or a v2 call may have no title.
-                    update["title"] ??= "";
+                    if (first)
+                    {
+                        update["sessionUpdate"] = "tool_call";
+                        // A replay can start after the announcement, or a v2 call may have no title.
+                        update["title"] ??= "";
+                    }
+                    update.Remove("capabilities");
                 }
-                update.Remove("capabilities");
                 UpdateDiffs.Downgrade(update);
                 break;
-            case "plan_update" when update["plan"] is JsonObject plan &&
+            case "plan_update" when journalV1Kind != "plan_update" && update["plan"] is JsonObject plan &&
                                     UpdateMetadata.Text(plan["type"]) == "items" &&
                                     plan["entries"] is JsonArray entries:
                 plan.Remove("entries");
@@ -95,7 +104,7 @@ internal sealed class UpdateMetadata
         var kind = Text(update["sessionUpdate"]);
         var id = kind switch
         {
-            "tool_call_update" => Text(update["toolCallId"]),
+            "tool_call" or "tool_call_update" => Text(update["toolCallId"]),
             "terminal_update" => Text(update["terminalId"]),
             "session_info_update" or "usage_update" => "",
             "compaction_update" => Text(update["compactionId"]),
@@ -103,7 +112,7 @@ internal sealed class UpdateMetadata
             "session_message" or "user_message" or "agent_message" or "agent_thought" => Text(update["messageId"]),
             _ => null
         };
-        return id is null ? null : (kind!, id);
+        return id is null ? null : (kind == "tool_call" ? "tool_call_update" : kind!, id);
     }
 
     public void SnapshotToPatch(JsonObject update)
@@ -124,12 +133,24 @@ internal sealed class UpdateMetadata
         if (previous is not null)
             foreach (var (name, _) in previous)
                 if (!next.ContainsKey(name)) patch[name] = null;
-        var snapshot = new JsonObject();
-        foreach (var (name, value) in next)
-            if (value is not null) snapshot[name] = value.DeepClone();
-        if (snapshot.Count == 0) snapshots.Remove(key);
-        else snapshots[key] = snapshot;
-        if (patch.Count > 0) update[Meta] = patch;
+        RememberKeys(key, next);
+        update[Meta] = patch;
+    }
+
+    public void RememberSnapshotKeys(JsonObject update)
+    {
+        if (Key(update) is { } key) RememberKeys(key, update[Meta] as JsonObject);
+    }
+
+    void RememberKeys((string Kind, string Id) key, JsonObject? meta)
+    {
+        // The upgrader only needs to know which keys to delete on the next row.
+        var keys = new JsonObject();
+        if (meta is not null)
+            foreach (var (name, value) in meta)
+                if (value is not null) keys[name] = true;
+        if (keys.Count == 0) snapshots.Remove(key);
+        else snapshots[key] = keys;
     }
 
     public void PatchToSnapshot(JsonObject update)
