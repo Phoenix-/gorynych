@@ -329,20 +329,23 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// <summary>
     /// Journals a confirmed accepted steer as one user message (its blocks share
     /// <paramref name="messageId"/>) and publishes it to the clients except <paramref name="except"/>.
-    /// False when that message is journaled already: a host record and its response, or a replayed
-    /// record, journal it once. The acceptance record's place in the host stream goes on the first
+    /// Returns the first block's journal position, including when a host record already journaled it.
+    /// The acceptance record's place in the host stream goes on the first
     /// block, so the journal itself remembers the cursor.
     /// </summary>
-    public async Task<bool> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
+    public async Task<string?> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
         ClientConnection? except, Action remember)
     {
         await steerGate.WaitAsync();
         try
         {
-            if (Retired) return false;
+            if (Retired) return null;
             var ids = SteeredIds();
-            lock (clientsGate)
-                if (ids.Contains(messageId)) return false;
+            bool already;
+            lock (clientsGate) already = ids.Contains(messageId);
+            if (already) return Journal.ReadAll().OfType<JsonObject>()
+                    .Where(row => (string?)row["messageId"] == messageId && (bool?)row["_meta"]?[GorynychProtocol.MetaSteered] == true)
+                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault();
             for (var i = 0; i < blocks.Count; i++)
             {
                 var meta = blocks[i]["_meta"] as JsonObject ?? [];
@@ -353,7 +356,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             await gate.WaitAsync();
             try
             {
-                if (Retired) return false;
+                if (Retired) return null;
                 foreach (var block in blocks)
                 {
                     StampMessageId(block);
@@ -371,7 +374,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             {
                 gate.Release();
             }
-            return true;
+            return (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
         }
         finally
         {

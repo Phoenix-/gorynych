@@ -207,12 +207,15 @@ Agents steer each other through the mailbox: `send_message` and `reply_message` 
 client's `_session/steering`, moved out of the client request handler into one primitive:
 
 ```text
-InsertMessageAsync(sessionId, blocks, messageId, origin, idleBehavior)
+InsertMessageAsync(InsertRequest { sessionId, blocks, messageId, origin, idleBehavior,
+                                    promptId?, idempotencyKey?, except?, meta? })
   → Injected | StartedNewTurn | PromptRequired | Refused(notSupported | turnNotSteerable) | Uncertain
 ```
 
-The client's `_session/steering` and mailbox delivery both call it. The mailbox always passes
-`promptRequired` and, on `PromptRequired`, runs its ordinary turn. For now the primitive sends
+The client's `_session/steering` calls it; mailbox delivery will call it in a later step. The result
+includes the message ID and, for a journaled insertion, its first journal position. The idempotency
+key is reserved for a future implementation and is not sent on the v1 wire. The mailbox will pass
+`promptRequired` and, on `PromptRequired`, run its ordinary turn. For now the primitive sends
 the v1 `_session/steering` to every host. In ACP v2 step 3 ([acp-v2.md](acp-v2.md)) it sends v2
 `session/prompt` insertion to the upstream agents, with `delivery` once
 [ACP #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) lands.
@@ -473,8 +476,8 @@ dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md
    with `session/load`: each steered user message appeared exactly once, with the final reply
    retained. This history check exercised ACP replay; a separate GUI reopen was not automated.
 4. **The AHP face — planned**, with its step 2, including pending-slot replacement during delivery.
-5. **Steered mail — planned** ([messaging.md](messaging.md#steer-or-queue)). First, on v1:
-   the `InsertMessageAsync` primitive, `delivery` on the mail tools, the batch, the fallbacks to
+5. **Steered mail — in progress** ([messaging.md](messaging.md#steer-or-queue)). The v1
+   `InsertMessageAsync` primitive is built. Still to do: `delivery` on the mail tools, the batch, the fallbacks to
    the queue, and the report list and unread detection on hosts with P7. `claude-acp` and
    `codex-acp` steer from the start with acceptance on insertion. Their report list and unread
    detection come in ACP v2 step 3.

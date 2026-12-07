@@ -3362,38 +3362,69 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
-    /// <summary>
-    /// <c>_session/steering</c>: forwards a message into the session's running turn without waiting
-    /// for its turn gate. The adapter decides whether a turn runs; the conductor never guesses from
-    /// its own gate. An accepted message is journaled once, as a steered user message, before the
-    /// owning turn's end. An idle answer without the client's opt-in starts the legacy prompt here.
-    /// A lost answer is uncertain: it is never retried automatically.
-    /// </summary>
+    internal abstract record InsertOrigin;
+    internal sealed record ClientInsertOrigin(ClientConnection Client, long Sequence) : InsertOrigin;
+    internal sealed record MailboxInsertOrigin(string MessageReference) : InsertOrigin;
+    internal enum InsertIdleBehavior { PromptRequired, StartTurn }
+    internal enum InsertOutcome { Injected, StartedNewTurn, PromptRequired, Refused, Uncertain }
+    internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
+        InsertOrigin Origin, InsertIdleBehavior IdleBehavior, string? PromptId = null,
+        string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
+        JsonObject? ForwardedParams = null);
+    internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
+        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null);
+
     internal async Task<JsonNode?> SteeringAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
     {
         if (Draining) throw Restarting();
         var steering = AcpSteering.Parse(request.Params, image: true, audio: true, embeddedContext: true);
-        ValidatePromptMediaSize(steering.Prompt);
-        using var use = await UseAsync(steering.SessionId, ct);
+        var result = await InsertMessageAsync(new InsertRequest(steering.SessionId, steering.Prompt,
+            SessionFeed.NewMessageId(), new ClientInsertOrigin(client, request.Sequence),
+            steering.PromptRequired ? InsertIdleBehavior.PromptRequired : InsertIdleBehavior.StartTurn,
+            steering.PromptId, Except: client, Meta: steering.Meta, ForwardedParams: request.Params as JsonObject), ct);
+        return result.Outcome switch
+        {
+            InsertOutcome.Injected => AcpSteering.Result(AcpSteering.Injected),
+            InsertOutcome.StartedNewTurn => AcpSteering.Result(AcpSteering.StartedNewTurn),
+            InsertOutcome.PromptRequired => AcpSteering.PromptRequiredResult(),
+            _ => throw result.Error!,
+        };
+    }
+
+    /// <summary>
+    /// Forwards without waiting for the turn gate and journals acceptance before the turn end.
+    /// The adapter decides whether a turn runs. A lost answer is uncertain and is never retried.
+    /// </summary>
+    internal async Task<InsertResult> InsertMessageAsync(InsertRequest request, CancellationToken ct)
+    {
+        if (Draining) throw Restarting();
+        ValidatePromptMediaSize(request.Blocks);
+        using var use = await UseAsync(request.SessionId, ct);
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
         var feed = use.Feed;
         if (!host.Steers)
-            throw AcpSteering.Refused("notSupported", "This session's agent does not support steering.");
+            return new(InsertOutcome.Refused, request.MessageId, Reason: "notSupported", Error: AcpSteering.Refused("notSupported", "This session's agent does not support steering."));
         if (feed.OpenedReadOnly)
-            throw AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer.");
+            return new(InsertOutcome.Refused, request.MessageId, Reason: "turnNotSteerable", Error: AcpSteering.Refused("turnNotSteerable", "This session is open read-only here, so it cannot take a steer."));
         var (rpc, _) = await EnsureLiveAsync(use.Record, ct);
         var capabilities = host.PromptCapabilitiesFor(rpc);
-        steering = AcpSteering.Parse(request.Params, image: capabilities?.Image == true,
+        var forwarded = request.ForwardedParams?.DeepClone().AsObject() ?? new JsonObject
+        {
+            ["sessionId"] = request.SessionId,
+            ["prompt"] = new JsonArray(request.Blocks.Select(b => AcpJson.ToNode<ContentBlock>(b)).ToArray()),
+        };
+        var meta = forwarded["_meta"] as JsonObject ?? request.Meta?.DeepClone().AsObject() ?? [];
+        if (request.PromptId is not null) meta[GorynychProtocol.MetaPromptId] = request.PromptId;
+        forwarded["_meta"] = meta;
+        var steering = AcpSteering.Parse(forwarded, image: capabilities?.Image == true,
             audio: capabilities?.Audio == true, embeddedContext: capabilities?.EmbeddedContext == true);
         if (Draining) throw Restarting();
-        var messageId = SessionFeed.NewMessageId();
+        var messageId = request.MessageId;
         var origin = Guid.NewGuid().ToString("N");
-        steerOrigins[origin] = client;
+        if (request.Except is not null) steerOrigins[origin] = request.Except;
         // Also expire origins on refusals, transport failures and cancellation.
         ForgetSteerOriginSoon(origin);
-        var forwarded = request.Params is JsonObject p ? p.DeepClone().AsObject() : [];
-        var meta = forwarded["_meta"] as JsonObject ?? [];
         meta[GorynychProtocol.MetaMessageId] = messageId;
         meta[GorynychProtocol.MetaSteerOrigin] = origin;
         // The conductor always opts in: no adapter may start a turn this service does not know about.
@@ -3410,7 +3441,7 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
             // It may have been written before the link failed: neither delivered nor not.
-            throw UncertainSteering(e);
+            return new(InsertOutcome.Uncertain, messageId, Error: UncertainSteering(e));
         }
         finally
         {
@@ -3423,11 +3454,15 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         catch (JsonRpcException e) when (e.Code is JsonRpcException.InvalidRequest or JsonRpcException.InvalidParams or JsonRpcException.MethodNotFound)
         {
-            throw; // a definite adapter refusal: nothing was journaled
+            if (e.ErrorData is JsonObject data &&
+                data[GorynychProtocol.MetaSteerRefused] is JsonValue value &&
+                value.TryGetValue<string>(out var reason) && reason is "notSupported" or "turnNotSteerable")
+                return new(InsertOutcome.Refused, messageId, Reason: reason, Error: e);
+            throw; // other definite adapter errors retain their original wire form
         }
         catch (Exception e)
         {
-            throw UncertainSteering(e);
+            return new(InsertOutcome.Uncertain, messageId, Error: UncertainSteering(e));
         }
         var outcome = (string?)result?["outcome"];
         switch (outcome)
@@ -3436,16 +3471,24 @@ public sealed partial class Conductor : IAsyncDisposable
             case AcpSteering.StartedNewTurn:
                 if (outcome == AcpSteering.StartedNewTurn)
                     ServiceLog.Warn($"{host.Name} {steering.SessionId}: the adapter started a turn despite idleBehavior promptRequired; its message is kept as accepted, and is not sent again");
-                await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: client);
-                return AcpSteering.Result(outcome);
+                var position = await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: request.Except);
+                return new(outcome == AcpSteering.Injected ? InsertOutcome.Injected : InsertOutcome.StartedNewTurn,
+                    messageId, position, outcome == AcpSteering.StartedNewTurn ? request.PromptId : null);
             case AcpSteering.PromptRequired:
-                if (steering.PromptRequired) return AcpSteering.PromptRequiredResult();
+                if (request.IdleBehavior == InsertIdleBehavior.PromptRequired) return new(InsertOutcome.PromptRequired, messageId);
                 // The client did not opt in: the shared extension's legacy idle fallback owns the turn.
                 steeringCall.Dispose(); // the fallback prompt must not wait for its own steer at completion
-                return await StartIdleTurnAsync(client, steering, messageId, request.Sequence, ct);
+                if (request.Origin is not ClientInsertOrigin clientOrigin)
+                    throw new InvalidOperationException("Starting a legacy idle turn requires a client origin.");
+                await StartIdleTurnAsync(clientOrigin.Client, steering, messageId, clientOrigin.Sequence, ct);
+                var promptPosition = feed.Journal.ReadAll().OfType<JsonObject>()
+                    .Where(row => (string?)row["messageId"] == messageId && (string?)row["sessionUpdate"] == "user_message_chunk")
+                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault();
+                return new(InsertOutcome.StartedNewTurn, messageId, promptPosition,
+                    PromptId: request.PromptId ?? ServicePromptId(messageId));
             default:
-                throw UncertainSteering(new JsonRpcException(JsonRpcException.InternalError,
-                    $"The adapter answered steering with an unknown outcome '{outcome ?? "(none)"}'."));
+                return new(InsertOutcome.Uncertain, messageId, Error: UncertainSteering(new JsonRpcException(JsonRpcException.InternalError,
+                    $"The adapter answered steering with an unknown outcome '{outcome ?? "(none)"}'.")));
         }
     }
 
@@ -3489,7 +3532,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Journals one accepted steer with its blocks as one ACP user message.</summary>
-    async Task<bool> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId, string? hostSeq, ClientConnection? except)
+    async Task<string?> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId, string? hostSeq, ClientConnection? except)
     {
         var blocks = new List<JsonObject>(steering.Prompt.Count);
         foreach (var block in steering.Prompt)
