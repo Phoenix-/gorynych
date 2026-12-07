@@ -434,8 +434,8 @@ adapters have a stdio launch path and a bounded version warning; their remaining
 unchecked until the service matrix is run. Live checks through the installed service on 6 December 2026
 (build 5d2f668, `claude-agent-acp` 0.115.0, `codex-acp` 2.13.0, spawned children on Haiku and
 `gpt-6-luna`) are marked below; a Gorynych update in between moved an idle `claude-acp` session to
-the new host with its history and peer instructions. C4, C6, F1, F7, F9 and C11 still need a
-client such as Zed. Persistent permission choices are filtered, while
+the new host with its history and peer instructions. C4, C6 and F1 were checked in Zed on 7 December 2026; F7, F9 and C11 still
+need a client. Persistent permission choices are filtered, while
 known turn- and session-scoped choices remain available.
 
 | Feature | Claude ACP preview | Codex ACP preview |
@@ -443,9 +443,9 @@ known turn- and session-scoped choices remain available.
 | C1 | ✅ installed `claude`/`codex` passed per launch (`CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`); nothing written to the harness configuration | ✅ installed `claude`/`codex` passed per launch (`CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`); nothing written to the harness configuration |
 | C2 | ❔ | ❔ |
 | C3 | ✅ live via service: a spawned child's two-block first prompt ended `end_turn` | ✅ live via service: a spawned child's two-block first prompt ended `end_turn` |
-| C4 | ❔ | ❔ |
+| C4 | ✅ live in Zed (7 December 2026): stopping a turn mid-work cancelled it; the next prompt ran, as with our adapter | ✅ live in Zed (7 December 2026): stopping a turn mid-work cancelled it; the next prompt ran, as with our adapter |
 | C5 | ❔ | ❔ |
-| C6 | ❔ | ❔ |
+| C6 | ✅ live in Zed (7 December 2026): a shell command asked in Manual mode with only Yes / No; the persistent choice was not offered | ✅ live in Zed (7 December 2026): a shell command asked with only "Yes, proceed" / "No, and tell Codex what to do differently"; the persistent choice was not offered |
 | C7 | ❔ | ❔ |
 | C8 | ❔ | ❔ |
 | C9 | ❔ | ❔ |
@@ -461,7 +461,7 @@ known turn- and session-scoped choices remain available.
 | P7 | ❌ ordered, complete terminal barrier not established; negotiation stays off | ❌ notification handler failures are swallowed; negotiation stays off |
 | P8 | ❔ | ❔ |
 | P9 | ❔ | ❔ |
-| F1 | ❔ | ❔ |
+| F1 | ✅ live in Zed (7 December 2026): a message sent during a turn steered it, as with our adapter | ✅ live in Zed (7 December 2026): a message sent during a turn steered it, as with our adapter |
 | F2 | ❔ | ❔ |
 | F3 | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) |
 | F4 | ❔ | ❔ |
