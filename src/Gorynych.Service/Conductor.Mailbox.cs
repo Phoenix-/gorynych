@@ -83,9 +83,16 @@ public sealed partial class Conductor
         {
             await feed.WaitForSteeringAsync();
             await feed.EndMarkGate.WaitAsync();
-            try { SettleSteeredReadChecks(feed, promptId); }
+            try { TrySettleSteeredReadChecks(feed, promptId); }
             finally { feed.EndMarkGate.Release(); }
         }));
+    }
+
+    void TrySettleSteeredReadChecks(SessionFeed feed, string promptId)
+    {
+        try { SettleSteeredReadChecks(feed, promptId); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        { ServiceLog.Warn($"{feed.SessionId}: steered mail read check could not be saved: {e.Message}"); }
     }
 
     static string ReportMailboxSender(JsonObject item)
@@ -93,15 +100,6 @@ public sealed partial class Conductor
         var sender = (string)item["sender"]!;
         return item["machineOrigin"] is not null ? "machine_peer" :
             sender.StartsWith("outside:", StringComparison.Ordinal) ? "outside_agent" : sender;
-    }
-
-    void RecordSteeredMailboxReport(string recipient, string hostId, SessionFeed.SteeredTurn? turn, IReadOnlyList<JsonObject> batch)
-    {
-        if (turn is null || batch.Count == 0) return;
-        var report = reports.FindByPrompt(recipient, turn.PromptId)
-            .SingleOrDefault(r => r.Identity.HostId == hostId && r.Status == "reserved");
-        if (report is not null)
-            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, ReportMailboxSender(e))).ToArray());
     }
 
     void ReevaluateCoordinatorSupervision(bool afterRestart = false)
@@ -406,7 +404,10 @@ public sealed partial class Conductor
                     {
                         if (p7Host is null || turn is null) return;
                         BeforeSteerJournalCallbackForTests?.Invoke();
-                        RecordSteeredMailboxReport(recipient, p7Host, turn, batch);
+                        var report = reports.FindByPrompt(recipient, turn.PromptId)
+                            .SingleOrDefault(r => r.Identity.HostId == p7Host && r.Status == "reserved");
+                        if (report is not null)
+                            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, ReportMailboxSender(e))).ToArray());
                         mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position, AwaitingResponse: true));
                         recorded = true;
                     }
