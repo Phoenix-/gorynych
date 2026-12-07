@@ -38,6 +38,7 @@ public sealed class ConductorOptions
     /// </summary>
     internal SessionDefaults? SessionDefaults { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
+    internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
     public int ListPageSize { get; init; } = 50;
 
     /// <summary>Maximum time to wait for a spawn approval, including client reconnects.</summary>
@@ -1658,8 +1659,9 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!removed.ContainsKey(sessionId))
             return feeds.GetOrAdd(sessionId, id =>
             {
-                var feed = new SessionFeed(id, new SessionJournal(JournalPath(id), options.JournalMaxEntries)
-                { TurnPresenceChanged = () => machinePeers?.LocalChanged() })
+                var journal = NewJournal(id);
+                journal.TurnPresenceChanged = () => machinePeers?.LocalChanged();
+                var feed = new SessionFeed(id, journal)
                 {
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
@@ -1668,12 +1670,15 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
             });
-        var retired = new SessionFeed(sessionId, new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries));
+        var retired = new SessionFeed(sessionId, NewJournal(sessionId));
         retired.Retire();
         return retired;
     }
 
     string JournalPath(string sessionId) => Path.Combine(journalDirectory, SessionJournal.FileNameFor(sessionId));
+
+    SessionJournal NewJournal(string sessionId) =>
+        new(JournalPath(sessionId), options.JournalMaxEntries, writeV2Records: options.WriteV2JournalRecords);
 
     internal AgentHost HostOf(SessionRecord record) =>
         agents.TryGetValue(record.Agent, out var host)
@@ -4607,7 +4612,7 @@ public sealed partial class Conductor : IAsyncDisposable
         !r.Draft && !r.Deleted && (!string.IsNullOrEmpty(r.Title) || JournalOf(r.SessionId).HasTurns);
 
     SessionJournal JournalOf(string sessionId) =>
-        feeds.TryGetValue(sessionId, out var feed) ? feed.Journal : new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries);
+        feeds.TryGetValue(sessionId, out var feed) ? feed.Journal : NewJournal(sessionId);
 
     // ---------------------------------------------------------------- child sessions
 

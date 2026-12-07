@@ -50,7 +50,7 @@ public sealed class ResumeTests
         const string oldChunk = """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"},"_meta":{"gorynych/position":"2"}}""";
         var oldPrefix = oldTool + "\n" + oldChunk + "\n";
         File.WriteAllText(path, oldPrefix);
-        var journal = new SessionJournal(path, 100);
+        var journal = new SessionJournal(path, 100, writeV2Records: true);
         var delta = JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","_meta":{"literalNull":null}}""")!.AsObject();
         var plan = JsonNode.Parse("""{"sessionUpdate":"plan","entries":[{"content":"Read","priority":"medium","status":"completed"}]}""")!.AsObject();
         journal.AppendMany([delta, plan]);
@@ -65,8 +65,13 @@ public sealed class ResumeTests
         Assert.AreEqual("plan_update", (string?)stored[1]["sessionUpdate"]);
         Assert.AreEqual("items", (string?)stored[1]["plan"]?["type"]);
 
-        var replay = new SessionJournal(path, 100).ReadAll();
-        JsonNode?[] expected = [JsonNode.Parse(oldTool), JsonNode.Parse(oldChunk), delta, plan];
+        // A rollback target with the new reader can still append unmarked v1 rows.
+        var rollback = new SessionJournal(path, 100);
+        var last = Chunk("after rollback");
+        rollback.Append(last);
+        Assert.IsFalse(JsonNode.Parse(File.ReadLines(path).Last())!.AsObject().ContainsKey(JournalUpdateFormat.Marker));
+        var replay = rollback.ReadAll();
+        JsonNode?[] expected = [JsonNode.Parse(oldTool), JsonNode.Parse(oldChunk), delta, plan, last];
         Assert.AreEqual(expected.Length, replay.Count);
         for (var i = 0; i < expected.Length; i++)
             Assert.IsTrue(JsonNode.DeepEquals(expected[i], replay[i]), $"row {i}: {replay[i]}");
@@ -81,14 +86,17 @@ public sealed class ResumeTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task LiveV1ToolPairAndReplayMatch_AfterCursorAndServiceRestart()
+    public async Task LiveV1ToolPairAndReplayMatch_AfterCursorAndServiceRestart(bool writeV2Records)
     {
         var dir = TestDirs.New();
         string sid;
         JsonObject call = new() { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t", ["title"] = "Tool", ["status"] = "in_progress" };
         JsonObject delta = new() { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "t", ["status"] = "completed" };
-        await using (var conductor = TestDirs.Conductor(dir, new TurnAgent("turns")))
+        var options = new ConductorOptions { DataDirectory = dir, ServiceId = "test-service", WriteV2JournalRecords = writeV2Records };
+        await using (var conductor = new Conductor(options, [new TurnAgent("turns")]))
         {
             await using var a = await TestClient.ConnectAsync(conductor, "a");
             sid = (await a.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
@@ -105,8 +113,14 @@ public sealed class ResumeTests
                 .Select(line => JsonNode.Parse(line)!)
                 .Where(row => (string?)row["toolCallId"] == "t").ToArray();
             Assert.AreEqual(2, records.Length);
-            Assert.IsTrue(records.All(row => (string?)row["sessionUpdate"] == "tool_call_update" &&
-                (int?)row[JournalUpdateFormat.Marker]?["version"] == 2));
+            if (writeV2Records)
+                Assert.IsTrue(records.All(row => (string?)row["sessionUpdate"] == "tool_call_update" &&
+                    (int?)row[JournalUpdateFormat.Marker]?["version"] == 2));
+            else
+            {
+                Assert.IsTrue(JsonNode.DeepEquals(call, records[0]));
+                Assert.IsTrue(JsonNode.DeepEquals(delta, records[1]));
+            }
         }
 
         await using var restarted = TestDirs.Conductor(dir, new TurnAgent("turns"));

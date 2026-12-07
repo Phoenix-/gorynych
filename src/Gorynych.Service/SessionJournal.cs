@@ -40,6 +40,9 @@ public sealed partial class SessionJournal
     bool revisionDirectoryReady;
     readonly int maxEntries;
     public const long DefaultMaxBytes = 32L * 1024 * 1024;
+    // Rollback restores binaries. Enable the new writer only after the rollback target can read v2.
+    internal const bool WriteV2RecordsByDefault = false;
+    readonly bool writeV2Records;
     readonly long maxBytes;
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
@@ -60,8 +63,12 @@ public sealed partial class SessionJournal
     long last; // the newest entry's position; valid once loaded
 
     public SessionJournal(string path, int maxEntries, long maxBytes = DefaultMaxBytes)
+        : this(path, maxEntries, WriteV2RecordsByDefault, maxBytes) { }
+
+    internal SessionJournal(string path, int maxEntries, bool writeV2Records, long maxBytes = DefaultMaxBytes)
     {
         this.path = path;
+        this.writeV2Records = writeV2Records;
         this.maxEntries = Math.Max(16, maxEntries);
         this.maxBytes = maxBytes > 0 ? maxBytes : throw new ArgumentOutOfRangeException(nameof(maxBytes));
         var absolute = Path.GetFullPath(path);
@@ -151,10 +158,11 @@ public sealed partial class SessionJournal
                 foreach (var update in updates)
                     if (update is JsonObject o) SetPosition(o, ++last);
                 var writer = EncoderFor(all);
-                var added = updates.Select(u => Encode(u, writer)).ToList();
+                var normalized = updates.Select(u => ToV2(u, writer)).ToList();
+                var added = SerializeRows(writeV2Records ? normalized : updates);
                 all.AddRange(added);
-                mediaCount += updates.Sum(CountMedia);
-                turns |= updates.Any(IsTurn);
+                mediaCount += normalized.Sum(CountMedia);
+                turns |= normalized.Any(IsTurn);
                 BeforeWrite?.Invoke(updates);
                 // Establish an incarnation once; ordinary appends do not change it.
                 if (held.Revision is null) held.AdvanceRevision();
@@ -282,8 +290,11 @@ public sealed partial class SessionJournal
         return encoder = writer;
     }
 
-    static string Encode(JsonNode node, JournalUpdateFormat.Writer writer) =>
-        (node is JsonObject update ? writer.Encode(update) : node).ToJsonString(LineOptions);
+    static JsonNode ToV2(JsonNode node, JournalUpdateFormat.Writer writer) =>
+        node is JsonObject update ? writer.Encode(update) : node;
+
+    static List<string> SerializeRows(IEnumerable<JsonNode> rows) =>
+        rows.Select(row => row.ToJsonString(LineOptions)).ToList();
 
     // The usual replay is a fresh, read-only snapshot: no process lock, repair or revision I/O.
     // Legacy/corrupt complete rows fall back to the guarded recovery path; an unfinished tail
@@ -542,8 +553,9 @@ public sealed partial class SessionJournal
                     for (var i = 0; i < kept.Count - KeptHistoryCount; i++) File.Delete(kept[i]);
                 }
                 var writer = new JournalUpdateFormat.Writer();
-                var all = list.Select(e => Encode(e, writer)).ToList();
-                turns = list.Any(IsTurn);
+                var normalized = list.Select(e => ToV2(e, writer)).ToList();
+                var all = SerializeRows(writeV2Records ? normalized : list);
+                turns = normalized.Any(IsTurn);
                 var compactTrimmed = all.Count > maxEntries && Compact(all, writeMarker: false);
                 EvictMedia(all);
                 var output = string.Join("\n", all) + "\n";

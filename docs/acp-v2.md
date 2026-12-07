@@ -115,9 +115,13 @@ additive in both versions, so it does not wait for v2.
    `tool_call`, later → `tool_call_update`; `plan_update` → `plan`; the idle state's stop reason
    → the `session/prompt` result). Ingest from a v1 harness up-converts with the conductor's
    own state, which it already keeps: the turn it started, the chunk IDs it assigns.
-2. **The journal stores v2-shaped records with a version mark.** Existing v1 journals are not
-   rewritten: records without the mark are read as v1 and upgraded on read. The journal's
-   media budget and positions (`gorynych/position`) stay as they are.
+2. **Deploy the dual-format journal reader before enabling the v2 writer.** Stage 2a.2
+   upgrades unmarked v1 rows in memory and reads versioned v2 rows. It writes the same v1
+   bytes as before, so a binary rollback works with the journal left in place. Enable
+   versioned v2 writes in a later release, in step 3 at the earliest when native v2
+   records need storage, once the installed rollback target has the compatible reader.
+   Existing rows retain their format during ordinary append. The journal keeps its
+   media budget and positions (`gorynych/position`).
 3. **Version is chosen per client connection.** The service answers `initialize` with the
    highest version both sides support. While v2 is Preview, a v2 answer needs a service flag
    (`--acp-v2`); without it the service answers v1 as now. The bridge passes the version through
@@ -139,11 +143,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    AOT publish proves the size and trimming are fine.
 2. **v2-shaped model and journal** (decisions 1 and 2). Split in two:
    - 2a: tool calls, messages and plans as upserts; the v1 down-conversion; journal records
-     with the version mark and the read-time upgrade. Exit: the existing suites pass, and a
+     with a dual-format reader and the read-time upgrade. Exit: the existing suites pass, and a
      round-trip test (v1 in, v2 model, v1 out) reproduces today's replays.
      Stage 2a.1 adds the [update converters](#update-converters) and replay fixtures.
-     Stage 2a.2 stores v2 updates and projects them back to v1 on read. Stage 2a.3
-     moves live delivery to the shared model.
+     Stage 2a.2 uses v2 updates in memory and keeps the v1 writer for rollback.
+     Stage 2a.3 moves live delivery to the shared model.
    - 2b: the turn as `state_update`, insertion acknowledgement, held prompts, idempotency keys,
      background work, in the model; mapped to today's v1 extensions on the way out.
 3. **v2 ingest from the upstream agents.** The conductor asks `claude-acp` and `codex-acp` for v2
@@ -182,7 +186,9 @@ Each step bumps the pinned beta to the current one, and the docs (`acp-types.md`
 
 The stage 2a.1 converters take the inner `update` object stored on each journal line.
 The upgrader sees one session in order. The v1 projector sees the updates delivered to
-one client for one session. Callers own these instances and their ordering.
+one client for one session. Callers own these instances and their ordering. The journal
+uses the converters on read and append and continues to serialize v1 on disk in this
+release. Replay projects the in-memory updates back to v1.
 
 - Both v1 tool call variants become v2 `tool_call_update`, keyed by `toolCallId`. Each
   upsert keeps the row's field patch. Omission leaves a field alone, explicit null
@@ -222,8 +228,10 @@ to the caller. The tests compare the payloads before that selection.
 
 ## Journal records
 
-Stage 2a.2 writes the v2-shaped update as a flat JSONL record with a private
-`_gorynychJournal` marker. For example, a v1 tool update is stored as:
+`SessionJournal.WriteV2RecordsByDefault` controls the on-disk format and is false
+for stage 2a.2. The reader accepts either format. When enabled in a later release,
+the writer stores a flat JSONL record with a private `_gorynychJournal` marker.
+For example, the future writer stores a v1 tool update as:
 
 ```json
 {"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","_meta":{"gorynych/position":"42","example/old":null},"_gorynychJournal":{"version":2,"v1Kind":"tool_call_update"}}

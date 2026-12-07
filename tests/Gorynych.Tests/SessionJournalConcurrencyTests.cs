@@ -166,11 +166,12 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public void ByteBudgetEvictsOldAudioAsATextPlaceholder()
+    [DataRow(false, 1500)]
+    [DataRow(true, 1600)]
+    public void ByteBudgetEvictsOldAudioAsATextPlaceholder(bool writeV2Records, int budget)
     {
-        const int budget = 1600; // Allows for the per-row format marker in the fixture.
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var journal = new SessionJournal(path, 100, maxBytes: budget);
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
         journal.AppendMany([Media("old-audio", "audio"), Media("new-image")]);
         var replay = journal.ReadAll();
         Assert.AreEqual("text", (string?)replay[0]["content"]?["type"]);
@@ -180,11 +181,12 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public void ByteBudgetEvictsEvenATinyOlderImageBeforeANewerOne()
+    [DataRow(false, 512)]
+    [DataRow(true, 600)]
+    public void ByteBudgetEvictsEvenATinyOlderImageBeforeANewerOne(bool writeV2Records, int budget)
     {
-        const int budget = 600; // Allows for the per-row format marker in the fixture.
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var journal = new SessionJournal(path, 100, maxBytes: budget);
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
         var tiny = Media("tiny"); tiny["content"]!["data"] = "AA==";
         journal.AppendMany([tiny, Media("new")]);
         var replay = journal.ReadAll();
@@ -250,12 +252,13 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public async Task ReaderSurvivesConcurrentMediaEviction()
+    [DataRow(false, 10000)]
+    [DataRow(true, 11500)]
+    public async Task ReaderSurvivesConcurrentMediaEviction(bool writeV2Records, int budget)
     {
-        const int budget = 11500; // Allows for the per-row format marker in the fixture.
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var writer = new SessionJournal(path, 100, maxBytes: budget);
-        var reader = new SessionJournal(path, 100, maxBytes: budget);
+        var writer = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
+        var reader = new SessionJournal(path, 100, writeV2Records, maxBytes: budget);
         var writing = Task.Run(() => { for (var i = 0; i < 35; i++) writer.Append(Media($"m{i}")); });
         while (!writing.IsCompleted)
         {
