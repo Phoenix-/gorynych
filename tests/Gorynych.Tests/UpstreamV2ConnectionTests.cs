@@ -245,6 +245,11 @@ public sealed class UpstreamV2ConnectionTests
     [DataRow("begin ack user background running cancelled", "cancelled")]
     [DataRow("begin running user cancelled ack", "cancelled")]
     [DataRow("begin ack requires_action cancelled", "cancelled")]
+    [DataRow("running begin user ack idle", "end_turn")]
+    [DataRow("running begin ack user idle", "end_turn")]
+    [DataRow("requires_action begin ack user cancelled", "cancelled")]
+    [DataRow("replay-start replay-complete running replay-end begin user ack idle", "end_turn")]
+    [DataRow("replay-start running replay-complete replay-end begin ack background running idle", "end_turn")]
     [DataRow("running begin old-idle ack running idle", "end_turn")]
     [DataRow("running begin running old-idle ack running idle", "end_turn")]
     [DataRow("begin old-user running old-idle ack running idle", "end_turn")]
@@ -258,6 +263,15 @@ public sealed class UpstreamV2ConnectionTests
         {
             switch (step)
             {
+                case "replay-start":
+                    _ = session.BeginReplay();
+                    break;
+                case "replay-complete":
+                    session.ObserveBoundary(Object("""{"sessionUpdate":"replay_complete"}"""));
+                    break;
+                case "replay-end":
+                    session.EndReplay();
+                    break;
                 case "begin":
                     turn = session.BeginPrompt();
                     break;

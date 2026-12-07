@@ -11,15 +11,16 @@ internal sealed class UpstreamV2Session
     readonly Dictionary<string, string> legacyUserIds = new(StringComparer.Ordinal);
     UpstreamV2Updates updates = new();
     PromptExchange? prompt;
+    bool foregroundActive;
     TaskCompletionSource? replay;
     JsonObject? pendingMessage;
     readonly HashSet<(string Kind, string Id)> chunked = [];
 
-    // Owned by the session lock. Foreground work seen before insertion can carry
-    // over to the bound prompt only while that work is still active.
+    // Owned by the session lock. Insertion into active work can share its existing
+    // running or requires_action state without a second foreground notification.
     internal sealed class PromptExchange
     {
-        enum Phase { Pending, PendingRunning, Bound, Running, Done }
+        enum Phase { Pending, Bound, Running, Done }
 
         Phase phase;
         string? boundMessageId;
@@ -27,37 +28,30 @@ internal sealed class UpstreamV2Session
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
 
-        public void ObserveInsertion(string messageId)
+        public void ObserveInsertion(string messageId, bool foregroundActive)
         {
-            if (NativeMessageId is null) Bind(messageId);
+            if (NativeMessageId is null) Bind(messageId, foregroundActive);
         }
 
-        public void Accept(string messageId)
+        public void Accept(string messageId, bool foregroundActive)
         {
-            Bind(messageId);
+            Bind(messageId, foregroundActive);
             NativeMessageId = messageId;
             CompleteIfReady();
         }
 
-        void Bind(string messageId)
+        void Bind(string messageId, bool foregroundActive)
         {
             if (boundMessageId == messageId) return;
-            phase = phase == Phase.PendingRunning ? Phase.Running : Phase.Bound;
+            phase = foregroundActive ? Phase.Running : Phase.Bound;
             boundMessageId = messageId;
             terminalState = null;
         }
 
-        public void ObserveForeground(JsonObject row)
+        public void ObserveForeground(string? state, JsonObject row)
         {
-            switch (phase, UpdateMetadata.Text(row["state"]))
+            switch (phase, state)
             {
-                case (Phase.Pending, "running" or "requires_action"):
-                    phase = Phase.PendingRunning;
-                    break;
-                case (Phase.PendingRunning, "idle"):
-                    // Without insertion evidence, this ended work may belong to a prior turn.
-                    phase = Phase.Pending;
-                    break;
                 case (Phase.Bound, "running" or "requires_action"):
                     phase = Phase.Running;
                     break;
@@ -95,7 +89,7 @@ internal sealed class UpstreamV2Session
                 if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
                 legacyUserIds[messageId] = legacyMessageId;
             }
-            exchange.Accept(messageId);
+            exchange.Accept(messageId, foregroundActive);
         }
     }
 
@@ -162,7 +156,7 @@ internal sealed class UpstreamV2Session
                 case "user_message_chunk":
                     if (replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
                     {
-                        if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id);
+                        if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id, foregroundActive);
                         return output; // the conductor has already published the user's prompt
                     }
                     if (kind == "user_message") RememberMessage(row, kind, id);
@@ -221,8 +215,10 @@ internal sealed class UpstreamV2Session
                 case "replay_complete":
                     replay?.TrySetResult();
                     break;
-                case "state_update" when replay is null:
-                    prompt?.ObserveForeground(row);
+                case "state_update" when replay is null || replay.Task.IsCompleted:
+                    var state = UpdateMetadata.Text(row["state"]);
+                    foregroundActive = state is "running" or "requires_action";
+                    prompt?.ObserveForeground(state, row);
                     break;
             }
         }
