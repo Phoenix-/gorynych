@@ -18,13 +18,15 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
     public string? GenerationIdentity => adapter.GenerationIdentity;
     public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
 
-    public async Task<AgentInstance> StartAsync(CancellationToken ct)
+    public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
+        Project(await adapter.StartAsync(ct), Name);
+
+    internal static AgentInstance Project(AgentInstance native, string name)
     {
-        var native = await adapter.StartAsync(ct);
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
-        var local = new JsonRpcConnection(input, output, Name + " compatibility");
-        var upstream = new JsonRpcConnection(native.Input, native.Output, Name + " upstream");
+        var local = new JsonRpcConnection(input, output, name + " compatibility");
+        var upstream = new JsonRpcConnection(native.Input, native.Output, name + " upstream");
         var connection = new UpstreamV2Connection(local, upstream);
         connection.Start();
 

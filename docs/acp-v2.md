@@ -201,7 +201,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      in 3b and 3c.
    - 3b: P7 for `claude-acp` from the `idle` state; steered mail bound to the turn, listed in
      the report, and the unread check.
-   - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`.
+   - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`. Until then,
+     the v2 compatibility link feeds only presence into the existing AIR hold. A nonempty
+     list keeps the session open, an empty list clears the hold, and null or omission
+     leaves the previous observation in place. The compatibility event is transient and
+     uses the existing `backgroundKnown` field.
    - 3d: the same for `codex-acp`, P7 after codex-acp#849.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
    (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),

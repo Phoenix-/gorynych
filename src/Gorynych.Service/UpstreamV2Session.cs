@@ -122,10 +122,14 @@ internal sealed class UpstreamV2Session
                     RememberMessage(row, kind, id);
                     break;
                 case "state_update":
+                    if (row["background"] is JsonArray background && (replay is null || replay.Task.IsCompleted))
+                        output.Add(UpstreamAirTasks.NativeV2Presence(background.Count != 0));
+                    break;
                 case "replay_complete":
                     break;
                 default:
-                    AddUpdate(output, row);
+                    // The AIR replay mark cannot certify that v2 reported its background.
+                    if (!UpstreamAirTasks.IsReplayEnd(row)) AddUpdate(output, row);
                     break;
             }
             return output;
