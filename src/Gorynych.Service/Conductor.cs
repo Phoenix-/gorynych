@@ -3454,8 +3454,9 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         catch (JsonRpcException e) when (e.Code is JsonRpcException.InvalidRequest or JsonRpcException.InvalidParams or JsonRpcException.MethodNotFound)
         {
-            var reason = (string?)e.ErrorData?[GorynychProtocol.MetaSteerRefused];
-            if (reason is "notSupported" or "turnNotSteerable")
+            if (e.ErrorData is JsonObject data &&
+                data[GorynychProtocol.MetaSteerRefused] is JsonValue value &&
+                value.TryGetValue<string>(out var reason) && reason is "notSupported" or "turnNotSteerable")
                 return new(InsertOutcome.Refused, messageId, Reason: reason, Error: e);
             throw; // other definite adapter errors retain their original wire form
         }

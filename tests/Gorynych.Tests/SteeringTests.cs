@@ -46,6 +46,67 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task Steering_PreservesNonObjectAdapterErrorData(bool array)
+    {
+        var dir = TestDirs.New();
+        JsonNode data = array ? new JsonArray("details", 42) : JsonValue.Create("details")!;
+        await using var conductor = TestDirs.Conductor(dir, new ScriptedAdapter("a", (_, request, _) => request.Method switch
+        {
+            AcpMethods.Agent.Initialize => Task.FromResult(Init()),
+            AcpMethods.Agent.SessionNew => Task.FromResult(NewSession("error-data")),
+            GorynychProtocol.MethodSteering => throw new JsonRpcException(JsonRpcException.InvalidParams, "adapter details", data.DeepClone()),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        }));
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var sid = await NewAsync(client);
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Steer(client, sid, "test"));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        Assert.AreEqual("adapter details", error.Message);
+        Assert.IsTrue(JsonNode.DeepEquals(data, error.ErrorData));
+    }
+
+    [TestMethod]
+    [DataRow("injected")]
+    [DataRow("promptRequired")]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task InsertMessage_WithMailboxOrigin_WithoutAnyClient(string outcome)
+    {
+        var dir = TestDirs.New();
+        await using var conductor = TestDirs.Conductor(dir, new ScriptedAdapter("a", (_, request, _) => request.Method switch
+        {
+            AcpMethods.Agent.Initialize => Task.FromResult(Init()),
+            AcpMethods.Agent.SessionNew => Task.FromResult(NewSession("no-client")),
+            GorynychProtocol.MethodSteering => Task.FromResult<JsonNode?>(AcpSteering.Result(outcome)),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        }));
+        string sid;
+        await using (var client = await TestClient.ConnectAsync(conductor))
+            sid = await NewAsync(client);
+        await LinkHarness.Until(() => conductor.Feed(sid).Clients().Length == 0, "client disconnected");
+        Assert.AreEqual(0, conductor.Feed(sid).Clients().Length);
+        var result = await conductor.InsertMessageAsync(new Conductor.InsertRequest(sid,
+            [new TextContent { Text = "mail" }], "no-client-mail", new Conductor.MailboxInsertOrigin("mail-ref"),
+            Conductor.InsertIdleBehavior.PromptRequired), CancellationToken.None);
+        Assert.AreEqual(outcome == "injected" ? Conductor.InsertOutcome.Injected : Conductor.InsertOutcome.PromptRequired, result.Outcome);
+        Assert.AreEqual(0, conductor.Feed(sid).Clients().Length);
+        var rows = conductor.Feed(sid).Journal.ReadAll().OfType<JsonObject>().ToList();
+        if (outcome == "injected")
+        {
+            var row = rows.Single();
+            Assert.AreEqual((string?)row["_meta"]?[GorynychProtocol.MetaPosition], result.JournalPosition);
+            Assert.IsNotNull(result.JournalPosition);
+        }
+        else
+        {
+            Assert.IsNull(result.JournalPosition);
+            Assert.AreEqual(0, rows.Count);
+        }
+    }
+
+    [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
     public async Task InsertMessage_LegacyIdle_ReturnsStartedPromptAndPosition()
     {
