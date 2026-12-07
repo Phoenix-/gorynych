@@ -51,7 +51,7 @@ public sealed partial class Conductor
         try
         {
             var page = reports.Read(id, peer, query.Cursor, query.Limit);
-            return new JsonObject
+            var result = new JsonObject
             {
                 ["reportId"] = page.ReportId, ["identity"] = ReportIdentityJson(page.Identity),
                 ["text"] = page.Text, ["nextCursor"] = page.NextCursor, ["totalBytes"] = page.TotalBytes,
@@ -60,6 +60,9 @@ public sealed partial class Conductor
                 ["incompleteReason"] = page.IncompleteReason, ["captureConfidenceReason"] = page.CaptureConfidenceReason,
                 ["deliveryStatus"] = page.Status, ["deliveryReason"] = page.DispositionReason, ["delivery"] = ReportDeliveryJson(page.Delivery),
             };
+            if (page.SteeredMessages is { } messages)
+                result["steeredMessages"] = new JsonArray(messages.Select(m => (JsonNode)new JsonObject { ["messageId"] = m.MessageId, ["sender"] = m.Sender }).ToArray());
+            return result;
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or UnauthorizedAccessException or IOException or KeyNotFoundException)
         {
@@ -137,11 +140,17 @@ public sealed partial class Conductor
     {
         var page = reports.Read(id, peer, limit: 16384);
         var preview = reports.Preview(id, peer);
+        var inserted = "";
+        if (page.SteeredMessages is { Count: > 0 } messages)
+        {
+            var list = ReportStore.LimitPreview(string.Join(", ", messages.Select(m => $"{m.MessageId} (from {m.Sender})")));
+            inserted = "Steered messages: " + list.Text + (list.Truncated ? " [truncated; see read_report]" : "") + ". ";
+        }
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " +
             $"Per-turn result; not assignment completion. Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +
             $"message: {page.Identity.MessageId ?? "unknown"}; native outcome: {page.NativeOutcome}; " +
             (page.NativeOutcome is "cancelled" or "interrupted" ? $"cancelReason: {page.CancelReason}; " : "") + $"native error: {page.Error ?? "none"}. " +
-            $"Has text: {preview.HasText}; preview truncated: {preview.Truncated}; " +
+            inserted + $"Has text: {preview.HasText}; preview truncated: {preview.Truncated}; " +
             $"capture incomplete: {page.IncompleteReason ?? "none"}; confidence: {page.CaptureConfidenceReason ?? "confirmed"}. " +
             $"Use read_report with report_id {id} and follow nextCursor for the exact retained result. " +
             "This comes from the child session, not from the user. " + PeersServer.ReportGuidance + " " +

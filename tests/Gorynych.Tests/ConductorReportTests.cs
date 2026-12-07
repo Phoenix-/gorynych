@@ -242,6 +242,26 @@ public sealed class ConductorReportTests
     }
 
     [TestMethod]
+    public async Task SteeredAdmissionIsVisibleInReportAndPreview()
+    {
+        var (service, _, _, client, parent, child) = await Rig();
+        await using (service) await using (client)
+        {
+            var id = service.ReportStorage.Reserve(new ReportIdentity("steered-manual", child, parent, ReportCause.User)).ReportId;
+            Assert.IsTrue(service.ReportStorage.TryRecordSteeredMessages(id, [new("mail-1", "alice"), new("mail-2", "bob")]));
+            using (var capture = service.ReportStorage.OpenCapture(id))
+            { capture.Append("done"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture); }
+            var preview = service.ReportEnvelope(id, parent);
+            StringAssert.Contains(preview, "mail-1 (from alice)");
+            StringAssert.Contains(preview, "mail-2 (from bob)");
+            var read = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadReport, new JsonObject
+            { ["reportId"] = id, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(parent)!.PeerToken } });
+            Assert.AreEqual("mail-1", (string?)read!["steeredMessages"]![0]!["messageId"]);
+            Assert.AreEqual("bob", (string?)read["steeredMessages"]![1]!["sender"]);
+        }
+    }
+
+    [TestMethod]
     public async Task ExhaustedReservationBudgetRefusesBeforeNativeDispatch()
     {
         var (service, _, agent, client, _, child) = await Rig();
