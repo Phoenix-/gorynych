@@ -53,7 +53,9 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
+    readonly string peerStream = Guid.NewGuid().ToString("N");
     UpstreamAcpHandshake? handshake;
+    bool peerTerminal;
     sealed record PromptWrite(long Sequence)
     {
         public readonly TaskCompletionSource Written = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -103,13 +105,17 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
                 v2.Elicitation = new V2.ElicitationCapabilities { Form = new V2.ElicitationFormCapabilities() };
+            var acceptsPeerTerminal = v1.Meta?[GorynychProtocol.CapPeerTerminalReceiver] is JsonValue receiver &&
+                receiver.TryGetValue<bool>(out var enabled) && enabled;
+            v1.Meta?.Remove(GorynychProtocol.CapPeerTerminalReceiver);
             var selected = await UpstreamAcpHandshake.InitializeAsync(upstream, v1, v2, ct);
+            peerTerminal = acceptsPeerTerminal && selected is UpstreamAcpHandshake.Version2;
             Volatile.Write(ref handshake, selected);
             ServiceLog.Info($"claude-acp: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
             return selected switch
             {
                 UpstreamAcpHandshake.Version1 one => AcpJson.ToNode(one.Response),
-                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response),
+                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal),
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
         }
@@ -230,10 +236,17 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
 
     async Task<JsonNode> PromptAsync(UpstreamV2Session session, string sessionId, JsonRpcRequest request, CancellationToken ct)
     {
-        var exchange = session.BeginPrompt();
+        var meta = request.Params?["_meta"] as JsonObject;
+        var source = peerTerminal && meta?[GorynychProtocol.MetaPeerTerminal] is JsonObject marker && marker.Count == 1
+            ? UpdateMetadata.Text(marker["sourceMessageId"]) : null;
+        meta?.Remove(GorynychProtocol.MetaPeerTerminal);
+        var promptId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaPromptId]);
+        var receipt = source is { Length: > 0 and <= 256 } && promptId is { Length: > 0 }
+            ? new UpstreamV2PeerReceipt(source) : null;
+        var exchange = session.BeginPrompt(receipt);
         try
         {
-            var legacyMessageId = UpdateMetadata.Text(request.Params?["_meta"]?[GorynychProtocol.MetaMessageId]);
+            var legacyMessageId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaMessageId]);
             try
             {
                 await SendPromptAsync(sessionId, request, ct, result =>
@@ -249,7 +262,19 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
             var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
-            return UpstreamV2Projection.PromptResult(idle);
+            var result = UpstreamV2Projection.PromptResult(idle);
+            if (receipt is not null && UpdateMetadata.Text(idle["stopReason"]) == "end_turn" &&
+                Guid.TryParseExact(exchange.NativeMessageId, "D", out var native) &&
+                receipt.TryGetAcceptedMessage(out var accepted))
+            {
+                if (result["_meta"] is not JsonObject resultMeta) result["_meta"] = resultMeta = new JsonObject();
+                resultMeta[GorynychProtocol.MetaPeerTerminal] = new JsonObject
+                {
+                    ["sessionId"] = sessionId, ["promptId"] = promptId, ["sourceMessageId"] = source,
+                    ["nativeUuid"] = native.ToString("D"), ["stream"] = peerStream, ["acceptedMessageId"] = accepted,
+                };
+            }
+            return result;
         }
         finally { session.EndPrompt(exchange); }
     }

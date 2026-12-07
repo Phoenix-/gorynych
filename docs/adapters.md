@@ -1460,7 +1460,10 @@ History made outside is caught up using a full `session/load` replay aligned wit
 Each open replays the whole history, with cost linear in its size; a safe shortcut needs an
 upstream revision or cursor, such as the ACP Session Cursors proposal.
 
-**Peer-turn evidence boundary.** P7 stays off. In `claude-agent-acp` 0.115.0's installed
+**Peer-turn evidence boundary.** On a hosted connection that negotiates v2 with
+`--upstream-acp-v2`, P7 uses the prompt-bound foreground idle after its projected
+updates. It correlates the foreground `reply_message` tool calls with their receipts.
+V1 stays off. In `claude-agent-acp` 0.115.0's installed
 `dist/v1/acp-agent.js:3110-3131`, the SDK consumer pulls messages sequentially; lines
 5404-5426 await the mapped notifications, and lines 2907-3005 settle the turn. However,
 lines 2178-2181 explicitly allow deferred tool hooks to publish through the same client;

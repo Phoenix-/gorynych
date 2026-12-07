@@ -18,7 +18,7 @@ internal sealed class UpstreamV2Session
 
     // Owned by the session lock. Insertion into active work can share its existing
     // running or requires_action state without a second foreground notification.
-    internal sealed class PromptExchange
+    internal sealed class PromptExchange(UpstreamV2PeerReceipt? receipt)
     {
         enum Phase { Pending, Bound, Running, Done }
 
@@ -43,9 +43,15 @@ internal sealed class UpstreamV2Session
         void Bind(string messageId, bool foregroundActive)
         {
             if (boundMessageId == messageId) return;
+            if (boundMessageId is not null) receipt?.Invalidate();
             phase = foregroundActive ? Phase.Running : Phase.Bound;
             boundMessageId = messageId;
             terminalState = null;
+        }
+
+        public void ObserveTool(JsonObject row)
+        {
+            if (phase == Phase.Running) receipt?.ObserveTool(row);
         }
 
         public void ObserveForeground(string? state, JsonObject row)
@@ -70,13 +76,13 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    public PromptExchange BeginPrompt()
+    public PromptExchange BeginPrompt(UpstreamV2PeerReceipt? receipt = null)
     {
         lock (gate)
         {
             if (prompt is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session already has a foreground prompt.");
-            return prompt = new PromptExchange();
+            return prompt = new PromptExchange(receipt);
         }
     }
 
@@ -171,6 +177,10 @@ internal sealed class UpstreamV2Session
                         output.Add(UpstreamAirTasks.NativeV2Presence(background.Count != 0));
                     break;
                 case "replay_complete":
+                    break;
+                case "tool_call_update" when replay is null || replay.Task.IsCompleted:
+                    prompt?.ObserveTool(row);
+                    AddUpdate(output, row);
                     break;
                 default:
                     // The AIR replay mark cannot certify that v2 reported its background.

@@ -171,8 +171,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    lands), an inserted message is bound to the turn in whose `running`…`idle` span its user
    message (by `messageId`) appears, not to the time of its acknowledgement, and the turn report
    lists it; a message inserted but followed by no agent step before `idle` is treated as unread
-   and delivered as an ordinary turn. Until then they take steered mail as insertion-as-acceptance
-   only, without report binding or the unread check.
+   and delivered as an ordinary turn. Until then the upstream v1 routes use insertion-as-acceptance
+   and the opt-in Claude v2 route queues mail.
    Split so that each stage can be switched off by a flag:
    - 3a: negotiate v2 with `claude-acp` behind a service flag and ingest its stream into the
      model; v1 clients see the same as before. Held prompts enter the model here, as the stream
@@ -200,10 +200,13 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      route and refuses it definitively on those v2 connections, so mail takes the
      ordinary queue. V1 connections retain steering, including after a negotiated
      fallback. Turning this flag on by default waits for [ACP #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261)
-     and upstream support for insert-only delivery. P7 and background snapshots remain
-     in 3b and 3c.
-   - 3b: P7 for `claude-acp` from the `idle` state; steered mail bound to the turn, listed in
-     the report, and the unread check.
+     and upstream support for insert-only delivery.
+   - 3b (implemented): Hosted `claude-acp` negotiates P7 on ACP v2 when peer-turn replies
+     are enabled. The bound foreground `idle` follows projected updates and seals the
+     turn. Reply receipts are matched to the originating mail in the foreground tool
+     stream; ambiguous evidence settles unknown. V1 and v1 fallback keep P7 off.
+     Steered mail still queues on v2. Its turn binding, report listing, and unread check
+     wait for upstream insert-only delivery.
    - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`. Until then,
      the v2 compatibility link feeds only presence into the existing AIR hold. A nonempty
      list keeps the session open, an empty list clears the hold, and null or omission

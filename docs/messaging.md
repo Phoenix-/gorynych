@@ -125,9 +125,10 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   into it, the mailbox delivers that message again as an ordinary turn, marked as an unread
   message rather than as a new one, with the same message ID so it is journaled and reported once.
 - **Which hosts get all of this.** Our Claude headless and Codex adapters have the ordered
-  turn end (P7) these rules need. `claude-acp` and `codex-acp` steer today, but without P7 their
-  steered messages count as delivered on insertion only: no list in the report and no unread
-  detection. They get both in ACP v2 step 3 ([acp-v2.md](acp-v2.md); issue #68).
+  turn end (P7) these rules need. On ACP v1, `claude-acp` and `codex-acp` count steered
+  messages as delivered on insertion only. The optional Claude ACP v2 connection has P7 and
+  queues mail until upstream offers insert-only delivery. See [ACP v2 step 3](acp-v2.md)
+  and issue #68 for upstream report binding and unread detection.
 - **The result.** `send_message` still returns on acceptance. Its result says which delivery
   applies, so a sender relying on the default can see it.
 

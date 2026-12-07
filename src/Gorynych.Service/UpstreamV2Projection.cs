@@ -9,7 +9,7 @@ namespace Gorynych.Service;
 
 internal static class UpstreamV2Projection
 {
-    internal static JsonObject Initialize(V2.InitializeResponse response)
+    internal static JsonObject Initialize(V2.InitializeResponse response, bool peerTerminal = false)
     {
         var native = JsonSerializer.SerializeToNode(response, V2.AcpV2JsonContext.Default.InitializeResponse)!.AsObject();
         var legacy = new JsonObject
@@ -22,7 +22,15 @@ internal static class UpstreamV2Projection
         {
             var visible = meta.DeepClone().AsObject();
             visible.Remove(GorynychProtocol.MetaSteering);
+            visible.Remove(GorynychProtocol.CapPeerTerminalAdapter);
+            visible.Remove(GorynychProtocol.CapPeerTerminalReceiver);
             legacy["_meta"] = visible;
+        }
+
+        if (peerTerminal)
+        {
+            if (legacy["_meta"] is not JsonObject metaForHost) legacy["_meta"] = metaForHost = new JsonObject();
+            metaForHost[GorynychProtocol.CapPeerTerminalAdapter] = true;
         }
 
         if (native["capabilities"]?["session"] is JsonObject session)
@@ -134,6 +142,7 @@ internal static class UpstreamV2Projection
         var result = new JsonObject { ["stopReason"] = reason is null or "none" ? "end_turn" : reason };
         foreach (var name in new[] { "usage", "_meta" })
             if (idle[name] is { } value) result[name] = value.DeepClone();
+        (result["_meta"] as JsonObject)?.Remove(GorynychProtocol.MetaPeerTerminal);
         return result;
     }
 }
