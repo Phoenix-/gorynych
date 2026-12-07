@@ -2988,8 +2988,15 @@ public sealed partial class Conductor : IAsyncDisposable
         if (host.Name is not ("claude-acp" or "codex-acp")) return await rpc.SendRequestAsync(method, parameters, ct);
         // Once handed to the adapter, keep the mode gate until the native open settles.
         ct.ThrowIfCancellationRequested();
-        var pending = await rpc.StartRequestAsync(method, parameters, CancellationToken.None);
-        return await pending;
+        try
+        {
+            var pending = await rpc.StartRequestAsync(method, parameters, CancellationToken.None);
+            return await pending;
+        }
+        finally
+        {
+            if (TextOf(parameters?["sessionId"]) is { } sessionId) host.EndAirImport(sessionId, rpc);
+        }
     }
 
     /// <summary>
@@ -5351,6 +5358,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Closes a session nothing holds in its agent, if the agent can; under the session's life gate.</summary>
     async Task CloseUnheldAsync(string sessionId, Func<AgentHost, string> why)
     {
+        if (feeds.TryGetValue(sessionId, out var feed) && feed.HasBackgroundWork) return;
         if (store.Get(sessionId) is not { } record || !agents.TryGetValue(record.Agent, out var host)) return;
         if (host.RouteOf(sessionId) is not { CanClose: true } on) return;
         lock (completionPilotGate)
