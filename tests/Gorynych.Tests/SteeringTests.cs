@@ -46,6 +46,92 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    public void ReportSenderUsesMachinePeerLabel()
+    {
+        var method = typeof(Conductor).GetMethod("ReportMailboxSender", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var item = new JsonObject { ["sender"] = "outside:private-token", ["machineOrigin"] = new JsonObject { ["sessionId"] = "remote" } };
+        Assert.AreEqual("machine_peer", (string?)method.Invoke(null, [item]));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task HostLossEndClearsReadCheckWithoutReplay(bool awaitingResponse)
+    {
+        var adapter = new ScriptedAdapter("a", (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject()));
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        var mailbox = conductor.ReplyMailbox;
+        mailbox.Accept("host-loss", "alice", "session", "text", delivery: "steer");
+        var batch = mailbox.SteerCandidates("session");
+        Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
+        mailbox.MarkSteerBatchDelivered(batch, "session", new("turn", "host", "1", awaitingResponse));
+        var method = typeof(Conductor).GetMethod("MarkPromptEndAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)method.Invoke(conductor, [conductor.Feed("session"), "turn", null, new IOException("host lost"), null])!;
+        Assert.AreEqual(0, mailbox.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, mailbox.Read("session", 0, 10, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
+    public async Task HostLossWhileSteeringEventuallySettlesReadCheck()
+    {
+        var adapter = new ScriptedAdapter("a", (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject()));
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        var feed = conductor.Feed("session"); var mailbox = conductor.ReplyMailbox;
+        mailbox.Accept("host-loss-in-flight", "alice", "session", "text", delivery: "steer");
+        var batch = mailbox.SteerCandidates("session");
+        Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
+        mailbox.MarkSteerBatchDelivered(batch, "session", new("turn", "host", "1", true));
+        var steering = feed.BeginSteering();
+        var method = typeof(Conductor).GetMethod("MarkPromptEndAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        try
+        {
+            await (Task)method.Invoke(conductor, [feed, "turn", null, new IOException("host lost"), null])!;
+            Assert.AreEqual(1, mailbox.PendingSteerReadChecks().Count);
+        }
+        finally { steering.Dispose(); }
+        await LinkHarness.Until(() => mailbox.PendingSteerReadChecks().Count == 0, "host loss read check").WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(0, mailbox.Read("session", 0, 10, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ReplayedMailboxAcceptanceAddsReportMetadataWithoutReadCheck()
+    {
+        ScriptedAdapter Adapter() => new("claude", (_, request, _) => request.Method switch
+        {
+            AcpMethods.Agent.Initialize => Task.FromResult(Init()),
+            AcpMethods.Agent.SessionNew => Task.FromResult(NewSession("replay-session")),
+            _ => Task.FromResult<JsonNode?>(new JsonObject()),
+        });
+        var data = TestDirs.New(); string sid, report;
+        await using (var first = TestDirs.Conductor(data, Adapter()))
+        await using (var client = await TestClient.ConnectAsync(first))
+        {
+            sid = await NewAsync(client, "claude");
+            first.Feed(sid).Journal.Append(new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "replay-turn" } });
+            report = first.ReportStorage.Reserve(new ReportIdentity("replay-turn-key", sid, "parent", ReportCause.User, "replay-turn", HostId: "host")).ReportId;
+            first.ReplyMailbox.Accept("mail-id", "outside:replay-secret", sid, "text", delivery: "steer");
+            var batch = first.ReplyMailbox.SteerCandidates(sid);
+            Assert.IsTrue(first.ReplyMailbox.ClaimSteerBatch(batch));
+            first.ReplyMailbox.FailSteerBatch(batch, sid, "uncertain", null);
+        }
+        await using var conductor = TestDirs.Conductor(data, Adapter());
+        var record = new JsonObject { ["sessionId"] = sid, ["messageId"] = "mailbox-mail-id",
+            ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "text" }),
+            ["mailboxMeta"] = new JsonObject { [GorynychProtocol.MetaMailboxMessage] = "mail-id", [GorynychProtocol.MetaSender] = "outside_agent" },
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = "host/5" } };
+        var method = typeof(Conductor).GetMethod("OnSteerAcceptedAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)method.Invoke(conductor, [record])!;
+        using (var capture = conductor.ReportStorage.OpenCapture(report))
+        { capture.Append("done"); capture.Seal("ended"); conductor.ReportStorage.Commit(report, capture); }
+        var messages = conductor.ReportStorage.Read(report, "parent").SteeredMessages!;
+        Assert.AreEqual("mail-id", messages.Single().MessageId);
+        Assert.AreEqual("outside_agent", messages.Single().Sender);
+        Assert.IsNull(conductor.ReplyMailbox.Find("mail-id")!["readCheck"]);
+        Assert.AreEqual(0, conductor.ReplyMailbox.Read(sid, 0, 10, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task RestartClearsReadCheckWhenTurnCannotBeFound()
     {
@@ -147,12 +233,13 @@ public sealed class SteeringTests
     }
 
     [TestMethod]
-    [DataRow("claude", false)]
-    [DataRow("claude", true)]
-    [DataRow("codex", false)]
-    [DataRow("codex", true)]
+    [DataRow("claude", false, false)]
+    [DataRow("claude", true, false)]
+    [DataRow("codex", false, false)]
+    [DataRow("codex", true, false)]
+    [DataRow("claude", true, true)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task SteeredMail_FastTurnEndWaitsForReportAdmission(string name, bool stepAfter)
+    public async Task SteeredMail_FastTurnEndWaitsForReportAdmission(string name, bool stepAfter, bool outside)
     {
         var ids = 0; var prompts = 0;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -193,14 +280,23 @@ public sealed class SteeringTests
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await conductor.AcceptMailboxAsync(parent, child, "correction", "fast-mail", false, CancellationToken.None, requestedDelivery: "steer");
+            var sender = outside ? "outside:secret-bearer-address" : parent;
+            await conductor.AcceptMailboxAsync(sender, child, "correction", "fast-mail", false, CancellationToken.None, requestedDelivery: "steer");
             await inCallback.Task.WaitAsync(TimeSpan.FromSeconds(10));
             continueCallback.Set();
             await prompt.WaitAsync(TimeSpan.FromSeconds(10));
             var report = conductor.ReportStorage.List(child).Items.Single(r => r.Identity.PromptId == "fast-turn");
             var page = conductor.ReportStorage.Read(report.ReportId, parent);
             Assert.AreEqual("fast-mail", page.SteeredMessages!.Single().MessageId);
-            Assert.AreEqual(parent, page.SteeredMessages!.Single().Sender);
+            Assert.AreEqual(outside ? "outside_agent" : parent, page.SteeredMessages!.Single().Sender);
+            if (outside)
+            {
+                Assert.IsFalse(conductor.ReportEnvelope(report.ReportId, parent).Contains(sender, StringComparison.Ordinal));
+                Assert.IsFalse(string.Join("\n", conductor.Feed(child).Journal.ReadAll().Select(e => e.ToJsonString())).Contains(sender, StringComparison.Ordinal));
+                var read = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadReport, new JsonObject
+                { ["reportId"] = report.ReportId, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = conductor.Store.Get(parent)!.PeerToken } });
+                Assert.IsFalse(read!.ToJsonString().Contains(sender, StringComparison.Ordinal));
+            }
             await LinkHarness.Until(() => conductor.ReplyMailbox.PendingSteerReadChecks().Count == 0, "read check settled").WaitAsync(TimeSpan.FromSeconds(10));
             if (!stepAfter)
             {

@@ -261,6 +261,13 @@ internal sealed partial class MailboxStore
             .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
     }
 
+    internal IReadOnlyList<JsonObject> RetainedSteerBatch(string recipient, string batchId)
+    {
+        lock (gate) return entries.OfType<JsonObject>()
+            .Where(e => (string?)e["recipient"] == recipient && (string?)e["steerBatch"] == batchId)
+            .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
+    }
+
     internal sealed record SteerReadCheck(string PromptId, string HostId, string Position, bool AwaitingResponse = false);
     internal void MarkSteerBatchDelivered(IReadOnlyList<JsonObject> batch, string recipient, SteerReadCheck? readCheck = null) => FinishSteerBatch(batch, recipient, null, null, readCheck);
 

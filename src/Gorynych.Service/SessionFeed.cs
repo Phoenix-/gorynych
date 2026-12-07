@@ -394,8 +394,23 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     internal sealed record SteeredTurn(string PromptId);
     internal sealed record JournaledSteer(string? Position, SteeredTurn? Turn);
 
+    SteeredTurn? JournalOpenTurn()
+    {
+        string? active = null;
+        foreach (var row in Journal.ReadAll().OfType<JsonObject>())
+        {
+            if (row["_meta"] is not JsonObject meta) continue;
+            var prompt = JournalText(meta[GorynychProtocol.MetaPromptId]);
+            var state = JournalText(meta[GorynychProtocol.MetaAgentTurn]);
+            if (state == "ended" && prompt == active) active = null;
+            else if (prompt is { Length: > 0 } && (JournalText(row["sessionUpdate"]) == "user_message_chunk" &&
+                !(meta[GorynychProtocol.MetaSteered] is JsonValue v && v.TryGetValue<bool>(out var steered) && steered) || state == "started")) active = prompt;
+        }
+        return active is null ? null : new(active);
+    }
+
     public async Task<JournaledSteer> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
-        ClientConnection? except, Action remember, Action<SteeredTurn?, string>? onJournaled = null)
+        ClientConnection? except, Action remember, Action<SteeredTurn?, string>? onJournaled = null, bool recoverTurn = false)
     {
         await steerGate.WaitAsync();
         try
@@ -427,7 +442,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 lock (clientsGate) ids.Add(messageId);
                 var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
                 var prompts = HandedPromptIds();
-                var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0]) : null;
+                var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0]) : recoverTurn && prompts.Length == 0 ? JournalOpenTurn() : null;
                 if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
                 foreach (var client in Clients())

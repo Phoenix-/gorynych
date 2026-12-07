@@ -36,10 +36,7 @@ public sealed partial class Conductor
             var check = group.First()["readCheck"]!;
             if ((bool?)check["awaitingResponse"] == true)
             {
-                var batch = group.ToArray(); var sender = (string)batch[0]["sender"]!;
-                var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
-                mailbox.FailSteerBatch(batch, group.Key.Recipient, "Delivery was interrupted after handoff began; processing is uncertain. It was not replayed.", notify);
-                if (notify is not null) QueueMailbox(notify);
+                FailUnconfirmedSteerBatch(group.Key.Recipient, group.ToArray());
                 continue;
             }
             var prompt = (string)check["promptId"]!;
@@ -49,6 +46,14 @@ public sealed partial class Conductor
         }
         ReevaluateCoordinatorSupervision(afterRestart: true);
         foreach (var recipient in mailbox.PendingRecipients()) QueueMailbox(recipient);
+    }
+
+    void FailUnconfirmedSteerBatch(string recipient, IReadOnlyList<JsonObject> batch)
+    {
+        var sender = (string)batch[0]["sender"]!;
+        var notify = sender != "service" && (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+        mailbox.FailSteerBatch(batch, recipient, "Delivery was interrupted after handoff began; processing is uncertain. It was not replayed.", notify);
+        if (notify is not null) QueueMailbox(notify);
     }
 
     void SettleSteeredReadCheck(SessionFeed feed, JsonObject item, bool hasEnd)
@@ -66,9 +71,37 @@ public sealed partial class Conductor
     {
         var batches = mailbox.PendingSteerReadChecks().Where(e => (string?)e["recipient"] == feed.SessionId &&
             (string?)e["readCheck"]?["promptId"] == promptId).GroupBy(e => (string)e["steerBatch"]!);
+        var deferred = false;
         foreach (var batch in batches)
+        {
             if ((bool?)batch.First()["readCheck"]?["awaitingResponse"] != true)
                 SettleSteeredReadCheck(feed, batch.First(), hasEnd: true);
+            else if (!feed.HasSteeringInFlight) FailUnconfirmedSteerBatch(feed.SessionId, batch.ToArray());
+            else deferred = true;
+        }
+        if (deferred) Track(Task.Run(async () =>
+        {
+            await feed.WaitForSteeringAsync();
+            await feed.EndMarkGate.WaitAsync();
+            try { SettleSteeredReadChecks(feed, promptId); }
+            finally { feed.EndMarkGate.Release(); }
+        }));
+    }
+
+    static string ReportMailboxSender(JsonObject item)
+    {
+        var sender = (string)item["sender"]!;
+        return item["machineOrigin"] is not null ? "machine_peer" :
+            sender.StartsWith("outside:", StringComparison.Ordinal) ? "outside_agent" : sender;
+    }
+
+    void RecordSteeredMailboxReport(string recipient, string hostId, SessionFeed.SteeredTurn? turn, IReadOnlyList<JsonObject> batch)
+    {
+        if (turn is null || batch.Count == 0) return;
+        var report = reports.FindByPrompt(recipient, turn.PromptId)
+            .SingleOrDefault(r => r.Identity.HostId == hostId && r.Status == "reserved");
+        if (report is not null)
+            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, ReportMailboxSender(e))).ToArray());
     }
 
     void ReevaluateCoordinatorSupervision(bool afterRestart = false)
@@ -318,7 +351,7 @@ public sealed partial class Conductor
                 if (batch.Any(e => MailboxStore.IsCoordinatorItem(e) || (bool?)e["expectReply"] == true ||
                     (bool?)e["delegation"] == true && (bool?)e["spawnAssignment"] != true || e["machineOrigin"] is not null ||
                     (bool?)e["peerAutoReply"] == true || e["reminderFor"] is not null || (string?)e["sender"] == "service" ||
-                    (bool?)e["forcedQueue"] == true || e["previousAssignmentGeneration"] is not null)) return;
+                    (bool?)e["forcedQueue"] == true || e["previousAssignmentGeneration"] is not null || e["unreadBatch"] is not null)) return;
                 using var use = await UseAsync(recipient, cleanupStop.Token);
                 // A definite unsupported host never takes a handoff claim: a restart here must
                 // leave this message queued rather than turn it into an uncertain delivery.
@@ -373,10 +406,7 @@ public sealed partial class Conductor
                     {
                         if (p7Host is null || turn is null) return;
                         BeforeSteerJournalCallbackForTests?.Invoke();
-                        var report = reports.FindByPrompt(recipient, turn.PromptId)
-                            .SingleOrDefault(r => r.Identity.HostId == p7Host && r.Status == "reserved");
-                        if (report is not null)
-                            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, (string)e["sender"]!)).ToArray());
+                        RecordSteeredMailboxReport(recipient, p7Host, turn, batch);
                         mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position, AwaitingResponse: true));
                         recorded = true;
                     }
