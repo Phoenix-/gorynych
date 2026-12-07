@@ -20,7 +20,7 @@ internal sealed class UpstreamV2Session
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId;
         public string? ObservedUser;
-        public bool Ran;
+        public string? RunningMessageId;
         public JsonObject? TerminalState;
     }
 
@@ -39,6 +39,11 @@ internal sealed class UpstreamV2Session
         lock (gate)
         {
             exchange.NativeMessageId = messageId;
+            if (exchange.RunningMessageId != messageId)
+            {
+                exchange.RunningMessageId = null;
+                exchange.TerminalState = null;
+            }
             if (legacyMessageId is { Length: > 0 })
             {
                 if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
@@ -111,7 +116,12 @@ internal sealed class UpstreamV2Session
                 case "user_message_chunk":
                     if (replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
                     {
-                        if (prompt is { } turn) turn.ObservedUser = id;
+                        if (kind == "user_message" && prompt is { NativeMessageId: null } turn && turn.ObservedUser != id)
+                        {
+                            turn.ObservedUser = id;
+                            turn.RunningMessageId = null;
+                            turn.TerminalState = null;
+                        }
                         return output; // the conductor has already published the user's prompt
                     }
                     if (kind == "user_message") RememberMessage(row, kind, id);
@@ -175,11 +185,11 @@ internal sealed class UpstreamV2Session
                     {
                         case "running":
                         case "requires_action":
-                            turn.Ran = true;
+                            // Bind foreground work only after seeing the insertion, either
+                            // in the response or in a user_message whose ID it can confirm.
+                            turn.RunningMessageId = turn.NativeMessageId ?? turn.ObservedUser;
                             break;
-                        case "idle" when turn.Ran:
-                            // An acknowledgement can be followed by an idle background update
-                            // before this prompt has entered foreground work.
+                        case "idle" when turn.RunningMessageId is not null:
                             turn.TerminalState ??= row;
                             CompletePrompt(turn);
                             break;
@@ -191,8 +201,7 @@ internal sealed class UpstreamV2Session
 
     static void CompletePrompt(PromptExchange turn)
     {
-        if (turn.NativeMessageId is { } id && turn.TerminalState is { } terminal &&
-            (turn.ObservedUser is null || turn.ObservedUser == id))
+        if (turn.NativeMessageId is { } id && turn.RunningMessageId == id && turn.TerminalState is { } terminal)
             turn.Idle.TrySetResult(terminal);
     }
 }
@@ -359,13 +368,20 @@ internal sealed class UpstreamV2Updates
                 var info = new JsonObject { ["terminal_id"] = id };
                 if (cwd is not null) info["cwd"] = cwd;
                 meta["terminal_info"] = info;
-                output = text;
-                delta = false;
                 exited = Exited;
                 Announced = true;
             }
-            if (output is not null)
-                meta[delta ? "terminal_output_delta" : "terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = output };
+            else if (text is not null && (delta || output != text))
+            {
+                // A plain client needs the full snapshot. A terminal-aware client
+                // receives only the new text in the original snapshot or delta form.
+                meta[SessionFeed.TerminalProjection] = output is null ? null : new JsonObject
+                {
+                    ["data"] = output, ["delta"] = delta,
+                };
+            }
+            if (text is not null)
+                meta["terminal_output"] = new JsonObject { ["terminal_id"] = id, ["data"] = text };
             if (exited && exit is not null)
             {
                 var terminalExit = exit.DeepClone().AsObject();

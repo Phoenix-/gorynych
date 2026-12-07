@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -214,9 +213,10 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         subagents.Forget(id);
     }
 
-    async Task<JsonNode?> SendPromptAsync(string sessionId, JsonRpcRequest request, CancellationToken ct)
+    async Task<JsonNode?> SendPromptAsync(string sessionId, JsonRpcRequest request, CancellationToken ct,
+        Action<JsonNode?>? onReceipt = null)
     {
-        var result = await upstream.StartRequestAsync(AcpMethods.Agent.SessionPrompt, request.Params, ct);
+        var result = await upstream.StartRequestWithResultObserverAsync(AcpMethods.Agent.SessionPrompt, request.Params, onReceipt, ct);
         PromptWritten(sessionId, request.Sequence);
         return await result;
     }
@@ -233,16 +233,21 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         var exchange = session.BeginPrompt();
         try
         {
-            JsonNode? result;
-            try { result = await SendPromptAsync(sessionId, request, ct); }
+            var legacyMessageId = UpdateMetadata.Text(request.Params?["_meta"]?[GorynychProtocol.MetaMessageId]);
+            try
+            {
+                await SendPromptAsync(sessionId, request, ct, result =>
+                {
+                    if (result is JsonObject reply && UpdateMetadata.Text(reply["messageId"]) is { Length: > 0 } id)
+                        session.Accept(exchange, id, legacyMessageId);
+                });
+            }
             catch (JsonRpcException e) when (e.Code == JsonRpcException.RequestCancelled)
             {
                 return new JsonObject { ["stopReason"] = "cancelled" };
             }
-            var accepted = result?.Deserialize(V2.AcpV2JsonContext.Default.PromptResponse);
-            if (accepted?.MessageId is not { Length: > 0 } id)
+            if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
-            session.Accept(exchange, id, UpdateMetadata.Text(request.Params?["_meta"]?[GorynychProtocol.MetaMessageId]));
             var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
             return UpstreamV2Projection.PromptResult(idle);
         }

@@ -77,24 +77,26 @@ public sealed class UpstreamV2ConnectionTests
                     return Object("""{"configOptions":[{"type":"select","configId":"model","category":"model","name":"Model","currentValue":"example","options":[{"value":"example","name":"Example"}]}]}""");
                 case "session/prompt":
                     Interlocked.Increment(ref nativePromptCount);
-                    await Update("""{"sessionUpdate":"user_message","messageId":"native-user","content":[{"type":"text","text":"work"}]}""");
-                    await Update("""{"sessionUpdate":"state_update","state":"running"}""");
-                    await Update("""{"sessionUpdate":"terminal_update","terminalId":"tool"}""");
-                    await Update("""{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"pending","title":"Run tool","_meta":{"claudeCode":{"toolName":"example"}}}""");
-                    var allowed = await fake.SendRequestAsync("session/request_permission",
-                        Object("""{"sessionId":"session","title":"Allow?","subject":{"type":"tool_call","toolCall":{"toolCallId":"tool"}},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}"""), token);
-                    Assert.AreEqual("allow", (string?)allowed?["outcome"]?["optionId"]);
                     if (idleBeforeAcknowledgement)
                     {
+                        await Update("""{"sessionUpdate":"user_message","messageId":"native-user","content":[{"type":"text","text":"work"}]}""");
+                        await Update("""{"sessionUpdate":"state_update","state":"running"}""");
+                        await AskPermissionAsync(token);
                         await cancelled.Task.WaitAsync(token);
                         await EndAsync();
                         await Update("""{"sessionUpdate":"state_update","state":"idle","background":null}""");
                     }
                     else
                     {
+                        // This running/idle pair belongs to work that preceded the submission.
+                        await Update("""{"sessionUpdate":"state_update","state":"running"}""");
+                        await Update("""{"sessionUpdate":"state_update","state":"idle","stopReason":"max_tokens"}""");
                         req.AfterResult(async () =>
                         {
                             acknowledged.TrySetResult();
+                            await Update("""{"sessionUpdate":"state_update","state":"running"}""");
+                            await Update("""{"sessionUpdate":"user_message","messageId":"native-user","content":[{"type":"text","text":"work"}]}""");
+                            await AskPermissionAsync(ct);
                             await cancelled.Task.WaitAsync(ct);
                             await EndAsync();
                         });
@@ -111,6 +113,15 @@ public sealed class UpstreamV2ConnectionTests
                     throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
             }
         };
+        async Task AskPermissionAsync(CancellationToken token)
+        {
+            await Update("""{"sessionUpdate":"terminal_update","terminalId":"tool"}""");
+            await Update("""{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"pending","title":"Run tool","_meta":{"claudeCode":{"toolName":"example"}}}""");
+            var allowed = await fake.SendRequestAsync("session/request_permission",
+                Object("""{"sessionId":"session","title":"Allow?","subject":{"type":"tool_call","toolCall":{"toolCallId":"tool"}},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}"""), token);
+            Assert.AreEqual("allow", (string?)allowed?["outcome"]?["optionId"]);
+        }
+
         async Task EndAsync()
         {
             await Update("""{"sessionUpdate":"terminal_update","terminalId":"tool","output":{"data":"b2sK"},"exitStatus":{"exitCode":0}}""");
@@ -236,6 +247,30 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ForeignForegroundBeforeAcknowledgementCannotCompleteNewPrompt(bool observeForeignMessage)
+    {
+        var running = Object("""{"sessionUpdate":"state_update","state":"running"}""");
+        var oldIdle = Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"max_tokens"}""");
+        var newIdle = Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}""");
+        var session = new UpstreamV2Session();
+        session.ObserveBoundary(running);
+        var turn = session.BeginPrompt();
+        if (observeForeignMessage)
+            session.Updates(Object("""{"sessionUpdate":"user_message","messageId":"old"}"""));
+        session.ObserveBoundary(running);
+        session.ObserveBoundary(oldIdle);
+        session.Accept(turn, "new", "legacy");
+        Assert.IsFalse(turn.Idle.Task.IsCompleted);
+
+        session.ObserveBoundary(running);
+        session.ObserveBoundary(newIdle);
+        var result = UpstreamV2Projection.PromptResult(await turn.Idle.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.AreEqual("end_turn", (string?)result["stopReason"]);
+    }
+
+    [TestMethod]
     public void UpstreamGitPatchStaysVisibleInPermissionAndJournalReplay()
     {
         var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "UpstreamV2", "edit-with-permission.jsonl");
@@ -257,22 +292,57 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
-    public void TerminalFramesPublishSnapshotsAndChunksWithoutASecondToolUpdate()
+    public async Task TerminalFramesKeepPlainOutputAndSendDeltasOnlyToTerminalClients()
     {
-        var updates = new UpstreamV2Updates();
-        Assert.IsNull(updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool"}""")));
-        var tool = updates.Convert(Object("""{"sessionUpdate":"tool_call_update","toolCallId":"tool","title":"Run"}"""));
-        Assert.AreEqual("tool", (string?)tool?["_meta"]?["terminal_info"]?["terminal_id"]);
+        const string sessionId = "terminal-session";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var adapter = new ScriptedAdapter("claude-acp", (_, req, _) => Task.FromResult<JsonNode?>(
+            req.Method == "initialize" ? ScriptedAgent.Init(load: true) : new JsonObject()));
+        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        service.Store.Update(sessionId, adapter.Name, record => record.Cwd = Path.GetTempPath());
+        await using var terminalClient = await TestClient.ConnectAsync(service, agent: adapter.Name, terminalOutput: true);
+        await using var plainClient = await TestClient.ConnectAsync(service, agent: adapter.Name);
+        var load = new JsonObject { ["sessionId"] = sessionId, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() };
+        await terminalClient.Rpc.SendRequestAsync("session/load", load.DeepClone(), limit.Token);
+        await plainClient.Rpc.SendRequestAsync("session/load", load.DeepClone(), limit.Token);
 
-        var snapshot = updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool","output":{"data":"b25lCg=="}}"""));
-        Assert.AreEqual("tool_call_update", (string?)snapshot?["sessionUpdate"]);
-        Assert.AreEqual("one\n", (string?)snapshot?["_meta"]?["terminal_output"]?["data"]);
-        var delta = updates.Convert(Object("""{"sessionUpdate":"terminal_output_chunk","terminalId":"tool","data":"dHdvCg=="}"""));
-        Assert.AreEqual("two\n", (string?)delta?["_meta"]?["terminal_output_delta"]?["data"]);
+        var updates = new UpstreamV2Updates();
+        var feed = service.Feed(sessionId);
+        async Task PublishAsync(string json)
+        {
+            var update = updates.Convert(Object(json));
+            Assert.IsNotNull(update);
+            await feed.PublishAsync(update, except: null, () => { });
+        }
+
+        Assert.IsNull(updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool"}""")));
+        await PublishAsync("""{"sessionUpdate":"tool_call_update","toolCallId":"tool","title":"Run"}""");
+        await PublishAsync("""{"sessionUpdate":"terminal_update","terminalId":"tool","output":{"data":"b25lCg=="}}""");
+        await PublishAsync("""{"sessionUpdate":"terminal_output_chunk","terminalId":"tool","data":"dHdvCg=="}""");
         Assert.IsNull(updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool","output":{"data":"b25lCnR3bwo="}}""")));
-        var exit = updates.Convert(Object("""{"sessionUpdate":"terminal_update","terminalId":"tool","exitStatus":{"exitCode":0}}"""));
-        Assert.AreEqual(0, (int?)exit?["_meta"]?["terminal_exit"]?["exit_code"]);
-        Assert.IsNull(exit?["_meta"]?["terminal_output"]);
+        await PublishAsync("""{"sessionUpdate":"terminal_update","terminalId":"tool","exitStatus":{"exitCode":0}}""");
+
+        static JsonObject[] ToolFrames(TestClient client) => client.Snapshot().Where(row => (string?)row["toolCallId"] == "tool").ToArray();
+        await LinkHarness.Until(() => ToolFrames(plainClient).Length == 4 && ToolFrames(terminalClient).Length == 4,
+            "both terminal projections including the exit frame");
+        var plain = ToolFrames(plainClient);
+        var terminal = ToolFrames(terminalClient);
+        Assert.AreEqual("tool", (string?)terminal[0]["_meta"]?["terminal_info"]?["terminal_id"]);
+        Assert.AreEqual("one\n", (string?)terminal[1]["_meta"]?["terminal_output"]?["data"]);
+        Assert.AreEqual("two\n", (string?)terminal[2]["_meta"]?["terminal_output_delta"]?["data"]);
+        Assert.AreEqual(0, (int?)terminal[3]["_meta"]?["terminal_exit"]?["exit_code"]);
+        Assert.IsNull(terminal[3]["_meta"]?["terminal_output_delta"]);
+        Assert.IsTrue(terminal.Skip(2).All(row => row["_meta"]?["terminal_output"] is null));
+        Assert.AreEqual("```\none\n\n```", (string?)plain[1]["content"]?[0]?["content"]?["text"]);
+        foreach (var frame in plain.Skip(2))
+            Assert.AreEqual("```\none\ntwo\n\n```", (string?)frame["content"]?[0]?["content"]?["text"]);
+        Assert.IsTrue(plain.All(row => row["_meta"]?["terminal_output_delta"] is null));
+        Assert.IsTrue(plain.Concat(terminal).All(row =>
+            row["_meta"] is not JsonObject meta || !meta.ContainsKey(SessionFeed.TerminalProjection)));
+
+        var lastSaved = feed.Journal.ReadAll().Last(row => (string?)row["toolCallId"] == "tool");
+        Assert.AreEqual("one\ntwo\n", (string?)lastSaved["_meta"]?["terminal_output"]?["data"]);
+        Assert.IsTrue(lastSaved["_meta"]!.AsObject().ContainsKey(SessionFeed.TerminalProjection));
     }
 
     [TestMethod]
