@@ -46,6 +46,54 @@ public sealed class SteeringTests
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]
+    [DataRow("claude", true)]
+    [DataRow("claude", false)]
+    [DataRow("codex", true)]
+    [DataRow("codex", false)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostedSteer_AgentStepAfterUsesTheOrderedTurn(string name, bool stepAfter)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ScriptedAdapter(name, async (agent, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return Init();
+                case AcpMethods.Agent.SessionNew: return NewSession("step-session");
+                case AcpMethods.Agent.SessionPrompt:
+                    started.TrySetResult();
+                    await release.Task.WaitAsync(ct);
+                    if (stepAfter) await agent.Update("step-session", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "step" } });
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var conductor = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = conductor;
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var sid = await NewAsync(client, name);
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = sid, Prompt = [new TextContent { Text = "work" }],
+                Meta = new JsonObject { [GorynychProtocol.MetaPromptId] = "ordered-turn" } });
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(AcpSteering.Injected, Outcome(await Steer(client, sid, "correction")));
+            release.TrySetResult(); await prompt.WaitAsync(TimeSpan.FromSeconds(10));
+            var feed = conductor.Feed(sid);
+            await LinkHarness.Until(() => feed.HasEndMark("ordered-turn"), "turn end");
+            var row = feed.Journal.ReadAll().OfType<JsonObject>().Single(u => (bool?)u["_meta"]?[GorynychProtocol.MetaSteered] == true);
+            var hostId = conductor.Agents[name].RouteOf(sid)!.HostId!;
+            var turn = new SessionFeed.AgentTurnBoundary("ordered-turn", hostId, true);
+            Assert.AreEqual(stepAfter, feed.AgentStepAfter((string)row["_meta"]![GorynychProtocol.MetaPosition]!, turn));
+            Assert.IsNull(feed.AgentStepAfter((string)row["_meta"]![GorynychProtocol.MetaPosition]!, turn with { HasP7 = false }));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
     public async Task MailboxSteer_HostRecoveryPreservesProvenance()
     {
