@@ -8,7 +8,7 @@ internal sealed partial class SessionFeed
     internal sealed record V2ManagedChild(SessionRecord Record, SessionJournal Journal, SessionFeed? Live);
 
     internal Func<IReadOnlyList<V2ManagedChild>>? ManagedV2Children { get; init; }
-    internal Func<JsonObject, Task>? MirrorV2ManagedUpdate { get; init; }
+    internal Func<IReadOnlyList<JsonObject>, bool, Task>? MirrorV2ManagedUpdate { get; init; }
 
     JsonObject ManagedV2State()
     {
@@ -19,7 +19,8 @@ internal sealed partial class SessionFeed
         return snapshot;
     }
 
-    internal async Task PublishManagedV2UpdateAsync(IReadOnlyList<SessionRecord> lineage, JsonObject? model)
+    internal async Task PublishManagedV2UpdateAsync(IReadOnlyList<SessionRecord> lineage, IReadOnlyList<JsonObject> rows,
+        bool history)
     {
         await gate.WaitAsync();
         try
@@ -28,43 +29,67 @@ internal sealed partial class SessionFeed
             var child = lineage[^1];
             foreach (var client in Clients())
             {
-                if (!client.IsV2) continue;
-                var announced = true;
-                foreach (var member in lineage)
+                if (!client.IsV2 || !await AnnounceManagedLineageAsync(client, lineage)) continue;
+                foreach (var model in rows)
                 {
-                    if (client.Subagents.RootOf(member.SessionId) == SessionId) continue;
-                    if (!(announced = await SendManagedAssociationAsync(client, member))) break;
-                }
-                if (!announced || model is null ||
-                    client.ReplayedManagedPosition(child.SessionId, SessionJournal.PositionOf(model))) continue;
-                var row = ManagedChildMessage(model, child.SessionId, child.ParentSessionId);
-                if (!await SendV2UpdateAsync(client, row, target: child.SessionId)) continue;
-                if (UpdateMetadata.Text(row["sessionUpdate"]) == "state_update")
-                {
-                    var current = row.DeepClone().AsObject();
-                    current.Remove("sessionUpdate");
-                    if (!await SendManagedAssociationAsync(client, child, state: current)) continue;
-                    await SendV2UpdateAsync(client, CurrentV2State());
+                    if (client.ReplayedManagedPosition(child.SessionId, SessionJournal.PositionOf(model))) continue;
+                    var row = ManagedChildMessage(model, child.SessionId, child.ParentSessionId);
+                    if (!await SendV2UpdateAsync(client, row, history, target: child.SessionId)) break;
+                    if (!history && SubagentRouting.SessionOf(row) is null && UpdateMetadata.Text(row["sessionUpdate"]) == "state_update")
+                    {
+                        var current = row.DeepClone().AsObject();
+                        current.Remove("sessionUpdate");
+                        if (!await SendManagedAssociationAsync(client, child, state: current)) break;
+                        if (!await SendV2UpdateAsync(client, CurrentV2State())) break;
+                    }
                 }
             }
         }
         finally { gate.Release(); }
     }
 
-    // Never name an unannounced child in a background snapshot. When the
-    // native snapshot is unknown, managed observations are a partial list.
+    async Task<bool> AnnounceManagedLineageAsync(ClientConnection client, IReadOnlyList<SessionRecord> lineage)
+    {
+        foreach (var member in lineage)
+            if (client.Subagents.RootOf(member.SessionId) != SessionId && !await SendManagedAssociationAsync(client, member))
+                return false;
+        return true;
+    }
+
+    internal async Task AnnounceV2RequestTargetAsync(ClientConnection client, IReadOnlyList<SessionRecord> lineage,
+        IReadOnlyList<(string Parent, string Child)> native)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (Retired || !Clients().Contains(client) || !await AnnounceManagedLineageAsync(client, lineage)) return;
+            // A plain resume may not have replayed the native association. These
+            // IDs and edges have already been validated on the adapter connection.
+            foreach (var (parent, child) in native)
+                if (client.Subagents.RootOf(child) != SessionId && !await SendV2UpdateAsync(client, new JsonObject
+                {
+                    ["sessionUpdate"] = "subagent_update", ["sessionId"] = child,
+                }, target: parent)) break;
+        }
+        finally { gate.Release(); }
+    }
+
+    // The v2 face folds display terminals into tool text. It can only put
+    // entities it announced as such in the standard background list.
     void V2ChildBackground(ClientConnection client, JsonObject update, string target)
     {
-        if (update["background"] is JsonArray background && background.Any(item =>
-            UpdateMetadata.Text(item?["type"]) == "subagent" &&
-            client.Subagents.RootOf(UpdateMetadata.Text(item?["sessionId"]) ?? "") != SessionId))
+        bool CanList(JsonNode? item) => UpdateMetadata.Text(item?["type"]) switch
         {
-            // A filtered complete list is only partial. In particular, do not
-            // report confirmed empty if all work belonged to an unknown child.
-            var known = new JsonArray(background.Where(item => UpdateMetadata.Text(item?["type"]) != "subagent" ||
-                client.Subagents.RootOf(UpdateMetadata.Text(item?["sessionId"]) ?? "") == SessionId)
-                .Select(item => item?.DeepClone()).ToArray());
+            "terminal" => false,
+            "subagent" => client.Subagents.RootOf(UpdateMetadata.Text(item?["sessionId"]) ?? "") == SessionId,
+            _ => true,
+        };
+        if (update["background"] is JsonArray background && !background.All(CanList))
+        {
+            // Filtering a complete list makes it partial, including when every
+            // item was filtered and nothing reliable can be sent to the client.
             update.Remove("background");
+            var known = new JsonArray(background.Where(CanList).Select(item => item?.DeepClone()).ToArray());
             if (known.Count > 0) SetKnownV2Background(update, known);
         }
 

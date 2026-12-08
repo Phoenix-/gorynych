@@ -163,19 +163,22 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(feed.HasBackgroundWork);
 
         Assert.IsTrue(BackgroundWorkSnapshot.TryParse(JsonNode.Parse(
-            """[{"type":"subagent","sessionId":"unannounced"},{"type":"tool_call","toolCallId":"visible"}]"""), out var partial));
+            """[{"type":"subagent","sessionId":"unannounced"},{"type":"terminal","terminalId":"unprojected"},{"type":"tool_call","toolCallId":"visible"}]"""), out var partial));
         feed.ReportBackground(partial);
         await LinkHarness.Until(() => v2.Rows.Last(row => row["state"] is not null) is { } current &&
             current["background"] is null &&
-            (string?)current["_meta"]?[GorynychProtocol.MetaBackgroundKnown]?[0]?["toolCallId"] == "visible",
-            "filtering an unannounced child leaves a partial observation");
+            current["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray { Count: 1 } known &&
+            (string?)known[0]?["toolCallId"] == "visible",
+            "filtering an unannounced child and a folded terminal leaves a partial observation");
         Assert.IsTrue(feed.HasBackgroundWork);
         feed.ReportBackground(empty);
         Assert.AreEqual(position, feed.Journal.LastPosition);
     }
 
     [TestMethod]
-    public async Task SpawnedChildHasItsOwnStreamAndReplayAndIsRestrictedOnlyOnV2()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SpawnedChildHasItsOwnStreamAndReplayAndIsRestrictedOnlyOnV2(bool nativeApproval)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         var ct = limit.Token;
@@ -183,9 +186,19 @@ public sealed partial class ClientV2FaceTests
         var allowChild = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var ask = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         var parent = new TurnAgent("parent");
-        var child = new TurnAgent("child")
+        const string nativeChild = "native-of-managed";
+        var child = new TurnAgent("codex")
         {
-            During = (upstream, id, token) => AskV2TestPermissionAsync(upstream, id, "child-tool", "Child approval", token),
+            During = async (upstream, id, token) =>
+            {
+                if (nativeApproval)
+                    await upstream.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+                    {
+                        ["sessionId"] = id,
+                        ["update"] = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = nativeChild, ["title"] = "Native worker" },
+                    });
+                await AskV2TestPermissionAsync(upstream, nativeApproval ? nativeChild : id, "child-tool", "Child approval", token);
+            },
         };
         Conductor Start() => new(new ConductorOptions
         {
@@ -213,19 +226,23 @@ public sealed partial class ClientV2FaceTests
             var token = service.Store.Get(parentId)!.PeerToken;
             var spawned = await v2.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn, new JsonObject
             {
-                ["agent"] = "child", ["prompt"] = "child task", ["title"] = "Worker", ["report"] = false,
+                ["agent"] = "codex", ["prompt"] = "child task", ["title"] = "Worker", ["report"] = false,
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token },
             }, ct);
             childId = (string)spawned!["sessionId"]!;
             var permission = await ask.Task.WaitAsync(ct);
-            Assert.AreEqual(childId, (string?)permission["sessionId"]);
+            Assert.AreEqual(nativeApproval ? nativeChild : childId, (string?)permission["sessionId"]);
             var live = v2.RoutedRows.ToArray();
             var association = Array.FindIndex(live, row => row.SessionId == parentId &&
                 (string?)row.Update["sessionUpdate"] == "subagent_update" && (string?)row.Update["sessionId"] == childId);
             Assert.IsGreaterThanOrEqualTo(0, association);
             Assert.AreEqual("Worker", (string?)live[association].Update["title"]);
             Assert.IsTrue(Array.FindIndex(live, row => row.SessionId == childId) > association);
-            Assert.IsTrue(live.Any(row => row.SessionId == childId && (string?)row.Update["state"] == "requires_action"));
+            if (nativeApproval)
+                Assert.IsTrue(live.Skip(association + 1).Any(row => row.SessionId == childId &&
+                    (string?)row.Update["sessionUpdate"] == "subagent_update" && (string?)row.Update["sessionId"] == nativeChild));
+            else
+                Assert.IsTrue(live.Any(row => row.SessionId == childId && (string?)row.Update["state"] == "requires_action"));
 
             var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => v2.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose,
                 new JsonObject { ["sessionId"] = parentId }, ct));
@@ -256,6 +273,123 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(history.Take(done).Any(row => row.SessionId == childId && row.Update["state"] is not null));
         var list = await replay.Rpc.SendRequestAsync(AcpMethods.Agent.SessionList, new JsonObject(), ct);
         Assert.IsFalse(list?["sessions"]?.AsArray().Any(row => (string?)row?["sessionId"] == childId));
+    }
+
+    [TestMethod]
+    [DataRow("live")]
+    [DataRow("append")]
+    [DataRow("replace")]
+    public async Task ManagedChildUpdatesDuringParentReplayFollowTheReplayMarker(string updatePath)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "managed-replay", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        var created = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var parent = (string)created!["sessionId"]!;
+        const string child = "replaying-child";
+        service.Store.Update(child, "turns", record =>
+        {
+            record.ParentSessionId = parent;
+            record.Cwd = Path.GetTempPath();
+            record.Draft = false;
+        });
+        var feed = service.Feed(child);
+        var parentFeed = service.Feed(parent);
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        parentFeed.AfterManagedReplayReadForTests = () =>
+        {
+            read.TrySetResult();
+            return resume.Task.WaitAsync(ct);
+        };
+        var replay = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject
+        {
+            ["sessionId"] = parent, ["replayFrom"] = new JsonObject { ["type"] = "start" },
+        }, ct);
+        await read.Task.WaitAsync(ct);
+        var row = new JsonObject
+        {
+            ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "late",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = updatePath },
+        };
+        var update = updatePath switch
+        {
+            "append" => feed.AppendHistoryAsync([row]),
+            "replace" => feed.ReplaceHistoryAsync([row], DateTimeOffset.UtcNow, null, false),
+            _ => feed.PublishAsync(row, null, () => { }),
+        };
+        try
+        {
+            await LinkHarness.Until(() => feed.Journal.LastPosition > 0, "the child write finished while the parent was replaying");
+            Assert.IsFalse(update.IsCompleted, "delivery waits for the root publication gate");
+        }
+        finally { resume.TrySetResult(); }
+        await replay.WaitAsync(ct);
+        await update.WaitAsync(ct);
+        await LinkHarness.Until(() => client.RoutedRows.Any(row => row.SessionId == child &&
+            (string?)row.Update["messageId"] == "late"), "the child update was delivered");
+        var childRows = client.RoutedRows.Where(row => row.SessionId == child).Select(row => row.Update).ToArray();
+        Assert.AreEqual("replay_complete", (string?)childRows[0]["sessionUpdate"]);
+        Assert.HasCount(1, childRows.Where(row => (string?)row["sessionUpdate"] == "agent_message_chunk" &&
+            (string?)row["content"]?["text"] == updatePath));
+    }
+
+    [TestMethod]
+    public async Task UpstreamForegroundOverridesAnOutstandingSyntheticApproval()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "approval-state", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        var created = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var session = (string)created!["sessionId"]!;
+        var feed = service.Feed(session);
+        var route = service.Agents["turns"].RouteOf(session)!.Rpc;
+
+        Assert.IsNull(await feed.BeginV2ApprovalAsync("idle-work", null));
+        await feed.PublishV2StateAsync("running");
+        Assert.IsTrue(BackgroundWorkSnapshot.TryParse(
+            JsonNode.Parse("""[{"type":"tool_call","toolCallId":"background"}]"""), out var background));
+        feed.ReportBackground(background);
+        Assert.IsNull(await feed.BeginV2ApprovalAsync("background", null));
+        var pending = await feed.BeginV2ApprovalAsync("foreground", null);
+        Assert.IsNotNull(pending);
+        await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "requires_action",
+            "the legacy foreground may synthesize a permission wait");
+        await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = "running" }, route);
+        await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "running",
+            "native running supersedes synthetic blocking");
+        await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = "idle" }, route);
+        await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "idle",
+            "native idle without a stop reason also supersedes blocking");
+        await feed.EndV2ApprovalAsync(pending);
+        Assert.IsNull(await feed.BeginV2ApprovalAsync("after-idle", null));
+        feed.ReleaseBackground();
+    }
+
+    [TestMethod]
+    [DataRow("\"shell text\"")]
+    [DataRow("[\"shell\",\"arguments\"]")]
+    public void NonObjectRawInputStillMakesAValidV2Permission(string raw)
+    {
+        var request = new JsonObject
+        {
+            ["toolCall"] = new JsonObject { ["toolCallId"] = "shell", ["kind"] = "execute", ["rawInput"] = JsonNode.Parse(raw) },
+        };
+        V2ClientProjection.Permission(request);
+        Assert.AreEqual("tool_call", (string?)request["subject"]?["type"]);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(raw), request["subject"]?["toolCall"]?["rawInput"]));
     }
 
     static async Task AskV2TestPermissionAsync(ScriptedAgent upstream, string id, string toolId, string title,

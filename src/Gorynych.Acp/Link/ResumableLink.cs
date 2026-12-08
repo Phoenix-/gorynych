@@ -691,7 +691,8 @@ public sealed class ResumableLink
         {
             AcpMethods.Client.SessionRequestPermission => Text(@params!["_meta"]?[GorynychProtocol.MetaQuestionId]) is { } question
                 ? "question:" + question
-                : Text(@params["toolCall"]?["toolCallId"]) ?? Text(@params["subject"]?["toolCall"]?["toolCallId"]),
+                : Text(@params["toolCall"]?["toolCallId"]) ?? Text(@params["subject"]?["toolCall"]?["toolCallId"]) ??
+                    Text(@params["subject"]?["toolCallId"]),
             AcpMethods.Client.ElicitationCreate => Text(@params!["toolCallId"]) ?? Text(@params["message"]),
             _ => null,
         };
@@ -777,7 +778,8 @@ public sealed class ResumableLink
     }
 
     bool UnsafeV2Retry(Upstream request) => acceptedV2 &&
-        (request.Method == AcpMethods.Agent.SessionClose || request.Method == AcpMethods.Agent.SessionPrompt &&
+        (request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionSetConfigOption ||
+            request.Method == AcpMethods.Agent.SessionPrompt &&
             (Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 } || KeyedRetryExpired(request)));
 
     bool KeyedRetryExpired(Upstream request) => acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt &&

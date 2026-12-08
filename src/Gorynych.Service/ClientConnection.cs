@@ -73,17 +73,23 @@ internal sealed class ClientConnection
     internal void BeginV2Close(string sessionId) => closingV2[sessionId] = 0;
     internal void EndV2Close(string sessionId) => closingV2.TryRemove(sessionId, out _);
 
-    internal async Task<JsonNode?> SendClientRequestAsync(string method, JsonNode? parameters, CancellationToken ct)
+    internal async Task<JsonNode?> SendClientRequestAsync(string method, JsonNode? parameters, CancellationToken ct,
+        bool foregroundCandidate = true)
     {
         if (!conductor.AcpV2Enabled || method is not (AcpMethods.Client.SessionRequestPermission or AcpMethods.Client.ElicitationCreate) ||
             parameters is not JsonObject || UpdateMetadata.Text(parameters["sessionId"]) is not { } sessionId)
             return await Rpc.SendRequestAsync(method, parameters, ct);
 
-        var feed = conductor.Feed(sessionId);
-        var tool = parameters?["toolCall"] as JsonObject;
-        var toolId = UpdateMetadata.Text(tool?["toolCallId"] ?? parameters?["toolCallId"]);
-        var terminalId = UpdateMetadata.Text(tool?["_meta"]?["terminal_info"]?["terminal_id"]);
-        var foreground = await feed.BeginV2ApprovalAsync(toolId, terminalId);
+        var nativeRoot = conductor.RootOfSubagent(sessionId);
+        var feed = conductor.Feed(nativeRoot ?? sessionId);
+        var tool = parameters["toolCall"] as JsonObject;
+        var toolId = UpdateMetadata.Text(tool?["toolCallId"] ?? parameters["toolCallId"]);
+        var terminal = (tool?["_meta"] as JsonObject)?["terminal_info"] as JsonObject;
+        var terminalId = UpdateMetadata.Text(terminal?["terminal_id"]) ??
+            (tool?["content"] as JsonArray)?.OfType<JsonObject>()
+                .Where(item => UpdateMetadata.Text(item["type"]) == "terminal")
+                .Select(item => UpdateMetadata.Text(item["terminalId"])).FirstOrDefault();
+        var approval = foregroundCandidate && nativeRoot is null ? await feed.BeginV2ApprovalAsync(toolId, terminalId) : null;
         try
         {
             if (!IsV2) return await Rpc.SendRequestAsync(method, parameters, ct);
@@ -102,7 +108,7 @@ internal sealed class ClientConnection
         }
         finally
         {
-            if (foreground) await feed.EndV2ApprovalAsync();
+            if (approval is not null) await feed.EndV2ApprovalAsync(approval);
         }
     }
 

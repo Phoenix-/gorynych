@@ -191,9 +191,10 @@ internal static class V2ClientProjection
     {
         if (!request.Remove("toolCall", out var value) || value is not JsonObject tool) return;
         request["title"] = UpdateMetadata.Text(tool["title"]) ?? recordedTitle ?? "Tool permission";
-        var terminal = tool["_meta"]?["terminal_info"];
-        var command = UpdateMetadata.Text(terminal?["command"] ?? tool["rawInput"]?["command"]);
-        var cwd = UpdateMetadata.Text(terminal?["cwd"] ?? tool["rawInput"]?["cwd"]);
+        var terminal = (tool["_meta"] as JsonObject)?["terminal_info"] as JsonObject;
+        var input = tool["rawInput"] as JsonObject;
+        var command = UpdateMetadata.Text(terminal?["command"] ?? input?["command"]);
+        var cwd = UpdateMetadata.Text(terminal?["cwd"] ?? input?["cwd"]);
         if ((terminal is not null || UpdateMetadata.Text(tool["kind"]) == "execute") &&
             command is { Length: > 0 } && cwd is not null && Path.IsPathFullyQualified(cwd))
         {
@@ -201,7 +202,6 @@ internal static class V2ClientProjection
             {
                 ["type"] = "command", ["command"] = command, ["cwd"] = cwd,
                 ["toolCallId"] = tool["toolCallId"]?.DeepClone(),
-                ["terminalId"] = terminal?["terminal_id"]?.DeepClone(),
             };
             CleanMeta(request);
             return;

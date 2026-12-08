@@ -45,11 +45,13 @@ public sealed partial class Conductor
         return children;
     }
 
-    Task MirrorV2ManagedUpdateAsync(string sessionId, JsonObject? model)
+    Task MirrorV2ManagedUpdateAsync(string sessionId, IReadOnlyList<JsonObject> rows, bool history = false)
     {
         var lineage = ManagedV2Lineage(sessionId, out var root);
-        return lineage.Length > 0 && feeds.TryGetValue(root, out var feed) && feed.Clients().Any(client => client.IsV2)
-            ? feed.PublishManagedV2UpdateAsync(lineage, model) : Task.CompletedTask;
+        // The root may be replaying for its only v2 watcher. Its publication
+        // gate orders this batch after the replay and its journal high-water mark.
+        return lineage.Length > 0 && feeds.TryGetValue(root, out var feed)
+            ? feed.PublishManagedV2UpdateAsync(lineage, rows, history) : Task.CompletedTask;
     }
 
     void RefuseV2CloseWithManagedWork(string sessionId)
@@ -65,8 +67,8 @@ public sealed partial class Conductor
     async Task<(ClientConnection Client, SessionFeed Attached)> WaitForAgentClientAsync(SessionFeed feed, string sessionId,
         Func<ClientConnection, bool> prefer, CancellationToken ct)
     {
-        if (!options.AcpV2 || sessionId != feed.SessionId) return (await feed.WaitForClientAsync(prefer, ct), feed);
-        var lineage = ManagedV2Lineage(sessionId, out var root);
+        if (!options.AcpV2) return (await feed.WaitForClientAsync(prefer, ct), feed);
+        var lineage = ManagedV2Lineage(feed.SessionId, out var root);
         if (lineage.Length == 0) return (await feed.WaitForClientAsync(prefer, ct), feed);
 
         // A direct (v1) watcher can handle its own session. Otherwise a v2
@@ -80,7 +82,7 @@ public sealed partial class Conductor
         await waiting.CancelAsync();
         if (selected == direct) return (await direct, feed);
         var client = await observer;
-        await parent.PublishManagedV2UpdateAsync(lineage, null);
+        await parent.AnnounceV2RequestTargetAsync(client, lineage, subagents.LineageOf(sessionId));
         return (client, parent);
     }
 }

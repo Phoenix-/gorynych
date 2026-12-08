@@ -1696,7 +1696,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     LastClientLeft = () => IdleFromNow(id),
                     KeptHostSeen = store.Get(id)?.HostSeen,
                     ManagedV2Children = options.AcpV2 ? () => ManagedV2Children(id) : null,
-                    MirrorV2ManagedUpdate = options.AcpV2 ? model => MirrorV2ManagedUpdateAsync(id, model) : null,
+                    MirrorV2ManagedUpdate = options.AcpV2 ? (rows, history) => MirrorV2ManagedUpdateAsync(id, rows, history) : null,
                 };
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
@@ -2208,18 +2208,27 @@ public sealed partial class Conductor : IAsyncDisposable
                 try
                 {
                     var outgoing = filteredPermission is null ? request : request with { Params = filteredPermission };
-                    if (root is not null && client.Subagents.RootOf(sessionId) != root && request.Params is JsonObject original)
+                    if (root is not null && client.Subagents.RootOf(sessionId) != attached.SessionId)
                     {
-                        var fallback = (JsonObject)original.DeepClone();
-                        fallback["sessionId"] = root;
-                        outgoing = request with { Params = fallback };
+                        if (client.IsV2)
+                        {
+                            await attached.AnnounceV2RequestTargetAsync(client, [], subagents.LineageOf(sessionId));
+                            if (client.Subagents.RootOf(sessionId) != attached.SessionId)
+                                throw new JsonRpcException(JsonRpcException.InvalidRequest, "The native child session is no longer available.");
+                        }
+                        else if (outgoing.Params is JsonObject original)
+                        {
+                            var fallback = (JsonObject)original.DeepClone();
+                            fallback["sessionId"] = root;
+                            outgoing = outgoing with { Params = fallback };
+                        }
                     }
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
                         return await FormFallback.AskAsync(client, outgoing, fallbackFormId ??= SessionFeed.NewMessageId(), ct);
                     var parameters = outgoing.Params?.DeepClone();
                     if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
-                    var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct);
+                    var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct, foregroundCandidate: root is null);
                     if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
                         return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                     return answer;
@@ -5357,7 +5366,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await AbandonNewSessionAsync(host, rpc, id, cwd);
             throw;
         }
-        if (options.AcpV2) await MirrorV2ManagedUpdateAsync(id, null);
+        if (options.AcpV2) await MirrorV2ManagedUpdateAsync(id, []);
         feed.Activity.Begin();
         var wasApproved = approved();
         Track(Task.Run(() => SpawnedTurnAsync(feed, record, parent, prompt, wasApproved)));

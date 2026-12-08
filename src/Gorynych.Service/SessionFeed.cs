@@ -944,6 +944,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             foreach (var client in Clients())
                 if (!IsUnanswered(client))
                     await SendUpdateAsync(client, update);
+            if (MirrorV2ManagedUpdate is not null)
+                await MirrorV2ManagedUpdate([update], false);
         }
         finally
         {
@@ -994,7 +996,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 var state = CurrentV2State();
                 var activity = Activity.Snapshot();
                 if ((UpdateMetadata.Text(state["state"]) != "idle" || activity["background"] is not null ||
-                    activity["backgroundKnown"] is not null || v2Approvals > 0) &&
+                    activity["backgroundKnown"] is not null || v2Approvals.Length > 0) &&
                     !await SendV2UpdateAsync(client, state, snapshot: true)) return;
             }
             if (commands is not null) await SendUpdateAsync(client, commands);
@@ -1456,18 +1458,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             foreach (var client in Clients())
                 if (client.IsV2 || !ReferenceEquals(client, except))
                     await SendUpdateAsync(client, historical ? WithoutHistoricalState(update) : update, model);
-            if (!historical && MirrorV2ManagedUpdate is not null)
+            if (MirrorV2ManagedUpdate is not null)
             {
                 var row = !SubagentRouting.IsPreview(update) &&
                     UpdateMetadata.Text(update["sessionUpdate"]) is "current_mode_update" or "config_option_update"
                     ? V2ClientProjection.ConfigurationUpdate(State())
                     : model ?? new JournalUpdateFormat.Writer().Encode(update);
-                if (JournalUpdateFormat.TurnState(row) is { } turn)
+                if (!historical && JournalUpdateFormat.TurnState(row) is { } turn)
                 {
                     CompleteV2State(turn);
-                    await MirrorV2ManagedUpdate(turn);
+                    await MirrorV2ManagedUpdate([turn], false);
                 }
-                await MirrorV2ManagedUpdate(row);
+                await MirrorV2ManagedUpdate([row], historical);
             }
         }
         finally
@@ -1501,6 +1503,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             foreach (var client in Clients())
                 for (var index = 0; index < updates.Count; index++)
                     if (!await SendUpdateAsync(client, WithoutHistoricalState(updates[index]), model[index] as JsonObject, history: client.IsV2)) break;
+            if (MirrorV2ManagedUpdate is not null)
+                await MirrorV2ManagedUpdate(model.OfType<JsonObject>().ToArray(), true);
         }
         finally
         {
@@ -1534,6 +1538,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     foreach (var entry in entries)
                         if (!await SendUpdateAsync(client, WithoutHistoricalState(entry))) break;
             }
+            if (MirrorV2ManagedUpdate is not null)
+                await MirrorV2ManagedUpdate(model ?? Journal.ReadModel(), true);
         }
         finally
         {
@@ -1618,6 +1624,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         }
     }
 
+    internal Func<Task>? AfterManagedReplayReadForTests { get; set; }
+
     async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay, CancellationToken ct)
     {
         var children = ManagedV2Children?.Invoke() ?? [];
@@ -1631,6 +1639,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 ct.ThrowIfCancellationRequested();
                 if (!await SendManagedAssociationAsync(client, child.Record, history: true)) return;
                 var history = child.Journal.ReadModel();
+                if (AfterManagedReplayReadForTests is { } afterRead) await afterRead();
                 if (!await ReplayV2HistoryAsync(client, history, child.Record.SessionId, replayed, ct, child.Record.ParentSessionId))
                     return;
                 replayed.Add(child.Record.SessionId);
@@ -1984,6 +1993,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             var update = V2ClientProjection.ConfigurationUpdate(State());
             foreach (var client in Clients())
                 if (client.IsV2) await SendV2UpdateAsync(client, update);
+            if (MirrorV2ManagedUpdate is not null)
+                await MirrorV2ManagedUpdate([update], false);
         }
         finally { gate.Release(); }
     }
@@ -2014,7 +2025,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     (string State, JsonRpcConnection Source)? upstreamForeground;
     string? conductorForegroundPrompt;
     volatile string? lastV2Foreground;
-    int v2Approvals;
+    internal sealed record V2Approval(string? ToolId, string? TerminalId);
+    volatile V2Approval[] v2Approvals = [];
     JsonNode? publishedV2Background;
     JsonNode? publishedV2KnownBackground;
 
@@ -2040,39 +2052,54 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         finally { gate.Release(); }
     }
 
-    internal async Task<bool> BeginV2ApprovalAsync(string? toolId, string? terminalId)
+    internal async Task<V2Approval?> BeginV2ApprovalAsync(string? toolId, string? terminalId)
     {
         await gate.WaitAsync();
         try
         {
-            if (Retired) return false;
-            var activity = Activity.Snapshot();
-            if ((activity["background"] ?? activity["backgroundKnown"]) is JsonArray work && work.Any(item =>
-                toolId is not null && UpdateMetadata.Text(item?["toolCallId"]) == toolId ||
-                terminalId is not null && UpdateMetadata.Text(item?["terminalId"]) == terminalId)) return false;
-            if (++v2Approvals == 1) await SendV2StateUnderGateAsync(CurrentV2State(), remember: false);
-            return true;
+            // Adapters with a foreground stream report their own blocking state.
+            if (Retired || upstreamForeground is { Source.IsClosed: false } ||
+                UpdateMetadata.Text(CurrentV2State()["state"]) != "running") return null;
+            var approval = new V2Approval(toolId, terminalId);
+            if (IsBackgroundApproval(approval, Activity.Snapshot())) return null;
+            v2Approvals = [.. v2Approvals, approval];
+            if (v2Approvals.Length == 1) await SendV2StateUnderGateAsync(CurrentV2State(), remember: false);
+            return approval;
         }
         finally { gate.Release(); }
     }
 
-    internal async Task EndV2ApprovalAsync()
+    internal async Task EndV2ApprovalAsync(V2Approval approval)
     {
         await gate.WaitAsync();
         try
         {
-            if (--v2Approvals == 0 && !Retired) await SendV2StateUnderGateAsync(CurrentV2State(), remember: false);
+            if (!v2Approvals.Any(pending => ReferenceEquals(pending, approval))) return;
+            v2Approvals = v2Approvals.Where(pending => !ReferenceEquals(pending, approval)).ToArray();
+            if (!Retired) await SendV2StateUnderGateAsync(CurrentV2State(), remember: false);
         }
         finally { gate.Release(); }
     }
+
+    static bool IsBackgroundApproval(V2Approval approval, JsonObject activity) =>
+        (activity["background"] ?? activity["backgroundKnown"]) is JsonArray work && work.Any(item =>
+            approval.ToolId is not null && UpdateMetadata.Text(item?["toolCallId"]) == approval.ToolId ||
+            approval.TerminalId is not null && UpdateMetadata.Text(item?["terminalId"]) == approval.TerminalId);
 
     void CompleteV2State(JsonObject update)
     {
         var activity = Activity.Snapshot();
-        if (Volatile.Read(ref v2Approvals) > 0 && update["stopReason"] is null && UpdateMetadata.Text(update["state"]) != "unknown")
+        if (UpdateMetadata.Text(update["state"]) == "running" &&
+            v2Approvals.Any(approval => !IsBackgroundApproval(approval, activity)))
             update["state"] = "requires_action";
         if (activity["background"] is JsonArray background) update["background"] = background.DeepClone();
         else if (activity["backgroundKnown"] is JsonArray known) SetKnownV2Background(update, known.DeepClone().AsArray());
+    }
+
+    void RememberV2Foreground(string? state)
+    {
+        lastV2Foreground = state;
+        if (state is "idle" or "unknown") v2Approvals = [];
     }
 
     // Called under gate when a live prompt is committed. Ownership outlasts TurnGate
@@ -2080,7 +2107,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     void RememberConductorStart(JsonObject update, JsonObject? model)
     {
         if (model is null || UpdateMetadata.Text(JournalUpdateFormat.TurnState(model)?["state"]) is not { } state) return;
-        lastV2Foreground = state;
+        RememberV2Foreground(state);
         if (state == "running" && UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) is { Length: > 0 } promptId)
             conductorForegroundPrompt = promptId;
     }
@@ -2094,6 +2121,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             if (Retired || source.IsClosed) return;
             upstreamForeground = (state, source);
+            v2Approvals = [];
             // The journal boundary carries the reason for a conductor-owned turn.
             if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null)) return;
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
@@ -2144,7 +2172,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     async Task SendV2StateUnderGateAsync(JsonObject update, bool nonIdleOnly = false, bool remember = true)
     {
-        if (remember) lastV2Foreground = UpdateMetadata.Text(update["state"]);
+        if (remember) RememberV2Foreground(UpdateMetadata.Text(update["state"]));
         foreach (var client in Clients())
             if (client.IsV2 && (!nonIdleOnly || client.HasNonIdleV2State(SessionId)))
                 await SendV2UpdateAsync(client, update);
@@ -2152,7 +2180,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             var snapshot = update.DeepClone().AsObject();
             CompleteV2State(snapshot);
-            await MirrorV2ManagedUpdate(snapshot);
+            await MirrorV2ManagedUpdate([snapshot], false);
         }
     }
 

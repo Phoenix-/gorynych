@@ -264,7 +264,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      error and stays attached.
      On pipe reconnect the bridge synchronizes retained history with standard v2
      resume, then retries unacknowledged keyed prompts within two minutes of their
-     first send. It reports uncertainty for a close with a lost response and for
+     first send. It reports uncertainty for a close or configuration change with a lost response and for
      prompt requests it cannot safely retry. The bridge reuses a v2 answer only
      when the request parameters match. Fallback form fields carry distinct
      approval IDs.
@@ -283,11 +283,15 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      `session/set_config_option` requests and reports the full configuration
      on setup, change and bridge reconnect. Legacy mode and model selectors
      appear as config options when the adapter only offers the legacy methods.
-     Foreground approvals report `requires_action`. Shell approvals with a
-     known command and absolute working directory use the command subject.
-     Complete background observations travel in `state_update.background`.
-     The partial `gorynych/backgroundKnown` observation remains in state
-     metadata. Unknown and confirmed empty are distinct.
+     Adapters that report foreground state are authoritative. For the others,
+     an approval of active foreground work reports `requires_action`. Shell
+     approvals with a known command and absolute working directory use the
+     command subject. Complete background observations travel in
+     `state_update.background` when their entities have been announced.
+     Terminals represented only as tool text are omitted from this list, so
+     any remaining observations go in `gorynych/backgroundKnown`. The
+     underlying background hold remains in force. Unknown and confirmed empty
+     are distinct.
      Managed spawned children are announced by their parent with
      `subagent_update`. Their output and approval requests retain the child
      ID, and replay uses their existing journals and separate `replay_complete`

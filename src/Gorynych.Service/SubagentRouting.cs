@@ -16,6 +16,19 @@ internal sealed class SubagentRouting
         lock (gate) return children.TryGetValue(sessionId, out var route) ? route.Root : null;
     }
 
+    public IReadOnlyList<(string Parent, string Child)> LineageOf(string sessionId)
+    {
+        var path = new List<(string, string)>();
+        lock (gate)
+            while (children.TryGetValue(sessionId, out var route))
+            {
+                path.Add((route.Parent, sessionId));
+                sessionId = route.Parent;
+            }
+        path.Reverse();
+        return path;
+    }
+
     public bool Announce(string parent, string child, string root)
     {
         if (child == parent || child == root) return false;
