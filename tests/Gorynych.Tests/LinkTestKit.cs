@@ -22,6 +22,7 @@ sealed class TurnAgent(string name) : IAgentAdapter
     public string Name => name;
     public string DisplayName => name;
     public ConcurrentQueue<string> Prompts { get; } = new();
+    public ConcurrentQueue<SessionInfo> ListedSessions { get; } = new();
     public ScriptedAgent? Current { get; private set; }
     public bool Hold { get; set; }
     public Func<ScriptedAgent, string, CancellationToken, Task>? During { get; set; }
@@ -141,7 +142,7 @@ sealed class TurnAgent(string name) : IAgentAdapter
             case AcpMethods.Agent.SessionList:
                 Interlocked.Increment(ref Lists);
                 if (SlowGate is { } slowList) await slowList.Task;
-                return AcpJson.ToNode(new ListSessionsResponse());
+                return AcpJson.ToNode(new ListSessionsResponse { Sessions = ListedSessions.ToList() });
             case AcpMethods.Agent.SessionResume:
                 if (req.Params is JsonObject resumed)
                 {

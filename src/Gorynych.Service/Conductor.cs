@@ -1699,8 +1699,6 @@ public sealed partial class Conductor : IAsyncDisposable
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     KeptHostSeen = store.Get(id)?.HostSeen,
-                    ManagedV2Children = options.AcpV2 ? () => ManagedV2Children(id) : null,
-                    MirrorV2ManagedUpdate = options.AcpV2 ? (rows, history) => MirrorV2ManagedUpdateAsync(id, rows, history) : null,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
                 feed.CleanupActivity(options.Time.GetUtcNow());
@@ -2212,17 +2210,17 @@ public sealed partial class Conductor : IAsyncDisposable
             string? fallbackFormId = null;
             while (true)
             {
-                var (client, attached) = await WaitForAgentClientAsync(feed, sessionId,
+                var client = await feed.WaitForClientAsync(
                     c => c.Accepts(request.Method) && (root is null || c.Subagents.RootOf(sessionId) == root), ct);
                 try
                 {
                     var outgoing = filteredPermission is null ? request : request with { Params = filteredPermission };
-                    if (root is not null && client.Subagents.RootOf(sessionId) != attached.SessionId)
+                    if (root is not null && client.Subagents.RootOf(sessionId) != feed.SessionId)
                     {
                         if (client.IsV2)
                         {
-                            await attached.AnnounceV2RequestTargetAsync(client, [], subagents.LineageOf(sessionId));
-                            if (client.Subagents.RootOf(sessionId) != attached.SessionId)
+                            await feed.AnnounceV2RequestTargetAsync(client, subagents.LineageOf(sessionId));
+                            if (client.Subagents.RootOf(sessionId) != feed.SessionId)
                                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The native child session is no longer available.");
                         }
                         else if (outgoing.Params is JsonObject original)
@@ -2244,7 +2242,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
                 {
-                    attached.Detach(client);
+                    feed.Detach(client);
                 }
             }
         }
@@ -2318,7 +2316,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var ordered = found.Values
             .Where(s => !v2 || Path.IsPathFullyQualified(s.Cwd) && RootOfSubagent(s.SessionId) is null &&
-                ManagedV2Parent(s.SessionId) is null && (request.Cwd is null || string.Equals(FolderPath.Normalize(s.Cwd), FolderPath.Normalize(request.Cwd),
+                (request.Cwd is null || string.Equals(FolderPath.Normalize(s.Cwd), FolderPath.Normalize(request.Cwd),
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
             .OrderByDescending(s => ParseTime(s.UpdatedAt) ?? DateTimeOffset.MinValue).ToList();
         var offset = DecodeCursor(request.Cursor);
@@ -4459,7 +4457,6 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task CloseV2Async(ClientConnection client, string sessionId, CancellationToken ct)
     {
         var feed = Feed(sessionId);
-        RefuseV2CloseWithManagedWork(sessionId);
         if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
             throw BackgroundCloseUnavailable();
         feed.CancelV2Prompts();
@@ -4479,7 +4476,6 @@ public sealed partial class Conductor : IAsyncDisposable
         await feed.LifeGate.WaitAsync(ct);
         try
         {
-            RefuseV2CloseWithManagedWork(sessionId);
             var host = store.Get(sessionId) is { Deleted: false } record ? HostOf(record) : null;
             var route = host?.RouteOf(sessionId);
             var canClose = feed.UsersOutsideBackground == 0 && !feed.Clients().Any(watcher => watcher != client) &&
@@ -5282,7 +5278,7 @@ public sealed partial class Conductor : IAsyncDisposable
         };
         while (true)
         {
-            var (client, attached) = await WaitForAgentClientAsync(feed, caller.SessionId, _ => true, ct);
+            var client = await feed.WaitForClientAsync(_ => true, ct);
             try
             {
                 // A withdrawn request (ct) sends the client $/cancel_request for this request.
@@ -5291,7 +5287,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
             {
-                attached.Detach(client); // gone before answering: ask the next one
+                feed.Detach(client); // gone before answering: ask the next one
             }
         }
     }
@@ -5475,7 +5471,6 @@ public sealed partial class Conductor : IAsyncDisposable
             await AbandonNewSessionAsync(host, rpc, id, cwd);
             throw;
         }
-        if (options.AcpV2) await MirrorV2ManagedUpdateAsync(id, []);
         feed.Activity.Begin();
         var wasApproved = approved();
         Track(Task.Run(() => SpawnedTurnAsync(feed, record, parent, prompt, wasApproved)));
