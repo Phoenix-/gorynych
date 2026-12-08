@@ -38,15 +38,16 @@ internal sealed class SessionActivity(string epoch, Action<JsonObject>? changed 
     }
 
     /// <summary>Replaces the live background snapshot; null means it is unavailable.</summary>
-    public void ReportBackground(BackgroundWorkSnapshot? tasks)
+    public void ReportBackground(BackgroundWorkSnapshot? tasks, bool clearKnown = false)
     {
         JsonObject? snapshot = null;
         var next = tasks?.ToJson();
         lock (gate)
         {
-            if (!JsonNode.DeepEquals(background, next))
+            if (!JsonNode.DeepEquals(background, next) || clearKnown && backgroundKnown is not null)
             {
                 background = next;
+                if (clearKnown) backgroundKnown = null;
                 revision++;
                 snapshot = SnapshotLocked();
             }

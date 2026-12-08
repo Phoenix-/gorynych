@@ -213,17 +213,21 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             return false;
         }
     }
-    public bool ReportBackground(BackgroundWorkSnapshot? tasks, JsonRpcConnection? observedFrom = null, string? stream = null)
+    public bool ReportBackground(BackgroundWorkSnapshot? tasks, JsonRpcConnection? observedFrom = null, string? stream = null,
+        bool replacesKnown = false)
     {
         lock (nativeActivityGate)
         {
             var needed = tasks is null ? backgroundUse : tasks.Count > 0;
             if (needed && !backgroundUse) { EnterUse(); backgroundUse = true; }
-            Activity.ReportBackground(tasks);
+            var clearKnown = replacesKnown && tasks is not null;
+            Activity.ReportBackground(tasks, clearKnown);
             completeBackgroundRoute = tasks is { Count: 0 } && stream is not null ? observedFrom : null;
             completeBackgroundStream = completeBackgroundRoute is null ? null : stream;
-            if (!needed && backgroundUse) { backgroundUse = false; ExitUse(); return true; }
-            return false;
+            var released = !needed && backgroundUse || clearKnown && knownBackgroundUse;
+            if (!needed && backgroundUse) { backgroundUse = false; ExitUse(); }
+            if (clearKnown && knownBackgroundUse) { knownBackgroundUse = false; ExitUse(); }
+            return released;
         }
     }
     public bool ReleaseBackground()

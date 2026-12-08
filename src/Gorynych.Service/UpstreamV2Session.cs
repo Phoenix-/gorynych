@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 
 namespace Gorynych.Service;
@@ -140,7 +141,7 @@ internal sealed class UpstreamV2Session
             if (replay is null || replay.Task.IsCompleted) prompt?.ObserveTool(child, row);
     }
 
-    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row)
+    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row, bool emitBackground = true)
     {
         lock (gate)
         {
@@ -184,8 +185,12 @@ internal sealed class UpstreamV2Session
                     RememberMessage(row, kind, id, capturePromptId);
                     break;
                 case "state_update":
-                    if (row["background"] is JsonArray background && (replay is null || replay.Task.IsCompleted))
-                        output.Add(new(UpstreamAirTasks.NativeV2Presence(background.Count != 0), null));
+                    if (emitBackground && (replay is null || replay.Task.IsCompleted))
+                        output.Add(new(new JsonObject
+                        {
+                            ["sessionUpdate"] = "session_info_update",
+                            ["_meta"] = new JsonObject { [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone() },
+                        }, null));
                     break;
                 case "replay_complete":
                     break;
@@ -194,8 +199,8 @@ internal sealed class UpstreamV2Session
                     AddUpdate(output, row, capturePromptId);
                     break;
                 default:
-                    // The AIR replay mark cannot certify that v2 reported its background.
-                    if (!UpstreamAirTasks.IsReplayEnd(row)) AddUpdate(output, row, capturePromptId);
+                    if (!UpstreamAirTasks.IsTaskUpdate(row) && !UpstreamAirTasks.IsReplayEnd(row))
+                        AddUpdate(output, row, capturePromptId);
                     break;
             }
             return output;

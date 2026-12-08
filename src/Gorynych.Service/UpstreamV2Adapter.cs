@@ -332,7 +332,8 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             ownerSession.ObservePeerChildTool(id, update);
 
         var session = Session(id);
-        foreach (var projection in session.Updates(update))
+        // The parent snapshot already accounts for background child sessions on the v1 face.
+        foreach (var projection in session.Updates(update, emitBackground: owner is null))
             await SendUpdateAsync(id, projection.Update, projection.CapturePromptId);
         // Replay and completion promises must run after the v1 projections are queued on the wire.
         session.ObserveBoundary(update);

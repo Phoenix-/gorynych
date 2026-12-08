@@ -1753,7 +1753,8 @@ public sealed partial class Conductor : IAsyncDisposable
                         if (snapshot["backgroundHeld"] is JsonValue held && held.TryGetValue<bool>(out var pinned) && pinned) restoredFeed.PinBackground();
                         if (snapshot["backgroundKnownHeld"] is JsonValue knownHeld && knownHeld.TryGetValue<bool>(out var knownPinned) && knownPinned) restoredFeed.PinKnownBackground();
                         if ((string?)snapshot["foreground"] is { } foreground) NativeActivity(restoredFeed, foreground);
-                        if (snapshot.ContainsKey("background")) NativeBackground(restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
+                        if (snapshot.ContainsKey("background")) NativeBackground(restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
+                            replacesKnown: host.Name == "claude-acp");
                         if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(restoredFeed, snapshot["backgroundKnown"]);
                         if (snapshot["agentTurn"] is JsonValue value && value.TryGetValue<bool>(out var active))
                             AgentTurn(restoredFeed, new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = active ? "started" : "ended",
@@ -1873,7 +1874,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     NativeBackground(feed, activityMeta[GorynychProtocol.MetaBackgroundWork], activityMeta[GorynychProtocol.MetaBackgroundProcessExited] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
                         ReferenceEquals(host.RouteOf(sessionId)?.Rpc, source) ? source : null,
                         activityMeta[GorynychProtocol.MetaBackgroundCompleteStream] is JsonValue stream && stream.TryGetValue<string>(out var token) &&
-                            Guid.TryParseExact(token, "N", out _) ? token : null);
+                            Guid.TryParseExact(token, "N", out _) ? token : null, replacesKnown: host.Name == "claude-acp");
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { NativeActivity(feed, accompanyingForeground); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
@@ -1943,12 +1944,13 @@ public sealed partial class Conductor : IAsyncDisposable
         if (foreground == "idle" && feed.EndNativeActivity()) IdleFromNow(feed.SessionId);
     }
 
-    void NativeBackground(SessionFeed feed, JsonNode? value, bool processExited, JsonRpcConnection? source = null, string? stream = null)
+    void NativeBackground(SessionFeed feed, JsonNode? value, bool processExited, JsonRpcConnection? source = null,
+        string? stream = null, bool replacesKnown = false)
     {
         var valid = BackgroundWorkSnapshot.TryParse(value, out var snapshot);
         var released = valid && value is null && processExited
             ? feed.ReleaseBackground()
-            : feed.ReportBackground(valid ? snapshot : null, source, stream);
+            : feed.ReportBackground(valid ? snapshot : null, source, stream, replacesKnown);
         if (released) IdleFromNow(feed.SessionId);
     }
 

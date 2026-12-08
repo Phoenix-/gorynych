@@ -479,7 +479,7 @@ known turn- and session-scoped choices remain available.
 | F7 | ❔ | ❔ |
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
-| F10 | 🟡 v1 AIR lifecycle mapped to known background work, fake tested | 🟡 v1 AIR background terminals mapped to known background work, fake tested |
+| F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | 🟡 v1 AIR background terminals mapped to known background work, fake tested |
 | F11 | ❔ | ❔ |
 | F12 | ❔ | ❔ |
 
@@ -495,5 +495,8 @@ The complete list of observed AIR tasks goes into `backgroundKnown`. It keeps th
 and host alive during cleanup and rotation until the tasks end. An empty AIR list clears
 its own hold; other work remains unknown. The service consumes the vendor events before
 client delivery and retains the current list in host state, independently of journal replay.
-This protects work the v1 adapter emits as AIR events. It does not infer a comprehensive
-background inventory from tool calls, or subscribe to native subagent sessions.
+With `--upstream-acp-v2` and negotiated v2, Claude ACP reports the complete live
+`background` snapshot in the existing v1 session state. Terminal, tool call, and child
+session references come from the snapshot. Null or omission reports unknown while keeping
+any existing hold. A concrete empty snapshot releases it. Confirmed live with background
+Bash on Claude ACP 0.115.0.
