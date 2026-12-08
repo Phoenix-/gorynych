@@ -3379,14 +3379,14 @@ public sealed partial class Conductor : IAsyncDisposable
             var receipt = feed.Journal.ReservePromptReceipt(key, options.Time.GetUtcNow());
             if (receipt.Existing)
             {
-                if (!receipt.Handed) throw SessionFeed.UncertainKeyedPrompt();
+                if (!receipt.Accepted) throw SessionFeed.UncertainKeyedPrompt();
                 return receipt.MessageId;
             }
 
             var id = receipt.MessageId;
             var insertion = new SessionFeed.V2Insertion(
-                () => feed.Journal.UpdatePromptReceipt(key, id, options.Time.GetUtcNow(), handed: false),
-                () => feed.Journal.UpdatePromptReceipt(key, id, options.Time.GetUtcNow(), handed: true));
+                () => feed.Journal.UpdatePromptReceipt(key, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Pending),
+                state => feed.Journal.UpdatePromptReceipt(key, id, options.Time.GetUtcNow(), state));
             try { await InsertV2PromptAsync(client, request, id, insertion, token); }
             catch
             {
@@ -4010,8 +4010,14 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.ForwardGate.WaitAsync(CancellationToken.None);
             try
             {
-                if (handedSignal is not null || insertion?.Keyed == true) ct.ThrowIfCancellationRequested();
-                if (cancelled()) return Cancelled();
+                if (handedSignal is not null) ct.ThrowIfCancellationRequested();
+                if (cancelled() || insertion?.Keyed == true && ct.IsCancellationRequested)
+                {
+                    // The entire message is already in the conversation. Acknowledge it
+                    // and finish the turn without handing it to the adapter.
+                    insertion?.Complete(SessionJournal.PromptReceiptState.Cancelled);
+                    return Cancelled();
+                }
                 // Read the trusted stored assignment at admission, after the turn gates.
                 var assignment = store.Get(record.SessionId)?.SpawnAssignment;
                 var openAssignment = (string?)assignment?["status"] == "open" &&
@@ -4025,7 +4031,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 response = await rpc.StartRequestAsync(request.Method, forwarded, CancellationToken.None);
                 handed();
                 handedSignal?.TrySetResult();
-                insertion?.AfterHandoff();
+                insertion?.Complete(SessionJournal.PromptReceiptState.Handed);
             }
             finally
             {

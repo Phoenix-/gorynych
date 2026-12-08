@@ -29,9 +29,10 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task V2BridgeKeepsOnlyTheSameQuestionAnswerAcrossReconnect(bool separateField)
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task V2BridgeKeepsOnlyTheSameQuestionAnswerAcrossReconnect(bool separateField, bool changedOptions)
     {
         using var limit = new CancellationTokenSource(Wait);
         var ct = limit.Token;
@@ -61,7 +62,8 @@ public sealed class ResumableLinkTests
                 answered.TrySetResult();
                 await repeat.Task.WaitAsync(token);
                 if (separateField) question.Meta![GorynychProtocol.MetaQuestionId] = "form:field-two";
-                await Ask(separateField ? "skip" : "allow");
+                if (changedOptions) question.Options[0].Name = "Allow with changed parameters";
+                await Ask(separateField || changedOptions ? "skip" : "allow");
             },
         };
         await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
@@ -81,7 +83,7 @@ public sealed class ResumableLinkTests
         {
             lock (client.Updates) return client.Updates.Any(row => (string?)row["stopReason"] == "end_turn");
         }, "the approval was answered after reconnect");
-        lock (client.Approvals) Assert.HasCount(separateField ? 2 : 1, client.Approvals);
+        lock (client.Approvals) Assert.HasCount(separateField || changedOptions ? 2 : 1, client.Approvals);
     }
 
     [TestMethod]

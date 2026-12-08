@@ -339,7 +339,9 @@ public sealed class ClientV2FaceTests
     }
 
     [TestMethod]
-    public async Task KeyedAckWaitsForHandoffAfterTheWholeMessageIsJournaled()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task KeyedAckWaitsForHandoffOrKnownCancellationAfterJournaling(bool closeBeforeHandoff)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -356,6 +358,7 @@ public sealed class ClientV2FaceTests
         prompt["prompt"]!.AsArray().Add(new JsonObject { ["type"] = "text", ["text"] = "second" });
         await feed.ForwardGate.WaitAsync(ct);
         Task<JsonNode?> ack;
+        Task<JsonNode?>? close = null;
         try
         {
             ack = await client.Rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, prompt, ct);
@@ -363,6 +366,12 @@ public sealed class ClientV2FaceTests
                 "both blocks were journaled");
             Assert.IsFalse(ack.IsCompleted);
             Assert.IsEmpty(agent.Prompts);
+            if (closeBeforeHandoff)
+            {
+                var epoch = feed.PromptCancelEpoch;
+                close = await client.Rpc.StartRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = session }, ct);
+                await LinkHarness.Until(() => feed.PromptCancelEpoch != epoch, "close cancelled the pending work");
+            }
         }
         finally { feed.ForwardGate.Release(); }
         var result = await ack.WaitAsync(ct);
@@ -370,8 +379,19 @@ public sealed class ClientV2FaceTests
         Assert.IsNotNull(messageId);
         Assert.IsTrue(client.Rows.Where(row => (string?)row["sessionUpdate"] == "user_message_chunk")
             .All(row => (string?)row["messageId"] == messageId));
-        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["stopReason"] == "end_turn"), "the submitted turn ended");
-        Assert.HasCount(1, agent.Prompts);
+        var stopReason = closeBeforeHandoff ? "cancelled" : "end_turn";
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["stopReason"] == stopReason), "the inserted turn ended");
+        Assert.HasCount(closeBeforeHandoff ? 0 : 1, agent.Prompts);
+        if (close is not null)
+        {
+            await close.WaitAsync(ct);
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = session }, ct);
+            var retry = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, prompt.DeepClone(), ct);
+            Assert.AreEqual(messageId, (string?)retry?["messageId"]);
+            Assert.IsEmpty(agent.Prompts);
+            var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("two-blocks")));
+            Assert.AreEqual(SessionJournal.PromptReceiptState.Cancelled, feed.Journal.ReservePromptReceipt(digest, DateTimeOffset.UtcNow).State);
+        }
     }
 
     [TestMethod]
@@ -452,17 +472,26 @@ public sealed class ClientV2FaceTests
         var now = DateTimeOffset.UtcNow;
         var first = journal.ReservePromptReceipt("key", now);
         journal.AppendMany([UserChunk(first.MessageId, "original")]);
-        journal.UpdatePromptReceipt("key", first.MessageId, now, handed: true);
-        var later = now + SessionJournal.PromptReceiptRetention + TimeSpan.FromMinutes(1);
-        Assert.AreEqual(first.MessageId, journal.ReservePromptReceipt("key", later).MessageId, "a retained message still keeps its key");
+        var retention = SessionJournal.PromptReceiptRetention;
+        journal.UpdatePromptReceipt("key", first.MessageId, now, SessionJournal.PromptReceiptState.Handed);
+        var retainedHit = now + retention + TimeSpan.FromMinutes(1);
+        Assert.AreEqual(first.MessageId, journal.ReservePromptReceipt("key", retainedHit).MessageId, "a retained message still keeps its key");
         for (var i = 0; i < maxEntries * 4; i++) journal.AppendMany([UserChunk($"new-{i}", $"new {i}")]);
         Assert.IsFalse(journal.ReadAll().Any(row => (string?)row["messageId"] == first.MessageId), "the original message is trimmed");
 
         var reopened = new SessionJournal(path, maxEntries);
-        var recent = reopened.ReservePromptReceipt("key", now + TimeSpan.FromMinutes(5));
-        Assert.IsTrue(recent is { Handed: true, Existing: true });
+        var nearExpiry = retainedHit + retention - TimeSpan.FromSeconds(1);
+        var recent = reopened.ReservePromptReceipt("key", nearExpiry);
+        Assert.IsTrue(recent is { Accepted: true, Existing: true });
         Assert.AreEqual(first.MessageId, recent.MessageId);
-        var forgotten = reopened.ReservePromptReceipt("key", later);
+
+        reopened = new SessionJournal(path, maxEntries);
+        var retryTime = nearExpiry + TimeSpan.FromMinutes(1);
+        var retry = reopened.ReservePromptReceipt("key", retryTime);
+        Assert.IsTrue(retry is { Accepted: true, Existing: true });
+        Assert.AreEqual(first.MessageId, retry.MessageId, "an ack lost near expiry can still be retried after reconnect");
+
+        var forgotten = reopened.ReservePromptReceipt("key", retryTime + retention + TimeSpan.FromMinutes(1));
         Assert.IsFalse(forgotten.Existing);
         Assert.AreNotEqual(first.MessageId, forgotten.MessageId);
     }

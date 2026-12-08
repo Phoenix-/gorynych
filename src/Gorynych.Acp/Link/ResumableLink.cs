@@ -638,7 +638,9 @@ public sealed class ResumableLink
         long clientFacing = 0;
         lock (state)
         {
-            if (key is not null) asked = downstream.Values.FirstOrDefault(q => q.Key == key && q.Connection.IsLost);
+            if (key is not null)
+                asked = downstream.Values.FirstOrDefault(q => q.Key == key && q.Connection.IsLost &&
+                    (!acceptedV2 || JsonNode.DeepEquals(q.Parameters, @params)));
             if (asked is not null)
             {
                 asked.Connection = connection;
@@ -649,7 +651,8 @@ public sealed class ResumableLink
                 clientFacing = ++nextDownstream;
                 downstream[clientFacing] = new Downstream
                 {
-                    ClientFacingId = clientFacing, Key = key, SessionId = Text(@params?["sessionId"]), Connection = connection, ServiceId = id.DeepClone(),
+                    ClientFacingId = clientFacing, Key = key, SessionId = Text(@params?["sessionId"]),
+                    Parameters = acceptedV2 ? @params?.DeepClone() : null, Connection = connection, ServiceId = id.DeepClone(),
                 };
             }
         }
@@ -1346,6 +1349,7 @@ public sealed class ResumableLink
         public required long ClientFacingId { get; init; }
         public string? Key { get; init; }
         public string? SessionId { get; init; }
+        public JsonNode? Parameters { get; init; }
 
         /// <summary>The connection that asks it now: the one that asked it, or the next one that asked it again.</summary>
         public required Connection Connection { get; set; }

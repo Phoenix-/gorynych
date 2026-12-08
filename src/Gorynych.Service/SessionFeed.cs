@@ -1336,7 +1336,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         finally { pendingKeyedPrompts.TryRemove(key, out _); }
     }
 
-    internal sealed class V2Insertion(Action? checkReservation = null, Action? commitReceipt = null)
+    internal sealed class V2Insertion(Action? checkReservation = null,
+        Action<SessionJournal.PromptReceiptState>? commitReceipt = null)
     {
         public TaskCompletionSource Acknowledged { get; } = NewSignal();
         public bool JournalAttempted { get; private set; }
@@ -1355,12 +1356,12 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (!Keyed) Acknowledged.TrySetResult();
         }
 
-        public void AfterHandoff()
+        public void Complete(SessionJournal.PromptReceiptState state)
         {
             if (commitReceipt is null) return;
             try
             {
-                commitReceipt();
+                commitReceipt(state);
                 Acknowledged.TrySetResult();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)

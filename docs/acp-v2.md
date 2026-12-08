@@ -265,14 +265,18 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      On pipe reconnect the bridge synchronizes retained history with standard v2
      resume, then retries unacknowledged keyed prompts within two minutes of their
      first send. It reports uncertainty for a close with a lost response and for
-     prompt requests it cannot safely retry. Fallback form fields carry distinct
-     approval IDs so a reconnected client only reuses an answer to the same field.
+     prompt requests it cannot safely retry. The bridge reuses a v2 answer only
+     when the request parameters match. Fallback form fields carry distinct
+     approval IDs.
      The service stores a bounded receipt next to the journal. It writes the
-     pending receipt before journaling the message, then confirms handoff after the
-     full journal append and adapter request write. An outstanding pending receipt
-     reports uncertainty on retry. Receipts outlive trim for at least 24 hours and
-     are kept longer while their messages are retained. The receipt contains a key
-     digest and a fresh message ID. The raw key is private.
+     pending receipt before journaling the message and confirms it after the full
+     journal append and adapter request write. If cancellation wins after append
+     but before dispatch, it confirms insertion with the same message ID and ends
+     the turn as cancelled without dispatching it. An outstanding pending
+     receipt reports uncertainty on retry. Receipts outlive trim for at least
+     24 hours after the latest lookup and are kept longer while their messages are
+     retained. A receipt contains a key digest and a fresh message ID. The raw key
+     is private.
      Use `gorynych-test` with `--acp-v2`, `--idempotency-key` and `--insert-only` to check a
      retry after the service restarts.
    - **4c.** Complete config-option actions, foreground permission and background
