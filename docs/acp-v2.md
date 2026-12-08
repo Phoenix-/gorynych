@@ -182,10 +182,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      original v1 request. Fake upstream tests exercise both outcomes and a native v2 reply.
      A stdio initialize check against claude-agent-acp 0.115.0 selected v1 and v2 on
      separate connections.
-     **3a.2 adds `--upstream-acp-v2` for `claude-acp`.** The default is off. The flag is
-     part of the Claude upstream host generation. A host keeps its negotiated version
-     when a conductor reconnects, and idle sessions move through the usual generation
-     handoff. The compatibility link maps native message IDs, tool and plan updates,
+     **3a.2 adds opt-in upstream ACP v2 for `claude-acp`.** Select it with
+     `--upstream-acp-v2 claude-acp`. The selection is part of the Claude upstream host
+     generation. A host keeps its negotiated version when a conductor reconnects, and idle
+     sessions move through the usual generation handoff. The compatibility link maps native
+     message IDs, tool and plan updates,
      permissions, config options, and history into the existing model and v1 face.
      Permissions from declared native subagents go to the owning v1 session. Git patches
      without full before-and-after files appear as patch text, and terminal frames are
@@ -218,9 +219,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      and hold from host activity. The observations are transient and the journal writer
      stays v1. A live background Bash terminal appeared after foreground completion and
      cleared when it exited.
-   - 3d (implemented): `--upstream-acp-v2` also selects the Codex upstream host
-     generation. Codex uses the shared v2 handshake and v1 projection, including the
-     prompt's acknowledgement and bound idle, Git patches, terminals, and read-only
+   - 3d (implemented): `--upstream-acp-v2 codex-acp` selects Codex alone.
+     `--upstream-acp-v2 claude-acp,codex-acp` and bare `--upstream-acp-v2` select both.
+     Omit the option for v1 on both. Each upstream host generation includes only that
+     adapter's own selection. Codex uses the shared v2 handshake and v1 projection,
+     including the prompt's acknowledgement and bound idle, Git patches, terminals, and read-only
      transcripts of declared child sessions. Child permission requests reach the owning session. On
      reopen, `replay_complete` precedes the current state, which may report unknown
      foreground along with a confirmed background list. Negotiated v2 takes background

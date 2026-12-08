@@ -66,7 +66,8 @@ internal sealed class CommandLine
           --default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp
           --omp-executable <path>
           --claude-acp-executable <path>  --codex-acp-executable <path>
-          --upstream-acp-v2                     negotiate preview ACP v2 with upstream agents (default off)
+          --upstream-acp-v2 [<adapters>]        offer preview ACP v2 to claude-acp, codex-acp, or a comma-separated list
+                                                bare selects both and omitted selects neither
           --claude-model <model>
           --unload-after <minutes>              how long an idle session with no client stays loaded (default 10)
           --claude-transport headless|tui
@@ -98,7 +99,8 @@ internal sealed class CommandLine
 
     /// <summary>The adapters a host runs, as the service names them.</summary>
     public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp", "claude-acp", "codex-acp"];
-    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--upstream-acp-v2"];
+    const string UpstreamAcpV2Option = "--upstream-acp-v2";
+    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", UpstreamAcpV2Option];
 
     readonly List<(string Name, string? Value)> options = [];
 
@@ -122,6 +124,37 @@ internal sealed class CommandLine
     public string? Value(string name) => options.FirstOrDefault(o => o.Name == name).Value;
 
     public bool Flag(string name) => options.Any(o => o.Name == name);
+
+    public bool UpstreamAcpV2For(string adapter) =>
+        IsUpstreamAdapter(adapter) && options.Any(o => o.Name == UpstreamAcpV2Option &&
+            (o.Value is null || o.Value.Split(',', StringSplitOptions.TrimEntries).Contains(adapter)));
+
+    static bool IsUpstreamAdapter(string name) => name is "claude-acp" or "codex-acp";
+
+    /// <summary>The adapter's own launch options, also used in its host generation.</summary>
+    public List<string> AdapterArguments(string adapter)
+    {
+        var args = new List<string>();
+        var upstreamV2 = UpstreamAcpV2For(adapter);
+        (string[] Values, string[] Flags) mine = adapter switch
+        {
+            "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel", "--peer-turn-replies"]),
+            "codex" => ([], ["--peer-turn-replies"]),
+            "dsh" => ([], ["--no-peers"]),
+            "omp" => (["--omp-executable"], ["--no-peers"]),
+            "claude-acp" or "codex-acp" => ([$"--{adapter}-executable"], []),
+            _ => ([], []),
+        };
+        if ((adapter is "claude" or "codex" || adapter == "claude-acp" && upstreamV2) &&
+            !Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
+        foreach (var name in mine.Values)
+            if (Value(name) is { } value) args.AddRange([name, value]);
+        foreach (var flag in mine.Flags)
+            if (Flag(flag) && !args.Contains(flag) && !(flag == "--peer-turn-replies" && Flag("--no-peer-turn-replies"))) args.Add(flag);
+        // A host has one adapter. Keep the same arguments for its generation whichever form selected it.
+        if (upstreamV2) args.Add(UpstreamAcpV2Option);
+        return args;
+    }
 
     /// <summary>
     /// The service options worth remembering for <c>start --all</c>: those that change behaviour,
@@ -199,7 +232,7 @@ internal sealed class CommandLine
                 known = (["--pipe", "--timeout"], ["--no-wait", "--force"]);
                 break;
             case "host":
-                known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", "--upstream-acp-v2"]);
+                known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", UpstreamAcpV2Option]);
                 break;
             case "peers":
                 known = (["--pipe", "--token", "--channel-url", "--reply-url"], ["--peer-turn-replies"]);
@@ -262,6 +295,12 @@ internal sealed class CommandLine
             }
             else if (!known.Flags.Contains(name))
                 throw new UsageException(command is null ? $"unknown option '{name}'" : $"{command}{(action is null ? "" : " " + action)} does not take '{name}'");
+            else if (name == UpstreamAcpV2Option && i + 1 < args.Length &&
+                !args[i + 1].StartsWith('-') && !IsHelp(args[i + 1]))
+            {
+                value = args[++i];
+                Check(name, value);
+            }
             if (name != "--env" && line.Flag(name)) throw new UsageException($"{name} is given twice");
             line.options.Add((name, value));
         }
@@ -310,6 +349,7 @@ internal sealed class CommandLine
             "--hosts" => value is "on" or "off",
             "--ahp" => value is "on" or "off" || (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port is > 0 and < 65536),
             "--adapter" => AdapterNames.Contains(value),
+            UpstreamAcpV2Option => value.Split(',', StringSplitOptions.TrimEntries).All(IsUpstreamAdapter),
             _ => true,
         };
         if (ok) return;
@@ -320,6 +360,7 @@ internal sealed class CommandLine
             "--hosts" => $"--hosts takes on or off, not '{value}'",
             "--ahp" => $"--ahp takes off, on or a port, not '{value}'",
             "--adapter" => $"--adapter takes {string.Join(", ", AdapterNames)}, not '{value}'",
+            UpstreamAcpV2Option => $"{name} takes a comma-separated list of claude-acp and codex-acp, not '{value}'",
             _ => $"{name} takes a number of minutes, 0 or more, not '{value}'",
         });
     }
