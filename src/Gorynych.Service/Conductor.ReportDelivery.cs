@@ -242,6 +242,7 @@ public sealed partial class Conductor
                     if (Draining || feed.Retired) return true;
                     if (parent is null) { reports.PendingDeliveryReason(info.ReportId, "Intended parent is unavailable"); return true; }
                     if (parent.Deleted) { reports.SetDisposition(info.ReportId, "failed", "Intended parent was deleted"); return true; }
+                    if (parent.Hold is not null) { reports.PendingDeliveryReason(info.ReportId, "Parent is held"); return true; }
                     if (parent.Archived) { reports.PendingDeliveryReason(info.ReportId, "Intended parent is archived; restore it to continue"); return true; }
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(info.ReportId, "Parent adapter is stopped or under maintenance"); return true; }
                     if (feed.ReadOnly is { } readOnly) { reports.PendingDeliveryReason(info.ReportId, DeliveryReason("Parent is read-only: " + readOnly.Reason)); return true; }
@@ -401,6 +402,7 @@ public sealed partial class Conductor
         var parent = store.Get(parentId);
         if (parent is null) { reports.PendingDeliveryReason(id, "Intended parent is unavailable"); return; }
         if (parent.Deleted) { reports.SetDisposition(id, "failed", "Intended parent was deleted"); return; }
+        if (parent.Hold is not null) { reports.PendingDeliveryReason(id, "Parent is held"); return; }
         if (parent.Archived) { reports.PendingDeliveryReason(id, "Intended parent is archived; restore it to continue"); return; }
         if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(id, "Parent adapter is stopped or under maintenance"); return; }
         if (feeds.TryGetValue(parentId, out var currentFeed) && currentFeed.ReadOnly is { } state)
@@ -447,6 +449,7 @@ public sealed partial class Conductor
                     parent = store.Get(parentId);
                     if (parent is null) { reports.PendingDeliveryReason(id, "Intended parent is unavailable"); return; }
                     if (parent.Deleted) { reports.SetDisposition(id, "failed", "Intended parent was deleted"); return; }
+                    if (parent.Hold is not null) { reports.PendingDeliveryReason(id, "Parent is held"); return; }
                     if (parent.Archived) { reports.PendingDeliveryReason(id, "Intended parent is archived; restore it to continue"); return; }
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(id, "Parent adapter is stopped or under maintenance"); return; }
                     var route = HostOf(parent).RouteOf(parentId);
@@ -470,6 +473,7 @@ public sealed partial class Conductor
                         // ForwardGate may have been contended after the earlier checks.
                         // Release only the proven-unstarted claim when a boundary changed.
                         var blocked = Draining || feed.Retired ? "Service is draining or parent is unavailable" :
+                            store.Get(parentId)?.Hold is not null ? "Parent is held" :
                             feed.ReadOnly is { } finalReadOnly ? DeliveryReason("Parent is read-only: " + finalReadOnly.Reason) :
                             IsStopping(parent.Agent) ? "Parent adapter is stopped or under maintenance" : null;
                         if (blocked is not null) { reports.ReleaseUnstartedDelivery(id, claim.AttemptId, blocked); return; }

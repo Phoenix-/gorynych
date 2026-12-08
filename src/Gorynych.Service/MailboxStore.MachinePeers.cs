@@ -10,39 +10,47 @@ internal sealed partial class MailboxStore
     internal int MachineReceiptCapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); lock (gate) machineReceiptCapacity = value; } }
     static string MachineHash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     static string ReceiptKey(string peer, string key) => MachineHash(peer.ToUpperInvariant() + "\0" + key);
-    static string MachineFingerprint(string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null)
+    internal bool IsMachineReplyRoute(string peer, string? originalId, string recipient, string source)
+    {
+        lock (gate) return originalId is not null && machineOutbounds[originalId] is JsonObject route &&
+            string.Equals((string?)route["machine"], peer, StringComparison.OrdinalIgnoreCase) &&
+            (string?)route["sender"] == recipient && (string?)route["target"] == source;
+    }
+    static string MachineFingerprint(string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null, bool holdNotice = false)
     {
         var parts = new JsonArray(recipient, text, (string?)origin["sessionId"], (string?)origin["agent"],
             (string?)origin["title"], (string?)origin["machine"]);
         if (inReplyTo is not null || automatic || proposedId is not null)
         { parts.Add((JsonNode?)JsonValue.Create(inReplyTo)); parts.Add((JsonNode?)JsonValue.Create(automatic)); parts.Add((JsonNode?)JsonValue.Create(proposedId)); }
         if ((bool?)origin["fullAccess"] == true) parts.Add((JsonNode?)JsonValue.Create(true));
+        if (holdNotice) parts.Add((JsonNode?)JsonValue.Create("holdNotice"));
         return MachineHash(parts.ToJsonString());
     }
 
-    internal string? FindMachineReceipt(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null)
+    internal string? FindMachineReceipt(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null, bool holdNotice = false)
     {
-        lock (gate) return FindMachineReceiptLocked(peer, key, recipient, text, origin, inReplyTo, automatic, proposedId);
+        lock (gate) return FindMachineReceiptLocked(peer, key, recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice);
     }
 
-    string? FindMachineReceiptLocked(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null)
+    string? FindMachineReceiptLocked(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null, bool holdNotice = false)
     {
         if (publicationUncertain && !ReconcileCompletionPublicationLocked()) throw new InvalidOperationException("Mailbox publication is uncertain");
         if (machineReceipts[ReceiptKey(peer, key)] is not JsonObject receipt) return null;
-        if (DateTimeOffset.TryParse((string?)receipt["acceptedAt"], out var accepted) && clock.GetUtcNow() - accepted >= TimeSpan.FromHours(24)) return null;
-        if ((string?)receipt["fingerprint"] != MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId) &&
+        if ((bool?)receipt["holdNotice"] != true && DateTimeOffset.TryParse((string?)receipt["acceptedAt"], out var accepted) && clock.GetUtcNow() - accepted >= TimeSpan.FromHours(24)) return null;
+        if ((string?)receipt["fingerprint"] != MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice) &&
             !(inReplyTo is null && !automatic && proposedId == key && (string?)receipt["fingerprint"] == MachineFingerprint(recipient, text, origin)))
             throw new InvalidOperationException("Idempotency key is already used for another message");
         return (string?)receipt["messageId"] ?? throw new InvalidDataException("Invalid machine receipt");
     }
 
-    internal string AcceptMachine(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null)
+    internal string AcceptMachine(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null, bool holdNotice = false)
     {
         if (key.Length is 0 or > 256 || recipient.Length is 0 or > 512 || string.IsNullOrWhiteSpace(text) || text.Length > MaxTextLength)
             throw new ArgumentException("Invalid message, target or idempotency key");
         lock (gate)
         {
-            if (FindMachineReceiptLocked(peer, key, recipient, text, origin, inReplyTo, automatic, proposedId) is { } retry) return retry;
+            if (FindMachineReceiptLocked(peer, key, recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice) is { } retry) return retry;
+            if (holdNotice && inReplyTo is null) throw new InvalidOperationException("Hold notice requires an original message");
             if (inReplyTo is not null && (machineOutbounds[inReplyTo] is not JsonObject route ||
                 !string.Equals((string?)route["machine"], peer, StringComparison.OrdinalIgnoreCase) ||
                 (string?)route["sender"] != recipient || (string?)route["target"] != (string?)origin["sessionId"]))
@@ -50,7 +58,7 @@ internal sealed partial class MailboxStore
             var now = clock.GetUtcNow();
             var receipts = machineReceipts.DeepClone().AsObject();
             foreach (var pair in receipts.ToArray())
-                if (pair.Value is JsonObject row && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at) && now - at >= TimeSpan.FromHours(24))
+                if (pair.Value is JsonObject row && (bool?)row["holdNotice"] != true && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at) && now - at >= TimeSpan.FromHours(24))
                     receipts.Remove(pair.Key);
             if (receipts.Count(p => string.Equals((string?)p.Value?["machine"], peer, StringComparison.OrdinalIgnoreCase)) >= machineReceiptCapacity)
                 throw new InvalidOperationException("Machine peer deduplication store is full");
@@ -66,12 +74,12 @@ internal sealed partial class MailboxStore
             if (messageId.Length > 256 || entries.OfType<JsonObject>().Any(e => (string?)e["id"] == messageId) ||
                 receipts.Any(p => (string?)p.Value?["messageId"] == messageId))
                 throw new InvalidOperationException("Message ID is already used for another message");
-            var sender = "machine:" + MachineHash(peer.ToUpperInvariant() + "\0" + (string?)origin["sessionId"]);
+            var sender = holdNotice ? "service" : "machine:" + MachineHash(peer.ToUpperInvariant() + "\0" + (string?)origin["sessionId"]);
             replacement.Add((JsonNode)new JsonObject { ["id"] = messageId, ["sequence"] = next + 1, ["sender"] = sender,
                 ["recipient"] = recipient, ["text"] = text, ["replyTo"] = inReplyTo, ["peerAutoReply"] = automatic, ["delivered"] = false,
-                ["approvedFullAccess"] = false, ["machineOrigin"] = origin.DeepClone(), ["delivery"] = "queue" });
-            receipts[ReceiptKey(peer, key)] = new JsonObject { ["machine"] = peer, ["fingerprint"] = MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId),
-                ["messageId"] = messageId, ["acceptedAt"] = now.ToString("O") };
+                ["approvedFullAccess"] = false, ["machineOrigin"] = holdNotice ? null : origin.DeepClone(), ["delivery"] = "queue" });
+            receipts[ReceiptKey(peer, key)] = new JsonObject { ["machine"] = peer, ["fingerprint"] = MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice),
+                ["messageId"] = messageId, ["acceptedAt"] = now.ToString("O"), ["holdNotice"] = holdNotice ? true : null };
             Save(replacement, next + 1, trimmed, completionClaimId: "machine-accept:" + messageId, newMachineReceipts: receipts);
             return messageId;
         }

@@ -13,6 +13,71 @@ public sealed partial class ClientV2FaceTests
     const string Session = "v2-face-session";
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task StopReachesAgentEvenWhenHoldWriteFails()
+    {
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseWrite = new ManualResetEventSlim();
+        var agent = new ScriptedAdapter("codex", (host, req, _) =>
+        {
+            if (req.Method == AcpMethods.Agent.Initialize)
+            {
+                host.Rpc.NotificationHandler = (method, _) => { if (method == AcpMethods.Agent.SessionCancel) cancelled.TrySetResult(); return Task.CompletedTask; };
+                return Task.FromResult<JsonNode?>(ScriptedAgent.Init());
+            }
+            return Task.FromResult<JsonNode?>(new JsonObject { ["sessionId"] = Session });
+        });
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service" }, [agent]);
+        await using var client = await TestClient.ConnectAsync(service);
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "codex" } });
+        var writer = service.Store.WriteFile;
+        service.Store.WriteFile = (_, _, _) => { writeEntered.TrySetResult(); releaseWrite.Wait(TimeSpan.FromSeconds(15)); throw new IOException("injected hold write fault"); };
+        try
+        {
+            var stop = Task.Run(() => service.CompletionUserCancelAsync(Session, new JsonObject { ["sessionId"] = Session }));
+            await writeEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.AreEqual("user", service.Store.Get(Session)?.Hold?.Owner);
+            releaseWrite.Set();
+            await stop.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        finally { releaseWrite.Set(); service.Store.WriteFile = writer; }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ClosingIdleV2SessionDoesNotHoldLaterPeerMail()
+    {
+        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agent = new ScriptedAdapter("codex", (host, req, _) =>
+        {
+            JsonNode? result = req.Method switch
+            {
+                AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+                AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = Session },
+                AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionClose => new JsonObject(),
+                AcpMethods.Agent.SessionPrompt => new JsonObject { ["stopReason"] = "end_turn" },
+                _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+            };
+            if (req.Method == AcpMethods.Agent.SessionPrompt && ((string?)req.Params?["prompt"]?[0]?["text"])?.Contains("peer mail") == true)
+                delivered.TrySetResult();
+            return Task.FromResult(result);
+        });
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() });
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("initial"));
+        await LinkHarness.Until(() => !service.Feed(Session).TurnRunning, "initial turn ended");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = Session });
+        Assert.IsNull(service.Store.Get(Session)?.Hold);
+        var result = await service.AcceptMailboxAsync("outside:test", Session, "peer mail", "after-close", false, CancellationToken.None);
+        Assert.AreEqual("accepted", (string?)result?["status"]);
+        await delivered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    [TestMethod]
     [DataRow(false, 2, 1)]
     [DataRow(true, 1, 1)]
     [DataRow(true, 2, 2)]

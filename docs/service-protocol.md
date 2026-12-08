@@ -329,7 +329,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `_gorynych/archive` | method, `{sessionId, archived}` → `{}` | sets the session's archive flag (see [Archive](#archive)); from the peers server, with its token, the result also has `text`, what the agent is told |
 | `_gorynych/reply` | method, `{messageId, text}` → `{delivered}` | the asked session answers a request it got as a turn; accepted only from that session's token |
 | `_gorynych/spawn` | method, `{agent, prompt, cwd?, title?, mode?, config_options?, report?, initiation?}` → `{sessionId, assignmentId, config?, note?}` | starts a child of the calling session after asking the person where required (see [Child sessions](#child-sessions)); `config` holds the model-related values the child's agent confirmed; accepted only with a session's peer token |
-| `_gorynych/delegate_task` | method, `{sessionId,text,_meta}` → `{messageId,assignmentId,status:"accepted"}` | verifies the caller is the recipient's stored immediate parent before durable mailbox admission; uses trusted peer token and message request ID; queues authorized work under existing delivery/mode checks ([messaging.md](messaging.md)) |
+| `_gorynych/delegate_task` | method, `{sessionId,text,_meta}` → `{messageId,assignmentId,status}` | verifies the caller is the recipient's stored immediate parent before durable mailbox admission; status is `accepted` or `held` with `heldBy: "user"`; uses trusted peer token and message request ID; queues authorized work under existing delivery/mode checks ([messaging.md](messaging.md)) |
 | `_gorynych/set_title` | method, service → adapter, `{sessionId, title}` → `{}` | writes a session's native title; only for an adapter that advertises `gorynych/setTitle` (Codex and Claude headless), for a `spawn_session` name or a rename. It also cancels an in-flight generated title, so the person's name wins |
 | `_gorynych/note` | method, service → adapter, `{sessionId, text, sender, fromSessionId?, _meta}` → `{}` | tells a session's agent something that needs no answer (a child's report), with `gorynych/sender` and `gorynych/fromSessionId` in `_meta` for the user message the agent reports for it; the Claude adapter writes it into a running Claude (headless) or pushes it through the channel (TUI), an agent that answers method not found, or `-32600` because it is not running, gets it as a turn |
 | `_gorynych/mcp_message` | method, outside server → service, `{serverId, requestId, method, params}` → `{result}` or `{error}`; as a notification from the service, a notification of that request | an MCP request of `gorynych-outside`, in the shape of `mcp/message` from ACP's MCP-over-ACP RFD (see [`_gorynych/mcp_message`](#agents-outside-gorynych)) |
@@ -492,7 +492,7 @@ addresses remote sessions. Outside mailboxes do not send across machines.
 
 * `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine, fullAccess?},
   inReplyTo?, _meta: {"gorynych/idempotencyKey": <key>, "gorynych/originMessageId"?: <id>,
-  "gorynych/turnResult"?: true}} → {messageId}` accepts a message
+  "gorynych/turnResult"?: true}} → {messageId,status,heldBy?}` accepts a message
   into the target's durable local delivery queue or journal before responding, not when the
   agent answers or processes it. `from.machine` must equal the authenticated link identity;
   `inReplyTo` is the original message ID for a reply or turn result. Peer-supplied
@@ -505,6 +505,17 @@ addresses remote sessions. Outside mailboxes do not send across machines.
   result uses `inReplyTo`; the receiver checks it against the original outbound route and sends
   it through its local mailbox, with the remote origin in the header. A turn result sets
   `gorynych/turnResult` to prevent an automatic-answer loop. Cross-machine child creation is not supported.
+
+A held recipient returns `status: "held", heldBy: "user"` after durable acceptance; the sender
+must not resend. `_gorynych/peer/hold_notice` uses the same payload for a queued service notice correlated with a prior
+outbound message: the receiver validates the original route and the fixed notice text before
+admitting it as a service message. The sending service retains the notice until accepted. An older
+peer that does not implement the method refuses it without treating the notice as agent mail.
+Hold-notice deduplication receipts are retained within the existing per-peer capacity, even after
+24 hours, because the durable outbox may retry after a long disconnection. If that capacity is
+exhausted, the receiver refuses new admissions rather than evicting their identities.
+If the sender's original return-route record has expired before the first notice arrives, the
+receiver cannot validate its correlation and the notice remains pending for operator attention.
 
 For a direct send, explicit reply or automatic result, the sender chooses a GUID as both idempotency key and
 `gorynych/originMessageId`, and persists the return-route identity before sending, without the

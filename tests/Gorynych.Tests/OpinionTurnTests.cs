@@ -83,6 +83,27 @@ public sealed partial class OpinionTurnTests
         });
 
     [TestMethod]
+    public async Task HeldSessionDefersSynchronousOpinionUntilPrompt()
+    {
+        var asker = new TurnAgent { Name = "claude", SessionId = "asking" };
+        var kimi = new TurnAgent { Name = "kimi", SessionId = "kimi-1" };
+        await using var conductor = Conductor(asker.Adapter(), kimi.Adapter());
+        await using var client = await TestClient.ConnectAsync(conductor);
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("kimi"));
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("claude"));
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = kimi.SessionId });
+        await LinkHarness.Until(() => conductor.Store.Get(kimi.SessionId)?.Hold is not null, "opinion target held").WaitAsync(Wait);
+        var opinion = Ask(client, asker.Token!, kimi.SessionId, "question");
+        await Task.Delay(200);
+        Assert.IsFalse(opinion.IsCompleted);
+        Assert.AreEqual(0, kimi.Prompts.Count);
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = kimi.SessionId, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await opinion.WaitAsync(Wait);
+        Assert.AreEqual(2, kimi.Prompts.Count);
+    }
+
+    [TestMethod]
     public async Task Request_IsAMarkedTurn_AndTheReplyToolAnswersIt()
     {
         var asker = new TurnAgent { Name = "claude", SessionId = "asking" };

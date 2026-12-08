@@ -511,6 +511,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <summary>Orders a prompt and a later <c>session/cancel</c> on their way to the agent.</summary>
     public SemaphoreSlim ForwardGate { get; } = new(1, 1);
 
+    // Access only under ForwardGate. This tracks the client prompt that owns TurnGate,
+    // rather than the longer-lived journal/end-mark record in HandedPromptIds().
+    internal long? ForwardedClientTurn { get; set; }
+
     // A reminder's mode must remain stable until the native turn answers; ACP write
     // completion alone does not prove the adapter has started processing the prompt.
     public SemaphoreSlim ReminderModeGate { get; } = new(1, 1);

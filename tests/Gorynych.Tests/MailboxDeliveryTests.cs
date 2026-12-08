@@ -19,6 +19,7 @@ public sealed class MailboxDeliveryTests
         public readonly ConcurrentQueue<string> Prompts = new();
         public readonly ConcurrentQueue<string> Steers = new();
         public bool SupportsSteer;
+        public bool Cancelled;
         public Func<JsonRpcRequest, Task<JsonNode?>> Steer = _ => Task.FromResult<JsonNode?>(AcpSteering.Result(AcpSteering.Injected));
         public Func<ScriptedAgent, PromptRequest, string, Task> Prompt = (_, _, _) => Task.CompletedTask;
         public ScriptedAdapter Adapter() => new(name, async (agent, request, ct) =>
@@ -38,7 +39,7 @@ public sealed class MailboxDeliveryTests
                     var text = ((TextContent)p.Prompt[0]).Text;
                     Prompts.Enqueue(text);
                     await Prompt(agent, p, text);
-                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                    return AcpJson.ToNode(new PromptResponse { StopReason = Cancelled ? StopReason.Cancelled : StopReason.EndTurn });
                 case GorynychProtocol.MethodSteering:
                     Steers.Enqueue((string)request.Params!["prompt"]![0]!["text"]!);
                     return await Steer(request);
@@ -65,6 +66,454 @@ public sealed class MailboxDeliveryTests
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = sender.Token,
                 [GorynychProtocol.MetaMessageRequestId] = id ?? Guid.NewGuid().ToString("N") },
         });
+
+    [TestMethod]
+    public void HoldNoticeDeduplicationSurvivesMailboxRestart()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("one", "sender", "target", "one"); mailbox.Accept("two", "sender", "target", "two");
+        var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
+        CollectionAssert.AreEqual(new[] { "sender" }, mailbox.EnqueueHoldNotices("target", hold));
+        Assert.AreEqual(0, mailbox.EnqueueHoldNotices("target", hold).Length);
+        var reopened = new MailboxStore(path);
+        Assert.AreEqual(0, reopened.EnqueueHoldNotices("target", hold).Length);
+        Assert.AreEqual(1, reopened.Read("sender", 0, 100, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
+    public void HoldNoticePostWriteFaultDoesNotDuplicate()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var mailbox = new MailboxStore(path);
+        mailbox.Accept("one", "sender", "target", "one");
+        var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
+        var targets = mailbox.HoldNoticeTargets("target", hold.Sequence); var fail = true;
+        mailbox.WriteFile = (file, json) => { AtomicFile.WriteAllText(file, json); if (fail) { fail = false; throw new IOException("after publish"); } };
+        Assert.ThrowsExactly<IOException>(() => mailbox.EnqueueHoldNotices("target", hold, targets));
+        Assert.AreEqual(0, mailbox.EnqueueHoldNotices("target", hold, targets).Length);
+        Assert.AreEqual(1, mailbox.Read("sender", 0, 100, pendingOnly: true).Count);
+    }
+
+    [TestMethod]
+    public void HoldNoticeDistinguishesClaimedAndHandedSteer()
+    {
+        var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        mailbox.Accept("one", "sender", "target", "one", delivery: "steer");
+        var batch = mailbox.SteerCandidates("target"); Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
+        Assert.AreEqual(1, mailbox.HoldNoticeTargets("target", mailbox.LastSequence).Count);
+        mailbox.MarkSteerHandoff("target", "one");
+        Assert.AreEqual(0, mailbox.HoldNoticeTargets("target", mailbox.LastSequence).Count);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HoldNoticeWaitsForMailboxSpaceAfterHoldIsLifted()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        service.ReplyMailbox.Accept("pending", sender.Id, target.Id, "waiting");
+        service.ReplyMailbox.CapacityForTests = 1;
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+        await LinkHarness.Until(() => service.Store.Get(target.Id)?.HoldNoticeBacklog is { Count: 1 }, "notice obligation persisted").WaitAsync(Wait);
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("waiting")), "pending mail delivered").WaitAsync(Wait);
+        await LinkHarness.Until(() => sender.Prompts.Any(p => p.Contains("user stopped")), "notice delivered after space freed").WaitAsync(Wait);
+        Assert.IsNull(service.Store.Get(target.Id)!.HoldNoticeBacklog);
+        Assert.AreEqual(1, sender.Prompts.Count(p => p.Contains("user stopped")));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedNoticeSurvivesHoldLiftAndServiceRestart()
+    {
+        var directory = TestDirs.New(); var sender = new Peer("alpha"); var target = new Peer("beta");
+        var service = Create(directory, sender, target); var client = await TestClient.ConnectAsync(service);
+        try
+        {
+            await New(client, sender, target);
+            service.Store.Update(sender.Id, "alpha", r => r.Draft = false);
+            service.ReplyMailbox.Accept("pending-restart-notice", sender.Id, target.Id, "waiting");
+            service.ReplyMailbox.WriteFile = (path, json) =>
+            {
+                if (json.Contains("holdNoticeLedger", StringComparison.Ordinal)) throw new IOException("injected notice write failure");
+                AtomicFile.WriteAllText(path, json);
+            };
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+            await LinkHarness.Until(() => service.Store.Get(target.Id)?.HoldNoticeBacklog is { Count: 1 }, "notice obligation persisted").WaitAsync(Wait);
+            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("waiting")), "pending mail delivered").WaitAsync(Wait);
+            Assert.IsNull(service.Store.Get(target.Id)!.Hold);
+            Assert.IsNotNull(service.Store.Get(target.Id)!.HoldNoticeBacklog);
+            await client.DisposeAsync(); await service.DisposeAsync();
+            service = Create(directory, sender, target); client = await TestClient.ConnectAsync(service);
+            await LinkHarness.Until(() => sender.Prompts.Any(p => p.Contains("user stopped")), "notice recovered after restart").WaitAsync(Wait);
+            await LinkHarness.Until(() => service.Store.Get(target.Id)?.HoldNoticeBacklog is null, "notice obligation settled").WaitAsync(Wait);
+            Assert.AreEqual(1, sender.Prompts.Count(p => p.Contains("user stopped")));
+        }
+        finally { await client.DisposeAsync(); await service.DisposeAsync(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedStopWriteQueuesNoticeWhenReleaseIsSaved()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        service.ReplyMailbox.Accept("pending-failed-stop", sender.Id, target.Id, "waiting");
+        var writer = service.Store.WriteFile; var failures = 0;
+        service.Store.WriteFile = (_, _, _) => { Interlocked.Increment(ref failures); throw new IOException("injected stop write failure"); };
+        try
+        {
+            await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+            Assert.IsTrue(Volatile.Read(ref failures) > 0);
+            Assert.IsNotNull(service.Store.Get(target.Id)?.Hold);
+            Assert.AreEqual(1, service.Store.Get(target.Id)?.HoldNoticeBacklog?.Count);
+            Assert.IsFalse(sender.Prompts.Any(p => p.Contains("user stopped")));
+        }
+        finally { service.Store.WriteFile = writer; }
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await LinkHarness.Until(() => sender.Prompts.Any(p => p.Contains("user stopped")), "notice after successful release").WaitAsync(Wait);
+        await LinkHarness.Until(() => service.Store.Get(target.Id)?.HoldNoticeBacklog is null, "notice obligation settled").WaitAsync(Wait);
+        Assert.AreEqual(1, sender.Prompts.Count(p => p.Contains("user stopped")));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HeldReceiptsAndOneNoticePerWaitingSender()
+    {
+        var a = new Peer("alpha"); var b = new Peer("gamma"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), a, b, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, a, b, target);
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "warmup" }] });
+        service.ReplyMailbox.Accept("waiting-one", a.Id, target.Id, "one");
+        service.ReplyMailbox.Accept("waiting-two", a.Id, target.Id, "two");
+        service.ReplyMailbox.Accept("waiting-three", b.Id, target.Id, "three");
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+        await LinkHarness.Until(() => service.Store.Get(target.Id)?.Hold is not null, "held").WaitAsync(Wait);
+        await LinkHarness.Until(() => a.Prompts.Any(p => p.Contains("user stopped")) && b.Prompts.Any(p => p.Contains("user stopped")), "notices delivered").WaitAsync(Wait);
+        Assert.AreEqual(1, a.Prompts.Count(p => p.Contains("user stopped")));
+        Assert.AreEqual(1, b.Prompts.Count(p => p.Contains("user stopped")));
+        var firstHold = service.Store.Get(target.Id)!.Hold!;
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        var repeatedHold = service.Store.Get(target.Id)!.Hold!;
+        Assert.AreEqual(firstHold.Since, repeatedHold.Since); Assert.AreEqual(firstHold.Sequence, repeatedHold.Sequence);
+        await Task.Delay(200);
+        Assert.AreEqual(1, a.Prompts.Count(p => p.Contains("user stopped")), "repeated stop keeps the same hold and notice");
+        Assert.AreEqual(1, b.Prompts.Count(p => p.Contains("user stopped")));
+        StringAssert.Contains(a.Prompts.Single(p => p.Contains("user stopped")), target.Id);
+        var receipt = await Send(client, a, target.Id, "new", "held-receipt", delivery: "queue");
+        Assert.AreEqual("held", (string?)receipt?["status"]); Assert.AreEqual("user", (string?)receipt?["heldBy"]);
+        Assert.AreEqual(target.Id, (string?)receipt?["session_id"]);
+        var listed = await service.PeerListAsync(a.Id, false, CancellationToken.None);
+        Assert.AreEqual("held (stopped by the user)", (string?)listed["sessions"]!.AsArray().First(x => (string?)x?["session_id"] == target.Id)?["status"]);
+        Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("held-receipt")?["delivered"]);
+        service.ReplyMailbox.Accept("original-reply", target.Id, a.Id, "question");
+        var reply = await Send(client, a, "original-reply", "answer", "held-reply", reply: true);
+        Assert.AreEqual("held", (string?)reply?["status"]); Assert.AreEqual("user", (string?)reply?["heldBy"]);
+        Assert.AreEqual(target.Id, (string?)reply?["session_id"]);
+        Assert.AreEqual(1, a.Prompts.Count(p => p.Contains("user stopped")), "new messages do not generate notices");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "resume") { entered.TrySetResult(); await finish.Task; } };
+        var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await entered.Task.WaitAsync(Wait);
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+            await LinkHarness.Until(() => a.Prompts.Count(p => p.Contains("user stopped")) == 2 && b.Prompts.Count(p => p.Contains("user stopped")) == 2,
+                "one notice per sender for second hold").WaitAsync(Wait);
+        }
+        finally { finish.TrySetResult(); await resume.WaitAsync(Wait); }
+    }
+
+    [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(false, false)]
+    [DataRow(true, true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HeldMailJoinsResumingTurnOnlyWhenHostSteers(bool steers, bool refuses)
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = steers };
+        if (refuses) target.Steer = _ => throw AcpSteering.Refused("turnNotSteerable", "not now");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "resume") { entered.TrySetResult(); await release.Task.WaitAsync(Wait); } };
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+        await LinkHarness.Until(() => service.Store.Get(target.Id)?.Hold is not null, "held").WaitAsync(Wait);
+        await Send(client, sender, target.Id, "held first", "held-first", delivery: "steer");
+        await Send(client, sender, target.Id, "held second", "held-second", delivery: "queue");
+        await Task.Delay(200);
+        Assert.IsTrue(target.Prompts.IsEmpty); Assert.IsTrue(target.Steers.IsEmpty);
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await entered.Task.WaitAsync(Wait);
+            if (steers && !refuses)
+            {
+                await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("held-second")?["delivered"] == true, "held batch steered").WaitAsync(Wait);
+                var text = target.Steers.Single();
+                Assert.IsTrue(text.IndexOf("held first", StringComparison.Ordinal) < text.IndexOf("held second", StringComparison.Ordinal));
+                var row = service.Feed(target.Id).Journal.ReadAll().OfType<JsonObject>().Single(u => (string?)u["_meta"]?[GorynychProtocol.MetaMailboxMessage] == "held-second");
+                Assert.AreEqual(true, (bool?)row["_meta"]?[GorynychProtocol.MetaSteered]);
+                StringAssert.Contains(row.ToJsonString(), "held first"); StringAssert.Contains(row.ToJsonString(), "held second");
+            }
+            else
+            {
+                await Task.Delay(200);
+                Assert.AreEqual(1, target.Prompts.Count);
+                if (!steers) Assert.IsTrue(target.Steers.IsEmpty);
+                else Assert.AreEqual(1, target.Steers.Count);
+            }
+        }
+        finally { release.TrySetResult(); await prompt.WaitAsync(Wait); }
+        if (!steers || refuses)
+        {
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held first")) && target.Prompts.Any(p => p.Contains("held second")), "queued fallback").WaitAsync(Wait);
+            Assert.AreEqual(2, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback uses ordinary separate mailbox turns");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task PromptSubmittedBeforeCancelWinsGateLiftsNewHold()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var feed = service.Feed(target.Id);
+        await feed.ForwardGate.WaitAsync();
+        var cancel = service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await LinkHarness.Until(() => feed.PromptsInProgress().Length > 0, "prompt arrived before hold").WaitAsync(Wait);
+            Assert.IsNull(service.Store.Get(target.Id)?.Hold);
+        }
+        finally { feed.ForwardGate.Release(); }
+        await cancel.WaitAsync(Wait); await prompt.WaitAsync(Wait);
+        Assert.IsNull(service.Store.Get(target.Id)?.Hold);
+        Assert.IsTrue(target.Prompts.Any(p => p == "resume"));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task DelayedReleaseSteerDoesNotJoinLaterTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var later = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishLater = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queueRelease = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "held-late") queueRelease.Wait(TimeSpan.FromSeconds(15)); };
+        service.BeforeSteerDispatchForTests = async () => { worker.TrySetResult(); await release.Task; };
+        target.Prompt = async (_, _, text) => { if (text == "later") { later.TrySetResult(); await finishLater.Task; } };
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await Send(client, sender, target.Id, "held mail", "held-late", delivery: "queue");
+        var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await worker.Task.WaitAsync(Wait); await resume.WaitAsync(Wait);
+            var laterPrompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "later" }] });
+            await later.Task.WaitAsync(Wait);
+            release.TrySetResult();
+            await Task.Delay(250);
+            Assert.IsTrue(target.Steers.IsEmpty, "release mail must not join a subsequent turn");
+            finishLater.TrySetResult(); await laterPrompt.WaitAsync(Wait);
+            queueRelease.Set();
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held mail")), "mail delivered via queue").WaitAsync(Wait);
+        }
+        finally { release.TrySetResult(); finishLater.TrySetResult(); queueRelease.Set(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ReleaseSteerWaitingAfterRegistrationCannotJoinNextTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var resumeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var steerRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowSteer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishLater = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.BeforeSteerForwardForTests = async () => { steerRegistered.TrySetResult(); await allowSteer.Task; };
+        target.Prompt = async (_, _, text) =>
+        {
+            if (text == "resume") { resumeEntered.TrySetResult(); await finishResume.Task; }
+            if (text == "later") { laterEntered.TrySetResult(); await finishLater.Task; }
+        };
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await Send(client, sender, target.Id, "held mail", "registered-late", delivery: "queue");
+        var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await resumeEntered.Task.WaitAsync(Wait); await steerRegistered.Task.WaitAsync(Wait);
+            finishResume.TrySetResult();
+            await LinkHarness.Until(() => service.Feed(target.Id).TurnGate.CurrentCount == 1, "resume released turn gate while steer is in flight").WaitAsync(Wait);
+            Assert.IsFalse(resume.IsCompleted, "resume end mark still waits for the registered steer");
+            var later = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "later" }] });
+            await laterEntered.Task.WaitAsync(Wait);
+            Assert.IsTrue(service.Feed(target.Id).HandedPromptIds().Length >= 2, "the previous prompt is still listed as handed");
+            allowSteer.TrySetResult();
+            await resume.WaitAsync(Wait);
+            Assert.IsTrue(target.Steers.IsEmpty, "the held mail cannot join the later native turn");
+            finishLater.TrySetResult(); await later.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held mail")), "ordinary queued fallback").WaitAsync(Wait);
+        }
+        finally { finishResume.TrySetResult(); allowSteer.TrySetResult(); finishLater.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task CancelAfterSteerClaimPreventsHandoff()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "busy") { busy.TrySetResult(); await finish.Task.WaitAsync(Wait); } };
+        service.AfterSteerClaimForTests = async () => { claimed.TrySetResult(); await proceed.Task.WaitAsync(Wait); };
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "busy" }] });
+        try
+        {
+            await busy.Task.WaitAsync(Wait);
+            await Send(client, sender, target.Id, "correction", "held-race", delivery: "steer");
+            await claimed.Task.WaitAsync(Wait);
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+            await LinkHarness.Until(() => service.Store.Get(target.Id)?.Hold is not null, "cancel set hold").WaitAsync(Wait);
+            proceed.TrySetResult();
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("held-race")?["started"] != true, "claim released").WaitAsync(Wait);
+            Assert.IsTrue(target.Steers.IsEmpty);
+            Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("held-race")?["delivered"]);
+        }
+        finally { proceed.TrySetResult(); finish.TrySetResult(); await prompt.WaitAsync(Wait); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ClientStopHoldsQueuedMailUntilPrompt()
+    {
+        var directory = TestDirs.New();
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(directory, sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (agent, _, text) =>
+        {
+            if (!text.Contains("first mail")) return;
+            agent.Rpc.NotificationHandler = (method, _) =>
+            {
+                if (method == AcpMethods.Agent.SessionCancel) { target.Cancelled = true; stopped.TrySetResult(); }
+                return Task.CompletedTask;
+            };
+            running.TrySetResult(); await stopped.Task.WaitAsync(Wait);
+        };
+        await Send(client, sender, target.Id, "first mail", "hold-first", delivery: "queue");
+        await running.Task.WaitAsync(Wait);
+        await Send(client, sender, target.Id, "second mail", "hold-second", delivery: "queue");
+        await Send(client, sender, target.Id, "third mail", "hold-third", delivery: "queue");
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+        await stopped.Task.WaitAsync(Wait);
+        await LinkHarness.Until(() => service.Store.Get(target.Id)?.Hold is not null, "hold saved").WaitAsync(Wait);
+        await Task.Delay(300);
+        Assert.AreEqual(1, target.Prompts.Count);
+        var saved = new SessionStore(Path.Combine(directory, "sessions.json")).Get(target.Id)!.Hold!;
+        Assert.AreEqual("user", saved.Owner);
+        Assert.IsTrue(saved.Sequence >= 3);
+        target.Cancelled = false;
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("second mail")) && target.Prompts.Any(p => p.Contains("third mail")), "held mail drains").WaitAsync(Wait);
+        Assert.IsNull(service.Store.Get(target.Id)!.Hold);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedHoldReleaseWriteStillAwaitsRunningUserTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await Send(client, sender, target.Id, "waiting mail", "release-write-mail", delivery: "queue");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "resume") { entered.TrySetResult(); await release.Task.WaitAsync(Wait); } };
+        var writer = service.Store.WriteFile; var failed = 0;
+        service.Store.WriteFile = (path, json, retry) =>
+        {
+            if (!json.Contains("\"owner\": \"user\"", StringComparison.Ordinal) && Interlocked.Exchange(ref failed, 1) == 0)
+                throw new IOException("injected release write failure");
+            writer(path, json, retry);
+        };
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await entered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => Volatile.Read(ref failed) == 1, "release write failed").WaitAsync(Wait);
+            Assert.IsNull(service.Store.Get(target.Id)?.Hold);
+            await Task.Delay(250);
+            Assert.IsFalse(prompt.IsCompleted, "the client prompt still waits for the native turn");
+            Assert.AreEqual(0, service.Feed(target.Id).TurnGate.CurrentCount);
+            Assert.IsFalse(target.Prompts.Any(p => p.Contains("waiting mail")), "mail stays queued during the user turn");
+        }
+        finally { service.Store.WriteFile = writer; release.TrySetResult(); }
+        await prompt.WaitAsync(Wait);
+        await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("waiting mail")), "mail delivered after user turn").WaitAsync(Wait);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task UserHoldSurvivesServiceRestart()
+    {
+        var directory = TestDirs.New(); var target = new Peer("beta");
+        await using (var first = Create(directory, target))
+        {
+            await using var client = await TestClient.ConnectAsync(first); await New(client, target);
+            first.Store.Update(target.Id, "beta", r => r.Draft = false);
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
+            await LinkHarness.Until(() => first.Store.Get(target.Id)?.Hold is not null, "hold saved").WaitAsync(Wait);
+            first.ReplyMailbox.Accept("restart-held", "outside:test", target.Id, "after restart", delivery: "queue");
+        }
+        await using var second = Create(directory, target);
+        await using var replayClient = await TestClient.ConnectAsync(second);
+        Assert.AreEqual("user", second.Store.Get(target.Id)?.Hold?.Owner);
+        second.QueueMailbox(target.Id);
+        await Task.Delay(300);
+        Assert.IsTrue(target.Prompts.IsEmpty);
+        Assert.AreNotEqual(true, (bool?)second.ReplyMailbox.Find("restart-held")?["started"]);
+        await replayClient.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+            AcpJson.ToNode(new LoadSessionRequest { SessionId = target.Id, Cwd = Path.GetTempPath(), McpServers = [] }));
+        await replayClient.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("after restart")), "held mail drains after restart").WaitAsync(Wait);
+    }
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]

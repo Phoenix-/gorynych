@@ -33,6 +33,12 @@ public sealed class AssignmentApiTests
         async Task<JsonNode?> Call(string method, JsonObject args) => await client.Rpc.SendRequestAsync(method, args.DeepClone()).WaitAsync(Wait);
         var cap = await client.Rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject() });
         Assert.AreEqual(true, (bool?)cap!["agentCapabilities"]!["_meta"]![GorynychProtocol.CapAssignments]);
+        service.Store.Update(child, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+        var heldRead = await Call(GorynychProtocol.MethodReadAssignment, Args(parent, "spawn", "shared-id"));
+        Assert.AreEqual("held (stopped by the user)", (string?)heldRead?["childStatus"]);
+        var heldList = await Call(GorynychProtocol.MethodListAssignments, new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent] } });
+        Assert.AreEqual("held (stopped by the user)", (string?)heldList?["items"]?.AsArray().First(x => (string?)x?["source"] == "spawn")?["childStatus"]);
+        service.Store.Update(child, "kimi", r => r.Hold = null);
         Assert.AreEqual("spawn", (string?)(await Call(GorynychProtocol.MethodReadAssignment, Args(parent, "spawn", "shared-id")))!["source"]);
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodReadAssignment, Args(parent, "delegation", "shared-id")));
         Assert.AreEqual("delegation", (string?)(await Call(GorynychProtocol.MethodReadAssignment, Args(otherChild, "delegation", "shared-id")))!["source"]);

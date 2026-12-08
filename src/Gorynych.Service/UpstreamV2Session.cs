@@ -31,6 +31,7 @@ internal sealed class UpstreamV2Session
         JsonObject? terminalState;
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
+        public bool HasObservedInsertion => boundMessageId is not null;
         bool IsBound => phase is Phase.Bound or Phase.Running;
         public string? CapturePromptId => IsBound ? capturePromptId : null;
 
@@ -91,6 +92,8 @@ internal sealed class UpstreamV2Session
             return prompt = new PromptExchange(capturePromptId, receipt);
         }
     }
+
+    public bool HasObservedInsertion(PromptExchange exchange) { lock (gate) return exchange.HasObservedInsertion; }
 
     public void Accept(PromptExchange exchange, string messageId, string? legacyMessageId)
     {

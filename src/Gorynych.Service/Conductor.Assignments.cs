@@ -18,6 +18,8 @@ public sealed partial class Conductor
             ["delivery"] = state["delivery"]?.DeepClone(), ["summary"] = state["summary"]?.DeepClone(),
             ["outcomeReportId"] = state["outcomeReportId"]?.DeepClone(), ["continuation"] = continuation,
         };
+        if ((string?)state["child"] is { } heldChild && store.Get(heldChild)?.Hold?.Owner == "user")
+            result["childStatus"] = "held (stopped by the user)";
         if (includeDiagnostic)
         {
             result["diagnostic"] = AssignmentDiagnostic(state, continuation);

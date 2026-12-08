@@ -274,6 +274,8 @@ public sealed partial class Conductor : IAsyncDisposable
         Directory.CreateDirectory(journalDirectory);
         store = new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
         store.ReconcileSpawnAssignments();
+        foreach (var r in store.All().Where(r => (r.Hold?.Owner == "user" || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
+            recoveredHeldSpawns.TryAdd(r.SessionId, 0);
         uiMetadata = new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
         if (options.CompletionConfiguration is { } configured &&
             !string.IsNullOrWhiteSpace(configured.Project) && configured.Project.Length <= 512 &&
@@ -310,6 +312,8 @@ public sealed partial class Conductor : IAsyncDisposable
         StartReminderSweep();
         StartCompletionAutoSweep();
         Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
+        foreach (var session in recoveredHeldSpawns.Keys)
+            if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
     }
 
     public string DefaultAgent { get; }
@@ -3469,8 +3473,38 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
-        var cancelled = client.PromptCancellation(prompt.SessionId, request.Sequence);
+        var liftedUserHold = false;
         var key = use.Feed.BeginPrompt(promptId);
+        void PromptHanded()
+        {
+            use.Feed.ForwardedClientTurn = key;
+            use.Feed.Handed(key);
+            var liftedHold = store.Get(prompt.SessionId)?.Hold;
+            if (liftedHold?.Owner != "user") return;
+            try
+            {
+                lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
+                {
+                    if (r.Hold?.Owner == "user")
+                    { r.Hold = null; liftedUserHold = true; }
+                }, durable: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { ServiceLog.Warn($"{prompt.SessionId}: lifted user hold could not be saved: {e.Message}"); }
+            if (liftedUserHold)
+            {
+                QueueHoldNotices(prompt.SessionId);
+                _ = Task.Run(() =>
+                {
+                    try { ForgetSettledHoldNoticeLedger(prompt.SessionId, liftedHold); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    { ServiceLog.Warn($"hold notice ledger cleanup for {prompt.SessionId}: {e.Message}"); }
+                });
+                if (heldTurnWaiters.TryRemove(prompt.SessionId, out var waiter)) waiter.TrySetResult();
+                QueueMailboxSteer(prompt.SessionId, mailbox.LastSequence, promptId, key);
+            }
+        }
+        var cancelled = client.PromptCancellation(prompt.SessionId, request.Sequence);
         // A restart that began while this prompt found its session saw nothing in progress: refused
         // all the same, so it goes to the next service rather than die with this one.
         Interlocked.MemoryBarrier();
@@ -3485,7 +3519,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var contentRefused = false;
         try
         {
-            return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key), cancelled,
+            return result = await PromptInProgressAsync(client, request, prompt, use, key, PromptHanded, cancelled,
                 () => contentRefused = true, ct, messageId, handedSignal, insertion);
         }
         catch (IOException e) when (LivesOnInHost(e))
@@ -3530,6 +3564,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 (insertion is null || insertion.Journaled))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
+            if (liftedUserHold) { QueueMailbox(prompt.SessionId); QueueReportDeliveries(prompt.SessionId); QueueRecoveredHeldSpawn(prompt.SessionId); }
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
             // learns why here rather than waiting for a turn that did not start.
             if (handedSignal is { Task.IsCompleted: false })
@@ -3546,7 +3581,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
         InsertOrigin Origin, InsertIdleBehavior IdleBehavior, string? PromptId = null,
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
-        JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null);
+        JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null, long? RequiredTurnKey = null, string? RequiredTurnId = null);
     internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
         string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null);
 
@@ -3646,9 +3681,15 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             ct.ThrowIfCancellationRequested();
+            if (request.Origin is MailboxInsertOrigin && store.Get(request.SessionId)?.Hold is not null)
+                return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
+            if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required ||
+                request.RequiredTurnId is { } requiredId && feed.HasEndMark(requiredId)))
+                return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
                 return new(InsertOutcome.RouteChanged, messageId);
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
+            if (request.Origin is MailboxInsertOrigin originMail) mailbox.MarkSteerHandoff(request.SessionId, originMail.MessageReference);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -3914,7 +3955,7 @@ public sealed partial class Conductor : IAsyncDisposable
     static bool IsLocalCommand(AgentHost host, PromptRequest prompt) =>
         prompt.Prompt is [TextContent { Text: var text }] && host.LocalCommands.Contains(text.Trim());
 
-    async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, Action handed, Func<bool> cancelled,
+    async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, long turnKey, Action handed, Func<bool> cancelled,
         Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null,
         SessionFeed.V2Insertion? insertion = null)
     {
@@ -3966,13 +4007,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
                 }
             }
-            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
+            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, turnKey, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
             JsonNode? result;
             try
             {
-                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
+                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, turnKey, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
             }
             catch (Exception e)
             {
@@ -3986,6 +4027,14 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         finally
         {
+            // End this prompt's native-turn ownership before releasing TurnGate. Its
+            // journal end may wait for steering, but that does not keep its turn alive.
+            await feed.ForwardGate.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClientTurn = null;
+            }
+            finally { feed.ForwardGate.Release(); }
             feed.ClientTurn = false;
             feed.TurnEnded();
             feed.TurnGate.Release();
@@ -3993,7 +4042,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonNode?> PromptTurnAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionRecord record,
-        JsonRpcConnection rpc, SessionFeed feed, Action handed, Func<bool> cancelled, bool localCommand, string? messageId = null, TaskCompletionSource? handedSignal = null,
+        JsonRpcConnection rpc, SessionFeed feed, long turnKey, Action handed, Func<bool> cancelled, bool localCommand, string? messageId = null, TaskCompletionSource? handedSignal = null,
         CancellationToken ct = default, SessionFeed.V2Insertion? insertion = null)
     {
         if (handedSignal is not null || insertion is not null) ct.ThrowIfCancellationRequested();
@@ -4062,7 +4111,16 @@ public sealed partial class Conductor : IAsyncDisposable
                 finally { feed.ForwardGate.Release(); }
             }
             JsonNode? result;
-            try { result = await response; }
+            try
+            {
+                try { result = await response; }
+                finally
+                {
+                    await feed.ForwardGate.WaitAsync(CancellationToken.None);
+                    try { if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClientTurn = null; }
+                    finally { feed.ForwardGate.Release(); }
+                }
+            }
             catch (JsonRpcException error) { ImportLocalReport(report, feed, null, error); await HandleReportResponseErrorAsync(report, error); throw; }
             ImportLocalReport(report, feed, result);
             await RequireImportedAsync(report);
@@ -4280,19 +4338,64 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (store.Get(sessionId) is not { } record) return;
         var host = HostOf(record);
-        if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
         var feed = Feed(sessionId);
         await feed.ForwardGate.WaitAsync();
         try
         {
-            var forwarded = @params?.DeepClone();
-            if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
-            if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
+            try
             {
-                if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
-                meta["gorynych/cancelOrigin"] = cancelOrigin;
+                if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is { } rpc)
+                {
+                    var forwarded = @params?.DeepClone();
+                    if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
+                    if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
+                    {
+                        if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
+                        meta["gorynych/cancelOrigin"] = cancelOrigin;
+                    }
+                    await rpc.SendNotificationAsync(method, forwarded);
+                }
             }
-            await rpc.SendNotificationAsync(method, forwarded);
+            finally
+            {
+                try
+                {
+                    if (method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client")
+                    {
+                        lock (holdAdmissionGate)
+                        {
+                            if (store.Get(sessionId)?.Hold?.Owner != "user")
+                            {
+                                var sequence = mailbox.LastSequence;
+                                var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
+                                var targets = mailbox.HoldNoticeTargets(sessionId, sequence);
+                                store.Update(sessionId, record.Agent, r =>
+                                {
+                                    r.Hold = hold;
+                                    if ((string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)
+                                        r.SpawnAssignment!["heldBeforeClaim"] = true;
+                                    if (targets.Count > 0)
+                                    {
+                                        r.HoldNoticeBacklog ??= [];
+                                        r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
+                                            ["since"] = hold.Since.ToString("O"), ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
+                                    }
+                                }, durable: true);
+                                QueueHoldNotices(sessionId);
+                            }
+                            else
+                            {
+                                // The first save may have failed after updating memory. Retry it
+                                // without changing the hold identity or recapturing senders.
+                                store.Update(sessionId, record.Agent, _ => { }, durable: true);
+                                QueueHoldNotices(sessionId);
+                            }
+                        }
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { ServiceLog.Warn($"{sessionId}: user hold could not be saved: {e.Message}"); }
+            }
         }
         finally { feed.ForwardGate.Release(); }
     }
@@ -4360,7 +4463,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
             throw BackgroundCloseUnavailable();
         feed.CancelV2Prompts();
-        try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }); }
+        try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }, "service"); }
         catch (IOException) when (store.Get(sessionId) is not { } current || HostOf(current).RouteOf(sessionId) is null)
         {
             // The loss path supplies the final state if the connection closed while cancelling.
@@ -4815,6 +4918,7 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { ServiceLog.Warn($"UI metadata of {id} not deleted: {e.Message}"); }
         finally { uiMetadataGate.Release(); }
         feed.Retire();
+        if (heldTurnWaiters.TryRemove(id, out var heldSpawn)) heldSpawn.TrySetResult();
         feeds.TryRemove(new KeyValuePair<string, SessionFeed>(id, feed));
         if (sessionTokens.TryRemove(id, out var token)) peerTokens.TryRemove(token, out _);
         try
@@ -5362,7 +5466,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             await feed.PublishAsync(info, except: null, () => { });
             // Listed from here: announced as added, with its parent and name in the one change.
-            record = store.CommitSpawnAssignment(id, assignmentId);
+            record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved());
             if (title is not null && host.CanSetTitle) await SetNativeTitleAsync(host, rpc, id, title);
         }
         catch
@@ -5432,13 +5536,62 @@ public sealed partial class Conductor : IAsyncDisposable
 
     /// <summary>The first turn of a spawned session. Holds the session's turn gate, taken before the spawn returned.</summary>
     internal Action? BeforeSpawnAssignmentClaim { get; set; }
+    internal Func<Task>? BeforeSpawnForwardForTests { get; set; }
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> recoveredHeldSpawns = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> recoveredHeldSpawnWorkers = new(StringComparer.Ordinal);
 
-    async Task SpawnedTurnAsync(SessionFeed feed, SessionRecord record, SessionRecord parent, string prompt, bool approved)
+    void QueueRecoveredHeldSpawn(string sessionId)
+    {
+        if (!recoveredHeldSpawns.ContainsKey(sessionId) || !recoveredHeldSpawnWorkers.TryAdd(sessionId, 0)) return;
+        Track(Task.Run(async () =>
+        {
+            try
+            {
+                var failures = 0;
+                while (!cleanupStop.IsCancellationRequested && !Draining)
+                {
+                    var record = store.Get(sessionId);
+                    if (record is not { Deleted: false, ParentSessionId: { } parentId, SpawnAssignment: { } assignment } ||
+                        (string?)assignment["delivery"] != "queued" || (string?)assignment["initialPrompt"] is not { } prompt ||
+                        store.Get(parentId) is not { Deleted: false } parent)
+                    { recoveredHeldSpawns.TryRemove(sessionId, out _); return; }
+                    if (record.Hold is not null) return; // the next user prompt wakes it
+                    try
+                    {
+                        var feed = Feed(sessionId);
+                        using var use = await UseAsync(sessionId, cleanupStop.Token);
+                        await EnsureLiveAsync(use.Record, cleanupStop.Token);
+                        await feed.TurnGate.WaitAsync(cleanupStop.Token);
+                        feed.Activity.Begin();
+                        await SpawnedTurnAsync(feed, record, parent, prompt, (bool?)assignment["initialApproved"] == true, recoverablePreclaim: true);
+                        recoveredHeldSpawns.TryRemove(sessionId, out _);
+                        return;
+                    }
+                    catch (Exception e) when (e is IOException or JsonRpcException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or OperationCanceledException)
+                    {
+                        ServiceLog.Warn($"{sessionId}: recovered spawn waits for its adapter: {e.Message}");
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << Math.Min(failures++, 5)))), cleanupStop.Token);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested) { }
+            finally
+            {
+                recoveredHeldSpawnWorkers.TryRemove(sessionId, out _);
+                if (!cleanupStop.IsCancellationRequested && !Draining && recoveredHeldSpawns.ContainsKey(sessionId) && store.Get(sessionId)?.Hold is null)
+                    QueueRecoveredHeldSpawn(sessionId);
+            }
+        }));
+    }
+
+    async Task SpawnedTurnAsync(SessionFeed feed, SessionRecord record, SessionRecord parent, string prompt, bool approved, bool recoverablePreclaim = false)
     {
         string? promptId = null; // once its user message is out
         var handed = false; // its prompt went to the agent
         ReportAdmission? report = null;
         var startAttempted = false;
+        var turnHeld = true;
+        var activityHeld = true;
         try
         {
             using var use = await UseAsync(record.SessionId, CancellationToken.None);
@@ -5463,11 +5616,25 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 Content = shown, MessageId = messageId, Meta = meta,
             })!.AsObject();
-            feed.BeginTurnText(ReportLimit + 1);
             Task<JsonNode?> response;
+            if (BeforeSpawnForwardForTests is { } beforeForward) await beforeForward();
+        RetrySpawnAfterHold:
             await feed.ForwardGate.WaitAsync(CancellationToken.None);
+            if (store.Get(record.SessionId)?.Hold is not null)
+            {
+                var waiter = heldTurnWaiters.GetOrAdd(record.SessionId, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                feed.ForwardGate.Release();
+                feed.Activity.End(); activityHeld = false;
+                feed.TurnGate.Release(); turnHeld = false;
+                await waiter.Task.WaitAsync(cleanupStop.Token);
+                await feed.TurnGate.WaitAsync(cleanupStop.Token); turnHeld = true;
+                feed.Activity.Begin(); activityHeld = true;
+                if (feed.Retired) return;
+                goto RetrySpawnAfterHold;
+            }
             try
             {
+                feed.BeginTurnText(ReportLimit + 1);
                 report = AdmitReport(record, rpc, id, "spawn:" + messageId, ReportCause.Spawn, record.SpawnAssignmentId, messageId, (string?)record.SpawnAssignment?["generation"]);
                 BeforeSpawnAssignmentClaim?.Invoke();
                 lock (restartGate)
@@ -5515,6 +5682,15 @@ public sealed partial class Conductor : IAsyncDisposable
             await MarkPromptEndAsync(feed, id, result, null);
             ReportTurnEnd(record.SessionId, Outcome(result), feed.EndTurnText());
         }
+        catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested && !turnHeld)
+        {
+            // The held initial assignment never reached the host. Restart recovery owns it.
+        }
+        catch (Exception e) when (recoverablePreclaim && promptId is null && e is (IOException or JsonRpcException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or OperationCanceledException))
+        {
+            // No assignment claim was made. Keep the durable initial prompt for the retry worker.
+            throw;
+        }
         catch (Exception e)
         {
             try
@@ -5544,9 +5720,9 @@ public sealed partial class Conductor : IAsyncDisposable
         finally
         {
             ForgetAdmission(report);
-            feed.Activity.End();
-            feed.TurnEnded();
-            feed.TurnGate.Release();
+            if (activityHeld) feed.Activity.End();
+            if (turnHeld) feed.TurnEnded();
+            if (turnHeld) feed.TurnGate.Release();
         }
     }
 
@@ -5852,7 +6028,8 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!listed && after.Listed) AnnounceList(after.SessionId, after.Agent, "added");
         else if (listed && !after.Listed) AnnounceList(after.SessionId, after.Agent, "removed");
         else if (!after.Listed) return;
-        else if (before!.Title != after.Title || before.Cwd != after.Cwd || before.ParentSessionId != after.ParentSessionId || before.Archived != after.Archived)
+        else if (before!.Title != after.Title || before.Cwd != after.Cwd || before.ParentSessionId != after.ParentSessionId || before.Archived != after.Archived ||
+            before.Hold?.Owner != after.Hold?.Owner)
             AnnounceList(after.SessionId, after.Agent, "updated");
         else if (before.UpdatedAt != after.UpdatedAt) AnnounceActivity(after.SessionId, after.Agent);
     }
@@ -6222,10 +6399,29 @@ public sealed partial class Conductor : IAsyncDisposable
                     .ContinueWith(t => { if (!t.IsCanceled) onState(AskedState(target)); }, TaskScheduler.Default);
             try
             {
-                // An agent with its own way in (Claude's channel) answers directly.
-                // Marked before it is sent, so the agent cannot act on it first (SpawnAsync).
-                markedBefore = use.Feed.MarkOtherSessionText(out markVersion);
-                var answer = await rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, forwarded, ct);
+                // Serialize the live-note handoff with a user stop. A held request waits
+                // without occupying the session's turn gate.
+                Task<JsonNode?> response;
+                while (true)
+                {
+                    await use.Feed.ForwardGate.WaitAsync(ct);
+                    TaskCompletionSource? waiter = null;
+                    try
+                    {
+                        if (use.Feed.Retired) throw NotFound(target);
+                        if (store.Get(target)?.Hold is not null)
+                            waiter = heldTurnWaiters.GetOrAdd(target, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                        else
+                        {
+                            markedBefore = use.Feed.MarkOtherSessionText(out markVersion);
+                            response = await rpc.StartRequestAsync(GorynychProtocol.MethodOpinion, forwarded, ct);
+                            break;
+                        }
+                    }
+                    finally { use.Feed.ForwardGate.Release(); }
+                    await waiter.Task.WaitAsync(ct);
+                }
+                var answer = await response.WaitAsync(ct);
                 if (record.Draft)
                 {
                     // It answered, so it has history now.
@@ -6376,6 +6572,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var unload = false; // declined: the session this call woke goes again at once
         try
         {
+        RetryOpinionAfterHold:
             if (feed.TurnGate.CurrentCount == 0) onState?.Invoke(WaitingState(record.SessionId));
             await feed.TurnGate.WaitAsync(ct);
             // Either session's mode may have changed while the question waited for the turn: checked
@@ -6397,6 +6594,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             Task turnDone;
             string? askedPromptId = null; // once its message is out
+            var waitingForHold = false;
             feed.Activity.Begin();
             try
             {
@@ -6419,13 +6617,23 @@ public sealed partial class Conductor : IAsyncDisposable
                 {
                     Content = new TextContent { Text = text }, MessageId = askedId, Meta = meta,
                 })!.AsObject();
-                await feed.PublishAsync(asked, except: null, () => store.Touch(record.SessionId));
-                askedPromptId = promptId;
-                feed.BeginOpinionTurn(messageId);
                 Task<JsonNode?> response;
                 await feed.ForwardGate.WaitAsync(CancellationToken.None);
+                var forwardHeld = true;
                 try
                 {
+                    if (store.Get(record.SessionId)?.Hold is not null)
+                    {
+                        var waiter = heldTurnWaiters.GetOrAdd(record.SessionId, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                        feed.ForwardGate.Release(); forwardHeld = false;
+                        feed.Activity.End(); feed.TurnGate.Release();
+                        waitingForHold = true;
+                        await waiter.Task.WaitAsync(ct);
+                        goto RetryOpinionAfterHold;
+                    }
+                    await feed.PublishAsync(asked, except: null, () => store.Touch(record.SessionId));
+                    askedPromptId = promptId;
+                    feed.BeginOpinionTurn(messageId);
                     var promptMeta = meta.DeepClone().AsObject();
                     // For the host, as on the live-note path; not journaled with the request.
                     if (asker.AskId is not null) promptMeta[GorynychProtocol.MetaAskId] = asker.AskId;
@@ -6438,7 +6646,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 finally
                 {
-                    feed.ForwardGate.Release();
+                    if (forwardHeld) feed.ForwardGate.Release();
                 }
                 turnDone = response.ContinueWith(async t =>
                 {
@@ -6465,6 +6673,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             catch (Exception e) when (!turnStarted)
             {
+                if (waitingForHold) throw;
                 feed.Activity.End();
                 // Its message is out but the prompt never reached the agent: its turn ends too.
                 if (askedPromptId is not null) await MarkPromptEndAsync(feed, askedPromptId, null, e);
@@ -6830,7 +7039,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 ["agent"] = r.Agent,
                 ["title"] = r.Title,
                 ["cwd"] = FolderPath.Normalize(r.Cwd),
-                ["status"] = live ? "open" : "saved",
+                ["status"] = r.Hold?.Owner == "user" ? "held (stopped by the user)" : live ? "open" : "saved",
                 ["updated_at"] = r.UpdatedAt.ToString("O", CultureInfo.InvariantCulture),
                 ["parent_session_id"] = r.ParentSessionId,
             };
@@ -6861,7 +7070,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var rows = new JsonArray();
         foreach (var (record, live) in entries.Skip(offset).Take(options.ListPageSize))
             rows.Add((JsonNode)new JsonObject { ["session_id"] = record.SessionId, ["agent"] = record.Agent,
-                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = live ? "open" : "saved",
+                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = record.Hold?.Owner == "user" ? "held (stopped by the user)" : live ? "open" : "saved",
                 ["updated_at"] = record.UpdatedAt.ToString("O", CultureInfo.InvariantCulture), ["parent"] = record.ParentSessionId });
         return new JsonObject { ["sessions"] = rows, ["nextCursor"] = offset + rows.Count < entries.Count ? EncodeCursor(offset + rows.Count) : null };
     }

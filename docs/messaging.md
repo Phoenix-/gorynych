@@ -132,6 +132,134 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 - **The result.** `send_message` still returns on acceptance. Its result says which delivery
   applies, so a sender relying on the default can see it.
 
+## Stop and hold
+
+**Status:** specified 2026-12-08; stage 1 is built. The durable user hold gates
+mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
+mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
+Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
+receipts identify the user hold; senders with waiting mail get one queued service notice per hold.
+Notice obligations survive restart and retry if mailbox capacity or storage is unavailable.
+For a machine sender, an original return route pruned after its 24-hour retention cannot
+authenticate a first notice; a definite refusal marks that notice failed and later notices continue.
+A notice to an archived sender also fails, with an explicit archive-specific reason.
+While the conductor that sent it is still running, an upstream ACP v2 refusal of a
+not-yet-inserted mailbox prompt fails its entries definitively and notifies local session and
+outside senders; an inserted prompt stays in the cancelled turn. A machine-peer sender gets no
+failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
+remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
+Stages 2 and 3 remain future work.
+
+Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
+as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
+turn per click, and each cancel started the next message, until the queue ran dry. A parent
+that saw its child go the wrong way could only add one more message to that queue.
+
+### What the standards and other systems do
+
+- **ACP v2.** `session/cancel` covers the foreground work and the prompts the Agent received
+  before it but has not inserted yet; the Agent answers those with `-32800`. A prompt received
+  after the cancel is not covered
+  ([prompt lifecycle, Cancellation](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/prompt-lifecycle.mdx)).
+  For subagents: "The Agent can cancel work it delegated at any time", and a child that
+  stops reports `idle` with `stopReason: "cancelled"`
+  ([subagents, Cancellation](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/subagents.mdx)).
+  ACP v1 says nothing about queued input: it has none.
+- **Oh My Pi.** Plain `abort` let a queued steer slip through as a new turn;
+  `abort_and_restore_queue` ([PR #14179](https://github.com/can1357/oh-my-pi/pull/14179))
+  takes the queue back with the abort. Queued messages from another agent, such as a parent's
+  steer, are not lost: they are recorded without starting a turn. `cancel_subagent` lets a
+  parent stop its subagent ([omp RPC](https://omp.sh/docs/rpc)).
+- **Claude Code.** Escape interrupts a teammate's current turn; the lead stops subagents and
+  asks teammates to shut down ([agent teams](https://code.claude.com/docs/en/agent-teams)).
+  Its cross-session inbox has a `hold` outcome: a held message is set aside undelivered and
+  shown to the person, and senders get an explicit "Not sent"/"Not delivered" result. A
+  session that stopped answering other sessions resumes when the person types a prompt in it
+  ([cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md)).
+
+Gorynych holds queued agent mail until its owner lets go, as in Claude Code. The exceptional
+ACP v2 prompt already handed off but refused before insertion fails with a notice to the sender.
+
+### The hold
+
+A session can carry one durable **hold**: `{owner: "user" | "parent", parent?, since,
+sequence}`, where `sequence` is the mailbox sequence at the moment it was set. While a hold is
+set, the service starts no turn in that session on its own: no queued or steered message, no
+reply, no service notice, reminder, coordinator batch or child report. Messages are still
+accepted and wait in the mailbox in order. A held session's running work is already
+cancelled, so steering has nothing to join.
+
+What is not held: the person's own prompts (they lift a user hold, below), answers to
+approvals and questions, and work that is not a turn, such as listing, reading reports or
+archiving.
+
+- **The user stops a session.** A client `session/cancel` (the conductor's `cancelOrigin`
+  `client`) cancels the running turn as before and sets a hold owned by `user`. A message whose
+  turn had already been handed to the agent belongs to the cancelled turn, as now.
+- **A parent stops its child.** The managed tool `stop_session {session_id, reason?}` is
+  allowed only for the caller's own immediate child (the `spawn_session` relation that
+  `send_message` already uses for its parent envelope). It sends `session/cancel` with
+  `cancelOrigin: "parent"` if a turn runs and sets a hold owned by `parent`. It does not change
+  the child's assignment; `update_assignment` stays the way to record an outcome. Any other
+  caller gets an error that names the rule. Peers and outside agents cannot stop a session.
+- **A user hold is stronger.** A parent's stop on a session the user holds changes nothing
+  and says so. A user's stop on a parent-held session makes the hold the user's.
+- **Lifting a user hold.** The next `session/prompt` from any client. The person's prompt
+  runs first. The held messages then reach that turn by the ordinary [steer](#steer-or-queue)
+  path, as one batch in mailbox order, where the host steers; otherwise they follow through
+  ordinary queued delivery when the person's turn ends. Cross-sender batching comes in stage 3.
+  In both cases they keep their envelopes, so the
+  model sees which text is the person's and which came from whom.
+- **Lifting a parent hold.** The parent's next `send_message` to that child, or a client
+  prompt. The parent's message starts the turn, carrying the other held messages as one batch
+  after it.
+- **What the stopped session sees.** The batch that ends a parent hold starts with one service
+  line: the previous turn was stopped by the parent, with its `reason` if given. A user hold
+  needs no line: the person is the one who typed.
+
+### What senders see
+
+- `send_message` and `reply_message` to a held session return `status: "held"` and
+  `heldBy: "user" | "parent"`, instead of `accepted`, and name the destination in `session_id`
+  when it is a visible session. The message is durable all the same; outside addresses stay private.
+- A sender whose message was already waiting when the hold was set gets one service notice
+  per hold, not one per message: its messages to that session are held until the person or
+  the parent lets go.
+- `list_agents` shows a held session as `held (stopped by the user)` or
+  `held (stopped by its parent)`; `read_assignment` shows the same for an assignment's child.
+- Nothing about a hold fails or cancels an assignment. A coordinator that wants the work
+  ended records `cancelled` with `update_assignment`.
+
+### Batches
+
+When the mailbox starts a turn, it takes every waiting message that can share a turn into it,
+in mailbox order, each with its own envelope, up to the batch limits (count and total text
+size, set at implementation). The steered-mail batch already does this for one sender; this
+extends it to all senders. The turn's report lists each message, and each sender that would
+get a [peer-turn result](delegation-and-task-lifecycle.md#peer-turn-results) gets one from
+that turn. A message that needs a turn of its own (see
+[Delivery rules](#delivery-rules)) starts its own turn, after the batch before it.
+
+### Persistence and the wire
+
+The hold is stored with the session's overlay and survives a service restart; a restart never
+lifts it. A host that holds prompts itself (an upstream ACP v2 connection) answers prompts it
+had not inserted with `-32800` on cancel; while the sending conductor remains running it marks
+such mailbox entries not delivered and notifies local and outside senders, who can send them
+again after the session resumes. Machine-peer failure notices and definite recovery across a
+conductor restart are follow-ups, as described above. A later stage can show the hold on the client face in
+`session_info_update` `_meta` (`gorynych/hold`) and add `_gorynych/release_hold` to lift it
+without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
+
+### Stages
+
+1. **Built:** the user hold: set on a client cancel, gate every automatic turn start, lift on a client
+   prompt with held messages delivered as described, `held` results and notices, `list_agents`
+   status, persistence.
+2. **Future:** `stop_session` for a parent, the parent hold and its lifting rules, the service line,
+   and the optional client hold metadata and explicit release method.
+3. **Future:** batches across senders.
+
 ## Outside agents
 
 Outside discovery retains `list_sessions` and `read_session` and exposes `send_message`,

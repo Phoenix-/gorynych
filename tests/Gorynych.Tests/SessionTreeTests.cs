@@ -71,6 +71,155 @@ public sealed class SessionTreeTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HeldSpawnWaitsForUserPrompt()
+    {
+        var parentAgent = new LifecycleAgent("claude", canDelete: false);
+        var childAgent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(null, parentAgent.Adapter, childAgent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate work");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        conductor.BeforeSpawnForwardForTests = async () => { entered.TrySetResult(); await release.Task; };
+        var spawned = await SpawnAsync(client, parentAgent.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "spawn work", ["report"] = false });
+        var child = (string)spawned!["sessionId"]!;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await Until(() => conductor.Store.Get(child)?.Hold is not null, "spawn held");
+            release.TrySetResult();
+            await Until(() => conductor.Feed(child).TurnGate.CurrentCount == 1, "held spawn releases turn gate");
+            Assert.AreEqual(0, Prompts(childAgent, child).Length);
+            await PromptAsync(client, child, "resume");
+            await Until(() => Prompts(childAgent, child).Any(p => p.Contains("spawn work")), "spawn resumed");
+            var prompts = Prompts(childAgent, child);
+            Assert.AreEqual("resume", prompts[0]);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HeldSpawnSurvivesConductorRestart()
+    {
+        var directory = TestDirs.New();
+        var parentAgent = new LifecycleAgent("claude", canDelete: false);
+        var childAgent = new LifecycleAgent("kimi", canDelete: true);
+        var hosts = new InProcessHosts(name => name == "claude" ? parentAgent.Adapter : childAgent.Adapter);
+        Conductor Next()
+        {
+            var service = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "held-spawn-restart", Hosts = hosts,
+                HostToken = InProcessHosts.Token, PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [parentAgent.Adapter, childAgent.Adapter]);
+            hosts.Service = service; return service;
+        }
+        var conductor = Next(); var client = await TestClient.ConnectAsync(conductor, "zed");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var parent = await NewPromptedAsync(client, "claude", "coordinate");
+            conductor.BeforeSpawnForwardForTests = async () => { entered.TrySetResult(); await release.Task; };
+            var spawned = await SpawnAsync(client, parentAgent.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "retained spawn work", ["report"] = false });
+            var child = (string)spawned!["sessionId"]!; var assignment = (string)spawned["assignmentId"]!;
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await Until(() => conductor.Store.Get(child)?.Hold is not null, "spawn held");
+            release.TrySetResult();
+            await Until(() => conductor.Feed(child).TurnGate.CurrentCount == 1, "spawn waiting");
+            await HostTests.GoneAsync(conductor, null, hosts); await client.DisposeAsync();
+            conductor = Next(); client = await TestClient.ConnectAsync(conductor, "zed");
+            Assert.AreEqual("queued", (string?)conductor.Store.FindSpawnAssignment(assignment, parent)!["delivery"]);
+            Assert.AreEqual(0, Prompts(childAgent, child).Count(p => p.Contains("retained spawn work")));
+            await PromptAsync(client, child, "resume").WaitAsync(TimeSpan.FromSeconds(20));
+            await Until(() => Prompts(childAgent, child).Any(p => p.Contains("retained spawn work")), "recovered spawn delivered");
+            Assert.AreEqual(1, Prompts(childAgent, child).Count(p => p.Contains("retained spawn work")));
+        }
+        finally { release.TrySetResult(); await client.DisposeAsync(); await conductor.DisposeAsync(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task LiftedHeldSpawnSurvivesRestartDuringUserTurn()
+    {
+        var directory = TestDirs.New();
+        var parentAgent = new LifecycleAgent("claude", canDelete: false);
+        var childAgent = new LifecycleAgent("kimi", canDelete: true);
+        var hosts = new InProcessHosts(name => name == "claude" ? parentAgent.Adapter : childAgent.Adapter);
+        Conductor Next()
+        {
+            var service = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "lifted-spawn-restart", Hosts = hosts,
+                HostToken = InProcessHosts.Token, PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [parentAgent.Adapter, childAgent.Adapter]);
+            hosts.Service = service; return service;
+        }
+        var conductor = Next(); var client = await TestClient.ConnectAsync(conductor, "zed");
+        var spawnEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var spawnRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var userEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var userRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var parent = await NewPromptedAsync(client, "claude", "coordinate");
+            conductor.BeforeSpawnForwardForTests = async () => { spawnEntered.TrySetResult(); await spawnRelease.Task; };
+            var spawned = await SpawnAsync(client, parentAgent.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "retained work", ["report"] = false });
+            var child = (string)spawned!["sessionId"]!; var assignment = (string)spawned["assignmentId"]!;
+            await spawnEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await Until(() => conductor.Store.Get(child)?.Hold is not null, "spawn held");
+            spawnRelease.TrySetResult();
+            await Until(() => conductor.Feed(child).TurnGate.CurrentCount == 1, "spawn waiting");
+            childAgent.BeforePrompt = async id => { if (id == child && Prompts(childAgent, child).Last() == "resume") { userEntered.TrySetResult(); await userRelease.Task; } };
+            var userPrompt = PromptAsync(client, child, "resume");
+            await userEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.IsNull(conductor.Store.Get(child)?.Hold);
+            await HostTests.RestartAsync(conductor);
+            await HostTests.GoneAsync(conductor, null, hosts); await client.DisposeAsync();
+            conductor = Next(); client = await TestClient.ConnectAsync(conductor, "zed");
+            Assert.AreEqual("queued", (string?)conductor.Store.FindSpawnAssignment(assignment, parent)!["delivery"]);
+            await Task.Delay(300);
+            Assert.AreEqual(0, Prompts(childAgent, child).Count(p => p.Contains("retained work")));
+            userRelease.TrySetResult();
+            await Until(() => Prompts(childAgent, child).Any(p => p.Contains("retained work")), "queued spawn delivered after adopted user turn");
+            Assert.AreEqual(1, Prompts(childAgent, child).Count(p => p.Contains("retained work")));
+            _ = userPrompt.Exception;
+        }
+        finally { spawnRelease.TrySetResult(); userRelease.TrySetResult(); await client.DisposeAsync(); await conductor.DisposeAsync(); }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RecoveredSpawnRetriesTemporaryOpenFailure(bool timeout)
+    {
+        var directory = TestDirs.New();
+        var records = new SessionStore(Path.Combine(directory, "sessions.json"));
+        records.Update("parent", "kimi", r => { r.Cwd = Cwd; r.Draft = false; }, durable: true);
+        records.Update("child", "kimi", r => { r.Cwd = Cwd; r.Draft = false; r.ParentSessionId = "parent"; }, durable: true);
+        records.CommitSpawnAssignment("child", "spawn-retry", "recover the work");
+        records.Update("child", "kimi", r => r.SpawnAssignment!["heldBeforeClaim"] = true, durable: true);
+        var agent = new LifecycleAgent("kimi", canDelete: true, existing: ["parent", "child"]);
+        var attempts = 0;
+        agent.BeforeResume = _ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                if (timeout) throw new TimeoutException("temporary open timeout");
+                throw new IOException("temporary open failure");
+            }
+            return Task.CompletedTask;
+        };
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "spawn-retry" }, [agent.Adapter]);
+        var forwards = 0;
+        conductor.BeforeSpawnForwardForTests = () => Interlocked.Increment(ref forwards) == 1
+            ? Task.FromException(new IOException("temporary preclaim failure")) : Task.CompletedTask;
+        await Until(() => Volatile.Read(ref attempts) >= 2 && Volatile.Read(ref forwards) >= 2 && Prompts(agent, "child").Any(p => p.Contains("recover the work")), "recovered spawn retries and runs");
+        Assert.AreEqual(1, Prompts(agent, "child").Count(p => p.Contains("recover the work")));
+        await Until(() => (string?)conductor.Store.Get("child")?.SpawnAssignment?["delivery"] == "delivered", "spawn delivery settled");
+    }
+
+    [TestMethod]
     public void SpawnAssignmentWriteFailureDoesNotPublishCandidate()
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");

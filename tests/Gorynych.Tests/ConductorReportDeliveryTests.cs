@@ -28,6 +28,23 @@ public sealed class ConductorReportDeliveryTests
     static int ReportPrompts(TurnAgent agent) => agent.Prompts.Count(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
 
     [TestMethod]
+    public async Task HeldParentDoesNotReceiveReportUntilPrompt()
+    {
+        var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = parent });
+        await Until(() => service.Store.Get(parent)?.Hold is not null, "parent held");
+        var id = Seed(service, child, parent, "answer"); service.QueueReportDeliveries();
+        await Until(() => service.ReportStorage.GetReport(id).DispositionReason?.Contains("held") == true, "report held");
+        Assert.AreEqual("pending", service.ReportStorage.GetReport(id).Status); Assert.AreEqual(0, ReportPrompts(agent));
+        await HostTests.Prompt(client, parent, "resume").WaitAsync(Wait);
+        await UntilReport(service, id, item => item.Status == "completed", "report delivered after resume");
+        Assert.AreEqual(1, ReportPrompts(agent));
+    }
+
+    [TestMethod]
     public async Task ArchivedParentIsNotWokenAndRestoreDeliversOriginalParentOnce()
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);

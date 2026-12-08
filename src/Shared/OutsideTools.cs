@@ -148,6 +148,7 @@ internal static class OutsideTools
         {
             ["name"] = "send_message",
             ["description"] = "Send to an exact session_id. Returns after durable acceptance, without waiting for delivery or an answer. " +
+                "status held means the user stopped that session; the durable message waits until the user prompts it again, so do not resend. " +
                 "Use steer to join ongoing work, or queue for a separate turn. Outside agents must call receive_messages explicitly to get replies; use the returned nextCursor for the next read.",
             ["inputSchema"] = new JsonObject
             {
@@ -169,6 +170,7 @@ internal static class OutsideTools
         {
             ["name"] = "reply_message",
             ["description"] = "Reply to a received message_id. Returns after durable acceptance, not delivery or processing. " +
+                "status held means the user stopped that session; the durable reply waits until the user prompts it again, so do not resend. " +
                 "Use steer to join ongoing work, or queue for a separate turn. Call receive_messages explicitly for further messages; pass the returned nextCursor to the next read.",
             ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject
             {
