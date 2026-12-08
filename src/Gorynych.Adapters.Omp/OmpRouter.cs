@@ -67,6 +67,7 @@ internal sealed class OmpRouter
     }
 
     readonly OmpAdapterOptions options;
+    readonly Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>> lease;
     readonly OmpLane main;
     readonly Func<OmpMode, Task<OmpLane>> startLane;
     readonly OmpModeStore modes;
@@ -83,6 +84,7 @@ internal sealed class OmpRouter
     readonly Dictionary<(OmpLane Lane, string Id), string> routerIds = [];
     readonly Dictionary<string, (OmpLane Lane, TaskCompletionSource<JsonObject> Answer)> own = [];
     readonly Dictionary<string, Live> live = [];
+    readonly HashSet<string> switchingOpen = new(StringComparer.Ordinal);
     /// <summary>Sessions this adapter has seen: opened, resumed, forked or listed. A cache record for another one is not announced.</summary>
     readonly HashSet<string> known = new(StringComparer.Ordinal);
     /// <summary>Sessions that were open in a process that ended, with its mode, until they are opened again.</summary>
@@ -101,9 +103,11 @@ internal sealed class OmpRouter
     long next;
 
     public OmpRouter(OmpAdapterOptions options, (Stream Input, Stream Output) service, OmpLane main,
-        Func<OmpMode, Task<OmpLane>> startLane, OmpModeStore modes)
+        Func<OmpMode, Task<OmpLane>> startLane, OmpModeStore modes,
+        Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>> lease)
     {
         this.options = options;
+        this.lease = lease;
         (fromService, toService) = service;
         this.main = main;
         this.startLane = startLane;
@@ -190,6 +194,11 @@ internal sealed class OmpRouter
             await ToLaneAsync(main, line); // omp answers what it cannot read
             return;
         }
+        if (method == GorynychProtocol.MethodOpenElsewhere && id is not null)
+        {
+            _ = AnswerElsewhereAsync(message, id.DeepClone());
+            return;
+        }
         var sessionId = Str(message["params"]?["sessionId"]);
         if (method == AcpMethods.Protocol.CancelRequest)
         {
@@ -225,6 +234,42 @@ internal sealed class OmpRouter
             lock (gate)
                 if (busy.GetValueOrDefault(sessionId) == work) busy.Remove(sessionId);
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    async Task<HashSet<string>> HeldElsewhereAsync(IReadOnlyList<string> ids)
+    {
+        if (ids.Count == 0) return [];
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            var held = await lease(ids, timeout.Token).WaitAsync(timeout.Token);
+            lock (gate)
+            {
+                var opening = pending.Values.Where(p => p.Method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume)
+                    .Select(p => p.SessionId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+                return held.Where(id => ids.Contains(id) && !live.ContainsKey(id) && !opening.Contains(id) && !switchingOpen.Contains(id)).ToHashSet(StringComparer.Ordinal);
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            options.Log?.Invoke($"omp: warning: could not check session leases: {e.Message}");
+            return [];
+        }
+    }
+
+    async Task AnswerElsewhereAsync(JsonObject message, JsonNode id)
+    {
+        try
+        {
+            var ids = (message["params"]?["sessionIds"] as JsonArray ?? []).Select(Str).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+            var sessions = new JsonObject();
+            foreach (var held in await HeldElsewhereAsync(ids)) sessions[held] = "another omp process";
+            await TryToServiceAsync(Result(id, new JsonObject { ["sessions"] = sessions }));
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            await TryToServiceAsync(Error(id, JsonRpcException.InternalError, e.Message));
+        }
     }
 
     async Task SessionMessageAfterAsync(Task prior, JsonObject message, JsonNode? id, string method, string sessionId)
@@ -267,6 +312,9 @@ internal sealed class OmpRouter
                 await SendToAsync(open, message, id, new Pending(open, method, sessionId, message["params"]?.DeepClone()));
                 return;
             }
+            if ((await HeldElsewhereAsync([sessionId])).Contains(sessionId))
+                throw new JsonRpcException(JsonRpcException.InvalidRequest,
+                    "This Oh My Pi session is open in another omp process. Close it there to write here.");
             var mode = modes.Get(sessionId);
             var lane = await ReserveAsync(mode, l =>
             {
@@ -502,6 +550,7 @@ internal sealed class OmpRouter
         }
         var closed = false;
         var lowering = target == OmpModes.ReadOnly;
+        lock (gate) switchingOpen.Add(sessionId);
         try
         {
             lock (gate) Hold(from);
@@ -563,7 +612,11 @@ internal sealed class OmpRouter
         }
         finally
         {
-            lock (gate) foreach (var lane in held) lane.Holds--;
+            lock (gate)
+            {
+                switchingOpen.Remove(sessionId);
+                foreach (var lane in held) lane.Holds--;
+            }
             foreach (var lane in held.Distinct()) StopIfIdle(lane);
         }
     }
@@ -574,6 +627,7 @@ internal sealed class OmpRouter
     /// </summary>
     async Task<(JsonObject? Answer, Live? Opened, string Why)> ResumeInAsync(OmpMode mode, JsonObject resume, Live was, Action<OmpLane> hold)
     {
+        var id = Str(resume["sessionId"])!;
         var lane = await ReserveAsync(mode, hold);
         var answer = await RequestAsync(lane, AcpMethods.Agent.SessionResume, resume);
         if (answer["result"] is not JsonObject result) return (answer, null, Str(answer["error"]?["message"]) ?? "no reason given");
@@ -582,7 +636,7 @@ internal sealed class OmpRouter
         lock (gate)
         {
             if (lane.Ended) return (answer, null, "The process ended after resume.");
-            live[Str(resume["sessionId"])!] = opened;
+            live[id] = opened;
         }
         return (answer, opened, "");
     }
@@ -768,6 +822,11 @@ internal sealed class OmpRouter
         }
         switch (request.Method)
         {
+            case AcpMethods.Agent.Initialize when result is not null:
+                if (result["agentCapabilities"] is not JsonObject capabilities) result["agentCapabilities"] = capabilities = new JsonObject();
+                if (capabilities["_meta"] is not JsonObject meta) capabilities["_meta"] = meta = new JsonObject();
+                meta[GorynychProtocol.CapOpenElsewhere] = true;
+                break;
             case AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionLoad when result is not null:
                 OmpModes.AddTo(result, lane.Mode);
                 break;

@@ -21,6 +21,8 @@ sealed class FakeOmp(FakeOmpStore store, bool full)
     public string SteeringOutcome { get; set; } = "injected";
     public bool OmitOpenFromList { get; set; }
     public bool Paginate { get; set; }
+    public TaskCompletionSource? HoldOpen;
+    public TaskCompletionSource OpenEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Stream? agentOutput;
     public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public async Task EndOutputAsync() => await agentOutput!.DisposeAsync();
@@ -56,6 +58,7 @@ sealed class FakeOmp(FakeOmpStore store, bool full)
                     return Task.FromResult<JsonNode?>(new JsonObject());
                 case AcpMethods.Agent.SessionResume:
                 case AcpMethods.Agent.SessionLoad:
+                    if (HoldOpen is not null) return FinishOpenAsync(id!, HoldOpen.Task);
                     Open.Add(id!);
                     return Task.FromResult<JsonNode?>(new JsonObject { ["configOptions"] = Options() });
                 case AcpMethods.Agent.SessionPrompt:
@@ -74,6 +77,14 @@ sealed class FakeOmp(FakeOmpStore store, bool full)
         }
     }
 
+    async Task<JsonNode?> FinishOpenAsync(string id, Task wait)
+    {
+        OpenEntered.TrySetResult();
+        await wait;
+        lock (store) Open.Add(id);
+        return new JsonObject { ["configOptions"] = Options() };
+    }
+
     static JsonArray Options() => JsonNode.Parse("""[{"id":"mode","name":"Workflow","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}]""")!.AsArray();
 }
 
@@ -87,13 +98,14 @@ public sealed class OmpAdapterTests
         public readonly List<FakeOmp> Agents = [];
         public readonly string Data = TestDirs.New();
         public Func<Task>? BeforeResumeRegistration;
+        public Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease;
         public AgentInstance Instance = null!;
         public JsonRpcConnection Rpc = null!;
         public async Task StartAsync()
         {
             var adapter = new OmpAdapter(new OmpAdapterOptions
             {
-                DataDirectory = Data, Instructions = "Peer instructions.", BeforeResumeRegistration = BeforeResumeRegistration,
+                DataDirectory = Data, Instructions = "Peer instructions.", BeforeResumeRegistration = BeforeResumeRegistration, Lease = Lease,
                 Launch = async (full, path, ct) =>
                 {
                     Assert.AreEqual(Path.Combine(Data, "gorynych.yml"), path);
@@ -133,10 +145,98 @@ public sealed class OmpAdapterTests
         Assert.AreEqual("19.3.0", OmpAdapter.ParseVersion("omp/19.3.0\r\n"));
         Assert.IsNull(OmpAdapter.ParseVersion("19.3.0"));
         Assert.IsNull(OmpAdapter.ParseVersion("omp/19.3.0 extra"));
-        CollectionAssert.AreEqual(new[] { "19.3.0" }, OmpAdapter.CheckedVersions);
+        CollectionAssert.AreEqual(new[] { "19.3.0", "19.4.9" }, OmpAdapter.CheckedVersions);
         Assert.IsNull(OmpAdapter.VersionWarning("19.3.0"));
         StringAssert.Contains(OmpAdapter.VersionWarning("19.4.1")!, "19.4.1");
         StringAssert.Contains(OmpAdapter.VersionWarning(null)!, "unknown");
+    }
+
+    [TestMethod]
+    public async Task Lease_ListsBatchExcludesOwnAndRefusesHeldOpens()
+    {
+        var calls = new List<string[]>();
+        bool held = false;
+        await using var h = new Harness { Lease = (ids, _) =>
+        {
+            calls.Add(ids.ToArray());
+            return Task.FromResult<IReadOnlySet<string>>(held ? ids.ToHashSet(StringComparer.Ordinal) : new HashSet<string>());
+        } };
+        await h.StartAsync();
+        var a = await h.New(h.Data); var b = await h.New(h.Data); await h.Mode(b, "full-access");
+        held = true;
+        var answer = await h.Call(GorynychProtocol.MethodOpenElsewhere, new JsonObject
+        {
+            ["sessionIds"] = new JsonArray(a, b, "other")
+        });
+        CollectionAssert.AreEquivalent(new[] { a, b, "other" }, calls.Last());
+        Assert.AreEqual("another omp process", (string?)answer!["sessions"]!["other"]);
+        Assert.IsNull(answer["sessions"]![a]); Assert.IsNull(answer["sessions"]![b]);
+        foreach (var method in new[] { AcpMethods.Agent.SessionLoad, AcpMethods.Agent.SessionResume })
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => h.Call(method,
+                new JsonObject { ["sessionId"] = "other", ["cwd"] = h.Data, ["mcpServers"] = new JsonArray() }));
+            StringAssert.Contains(error.Message, "another omp process");
+            StringAssert.Contains(error.Message, "Close it there");
+            Assert.IsFalse(h.Agents.Any(agent => agent.Calls.Contains((method, "other"))));
+        }
+    }
+
+    [TestMethod]
+    public async Task Lease_ExcludesOpenInProgress()
+    {
+        bool held = false;
+        await using var h = new Harness { Lease = (ids, _) => Task.FromResult<IReadOnlySet<string>>(
+            held ? ids.ToHashSet(StringComparer.Ordinal) : new HashSet<string>()) };
+        await h.StartAsync();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Agents[0].HoldOpen = release;
+        var opening = h.Call(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = "opening", ["cwd"] = h.Data, ["mcpServers"] = new JsonArray() });
+        try
+        {
+            await h.Agents[0].OpenEntered.Task.WaitAsync(Bound);
+            held = true;
+            var answer = await h.Call(GorynychProtocol.MethodOpenElsewhere, new JsonObject { ["sessionIds"] = new JsonArray("opening", "external") });
+            Assert.IsNull(answer!["sessions"]!["opening"]);
+            Assert.AreEqual("another omp process", (string?)answer["sessions"]!["external"]);
+        }
+        finally { release.TrySetResult(); }
+        await opening;
+    }
+
+    [TestMethod]
+    public async Task Lease_SwitchIgnoresOwnLingeringHold()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var h = new Harness
+        {
+            Lease = (ids, _) => Task.FromResult<IReadOnlySet<string>>(ids.ToHashSet(StringComparer.Ordinal)),
+            BeforeResumeRegistration = async () => { entered.TrySetResult(); await release.Task; },
+        };
+        await h.StartAsync();
+        var id = await h.New(h.Data);
+        var switching = h.Mode(id, "full-access");
+        try
+        {
+            await entered.Task.WaitAsync(Bound);
+            var answer = await h.Call(GorynychProtocol.MethodOpenElsewhere,
+                new JsonObject { ["sessionIds"] = new JsonArray(id, "other") });
+            Assert.IsNull(answer!["sessions"]![id]);
+            Assert.AreEqual("another omp process", (string?)answer["sessions"]!["other"]);
+        }
+        finally { release.TrySetResult(); }
+        var result = await switching;
+        Assert.AreEqual("full-access", (string?)result!["configOptions"]![0]!["currentValue"]);
+        Assert.IsTrue(h.Agents[1].Calls.Contains((AcpMethods.Agent.SessionResume, id)));
+    }
+
+    [TestMethod]
+    public async Task Lease_FailureFallsOpen()
+    {
+        await using var h = new Harness { Lease = (_, _) => throw new IOException("lease failed") };
+        await h.StartAsync();
+        await h.Call(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = "free", ["cwd"] = h.Data, ["mcpServers"] = new JsonArray() });
+        Assert.IsTrue(h.Agents[0].Calls.Contains((AcpMethods.Agent.SessionLoad, "free")));
     }
 
     [TestMethod]
