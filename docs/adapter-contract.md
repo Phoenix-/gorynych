@@ -230,6 +230,7 @@ it is; after an adapter restart, or a `session/close`, it is not.
   `_gorynych/sessions_changed {sessionId, change: "updated"}`, advertised by
   `gorynych/sessionsChanged: true` in its `agentCapabilities._meta`, and only for a real change;
   the service passes it on to its clients. (Codex)
+- When an agent cannot safely read a held session without opening or forking it (Oh My Pi), the adapter may instead refuse `session/load` and `session/resume` with `-32600`, naming the holder and asking the person to close it there. It answers `_gorynych/open_elsewhere` so the conductor can name the holder to peers. This does not provide a read-only GUI open.
 - **A session it can show but not take** (held by another app, for any reason it cannot take a
   prompt now) the adapter SHOULD open for reading only, rather than refuse
   ([service-protocol.md](service-protocol.md#read-only-sessions)):

@@ -121,7 +121,7 @@ Not a feature: **archive**. Gorynych's archive is its own overlay by design
 Claude TUI is Claude Code's fallback transport (`--claude-transport tui`), checked as a harness of
 its own since its surface differs.
 
-| ID | Claude headless | Claude TUI | Codex | Kimi | DSH | Oh My Pi 19.3 |
+| ID | Claude headless | Claude TUI | Codex | Kimi | DSH | Oh My Pi 19.4.9 |
 | --- | --- | --- | --- | --- | --- | --- |
 | C1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ per-launch flags and overlay |
 | C2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ native process-tree probe; shared MCP disabled |
@@ -133,14 +133,14 @@ its own since its surface differs.
 | C8 | 🟡 ours: only sessions it started; others by `gorynych-adopt-claude` | 🟡 as headless | ✅ | 🟡 upstream: `cursor` ignored | 🟡 upstream: no title or time | 🟡 upstream: native list paged; ACP title generation off |
 | C9 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ adapter smoke: close and resume |
 | C10 | ✅ | ❌ upstream: no surface in the TUI | ✅ | ✅ | ✅ (mode: one process per mode) | ✅ native model and thinking; per-process permission selector |
-| C11 | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 upstream: 19.3 provider failures can look like refusal; upstream fix unreleased |
+| C11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 19.4.9: network failure is -32603 with provider and model, and an agent message |
 | C12 | ✅ | ✅ | ✅ | ✅ native delete | 🟡 upstream: durable at once, no delete: tombstone | 🟡 upstream: durable draft; no delete, tombstone |
-| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ | 🟡 ours: live after close and client reload; fresh adapter process not checked |
+| P1 | ✅ | ✅ | ✅ | ❌ upstream, regression in 2.8.1: the server is started and listed, but its tools never reach the model (§5) | ✅ | ✅ live via installed service after resume in a new omp process |
 | P2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ list_agents unasked in default smoke; policies not overridden |
 | P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ | ✅ full-access marked; router fake test |
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
-| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied |
-| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender |
+| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via installed service on 19.4.9: resumed in a new process and replied |
+| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via installed service on 19.4.9: resumed in a new process and replied |
 | P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
@@ -152,9 +152,9 @@ its own since its surface differs.
 | F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
 | F7 | ✅ | 🟡 MCP elicitations only in the terminal | ✅ | ❔ 2.8.1 has an `AskUserQuestion` tool; its ACP form not checked | ❌ upstream: no ask tool in the acp profile | ✅ live via service: `ask` form reached client |
 | F8 | ✅ | ✅ through hooks | ✅ `turn/plan/updated` | ✅ native `plan` updates | ❔ none seen in journals | ✅ live via service: `todo` emitted `plan` |
-| F9 | ✅ live: a screenshot attached in Zed reached Claude through the service (4 December 2026) | ❌ ours: not advertised | ✅ live: a screenshot pasted in Zed reached Codex through the service and was described (4 December 2026) | ❔ scoped service declares checked `image: true`; not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | 🟡 scoped service declares checked image capability; image turn not live checked (the DeepSeek model tried cannot see images) |
-| F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update | ❔ background-work marking not established |
-| F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | ❔ native lease handling not checked |
+| F9 | ✅ live: a screenshot attached in Zed reached Claude through the service (4 December 2026) | ❌ ours: not advertised | ✅ live: a screenshot pasted in Zed reached Codex through the service and was described (4 December 2026) | ❔ scoped service declares checked `image: true`; not tried | 🟡 image-capable route only; `image: false` in rc.5 and alpha.3 | ✅ live 19.4.9: image read through native ACP; scoped service forwards image capability |
+| F10 | ✅ | ✅ | ✅ | — runs no turns of its own | ❌ falls back to idle since the last update | ✅ live 19.4.9: async bash and model follow-up finish before end_turn; next prompt clean |
+| F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | 🟡 held session named and refused; native load creates a continuation fork, so no read-only open |
 | F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |
 
 ## 4. Summary
@@ -164,7 +164,7 @@ its own since its surface differs.
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
-| Oh My Pi 19.3 | preview | 🟡 C6, C11 | 🔴 P7; 🟡 P1 | 🟡 F3 | — |
+| Oh My Pi 19.4.9 | preview | 🟡 C6 | 🔴 P7 | 🟡 F3, F11 | — |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
 | DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
 
@@ -283,6 +283,8 @@ A harness under consideration is checked against §2 before an adapter is writte
 
 ### Oh My Pi
 
+Additional live checks on 8 December 2026 used 19.4.9; the matrix records their scope.
+
 `omp --mode acp` (native ACP), checked on 2 December 2026: the installed 19.3.0 live (with the
 minimal client of §5 and the stand-in `gorynych` server; turns on `openai-codex/gpt-6.1-terra`
 and `litellm/deepseek-v4-pro`),
@@ -293,7 +295,7 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 `--profile` (isolated auth, sessions and settings), `--no-title`. ACP authentication is
 `agent`: the credentials already under `~/.omp`.
 
-| ID | Oh My Pi 19.3 / 19.4.1 |
+| ID | Oh My Pi 19.3 / 19.4.1 / 19.4.9 |
 | --- | --- |
 | C1 | ✅ per-launch flags and a `--config` overlay |
 | C2 | ✅ live: the stand-in server ran as omp's descendant both with `mcp.shared: false` and with the default. omp gives a handshake-era server a process per instance; a stateless (MCP 2026-07-28) server would go to its shared daemon, so an adapter sets `mcp.shared: false` in its overlay all the same |
@@ -305,13 +307,13 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | C8 | ✅ list with title, `updatedAt` (code) |
 | C9 | ✅ `close` |
 | C10 | ✅ live: mode (`default`, `plan`), model (the user's providers), `thinking` |
-| C11 | 🟡 live: an authentication failure is `-32603` with omp's own text in `data.details` (✅); a provider failure (server not reachable) is an agent message with omp's text and `stopReason: "refusal"`, not an error (upstream). [b6c5b030b1](https://github.com/can1357/oh-my-pi/commit/b6c5b030b1) fixes terminal provider failures upstream; unreleased at this audit |
+| C11 | ✅ 19.4.9 live: a network failure returns JSON-RPC -32603 "Provider request failed" with data {provider, model}, plus an agent message chunk with omp’s text; in 19.3 it was a refusal |
 | C12 | 🟡 upstream: live, `session/new` is durable at once and listed with no title and `_meta.messageCount: 0`, so a draft is provably empty, but there is no `session/delete`: a tombstone, as DSH |
-| P1 | ✅ live, also after `session/resume` in a new process; omp exposes MCP tools as commands inside its `bash` tool (`mcp__gorynych_reply_message --message-id … --text …`), not as tools of their own |
+| P1 | ✅ 19.4.9 live via installed service: a session resumed in a new omp process called reply_message |
 | P2 | ✅ adapter smoke: list_agents ran unasked under implicit default. The overlay never sets tools.approval; omp deep-merges records, but a same-key overlay could override a user deny. Under always-ask the call asks, so that mode is not offered |
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
-| P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message` |
+| P5, P6 | ✅ 19.4.9 live via installed service: a resumed session in a new omp process answered with reply_message |
 | P7 | ❌ blocked upstream: no ordered terminal barrier. Partial evidence exists in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
 | P8 | ✅ live |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
@@ -323,9 +325,9 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | F6 | 🟡 only the `/session delete` command; no `session/delete` |
 | F7 | ✅ its `ask` tool as form elicitation (code, changelog) |
 | F8 | ✅ its todo list as ACP `plan` (code) |
-| F9 | ✅ `image` advertised |
-| F10 | ❔ background jobs finishing after a prompt are carried into the next one (changelog) |
-| F11 | ❔ `omp session lease` shows which sessions a running omp owns |
+| F9 | ✅ 19.4.9 live: an image prompt was read through native ACP; the scoped service forwards image: true |
+| F10 | ✅ 19.4.9 live: an async bash job and model follow-up finish before session/prompt ends; the next prompt is clean and no updates follow end_turn |
+| F11 | 🟡 lease identifies held sessions; the adapter names the holder and refuses load/resume. Native load of a held session creates a continuation fork, so it cannot open read-only |
 | F12 | ❔ runs on Bun, cross-platform |
 
 ### Installed service live checks, 3 December 2026
