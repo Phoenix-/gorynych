@@ -106,6 +106,8 @@ public sealed class ClientV2FaceTests
         Assert.IsFalse(cancelled.Task.IsCompleted);
         await started.Task.WaitAsync(ct);
         await LinkHarness.Until(() => v2.Rows.Any(row => (string?)row["state"] == "requires_action"), "the first client sees the foreground transition");
+        // Even while awaiting its result, this foreground has a conductor journal owner.
+        await service.Feed(Session).PublishV2HostStoppedAsync(service.Agents["codex"].RouteOf(Session)!.Rpc);
         await using var waiting = await ConnectAsync(service, 2, ct);
         var joined = await waiting.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
         Assert.IsNull(joined?["_meta"]?[GorynychProtocol.MetaSessionState]);
@@ -337,6 +339,99 @@ public sealed class ClientV2FaceTests
             ["sessionId"] = Session,
             ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["stopReason"] = stopReason },
         });
+    }
+
+    [TestMethod]
+    public async Task AdoptedV2TurnKeepsItsRecoveredOutcomeWhenTheHostDisconnects()
+    {
+        const string name = "claude-acp", prompt = "adopted-prompt";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter(name, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var adapter = new V2Upstream(agent);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true,
+            Hosts = hosts, HostToken = InProcessHosts.Token,
+        }, [adapter]);
+        hosts.Service = service;
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath(), ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name } }, ct);
+        service.Store.Update("parent", name, r => { r.Archived = true; r.Draft = false; });
+        service.Store.Update(Session, name, r => { r.ParentSessionId = "parent"; r.ReportToParent = true; r.Draft = false; });
+
+        var host = service.Agents[name];
+        var route = host.RouteOf(Session)!;
+        var feed = service.Feed(Session);
+        var id = service.ReportStorage.Reserve(new ReportIdentity("adopted-v2-turn", Session, "parent", ReportCause.User,
+            prompt, HostId: route.HostId)).ReportId;
+        await service.AdoptAsync(host, route, new JsonObject
+        {
+            ["turns"] = new JsonArray(new JsonObject { ["sessionId"] = Session, ["promptId"] = prompt }),
+        }, ct);
+        Assert.AreEqual(id, feed.Adopted?.ReportId);
+        await agent.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, JsonNode.Parse("""
+            {"sessionId":"v2-face-session","update":{"sessionUpdate":"state_update","state":"running","background":[]}}
+            """));
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["state"] == "running"), "the adopted turn is visible");
+        hosts.Service = null;
+        await hosts.KillAsync(name);
+        await LinkHarness.Until(() => !host.IsLive(Session) && feed.Activity.Snapshot()["background"] is null, "the host disconnected");
+        // Exercise the same reset before the report receives producer evidence.
+        await feed.PublishV2HostStoppedAsync(route.Rpc);
+        Assert.IsNotNull(feed.Adopted, "the reserved report is still awaiting producer evidence");
+
+        using (var capture = service.ReportStorage.OpenCapture(id))
+        {
+            capture.Append("successful recovered result");
+            capture.Seal("ended");
+            service.ReportStorage.Commit(id, capture);
+        }
+        await service.ReconcileReportInventoryAsync();
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["stopReason"] == "end_turn"), "the recovered outcome is published");
+        CollectionAssert.AreEqual(new[] { "end_turn" }, client.Rows.Where(row => (string?)row["state"] == "idle")
+            .Select(row => (string?)row["stopReason"]).ToArray());
+        Assert.IsTrue(feed.Journal.EndMarkedPromptIds().Contains(prompt));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LateHostLossYieldsOnlyToAnObservedReplacementForeground(bool replacementReported)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var replacement = service.Agents["claude"].RouteOf(Session)!.Rpc;
+        var (input, output) = new DuplexLink().AgentEnd;
+        await using var old = new JsonRpcConnection(input, output, "closed previous route");
+        var feed = service.Feed(Session);
+        await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = "running" }, old);
+        await old.DisposeAsync();
+        if (replacementReported)
+            await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = "requires_action" }, replacement);
+        await feed.PublishV2HostStoppedAsync(old);
+        // Resume also drains the client's preceding notifications, before its response.
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
+        var states = client.Rows.Select(row => (string?)row["state"]).ToArray();
+        CollectionAssert.AreEqual(replacementReported ? new[] { "running", "requires_action", "requires_action" } :
+            new[] { "running", "idle", "idle" }, states);
+        Assert.AreEqual(!replacementReported, client.Rows.Any(row => (string?)row["stopReason"] == "cancelled"));
     }
 
     [TestMethod]

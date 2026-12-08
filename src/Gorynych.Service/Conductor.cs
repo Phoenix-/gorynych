@@ -1762,7 +1762,7 @@ public sealed partial class Conductor : IAsyncDisposable
                             host.ObserveBackgroundEvidence(id, source, snapshot["backgroundEvidence"], restoredFeed);
                         if (snapshot["backgroundHeld"] is JsonValue held && held.TryGetValue<bool>(out var pinned) && pinned) restoredFeed.PinBackground();
                         if (snapshot["backgroundKnownHeld"] is JsonValue knownHeld && knownHeld.TryGetValue<bool>(out var knownPinned) && knownPinned) restoredFeed.PinKnownBackground();
-                        if ((string?)snapshot["foreground"] is { } foreground) await NativeActivityAsync(restoredFeed, foreground);
+                        if ((string?)snapshot["foreground"] is { } foreground) await NativeActivityAsync(restoredFeed, foreground, source);
                         if (options.AcpV2 && source is not null && snapshot["upstreamForeground"] is JsonObject upstream)
                             await restoredFeed.ObserveUpstreamForegroundAsync(upstream, source);
                         if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
@@ -1893,7 +1893,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (activityMeta.Remove(GorynychProtocol.MetaUpstreamForeground, out var snapshot) && options.AcpV2 &&
                     source is not null && snapshot is JsonObject upstream)
                     await feed.ObserveUpstreamForegroundAsync(upstream, source);
-                if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground); ObserveStrict(); }
+                if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground, source); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
                 {
                     AgentTurn(feed, update);
@@ -1914,7 +1914,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Activity snapshots are live observations, never conversation history.
             if ((string?)update["_meta"]?[GorynychProtocol.MetaForegroundState] is { } foreground)
             {
-                await NativeActivityAsync(feed, foreground);
+                await NativeActivityAsync(feed, foreground, source);
                 ObserveStrict();
                 return;
             }
@@ -1953,15 +1953,14 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.SendAsync(c, method, @params!.DeepClone());
     }
 
-    async Task NativeActivityAsync(SessionFeed feed, string foreground)
+    async Task NativeActivityAsync(SessionFeed feed, string foreground, JsonRpcConnection? source)
     {
         // Hold before publishing running: idle unload must not race the observation.
         if (foreground is "running" or "requires_action") feed.BeginNativeActivity();
         feed.Activity.Report(foreground);
         if (foreground == "idle" && feed.EndNativeActivity()) IdleFromNow(feed.SessionId);
-        // An owned turn's journal boundary carries its stop reason.
-        if (options.AcpV2 && (foreground is "running" or "requires_action" || foreground == "idle" && feed.TurnGate.CurrentCount != 0))
-            await feed.PublishV2StateAsync(foreground);
+        if (options.AcpV2 && source is not null && foreground is "running" or "requires_action" or "idle")
+            await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = foreground }, source);
     }
 
     void NativeBackground(AgentHost host, SessionFeed feed, JsonNode? value, bool processExited, JsonRpcConnection? source = null,
@@ -2062,8 +2061,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 // resource pin until an authoritative empty snapshot or native-exit report.
                 feed.ReportBackground(null);
                 feed.ReportKnownBackground(null);
-                if (options.AcpV2)
-                    Track(Task.Run(() => feed.PublishV2HostStoppedAsync(link.Rpc, () => host.RouteOf(feed.SessionId) is not null)));
+                // Inspect adoption now, before the recovery paths below can take it out of the feed.
+                if (options.AcpV2 && feed.Adopted is null)
+                    Track(Task.Run(() => feed.PublishV2HostStoppedAsync(link.Rpc)));
             }
             if (its && feed.EndAgentTurn())
             {

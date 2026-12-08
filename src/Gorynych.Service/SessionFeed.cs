@@ -1301,6 +1301,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 model = Journal.AppendModel(blocks);
                 inserted.TrySetResult();
             }
+            for (var index = 0; index < blocks.Count; index++)
+                RememberConductorBoundary(blocks[index], model[index] as JsonObject);
             remember();
             foreach (var client in Clients())
                 for (var index = 0; index < blocks.Count; index++)
@@ -1327,6 +1329,8 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 RememberToolTitle(update);
             }
             var model = journal ? Journal.AppendModel([update])[0] as JsonObject : null;
+            if (!historical && SubagentRouting.SessionOf(update) is null)
+                RememberConductorBoundary(update, model);
             remember();
             foreach (var client in Clients())
                 if (client.IsV2 || !ReferenceEquals(client, except))
@@ -1839,6 +1843,18 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     }
 
     (string State, JsonRpcConnection Source)? upstreamForeground;
+    string? conductorForegroundPrompt;
+
+    // Called under gate when a live prompt or its terminal marker is committed. A prompt
+    // remains ours while its terminal result is outstanding, even after it releases TurnGate.
+    void RememberConductorBoundary(JsonObject update, JsonObject? model)
+    {
+        if (model is null || UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) is not { Length: > 0 } promptId ||
+            JournalUpdateFormat.TurnState(model) is not { } boundary) return;
+        var state = UpdateMetadata.Text(boundary["state"]);
+        if (state == "running") conductorForegroundPrompt = promptId;
+        if (state == "idle" && conductorForegroundPrompt == promptId) conductorForegroundPrompt = null;
+    }
 
     internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source)
     {
@@ -1850,7 +1866,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired || source.IsClosed) return;
             upstreamForeground = (state, source);
             // The journal boundary carries the reason for a conductor-owned turn.
-            if (state == "idle" && TurnGate.CurrentCount == 0) return;
+            if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null)) return;
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
             if (state == "idle" && UpdateMetadata.Text(snapshot["stopReason"]) is { Length: > 0 } reason)
             {
@@ -1862,13 +1878,14 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         finally { gate.Release(); }
     }
 
-    internal async Task PublishV2HostStoppedAsync(JsonRpcConnection source, Func<bool> routeReplaced)
+    internal async Task PublishV2HostStoppedAsync(JsonRpcConnection source)
     {
         await gate.WaitAsync();
         try
         {
-            // A replacement may have started reporting before this host-loss task got the gate.
-            if (Retired || routeReplaced() || upstreamForeground is { Source.IsClosed: false } current && current.Source != source) return;
+            if (Retired || conductorForegroundPrompt is not null || Adopted is not null) return;
+            // Opening a replacement says nothing about foreground state until it reports one.
+            if (upstreamForeground is { Source.IsClosed: false } current && current.Source != source) return;
             if (upstreamForeground is { } old && old.Source == source) upstreamForeground = null;
             await SendV2StateUnderGateAsync(new JsonObject
             {
@@ -1887,6 +1904,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
             if (error is not null)
             {
+                conductorForegroundPrompt = null;
                 update["stopReason"] = "error";
                 update["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = error };
             }

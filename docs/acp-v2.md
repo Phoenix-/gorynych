@@ -244,7 +244,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    - **4a (implemented).** Per-connection handshake, `session/new`, prompt insertion
      acknowledgement, session-wide cancellation of held v2 prompts, and live projection
      of the journal model. Upstream-originated work reports its own stop reason or
-     ends as cancelled when its host is lost. Live foreground observations use `state_update`. If report
+     ends as cancelled when its host is lost. Journal and report recovery determine
+     the outcome of conductor-owned turns. Live foreground observations use `state_update`. If report
      persistence fails after acknowledgement, an error update ends the turn. Tool approvals and the plain-client form fallback use v2 permission
      requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
