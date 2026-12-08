@@ -251,6 +251,66 @@ public sealed class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task FailedEndMarkerPublishesLiveV2OutcomeAndReleasesForeground(bool writeV2, bool agentError)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter("codex", (_, req, _) => req.Method switch
+        {
+            AcpMethods.Agent.Initialize => Task.FromResult(ScriptedAgent.Init()),
+            AcpMethods.Agent.SessionNew => Task.FromResult<JsonNode?>(new JsonObject { ["sessionId"] = Session }),
+            AcpMethods.Agent.SessionPrompt when agentError => Task.FromException<JsonNode?>(new JsonRpcException(-32001, "Fake turn failure")),
+            AcpMethods.Agent.SessionPrompt => Task.FromResult<JsonNode?>(new JsonObject { ["stopReason"] = "max_tokens" }),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        });
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true, WriteV2JournalRecords = writeV2,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath(), ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = "codex" } }, ct);
+        var feed = service.Feed(Session);
+        var failures = 0;
+        feed.Journal.BeforeWrite = updates =>
+        {
+            if (updates.Any(update => (string?)update["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended"))
+            {
+                Interlocked.Increment(ref failures);
+                throw new IOException("injected turn-end write fault");
+            }
+        };
+
+        var ack = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Fault on the end mark"), ct);
+        Assert.IsNotNull(ack?["messageId"]);
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["state"] == "idle"), "the failed journal write still ends the live turn");
+        var idle = client.Rows.Single(row => (string?)row["state"] == "idle");
+        Assert.AreEqual(agentError ? "error" : "max_tokens", (string?)idle["stopReason"]);
+        if (agentError) Assert.AreEqual(-32001, (int?)idle["error"]?["code"]);
+        Assert.AreEqual(1, Volatile.Read(ref failures));
+        Assert.IsEmpty(feed.Journal.EndMarkedPromptIds());
+
+        await State("running");
+        await State("idle");
+        await LinkHarness.Until(() => client.Rows.Count(row => (string?)row["state"] == "idle") == 2, "subsequent upstream work can also end");
+        CollectionAssert.AreEqual(new[] { "running", "idle", "running", "idle" },
+            client.Rows.Where(row => (string?)row["sessionUpdate"] == "state_update").Select(row => (string?)row["state"]).ToArray());
+        Assert.IsEmpty(feed.Journal.EndMarkedPromptIds());
+
+        Task State(string state) => agent.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+        {
+            ["sessionId"] = Session, ["update"] = new JsonObject
+            {
+                ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject { [GorynychProtocol.MetaForegroundState] = state },
+            },
+        });
+    }
+
+    [TestMethod]
     public async Task ReportAdmissionFaultAfterInsertionEndsV2TurnWithoutCommittingALegacyEndMark()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));

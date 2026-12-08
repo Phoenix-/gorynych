@@ -1302,7 +1302,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 inserted.TrySetResult();
             }
             for (var index = 0; index < blocks.Count; index++)
-                RememberConductorBoundary(blocks[index], model[index] as JsonObject);
+                RememberConductorStart(blocks[index], model[index] as JsonObject);
             remember();
             foreach (var client in Clients())
                 for (var index = 0; index < blocks.Count; index++)
@@ -1323,14 +1323,35 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (stateSource?.IsClosed == true) return;
             if (!historical && stateSource is not null && SubagentRouting.Announcement(update) is { } child && update["state"] is JsonObject)
                 subagentStates[child] = (update.DeepClone().AsObject(), stateSource);
-            if (SubagentRouting.SessionOf(update) is null)
+            var root = SubagentRouting.SessionOf(update) is null;
+            if (root)
             {
                 StampMessageId(update);
                 RememberToolTitle(update);
             }
-            var model = journal ? Journal.AppendModel([update])[0] as JsonObject : null;
-            if (!historical && SubagentRouting.SessionOf(update) is null)
-                RememberConductorBoundary(update, model);
+            var endingPrompt = journal && !historical && root &&
+                UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaAgentTurn]) == "ended"
+                ? UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) : null;
+            JsonObject? model;
+            try
+            {
+                model = journal ? Journal.AppendModel([update])[0] as JsonObject : null;
+            }
+            catch (Exception e) when (endingPrompt is not null && e is IOException or UnauthorizedAccessException)
+            {
+                // Insertion was already acknowledged. Finish the live v2 turn while
+                // letting the caller retry its durable marker through report recovery.
+                if ((conductorForegroundPrompt is null || conductorForegroundPrompt == endingPrompt) &&
+                    JournalUpdateFormat.TurnState(update) is { } terminal)
+                    await SendV2StateUnderGateAsync(terminal, nonIdleOnly: true);
+                throw;
+            }
+            finally
+            {
+                if (endingPrompt is not null && conductorForegroundPrompt == endingPrompt)
+                    conductorForegroundPrompt = null;
+            }
+            if (!historical && root) RememberConductorStart(update, model);
             remember();
             foreach (var client in Clients())
                 if (client.IsV2 || !ReferenceEquals(client, except))
@@ -1845,15 +1866,13 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     (string State, JsonRpcConnection Source)? upstreamForeground;
     string? conductorForegroundPrompt;
 
-    // Called under gate when a live prompt or its terminal marker is committed. A prompt
-    // remains ours while its terminal result is outstanding, even after it releases TurnGate.
-    void RememberConductorBoundary(JsonObject update, JsonObject? model)
+    // Called under gate when a live prompt is committed. Ownership outlasts TurnGate
+    // until the terminal result is published, even when writing its marker fails.
+    void RememberConductorStart(JsonObject update, JsonObject? model)
     {
-        if (model is null || UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) is not { Length: > 0 } promptId ||
-            JournalUpdateFormat.TurnState(model) is not { } boundary) return;
-        var state = UpdateMetadata.Text(boundary["state"]);
-        if (state == "running") conductorForegroundPrompt = promptId;
-        if (state == "idle" && conductorForegroundPrompt == promptId) conductorForegroundPrompt = null;
+        if (model is not null && UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) is { Length: > 0 } promptId &&
+            UpdateMetadata.Text(JournalUpdateFormat.TurnState(model)?["state"]) == "running")
+            conductorForegroundPrompt = promptId;
     }
 
     internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source)
