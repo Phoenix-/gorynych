@@ -1663,7 +1663,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         ct.ThrowIfCancellationRequested();
         foreach (var child in children)
         {
-            var childState = child.Live?.ManagedV2State() ?? new JsonObject { ["state"] = "unknown" };
+            var childState = child.State();
             if (!await SendManagedAssociationAsync(client, child.Record, state: childState)) return;
             childState["sessionUpdate"] = "state_update";
             if (!await SendV2UpdateAsync(client, childState, snapshot: true, target: child.Record.SessionId)) return;

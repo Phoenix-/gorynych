@@ -1090,7 +1090,7 @@ public sealed partial class ClientV2FaceTests
     }
 
     static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default,
-        Func<JsonRpcRequest, JsonObject>? answer = null)
+        Func<JsonRpcRequest, JsonObject>? answer = null, string? agent = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -1113,8 +1113,9 @@ public sealed partial class ClientV2FaceTests
         };
         rpc.Start();
         var info = new JsonObject { ["name"] = "v2 tests", ["version"] = "1" };
-        var init = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize,
-            new JsonObject { ["protocolVersion"] = protocol, ["info"] = info, ["clientInfo"] = info.DeepClone() }, ct);
+        var initialize = new JsonObject { ["protocolVersion"] = protocol, ["info"] = info, ["clientInfo"] = info.DeepClone() };
+        if (agent is not null) initialize["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = agent };
+        var init = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, initialize, ct);
         return new V2Wire(rpc, serving, init, rows, notifications, routedRows);
     }
 

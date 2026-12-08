@@ -253,7 +253,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
-     to exercise the preview.
+     to exercise the preview. The v2 initialize response advertises the same
+     scoped prompt content support as v1 in `capabilities.session.prompt`. List,
+     resume and close are baseline capabilities. Delete is explicitly advertised
+     and uses the same handler on both faces. V2 advertises stdio MCP support
+     explicitly. The conductor advertises no HTTP MCP, additional directories or
+     client system prompts. Beta.5 has no SSE transport.
    - **4b (implemented).** Advertise the v2 session capability with paged, folder-scoped
      list, close, resume, and durable prompt retry. Resume without a cursor synchronizes
      current state. The standard start cursor replays retained history before
@@ -297,7 +302,9 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Managed spawned children are announced by their parent with
      `subagent_update`. Their output and approval requests retain the child
      ID, and replay uses their existing journals and separate `replay_complete`
-     markers. A managed child has no client mutation capabilities. V1 still
+     markers. An unloaded child is idle with unknown background unless the service
+     has a background observation. A loaded child without a foreground observation
+     can still report unknown. A managed child has no client mutation capabilities. V1 still
      opens it as an ordinary session. A v2 close of the parent fails while a
      managed child has active work, preserving the attachment. Journals keep
      the v1 writer.

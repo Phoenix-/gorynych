@@ -1,8 +1,10 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
+using V2 = Gorynych.Acp.V2;
 
 namespace Gorynych.Service;
 
@@ -275,7 +277,8 @@ internal sealed class ClientConnection
         if (IsV2 && (request.Method.StartsWith("session/", StringComparison.Ordinal) || request.Method == GorynychProtocol.MethodSteering) &&
             UpdateMetadata.Text(request.Params?["sessionId"]) is { } child && conductor.ManagedV2Parent(child) is not null)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "A spawned child is available through its parent session.");
-        if (IsV2 && request.Method.StartsWith("session/", StringComparison.Ordinal))
+        // Delete has the same request and response on both faces.
+        if (IsV2 && request.Method.StartsWith("session/", StringComparison.Ordinal) && request.Method != AcpMethods.Agent.SessionDelete)
             return await HandleV2SessionAsync(request, ct);
         if (IsV2 && request.Method == GorynychProtocol.MethodCatchUp)
             throw new JsonRpcException(JsonRpcException.MethodNotFound, "Use session/resume with replayFrom.");
@@ -524,20 +527,40 @@ internal sealed class ClientConnection
 
     JsonObject InitializeV2()
     {
-        var legacy = AcpJson.ToNode(Initialize())!.AsObject();
-        var capabilities = Extensions();
-        capabilities.Remove(GorynychProtocol.CapLink);
-        capabilities.Remove(GorynychProtocol.MetaSessionState);
+        var initialize = Initialize();
+        var legacy = AcpJson.ToNode(initialize)!.AsObject();
+        var capabilities = initialize.AgentCapabilities!;
+        var extensions = capabilities.Meta!;
+        extensions.Remove(GorynychProtocol.CapLink);
+        extensions.Remove(GorynychProtocol.MetaSessionState);
         V2ClientProjection.CleanMeta(legacy);
+
+        // List, resume (including replay) and close are part of the v2 session baseline.
+        var prompt = capabilities.PromptCapabilities;
+        var session = new V2.SessionCapabilities
+        {
+            Prompt = new V2.PromptCapabilities
+            {
+                Image = prompt?.Image == true ? new V2.PromptImageCapabilities() : null,
+                Audio = prompt?.Audio == true ? new V2.PromptAudioCapabilities() : null,
+                EmbeddedContext = prompt?.EmbeddedContext == true ? new V2.PromptEmbeddedContextCapabilities() : null,
+            },
+            // Stdio is implicit in v1. V2 advertises it explicitly and has no SSE transport.
+            Mcp = new V2.McpCapabilities
+            {
+                Stdio = new V2.McpStdioCapabilities(),
+                Http = capabilities.McpCapabilities?.Http == true ? new V2.McpHttpCapabilities() : null,
+            },
+            Delete = capabilities.SessionCapabilities?.Delete is not null ? new V2.SessionDeleteCapabilities() : null,
+        };
         return new JsonObject
         {
-            ["protocolVersion"] = Gorynych.Acp.V2.AcpMethods.ProtocolVersion,
+            ["protocolVersion"] = V2.AcpMethods.ProtocolVersion,
             ["info"] = legacy["agentInfo"]?.DeepClone(),
-            // The session capability promises all baseline methods and durable keyed retry.
             ["capabilities"] = new JsonObject
             {
-                ["session"] = new JsonObject(),
-                ["_meta"] = capabilities,
+                ["session"] = JsonSerializer.SerializeToNode(session, V2.AcpV2JsonContext.Default.SessionCapabilities),
+                ["_meta"] = extensions,
             },
             ["_meta"] = legacy["_meta"]?.DeepClone(),
         };

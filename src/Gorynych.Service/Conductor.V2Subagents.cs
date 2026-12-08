@@ -39,7 +39,8 @@ public sealed partial class Conductor
                 if (visited.Add(child.SessionId))
                 {
                     feeds.TryGetValue(child.SessionId, out var live);
-                    children.Add(new(child, live?.Journal ?? NewJournal(child.SessionId), live));
+                    children.Add(new(child, live?.Journal ?? NewJournal(child.SessionId), live,
+                        RouteForV2State(child.SessionId) is not null));
                     parents.Enqueue(child.SessionId);
                 }
         return children;
