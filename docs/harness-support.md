@@ -139,8 +139,8 @@ its own since its surface differs.
 | P2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ list_agents unasked in default smoke; policies not overridden |
 | P3 | ✅ | ❔ | ✅ | ❌ ours: Kimi has `yolo` ("Auto-approve everything"), nothing marks it | ✅ | ✅ full-access marked; router fake test |
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
-| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via installed service on 19.4.9: resumed in a new process and replied |
-| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via installed service on 19.4.9: resumed in a new process and replied |
+| P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
+| P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
 | P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
@@ -307,13 +307,13 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | C8 | ✅ list with title, `updatedAt` (code) |
 | C9 | ✅ `close` |
 | C10 | ✅ live: mode (`default`, `plan`), model (the user's providers), `thinking` |
-| C11 | ✅ 19.4.9 live: a network failure returns JSON-RPC -32603 "Provider request failed" with data {provider, model}, plus an agent message chunk with omp’s text; in 19.3 it was a refusal |
+| C11 | ✅ 19.4.9 live: a network failure returns JSON-RPC -32603 "Provider request failed" with data {provider, model}, plus an agent message chunk with omp's text; in 19.3 it was a refusal |
 | C12 | 🟡 upstream: live, `session/new` is durable at once and listed with no title and `_meta.messageCount: 0`, so a draft is provably empty, but there is no `session/delete`: a tombstone, as DSH |
-| P1 | ✅ 19.4.9 live via installed service: a session resumed in a new omp process called reply_message |
+| P1 | ✅ live, also after `session/resume` in a new process; omp exposes MCP tools as commands inside its `bash` tool (`mcp__gorynych_reply_message --message-id … --text …`), not as tools of their own; re-checked on 19.4.9 via the installed service: a session resumed in a new omp process called `reply_message` |
 | P2 | ✅ adapter smoke: list_agents ran unasked under implicit default. The overlay never sets tools.approval; omp deep-merges records, but a same-key overlay could override a user deny. Under always-ask the call asks, so that mode is not offered |
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
-| P5, P6 | ✅ 19.4.9 live via installed service: a resumed session in a new omp process answered with reply_message |
+| P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message`; re-checked on 19.4.9 via the installed service: a session resumed in a new omp process answered with `reply_message` |
 | P7 | ❌ blocked upstream: no ordered terminal barrier. Partial evidence exists in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
 | P8 | ✅ live |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
