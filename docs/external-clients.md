@@ -29,7 +29,7 @@ The v2 preview does not use the v1 resumable-link extensions.
 
 ## ACP v2 in Zed
 
-Start the service with `--acp-v2`. The existing `acp --agent …` bridge passes the
+Start the service with `--acp-v2`. The existing `acp --agent ï¿½` bridge passes the
 negotiation through. `--upstream-acp-v2` controls the separate adapter connection.
 
 On the Phoenix Zed fork's `gorynych` branch, set the flag in the user `settings.json`.
@@ -38,11 +38,11 @@ On the Phoenix Zed fork's `gorynych` branch, set the flag in the user `settings.
 { "feature_flags": { "acp-beta": "on" } }
 ```
 
-Use a debug build with `ZED_DISABLE_STAFF` unset, or a release build where staff
-overrides are enabled. A non-staff release needs the server-delivered `acp-beta`
-flag. Start a fresh ACP connection after setting the flag. In Zed's command
-palette, open `dev: open acp logs` and verify that the `initialize` response
-reports `protocolVersion: 2` with `info` and `capabilities`.
+The Phoenix fork honours the `acp-beta` setting in release builds that include
+the [local override](https://github.com/Phoenix-/zed/pull/1), regardless of staff access. Start a fresh ACP connection
+after setting the flag. In Zed's command palette, open `dev: open acp logs`
+and verify that the `initialize` response reports `protocolVersion: 2` with
+`info` and `capabilities`.
 
 - Switch an advertised mode, model or effort. Look for `session/set_config_option`
   and the full `configOptions` in its response. Reopen the session and check the
