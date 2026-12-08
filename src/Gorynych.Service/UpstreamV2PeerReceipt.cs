@@ -66,10 +66,11 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
             call.Settled = true;
             return;
         }
-        if (status != "completed" || UpdateMetadata.Text(receipt["status"]) != "accepted" ||
+        if (status != "completed" ||
             UpdateMetadata.Text(receipt["messageId"]) is not { } message ||
             !IsMessageId(message) ||
-            !(receipt.Count == 2 || receipt.Count == 3 && UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue"))
+            !(UpdateMetadata.Text(receipt["status"]) == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue") ||
+              UpdateMetadata.Text(receipt["status"]) == "held" && UpdateMetadata.Text(receipt["heldBy"]) == "user" && (receipt.Count == 3 || receipt.Count == 4 && UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue")))
         {
             Invalidate();
             return;
@@ -95,7 +96,7 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
         if (output.Length is 0 or > 4096) return null;
         try
         {
-            return JsonNode.Parse(output) is JsonObject receipt && receipt.Count is 2 or 3 or 5 ? receipt : null;
+            return JsonNode.Parse(output) is JsonObject receipt && receipt.Count is 2 or 3 or 4 or 5 ? receipt : null;
         }
         catch (Exception e) when (e is JsonException or ArgumentException) { return null; }
     }

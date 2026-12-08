@@ -24,6 +24,7 @@ internal sealed partial class MailboxStore
     JsonArray entries;
     JsonObject machineReceipts = new();
     JsonObject machineOutbounds = new();
+    JsonObject holdNoticeLedger = new();
     long next;
     long trimmedThrough;
     string? completionStream;
@@ -51,6 +52,7 @@ internal sealed partial class MailboxStore
             peerMailboxIncarnation = (string?)root["peerMailboxIncarnation"];
             machineReceipts = root["machineReceipts"]?.AsObject() ?? new JsonObject();
             machineOutbounds = root["machineOutbounds"]?.AsObject() ?? new JsonObject();
+            holdNoticeLedger = root["holdNoticeLedger"]?.AsObject() ?? new JsonObject();
             if (peerMailboxIncarnation is not null && (!Guid.TryParseExact(peerMailboxIncarnation, "N", out _) || peerMailboxIncarnation != peerMailboxIncarnation.ToLowerInvariant()))
                 throw new InvalidDataException("Invalid peer mailbox incarnation");
             if (root["replyWaits"] is { } retained) replyWaits = retained.AsObject();
@@ -213,6 +215,88 @@ internal sealed partial class MailboxStore
 
     internal long LastSequence { get { lock (gate) return next; } }
 
+    internal JsonArray HoldNoticeTargets(string recipient, long sequence)
+    {
+        lock (gate)
+        {
+            var rows = entries.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+                (long?)e["sequence"] <= sequence && ((bool?)e["started"] != true || e["steerBatch"] is not null && (bool?)e["steerHandoff"] != true) &&
+                (bool?)e["delivered"] != true && (string?)e["sender"] is { } sender && sender != "service");
+            return new JsonArray(rows.GroupBy(e => (string)e["sender"]!, StringComparer.Ordinal).Select(group =>
+            {
+                var first = group.First();
+                return (JsonNode)new JsonObject { ["sender"] = group.Key, ["original"] = first["id"]?.DeepClone(),
+                    ["machineOrigin"] = first["machineOrigin"]?.DeepClone() };
+            }).ToArray());
+        }
+    }
+
+    static string HoldNoticeKey(string recipient, SessionHold hold) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{recipient}\0{hold.Since:O}\0{hold.Sequence}")));
+
+    internal string[] EnqueueHoldNotices(string recipient, SessionHold hold) => EnqueueHoldNotices(recipient, hold, HoldNoticeTargets(recipient, hold.Sequence));
+
+    // The durable ledger makes a retry safe even if a notice was delivered and evicted.
+    internal string[] EnqueueHoldNotices(string recipient, SessionHold hold, JsonArray targets)
+    {
+        var holdId = HoldNoticeKey(recipient, hold);
+        lock (gate)
+        {
+            if (holdNoticeLedger.ContainsKey(holdId)) return [];
+            var copy = entries.DeepClone().AsArray();
+            var pending = targets.OfType<JsonObject>().ToArray();
+            var senders = pending.Select(e => (string)e["sender"]!).ToArray();
+            if (senders.Length == 0) return [];
+            var trimmed = trimmedThrough;
+            while (copy.Count + senders.Length > capacity)
+            {
+                var evict = copy.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable);
+                if (evict is null) throw new InvalidOperationException("Mailbox storage is full of pending messages");
+                trimmed = Math.Max(trimmed, (long)evict["sequence"]!); copy.Remove(evict);
+            }
+            var sequence = next;
+            foreach (var sender in senders)
+            {
+                var original = pending.First(e => (string?)e["sender"] == sender);
+                var notice = new JsonObject { ["id"] = Guid.NewGuid().ToString("N"), ["sequence"] = ++sequence,
+                    ["sender"] = "service", ["recipient"] = sender, ["text"] = $"Your waiting messages to session_id {recipient} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend.",
+                    ["delivered"] = false, ["delivery"] = "queue" };
+                if (original["machineOrigin"] is JsonObject origin)
+                {
+                    notice["holdMachine"] = origin.DeepClone();
+                    notice["holdOriginal"] = original["original"]!.DeepClone();
+                    notice["holdSession"] = recipient;
+                }
+                copy.Add((JsonNode)notice);
+            }
+            var ledger = holdNoticeLedger.DeepClone().AsObject(); ledger[holdId] = true;
+            Save(copy, sequence, trimmed, completionClaimId: "hold-notice:" + holdId, newHoldNoticeLedger: ledger);
+            return senders;
+        }
+    }
+
+    internal void ForgetHoldNoticeLedger(string recipient, SessionHold hold)
+    {
+        lock (gate)
+        {
+            var id = HoldNoticeKey(recipient, hold);
+            if (!holdNoticeLedger.ContainsKey(id)) return;
+            var ledger = holdNoticeLedger.DeepClone().AsObject(); ledger.Remove(id);
+            Save(entries.DeepClone().AsArray(), next, newHoldNoticeLedger: ledger);
+        }
+    }
+
+    internal void PruneHoldNoticeLedger(IEnumerable<(string Recipient, SessionHold Hold)> pending)
+    {
+        var keep = pending.Select(x => HoldNoticeKey(x.Recipient, x.Hold)).ToHashSet(StringComparer.Ordinal);
+        lock (gate)
+        {
+            var ledger = holdNoticeLedger.DeepClone().AsObject();
+            foreach (var key in ledger.Select(p => p.Key).Where(key => !keep.Contains(key)).ToArray()) ledger.Remove(key);
+            if (ledger.Count != holdNoticeLedger.Count) Save(entries.DeepClone().AsArray(), next, newHoldNoticeLedger: ledger);
+        }
+    }
+
     // Snapshot candidates in FIFO order. Only ordinary, unstarted mail can join a steer.
     internal IReadOnlyList<JsonObject> SteerCandidates(string recipient)
     {
@@ -247,8 +331,21 @@ internal sealed partial class MailboxStore
             foreach (var expected in batch)
             {
                 var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] && (long?)e["sequence"] == (long?)expected["sequence"]);
-                if (row is not null && (bool?)row["delivered"] != true) { row.Remove("started"); row.Remove("steerBatch"); }
+                if (row is not null && (bool?)row["delivered"] != true) { row.Remove("started"); row.Remove("steerBatch"); row.Remove("steerHandoff"); }
             }
+            Save(copy, next);
+        }
+    }
+
+    internal void MarkSteerHandoff(string recipient, string batchId)
+    {
+        lock (gate)
+        {
+            var copy = entries.DeepClone().AsArray();
+            var batch = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+                (string?)e["steerBatch"] == batchId && (bool?)e["started"] == true && (bool?)e["delivered"] != true).ToArray();
+            if (batch.Length == 0) return;
+            foreach (var row in batch) row["steerHandoff"] = true;
             Save(copy, next);
         }
     }
@@ -470,7 +567,7 @@ internal sealed partial class MailboxStore
     void Save(JsonArray replacement, long sequence, long? trimmed = null, JsonObject? waits = null, JsonObject? assigned = null,
         string? completionClaimId = null, bool completionClaimStarted = false, JsonObject? receipts = null,
         string? newCompletionStream = null, long? newCompletionNext = null, string? newPeerMailboxIncarnation = null,
-        JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null)
+        JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
         if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain; reconcile before writing");
         var root = new JsonObject { ["next"] = sequence, ["entries"] = replacement, ["trimmedThrough"] = trimmed ?? trimmedThrough };
@@ -479,6 +576,7 @@ internal sealed partial class MailboxStore
         if (receipts is not null || completionReceipts.Count > 0) root["completionReceipts"] = receipts ?? completionReceipts.DeepClone();
         if (newMachineReceipts is not null || machineReceipts.Count > 0) root["machineReceipts"] = newMachineReceipts ?? machineReceipts.DeepClone();
         if (newMachineOutbounds is not null || machineOutbounds.Count > 0) root["machineOutbounds"] = newMachineOutbounds ?? machineOutbounds.DeepClone();
+        if (newHoldNoticeLedger is not null || holdNoticeLedger.Count > 0) root["holdNoticeLedger"] = newHoldNoticeLedger ?? holdNoticeLedger.DeepClone();
         var peerIncarnation = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
         if (peerIncarnation is not null) root["peerMailboxIncarnation"] = peerIncarnation;
         var stream = newCompletionStream ?? completionStream;
@@ -502,6 +600,7 @@ internal sealed partial class MailboxStore
         if (receipts is not null) completionReceipts = receipts;
         if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
         if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
+        if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
         completionStream = stream; completionNext = newCompletionNext ?? completionNext;
         peerMailboxIncarnation = peerIncarnation;
         next = sequence;
@@ -568,6 +667,7 @@ internal sealed partial class MailboxStore
                 completionReceipts = disk["completionReceipts"]?.AsObject() ?? new JsonObject();
                 machineReceipts = disk["machineReceipts"]?.AsObject() ?? new JsonObject();
                 machineOutbounds = disk["machineOutbounds"]?.AsObject() ?? new JsonObject();
+                holdNoticeLedger = disk["holdNoticeLedger"]?.AsObject() ?? new JsonObject();
                 peerMailboxIncarnation = (string?)disk["peerMailboxIncarnation"];
                 if (peerMailboxIncarnation is not null && (!Guid.TryParseExact(peerMailboxIncarnation, "N", out _) || peerMailboxIncarnation != peerMailboxIncarnation.ToLowerInvariant()))
                     throw new InvalidDataException("Invalid peer mailbox incarnation");

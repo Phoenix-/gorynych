@@ -39,6 +39,48 @@ public sealed class MachineMessageTests
 
     [TestMethod]
     [Timeout(90000, CooperativeCancellation = true)]
+    public async Task HeldRemoteReceiptsAndWaitingSenderNotice()
+    {
+        var workDir = TestDirs.New(); var homeDir = TestDirs.New();
+        var pipe = "gorynych-peer-hold-" + Guid.NewGuid().ToString("N");
+        var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
+        await using var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
+        Add(work, "work-id", "Work");
+        using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
+        await using var home = new Conductor(new ConductorOptions { DataDirectory = homeDir, ServiceId = "home", MachineName = "home" }, [Adapter(homePrompts)]);
+        Add(home, "home-id", "Home");
+        try
+        {
+            await Wait(() => home.MachineConnection("work") is not null && home.PeerListAsync(null, false, CancellationToken.None)
+                .GetAwaiter().GetResult()["remoteMachines"]![0]!["sessions"]!.AsArray().Count > 0);
+            var gate = work.Feed("work-id").TurnGate; await gate.WaitAsync();
+            string original;
+            try
+            {
+                var sent = await home.SendMachineMessageAsync("home-id", "work-id", "waiting", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
+                original = (string)sent!["messageId"]!;
+                await work.CompletionUserCancelAsync("work-id", new JsonObject { ["sessionId"] = "work-id" });
+                var held = await home.SendMachineMessageAsync("home-id", "work-id", "later", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
+                Assert.AreEqual("held", (string?)held?["status"]); Assert.AreEqual("user", (string?)held?["heldBy"]);
+                await Wait(() => home.PeerListAsync(null, false, CancellationToken.None).GetAwaiter().GetResult()["remoteMachines"]![0]!["sessions"]!
+                    .AsArray().Any(s => (string?)s?["session_id"] == "work-id" && (string?)s?["status"] == "held (stopped by the user)"));
+            }
+            finally { gate.Release(); }
+            await Wait(() => homePrompts.Any(p => p.Contains("user stopped")));
+            Assert.AreEqual(1, homePrompts.Count(p => p.Contains("user stopped")));
+            StringAssert.Contains(homePrompts.Single(p => p.Contains("user stopped")), "work-id");
+            Assert.IsFalse(workPrompts.Any(p => p.Contains("waiting") || p.Contains("later")));
+            await home.CompletionUserCancelAsync("home-id", new JsonObject { ["sessionId"] = "home-id" });
+            var reply = await work.SendMachineReplyAsync("work-id", original, "reply to held home", Guid.NewGuid().ToString("N"), CancellationToken.None);
+            Assert.AreEqual("held", (string?)reply?["status"]); Assert.AreEqual("user", (string?)reply?["heldBy"]);
+        }
+        finally { stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [Timeout(90000, CooperativeCancellation = true)]
     public async Task MessagesBothWaysDedupeAcrossRestartAndRejectInvalidTargets()
     {
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();

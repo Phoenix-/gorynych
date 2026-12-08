@@ -79,6 +79,21 @@ public sealed class PeersMailboxTests
     }
 
     [TestMethod]
+    [DataRow("send_message", "session_id")]
+    [DataRow("reply_message", "message_id")]
+    public async Task HeldReceiptIsReturnedToPeer(string tool, string field)
+    {
+        var route = Route((_, _, _) => Task.FromResult<JsonNode?>(new JsonObject
+        { ["messageId"] = "accepted-id", ["status"] = "held", ["heldBy"] = "user", ["delivery"] = "queue" }));
+        using var http = new HttpClient(new FailHttp());
+        var result = await PeersServer.CallAsync(http, route, "token", null, tool,
+            new JsonObject { [field] = "target", ["text"] = "hello" }, CancellationToken.None);
+        Assert.AreEqual(false, (bool?)result["isError"]);
+        var receipt = JsonNode.Parse((string)result["content"]![0]!["text"]!)!;
+        Assert.AreEqual("held", (string?)receipt["status"]); Assert.AreEqual("user", (string?)receipt["heldBy"]);
+    }
+
+    [TestMethod]
     [DataRow("send_message", "session_id", GorynychProtocol.MethodSendMessage, "sessionId")]
     [DataRow("reply_message", "message_id", GorynychProtocol.MethodReplyMessage, "messageId")]
     public async Task RetriesLostResponseWithSameIdAndReturnsReceipt(string tool, string input, string method, string field)

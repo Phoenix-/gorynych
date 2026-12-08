@@ -272,6 +272,8 @@ public sealed partial class Conductor : IAsyncDisposable
         Directory.CreateDirectory(journalDirectory);
         store = new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
         store.ReconcileSpawnAssignments();
+        foreach (var r in store.All().Where(r => r.Hold?.Owner == "user" && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
+            recoveredHeldSpawns.TryAdd(r.SessionId, 0);
         uiMetadata = new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
         if (options.CompletionConfiguration is { } configured &&
             !string.IsNullOrWhiteSpace(configured.Project) && configured.Project.Length <= 512 &&
@@ -3453,7 +3455,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             use.Feed.Handed(key);
             if (oldHold?.Owner != "user") return;
-            store.Update(prompt.SessionId, use.Record.Agent, r =>
+            lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
             {
                 if (r.Hold?.Owner == "user" && r.Hold.Since == oldHold.Since && r.Hold.Sequence == oldHold.Sequence)
                 { r.Hold = null; liftedUserHold = true; }
@@ -3524,7 +3526,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 (insertion is null || insertion.Journaled))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
-            if (liftedUserHold) { QueueMailbox(prompt.SessionId); QueueReportDeliveries(prompt.SessionId); }
+            if (liftedUserHold) { QueueMailbox(prompt.SessionId); QueueReportDeliveries(prompt.SessionId); QueueRecoveredHeldSpawn(prompt.SessionId); }
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
             // learns why here rather than waiting for a turn that did not start.
             if (handedSignal is { Task.IsCompleted: false })
@@ -3646,6 +3648,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
                 return new(InsertOutcome.RouteChanged, messageId);
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
+            if (request.Origin is MailboxInsertOrigin originMail) mailbox.MarkSteerHandoff(request.SessionId, originMail.MessageReference);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -4276,9 +4279,23 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client")
             {
-                var sequence = mailbox.LastSequence;
-                store.Update(sessionId, record.Agent, r => r.Hold = new SessionHold
-                { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence }, durable: true);
+                lock (holdAdmissionGate)
+                {
+                    var sequence = mailbox.LastSequence;
+                    var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
+                    var targets = mailbox.HoldNoticeTargets(sessionId, sequence);
+                    store.Update(sessionId, record.Agent, r =>
+                    {
+                        r.Hold = hold;
+                        if (targets.Count > 0)
+                        {
+                            r.HoldNoticeBacklog ??= [];
+                            r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
+                                ["since"] = hold.Since.ToString("O"), ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
+                        }
+                    }, durable: true);
+                    QueueHoldNotices(sessionId);
+                }
             }
             if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
             var forwarded = @params?.DeepClone();
@@ -5357,7 +5374,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             await feed.PublishAsync(info, except: null, () => { });
             // Listed from here: announced as added, with its parent and name in the one change.
-            record = store.CommitSpawnAssignment(id, assignmentId);
+            record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved());
             if (title is not null && host.CanSetTitle) await SetNativeTitleAsync(host, rpc, id, title);
         }
         catch
@@ -5427,6 +5444,23 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>The first turn of a spawned session. Holds the session's turn gate, taken before the spawn returned.</summary>
     internal Action? BeforeSpawnAssignmentClaim { get; set; }
     internal Func<Task>? BeforeSpawnForwardForTests { get; set; }
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> recoveredHeldSpawns = new(StringComparer.Ordinal);
+
+    void QueueRecoveredHeldSpawn(string sessionId)
+    {
+        if (!recoveredHeldSpawns.TryRemove(sessionId, out _)) return;
+        Track(Task.Run(async () =>
+        {
+            var record = store.Get(sessionId);
+            if (record is not { Deleted: false, ParentSessionId: { } parentId, SpawnAssignment: { } assignment } ||
+                (string?)assignment["delivery"] != "queued" || (string?)assignment["initialPrompt"] is not { } prompt ||
+                store.Get(parentId) is not { } parent) return;
+            var feed = Feed(sessionId);
+            await feed.TurnGate.WaitAsync(cleanupStop.Token);
+            feed.Activity.Begin();
+            await SpawnedTurnAsync(feed, record, parent, prompt, (bool?)assignment["initialApproved"] == true);
+        }));
+    }
 
     async Task SpawnedTurnAsync(SessionFeed feed, SessionRecord record, SessionRecord parent, string prompt, bool approved)
     {
@@ -5867,7 +5901,8 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!listed && after.Listed) AnnounceList(after.SessionId, after.Agent, "added");
         else if (listed && !after.Listed) AnnounceList(after.SessionId, after.Agent, "removed");
         else if (!after.Listed) return;
-        else if (before!.Title != after.Title || before.Cwd != after.Cwd || before.ParentSessionId != after.ParentSessionId || before.Archived != after.Archived)
+        else if (before!.Title != after.Title || before.Cwd != after.Cwd || before.ParentSessionId != after.ParentSessionId || before.Archived != after.Archived ||
+            before.Hold?.Owner != after.Hold?.Owner)
             AnnounceList(after.SessionId, after.Agent, "updated");
         else if (before.UpdatedAt != after.UpdatedAt) AnnounceActivity(after.SessionId, after.Agent);
     }
@@ -6877,7 +6912,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 ["agent"] = r.Agent,
                 ["title"] = r.Title,
                 ["cwd"] = FolderPath.Normalize(r.Cwd),
-                ["status"] = live ? "open" : "saved",
+                ["status"] = r.Hold?.Owner == "user" ? "held (stopped by the user)" : live ? "open" : "saved",
                 ["updated_at"] = r.UpdatedAt.ToString("O", CultureInfo.InvariantCulture),
                 ["parent_session_id"] = r.ParentSessionId,
             };
@@ -6908,7 +6943,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var rows = new JsonArray();
         foreach (var (record, live) in entries.Skip(offset).Take(options.ListPageSize))
             rows.Add((JsonNode)new JsonObject { ["session_id"] = record.SessionId, ["agent"] = record.Agent,
-                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = live ? "open" : "saved",
+                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = record.Hold?.Owner == "user" ? "held (stopped by the user)" : live ? "open" : "saved",
                 ["updated_at"] = record.UpdatedAt.ToString("O", CultureInfo.InvariantCulture), ["parent"] = record.ParentSessionId });
         return new JsonObject { ["sessions"] = rows, ["nextCursor"] = offset + rows.Count < entries.Count ? EncodeCursor(offset + rows.Count) : null };
     }

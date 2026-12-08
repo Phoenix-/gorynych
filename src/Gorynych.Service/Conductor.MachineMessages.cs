@@ -7,6 +7,54 @@ public sealed partial class Conductor
 {
     internal JsonRpcConnection? MachineConnection(string name) => machinePeers.Connection(name);
 
+    async Task PumpMachineHoldNoticesAsync(string recipient)
+    {
+        try
+        {
+            while (!cleanupStop.IsCancellationRequested && !Draining)
+            {
+                var item = mailbox.Read(recipient, 0, 1, pendingOnly: true).FirstOrDefault();
+                if (item is null) break;
+                if (item["holdMachine"] is not JsonObject route || (string?)route["machine"] is not { } machine ||
+                    (string?)route["sessionId"] is not { } remoteSession || (string?)item["holdSession"] is not { } source ||
+                    (string?)item["holdOriginal"] is not { } original || (string?)item["id"] is not { } id)
+                    throw new InvalidDataException("Invalid machine hold notice");
+                var rpc = machinePeers?.Connection(machine);
+                if (rpc is null) { await Task.Delay(TimeSpan.FromSeconds(5), cleanupStop.Token); continue; }
+                var origin = new JsonObject { ["sessionId"] = source, ["agent"] = "service",
+                    ["title"] = null, ["machine"] = MachineName, ["fullAccess"] = false };
+                var args = new JsonObject { ["sessionId"] = remoteSession, ["text"] = (string?)item["text"], ["from"] = origin,
+                    ["inReplyTo"] = original, ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = id,
+                        ["gorynych/originMessageId"] = id, ["gorynych/holdNotice"] = true } };
+                try
+                {
+                    await SendMachineWireAsync(machine, rpc, args, cleanupStop.Token);
+                    mailbox.MarkDelivered(id, recipient);
+                }
+                catch (Exception e) when (e is IOException or JsonRpcException or InvalidOperationException or UnauthorizedAccessException)
+                {
+                    ServiceLog.Warn($"peer {machine}: hold notice waits: {e.Message}");
+                    await Task.Delay(TimeSpan.FromSeconds(5), cleanupStop.Token);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            ServiceLog.Warn($"machine hold notice {recipient}: {e.Message}");
+            try { await Task.Delay(TimeSpan.FromSeconds(5), cleanupStop.Token); } catch (OperationCanceledException) { }
+        }
+        finally
+        {
+            lock (mailboxGate)
+            {
+                mailboxWorkers.Remove(recipient);
+                if (!cleanupStop.IsCancellationRequested && !Draining && mailbox.Read(recipient, 0, 1, pendingOnly: true).Count > 0)
+                    QueueMailbox(recipient);
+            }
+        }
+    }
+
     internal async Task<JsonNode?> SendMachineReplyAsync(string sender, string originalId, string text, string requestId, CancellationToken ct)
     {
         var original = mailbox.Find(originalId);
@@ -29,12 +77,13 @@ public sealed partial class Conductor
         var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["from"] = origin, ["inReplyTo"] = originalId,
             ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = requestId, ["gorynych/originMessageId"] = requestId } };
         var accepted = await SendMachineWireAsync(machine, rpc, args, ct);
-        try { mailbox.RecordMachineReplyAcceptance(originalId, sender, accepted); }
+        try { mailbox.RecordMachineReplyAcceptance(originalId, sender, (string)accepted["messageId"]!); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             throw new JsonRpcException(JsonRpcException.InternalError, $"The reply was accepted by machine \"{machine}\", but its local confirmation could not be saved. Do not send it again; check with the recipient.");
         }
-        return new JsonObject { ["messageId"] = accepted, ["status"] = "accepted", ["delivery"] = "queue" };
+        accepted["delivery"] = "queue";
+        return accepted;
     }
 
     async Task SendMachineTurnResultAsync(PeerTurnIdentity turn, JsonObject route, string text, CancellationToken ct)
@@ -55,7 +104,7 @@ public sealed partial class Conductor
             var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["inReplyTo"] = turn.MessageId, ["from"] = origin,
                 ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = key, ["gorynych/originMessageId"] = key, ["gorynych/turnResult"] = true } };
             var accepted = await SendMachineWireAsync(machine, rpc, args, ct);
-            mailbox.AssociateMachineOutbound(key, accepted);
+            mailbox.AssociateMachineOutbound(key, (string)accepted["messageId"]!);
         }
         catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException)
         { Log($"peer {machine}: turn result for {turn.MessageId} dropped: {e.Message}"); }
@@ -93,13 +142,14 @@ public sealed partial class Conductor
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
         var args = new JsonObject { ["sessionId"] = target, ["text"] = text, ["from"] = origin,
             ["_meta"] = new JsonObject { ["gorynych/idempotencyKey"] = requestId, ["gorynych/originMessageId"] = requestId } };
-        var messageId = await SendMachineWireAsync(canonical, rpc, args, ct);
-        try { mailbox.AssociateMachineOutbound(requestId, messageId); }
+        var receipt = await SendMachineWireAsync(canonical, rpc, args, ct);
+        try { mailbox.AssociateMachineOutbound(requestId, (string)receipt["messageId"]!); }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
-        return new JsonObject { ["messageId"] = messageId, ["status"] = "accepted", ["machine"] = canonical, ["delivery"] = "queue" };
+        receipt["machine"] = canonical; receipt["delivery"] = "queue";
+        return receipt;
     }
 
-    async Task<string> SendMachineWireAsync(string machine, JsonRpcConnection first, JsonObject args, CancellationToken ct)
+    async Task<JsonObject> SendMachineWireAsync(string machine, JsonRpcConnection first, JsonObject args, CancellationToken ct)
     {
         var rpc = first;
         var deadline = long.MaxValue;
@@ -108,11 +158,17 @@ public sealed partial class Conductor
             try
             {
                 var remaining = deadline == long.MaxValue ? TimeSpan.FromSeconds(30) : TimeSpan.FromMilliseconds(Math.Max(1, deadline - Environment.TickCount64));
-                var response = await rpc.SendRequestAsync("_gorynych/peer/send", args.DeepClone(), ct).WaitAsync(remaining, ct);
+                var method = (bool?)args["_meta"]?["gorynych/holdNotice"] == true ? "_gorynych/peer/hold_notice" : "_gorynych/peer/send";
+                var response = await rpc.SendRequestAsync(method, args.DeepClone(), ct).WaitAsync(remaining, ct);
                 if (response?["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var messageId) ||
                     !Guid.TryParseExact(messageId, "N", out _) || messageId != messageId.ToLowerInvariant())
                     throw new IOException("Invalid peer acceptance");
-                return messageId;
+                var held = (string?)response?["status"] == "held" && (string?)response?["heldBy"] == "user";
+                if (!held && response?["status"] is not null && (string?)response["status"] != "accepted")
+                    throw new IOException("Invalid peer acceptance status");
+                var receipt = new JsonObject { ["messageId"] = messageId, ["status"] = held ? "held" : "accepted" };
+                if (held) receipt["heldBy"] = "user";
+                return receipt;
             }
             catch (Exception e) when (e is IOException or TimeoutException or ObjectDisposedException || e is OperationCanceledException && !ct.IsCancellationRequested)
             {
@@ -134,6 +190,12 @@ public sealed partial class Conductor
     {
         if (Draining) throw Restarting();
         var target = RequiredMailboxText(request.Params, "sessionId");
+        JsonObject Receipt(string id)
+        {
+            var item = mailbox.Find(id);
+            var held = item is not null && (bool?)item["delivered"] != true && store.Get(target)?.Hold?.Owner == "user";
+            return new JsonObject { ["messageId"] = id, ["status"] = held ? "held" : "accepted", ["heldBy"] = held ? "user" : null };
+        }
         var text = RequiredMailboxText(request.Params, "text");
         var key = RequiredMailboxText(request.Params?["_meta"], "gorynych/idempotencyKey");
         var from = request.Params?["from"] as JsonObject ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "from is required");
@@ -146,6 +208,7 @@ public sealed partial class Conductor
         var senderFullAccess = (bool?)from["fullAccess"] == true;
         var inReplyTo = (string?)request.Params?["inReplyTo"];
         var automatic = (bool?)request.Params?["_meta"]?["gorynych/turnResult"] == true;
+        var holdNotice = request.Method == "_gorynych/peer/hold_notice";
         var proposedId = (string?)request.Params?["_meta"]?["gorynych/originMessageId"];
         if (automatic && inReplyTo is null || proposedId is not null && (proposedId != key || !Guid.TryParseExact(proposedId, "N", out _)))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid reply correlation or proposed message ID");
@@ -153,15 +216,24 @@ public sealed partial class Conductor
         if (fromSession.Length > 512 || agent.Length > 128 || title?.Length > 512 || fromSession.Any(char.IsControl) || agent.Any(char.IsControl) || (title?.Any(char.IsControl) ?? false))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid sender identity");
         var origin = new JsonObject { ["sessionId"] = fromSession, ["agent"] = agent, ["title"] = title, ["machine"] = peer, ["fullAccess"] = senderFullAccess };
+        if (holdNotice && (automatic || inReplyTo is null ||
+            text != $"Your waiting messages to session_id {fromSession} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend."))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid hold notice correlation");
         try
         {
-            if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is { } existing)
+            lock (holdAdmissionGate)
+            {
+            if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId, holdNotice) is { } existing)
             {
                 QueueMailbox(target);
-                return new JsonObject { ["messageId"] = existing };
+                return Receipt(existing);
+            }
             }
         }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
+
+        if (holdNotice && !mailbox.IsMachineReplyRoute(peer, inReplyTo, target, fromSession))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid hold notice correlation");
 
         if (store.Get(target) is not { Deleted: false, Archived: false })
             throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
@@ -172,13 +244,16 @@ public sealed partial class Conductor
         await archiveGate.WaitAsync(ct);
         try
         {
+            JsonObject receipt;
+            lock (holdAdmissionGate)
+            {
             if (store.Get(target) is not { Deleted: false, Archived: false })
                 throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
-            if (InFullAccess(target) && !senderFullAccess)
+            if (InFullAccess(target) && !senderFullAccess && !holdNotice)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, $"session_id {target} on machine \"{MachineName}\" runs in full access and the sending session does not. Cross-machine approval is unavailable; the user can relay the message by hand.");
             Promote(use.Record);
             string messageId;
-            try { messageId = mailbox.AcceptMachine(peer, key, target, text, origin, inReplyTo, automatic, proposedId); }
+            try { messageId = mailbox.AcceptMachine(peer, key, target, text, origin, inReplyTo, automatic, proposedId, holdNotice); }
             catch (InvalidOperationException e) when (e.Message == "Machine peer deduplication store is full")
             { throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Machine \"{MachineName}\" cannot accept the message because its peer deduplication store is full. The message was not accepted. Try again later or ask the user to relay it by hand."); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -187,10 +262,10 @@ public sealed partial class Conductor
                 // recovered pending entry, even before the sender has a chance to retry.
                 try
                 {
-                    if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId) is { } recovered)
+                    if (mailbox.FindMachineReceipt(peer, key, target, text, origin, inReplyTo, automatic, proposedId, holdNotice) is { } recovered)
                     {
                         QueueMailbox(target);
-                        return new JsonObject { ["messageId"] = recovered };
+                        return Receipt(recovered);
                     }
                 }
                 catch (Exception recovery) when (recovery is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -199,8 +274,10 @@ public sealed partial class Conductor
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
             QueueMailbox(target);
+            receipt = Receipt(messageId);
+            }
             if (options.MachineAcceptedForTests is { } accepted) await accepted();
-            return new JsonObject { ["messageId"] = messageId };
+            return receipt;
         }
         finally { archiveGate.Release(); }
     }

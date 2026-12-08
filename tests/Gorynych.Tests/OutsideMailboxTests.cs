@@ -28,6 +28,24 @@ public sealed class OutsideMailboxTests
     static JsonNode Payload(JsonNode? response) => JsonNode.Parse((string)response!["result"]!["content"]![0]!["text"]!)!;
 
     [TestMethod]
+    public async Task OutsideSendAndReplyReportHeld()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "outside-held" }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var session = (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = session });
+        await LinkHarness.Until(() => conductor.Store.Get(session)?.Hold is not null, "outside target held").WaitAsync(TimeSpan.FromSeconds(10));
+        var sent = Payload(await Call(client, A, "send_message", new JsonObject { ["session_id"] = session, ["text"] = "hello" }));
+        Assert.AreEqual("held", (string?)sent["status"]); Assert.AreEqual("user", (string?)sent["heldBy"]);
+        var original = Guid.NewGuid().ToString("N");
+        conductor.ReplyMailbox.Accept(original, session, "outside:" + A, "question");
+        var reply = Payload(await Call(client, A, "reply_message", new JsonObject { ["message_id"] = original, ["text"] = "answer" }));
+        Assert.AreEqual("held", (string?)reply["status"]); Assert.AreEqual("user", (string?)reply["heldBy"]);
+    }
+
+    [TestMethod]
     public void BothErasExposePullMailbox()
     {
         foreach (var modern in new[] { false, true })

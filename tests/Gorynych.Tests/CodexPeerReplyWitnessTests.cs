@@ -21,6 +21,20 @@ public sealed class CodexPeerReplyWitnessTests
     };
 
     [TestMethod]
+    [DataRow("user", true)]
+    [DataRow("parent", false)]
+    public void HeldReplyIsProofOnlyWithUserHold(string owner, bool valid)
+    {
+        var thread = Thread(); var done = thread.Begin(1, "prompt")!; thread.Named("native");
+        var call = Call();
+        call.Result!.Content[0]!["text"] = new JsonObject { ["messageId"] = Accepted, ["status"] = "held", ["heldBy"] = owner, ["delivery"] = "queue" }.ToJsonString();
+        thread.BeginPeerReplyEvidence("native", call);
+        var witness = thread.CompletePeerReplyEvidence("native", call);
+        Assert.AreEqual(valid, witness is not null);
+        thread.End(done);
+    }
+
+    [TestMethod]
     public void TerminalEvidenceRequiresCompleteMatchingEdges()
     {
         var t = Thread(); var done = t.Begin(1, "prompt")!; t.Named("native");

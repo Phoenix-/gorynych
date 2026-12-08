@@ -232,6 +232,21 @@ public sealed class UpstreamV2PeerTurnTests
     }
 
     [TestMethod]
+    [DataRow("user", true)]
+    [DataRow("parent", false)]
+    public void HeldReplyEvidenceRequiresUserOwner(string owner, bool valid)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var receipt = new UpstreamV2PeerReceipt("current-message");
+        receipt.ObserveTool(null, new JsonObject { ["toolCallId"] = "reply", ["name"] = "mcp__gorynych__reply_message", ["status"] = "completed",
+            ["rawInput"] = new JsonObject { ["message_id"] = "current-message", ["text"] = "answer" },
+            ["rawOutput"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new JsonObject
+                { ["messageId"] = id, ["status"] = "held", ["heldBy"] = owner, ["delivery"] = "queue" }.ToJsonString() }) });
+        Assert.AreEqual(valid, receipt.TryGetAcceptedMessage(out var accepted));
+        if (valid) Assert.AreEqual(id, accepted);
+    }
+
+    [TestMethod]
     [DataRow(false, true, true, false)]
     [DataRow(true, false, true, false)]
     [DataRow(true, true, false, false)]

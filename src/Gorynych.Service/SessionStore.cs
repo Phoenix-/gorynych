@@ -13,6 +13,8 @@ public sealed class SessionRecord
     /// <summary>A durable stop requested by the person using this session.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SessionHold? Hold { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonArray? HoldNoticeBacklog { get; set; }
     /// <summary>A changed driver must open successfully before journal-only fallback is allowed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SwitchedOpenPending { get; set; }
@@ -124,6 +126,8 @@ public sealed class SessionHold
     public string Owner { get; set; } = "user";
     public DateTimeOffset Since { get; set; }
     public long Sequence { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool NoticesCaptured { get; set; }
 }
 
 public sealed class ServiceState
@@ -204,6 +208,21 @@ public sealed partial class SessionStore
         lock (gate) return records.Values.Select(Clone).ToList();
     }
 
+    internal void CompleteHoldNotice(string sessionId, string noticeId)
+    {
+        lock (writeGate)
+        lock (gate)
+        {
+            if (!records.TryGetValue(sessionId, out var current) || current.HoldNoticeBacklog is null) return;
+            var candidate = Clone(current);
+            var entry = candidate.HoldNoticeBacklog!.OfType<JsonObject>().FirstOrDefault(n => (string?)n["id"] == noticeId);
+            if (entry is null) return;
+            candidate.HoldNoticeBacklog!.Remove(entry);
+            if (candidate.HoldNoticeBacklog.Count == 0) candidate.HoldNoticeBacklog = null;
+            CommitSpawnChange(sessionId, current, candidate);
+        }
+    }
+
     /// <summary>
     /// Runs <paramref name="look"/> with a copy of the record (null when there is none) under the
     /// store's lock, so no change comes in between; like <see cref="Changed"/>, it must not block.
@@ -238,7 +257,7 @@ public sealed partial class SessionStore
 
     // Commit the spawn assignment before it is visible or dispatched. Unlike Update, failed
     // persistence must not expose the candidate in memory or through Changed.
-    internal SessionRecord CommitSpawnAssignment(string sessionId, string assignmentId)
+    internal SessionRecord CommitSpawnAssignment(string sessionId, string assignmentId, string? initialPrompt = null, bool initialApproved = false)
     {
         lock (writeGate)
         lock (gate)
@@ -265,6 +284,11 @@ public sealed partial class SessionStore
             var candidate = Clone(current);
             candidate.SpawnAssignmentId = assignmentId;
             candidate.SpawnAssignment = NewSpawnAssignment(current, assignmentId);
+            if (initialPrompt is not null)
+            {
+                candidate.SpawnAssignment["initialPrompt"] = initialPrompt;
+                candidate.SpawnAssignment["initialApproved"] = initialApproved;
+            }
             candidate.Draft = false;
             var snapshot = records.Values.Select(r => r.SessionId == sessionId ? candidate : evicted is not null && r.SessionId == evicted.SessionId ? evicted : r)
                 .OrderBy(r => r.CreatedAt).ToList();
@@ -384,7 +408,8 @@ public sealed partial class SessionStore
     static SessionRecord Clone(SessionRecord r) => new()
     {
         SessionId = r.SessionId, Agent = r.Agent, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
-        Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Since = r.Hold.Since, Sequence = r.Hold.Sequence },
+        Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Since = r.Hold.Since, Sequence = r.Hold.Sequence, NoticesCaptured = r.Hold.NoticesCaptured },
+        HoldNoticeBacklog = r.HoldNoticeBacklog?.DeepClone().AsArray(),
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,
