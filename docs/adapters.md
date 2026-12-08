@@ -1461,7 +1461,7 @@ Each open replays the whole history, with cost linear in its size; a safe shortc
 upstream revision or cursor, such as the ACP Session Cursors proposal.
 
 **Peer-turn evidence boundary.** On a hosted connection that negotiates v2 with
-`--upstream-acp-v2`, P7 uses the prompt-bound foreground idle after its projected
+`--upstream-acp-v2 claude-acp`, P7 uses the prompt-bound foreground idle after its projected
 updates. It correlates the foreground `reply_message` tool calls with their receipts.
 V1 stays off. In `claude-agent-acp` 0.115.0's installed
 `dist/v1/acp-agent.js:3110-3131`, the SDK consumer pulls messages sequentially; lines
@@ -1488,7 +1488,7 @@ History made outside is caught up using a full `session/load` replay aligned wit
 Each open replays the whole history, with cost linear in its size; a safe shortcut needs an
 upstream revision or cursor, such as the ACP Session Cursors proposal.
 
-`--upstream-acp-v2` selects ACP v2 when the installed adapter supports it. The service
+`--upstream-acp-v2 codex-acp` offers ACP v2 to Codex ACP alone. The service
 projects the native prompt, updates, child transcripts, and background inventory to
 its v1 client face. Codex ACP 2.13.0 advertises `_session/steering` on both protocols,
 including the `promptRequired` idle behavior the service requests.

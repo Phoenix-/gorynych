@@ -192,6 +192,12 @@ public sealed class ServiceLaunchTests
             (["task", "start"], "task takes install or uninstall, not 'start'"),
             (["task", "install", "--console"], "task install does not take '--console'"),
             (["task", "uninstall", "--data", "d"], "task uninstall does not take '--data'"),
+            (["--upstream-acp-v2", "codex"], "--upstream-acp-v2 takes a comma-separated list of claude-acp and codex-acp, not 'codex'"),
+            (["--upstream-acp-v2", "claude-acp,codex"], "--upstream-acp-v2 takes a comma-separated list of claude-acp and codex-acp, not 'claude-acp,codex'"),
+            (["--upstream-acp-v2", "codex-acp,"], "--upstream-acp-v2 takes a comma-separated list of claude-acp and codex-acp, not 'codex-acp,'"),
+            (["--upstream-acp-v2", ""], "--upstream-acp-v2 takes a comma-separated list of claude-acp and codex-acp, not ''"),
+            (["--upstream-acp-v2", "codex-acp", "--upstream-acp-v2"], "--upstream-acp-v2 is given twice"),
+            (["shutdown", "--upstream-acp-v2", "codex-acp"], "shutdown does not take '--upstream-acp-v2'"),
             (["--claude-transport", "pty"], "--claude-transport takes headless or tui, not 'pty'"),
             (["--claude-channels", "yes"], "--claude-channels takes ask, accept or decline, not 'yes'"),
             (["task", "install", "--unload-after", "-1"], "--unload-after takes a number of minutes, 0 or more, not '-1'"),
@@ -199,6 +205,32 @@ public sealed class ServiceLaunchTests
             (["--unload-after", "1e300"], "--unload-after takes a number of minutes, 0 or more, not '1e300'"),
         })
             Assert.AreEqual(problem, Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(wrong)).Problem, string.Join(' ', wrong));
+    }
+
+    [TestMethod]
+    [DataRow(false, null, false, false)]
+    [DataRow(true, null, true, true)]
+    [DataRow(true, "codex-acp", false, true)]
+    [DataRow(true, "claude-acp", true, false)]
+    [DataRow(true, "claude-acp, codex-acp", true, true)]
+    public void UpstreamAcpV2SelectionSurvivesServiceLaunchAndRestore(bool given, string? names, bool claude, bool codex)
+    {
+        string[] selection = !given ? [] : names is null ? ["--upstream-acp-v2"] : ["--upstream-acp-v2", names];
+        var bridge = CommandLine.Parse(["acp", "--agent", "codex-acp", "--pipe", "p", .. selection, "--hosts", "on"]);
+        var startupArgs = bridge.ServiceArguments("--pipe");
+        string[] expected = [.. selection, "--hosts", "on"];
+        CollectionAssert.AreEqual(expected, startupArgs);
+        var install = CommandLine.Parse(["task", "install", .. selection]);
+        CollectionAssert.AreEqual(selection, install.ServiceArguments());
+        var service = CommandLine.Parse([.. startupArgs]);
+        var restored = CommandLine.Parse([.. service.PersistentServiceArguments()]);
+        foreach (var line in new[] { service, restored })
+        {
+            Assert.AreEqual(claude, line.UpstreamAcpV2For("claude-acp"));
+            Assert.AreEqual(codex, line.UpstreamAcpV2For("codex-acp"));
+            Assert.IsFalse(line.UpstreamAcpV2For("claude"));
+            Assert.IsFalse(line.UpstreamAcpV2For("codex"));
+        }
     }
 
     /// <summary>

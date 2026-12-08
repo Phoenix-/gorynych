@@ -495,7 +495,7 @@ The complete list of observed AIR tasks goes into `backgroundKnown`. It keeps th
 and host alive during cleanup and rotation until the tasks end. An empty AIR list clears
 its own hold; other work remains unknown. The service consumes the vendor events before
 client delivery and retains the current list in host state, independently of journal replay.
-With `--upstream-acp-v2` and negotiated v2, both adapters report the complete live
+Each adapter selected by `--upstream-acp-v2` that negotiates v2 reports the complete live
 `background` snapshot in the existing v1 session state. Terminal, tool call, and child
 session references come from the snapshot. Null or omission reports unknown while keeping
 any existing hold. A concrete empty snapshot releases it. Confirmed live with background

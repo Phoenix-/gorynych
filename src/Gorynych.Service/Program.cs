@@ -148,7 +148,7 @@ string? hostToken = null;
 if (hosted)
 {
     hostToken = Gorynych.Service.Hosts.HostNames.EnsureToken(dataDirectory);
-    hosts = new Gorynych.Service.Hosts.ProcessHostLauncher(Environment.ProcessPath!, pipeName, dataDirectory, a => AdapterArguments(line, a));
+    hosts = new Gorynych.Service.Hosts.ProcessHostLauncher(Environment.ProcessPath!, pipeName, dataDirectory, line.AdapterArguments);
     ServiceLog.Info($"service: the adapters run in hosts, which a restart leaves running (pipe {Gorynych.Service.Hosts.HostNames.Pipe(pipeName)})");
 }
 
@@ -268,36 +268,12 @@ static IAgentAdapter UpstreamAcpAdapter(CommandLine line, string dataDirectory, 
 {
     var adapter = new UpstreamAdapter(name, line.Value($"--{name}-executable"),
         Path.Combine(dataDirectory, name), ServiceLog.Info);
-    return line.Flag("--upstream-acp-v2") ? new UpstreamV2Adapter(adapter) : adapter;
-}
-
-// The service's options a host needs for its adapter.
-// The options of the service's that an adapter's host runs with: those of that adapter. They are
-// part of a host's generation, so a service restarted with other ones moves the sessions to new hosts.
-static List<string> AdapterArguments(CommandLine line, string adapter)
-{
-    var args = new List<string>();
-    (string[] Values, string[] Flags) mine = adapter switch
-    {
-        "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel", "--peer-turn-replies"]),
-        "codex" => ([], ["--peer-turn-replies"]),
-        "dsh" => ([], ["--no-peers"]),
-        "omp" => (["--omp-executable"], ["--no-peers"]),
-        "claude-acp" or "codex-acp" => ([$"--{adapter}-executable"], ["--upstream-acp-v2"]),
-        _ => ([], []),
-    };
-    if ((adapter is "claude" or "codex" || adapter == "claude-acp" && line.Flag("--upstream-acp-v2")) &&
-        !line.Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
-    foreach (var name in mine.Values)
-        if (line.Value(name) is { } value) args.AddRange([name, value]);
-    foreach (var flag in mine.Flags)
-        if (line.Flag(flag) && !args.Contains(flag) && !(flag == "--peer-turn-replies" && line.Flag("--no-peer-turn-replies"))) args.Add(flag);
-    return args;
+    return line.UpstreamAcpV2For(name) ? new UpstreamV2Adapter(adapter) : adapter;
 }
 
 static Gorynych.Service.Hosts.HostGeneration? Generation(CommandLine line, string adapter, string build, IEnumerable<IAgentAdapter> adapters)
 {
-    var args = AdapterArguments(line, adapter);
+    var args = line.AdapterArguments(adapter);
     if (adapters.FirstOrDefault(a => a.Name == adapter) is IGenerationIdentity identity)
     {
         if (identity.GenerationIdentity is not { } value) return null;

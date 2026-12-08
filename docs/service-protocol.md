@@ -92,13 +92,17 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 
 Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh]
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
-[--claude-channels ask|accept|decline] [--hosts on|off] [--ahp off|on|<port>] [--no-channel] [--no-peers] [--console]`.
+[--claude-channels ask|accept|decline] [--hosts on|off] [--upstream-acp-v2 [<adapters>]]
+[--ahp off|on|<port>] [--no-channel] [--no-peers] [--console]`.
 `--ahp` turns on the [AHP face](ahp-face.md) for VS Code's Agents window, on `ws://127.0.0.1:<port>/ahp`
 (`on` is port 8766): off by default while it is built. Its token is `ahp.token` in the data
 folder, made at its first start. A port another process holds leaves the face off, said in the
 log and in `status`; the ACP side runs on.
 `--hosts` runs each adapter in an [adapter host](#adapter-hosts) of its own, which a restart leaves
 running with its agents: on by default on Windows and Linux, off on macOS, where hosts are not tried yet.
+`--upstream-acp-v2 codex-acp` offers ACP v2 to Codex ACP only. Use `claude-acp`
+for Claude ACP only or `claude-acp,codex-acp` for both. The bare flag also selects both.
+Omitting the flag keeps both on v1. The setting belongs to each selected adapter's host generation.
 `--unload-after` is how long a session stays loaded in its agent once it is idle with no
   client: 10 minutes by default, `0` after the minimum quiet period ([Unloading idle sessions](#unloading-idle-sessions)).
 `--claude-transport` picks how Claude Code is driven: `headless` (`claude -p`, the default) or
@@ -2435,7 +2439,8 @@ most a pause while a session opens in its new host
   before an update can rename its executable aside: the Native AOT executable, or with the runtime
   the executable and every Gorynych assembly next to it. Two builds of the same version differ.
 - `options`: the service options of its adapter (Claude: `--claude-model`, `--claude-transport`,
-  `--claude-channels`, `--no-channel`; DSH: `--no-peers`; Codex and Kimi: none).
+  `--claude-channels`, `--no-channel`; DSH: `--no-peers`; each upstream ACP adapter:
+  its executable override and its own ACP v2 selection).
 - The hello carries both, and `slot`: which host of its adapter it is. The adapter-wide host of a
   generation has as slot a short fingerprint of the generation (12 hex digits of a SHA-256 of
   both); a Claude session's host has that fingerprint, a dot and a random part. Each host holds a

@@ -17,7 +17,8 @@ agent. New sessions then go to that agent and `session/list` shows only its sess
 client needs no Gorynych extensions. `codex app-server proxy` follows the same idea.
 
 Service options after `--agent` (`--data`, `--claude-model`, `--default-agent`,
-`--unload-after <minutes>`, `--claude-transport headless|tui`, `--claude-channels ask|accept|decline`, `--no-channel`,
+`--unload-after <minutes>`, `--upstream-acp-v2 [<adapters>]`, `--claude-transport headless|tui`,
+`--claude-channels ask|accept|decline`, `--no-channel`,
 `--no-peers`) apply only when the bridge has to start the service as a process. A running
 service keeps its own options, and the logon task has its own. The service outlives the bridge
 and the client: it is started without inherited handles, without a console and, when the
