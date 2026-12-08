@@ -161,6 +161,16 @@ public sealed partial class ClientV2FaceTests
         await LinkHarness.Until(() => v2.Rows.Last(row => row["state"] is not null)["background"] is JsonArray { Count: 0 },
             "a confirmed empty snapshot clears it");
         Assert.IsFalse(feed.HasBackgroundWork);
+
+        Assert.IsTrue(BackgroundWorkSnapshot.TryParse(JsonNode.Parse(
+            """[{"type":"subagent","sessionId":"unannounced"},{"type":"tool_call","toolCallId":"visible"}]"""), out var partial));
+        feed.ReportBackground(partial);
+        await LinkHarness.Until(() => v2.Rows.Last(row => row["state"] is not null) is { } current &&
+            current["background"] is null &&
+            (string?)current["_meta"]?[GorynychProtocol.MetaBackgroundKnown]?[0]?["toolCallId"] == "visible",
+            "filtering an unannounced child leaves a partial observation");
+        Assert.IsTrue(feed.HasBackgroundWork);
+        feed.ReportBackground(empty);
         Assert.AreEqual(position, feed.Journal.LastPosition);
     }
 

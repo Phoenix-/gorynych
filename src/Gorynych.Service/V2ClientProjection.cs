@@ -180,13 +180,6 @@ internal static class V2ClientProjection
         }
     }
 
-    internal static void PreserveKnownBackground(JsonObject source, JsonObject state)
-    {
-        if (source["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is not JsonArray known) return;
-        if (state["_meta"] is not JsonObject meta) state["_meta"] = meta = [];
-        meta[GorynychProtocol.MetaBackgroundKnown] = known.DeepClone();
-    }
-
     internal static void CleanMeta(JsonObject visible)
     {
         if (visible["_meta"] is not JsonObject meta) return;

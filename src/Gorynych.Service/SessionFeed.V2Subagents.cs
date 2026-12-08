@@ -53,15 +53,22 @@ internal sealed partial class SessionFeed
 
     // Never name an unannounced child in a background snapshot. When the
     // native snapshot is unknown, managed observations are a partial list.
-    void V2ChildBackground(ClientConnection client, JsonObject update)
+    void V2ChildBackground(ClientConnection client, JsonObject update, string target)
     {
-        if (update["background"] is JsonArray background)
-            for (var index = background.Count - 1; index >= 0; index--)
-                if (UpdateMetadata.Text(background[index]?["type"]) == "subagent" &&
-                    client.Subagents.RootOf(UpdateMetadata.Text(background[index]?["sessionId"]) ?? "") != SessionId)
-                    background.RemoveAt(index);
+        if (update["background"] is JsonArray background && background.Any(item =>
+            UpdateMetadata.Text(item?["type"]) == "subagent" &&
+            client.Subagents.RootOf(UpdateMetadata.Text(item?["sessionId"]) ?? "") != SessionId))
+        {
+            // A filtered complete list is only partial. In particular, do not
+            // report confirmed empty if all work belonged to an unknown child.
+            var known = new JsonArray(background.Where(item => UpdateMetadata.Text(item?["type"]) != "subagent" ||
+                client.Subagents.RootOf(UpdateMetadata.Text(item?["sessionId"]) ?? "") == SessionId)
+                .Select(item => item?.DeepClone()).ToArray());
+            update.Remove("background");
+            if (known.Count > 0) SetKnownV2Background(update, known);
+        }
 
-        if (ManagedV2Children is null) return;
+        if (target != SessionId || ManagedV2Children is null) return;
         var active = ManagedV2Children().Where(child => child.Record.ParentSessionId == SessionId &&
             client.Subagents.RootOf(child.Record.SessionId) == SessionId &&
             client.HasActiveV2Work(child.Record.SessionId)).ToArray();
@@ -69,14 +76,18 @@ internal sealed partial class SessionFeed
         var list = update["background"] as JsonArray;
         if (list is null)
         {
-            if (update["_meta"] is not JsonObject meta) update["_meta"] = meta = [];
-            if (meta[GorynychProtocol.MetaBackgroundKnown] is not JsonArray partial)
-                meta[GorynychProtocol.MetaBackgroundKnown] = partial = [];
-            list = partial;
+            list = update["_meta"]?[GorynychProtocol.MetaBackgroundKnown] as JsonArray ?? [];
+            if (list.Parent is null) SetKnownV2Background(update, list);
         }
         foreach (var child in active)
             if (!list.Any(item => UpdateMetadata.Text(item?["sessionId"]) == child.Record.SessionId))
                 list.Add((JsonNode)new JsonObject { ["type"] = "subagent", ["sessionId"] = child.Record.SessionId });
+    }
+
+    static void SetKnownV2Background(JsonObject update, JsonArray list)
+    {
+        if (update["_meta"] is not JsonObject meta) update["_meta"] = meta = [];
+        meta[GorynychProtocol.MetaBackgroundKnown] = list;
     }
 
     Task<bool> SendManagedAssociationAsync(ClientConnection client, SessionRecord child, bool history = false, JsonObject? state = null)

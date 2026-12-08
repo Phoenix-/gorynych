@@ -2072,11 +2072,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         if (Volatile.Read(ref v2Approvals) > 0 && update["stopReason"] is null && UpdateMetadata.Text(update["state"]) != "unknown")
             update["state"] = "requires_action";
         if (activity["background"] is JsonArray background) update["background"] = background.DeepClone();
-        else if (activity["backgroundKnown"] is JsonArray known)
-        {
-            if (update["_meta"] is not JsonObject meta) update["_meta"] = meta = [];
-            meta[GorynychProtocol.MetaBackgroundKnown] = known.DeepClone();
-        }
+        else if (activity["backgroundKnown"] is JsonArray known) SetKnownV2Background(update, known.DeepClone().AsArray());
     }
 
     // Called under gate when a live prompt is committed. Ownership outlasts TurnGate
@@ -2201,15 +2197,15 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (UpdateMetadata.Text(content[index]?["type"]) == "session" &&
                     client.Subagents.RootOf(UpdateMetadata.Text(content[index]?["sessionId"]) ?? "") != SessionId)
                     content.RemoveAt(index);
+        if (SubagentRouting.Announcement(update) is { } announcedChild && update["state"] is JsonObject childState)
+            V2ChildBackground(client, childState, announcedChild);
         var isState = UpdateMetadata.Text(update["sessionUpdate"]) == "state_update";
         if (isState)
         {
-            if (target == SessionId)
-            {
-                CompleteV2State(update);
-                V2ChildBackground(client, update);
-            }
-            else V2ClientProjection.PreserveKnownBackground(row, update);
+            if (target == SessionId) CompleteV2State(update);
+            else if (row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray known)
+                SetKnownV2Background(update, known.DeepClone().AsArray());
+            V2ChildBackground(client, update, target);
             if (!client.RememberV2State(target, update) && update["stopReason"] is null && !snapshot) return true;
         }
         var sent = await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update, target));
