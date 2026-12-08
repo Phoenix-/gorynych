@@ -507,11 +507,12 @@ public sealed partial class ClaudeHeadlessTests
             var store = first.ReportStorage;
             var report = store.Reserve(new ReportIdentity("host-note", "child", parent, ReportCause.User, "child-prompt")).ReportId;
             using (var capture = store.OpenCapture(report)) { capture.Append("source result"); capture.Seal("ended"); store.Commit(report, capture); }
-            store.AcknowledgeProducer(report);
             var text = "receipt-hold-after-echo";
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
             var claim = store.ClaimDelivery(report, parent, route.HostId!, route.Generation!.Key, "note", digest);
             store.StartDelivery(report, claim.AttemptId);
+            // Publish only after the manual claim, so the background delivery worker cannot claim it first.
+            store.AcknowledgeProducer(report);
             var request = new JsonObject { ["sessionId"] = parent, ["text"] = text,
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = report, ["attemptId"] = claim.AttemptId } } };
             var inputFile = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var beforeRefusal = TestDirs.FakeInputLines(inputFile).Length;
@@ -611,10 +612,11 @@ public sealed partial class ClaudeHeadlessTests
         var route = service.Agents["claude"].RouteOf(parent)!; var store = service.ReportStorage;
         var report = store.Reserve(new ReportIdentity("host-native-" + text, "child", parent, ReportCause.User, "child-prompt")).ReportId;
         using (var capture = store.OpenCapture(report)) { capture.Append("result"); capture.Seal("ended"); store.Commit(report, capture); }
-        store.AcknowledgeProducer(report);
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
         var claim = store.ClaimDelivery(report, parent, route.HostId!, route.Generation!.Key, "note", digest);
         store.StartDelivery(report, claim.AttemptId);
+        // Publish only after the manual claim, so the background delivery worker cannot claim it first.
+        store.AcknowledgeProducer(report);
         var request = new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
             { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = report, ["attemptId"] = claim.AttemptId } } };
         var response = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request));
@@ -645,11 +647,12 @@ public sealed partial class ClaudeHeadlessTests
             var route = first.Agents["claude"].RouteOf(parent)!; var store = first.ReportStorage;
             var id = store.Reserve(new ReportIdentity("host-disconnected", "child", parent, ReportCause.User, "child-prompt")).ReportId;
             using (var capture = store.OpenCapture(id)) { capture.Append("result"); capture.Seal("ended"); store.Commit(id, capture); }
-            store.AcknowledgeProducer(id);
             var text = "receipt-hold-before-echo";
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
             var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest);
             store.StartDelivery(id, claim.AttemptId);
+            // Publish only after the manual claim, so the background delivery worker cannot claim it first.
+            store.AcknowledgeProducer(id);
             var request = new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } };
             var initial = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request));
@@ -878,10 +881,12 @@ public sealed partial class ClaudeHeadlessTests
             var route = first.Agents["claude"].RouteOf(parent)!; var store = first.ReportStorage;
             var id = store.Reserve(new ReportIdentity("ack-restart", "child", parent, ReportCause.User, "source")).ReportId;
             using (var capture = store.OpenCapture(id)) { capture.Append("result"); capture.Seal("ended"); store.Commit(id, capture); }
-            store.AcknowledgeProducer(id); const string text = "restart ack note";
+            const string text = "restart ack note";
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
             var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest);
             store.StartDelivery(id, claim.AttemptId);
+            // Publish only after the manual claim, so the background delivery worker cannot claim it first.
+            store.AcknowledgeProducer(id);
             store.WriteManifest = (path, json) =>
             {
                 if (json.Contains("\"acknowledgedReceiptRevision\":", StringComparison.Ordinal)) throw new IOException("ACK publication fault");
@@ -1026,9 +1031,11 @@ public sealed partial class ClaudeHeadlessTests
         var route = service.Agents["claude"].RouteOf(parent)!; var store = service.ReportStorage;
         var id = store.Reserve(new ReportIdentity("receipt-heal", "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("result"); capture.Seal("ended"); store.Commit(id, capture); }
-        store.AcknowledgeProducer(id); const string text = "receipt-hold-after-echo";
+        const string text = "receipt-hold-after-echo";
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
         var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest); store.StartDelivery(id, claim.AttemptId);
+        // Publish only after the manual claim, so the background delivery worker cannot claim it first.
+        store.AcknowledgeProducer(id);
         var request = new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
             { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } };
         var response = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request)); var uuid = (string)response["nativeMessageId"]!;
@@ -1263,9 +1270,11 @@ public sealed partial class ClaudeHeadlessTests
             {
                 var id = store.Reserve(new ReportIdentity("ack-evict-" + index, "child", parent, ReportCause.User, "prompt-" + index)).ReportId;
                 using (var capture = store.OpenCapture(id)) { capture.Append("immutable " + index); capture.Seal("ended"); store.Commit(id, capture); }
-                store.AcknowledgeProducer(id); var text = "ack eviction note " + index;
+                var text = "ack eviction note " + index;
                 var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
                 var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest); store.StartDelivery(id, claim.AttemptId);
+                // Publish only after the manual claim, so the background delivery worker cannot claim it first.
+                store.AcknowledgeProducer(id);
                 return (id, claim, new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
                     { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } });
             }
