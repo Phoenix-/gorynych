@@ -1369,7 +1369,10 @@ internal sealed partial class HeadlessSession : IClaudeSession
                         if (JsonNode.Parse(text) is not JsonObject receipt ||
                             receipt["status"] is not JsonValue status || !status.TryGetValue<string>(out var state) ||
                             !(state == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && (string?)receipt["delivery"] is "steer" or "queue") ||
-                              state == "held" && (string?)receipt["heldBy"] == "user" && (receipt.Count == 3 || receipt.Count == 4 && (string?)receipt["delivery"] is "steer" or "queue")) ||
+                              state == "held" && (string?)receipt["heldBy"] == "user" &&
+                              receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id") &&
+                              (receipt["delivery"] is null || (string?)receipt["delivery"] is "steer" or "queue") &&
+                              (receipt["session_id"] is null || (string?)receipt["session_id"] is { Length: > 0 and <= 512 })) ||
                             receipt["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var accepted) ||
                             !Guid.TryParseExact(accepted, "N", out _) || accepted != accepted.ToLowerInvariant())
                         { current.PeerEvidenceIncomplete = true; continue; }

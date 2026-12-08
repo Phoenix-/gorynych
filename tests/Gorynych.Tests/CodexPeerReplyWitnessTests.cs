@@ -27,7 +27,7 @@ public sealed class CodexPeerReplyWitnessTests
     {
         var thread = Thread(); var done = thread.Begin(1, "prompt")!; thread.Named("native");
         var call = Call();
-        call.Result!.Content[0]!["text"] = new JsonObject { ["messageId"] = Accepted, ["status"] = "held", ["heldBy"] = owner, ["delivery"] = "queue" }.ToJsonString();
+        call.Result!.Content[0]!["text"] = new JsonObject { ["messageId"] = Accepted, ["status"] = "held", ["heldBy"] = owner, ["delivery"] = "queue", ["session_id"] = "destination" }.ToJsonString();
         thread.BeginPeerReplyEvidence("native", call);
         var witness = thread.CompletePeerReplyEvidence("native", call);
         Assert.AreEqual(valid, witness is not null);

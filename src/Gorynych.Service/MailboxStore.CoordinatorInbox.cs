@@ -189,8 +189,12 @@ internal sealed partial class MailboxStore
     internal void CompleteCoordinatorBatch(IReadOnlyList<JsonObject> batch) => WriteCoordinatorBatch(batch, "delivered");
 
     // Only the v2 projector's correlated -32800 proof can release an already-started claim.
-    internal bool ReleaseV2Uninserted(string recipient, string promptId, string mailboxMessage)
+    internal bool ReleaseV2Uninserted(string recipient, string promptId, string mailboxMessage) =>
+        ReleaseV2Uninserted(recipient, promptId, mailboxMessage, null, out _);
+
+    internal bool ReleaseV2Uninserted(string recipient, string promptId, string mailboxMessage, SessionHold? hold, out string[] notified)
     {
+        notified = [];
         lock (gate)
         {
             var entryCopy = entries.DeepClone().AsArray();
@@ -215,7 +219,15 @@ internal sealed partial class MailboxStore
             foreach (var assignment in assignmentCopy.Select(p => p.Value).OfType<JsonObject>())
                 if ((string?)assignment["parent"] == recipient && (long?)assignment["coordinatorReplyClaim"]?["replySequence"] is { } sequence && sequences.Contains(sequence))
                     assignment.Remove("coordinatorReplyClaim");
-            Save(entryCopy, next, waits: waits, assigned: assignmentCopy);
+            var ledger = holdNoticeLedger.DeepClone().AsObject();
+            var sequenceNext = next; var trimmed = trimmedThrough;
+            if (hold?.Owner == "user")
+            {
+                var targets = new JsonArray(rows.Where(row => (long?)row["sequence"] <= hold.Sequence && (string?)row["sender"] is { } sender && sender != "service")
+                    .Select(row => (JsonNode)new JsonObject { ["sender"] = row["sender"]!.DeepClone(), ["original"] = row["id"]!.DeepClone(), ["machineOrigin"] = row["machineOrigin"]?.DeepClone() }).ToArray());
+                notified = AddHoldNotices(entryCopy, ledger, recipient, hold, targets, ref sequenceNext, ref trimmed);
+            }
+            Save(entryCopy, sequenceNext, trimmed, waits: waits, assigned: assignmentCopy, newHoldNoticeLedger: ledger);
             return true;
         }
     }

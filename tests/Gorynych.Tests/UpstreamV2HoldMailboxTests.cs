@@ -105,6 +105,75 @@ public sealed class UpstreamV2HoldMailboxTests
     }
 
     [TestMethod]
+    public void RefusedClaimAndNoticeCommitTogetherAcrossRestart()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("claimed", "outside:one", "target", "first");
+        mailbox.Accept("waiting", "outside:one", "target", "second");
+        mailbox.Accept("other", "outside:two", "target", "third");
+        var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
+        Assert.IsTrue(mailbox.TryMarkStarted("claimed", "target", attemptPrompt: "prompt"));
+        Assert.IsTrue(mailbox.TryMarkStarted("other", "target", attemptPrompt: "prompt"));
+        mailbox.EnqueueHoldNotices("target", hold);
+        mailbox = new MailboxStore(path);
+        Assert.IsTrue(mailbox.ReleaseV2Uninserted("target", "prompt", "claimed", hold, out var notified));
+        CollectionAssert.AreEqual(new[] { "outside:two" }, notified);
+        mailbox = new MailboxStore(path);
+        Assert.AreNotEqual(true, (bool?)mailbox.Find("claimed")?["started"]);
+        Assert.AreNotEqual(true, (bool?)mailbox.Find("other")?["started"]);
+        Assert.AreEqual(1, mailbox.Read("outside:one", 0, 10).Count(e => (string?)e["sender"] == "service"));
+        Assert.AreEqual(1, mailbox.Read("outside:two", 0, 10).Count(e => (string?)e["sender"] == "service"));
+        Assert.IsFalse(mailbox.ReleaseV2Uninserted("target", "prompt", "claimed", hold, out _));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RefusedClaimNotifiesSenderOncePerHold(bool alreadyWaiting)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refuse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var native = new ScriptedAdapter("claude-acp", async (agent, req, ct) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    agent.Rpc.NotificationHandler = (method, _) => { if (method == "session/cancel") cancelled.TrySetResult(); return Task.CompletedTask; };
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+                case "session/new": return new JsonObject { ["sessionId"] = "target" };
+                case "session/prompt":
+                    entered.TrySetResult(); await cancelled.Task.WaitAsync(ct); await refuse.Task.WaitAsync(ct);
+                    throw new JsonRpcException(JsonRpcException.RequestCancelled, "not inserted");
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new Projected(native); var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "claude-acp" } });
+        await service.AcceptMailboxAsync("outside:test", "target", "claimed", "claimed-before-stop", false, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        if (alreadyWaiting) service.ReplyMailbox.Accept("also-waiting", "outside:test", "target", "waiting");
+        try
+        {
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = "target" });
+            await LinkHarness.Until(() => service.Store.Get("target")?.Hold is not null, "hold saved").WaitAsync(TimeSpan.FromSeconds(15));
+            if (alreadyWaiting)
+                await LinkHarness.Until(() => service.ReplyMailbox.Read("outside:test", 0, 20).Count(e => (string?)e["sender"] == "service") == 1, "initial notice").WaitAsync(TimeSpan.FromSeconds(15));
+            refuse.TrySetResult();
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("claimed-before-stop")?["started"] != true, "claim released").WaitAsync(TimeSpan.FromSeconds(15));
+            await LinkHarness.Until(() => service.ReplyMailbox.Read("outside:test", 0, 20).Count(e => (string?)e["sender"] == "service") == 1, "one notice").WaitAsync(TimeSpan.FromSeconds(15));
+            await Task.Delay(150);
+            Assert.AreEqual(1, service.ReplyMailbox.Read("outside:test", 0, 20).Count(e => (string?)e["sender"] == "service"));
+        }
+        finally { refuse.TrySetResult(); }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     [Timeout(60000, CooperativeCancellation = true)]

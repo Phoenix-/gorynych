@@ -39,10 +39,15 @@ public sealed class OutsideMailboxTests
         await LinkHarness.Until(() => conductor.Store.Get(session)?.Hold is not null, "outside target held").WaitAsync(TimeSpan.FromSeconds(10));
         var sent = Payload(await Call(client, A, "send_message", new JsonObject { ["session_id"] = session, ["text"] = "hello" }));
         Assert.AreEqual("held", (string?)sent["status"]); Assert.AreEqual("user", (string?)sent["heldBy"]);
+        Assert.AreEqual(session, (string?)sent["session_id"]);
         var original = Guid.NewGuid().ToString("N");
         conductor.ReplyMailbox.Accept(original, session, "outside:" + A, "question");
         var reply = Payload(await Call(client, A, "reply_message", new JsonObject { ["message_id"] = original, ["text"] = "answer" }));
         Assert.AreEqual("held", (string?)reply["status"]); Assert.AreEqual("user", (string?)reply["heldBy"]);
+        Assert.AreEqual(session, (string?)reply["session_id"]);
+        var privateReply = await conductor.AcceptMailboxAsync(session, (string)sent["messageId"]!, "private reply", Guid.NewGuid().ToString("N"), true, CancellationToken.None);
+        Assert.IsNull(privateReply?["session_id"]);
+        Assert.IsFalse(privateReply!.ToJsonString().Contains("outside:"));
     }
 
     [TestMethod]

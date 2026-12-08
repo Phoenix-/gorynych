@@ -353,7 +353,10 @@ sealed class CodexThread
                 if (call.Status.Value != "completed" || call.Error is not null || json is not { Length: > 0 and <= 4096 }) return null;
                 if (JsonNode.Parse(json) is not JsonObject receipt ||
                     !(PeerText(receipt["status"]) == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && PeerText(receipt["delivery"]) is "steer" or "queue") ||
-                      PeerText(receipt["status"]) == "held" && PeerText(receipt["heldBy"]) == "user" && (receipt.Count == 3 || receipt.Count == 4 && PeerText(receipt["delivery"]) is "steer" or "queue")) ||
+                      PeerText(receipt["status"]) == "held" && PeerText(receipt["heldBy"]) == "user" &&
+                      receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id") &&
+                      (receipt["delivery"] is null || PeerText(receipt["delivery"]) is "steer" or "queue") &&
+                      (receipt["session_id"] is null || PeerText(receipt["session_id"]) is { Length: > 0 and <= 512 })) ||
                     PeerText(receipt["messageId"]) is not { } accepted || !Guid.TryParseExact(accepted, "N", out _) ||
                     accepted != accepted.ToLowerInvariant()) return null;
                 return new(Id, peerPromptId, nativeTurn, turnEpoch, call.Id, trigger, accepted);

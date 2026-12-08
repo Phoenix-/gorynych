@@ -71,7 +71,8 @@ public sealed partial class Conductor
         try
         {
             mailbox.PruneHoldNoticeLedger(records.SelectMany(r => (r.HoldNoticeBacklog ?? []).OfType<JsonObject>().Select(item =>
-                (r.SessionId, new SessionHold { Since = DateTimeOffset.Parse((string)item["since"]!, CultureInfo.InvariantCulture), Sequence = (long)item["sequence"]! }))));
+                (r.SessionId, new SessionHold { Since = DateTimeOffset.Parse((string)item["since"]!, CultureInfo.InvariantCulture), Sequence = (long)item["sequence"]! }))
+                .Concat(r.Hold is { Owner: "user" } current ? [(r.SessionId, current)] : [])));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { ServiceLog.Warn($"hold notice ledger cleanup: {e.Message}"); }
@@ -97,7 +98,7 @@ public sealed partial class Conductor
                         mailbox.EnqueueHoldNotices(recipient, hold, targets);
                         store.CompleteHoldNotice(recipient, (string)item["id"]!);
                         foreach (var target in targets.OfType<JsonObject>()) QueueMailbox((string)target["sender"]!);
-                        mailbox.ForgetHoldNoticeLedger(recipient, hold);
+                        ForgetSettledHoldNoticeLedger(recipient, hold);
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or FormatException or ArgumentException)
                     {
@@ -113,6 +114,17 @@ public sealed partial class Conductor
                 if (!cleanupStop.IsCancellationRequested && store.Get(recipient)?.HoldNoticeBacklog is { Count: > 0 }) QueueHoldNotices(recipient);
             }
         });
+    }
+
+    void ForgetSettledHoldNoticeLedger(string recipient, SessionHold hold)
+    {
+        lock (holdAdmissionGate)
+        {
+            var current = store.Get(recipient);
+            if (!(current?.Hold is { Owner: "user" } active && active.Since == hold.Since && active.Sequence == hold.Sequence) &&
+                !(current?.HoldNoticeBacklog ?? []).OfType<JsonObject>().Any(p => (string?)p["since"] == hold.Since.ToString("O") && (long?)p["sequence"] == hold.Sequence))
+                mailbox.ForgetHoldNoticeLedger(recipient, hold);
+        }
     }
 
     void FailUnconfirmedSteerBatch(string recipient, IReadOnlyList<JsonObject> batch)
@@ -326,7 +338,11 @@ public sealed partial class Conductor
     JsonObject MailboxReceipt(string id, string target, bool delegation, bool expectReply, string? assignmentId = null, string delivery = "queue", bool? heldAtAcceptance = null)
     {
         var receipt = new JsonObject { ["messageId"] = id, ["status"] = "accepted", ["delivery"] = delivery };
-        if (heldAtAcceptance ?? store.Get(target)?.Hold?.Owner == "user") { receipt["status"] = "held"; receipt["heldBy"] = "user"; }
+        if (heldAtAcceptance ?? store.Get(target)?.Hold?.Owner == "user")
+        {
+            receipt["status"] = "held"; receipt["heldBy"] = "user";
+            if (!target.StartsWith("outside:", StringComparison.Ordinal)) receipt["session_id"] = target;
+        }
         if (delegation) receipt["assignmentId"] = assignmentId ?? id;
         if (expectReply) receipt["replyExpected"] = true;
         return receipt;
@@ -583,7 +599,18 @@ public sealed partial class Conductor
             {
                 foreach (var report in reports.FindByPrompt(recipient, promptId!).Where(r => r.Status == "reserved"))
                     reports.AbandonReservation(report.ReportId, report.Identity);
-                mailbox.ReleaseV2Uninserted(recipient, promptId!, mailboxId);
+                string[] notified;
+                lock (holdAdmissionGate)
+                {
+                    var state = store.Get(recipient);
+                    var hold = state?.Hold;
+                    if (hold?.Owner == "user")
+                        foreach (var pending in (state?.HoldNoticeBacklog ?? []).OfType<JsonObject>().Where(p =>
+                            (string?)p["since"] == hold.Since.ToString("O") && (long?)p["sequence"] == hold.Sequence))
+                            mailbox.EnqueueHoldNotices(recipient, hold, pending["targets"]!.AsArray());
+                    mailbox.ReleaseV2Uninserted(recipient, promptId!, mailboxId, hold, out notified);
+                }
+                foreach (var sender in notified) QueueMailbox(sender);
                 var clean = result!.DeepClone();
                 if (clean["_meta"] is JsonObject meta) { meta.Remove(GorynychProtocol.MetaV2Uninserted); if (meta.Count == 0) clean.AsObject().Remove("_meta"); }
                 if (!await MarkPromptEndAsync(feed, promptId!, clean, null, hostSeq) && !feed.HasEndMark(promptId!))

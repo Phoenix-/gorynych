@@ -242,37 +242,59 @@ internal sealed partial class MailboxStore
         var holdId = HoldNoticeKey(recipient, hold);
         lock (gate)
         {
-            if (holdNoticeLedger.ContainsKey(holdId)) return [];
             var copy = entries.DeepClone().AsArray();
-            var pending = targets.OfType<JsonObject>().ToArray();
-            var senders = pending.Select(e => (string)e["sender"]!).ToArray();
+            var ledger = holdNoticeLedger.DeepClone().AsObject();
+            if (ledger[holdId] is JsonValue)
+            {
+                // Older versions recorded the entire captured obligation as one bit.
+                // Its retained backlog identifies which senders it already covered.
+                var previous = new JsonObject();
+                foreach (var target in targets.OfType<JsonObject>())
+                    if ((string?)target["sender"] is { } sender) previous[sender] = true;
+                ledger[holdId] = previous;
+                Save(copy, next, newHoldNoticeLedger: ledger);
+                return [];
+            }
+            var sequence = next; var trimmed = trimmedThrough;
+            var senders = AddHoldNotices(copy, ledger, recipient, hold, targets, ref sequence, ref trimmed);
             if (senders.Length == 0) return [];
-            var trimmed = trimmedThrough;
-            while (copy.Count + senders.Length > capacity)
-            {
-                var evict = copy.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable);
-                if (evict is null) throw new InvalidOperationException("Mailbox storage is full of pending messages");
-                trimmed = Math.Max(trimmed, (long)evict["sequence"]!); copy.Remove(evict);
-            }
-            var sequence = next;
-            foreach (var sender in senders)
-            {
-                var original = pending.First(e => (string?)e["sender"] == sender);
-                var notice = new JsonObject { ["id"] = Guid.NewGuid().ToString("N"), ["sequence"] = ++sequence,
-                    ["sender"] = "service", ["recipient"] = sender, ["text"] = $"Your waiting messages to session_id {recipient} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend.",
-                    ["delivered"] = false, ["delivery"] = "queue" };
-                if (original["machineOrigin"] is JsonObject origin)
-                {
-                    notice["holdMachine"] = origin.DeepClone();
-                    notice["holdOriginal"] = original["original"]!.DeepClone();
-                    notice["holdSession"] = recipient;
-                }
-                copy.Add((JsonNode)notice);
-            }
-            var ledger = holdNoticeLedger.DeepClone().AsObject(); ledger[holdId] = true;
             Save(copy, sequence, trimmed, completionClaimId: "hold-notice:" + holdId, newHoldNoticeLedger: ledger);
             return senders;
         }
+    }
+
+    string[] AddHoldNotices(JsonArray copy, JsonObject ledger, string recipient, SessionHold hold, JsonArray targets, ref long sequence, ref long trimmed)
+    {
+        var holdId = HoldNoticeKey(recipient, hold);
+        if (ledger[holdId] is JsonValue) return []; // pre-upgrade completed obligation
+        var seen = ledger[holdId] as JsonObject ?? new JsonObject();
+        var pending = targets.OfType<JsonObject>().Where(e => (string?)e["sender"] is { } sender && sender != "service" && !seen.ContainsKey(sender))
+            .GroupBy(e => (string)e["sender"]!, StringComparer.Ordinal).Select(g => g.First()).ToArray();
+        var senders = pending.Select(e => (string)e["sender"]!).ToArray();
+        if (senders.Length == 0) return [];
+        while (copy.Count + senders.Length > capacity)
+        {
+            var evict = copy.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable);
+            if (evict is null) throw new InvalidOperationException("Mailbox storage is full of pending messages");
+            trimmed = Math.Max(trimmed, (long)evict["sequence"]!); copy.Remove(evict);
+        }
+        foreach (var sender in senders)
+        {
+            var original = pending.First(e => (string?)e["sender"] == sender);
+            var notice = new JsonObject { ["id"] = Guid.NewGuid().ToString("N"), ["sequence"] = ++sequence,
+                ["sender"] = "service", ["recipient"] = sender, ["text"] = $"Your waiting messages to session_id {recipient} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend.",
+                ["delivered"] = false, ["delivery"] = "queue" };
+            if (original["machineOrigin"] is JsonObject origin)
+            {
+                notice["holdMachine"] = origin.DeepClone();
+                notice["holdOriginal"] = original["original"]!.DeepClone();
+                notice["holdSession"] = recipient;
+            }
+            copy.Add((JsonNode)notice);
+            seen[sender] = true;
+        }
+        if (seen.Parent is null) ledger[holdId] = seen;
+        return senders;
     }
 
     internal void ForgetHoldNoticeLedger(string recipient, SessionHold hold)

@@ -3461,7 +3461,8 @@ public sealed partial class Conductor : IAsyncDisposable
         void PromptHanded()
         {
             use.Feed.Handed(key);
-            if (store.Get(prompt.SessionId)?.Hold?.Owner != "user") return;
+            var liftedHold = store.Get(prompt.SessionId)?.Hold;
+            if (liftedHold?.Owner != "user") return;
             lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
             {
                 if (r.Hold?.Owner == "user")
@@ -3469,6 +3470,12 @@ public sealed partial class Conductor : IAsyncDisposable
             }, durable: true);
             if (liftedUserHold)
             {
+                _ = Task.Run(() =>
+                {
+                    try { ForgetSettledHoldNoticeLedger(prompt.SessionId, liftedHold); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    { ServiceLog.Warn($"hold notice ledger cleanup for {prompt.SessionId}: {e.Message}"); }
+                });
                 if (heldTurnWaiters.TryRemove(prompt.SessionId, out var waiter)) waiter.TrySetResult();
                 QueueMailboxSteer(prompt.SessionId, mailbox.LastSequence, promptId);
             }
@@ -4309,22 +4316,32 @@ public sealed partial class Conductor : IAsyncDisposable
                     {
                         lock (holdAdmissionGate)
                         {
-                            var sequence = mailbox.LastSequence;
-                            var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
-                            var targets = mailbox.HoldNoticeTargets(sessionId, sequence);
-                            store.Update(sessionId, record.Agent, r =>
+                            if (store.Get(sessionId)?.Hold?.Owner != "user")
                             {
-                                r.Hold = hold;
-                                if ((string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)
-                                    r.SpawnAssignment!["heldBeforeClaim"] = true;
-                                if (targets.Count > 0)
+                                var sequence = mailbox.LastSequence;
+                                var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
+                                var targets = mailbox.HoldNoticeTargets(sessionId, sequence);
+                                store.Update(sessionId, record.Agent, r =>
                                 {
-                                    r.HoldNoticeBacklog ??= [];
-                                    r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
-                                        ["since"] = hold.Since.ToString("O"), ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
-                                }
-                            }, durable: true);
-                            QueueHoldNotices(sessionId);
+                                    r.Hold = hold;
+                                    if ((string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)
+                                        r.SpawnAssignment!["heldBeforeClaim"] = true;
+                                    if (targets.Count > 0)
+                                    {
+                                        r.HoldNoticeBacklog ??= [];
+                                        r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
+                                            ["since"] = hold.Since.ToString("O"), ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
+                                    }
+                                }, durable: true);
+                                QueueHoldNotices(sessionId);
+                            }
+                            else
+                            {
+                                // The first save may have failed after updating memory. Retry it
+                                // without changing the hold identity or recapturing senders.
+                                store.Update(sessionId, record.Agent, _ => { }, durable: true);
+                                QueueHoldNotices(sessionId);
+                            }
                         }
                     }
                 }

@@ -216,7 +216,8 @@ archiving.
 ### What senders see
 
 - `send_message` and `reply_message` to a held session return `status: "held"` and
-  `heldBy: "user" | "parent"`, instead of `accepted`. The message is durable all the same.
+  `heldBy: "user" | "parent"`, instead of `accepted`, and name the destination in `session_id`
+  when it is a visible session. The message is durable all the same; outside addresses stay private.
 - A sender whose message was already waiting when the hold was set gets one service notice
   per hold, not one per message: its messages to that session are held until the person or
   the parent lets go.
@@ -240,17 +241,18 @@ that turn. A message that needs a turn of its own (see
 The hold is stored with the session's overlay and survives a service restart; a restart never
 lifts it. A host that holds prompts itself (an upstream ACP v2 connection) answers prompts it
 had not inserted with `-32800` on cancel; the conductor keeps such mailbox entries pending
-under the hold rather than failing them. On the client face the hold is shown in
-`session_info_update` `_meta` (`gorynych/hold`), and `_gorynych/release_hold` lets a client
-lift it without a prompt; Zed needs neither, since its next prompt lifts the hold.
+under the hold rather than failing them. A later stage can show the hold on the client face in
+`session_info_update` `_meta` (`gorynych/hold`) and add `_gorynych/release_hold` to lift it
+without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
 
 ### Stages
 
-1. The user hold: set on a client cancel, gate every automatic turn start, lift on a client
+1. **Built:** the user hold: set on a client cancel, gate every automatic turn start, lift on a client
    prompt with held messages delivered as described, `held` results and notices, `list_agents`
    status, persistence.
-2. `stop_session` for a parent, the parent hold and its lifting rules, the service line.
-3. Batches across senders.
+2. **Future:** `stop_session` for a parent, the parent hold and its lifting rules, the service line,
+   and the optional client hold metadata and explicit release method.
+3. **Future:** batches across senders.
 
 ## Outside agents
 
