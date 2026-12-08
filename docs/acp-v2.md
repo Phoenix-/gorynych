@@ -15,8 +15,8 @@ Checked on 5 December 2026 against ACP main 69b215b.
   to Completed and is baseline in v2, without a capability. Preview means "ready to build on
   and not frozen": the RFD suggests Clients keep requesting v2 an opt-in for users while
   feedback comes in.
-- **Schema.** `schema-v2.0.0-beta.4` (23 November) next to the stable `schema-v1.35.0`; beta.1
-  to beta.4 came within three days. Both versions are published with every release
+- **Schema.** The client face uses `schema-v2.0.0-beta.5` (7 December). The pinned stable
+  schema is `schema-v1.35.0`. Both versions are published with every release
   (`schema/v1`, `schema/v2`).
 - **Negotiation per connection.** `initialize` decides the version. An Agent can serve v2 to the
   Clients that ask for it and v1 to the rest; a Client asking for a version the Agent cannot
@@ -240,11 +240,19 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Codex ACP to return the message ID in the steering response. P7 stays off
      pending [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
      The journal writer stays v1.
-4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
-   (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),
-   `replay_complete`, subagents for spawned children, config options in place of modes.
-   Checked with `gorynych-test` speaking v2 and with Zed's `acp-beta` v2 Client; the Zed fork's
-   Gorynych additions move to its v2 path.
+4. **v2 client face behind `--acp-v2`** (decisions 3 and 4).
+   - **4a (implemented).** Per-connection handshake, `session/new`, prompt insertion
+     acknowledgement, cancellation, and live projection of the journal model.
+     `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
+     `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
+     to exercise the preview. The v2 session capability is withheld until the full
+     baseline and durable keyed retry are supported. V2 bridge reconnection is deferred.
+   - **4b.** Finish the baseline with list and close, complete resume and reconnect
+     semantics, and persist prompt idempotency keys. Advertise the session capability
+     once the baseline is complete.
+   - **4c.** Complete config-option actions, foreground permission and background
+     state, and the v2 subagent view for spawned children. Check the Zed fork's
+     `acp-beta` client and its Gorynych extensions against the v2 face.
 5. **When v2 is stable.** v2 becomes the default answer; `docs/adapter-contract.md` is written
    against v2, with v1 as the ingest for external harnesses and for our own adapters while they
    are kept; the replaced extensions are retired from v1 connections after one release. omp

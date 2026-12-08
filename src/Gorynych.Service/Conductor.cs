@@ -90,6 +90,8 @@ public sealed class ConductorOptions
     /// <summary>The clock of <see cref="UnloadAfter"/>; tests pass one they move by hand.</summary>
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
+    public bool AcpV2 { get; init; }
+
     /// <summary>
     /// How long a draft waits for a client on the resumable link that went (its connection dropped,
     /// the service restarted) before it is discarded: longer than the link keeps trying.
@@ -183,6 +185,7 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly string journalDirectory;
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
+    internal bool AcpV2Enabled => options.AcpV2;
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
     readonly MachinePeers machinePeers;
     internal string MachineName => options.MachineName;
@@ -2193,6 +2196,8 @@ public sealed partial class Conductor : IAsyncDisposable
                     var parameters = outgoing.Params?.DeepClone();
                     if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
+                    if (client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject legacyPermission)
+                        V2ClientProjection.Permission(legacyPermission);
                     var answer = await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
                     if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
                         return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
@@ -3315,8 +3320,29 @@ public sealed partial class Conductor : IAsyncDisposable
     /// the others one of its own), so its client finds out how it ended should its answer be lost
     /// (<see cref="MarkPromptEndAsync"/>), and every client that shows turns sees it end.
     /// </summary>
+    internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
+    {
+        var messageId = SessionFeed.NewMessageId();
+        var inserted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turn = PromptAsync(client, request, ct, messageId, insertedSignal: inserted);
+        await Task.WhenAny(turn, inserted.Task);
+        if (!inserted.Task.IsCompletedSuccessfully)
+        {
+            await turn;
+            throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt was cancelled before insertion.");
+        }
+        Track(ObserveTurnAsync());
+        return new JsonObject { ["messageId"] = messageId };
+
+        async Task ObserveTurnAsync()
+        {
+            try { await turn; }
+            catch (Exception e) { ServiceLog.Warn($"{client.Rpc.Name}: the inserted prompt ended: {e.Message}"); }
+        }
+    }
+
     internal async Task<JsonNode?> PromptAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct,
-        string? messageId = null, TaskCompletionSource? handedSignal = null)
+        string? messageId = null, TaskCompletionSource? handedSignal = null, TaskCompletionSource? insertedSignal = null)
     {
         if (Draining) throw Restarting();
         var prompt = request.ParamsAs<PromptRequest>();
@@ -3359,7 +3385,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key),
-                () => contentRefused = true, ct, messageId, handedSignal);
+                () => contentRefused = true, ct, messageId, handedSignal, insertedSignal);
         }
         catch (IOException e) when (LivesOnInHost(e))
         {
@@ -3399,7 +3425,8 @@ public sealed partial class Conductor : IAsyncDisposable
             // A steer accepted just before the native turn ended is journaled before its end marker.
             if (!IsRestartingRefusal(failure) && !livesOn)
                 await use.Feed.WaitForSteeringAsync();
-            if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException)
+            if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException &&
+                (insertedSignal is null || insertedSignal.Task.IsCompletedSuccessfully))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
@@ -3787,7 +3814,8 @@ public sealed partial class Conductor : IAsyncDisposable
         prompt.Prompt is [TextContent { Text: var text }] && host.LocalCommands.Contains(text.Trim());
 
     async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, Action handed,
-        Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null)
+        Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null,
+        TaskCompletionSource? insertedSignal = null)
     {
         var localCommand = IsLocalCommand(HostOf(use.Record), prompt);
         var record = localCommand ? use.Record : Promote(use.Record);
@@ -3801,7 +3829,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // host: the wait ends, and the prompt goes to the next service, as one that got here first.
         try
         {
-            using var waiting = handedSignal is not null
+            using var waiting = handedSignal is not null || insertedSignal is not null
                 ? CancellationTokenSource.CreateLinkedTokenSource(ct, drainStop.Token) : null;
             await feed.TurnGate.WaitAsync(waiting?.Token ?? (options.Hosts is null ? CancellationToken.None : drainStop.Token));
         }
@@ -3837,13 +3865,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
                 }
             }
-            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
+            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct, insertedSignal);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
             JsonNode? result;
             try
             {
-                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
+                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct, insertedSignal);
             }
             catch (Exception e)
             {
@@ -3865,9 +3893,9 @@ public sealed partial class Conductor : IAsyncDisposable
 
     async Task<JsonNode?> PromptTurnAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionRecord record,
         JsonRpcConnection rpc, SessionFeed feed, Action handed, bool localCommand, string? messageId = null, TaskCompletionSource? handedSignal = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, TaskCompletionSource? insertedSignal = null)
     {
-        if (handedSignal is not null) ct.ThrowIfCancellationRequested();
+        if (handedSignal is not null || insertedSignal is not null) ct.ThrowIfCancellationRequested();
         if (client.CancelledAfter(record.SessionId, request.Sequence)) return Cancelled();
         // Journal the user's message, show it to the session's other clients, and use the
         // first prompt as the title until the harness provides one.
@@ -3875,6 +3903,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // The prompt's ID goes with its text: a client on the link never gets its own text live, and
         // drops it when a resume after a reconnect sends it from the journal; the others learn its turn.
         var promptId = PromptIdOf(prompt);
+        List<JsonObject>? blocks = insertedSignal is null ? null : [];
         foreach (var block in prompt.Prompt)
         {
             var meta = new JsonObject();
@@ -3885,8 +3914,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 Content = block, MessageId = messageId,
                 Meta = meta.Count > 0 ? meta : null,
             })!.AsObject();
-            await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
+            if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
+            else blocks.Add(update);
         }
+        if (blocks is not null)
+            await feed.PublishV2PromptAsync(blocks, () => store.Touch(record.SessionId),
+                insertedSignal!, () => client.CancelledAfter(record.SessionId, request.Sequence), ct);
         await ProvisionalTitleAsync(feed, record, rpc, prompt.Prompt);
         // A turn outlives the client that started it: closing the GUI must not stop the agent.
         // Stopping a turn is an explicit session/cancel, which must reach the agent after the

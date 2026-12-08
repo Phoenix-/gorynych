@@ -432,7 +432,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                     StampMessageId(block);
                     RememberToolTitle(block);
                 }
-                Journal.AppendMany(blocks, insertion);
+                var model = Journal.AppendModel(blocks, insertion);
                 lock (clientsGate) ids.Add(messageId);
                 var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
                 var prompts = HandedPromptIds();
@@ -440,9 +440,9 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
                 foreach (var client in Clients())
-                    if (!ReferenceEquals(client, except))
-                        foreach (var block in blocks)
-                            if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(block.DeepClone()))) break;
+                    if (client.IsV2 || !ReferenceEquals(client, except))
+                        for (var index = 0; index < blocks.Count; index++)
+                            if (!await SendUpdateAsync(client, blocks[index], model[index] as JsonObject)) break;
                 return new(position, turn);
             }
             finally
@@ -929,7 +929,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             commands = update.DeepClone().AsObject();
             foreach (var client in Clients())
                 if (!IsUnanswered(client))
-                    await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update.DeepClone()));
+                    await SendUpdateAsync(client, update);
         }
         finally
         {
@@ -974,7 +974,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             bool attached; // and still unanswered: a detach or a deletion meanwhile took it out
             lock (clientsGate) attached = unanswered.Remove(client);
             if (!attached || commands is null) return;
-            await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(commands.DeepClone()));
+            await SendUpdateAsync(client, commands);
         }
         finally
         {
@@ -1268,12 +1268,32 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired) return;
             foreach (var client in Clients())
                 if (to(client))
-                    await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update.DeepClone()));
+                    await SendUpdateAsync(client, update);
         }
         finally
         {
             gate.Release();
         }
+    }
+
+    /// <summary>Commits the entire v2 submission before acknowledging it, with the same rows for v1 watchers.</summary>
+    internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, TaskCompletionSource inserted,
+        Func<bool> cancelled, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Retired || cancelled())
+                throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+            var model = Journal.AppendModel(blocks);
+            inserted.TrySetResult();
+            remember();
+            foreach (var client in Clients())
+                for (var index = 0; index < blocks.Count; index++)
+                    if (!await SendUpdateAsync(client, blocks[index], model[index] as JsonObject)) break;
+        }
+        finally { gate.Release(); }
     }
 
     /// <summary>Journals an update, runs <paramref name="remember"/>, and sends it to the attached clients.</summary>
@@ -1293,11 +1313,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 StampMessageId(update);
                 RememberToolTitle(update);
             }
-            if (journal) Journal.Append(update);
+            var model = journal ? Journal.AppendModel([update])[0] as JsonObject : null;
             remember();
             foreach (var client in Clients())
-                if (!ReferenceEquals(client, except))
-                    await SendUpdateAsync(client, historical ? WithoutHistoricalState(update) : update);
+                if (client.IsV2 || !ReferenceEquals(client, except))
+                    await SendUpdateAsync(client, historical ? WithoutHistoricalState(update) : update, model);
         }
         finally
         {
@@ -1325,11 +1345,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                     RememberToolTitle(update);
                 }
             }
-            Journal.AppendMany(updates);
+            var model = Journal.AppendModel(updates);
             if (trimmed) Journal.MarkTrimmed();
             foreach (var client in Clients())
-                foreach (var update in updates)
-                    if (!await SendUpdateAsync(client, WithoutHistoricalState(update))) break;
+                for (var index = 0; index < updates.Count; index++)
+                    if (!await SendUpdateAsync(client, WithoutHistoricalState(updates[index]), model[index] as JsonObject, history: client.IsV2)) break;
         }
         finally
         {
@@ -1350,9 +1370,19 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired) return;
             runKind = null;
             Journal.Replace(entries, now, mark, trimmed);
+            JsonObject[]? model = null;
             foreach (var client in Clients())
-                foreach (var entry in entries)
-                    if (!await SendUpdateAsync(client, WithoutHistoricalState(entry))) break;
+            {
+                if (client.IsV2)
+                {
+                    model ??= Journal.ReadModel();
+                    foreach (var row in model)
+                        if (!await SendV2UpdateAsync(client, row, history: true)) break;
+                }
+                else
+                    foreach (var entry in entries)
+                        if (!await SendUpdateAsync(client, WithoutHistoricalState(entry))) break;
+            }
         }
         finally
         {
@@ -1406,6 +1436,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         {
             var position = Journal.LastPosition;
             if (Retired) return position;
+            if (client.IsV2)
+            {
+                await ResumeV2UnderGateAsync(client, replay: after is not null);
+                return position;
+            }
             if (client.TakesSubagents)
                 foreach (var update in Journal.ReadAll().Where(u => SubagentRouting.Announcement(u) is not null))
                 {
@@ -1430,6 +1465,35 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         {
             gate.Release();
         }
+    }
+
+    async Task ResumeV2UnderGateAsync(ClientConnection client, bool replay)
+    {
+        if (replay)
+        {
+            var messages = new HashSet<(string Kind, string Id)>();
+            foreach (var row in Journal.ReadModel())
+            {
+                if (SubagentRouting.SessionOf(row) is not null) continue;
+                var kind = UpdateMetadata.Text(row["sessionUpdate"]);
+                if (kind is "user_message" or "agent_message" or "agent_thought" &&
+                    UpdateMetadata.Text(row["messageId"]) is { } wholeId) messages.Add((kind, wholeId));
+                if (kind is not null && SessionJournal.IsChunkKind(kind) && UpdateMetadata.Text(row["messageId"]) is { } id &&
+                    messages.Add((kind[..^6], id)))
+                {
+                    var initial = new JsonObject { ["sessionUpdate"] = kind[..^6], ["messageId"] = id, ["content"] = new JsonArray() };
+                    if (!await SendV2UpdateAsync(client, initial, history: true)) return;
+                }
+                if (!await SendV2UpdateAsync(client, row, history: true)) return;
+            }
+            if (!await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" })) return;
+        }
+
+        var state = Activity.Snapshot()["state"];
+        var current = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state?.DeepClone() ?? "idle" };
+        if (!await SendV2UpdateAsync(client, current, snapshot: true)) return;
+        if (commands is { } list && !await SendUpdateAsync(client, list)) return;
+        Attach(client);
     }
 
     /// <summary>Older Codex adapters used a command's working directory as its sole file location.
@@ -1740,8 +1804,13 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         return done;
     }
 
-    async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update)
+    async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update, JsonObject? model = null, bool history = false)
     {
+        if (client.IsV2)
+        {
+            if (update is not JsonObject row || SubagentRouting.SessionOf(row) is not null) return true;
+            return await SendV2UpdateAsync(client, model ?? new JournalUpdateFormat.Writer().Encode(row), history);
+        }
         if (SubagentRouting.IsPreview(update) && !client.TakesSubagents) return true;
         var target = SubagentRouting.SessionOf(update);
         if (target is not null && client.Subagents.RootOf(target) != SessionId) return true;
@@ -1753,6 +1822,21 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         if (SubagentRouting.Announcement(update) is { } child)
             client.Subagents.Announce(target ?? SessionId, child, SessionId);
         return true;
+    }
+
+    async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false)
+    {
+        if (!history && UpdateMetadata.Text(row["sessionUpdate"]) != "state_update" &&
+            JournalUpdateFormat.TurnState(row) is { } companion &&
+            !await SendV2UpdateAsync(client, companion))
+            return false;
+        var update = V2ClientProjection.Update(row, history);
+        if (update is null) return true;
+        if (UpdateMetadata.Text(update["sessionUpdate"]) == "state_update" &&
+            UpdateMetadata.Text(update["state"]) is { } state &&
+            !client.RememberV2State(SessionId, state) && state == "running" && !snapshot)
+            return true;
+        return await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update));
     }
 
     static JsonNode WithoutHistoricalState(JsonNode update)

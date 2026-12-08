@@ -162,6 +162,7 @@ await using var conductor = new Conductor(new ConductorOptions
         ? (observeProject, observeGroup, observeInstance) : null,
     CompletionAuto = line.Flag("--completion-auto"),
     PeerTurnReplies = !line.Flag("--no-peer-turn-replies"),
+    AcpV2 = line.Flag("--acp-v2"),
     CompletionConfiguration = line.Value("--completion-project") is { } completionProject &&
         line.Value("--completion-group") is { } completionGroup && line.Value("--completion-instance") is { } completionInstance
         ? (completionProject, completionGroup, completionInstance) : null,

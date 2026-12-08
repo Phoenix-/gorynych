@@ -92,7 +92,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 
 Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh]
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
-[--claude-channels ask|accept|decline] [--hosts on|off] [--upstream-acp-v2 [<adapters>]]
+[--claude-channels ask|accept|decline] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
 [--ahp off|on|<port>] [--no-channel] [--no-peers] [--console]`.
 `--ahp` turns on the [AHP face](ahp-face.md) for VS Code's Agents window, on `ws://127.0.0.1:<port>/ahp`
 (`on` is port 8766): off by default while it is built. Its token is `ahp.token` in the data
@@ -100,6 +100,8 @@ folder, made at its first start. A port another process holds leaves the face of
 log and in `status`; the ACP side runs on.
 `--hosts` runs each adapter in an [adapter host](#adapter-hosts) of its own, which a restart leaves
 running with its agents: on by default on Windows and Linux, off on macOS, where hosts are not tried yet.
+`--acp-v2` enables the preview v2 client face when a client offers v2 in `initialize`.
+It defaults to off. See [the v2 plan](acp-v2.md#plan) for the available methods.
 `--upstream-acp-v2 codex-acp` offers ACP v2 to Codex ACP only. Use `claude-acp`
 for Claude ACP only or `claude-acp,codex-acp` for both. The bare flag also selects both.
 Omitting the flag keeps both on v1. The setting belongs to each selected adapter's host generation.

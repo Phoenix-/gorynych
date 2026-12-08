@@ -16,10 +16,10 @@ To move to a new schema release, add its folder and run:
 
 ```
 dotnet run --project tools/Gorynych.AcpGen -- . v1.35.0
-dotnet run --project tools/Gorynych.AcpGen -- . v2.0.0-beta.4
+dotnet run --project tools/Gorynych.AcpGen -- . v2.0.0-beta.5
 ```
 
-The outputs, `src/Gorynych.Acp/Generated/Acp.g.cs` and `Acp.V2.g.cs`, are checked in. V2 lives in `Gorynych.Acp.V2` with its own `AcpV2JsonContext`; it is not used by the service yet. The v2 pin is [schema-v2.0.0-beta.4](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v2.0.0-beta.4), the latest beta checked on 7 December 2026.
+The outputs, `src/Gorynych.Acp/Generated/Acp.g.cs` and `Acp.V2.g.cs`, are checked in. V2 lives in `Gorynych.Acp.V2` with its own `AcpV2JsonContext`. The upstream adapter link and the preview client face use it. The v2 pin is [schema-v2.0.0-beta.5](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v2.0.0-beta.5), checked on 8 December 2026.
 
 The default pin is `v1.35.0`, from [schema-v1.35.0](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.35.0). It includes client system prompts and the subagent session definitions and variants previously supplied by our preview overlay. The overlay's `Usage` definition is no longer needed: the release's idle state does not reference it. No preview overlay remains. These types alone do not enable subagents.
 

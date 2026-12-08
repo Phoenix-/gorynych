@@ -143,11 +143,16 @@ public sealed partial class SessionJournal
     /// Appends several updates with one write (and at most one compaction). Each gets its position
     /// in its <c>_meta</c> here, on the object passed, so what is sent after it carries it too.
     /// </summary>
-    public void AppendMany(IReadOnlyList<JsonNode> updates) => AppendMany(updates, insertion: null);
+    public void AppendMany(IReadOnlyList<JsonNode> updates) => AppendModel(updates);
 
-    internal void AppendMany(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion)
+    internal void AppendMany(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion) =>
+        AppendModel(updates, insertion);
+
+    // Return the committed in-memory rows for live v2 delivery even when the disk writer is v1.
+    internal IReadOnlyList<JsonNode> AppendModel(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion = null)
     {
-        if (updates.Count == 0) return;
+        if (updates.Count == 0) return [];
+        List<JsonNode> normalized;
         bool changed;
         lock (gate)
         {
@@ -160,7 +165,7 @@ public sealed partial class SessionJournal
                 foreach (var update in updates)
                     if (update is JsonObject o) SetPosition(o, ++last);
                 var writer = EncoderFor(all);
-                var normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
+                normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
                 var added = SerializeRows(writeV2Records ? normalized : updates);
                 all.AddRange(added);
                 mediaCount += normalized.Sum(CountMedia);
@@ -241,6 +246,7 @@ public sealed partial class SessionJournal
             changed = hadTurns != turns;
         }
         if (changed) TurnPresenceChanged?.Invoke();
+        return normalized;
     }
 
     /// <summary>The <c>messageId</c>s of steered messages the journal already holds, for recovery's one entry.</summary>
