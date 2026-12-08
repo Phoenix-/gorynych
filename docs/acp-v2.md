@@ -252,7 +252,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
-     to exercise the preview.
+     to exercise the preview. The v2 initialize response advertises the same
+     scoped prompt content support as v1 in `capabilities.session.prompt`. List,
+     resume and close are baseline capabilities. Delete is explicitly advertised
+     and uses the same handler on both faces. V2 advertises stdio MCP support
+     explicitly. The conductor advertises no HTTP MCP, additional directories or
+     client system prompts. Beta.5 has no SSE transport.
    - **4b (implemented).** Advertise the v2 session capability with paged, folder-scoped
      list, close, resume, and durable prompt retry. Resume without a cursor synchronizes
      current state. The standard start cursor replays retained history before
