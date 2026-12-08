@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
 
@@ -55,6 +56,9 @@ public sealed class MachineMessageTests
         {
             await Wait(() => home.MachineConnection("work") is not null && home.PeerListAsync(null, false, CancellationToken.None)
                 .GetAwaiter().GetResult()["remoteMachines"]![0]!["sessions"]!.AsArray().Count > 0);
+            var denied = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => home.MachineConnection("work")!.SendRequestAsync(
+                GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = "work-id" }));
+            StringAssert.Contains(denied.Message, "only stop your own immediate child");
             var sent = await home.SendMachineMessageAsync("home-id", "work-id", "original", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
             var original = (string)sent!["messageId"]!;
             var source = work.ReplyMailbox.Find(original)!;

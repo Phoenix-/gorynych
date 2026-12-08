@@ -242,6 +242,30 @@ public sealed class ConductorReportTests
     }
 
     [TestMethod]
+    public async Task ParentCancellationIsImportedWithItsOrigin()
+    {
+        var (service, _, agent, client, parent, child) = await Rig();
+        await using (service) await using (client)
+        {
+            agent.Hold = true;
+            var prompt = Prompt(client, child);
+            await LinkHarness.Until(() => agent.Prompts.Contains("work"), "native turn started").WaitAsync(Wait);
+            var stopped = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStopSession, new JsonObject
+            {
+                ["sessionId"] = child,
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(parent)!.PeerToken },
+            }).WaitAsync(Wait);
+            Assert.AreEqual(true, (bool?)stopped!["cancelRequested"]);
+            var response = await prompt.WaitAsync(Wait);
+            Assert.AreEqual("cancelled", (string?)response?["stopReason"]);
+            var info = service.ReportStorage.List(child).Items.Single();
+            var page = service.ReportStorage.Read(info.ReportId, child);
+            Assert.AreEqual("cancelled", page.Outcome);
+            Assert.AreEqual("parent", page.CancelReason);
+        }
+    }
+
+    [TestMethod]
     public async Task SteeredAdmissionIsVisibleInReportAndPreview()
     {
         var (service, _, _, client, parent, child) = await Rig();

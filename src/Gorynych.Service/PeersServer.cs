@@ -457,6 +457,19 @@ public static class PeersServer
                     if (args?["include_archived"] is JsonValue all && all.TryGetValue<bool>(out var include) && include) query["includeArchived"] = true;
                     return Text(ListAgentsText(await RequestAsync(route!, GorynychProtocol.MethodPeers, query, ct)));
                 }
+                case "stop_session" when pipe is not null && token is not null:
+                {
+                    var input = args ?? [];
+                    var target = (string?)input["session_id"];
+                    if (string.IsNullOrWhiteSpace(target)) return Text("session_id is required. " + Conductor.StopSessionRule, error: true);
+                    if (input.Any(p => p.Key is not ("session_id" or "reason"))) return Text("Use stop_session with session_id and optional reason.", error: true);
+                    var query = new JsonObject { ["sessionId"] = target, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } };
+                    if (input["reason"] is { } reason) query["reason"] = reason.DeepClone();
+                    var result = await RequestAsync(route!, GorynychProtocol.MethodStopSession, query, ct);
+                    return Text(result?.ToJsonString(AcpJson.TextOptions) ?? "null");
+                }
+                case "stop_session":
+                    return Text(Conductor.StopSessionRule, error: true);
                 case "archive_session" or "restore_session" when pipe is not null && token is not null:
                 {
                     var target = (string?)args?["session_id"];
@@ -767,6 +780,16 @@ public static class PeersServer
                 ["required"] = new JsonArray("agent", "prompt"),
             },
         };
+        var stop = new JsonObject
+        {
+            ["name"] = "stop_session",
+            ["description"] = "Stop your own immediate child when it is going the wrong way. Cancels its running turn and holds its session. This does not end its assignment; use update_assignment to record an outcome.",
+            ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject
+            {
+                ["session_id"] = new JsonObject { ["type"] = "string", ["description"] = "the exact session_id of your immediate child started with spawn_session" },
+                ["reason"] = new JsonObject { ["type"] = "string", ["description"] = "optional reason for stopping the child" },
+            }, ["required"] = new JsonArray("session_id") },
+        };
         var archive = new JsonObject
         {
             ["name"] = "archive_session",
@@ -851,7 +874,7 @@ public static class PeersServer
         updateProperties["report_id"] = new JsonObject { ["type"] = "string", ["description"] = "optional retained report for this assignment, only with completed" };
         var updateAssignment = AssignmentTool("update_assignment", "The child records completed, blocked, failed or open; the parent may complete or cancel. Identify the assignment by session_id or assignment_id, and use outcome or status. Generation, expected_revision and operation_id are optional; pass them for an explicit retry identity.",
             updateProperties, new JsonArray());
-        return [list, send, spawn, archive, restore, replyMessage, readReport, listReports,
+        return [list, send, spawn, stop, archive, restore, replyMessage, readReport, listReports,
             listAssignments, readAssignment, updateAssignment];
     }
 }

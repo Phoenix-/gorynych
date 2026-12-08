@@ -244,7 +244,7 @@ public sealed partial class OpinionTurnTests
         var tools = new[]
         {
             "mcp__gorynych__list_agents", "mcp__gorynych__reply", "mcp__gorynych__ask_agent", "mcp__gorynych__archive_session", "mcp__gorynych__restore_session",
-            "mcp__gorynych__send_message", "mcp__gorynych__reply_message",
+            "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session",
         };
         kimi.OnPrompt = async (agent, p, _) =>
         {

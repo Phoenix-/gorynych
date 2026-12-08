@@ -115,7 +115,7 @@ internal static class PeerCommand
             else if (message["method"] is { } method)
             {
                 if (method is not JsonValue value || !value.TryGetValue<string>(out var name) || name is null ||
-                    !(name.StartsWith("_gorynych/peer/", StringComparison.Ordinal) || name == "$/cancel_request"))
+                    !(name.StartsWith("_gorynych/peer/", StringComparison.Ordinal) || name == "$/cancel_request" || name == GorynychProtocol.MethodStopSession))
                     throw new InvalidDataException("peer connection accepts only peer methods");
             }
             else if (message["id"] is null || (!message.ContainsKey("result") && !message.ContainsKey("error")))

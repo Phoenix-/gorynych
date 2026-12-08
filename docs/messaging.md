@@ -134,7 +134,7 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 
 ## Stop and hold
 
-**Status:** specified 2026-12-08; stage 1 is built. The durable user hold gates
+**Status:** specified 2026-12-08; stage 1 and stage 2a are built. The durable user hold gates
 mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
 mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
 Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
@@ -148,7 +148,8 @@ not-yet-inserted mailbox prompt fails its entries definitively and notifies loca
 outside senders; an inserted prompt stays in the cancelled turn. A machine-peer sender gets no
 failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
-Stages 2 and 3 remain future work.
+Parent `stop_session` and its durable hold are built; lifting the parent hold and the related
+service line and parent-held receipts are future work. Stage 3 remains future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -256,8 +257,8 @@ without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
 1. **Built:** the user hold: set on a client cancel, gate every automatic turn start, lift on a client
    prompt with held messages delivered as described, `held` results and notices, `list_agents`
    status, persistence.
-2. **Future:** `stop_session` for a parent, the parent hold and its lifting rules, the service line,
-   and the optional client hold metadata and explicit release method.
+2. **Partially built:** `stop_session` and the parent hold are built. Parent-hold lifting,
+   parent-held receipts, the service line, and optional client hold metadata and explicit release remain future work.
 3. **Future:** batches across senders.
 
 ## Outside agents

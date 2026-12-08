@@ -147,6 +147,7 @@ public static class GorynychProtocol
     public const string MetaAssignmentId = "gorynych/assignmentId";
     /// <summary>Durably enqueue an inter-session message without waiting for a reply.</summary>
     public const string MethodSendMessage = "_gorynych/send_message";
+    public const string MethodStopSession = "_gorynych/stop_session";
     public const string MethodRequestReply = "_gorynych/request_reply";
     public const string CapCompletionOwnerTrigger = "gorynych/completionOwnerTrigger";
     public const string CapCompletionOwnerRecovery = "gorynych/completionOwnerRecovery";
@@ -524,7 +525,7 @@ public static class GorynychProtocol
     public static readonly IReadOnlyList<string> PeerTools =
     [
         "mcp__gorynych__list_agents", "mcp__gorynych__reply", "mcp__gorynych__ask_agent",
-        "mcp__gorynych__send_message", "mcp__gorynych__reply_message",
+        "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session",
         "mcp__gorynych__request_reply", "mcp__gorynych__list_reply_waits", "mcp__gorynych__cancel_reply_wait",
         "mcp__gorynych__observe_completion_group", "mcp__gorynych__recover_completion_reminder", "mcp__gorynych__request_completion_reminder", "mcp__gorynych__list_completion_notices", "mcp__gorynych__ack_completion_notice", "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__update_continuation", "mcp__gorynych__list_background_tasks",
         "mcp__gorynych__read_report", "mcp__gorynych__list_reports",

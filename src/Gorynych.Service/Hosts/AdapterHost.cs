@@ -1177,7 +1177,7 @@ public sealed class AdapterHost
             var meta = message["params"]?["_meta"] as JsonObject;
             var origin = Text(meta?["gorynych/cancelOrigin"]);
             meta?.Remove("gorynych/cancelOrigin");
-            if (origin is "client" or "service") { cancelSession = cancelled; cancelOrigin = origin; }
+            if (origin is "client" or "service" or "parent") { cancelSession = cancelled; cancelOrigin = origin; }
         }
         if (method is GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation or
             GorynychProtocol.MethodCompletionGuardedSubmit or GorynychProtocol.MethodCompletionGuardedStatus or GorynychProtocol.MethodCompletionGuardedAck or GorynychProtocol.MethodCompletionGuardedRetire or GorynychProtocol.MethodCompletionGuardedAbort or
