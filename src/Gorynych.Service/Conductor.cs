@@ -6716,7 +6716,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     bool PeerProofSupported(AgentHost host, JsonRpcConnection rpc) =>
-        (options.PeerTurnReplies || options.TestPeerTurnRouting) && (host.Name is "claude" or "codex") && !rpc.IsClosed &&
+        (options.PeerTurnReplies || options.TestPeerTurnRouting) && (host.Name is "claude" or "codex" or "claude-acp") && !rpc.IsClosed &&
         host.Links.Any(link => link.Rpc == rpc && link.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue cap &&
             cap.TryGetValue<bool>(out var supported) && supported);
 

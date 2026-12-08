@@ -13,12 +13,13 @@ internal sealed class UpstreamV2Session
     PromptExchange? prompt;
     bool foregroundActive;
     TaskCompletionSource? replay;
-    JsonObject? pendingMessage;
+    ProjectedUpdate? pendingMessage;
+    internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId);
     readonly HashSet<(string Kind, string Id)> chunked = [];
 
     // Owned by the session lock. Insertion into active work can share its existing
     // running or requires_action state without a second foreground notification.
-    internal sealed class PromptExchange
+    internal sealed class PromptExchange(string? capturePromptId, UpstreamV2PeerReceipt? receipt)
     {
         enum Phase { Pending, Bound, Running, Done }
 
@@ -27,6 +28,8 @@ internal sealed class UpstreamV2Session
         JsonObject? terminalState;
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
+        bool IsBound => phase is Phase.Bound or Phase.Running;
+        public string? CapturePromptId => IsBound ? capturePromptId : null;
 
         public void ObserveInsertion(string messageId, bool foregroundActive)
         {
@@ -43,9 +46,15 @@ internal sealed class UpstreamV2Session
         void Bind(string messageId, bool foregroundActive)
         {
             if (boundMessageId == messageId) return;
+            if (boundMessageId is not null) receipt?.Invalidate();
             phase = foregroundActive ? Phase.Running : Phase.Bound;
             boundMessageId = messageId;
             terminalState = null;
+        }
+
+        public void ObserveTool(string? child, JsonObject row)
+        {
+            if (IsBound) receipt?.ObserveTool(child, row);
         }
 
         public void ObserveForeground(string? state, JsonObject row)
@@ -70,13 +79,13 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    public PromptExchange BeginPrompt()
+    public PromptExchange BeginPrompt(string? capturePromptId = null, UpstreamV2PeerReceipt? receipt = null)
     {
         lock (gate)
         {
             if (prompt is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session already has a foreground prompt.");
-            return prompt = new PromptExchange();
+            return prompt = new PromptExchange(capturePromptId, receipt);
         }
     }
 
@@ -125,16 +134,24 @@ internal sealed class UpstreamV2Session
         lock (gate) return updates.ProjectPermission(permission);
     }
 
-    public IReadOnlyList<JsonObject> Updates(JsonObject row)
+    public void ObservePeerChildTool(string child, JsonObject row)
+    {
+        lock (gate)
+            if (replay is null || replay.Task.IsCompleted) prompt?.ObserveTool(child, row);
+    }
+
+    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row)
     {
         lock (gate)
         {
-            var output = new List<JsonObject>();
+            var output = new List<ProjectedUpdate>();
+            var capturePromptId = replay is null || replay.Task.IsCompleted ? prompt?.CapturePromptId : null;
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
             var id = UpdateMetadata.Text(row["messageId"]);
-            if (pendingMessage is { } pending)
+            if (pendingMessage is { } buffered)
             {
                 pendingMessage = null;
+                var pending = buffered.Update;
                 var chunkKind = UpdateMetadata.Text(pending["sessionUpdate"]) + "_chunk";
                 var messageId = UpdateMetadata.Text(pending["messageId"]);
                 if (id != messageId || kind != chunkKind)
@@ -145,7 +162,7 @@ internal sealed class UpstreamV2Session
                             var chunk = pending.DeepClone().AsObject();
                             chunk["sessionUpdate"] = chunkKind;
                             chunk["content"] = block?.DeepClone();
-                            AddUpdate(output, chunk);
+                            AddUpdate(output, chunk, buffered.CapturePromptId);
                         }
                 }
             }
@@ -159,35 +176,39 @@ internal sealed class UpstreamV2Session
                         if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id, foregroundActive);
                         return output; // the conductor has already published the user's prompt
                     }
-                    if (kind == "user_message") RememberMessage(row, kind, id);
-                    else AddUpdate(output, row);
+                    if (kind == "user_message") RememberMessage(row, kind, id, capturePromptId);
+                    else AddUpdate(output, row, capturePromptId);
                     break;
                 case "agent_message":
                 case "agent_thought":
-                    RememberMessage(row, kind, id);
+                    RememberMessage(row, kind, id, capturePromptId);
                     break;
                 case "state_update":
                     if (row["background"] is JsonArray background && (replay is null || replay.Task.IsCompleted))
-                        output.Add(UpstreamAirTasks.NativeV2Presence(background.Count != 0));
+                        output.Add(new(UpstreamAirTasks.NativeV2Presence(background.Count != 0), null));
                     break;
                 case "replay_complete":
                     break;
+                case "tool_call_update" when replay is null || replay.Task.IsCompleted:
+                    prompt?.ObserveTool(null, row);
+                    AddUpdate(output, row, capturePromptId);
+                    break;
                 default:
                     // The AIR replay mark cannot certify that v2 reported its background.
-                    if (!UpstreamAirTasks.IsReplayEnd(row)) AddUpdate(output, row);
+                    if (!UpstreamAirTasks.IsReplayEnd(row)) AddUpdate(output, row, capturePromptId);
                     break;
             }
             return output;
         }
     }
 
-    void RememberMessage(JsonObject row, string kind, string? id)
+    void RememberMessage(JsonObject row, string kind, string? id, string? capturePromptId)
     {
         if (id is null || !chunked.Contains((kind + "_chunk", id)))
-            pendingMessage = row;
+            pendingMessage = new(row, capturePromptId);
     }
 
-    void AddUpdate(List<JsonObject> output, JsonObject row)
+    void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId)
     {
         var kind = UpdateMetadata.Text(row["sessionUpdate"]);
         if (kind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" &&
@@ -201,7 +222,8 @@ internal sealed class UpstreamV2Session
         if (UpdateMetadata.Text(update["sessionUpdate"]) == "user_message_chunk" &&
             UpdateMetadata.Text(update["messageId"]) is { } userId && legacyUserIds.TryGetValue(userId, out var legacyId))
             update["messageId"] = legacyId;
-        output.Add(update);
+        var captureKind = UpdateMetadata.Text(update["sessionUpdate"]) is "agent_message_chunk" or "tool_call";
+        output.Add(new(update, captureKind ? capturePromptId : null));
     }
 
     // Called after the projected notifications are written. A response and the end state may
