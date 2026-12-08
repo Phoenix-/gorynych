@@ -142,11 +142,11 @@ its own since its surface differs.
 | P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
 | P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
 | P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
-| P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | ✅ native IDs observed in probe |
+| P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | 🟡 live IDs differ from replay; each replay generates new IDs |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
 | F2 | ✅ stdin | ✅ channel | ❌ ours: `turn/steer` could carry it | ❌ upstream | ❌ upstream | ❌ no live-note path |
-| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | 🟡 ours: live service load replayed session history; external history not checked |
+| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | 🟡 19.4.9 outside turn imported once in order via rewrite fallback; adapter now aligns by text (fake-tested) |
 | F4 | ✅ | ❌ needs the terminal | ✅ | ❌ upstream | ❌ upstream | ❌ no native title setter |
 | F5 | ✅ | 🟡 native `ai-title` only | ✅ | ❌ upstream | ✅ native generator | ❌ ACP title generation disabled |
 | F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
@@ -315,11 +315,11 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
 | P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message`; re-checked on 19.4.9 via the installed service: a session resumed in a new omp process answered with `reply_message` |
 | P7 | ❌ blocked upstream: no ordered terminal barrier. Partial evidence exists in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
-| P8 | ✅ live |
+| P8 | 🟡 19.4.9: live message IDs differ from replay; each replay generates new IDs. The adapter omits replay chunk IDs so the service can align by text |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
 | F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |
 | F2 | ❌ |
-| F3 | 🟡 live: `session/load` replays the whole history (user messages, thoughts, tool calls) with message IDs; no cursor, so aligned as Kimi's |
+| F3 | 🟡 19.4.9 live via installed service: an outside turn appeared once and in order, but through the rewritten-history fallback. The adapter now drops unstable replay chunk IDs so whole `session/load` history aligns by text like Kimi; fake-tested, not yet live verified |
 | F4 | ❔ |
 | F5 | ❌ upstream: off in ACP mode (above) |
 | F6 | 🟡 only the `/session delete` command; no `session/delete` |

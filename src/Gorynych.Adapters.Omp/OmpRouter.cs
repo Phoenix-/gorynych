@@ -736,6 +736,17 @@ internal sealed class OmpRouter
             return;
         }
         var method = Str(message["method"]);
+        if (id is null && method == AcpMethods.Client.SessionUpdate
+            && Str(message["params"]?["sessionId"]) is { } replaySession
+            && message["params"]?["update"] is JsonObject replayUpdate
+            && Str(replayUpdate["sessionUpdate"]) is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk")
+        {
+            // omp generates new IDs for every load replay; they cannot identify the live messages.
+            // Only the matching lane and session's pending load is replay, not another live session.
+            lock (gate)
+                if (pending.Values.Any(p => p.Lane == lane && p.Method == AcpMethods.Agent.SessionLoad && p.SessionId == replaySession))
+                    replayUpdate.Remove("messageId");
+        }
         if (id is not null && method is not null)
         {
             // omp's own request: each process numbers its own, so the service gets the router's numbers.
