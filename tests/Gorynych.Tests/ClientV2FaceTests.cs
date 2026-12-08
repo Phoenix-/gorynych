@@ -28,6 +28,8 @@ public sealed class ClientV2FaceTests
         {
             Assert.IsNull(client.Init?["capabilities"]?["session"]);
             Assert.IsNull(client.Init?["capabilities"]?["_meta"]?[GorynychProtocol.CapLink]);
+            Assert.IsNull(client.Init?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSessionState]);
+            Assert.IsNull(client.Init?["_meta"]?[GorynychProtocol.MetaSessionState]);
             Assert.AreEqual(true, (bool?)client.Init?["_meta"]?[GorynychProtocol.MetaSteering]?["supported"]);
         }
     }
@@ -40,6 +42,7 @@ public sealed class ClientV2FaceTests
         var ct = limit.Token;
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var promptCount = 0;
         var agent = new ScriptedAdapter("codex", async (host, req, token) =>
         {
             Task Publish(string data) => host.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
@@ -61,12 +64,17 @@ public sealed class ClientV2FaceTests
                          "configOptions":[{"type":"select","id":"mode","name":"Mode","category":"mode","currentValue":"ask","options":[]}]}
                         """);
                 case AcpMethods.Agent.SessionPrompt:
+                    if (Interlocked.Increment(ref promptCount) > 1)
+                        return JsonNode.Parse("""{"stopReason":"end_turn"}""");
                     await Publish("""{"sessionUpdate":"plan","entries":[{"content":"First","priority":"medium","status":"in_progress"}]}""");
                     await Publish("""{"sessionUpdate":"tool_call","toolCallId":"tool","title":"Test tool","status":"pending"}""");
                     await Publish("""{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}""");
                     await Publish("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Output"}}""");
+                    await Publish("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/foregroundState":"requires_action"}}""");
                     started.TrySetResult();
                     await cancelled.Task.WaitAsync(token);
+                    await Publish("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/foregroundState":"running"}}""");
+                    await Publish("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/foregroundState":"idle"}}""");
                     return JsonNode.Parse("""{"stopReason":"cancelled"}""");
                 default:
                     throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
@@ -79,6 +87,11 @@ public sealed class ClientV2FaceTests
             """), ct);
         Assert.AreEqual(Session, (string?)opened?["sessionId"]);
         Assert.IsNull(opened?["modes"]);
+        Assert.IsNull(opened?["_meta"]?[GorynychProtocol.MetaSessionState]);
+        var unsupported = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => v2.Rpc.SendRequestAsync("tool_call/cancel",
+            new JsonObject { ["sessionId"] = Session, ["toolCallId"] = "tool" }, ct));
+        Assert.AreEqual(JsonRpcException.MethodNotFound, unsupported.Code);
+        CollectionAssert.DoesNotContain(agent.Methods, "tool_call/cancel");
         Assert.AreEqual("mode", (string?)opened?["configOptions"]?[0]?["configId"]);
 
         await using var v1 = await TestClient.ConnectAsync(service);
@@ -92,7 +105,12 @@ public sealed class ClientV2FaceTests
         Assert.IsNull(response?["stopReason"]);
         Assert.IsFalse(cancelled.Task.IsCompleted);
         await started.Task.WaitAsync(ct);
-        var held = await v2.Rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, JsonNode.Parse("""
+        await LinkHarness.Until(() => v2.Rows.Any(row => (string?)row["state"] == "requires_action"), "the first client sees the foreground transition");
+        await using var waiting = await ConnectAsync(service, 2, ct);
+        var joined = await waiting.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
+        Assert.IsNull(joined?["_meta"]?[GorynychProtocol.MetaSessionState]);
+        Assert.AreEqual("requires_action", (string?)waiting.Rows.Single(u => (string?)u["sessionUpdate"] == "state_update")["state"]);
+        var held = await waiting.Rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, JsonNode.Parse("""
             {"sessionId":"v2-face-session","prompt":[{"type":"text","text":"Never inserted"}]}
             """), ct);
         await LinkHarness.Until(() => service.Feed(Session).PromptsInProgress().Count() == 2, "second prompt waits for the first turn");
@@ -105,7 +123,10 @@ public sealed class ClientV2FaceTests
         var live = v2.Rows.ToArray();
         CollectionAssert.AreEqual(new[] { "one", "two" }, live.Where(u => (string?)u["messageId"] == id)
             .Select(u => (string?)u["content"]?["text"]).ToArray());
-        Assert.IsTrue(live.Any(u => (string?)u["state"] == "running"));
+        CollectionAssert.AreEqual(new[] { "running", "requires_action", "running", "idle" }, live
+            .Where(u => (string?)u["sessionUpdate"] == "state_update").Select(u => (string?)u["state"]).ToArray());
+        CollectionAssert.DoesNotContain(v2.Notifications.ToArray(), GorynychProtocol.MethodSessionState);
+        Assert.AreEqual(1, Volatile.Read(ref promptCount));
         Assert.HasCount(2, live.Where(u => (string?)u["sessionUpdate"] == "user_message_chunk"));
         Assert.HasCount(2, live.Where(u => UpdateMetadata.Text(u["sessionUpdate"]) == "tool_call_update"));
         Assert.IsTrue(live.Any(u => (string?)u["plan"]?["type"] == "items"));
@@ -123,6 +144,7 @@ public sealed class ClientV2FaceTests
             """), _ => beforeAnswer = replay.Rows.ToArray(), ct);
         var resumed = await rpcResult;
         Assert.IsNull(resumed?["_meta"]?[GorynychProtocol.MetaPosition]);
+        Assert.IsNull(resumed?["_meta"]?[GorynychProtocol.MetaSessionState]);
         Assert.IsNotNull(beforeAnswer);
         Assert.AreEqual("replay_complete", (string?)beforeAnswer[^2]["sessionUpdate"]);
         Assert.AreEqual("idle", (string?)beforeAnswer[^1]["state"]);
@@ -131,6 +153,11 @@ public sealed class ClientV2FaceTests
         Assert.AreEqual("user_message", (string?)replayed[0]["sessionUpdate"]);
         Assert.HasCount(0, replayed[0]["content"]!.AsArray());
         CollectionAssert.AreEqual(new[] { "one", "two" }, replayed.Skip(1).Select(u => (string?)u["content"]?["text"]).ToArray());
+
+        var afterCancel = await waiting.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Later"), ct);
+        Assert.IsNotNull(afterCancel?["messageId"]);
+        await LinkHarness.Until(() => waiting.Rows.Any(u => (string?)u["stopReason"] == "end_turn"), "prompt submitted after the cancel runs");
+        Assert.AreEqual(2, Volatile.Read(ref promptCount));
     }
 
     [TestMethod]
@@ -166,7 +193,199 @@ public sealed class ClientV2FaceTests
         Assert.AreEqual(JsonRpcException.InvalidParams, unknown.Code);
     }
 
-    static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default)
+    [TestMethod]
+    public async Task ReportAdmissionFaultAfterInsertionEndsV2TurnWithoutCommittingALegacyEndMark()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        service.Store.Update("parent", "claude", record => record.Archived = true);
+        service.Store.Update(Session, "claude", record => { record.ParentSessionId = "parent"; record.ReportToParent = true; });
+        service.ReportStorage.WriteManifest = (_, _) => throw new IOException("report reserve fault");
+
+        var ack = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Retain the insertion"), ct);
+        Assert.IsNotNull(ack?["messageId"]);
+        await LinkHarness.Until(() => client.Rows.Any(x => UpdateMetadata.Text(x["stopReason"]) == "error"), "idle after report admission failed");
+        var idle = client.Rows.Single(u => (string?)u["stopReason"] == "error");
+        Assert.AreEqual("idle", (string?)idle["state"]);
+        Assert.AreEqual(JsonRpcException.InternalError, (int?)idle["error"]?["code"]);
+        StringAssert.Contains((string?)idle["error"]?["message"], "report reserve fault");
+        Assert.IsEmpty(service.Feed(Session).Journal.EndMarkedPromptIds());
+        CollectionAssert.DoesNotContain(agent.Methods, AcpMethods.Agent.SessionPrompt);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task V2ProjectionOfNativeV2ForegroundReachesNewlyAttachedAndExistingClients(bool hosted)
+    {
+        const string name = "claude-acp";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var native = new TaskCompletionSource<ScriptedAgent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agent = new ScriptedAdapter(name, (transport, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"}}"""),
+            "session/new" => Open(transport),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var adapter = new V2Upstream(agent);
+        var hosts = hosted ? new InProcessHosts(_ => adapter) : null;
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true,
+            Hosts = hosts, HostToken = InProcessHosts.Token,
+        }, [adapter]);
+        if (hosts is not null) hosts.Service = service;
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath(), ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name } }, ct);
+        var upstream = (await native.Task.WaitAsync(ct)).Rpc;
+        await State("running");
+        await State("requires_action");
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["state"] == "requires_action"), "native v2 foreground");
+        await using var watcher = await ConnectAsync(service, 2, ct);
+        await watcher.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
+        Assert.AreEqual("requires_action", (string?)watcher.Rows.Single()["state"]);
+        await State("idle");
+        await LinkHarness.Until(() => watcher.Rows.Any(row => (string?)row["state"] == "idle"), "native v2 idle");
+        Assert.IsFalse(service.Feed(Session).Journal.ReadModel().Any(row => (string?)row["sessionUpdate"] == "state_update"));
+
+        JsonNode Open(ScriptedAgent transport)
+        {
+            native.TrySetResult(transport);
+            return new JsonObject { ["sessionId"] = Session };
+        }
+
+        Task State(string state) => upstream.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+        {
+            ["sessionId"] = Session, ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state },
+        });
+    }
+
+    [TestMethod]
+    public async Task V2PermissionFallbackCarriesTitleAndSubject()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var answered = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agent = new ScriptedAdapter("claude", async (host, req, token) =>
+        {
+            switch (req.Method)
+            {
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init();
+                case AcpMethods.Agent.SessionNew: return new JsonObject { ["sessionId"] = Session };
+                case AcpMethods.Agent.SessionPrompt:
+                    answered.SetResult(await host.Rpc.SendRequestAsync(AcpMethods.Client.ElicitationCreate, JsonNode.Parse("""
+                        {"mode":"form","message":"Pick a color","sessionId":"v2-face-session","toolCallId":"pick",
+                         "requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Color","enum":["red","blue"]}},"required":["color"]}}
+                        """), token));
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct, req =>
+        {
+            CheckPermission(req, "pick");
+            return Select("choice:0");
+        });
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Ask me"), ct);
+        Assert.AreEqual("red", (string?)(await answered.Task.WaitAsync(ct))?["content"]?["color"]);
+    }
+
+    [TestMethod]
+    public async Task SpawnApprovalOnV2UsesTheSamePermissionShape()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true,
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
+        }, [claude.Adapter, kimi.Adapter]);
+        await using var client = await ConnectAsync(service, 2, ct, req =>
+        {
+            CheckPermission(req);
+            Assert.AreEqual("Start a kimi session", (string?)req.Params?["title"]);
+            var reject = req.Params!["options"]!.AsArray().Single(option => (string?)option?["kind"] == "reject_once");
+            return Select((string)reject!["optionId"]!);
+        });
+        var open = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath(), ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = "claude" } }, ct);
+        var parent = (string)open!["sessionId"]!;
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Coordinate", parent), ct);
+        await LinkHarness.Until(() => client.Rows.Any(u => (string?)u["stopReason"] == "end_turn"), "parent promoted");
+        var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn,
+            new JsonObject { ["agent"] = "kimi", ["prompt"] = "work", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = claude.Tokens[parent] } }, ct));
+        StringAssert.Contains(refused.Message, "user declined");
+        Assert.AreEqual(0, kimi.Adapter.Starts);
+    }
+
+    [TestMethod]
+    [DataRow("old\n", "new", "modify", "-old\n", "+new\n\\ No newline at end of file\n")]
+    [DataRow(null, "created\n", "add", "--- /dev/null\n", "+created\n")]
+    public void V2DiffCarriesGitPatchWhileTheJournalStillKeepsTheV1Texts(string? before, string after, string operation,
+        string expectedOld, string expectedNew)
+    {
+        var legacy = new JsonObject
+        {
+            ["sessionUpdate"] = "tool_call", ["title"] = "Edit", ["toolCallId"] = "edit",
+            ["content"] = new JsonArray(new JsonObject { ["type"] = "diff", ["path"] = @"C:\src\file.cs", ["oldText"] = before, ["newText"] = after }),
+        };
+        var model = new V1ToV2Updates().Convert(legacy);
+        var item = V2ClientProjection.Update(model, history: false)!["content"]![0]!;
+        Assert.AreEqual(operation, (string?)item["changes"]?[0]?["operation"]);
+        Assert.AreEqual("git_patch", (string?)item["patch"]?["format"]);
+        StringAssert.Contains((string?)item["patch"]?["text"], expectedOld);
+        StringAssert.Contains((string?)item["patch"]?["text"], expectedNew);
+        Assert.IsNull(item["_meta"]?["gorynych/v1Diff"]);
+        Assert.IsTrue(JsonNode.DeepEquals(legacy["content"], new V2ToV1Updates().Convert(model)!["content"]));
+    }
+
+    static void CheckPermission(JsonRpcRequest request, string? tool = null)
+    {
+        Assert.AreEqual(AcpMethods.Client.SessionRequestPermission, request.Method);
+        Assert.IsFalse(string.IsNullOrWhiteSpace((string?)request.Params?["title"]));
+        Assert.IsNull(request.Params?["toolCall"]);
+        Assert.AreEqual("tool_call", (string?)request.Params?["subject"]?["type"]);
+        var id = (string?)request.Params?["subject"]?["toolCall"]?["toolCallId"];
+        Assert.IsFalse(string.IsNullOrEmpty(id));
+        if (tool is not null) Assert.AreEqual(tool, id);
+    }
+
+    static JsonObject Select(string option) => new()
+    {
+        ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = option },
+    };
+
+    static JsonObject Prompt(string text, string session = Session) => new()
+    {
+        ["sessionId"] = session,
+        ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+    };
+
+    sealed class V2Upstream(ScriptedAdapter adapter) : IAgentAdapter
+    {
+        public string Name => adapter.Name;
+        public string DisplayName => adapter.DisplayName;
+        public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
+            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name);
+    }
+
+    static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default,
+        Func<JsonRpcRequest, JsonObject>? answer = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -174,8 +393,11 @@ public sealed class ClientV2FaceTests
         var (from, to) = link.ClientEnd;
         var rpc = new JsonRpcConnection(from, to, "v2 wire");
         var rows = new ConcurrentQueue<JsonObject>();
+        var notifications = new ConcurrentQueue<string>();
+        if (answer is not null) rpc.RequestHandler = (req, _) => Task.FromResult<JsonNode?>(answer(req));
         rpc.NotificationHandler = (method, parameters) =>
         {
+            notifications.Enqueue(method);
             if (method == AcpMethods.Client.SessionUpdate && parameters?["update"] is JsonObject row)
                 rows.Enqueue(row);
             return Task.CompletedTask;
@@ -184,10 +406,11 @@ public sealed class ClientV2FaceTests
         var info = new JsonObject { ["name"] = "v2 tests", ["version"] = "1" };
         var init = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize,
             new JsonObject { ["protocolVersion"] = protocol, ["info"] = info, ["clientInfo"] = info.DeepClone() }, ct);
-        return new V2Wire(rpc, serving, init, rows);
+        return new V2Wire(rpc, serving, init, rows, notifications);
     }
 
-    sealed record V2Wire(JsonRpcConnection Rpc, Task Serving, JsonNode? Init, ConcurrentQueue<JsonObject> Rows) : IAsyncDisposable
+    sealed record V2Wire(JsonRpcConnection Rpc, Task Serving, JsonNode? Init, ConcurrentQueue<JsonObject> Rows,
+        ConcurrentQueue<string> Notifications) : IAsyncDisposable
     {
         public async ValueTask DisposeAsync()
         {

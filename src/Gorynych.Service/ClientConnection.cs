@@ -17,6 +17,15 @@ internal sealed class ClientConnection
         Rpc = rpc;
         rpc.RequestHandler = HandleAsync;
         rpc.NotificationHandler = OnNotificationAsync;
+        if (conductor.AcpV2Enabled)
+        {
+            rpc.RequestArrived = request =>
+            {
+                if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } sessionId)
+                    promptEpochs[request.Sequence] = conductor.PromptCancelEpoch(sessionId);
+            };
+            rpc.RequestDone = request => promptEpochs.TryRemove(request.Sequence, out _);
+        }
         rpc.Log = m => ServiceLog.Warn(m);
         _ = Task.Run(SendNoticesAsync);
         _ = rpc.Completion.ContinueWith(_ => notices.Writer.TryComplete(), TaskScheduler.Default);
@@ -26,6 +35,7 @@ internal sealed class ClientConnection
         Channel.CreateUnbounded<(string, JsonNode?)>(new UnboundedChannelOptions { SingleReader = true });
 
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> cancelledAt = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> promptEpochs = new();
 
     public JsonRpcConnection Rpc { get; }
 
@@ -43,13 +53,32 @@ internal sealed class ClientConnection
     /// <summary>The client closed the session with <c>session/close</c>.</summary>
     public void Release(string sessionId) => held.TryRemove(sessionId, out _);
 
-    /// <summary>True when the client sent <c>session/cancel</c> for the session after the message at <paramref name="sequence"/>.</summary>
-    public bool CancelledAfter(string sessionId, long sequence) => cancelledAt.TryGetValue(sessionId, out var at) && at > sequence;
+    /// <summary>Captures the prompt's cancellation order, which can outlive its RPC after v2 insertion.</summary>
+    internal Func<bool> PromptCancellation(string sessionId, long sequence)
+    {
+        var tracked = promptEpochs.TryGetValue(sequence, out var epoch);
+        return () => cancelledAt.TryGetValue(sessionId, out var at) && at > sequence ||
+            tracked && conductor.PromptCancelEpoch(sessionId) != epoch;
+    }
 
     /// <summary>The client's <c>initialize</c> params.</summary>
     public InitializeRequest? Init { get; private set; }
     public bool IsV2 { get; private set; }
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> v2Foreground = new(StringComparer.Ordinal);
+
+    internal Task<JsonNode?> SendClientRequestAsync(string method, JsonNode? parameters, CancellationToken ct)
+    {
+        if (IsV2 && method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
+            V2ClientProjection.Permission(permission);
+        return Rpc.SendRequestAsync(method, parameters, ct);
+    }
+
+    internal async Task<RequestPermissionResponse> AskPermissionAsync(RequestPermissionRequest request, CancellationToken ct)
+    {
+        var result = await SendClientRequestAsync(AcpMethods.Client.SessionRequestPermission, AcpJson.ToNode(request), ct);
+        return AcpJson.FromNode<RequestPermissionResponse>(result ?? new JsonObject())
+            ?? throw new JsonRpcException(JsonRpcException.InternalError, $"{AcpMethods.Client.SessionRequestPermission}: empty result");
+    }
 
     internal bool RememberV2State(string sessionId, string state)
     {
@@ -299,7 +328,7 @@ internal sealed class ClientConnection
                 return await conductor.CompletionServiceMutationAsync(true, () => conductor.RestartAsync(request), ct);
             default:
                 // Anything else about a session (modes, config options) goes to its agent.
-                if ((string?)request.Params?["sessionId"] is { } sid)
+                if (!IsV2 && (string?)request.Params?["sessionId"] is { } sid)
                     return await conductor.ForwardAsync(request, sid, ct);
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
         }
@@ -321,7 +350,11 @@ internal sealed class ClientConnection
             GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
         if (conductor.RootOfSubagent(sid) is not null || IsV2 && (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
-        if (method == AcpMethods.Agent.SessionCancel) cancelledAt[sid] = Rpc.NotificationSequence;
+        if (method == AcpMethods.Agent.SessionCancel)
+        {
+            cancelledAt[sid] = Rpc.NotificationSequence;
+            if (IsV2) conductor.CancelV2Prompts(sid);
+        }
         try
         {
             if (method == AcpMethods.Agent.SessionCancel) await conductor.CompletionUserCancelAsync(sid, @params);
@@ -366,16 +399,17 @@ internal sealed class ClientConnection
     JsonObject InitializeV2()
     {
         var legacy = AcpJson.ToNode(Initialize())!.AsObject();
-        var meta = (JsonObject)legacy["_meta"]!;
         var capabilities = Extensions();
         capabilities.Remove(GorynychProtocol.CapLink);
+        capabilities.Remove(GorynychProtocol.MetaSessionState);
+        V2ClientProjection.CleanMeta(legacy);
         return new JsonObject
         {
             ["protocolVersion"] = Gorynych.Acp.V2.AcpMethods.ProtocolVersion,
             ["info"] = legacy["agentInfo"]?.DeepClone(),
             // The session capability promises all baseline methods and durable keyed retry.
             ["capabilities"] = new JsonObject { ["_meta"] = capabilities },
-            ["_meta"] = meta.DeepClone(),
+            ["_meta"] = legacy["_meta"]?.DeepClone(),
         };
     }
 

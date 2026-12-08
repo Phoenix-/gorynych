@@ -242,7 +242,10 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      The journal writer stays v1.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4).
    - **4a (implemented).** Per-connection handshake, `session/new`, prompt insertion
-     acknowledgement, cancellation, and live projection of the journal model.
+     acknowledgement, session-wide cancellation of held prompts, and live projection
+     of the journal model. Live foreground observations use `state_update`. If report
+     persistence fails after acknowledgement, an error update ends the turn. Tool approvals and the plain-client form fallback use v2 permission
+     requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
      to exercise the preview. The v2 session capability is withheld until the full

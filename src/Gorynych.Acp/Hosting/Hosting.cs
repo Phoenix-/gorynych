@@ -267,6 +267,8 @@ public static class GorynychProtocol
     public const string MethodSessionState = "_gorynych/session_state";
     /// <summary>Adapter's authoritative foreground state, never inferred from a pending permission.</summary>
     public const string MetaForegroundState = "gorynych/foregroundState";
+    // Native ACP v2 foreground observation for the v2 client face only.
+    public const string MetaUpstreamForeground = "gorynych/upstreamForeground";
     public const string MetaCodexLoadedIdle = "gorynych/_codexLoadedIdle";
     public const string MethodCodexProvisionalIdle = "_gorynych/codex_provisional_idle";
     public const string MethodHostCodexProvisionalIdle = "_gorynych/host_codex_provisional_idle";

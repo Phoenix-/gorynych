@@ -878,6 +878,8 @@ public sealed class AdapterHost
                     }
                     if (hasBackground)
                     {
+                        if (activityMeta.TryGetPropertyValue(GorynychProtocol.MetaUpstreamForeground, out var upstreamForeground))
+                            activity["upstreamForeground"] = upstreamForeground?.DeepClone();
                         var raw = activityMeta[GorynychProtocol.MetaBackgroundWork];
                         var valid = BackgroundWorkSnapshot.TryParse(raw, out var background);
                         activity["background"] = valid ? background?.ToJson() : null;
@@ -915,6 +917,7 @@ public sealed class AdapterHost
             replayMeta.Remove(GorynychProtocol.MetaBackgroundKnown);
             replayMeta.Remove(GorynychProtocol.MetaBackgroundProcessExited);
             replayMeta.Remove(GorynychProtocol.MetaForegroundState);
+            replayMeta.Remove(GorynychProtocol.MetaUpstreamForeground);
             if (Text(replayMeta[GorynychProtocol.MetaAgentTurn]) == "started"
                 || (Text(replayMeta[GorynychProtocol.MetaAgentTurn]) == "ended"
                     && !replayMeta.ContainsKey(GorynychProtocol.MetaHistoryMark)

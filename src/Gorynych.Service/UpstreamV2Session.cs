@@ -213,7 +213,11 @@ internal sealed class UpstreamV2Session
                         output.Add(new(new JsonObject
                         {
                             ["sessionUpdate"] = "session_info_update",
-                            ["_meta"] = new JsonObject { [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone() },
+                            ["_meta"] = new JsonObject
+                            {
+                                [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone(),
+                                [GorynychProtocol.MetaUpstreamForeground] = row["state"]?.DeepClone(),
+                            },
                         }, null));
                     break;
                 case "replay_complete":

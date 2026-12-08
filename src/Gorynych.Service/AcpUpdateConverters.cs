@@ -214,6 +214,47 @@ internal static class UpdateDiffs
         }
     }
 
+    /// <summary>Renders a complete v1 before/after diff as a Git patch for the v2 wire view.</summary>
+    internal static void AddLegacyPatch(JsonObject diff)
+    {
+        if (diff["patch"] is not null || diff["_meta"]?[LegacyDiff] is not JsonObject legacy ||
+            UpdateMetadata.Text(legacy["path"]) is not { Length: > 0 } path ||
+            UpdateMetadata.Text(legacy["newText"]) is not { } after) return;
+
+        var before = UpdateMetadata.Text(legacy["oldText"]);
+        if (before == after) return;
+        path = path.Replace('\\', '/').TrimStart('/');
+        var from = Quote("a/" + path);
+        var to = Quote("b/" + path);
+        var patch = new System.Text.StringBuilder($"diff --git {from} {to}\n");
+        if (before is null) patch.Append("new file mode 100644\n");
+        var oldLines = Lines(before);
+        var newLines = Lines(after);
+        if (oldLines.Length != 0 || newLines.Length != 0)
+        {
+            patch.Append($"--- {(before is null ? "/dev/null" : from)}\n+++ {to}\n");
+            patch.Append($"@@ -{Range(oldLines.Length)} +{Range(newLines.Length)} @@\n");
+            AppendLines(oldLines, before, '-');
+            AppendLines(newLines, after, '+');
+        }
+        diff["patch"] = new JsonObject { ["format"] = "git_patch", ["text"] = patch.ToString() };
+
+        void AppendLines(string[] lines, string? text, char prefix)
+        {
+            foreach (var line in lines) patch.Append(prefix).Append(line).Append('\n');
+            if (lines.Length != 0 && text is not null && !text.EndsWith('\n'))
+                patch.Append("\\ No newline at end of file\n");
+        }
+
+        static string[] Lines(string? text) => string.IsNullOrEmpty(text) ? [] : text.EndsWith('\n')
+            ? text[..^1].Split('\n') : text.Split('\n');
+
+        static string Range(int count) => count == 0 ? "0,0" : FormattableString.Invariant($"1,{count}");
+
+        static string Quote(string value) => "\"" + value.Replace("\"", "\\\"").Replace("\r", "\\r")
+            .Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
+    }
+
     public static void Downgrade(JsonObject update)
     {
         if (update["content"] is not JsonArray content) return;

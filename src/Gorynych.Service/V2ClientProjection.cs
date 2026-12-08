@@ -15,7 +15,7 @@ internal static class V2ClientProjection
 
     static readonly string[] InternalOrReplacedMeta =
     [
-        GorynychProtocol.CapLink, GorynychProtocol.MetaReplayFrom, GorynychProtocol.MetaPosition,
+        GorynychProtocol.CapLink, GorynychProtocol.MetaReplayFrom, GorynychProtocol.MetaPosition, GorynychProtocol.MetaSessionState,
         GorynychProtocol.MetaPromptId, GorynychProtocol.MetaPrompts, GorynychProtocol.MetaTurn,
         GorynychProtocol.MetaAgentTurn, GorynychProtocol.MetaStopReason, GorynychProtocol.MetaError,
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
@@ -65,7 +65,11 @@ internal static class V2ClientProjection
                 {
                     if (content[index] is not JsonObject item) continue;
                     if (UpdateMetadata.Text(item["type"]) == "session") content.RemoveAt(index); // Subagent projection follows in 4c.
-                    else CleanMeta(item);
+                    else
+                    {
+                        UpdateDiffs.AddLegacyPatch(item);
+                        CleanMeta(item);
+                    }
                 }
         }
         return visible;

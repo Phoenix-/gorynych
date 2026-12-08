@@ -514,6 +514,15 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// <summary>One prompt turn at a time: the user's turns and opinion requests delivered as turns.</summary>
     public SemaphoreSlim TurnGate { get; } = new(1, 1);
 
+    readonly Lock promptCancelGate = new();
+    long promptCancelEpoch;
+    internal long PromptCancelEpoch => Volatile.Read(ref promptCancelEpoch);
+
+    internal void CancelV2Prompts()
+    {
+        lock (promptCancelGate) Interlocked.Increment(ref promptCancelEpoch);
+    }
+
     /// <summary>
     /// Held for the whole of a draft's discard or a deletion. An operation that uses the session
     /// takes it briefly to register (<see cref="EnterUse"/>), so it waits for a discard under way
@@ -1283,11 +1292,15 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         await gate.WaitAsync(ct);
         try
         {
-            ct.ThrowIfCancellationRequested();
-            if (Retired || cancelled())
-                throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
-            var model = Journal.AppendModel(blocks);
-            inserted.TrySetResult();
+            IReadOnlyList<JsonNode> model;
+            lock (promptCancelGate)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Retired || cancelled())
+                    throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+                model = Journal.AppendModel(blocks);
+                inserted.TrySetResult();
+            }
             remember();
             foreach (var client in Clients())
                 for (var index = 0; index < blocks.Count; index++)
@@ -1429,7 +1442,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// attaches it, without losing updates in between.
     /// </summary>
     /// <returns>The position the client is at: what it gets next follows it.</returns>
-    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, bool codex)
+    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source, bool codex)
     {
         await gate.WaitAsync();
         try
@@ -1438,7 +1451,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired) return position;
             if (client.IsV2)
             {
-                await ResumeV2UnderGateAsync(client, replay: after is not null);
+                await ResumeV2UnderGateAsync(client, source, replay: after is not null);
                 return position;
             }
             if (client.TakesSubagents)
@@ -1467,7 +1480,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         }
     }
 
-    async Task ResumeV2UnderGateAsync(ClientConnection client, bool replay)
+    async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay)
     {
         if (replay)
         {
@@ -1489,8 +1502,9 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (!await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" })) return;
         }
 
-        var state = Activity.Snapshot()["state"];
-        var current = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state?.DeepClone() ?? "idle" };
+        var state = upstreamForeground is { Source.IsClosed: false } foreground && foreground.Source == source && foreground.State != "idle"
+            ? foreground.State : UpdateMetadata.Text(Activity.Snapshot()["state"]) ?? "idle";
+        var current = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
         if (!await SendV2UpdateAsync(client, current, snapshot: true)) return;
         if (commands is { } list && !await SendUpdateAsync(client, list)) return;
         Attach(client);
@@ -1824,6 +1838,44 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         return true;
     }
 
+    (string State, JsonRpcConnection Source)? upstreamForeground;
+
+    internal async Task ObserveUpstreamForegroundAsync(string state, JsonRpcConnection source)
+    {
+        if (state is not ("running" or "requires_action" or "idle" or "unknown")) return;
+        await gate.WaitAsync();
+        try
+        {
+            if (Retired || source.IsClosed) return;
+            upstreamForeground = (state, source);
+            if (state != "idle" || TurnGate.CurrentCount != 0)
+                await SendV2StateUnderGateAsync(state);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task PublishV2StateAsync(string state, string? error = null)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (!Retired) await SendV2StateUnderGateAsync(state, error);
+        }
+        finally { gate.Release(); }
+    }
+
+    async Task SendV2StateUnderGateAsync(string state, string? error = null)
+    {
+        var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
+        if (error is not null)
+        {
+            update["stopReason"] = "error";
+            update["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = error };
+        }
+        foreach (var client in Clients())
+            if (client.IsV2) await SendV2UpdateAsync(client, update);
+    }
+
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false)
     {
         if (!history && UpdateMetadata.Text(row["sessionUpdate"]) != "state_update" &&
@@ -1834,7 +1886,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         if (update is null) return true;
         if (UpdateMetadata.Text(update["sessionUpdate"]) == "state_update" &&
             UpdateMetadata.Text(update["state"]) is { } state &&
-            !client.RememberV2State(SessionId, state) && state == "running" && !snapshot)
+            !client.RememberV2State(SessionId, state) && update["stopReason"] is null && !snapshot)
             return true;
         return await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update));
     }
