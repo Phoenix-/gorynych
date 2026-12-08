@@ -432,7 +432,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                     StampMessageId(block);
                     RememberToolTitle(block);
                 }
-                Journal.AppendMany(blocks, insertion);
+                var model = Journal.AppendModel(blocks, insertion);
                 lock (clientsGate) ids.Add(messageId);
                 var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
                 var prompts = HandedPromptIds();
@@ -440,9 +440,9 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
                 foreach (var client in Clients())
-                    if (!ReferenceEquals(client, except))
-                        foreach (var block in blocks)
-                            if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(block.DeepClone()))) break;
+                    if (client.IsV2 || !ReferenceEquals(client, except))
+                        for (var index = 0; index < blocks.Count; index++)
+                            if (!await SendUpdateAsync(client, blocks[index], model[index] as JsonObject)) break;
                 return new(position, turn);
             }
             finally
@@ -513,6 +513,15 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
 
     /// <summary>One prompt turn at a time: the user's turns and opinion requests delivered as turns.</summary>
     public SemaphoreSlim TurnGate { get; } = new(1, 1);
+
+    readonly Lock promptCancelGate = new();
+    long promptCancelEpoch;
+    internal long PromptCancelEpoch => Volatile.Read(ref promptCancelEpoch);
+
+    internal void CancelV2Prompts()
+    {
+        lock (promptCancelGate) Interlocked.Increment(ref promptCancelEpoch);
+    }
 
     /// <summary>
     /// Held for the whole of a draft's discard or a deletion. An operation that uses the session
@@ -929,7 +938,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             commands = update.DeepClone().AsObject();
             foreach (var client in Clients())
                 if (!IsUnanswered(client))
-                    await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update.DeepClone()));
+                    await SendUpdateAsync(client, update);
         }
         finally
         {
@@ -974,7 +983,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             bool attached; // and still unanswered: a detach or a deletion meanwhile took it out
             lock (clientsGate) attached = unanswered.Remove(client);
             if (!attached || commands is null) return;
-            await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(commands.DeepClone()));
+            await SendUpdateAsync(client, commands);
         }
         finally
         {
@@ -1268,12 +1277,38 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired) return;
             foreach (var client in Clients())
                 if (to(client))
-                    await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update.DeepClone()));
+                    await SendUpdateAsync(client, update);
         }
         finally
         {
             gate.Release();
         }
+    }
+
+    /// <summary>Commits the entire v2 submission before acknowledging it, with the same rows for v1 watchers.</summary>
+    internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, TaskCompletionSource inserted,
+        Func<bool> cancelled, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            IReadOnlyList<JsonNode> model;
+            lock (promptCancelGate)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Retired || cancelled())
+                    throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+                model = Journal.AppendModel(blocks);
+                inserted.TrySetResult();
+            }
+            for (var index = 0; index < blocks.Count; index++)
+                RememberConductorStart(blocks[index], model[index] as JsonObject);
+            remember();
+            foreach (var client in Clients())
+                for (var index = 0; index < blocks.Count; index++)
+                    if (!await SendUpdateAsync(client, blocks[index], model[index] as JsonObject)) break;
+        }
+        finally { gate.Release(); }
     }
 
     /// <summary>Journals an update, runs <paramref name="remember"/>, and sends it to the attached clients.</summary>
@@ -1288,16 +1323,39 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (stateSource?.IsClosed == true) return;
             if (!historical && stateSource is not null && SubagentRouting.Announcement(update) is { } child && update["state"] is JsonObject)
                 subagentStates[child] = (update.DeepClone().AsObject(), stateSource);
-            if (SubagentRouting.SessionOf(update) is null)
+            var root = SubagentRouting.SessionOf(update) is null;
+            if (root)
             {
                 StampMessageId(update);
                 RememberToolTitle(update);
             }
-            if (journal) Journal.Append(update);
+            var endingPrompt = journal && !historical && root &&
+                UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaAgentTurn]) == "ended"
+                ? UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) : null;
+            JsonObject? model;
+            try
+            {
+                model = journal ? Journal.AppendModel([update])[0] as JsonObject : null;
+            }
+            catch (Exception e) when (endingPrompt is not null && e is IOException or UnauthorizedAccessException)
+            {
+                // Insertion was already acknowledged. Finish the live v2 turn while
+                // letting the caller retry its durable marker through report recovery.
+                if ((conductorForegroundPrompt is null || conductorForegroundPrompt == endingPrompt) &&
+                    JournalUpdateFormat.TurnState(update) is { } terminal)
+                    await SendV2StateUnderGateAsync(terminal, nonIdleOnly: true);
+                throw;
+            }
+            finally
+            {
+                if (endingPrompt is not null && conductorForegroundPrompt == endingPrompt)
+                    conductorForegroundPrompt = null;
+            }
+            if (!historical && root) RememberConductorStart(update, model);
             remember();
             foreach (var client in Clients())
-                if (!ReferenceEquals(client, except))
-                    await SendUpdateAsync(client, historical ? WithoutHistoricalState(update) : update);
+                if (client.IsV2 || !ReferenceEquals(client, except))
+                    await SendUpdateAsync(client, historical ? WithoutHistoricalState(update) : update, model);
         }
         finally
         {
@@ -1325,11 +1383,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                     RememberToolTitle(update);
                 }
             }
-            Journal.AppendMany(updates);
+            var model = Journal.AppendModel(updates);
             if (trimmed) Journal.MarkTrimmed();
             foreach (var client in Clients())
-                foreach (var update in updates)
-                    if (!await SendUpdateAsync(client, WithoutHistoricalState(update))) break;
+                for (var index = 0; index < updates.Count; index++)
+                    if (!await SendUpdateAsync(client, WithoutHistoricalState(updates[index]), model[index] as JsonObject, history: client.IsV2)) break;
         }
         finally
         {
@@ -1350,9 +1408,19 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired) return;
             runKind = null;
             Journal.Replace(entries, now, mark, trimmed);
+            JsonObject[]? model = null;
             foreach (var client in Clients())
-                foreach (var entry in entries)
-                    if (!await SendUpdateAsync(client, WithoutHistoricalState(entry))) break;
+            {
+                if (client.IsV2)
+                {
+                    model ??= Journal.ReadModel();
+                    foreach (var row in model)
+                        if (!await SendV2UpdateAsync(client, row, history: true)) break;
+                }
+                else
+                    foreach (var entry in entries)
+                        if (!await SendUpdateAsync(client, WithoutHistoricalState(entry))) break;
+            }
         }
         finally
         {
@@ -1399,13 +1467,18 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// attaches it, without losing updates in between.
     /// </summary>
     /// <returns>The position the client is at: what it gets next follows it.</returns>
-    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, bool codex)
+    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source, bool codex)
     {
         await gate.WaitAsync();
         try
         {
             var position = Journal.LastPosition;
             if (Retired) return position;
+            if (client.IsV2)
+            {
+                await ResumeV2UnderGateAsync(client, source, replay: after is not null);
+                return position;
+            }
             if (client.TakesSubagents)
                 foreach (var update in Journal.ReadAll().Where(u => SubagentRouting.Announcement(u) is not null))
                 {
@@ -1430,6 +1503,36 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         {
             gate.Release();
         }
+    }
+
+    async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay)
+    {
+        if (replay)
+        {
+            var messages = new HashSet<(string Kind, string Id)>();
+            foreach (var row in Journal.ReadModel())
+            {
+                if (SubagentRouting.SessionOf(row) is not null) continue;
+                var kind = UpdateMetadata.Text(row["sessionUpdate"]);
+                if (kind is "user_message" or "agent_message" or "agent_thought" &&
+                    UpdateMetadata.Text(row["messageId"]) is { } wholeId) messages.Add((kind, wholeId));
+                if (kind is not null && SessionJournal.IsChunkKind(kind) && UpdateMetadata.Text(row["messageId"]) is { } id &&
+                    messages.Add((kind[..^6], id)))
+                {
+                    var initial = new JsonObject { ["sessionUpdate"] = kind[..^6], ["messageId"] = id, ["content"] = new JsonArray() };
+                    if (!await SendV2UpdateAsync(client, initial, history: true)) return;
+                }
+                if (!await SendV2UpdateAsync(client, row, history: true)) return;
+            }
+            if (!await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" })) return;
+        }
+
+        var state = upstreamForeground is { Source.IsClosed: false } foreground && foreground.Source == source && foreground.State != "idle"
+            ? foreground.State : UpdateMetadata.Text(Activity.Snapshot()["state"]) ?? "idle";
+        var current = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
+        if (!await SendV2UpdateAsync(client, current, snapshot: true)) return;
+        if (commands is { } list && !await SendUpdateAsync(client, list)) return;
+        Attach(client);
     }
 
     /// <summary>Older Codex adapters used a command's working directory as its sole file location.
@@ -1740,8 +1843,13 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         return done;
     }
 
-    async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update)
+    async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update, JsonObject? model = null, bool history = false)
     {
+        if (client.IsV2)
+        {
+            if (update is not JsonObject row || SubagentRouting.SessionOf(row) is not null) return true;
+            return await SendV2UpdateAsync(client, model ?? new JournalUpdateFormat.Writer().Encode(row), history);
+        }
         if (SubagentRouting.IsPreview(update) && !client.TakesSubagents) return true;
         var target = SubagentRouting.SessionOf(update);
         if (target is not null && client.Subagents.RootOf(target) != SessionId) return true;
@@ -1753,6 +1861,97 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         if (SubagentRouting.Announcement(update) is { } child)
             client.Subagents.Announce(target ?? SessionId, child, SessionId);
         return true;
+    }
+
+    (string State, JsonRpcConnection Source)? upstreamForeground;
+    string? conductorForegroundPrompt;
+
+    // Called under gate when a live prompt is committed. Ownership outlasts TurnGate
+    // until the terminal result is published, even when writing its marker fails.
+    void RememberConductorStart(JsonObject update, JsonObject? model)
+    {
+        if (model is not null && UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) is { Length: > 0 } promptId &&
+            UpdateMetadata.Text(JournalUpdateFormat.TurnState(model)?["state"]) == "running")
+            conductorForegroundPrompt = promptId;
+    }
+
+    internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source)
+    {
+        var state = UpdateMetadata.Text(snapshot["state"]);
+        if (state is not ("running" or "requires_action" or "idle" or "unknown")) return;
+        await gate.WaitAsync();
+        try
+        {
+            if (Retired || source.IsClosed) return;
+            upstreamForeground = (state, source);
+            // The journal boundary carries the reason for a conductor-owned turn.
+            if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null)) return;
+            var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
+            if (state == "idle" && UpdateMetadata.Text(snapshot["stopReason"]) is { Length: > 0 } reason)
+            {
+                update["stopReason"] = reason;
+                if (reason == "error" && snapshot["error"] is JsonObject error) update["error"] = error.DeepClone();
+            }
+            await SendV2StateUnderGateAsync(update);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task PublishV2HostStoppedAsync(JsonRpcConnection source)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (Retired || conductorForegroundPrompt is not null || Adopted is not null) return;
+            // Opening a replacement says nothing about foreground state until it reports one.
+            if (upstreamForeground is { Source.IsClosed: false } current && current.Source != source) return;
+            if (upstreamForeground is { } old && old.Source == source) upstreamForeground = null;
+            await SendV2StateUnderGateAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = "cancelled",
+            }, nonIdleOnly: true);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task PublishV2StateAsync(string state, string? error = null)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (Retired) return;
+            var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
+            if (error is not null)
+            {
+                conductorForegroundPrompt = null;
+                update["stopReason"] = "error";
+                update["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = error };
+            }
+            await SendV2StateUnderGateAsync(update);
+        }
+        finally { gate.Release(); }
+    }
+
+    async Task SendV2StateUnderGateAsync(JsonObject update, bool nonIdleOnly = false)
+    {
+        foreach (var client in Clients())
+            if (client.IsV2 && (!nonIdleOnly || client.HasNonIdleV2State(SessionId)))
+                await SendV2UpdateAsync(client, update);
+    }
+
+    async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false)
+    {
+        if (!history && UpdateMetadata.Text(row["sessionUpdate"]) != "state_update" &&
+            JournalUpdateFormat.TurnState(row) is { } companion &&
+            !await SendV2UpdateAsync(client, companion))
+            return false;
+        var update = V2ClientProjection.Update(row, history);
+        if (update is null) return true;
+        if (UpdateMetadata.Text(update["sessionUpdate"]) == "state_update" &&
+            UpdateMetadata.Text(update["state"]) is { } state &&
+            !client.RememberV2State(SessionId, state) && update["stopReason"] is null && !snapshot)
+            return true;
+        return await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update));
     }
 
     static JsonNode WithoutHistoricalState(JsonNode update)

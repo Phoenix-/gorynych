@@ -74,6 +74,7 @@ public sealed class ResumableLink
     bool resumable;
     bool restarting;
     JsonObject? initialize;
+    bool acceptedV2;
     readonly Dictionary<long, Upstream> upstream = [];
     readonly List<Upstream> again = [];
     readonly Dictionary<string, JsonObject> live = new(StringComparer.Ordinal);
@@ -229,7 +230,9 @@ public sealed class ResumableLink
             await ClientCancelsAsync(@params?["requestId"]);
             return;
         }
-        if (method == AcpMethods.Agent.SessionCancel && Text(@params?["sessionId"]) is { } sessionId)
+        bool useLegacyCancel;
+        lock (state) useLegacyCancel = !acceptedV2;
+        if (useLegacyCancel && method == AcpMethods.Agent.SessionCancel && Text(@params?["sessionId"]) is { } sessionId)
         {
             // A prompt still waiting to go out never started: it ends here. One in flight when the
             // connection went is cancelled in the agent that comes back, if it runs there.
@@ -474,7 +477,8 @@ public sealed class ResumableLink
             switch (request.Method)
             {
                 case AcpMethods.Agent.Initialize:
-                    resumable = result["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
+                    acceptedV2 = Number(result["protocolVersion"]) == V2.AcpMethods.ProtocolVersion;
+                    resumable = !acceptedV2 && result["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
                     break;
                 case AcpMethods.Agent.SessionNew when Text(result["sessionId"]) is { } created:
                     Opened(created, request, result);

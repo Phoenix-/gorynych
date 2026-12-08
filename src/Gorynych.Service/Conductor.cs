@@ -90,6 +90,8 @@ public sealed class ConductorOptions
     /// <summary>The clock of <see cref="UnloadAfter"/>; tests pass one they move by hand.</summary>
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
+    public bool AcpV2 { get; init; }
+
     /// <summary>
     /// How long a draft waits for a client on the resumable link that went (its connection dropped,
     /// the service restarted) before it is discarded: longer than the link keeps trying.
@@ -183,6 +185,14 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly string journalDirectory;
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
+    internal bool AcpV2Enabled => options.AcpV2;
+    internal long PromptCancelEpoch(string sessionId) =>
+        feeds.TryGetValue(sessionId, out var feed) ? feed.PromptCancelEpoch : 0;
+
+    internal void CancelV2Prompts(string sessionId)
+    {
+        if (feeds.TryGetValue(sessionId, out var feed)) feed.CancelV2Prompts();
+    }
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
     readonly MachinePeers machinePeers;
     internal string MachineName => options.MachineName;
@@ -198,7 +208,7 @@ public sealed partial class Conductor : IAsyncDisposable
         machinePeers?.LocalChanged();
         foreach (var client in clients.Keys)
         {
-            if (client.Init is null || (client.AgentScope is { } scope && !SameFamily(scope, record.Agent))) continue;
+            if (client.Init is null || client.IsV2 || (client.AgentScope is { } scope && !SameFamily(scope, record.Agent))) continue;
             var notification = snapshot.DeepClone().AsObject();
             notification["sessionId"] = sessionId;
             client.Notify(GorynychProtocol.MethodSessionState, notification);
@@ -1752,7 +1762,9 @@ public sealed partial class Conductor : IAsyncDisposable
                             host.ObserveBackgroundEvidence(id, source, snapshot["backgroundEvidence"], restoredFeed);
                         if (snapshot["backgroundHeld"] is JsonValue held && held.TryGetValue<bool>(out var pinned) && pinned) restoredFeed.PinBackground();
                         if (snapshot["backgroundKnownHeld"] is JsonValue knownHeld && knownHeld.TryGetValue<bool>(out var knownPinned) && knownPinned) restoredFeed.PinKnownBackground();
-                        if ((string?)snapshot["foreground"] is { } foreground) NativeActivity(restoredFeed, foreground);
+                        if ((string?)snapshot["foreground"] is { } foreground) await NativeActivityAsync(restoredFeed, foreground, source);
+                        if (options.AcpV2 && source is not null && snapshot["upstreamForeground"] is JsonObject upstream)
+                            await restoredFeed.ObserveUpstreamForegroundAsync(upstream, source);
                         if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
                         if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(host, restoredFeed, snapshot["backgroundKnown"]);
                         if (snapshot["agentTurn"] is JsonValue value && value.TryGetValue<bool>(out var active))
@@ -1878,7 +1890,10 @@ public sealed partial class Conductor : IAsyncDisposable
                         activityMeta[GorynychProtocol.MetaBackgroundCompleteStream] is JsonValue stream && stream.TryGetValue<string>(out var token) &&
                             Guid.TryParseExact(token, "N", out _) ? token : null);
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
-                if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { NativeActivity(feed, accompanyingForeground); ObserveStrict(); }
+                if (activityMeta.Remove(GorynychProtocol.MetaUpstreamForeground, out var snapshot) && options.AcpV2 &&
+                    source is not null && snapshot is JsonObject upstream)
+                    await feed.ObserveUpstreamForegroundAsync(upstream, source);
+                if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground, source); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
                 {
                     AgentTurn(feed, update);
@@ -1899,7 +1914,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Activity snapshots are live observations, never conversation history.
             if ((string?)update["_meta"]?[GorynychProtocol.MetaForegroundState] is { } foreground)
             {
-                NativeActivity(feed, foreground);
+                await NativeActivityAsync(feed, foreground, source);
                 ObserveStrict();
                 return;
             }
@@ -1938,12 +1953,14 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.SendAsync(c, method, @params!.DeepClone());
     }
 
-    void NativeActivity(SessionFeed feed, string foreground)
+    async Task NativeActivityAsync(SessionFeed feed, string foreground, JsonRpcConnection? source)
     {
         // Hold before publishing running: idle unload must not race the observation.
         if (foreground is "running" or "requires_action") feed.BeginNativeActivity();
         feed.Activity.Report(foreground);
         if (foreground == "idle" && feed.EndNativeActivity()) IdleFromNow(feed.SessionId);
+        if (options.AcpV2 && source is not null && foreground is "running" or "requires_action" or "idle")
+            await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = foreground }, source);
     }
 
     void NativeBackground(AgentHost host, SessionFeed feed, JsonNode? value, bool processExited, JsonRpcConnection? source = null,
@@ -2044,6 +2061,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 // resource pin until an authoritative empty snapshot or native-exit report.
                 feed.ReportBackground(null);
                 feed.ReportKnownBackground(null);
+                // Inspect adoption now, before the recovery paths below can take it out of the feed.
+                if (options.AcpV2 && feed.Adopted is null)
+                    Track(Task.Run(() => feed.PublishV2HostStoppedAsync(link.Rpc)));
             }
             if (its && feed.EndAgentTurn())
             {
@@ -2193,7 +2213,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     var parameters = outgoing.Params?.DeepClone();
                     if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
-                    var answer = await client.Rpc.SendRequestAsync(outgoing.Method, parameters, ct);
+                    var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct);
                     if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
                         return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                     return answer;
@@ -3222,7 +3242,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             finally { use.Feed.TurnGate.Release(); }
         }
-        var position = await use.Feed.ResumeAndAttachAsync(client, after, codex: host.Name == "codex");
+        var position = await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex");
         if (client.TakesSubagents && host.Name is "codex" or "claude")
             afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, request.SessionId));
         await NoticeOnOpenAsync(use.Feed, client);
@@ -3247,6 +3267,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     static void SendAttachedActivity(ClientConnection client, SessionFeed feed)
     {
+        if (client.IsV2) return;
         var activity = feed.Activity.Snapshot();
         activity["sessionId"] = feed.SessionId;
         client.Notify(GorynychProtocol.MethodSessionState, activity);
@@ -3315,8 +3336,29 @@ public sealed partial class Conductor : IAsyncDisposable
     /// the others one of its own), so its client finds out how it ended should its answer be lost
     /// (<see cref="MarkPromptEndAsync"/>), and every client that shows turns sees it end.
     /// </summary>
+    internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
+    {
+        var messageId = SessionFeed.NewMessageId();
+        var inserted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turn = PromptAsync(client, request, ct, messageId, insertedSignal: inserted);
+        await Task.WhenAny(turn, inserted.Task);
+        if (!inserted.Task.IsCompletedSuccessfully)
+        {
+            await turn;
+            throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt was cancelled before insertion.");
+        }
+        Track(ObserveTurnAsync());
+        return new JsonObject { ["messageId"] = messageId };
+
+        async Task ObserveTurnAsync()
+        {
+            try { await turn; }
+            catch (Exception e) { ServiceLog.Warn($"{client.Rpc.Name}: the inserted prompt ended: {e.Message}"); }
+        }
+    }
+
     internal async Task<JsonNode?> PromptAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct,
-        string? messageId = null, TaskCompletionSource? handedSignal = null)
+        string? messageId = null, TaskCompletionSource? handedSignal = null, TaskCompletionSource? insertedSignal = null)
     {
         if (Draining) throw Restarting();
         var prompt = request.ParamsAs<PromptRequest>();
@@ -3343,6 +3385,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
+        var cancelled = client.PromptCancellation(prompt.SessionId, request.Sequence);
         var key = use.Feed.BeginPrompt(promptId);
         // A restart that began while this prompt found its session saw nothing in progress: refused
         // all the same, so it goes to the next service rather than die with this one.
@@ -3358,8 +3401,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var contentRefused = false;
         try
         {
-            return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key),
-                () => contentRefused = true, ct, messageId, handedSignal);
+            return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key), cancelled,
+                () => contentRefused = true, ct, messageId, handedSignal, insertedSignal);
         }
         catch (IOException e) when (LivesOnInHost(e))
         {
@@ -3399,7 +3442,8 @@ public sealed partial class Conductor : IAsyncDisposable
             // A steer accepted just before the native turn ended is journaled before its end marker.
             if (!IsRestartingRefusal(failure) && !livesOn)
                 await use.Feed.WaitForSteeringAsync();
-            if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException)
+            if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException &&
+                (insertedSignal is null || insertedSignal.Task.IsCompletedSuccessfully))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
@@ -3786,22 +3830,23 @@ public sealed partial class Conductor : IAsyncDisposable
     static bool IsLocalCommand(AgentHost host, PromptRequest prompt) =>
         prompt.Prompt is [TextContent { Text: var text }] && host.LocalCommands.Contains(text.Trim());
 
-    async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, Action handed,
-        Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null)
+    async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, Action handed, Func<bool> cancelled,
+        Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null,
+        TaskCompletionSource? insertedSignal = null)
     {
         var localCommand = IsLocalCommand(HostOf(use.Record), prompt);
         var record = localCommand ? use.Record : Promote(use.Record);
         var (rpc, _) = await EnsureLiveAsync(record, ct);
         var feed = use.Feed;
         feed.Attach(client);
-        if (client.CancelledAfter(record.SessionId, request.Sequence)) return Cancelled();
+        if (cancelled()) return Cancelled();
         // One turn at a time: an opinion request delivered as a turn waits for this one, and
         // this one for it.
         // With hosts, a restart does not wait for the turn before this prompt, which lives on in its
         // host: the wait ends, and the prompt goes to the next service, as one that got here first.
         try
         {
-            using var waiting = handedSignal is not null
+            using var waiting = handedSignal is not null || insertedSignal is not null
                 ? CancellationTokenSource.CreateLinkedTokenSource(ct, drainStop.Token) : null;
             await feed.TurnGate.WaitAsync(waiting?.Token ?? (options.Hosts is null ? CancellationToken.None : drainStop.Token));
         }
@@ -3837,13 +3882,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
                 }
             }
-            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
+            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertedSignal);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
             JsonNode? result;
             try
             {
-                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, localCommand, messageId, handedSignal, ct);
+                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertedSignal);
             }
             catch (Exception e)
             {
@@ -3864,17 +3909,18 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonNode?> PromptTurnAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionRecord record,
-        JsonRpcConnection rpc, SessionFeed feed, Action handed, bool localCommand, string? messageId = null, TaskCompletionSource? handedSignal = null,
-        CancellationToken ct = default)
+        JsonRpcConnection rpc, SessionFeed feed, Action handed, Func<bool> cancelled, bool localCommand, string? messageId = null, TaskCompletionSource? handedSignal = null,
+        CancellationToken ct = default, TaskCompletionSource? insertedSignal = null)
     {
-        if (handedSignal is not null) ct.ThrowIfCancellationRequested();
-        if (client.CancelledAfter(record.SessionId, request.Sequence)) return Cancelled();
+        if (handedSignal is not null || insertedSignal is not null) ct.ThrowIfCancellationRequested();
+        if (cancelled()) return Cancelled();
         // Journal the user's message, show it to the session's other clients, and use the
         // first prompt as the title until the harness provides one.
         messageId ??= SessionFeed.NewMessageId(); // one message, however many blocks
         // The prompt's ID goes with its text: a client on the link never gets its own text live, and
         // drops it when a resume after a reconnect sends it from the journal; the others learn its turn.
         var promptId = PromptIdOf(prompt);
+        List<JsonObject>? blocks = insertedSignal is null ? null : [];
         foreach (var block in prompt.Prompt)
         {
             var meta = new JsonObject();
@@ -3885,8 +3931,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 Content = block, MessageId = messageId,
                 Meta = meta.Count > 0 ? meta : null,
             })!.AsObject();
-            await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
+            if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
+            else blocks.Add(update);
         }
+        if (blocks is not null)
+            await feed.PublishV2PromptAsync(blocks, () => store.Touch(record.SessionId),
+                insertedSignal!, cancelled, ct);
         await ProvisionalTitleAsync(feed, record, rpc, prompt.Prompt);
         // A turn outlives the client that started it: closing the GUI must not stop the agent.
         // Stopping a turn is an explicit session/cancel, which must reach the agent after the
@@ -3900,7 +3950,7 @@ public sealed partial class Conductor : IAsyncDisposable
             try
             {
                 if (handedSignal is not null) ct.ThrowIfCancellationRequested();
-                if (client.CancelledAfter(record.SessionId, request.Sequence)) return Cancelled();
+                if (cancelled()) return Cancelled();
                 // Read the trusted stored assignment at admission, after the turn gates.
                 var assignment = store.Get(record.SessionId)?.SpawnAssignment;
                 var openAssignment = (string?)assignment?["status"] == "open" &&
@@ -3928,6 +3978,13 @@ public sealed partial class Conductor : IAsyncDisposable
             feed.ConfirmIdle(rpc);
             KeepMark(feed, result);
             return result;
+        }
+        catch (ReportPersistenceException e)
+        {
+            // Report recovery owns the durable end mark. V2 clients already saw insertion
+            // and need a live termination even when we cannot commit the report.
+            if (options.AcpV2) await feed.PublishV2StateAsync("idle", e.Message);
+            throw;
         }
         finally { ForgetAdmission(report); }
     }
@@ -4981,7 +5038,7 @@ public sealed partial class Conductor : IAsyncDisposable
             try
             {
                 // A withdrawn request (ct) sends the client $/cancel_request for this request.
-                var answer = await client.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(AcpMethods.Client.SessionRequestPermission, ask, ct);
+                var answer = await client.AskPermissionAsync(ask, ct);
                 return answer.Outcome;
             }
             catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))

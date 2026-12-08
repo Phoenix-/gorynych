@@ -7,7 +7,7 @@ using Gorynych.Acp.JsonRpc;
 
 // A console ACP client for the Gorynych service, for manual and scripted checks.
 //
-//   gorynych-test [--pipe <name>] [--service <exe>] [--approve ask|allow|deny] <command>
+//   gorynych-test [--pipe <name>] [--service <exe>] [--acp-v2] [--approve ask|allow|deny] <command>
 //     status | list | shutdown
 //     new --agent <claude|kimi> --cwd <dir> [--wait-title <s>] <prompt…>
 //     prompt <sessionId> <prompt…>
@@ -17,7 +17,7 @@ Console.OutputEncoding = System.Text.Encoding.UTF8;
 var options = Options.Parse(args);
 if (options.Command is null)
 {
-    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--approve ask|allow|deny] status|list|new|prompt|load|delete|opinion|shutdown …");
+    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|load|delete|opinion|shutdown …");
     return 2;
 }
 
@@ -36,9 +36,9 @@ client.Rpc.RequestHandler = (req, ct) => req.Method switch
 };
 client.Rpc.Start();
 
-var init = await client.Rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, new InitializeRequest
+var offer = AcpJson.ToNode(new InitializeRequest
 {
-    ProtocolVersion = AcpMethods.ProtocolVersion,
+    ProtocolVersion = (ushort)(options.AcpV2 ? Gorynych.Acp.V2.AcpMethods.ProtocolVersion : AcpMethods.ProtocolVersion),
     ClientCapabilities = new ClientCapabilities
     {
         Fs = new FileSystemCapabilities { ReadTextFile = false, WriteTextFile = false },
@@ -46,12 +46,21 @@ var init = await client.Rpc.RequestAsync<InitializeRequest, InitializeResponse>(
         Elicitation = new ElicitationCapabilities { Form = new ElicitationFormCapabilities() },
     },
     ClientInfo = new Implementation { Name = "gorynych-test", Version = "0.1.0" },
-});
-Info($"connected to {init.AgentInfo?.Name} {init.AgentInfo?.Version}, service {(string?)init.Meta?[GorynychProtocol.MetaServiceId]}");
+})!.AsObject();
+if (options.AcpV2)
+{
+    offer["info"] = offer["clientInfo"]?.DeepClone();
+    offer["capabilities"] = new JsonObject { ["elicitation"] = new JsonObject { ["form"] = new JsonObject() } };
+}
+var init = await client.Rpc.SendRequestAsync(AcpMethods.Agent.Initialize, offer);
+var v2 = (int?)init?["protocolVersion"] == Gorynych.Acp.V2.AcpMethods.ProtocolVersion;
+var info = init?[v2 ? "info" : "agentInfo"];
+Info($"connected to {(string?)info?["name"]} {(string?)info?["version"]} via ACP v{(int?)init?["protocolVersion"]}, " +
+    $"service {(string?)init?["_meta"]?[GorynychProtocol.MetaServiceId]}");
 
 try
 {
-    return await RunAsync(client, options, printer);
+    return await RunAsync(client, options, printer, v2);
 }
 catch (JsonRpcException e)
 {
@@ -60,7 +69,7 @@ catch (JsonRpcException e)
     return 1;
 }
 
-static async Task<int> RunAsync(Client client, Options options, FeedPrinter printer)
+static async Task<int> RunAsync(Client client, Options options, FeedPrinter printer, bool v2)
 {
 switch (options.Command)
 {
@@ -89,14 +98,16 @@ switch (options.Command)
             Meta = options.Agent is null ? null : new JsonObject { [GorynychProtocol.MetaAgent] = options.Agent },
         });
         Info($"session {created.SessionId} ({(string?)created.Meta?[GorynychProtocol.MetaAgent]}) in {cwd}");
-        var stop = await PromptAsync(client, created.SessionId, options.Text);
+        var stop = await PromptAsync(client, created.SessionId, options.Text, printer, v2);
         await WaitForTitleAsync(printer, options.WaitTitleSeconds);
         Info($"session {created.SessionId}: {stop}; title: {printer.Title ?? "(none yet)"}");
         return 0;
     }
     case "prompt":
     {
-        var stop = await PromptAsync(client, options.Positional(0), options.TextAfter(1));
+        var id = options.Positional(0);
+        if (v2) await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = id });
+        var stop = await PromptAsync(client, id, options.TextAfter(1), printer, v2);
         await WaitForTitleAsync(printer, options.WaitTitleSeconds);
         Info($"stop: {stop}; title: {printer.Title ?? "(unchanged)"}");
         return 0;
@@ -104,8 +115,12 @@ switch (options.Command)
     case "load":
     {
         var id = options.Positional(0);
-        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
-            AcpJson.ToNode(new LoadSessionRequest { SessionId = id, Cwd = options.Cwd ?? Environment.CurrentDirectory, McpServers = [] }));
+        if (v2)
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+                new JsonObject { ["sessionId"] = id, ["replayFrom"] = new JsonObject { ["type"] = "start" } });
+        else
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+                AcpJson.ToNode(new LoadSessionRequest { SessionId = id, Cwd = options.Cwd ?? Environment.CurrentDirectory, McpServers = [] }));
         printer.EndLine();
         Info($"history replayed: {printer.Count} updates; title: {printer.Title ?? "(none)"}");
         if (options.Follow)
@@ -141,7 +156,7 @@ switch (options.Command)
 }
 }
 
-static async Task<string> PromptAsync(Client client, string sessionId, string text)
+static async Task<string> PromptAsync(Client client, string sessionId, string text, FeedPrinter printer, bool v2)
 {
     if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException("a prompt is required");
     using var cancel = new CancellationTokenSource();
@@ -150,8 +165,17 @@ static async Task<string> PromptAsync(Client client, string sessionId, string te
         e.Cancel = true;
         _ = client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId });
     };
-    var response = await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
-        new PromptRequest { SessionId = sessionId, Prompt = [new TextContent { Text = text }] });
+    var prompt = new PromptRequest { SessionId = sessionId, Prompt = [new TextContent { Text = text }] };
+    if (v2)
+    {
+        var ended = printer.TrackTurn(sessionId);
+        var inserted = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(prompt));
+        Info($"inserted message {(string?)inserted?["messageId"]}");
+        if (await Task.WhenAny(ended, client.Rpc.Completion) != ended)
+            throw new JsonRpcException(JsonRpcException.InternalError, "The connection closed before the turn ended.");
+        return await ended;
+    }
+    var response = await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, prompt);
     return response.StopReason.Value;
 }
 
@@ -177,6 +201,7 @@ sealed class Options
     public string? To { get; private set; }
     public string? Sender { get; private set; }
     public bool Follow { get; private set; }
+    public bool AcpV2 { get; private set; }
     public int WaitTitleSeconds { get; private set; }
 
     public string Text => string.Join(' ', positional);
@@ -200,6 +225,7 @@ sealed class Options
                 case "--sender": o.Sender = Next(); break;
                 case "--wait-title": o.WaitTitleSeconds = int.Parse(Next()); break;
                 case "--follow": o.Follow = true; break;
+                case "--acp-v2": o.AcpV2 = true; break;
                 default:
                     if (o.Command is null) o.Command = args[i];
                     else o.positional.Add(args[i]);
@@ -227,6 +253,7 @@ sealed class Client : IAsyncDisposable
             Console.Error.WriteLine($"· starting {exe}");
             var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true };
             if (options.Pipe is not null) { psi.ArgumentList.Add("--pipe"); psi.ArgumentList.Add(options.Pipe); }
+            if (options.AcpV2) psi.ArgumentList.Add("--acp-v2");
             if (Environment.GetEnvironmentVariable("GORYNYCH_SERVICE_ARGS") is { Length: > 0 } extra)
                 foreach (var a in extra.Split(' ', StringSplitOptions.RemoveEmptyEntries)) psi.ArgumentList.Add(a);
             Process.Start(psi);
@@ -261,6 +288,19 @@ sealed class FeedPrinter
     readonly Lock gate = new();
     bool midLine;
     string? stream;
+    string? trackedSession;
+    TaskCompletionSource<string>? terminal;
+
+    public Task<string> TrackTurn(string sessionId)
+    {
+        lock (gate)
+        {
+            trackedSession = sessionId;
+            terminal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return terminal.Task;
+        }
+    }
+
     public int Count { get; private set; }
     public int TitleUpdates { get; private set; }
     public string? Title { get; private set; }
@@ -274,6 +314,12 @@ sealed class FeedPrinter
             var kind = (string?)u["sessionUpdate"];
             switch (kind)
             {
+                case "state_update":
+                    var state = (string?)u["state"];
+                    if (state == "idle" && (string?)u["stopReason"] is { } stop && (string?)p["sessionId"] == trackedSession)
+                        terminal?.TrySetResult(stop);
+                    Line($"  [state] {state}{((string?)u["stopReason"] is { } reason ? $" ({reason})" : "")}");
+                    break;
                 case "agent_message_chunk":
                     Stream("message", "", (string?)u["content"]?["text"] ?? "");
                     break;
@@ -353,10 +399,11 @@ static class Approvals
     public static async Task<JsonNode?> AnswerAsync(JsonRpcRequest request, string mode, FeedPrinter printer)
     {
         var r = request.ParamsAs<RequestPermissionRequest>();
+        var title = (string?)request.Params?["title"] ?? r.ToolCall?.Title;
         await ConsoleGate.WaitAsync();
         try
         {
-            printer.Prompt($"  [approval] {r.ToolCall.Title}");
+            printer.Prompt($"  [approval] {title}");
             for (var i = 0; i < r.Options.Count; i++)
                 printer.Prompt($"     {i + 1}. {r.Options[i].Name} ({r.Options[i].Kind.Value})");
             PermissionOption? chosen = mode switch

@@ -66,6 +66,7 @@ internal sealed class CommandLine
           --default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp
           --omp-executable <path>
           --claude-acp-executable <path>  --codex-acp-executable <path>
+          --acp-v2                             offer the preview ACP v2 client face (default off)
           --upstream-acp-v2 [<adapters>]        offer preview ACP v2 to claude-acp, codex-acp, or a comma-separated list
                                                 bare selects both and omitted selects neither
           --claude-model <model>
@@ -100,7 +101,7 @@ internal sealed class CommandLine
     /// <summary>The adapters a host runs, as the service names them.</summary>
     public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp", "claude-acp", "codex-acp"];
     const string UpstreamAcpV2Option = "--upstream-acp-v2";
-    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", UpstreamAcpV2Option];
+    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--acp-v2", UpstreamAcpV2Option];
 
     readonly List<(string Name, string? Value)> options = [];
 

@@ -61,8 +61,7 @@ internal static class FormFallback
                 },
                 Options = options,
             };
-            var response = await client.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(
-                AcpMethods.Client.SessionRequestPermission, asked, ct);
+            var response = await client.AskPermissionAsync(asked, ct);
             if (response.Outcome is not SelectedPermissionOutcome { OptionId: var id } || !id.StartsWith("choice:", StringComparison.Ordinal))
                 return Respond(response.Outcome is SelectedPermissionOutcome ? new CreateElicitationResponseDecline() : new CreateElicitationResponseCancel());
             var choice = choices[int.Parse(id.AsSpan(7))];
