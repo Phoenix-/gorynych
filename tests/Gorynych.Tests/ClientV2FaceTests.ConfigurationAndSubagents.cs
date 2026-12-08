@@ -276,6 +276,49 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task ManagedChildSnapshotDistinguishesUnloadedFromUnobservedForeground(bool loaded, bool cachedFeed)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "managed-state", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        var created = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var parent = (string)created!["sessionId"]!;
+        const string child = "saved-child";
+        service.Store.Update(child, agent.Name, record =>
+        {
+            record.ParentSessionId = parent;
+            record.Cwd = Path.GetTempPath();
+            record.Draft = false;
+        });
+        if (cachedFeed) _ = service.Feed(child);
+        if (loaded)
+        {
+            var host = service.Agents[agent.Name];
+            host.MarkLive(child, host.RouteOf(parent)!.Rpc);
+        }
+
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = parent }, ct);
+        var announced = client.RoutedRows.Single(row => row.SessionId == parent &&
+            (string?)row.Update["sessionUpdate"] == "subagent_update" && (string?)row.Update["sessionId"] == child);
+        var state = client.RoutedRows.Single(row => row.SessionId == child &&
+            (string?)row.Update["sessionUpdate"] == "state_update").Update;
+        var expected = loaded ? "unknown" : "idle";
+        Assert.AreEqual(expected, (string?)announced.Update["state"]?["state"]);
+        Assert.AreEqual(expected, (string?)state["state"]);
+        Assert.IsNull(announced.Update["state"]?["background"]);
+        Assert.IsNull(state["background"]);
+    }
+
+    [TestMethod]
     [DataRow("live")]
     [DataRow("append")]
     [DataRow("replace")]

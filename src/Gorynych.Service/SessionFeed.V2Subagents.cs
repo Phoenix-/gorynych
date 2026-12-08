@@ -5,16 +5,20 @@ namespace Gorynych.Service;
 
 internal sealed partial class SessionFeed
 {
-    internal sealed record V2ManagedChild(SessionRecord Record, SessionJournal Journal, SessionFeed? Live);
+    internal sealed record V2ManagedChild(SessionRecord Record, SessionJournal Journal, SessionFeed? Live, bool Loaded)
+    {
+        public JsonObject State() => Live?.ManagedV2State(Loaded) ?? new JsonObject { ["state"] = Loaded ? "unknown" : "idle" };
+    }
 
     internal Func<IReadOnlyList<V2ManagedChild>>? ManagedV2Children { get; init; }
     internal Func<IReadOnlyList<JsonObject>, bool, Task>? MirrorV2ManagedUpdate { get; init; }
 
-    JsonObject ManagedV2State()
+    JsonObject ManagedV2State(bool loaded)
     {
         var snapshot = CurrentV2State();
+        if (!loaded) snapshot["state"] = "idle";
+        else if (lastV2Foreground is null && UpdateMetadata.Text(snapshot["state"]) == "idle") snapshot["state"] = "unknown";
         CompleteV2State(snapshot);
-        if (lastV2Foreground is null && UpdateMetadata.Text(snapshot["state"]) == "idle") snapshot["state"] = "unknown";
         snapshot.Remove("sessionUpdate");
         return snapshot;
     }
