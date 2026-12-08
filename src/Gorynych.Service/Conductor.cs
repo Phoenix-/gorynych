@@ -3470,6 +3470,7 @@ public sealed partial class Conductor : IAsyncDisposable
             { ServiceLog.Warn($"{prompt.SessionId}: lifted user hold could not be saved: {e.Message}"); }
             if (liftedUserHold)
             {
+                QueueHoldNotices(prompt.SessionId);
                 _ = Task.Run(() =>
                 {
                     try { ForgetSettledHoldNoticeLedger(prompt.SessionId, liftedHold); }

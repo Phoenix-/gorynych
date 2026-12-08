@@ -158,6 +158,32 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedStopWriteQueuesNoticeWhenReleaseIsSaved()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        service.ReplyMailbox.Accept("pending-failed-stop", sender.Id, target.Id, "waiting");
+        var writer = service.Store.WriteFile; var failures = 0;
+        service.Store.WriteFile = (_, _, _) => { Interlocked.Increment(ref failures); throw new IOException("injected stop write failure"); };
+        try
+        {
+            await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+            Assert.IsTrue(Volatile.Read(ref failures) > 0);
+            Assert.IsNotNull(service.Store.Get(target.Id)?.Hold);
+            Assert.AreEqual(1, service.Store.Get(target.Id)?.HoldNoticeBacklog?.Count);
+            Assert.IsFalse(sender.Prompts.Any(p => p.Contains("user stopped")));
+        }
+        finally { service.Store.WriteFile = writer; }
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await LinkHarness.Until(() => sender.Prompts.Any(p => p.Contains("user stopped")), "notice after successful release").WaitAsync(Wait);
+        await LinkHarness.Until(() => service.Store.Get(target.Id)?.HoldNoticeBacklog is null, "notice obligation settled").WaitAsync(Wait);
+        Assert.AreEqual(1, sender.Prompts.Count(p => p.Contains("user stopped")));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task HeldReceiptsAndOneNoticePerWaitingSender()
     {
         var a = new Peer("alpha"); var b = new Peer("gamma"); var target = new Peer("beta");

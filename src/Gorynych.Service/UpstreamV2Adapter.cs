@@ -58,6 +58,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
 /// <summary>Projects a negotiated ACP connection onto the host's v1 adapter contract.</summary>
 internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream, string name, TimeProvider? clock = null)
 {
+    internal static string UninsertedMailboxReason(string sessionId) =>
+        $"Not delivered: {sessionId} dropped pending input before taking the message (it was stopped or closed). Send it again if it still applies.";
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
@@ -380,7 +382,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
                 if (!session.HasObservedInsertion(exchange) && promptId is { Length: > 0 } &&
                     UpdateMetadata.Text(meta?[GorynychProtocol.MetaMailboxMessage]) is { Length: > 0 })
                     throw new JsonRpcException(JsonRpcException.RequestCancelled,
-                        $"Not delivered: {sessionId} was stopped by the user before it took the message. Send it again after the session resumes if it still applies.");
+                        UninsertedMailboxReason(sessionId));
                 return new JsonObject { ["stopReason"] = "cancelled" };
             }
             if (exchange.NativeMessageId is null)

@@ -898,7 +898,25 @@ public sealed partial class Conductor
             }
             JsonNode? result;
             try { result = await response; if (AfterMailboxResponseForTests is { } barrier) await barrier(); }
-            catch (JsonRpcException error) { ImportLocalReport(report, feed, null, error); await HandleReportResponseErrorAsync(report, error); throw; }
+            catch (JsonRpcException error)
+            {
+                if (error.Code == JsonRpcException.RequestCancelled && error.Message == UpstreamV2Connection.UninsertedMailboxReason(recipient))
+                {
+                    // A client stop holds ForwardGate until its in-memory hold is set. A v2
+                    // close uses the same native cancellation but does not create that hold.
+                    await feed.ForwardGate.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        if (store.Get(recipient)?.Hold?.Owner == "user")
+                            error = new JsonRpcException(error.Code,
+                                $"Not delivered: {recipient} was stopped by the user before it took the message. Send it again after the session resumes if it still applies.", error.ErrorData?.DeepClone());
+                    }
+                    finally { feed.ForwardGate.Release(); }
+                }
+                ImportLocalReport(report, feed, null, error);
+                await HandleReportResponseErrorAsync(report, error);
+                throw error;
+            }
             ImportLocalReport(report, feed, result);
             await RequireImportedAsync(report);
             feed.ConfirmIdle(rpc);

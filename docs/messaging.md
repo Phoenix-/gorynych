@@ -143,8 +143,12 @@ Notice obligations survive restart and retry if mailbox capacity or storage is u
 For a machine sender, an original return route pruned after its 24-hour retention cannot
 authenticate a first notice; a definite refusal marks that notice failed and later notices continue.
 A notice to an archived sender also fails, with an explicit archive-specific reason.
-An upstream ACP v2 refusal of a not-yet-inserted mailbox prompt fails its entries definitively
-and notifies their senders; an inserted prompt stays in the cancelled turn. Stages 2 and 3 remain future work.
+While the conductor that sent it is still running, an upstream ACP v2 refusal of a
+not-yet-inserted mailbox prompt fails its entries definitively and notifies local session and
+outside senders; an inserted prompt stays in the cancelled turn. A machine-peer sender gets no
+failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
+remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
+Stages 2 and 3 remain future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -240,8 +244,10 @@ that turn. A message that needs a turn of its own (see
 
 The hold is stored with the session's overlay and survives a service restart; a restart never
 lifts it. A host that holds prompts itself (an upstream ACP v2 connection) answers prompts it
-had not inserted with `-32800` on cancel; the conductor marks such mailbox entries not delivered
-and notifies their senders, who can send them again after the session resumes. A later stage can show the hold on the client face in
+had not inserted with `-32800` on cancel; while the sending conductor remains running it marks
+such mailbox entries not delivered and notifies local and outside senders, who can send them
+again after the session resumes. Machine-peer failure notices and definite recovery across a
+conductor restart are follow-ups, as described above. A later stage can show the hold on the client face in
 `session_info_update` `_meta` (`gorynych/hold`) and add `_gorynych/release_hold` to lift it
 without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
 
