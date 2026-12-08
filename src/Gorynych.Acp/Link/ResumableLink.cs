@@ -26,6 +26,8 @@ public sealed class ResumableLinkOptions
 
     /// <summary>How long one request of the handshake (<c>initialize</c>, a <c>session/resume</c>) may take.</summary>
     public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
 /// <summary>
@@ -52,6 +54,7 @@ public sealed class ResumableLinkOptions
 public sealed class ResumableLink
 {
     static readonly JsonSerializerOptions Wire = AcpJson.TextOptions;
+    internal static readonly TimeSpan KeyedV2RetryWindow = TimeSpan.FromMinutes(2);
 
     readonly Stream clientInput;
     readonly Stream clientOutput;
@@ -188,7 +191,7 @@ public sealed class ResumableLink
             Steering = method == GorynychProtocol.MethodSteering,
         };
         bool tagPrompts;
-        lock (state) tagPrompts = resumable;
+        lock (state) tagPrompts = resumable && !acceptedV2;
         if (method == AcpMethods.Agent.SessionPrompt && tagPrompts && @params is not null)
         {
             // Its ID tells after a reconnect whether it is still in progress, and marks its end.
@@ -211,10 +214,9 @@ public sealed class ResumableLink
         if (method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete && request.SessionId is { } closed)
             lock (state)
             {
-                // Not resumed after a reconnect from now on, whatever the answer.
-                live.Remove(closed);
-                cursors.Remove(closed);
-                shown.Remove(closed);
+                // V2 tracks the session until it sees the close result or loses the
+                // connection during that close.
+                if (!acceptedV2) UntrackSession(closed);
             }
         message["id"] = request.Id;
         request.Message = message;
@@ -363,9 +365,15 @@ public sealed class ResumableLink
             var behind = sessionId is not null && outbox.Any(q => SessionOf(q) == sessionId);
             if (current is { IsLost: false } connection && !behind && !hold)
             {
-                if (request is not null) lock (state) request.Generation = connection.Generation;
+                if (request is not null)
+                    lock (state) MarkSent(request, connection);
                 if (await TryWriteAsync(connection, message)) return;
-                if (request is not null) lock (state) request.Generation = 0;
+                if (request is not null)
+                    lock (state)
+                    {
+                        if (UnsafeV2Retry(request)) return; // the failed write may have arrived
+                        request.Generation = 0;
+                    }
             }
             outbox.Add((message, request));
         }
@@ -452,8 +460,9 @@ public sealed class ResumableLink
                 if (request.Steering && request.PromptId is { } acceptedId
                     && Text(message["result"]?["outcome"]) is AcpSteering.Injected or AcpSteering.StartedNewTurn)
                     RememberAcceptedSteer(acceptedId);
-                // The turn is over: the answers kept for its questions go.
-                if (request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } turnOver)
+                // A v1 prompt response ends the turn. V2 answers at insertion and
+                // keeps its permission answers until the foreground goes idle.
+                if (!acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } turnOver)
                     foreach (var q in downstream.Values.Where(q => q.SessionId == turnOver && q.Answer is not null).ToList())
                         downstream.Remove(q.ClientFacingId);
             }
@@ -478,7 +487,9 @@ public sealed class ResumableLink
             {
                 case AcpMethods.Agent.Initialize:
                     acceptedV2 = Number(result["protocolVersion"]) == V2.AcpMethods.ProtocolVersion;
-                    resumable = !acceptedV2 && result["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
+                    resumable = acceptedV2
+                        ? result["capabilities"]?["session"] is JsonObject
+                        : result["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
                     break;
                 case AcpMethods.Agent.SessionNew when Text(result["sessionId"]) is { } created:
                     Opened(created, request, result);
@@ -486,7 +497,17 @@ public sealed class ResumableLink
                 case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when request.SessionId is { } opened:
                     Opened(opened, request, result);
                     break;
+                case AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete when acceptedV2 && request.SessionId is { } closed:
+                    UntrackSession(closed);
+                    break;
             }
+    }
+
+    void UntrackSession(string sessionId)
+    {
+        live.Remove(sessionId);
+        cursors.Remove(sessionId);
+        shown.Remove(sessionId);
     }
 
     /// <summary>A session the client has open: kept with the params to resume it with, and its position. Under <see cref="state"/>.</summary>
@@ -495,6 +516,7 @@ public sealed class ResumableLink
         var open = request.Message["params"]?.DeepClone() as JsonObject ?? [];
         open.Remove("_meta");
         open.Remove("sessionId");
+        open.Remove("replayFrom");
         live[sessionId] = open;
         if (Text(result["_meta"]?[GorynychProtocol.MetaPosition]) is { } position) Advance(sessionId, position);
         shown[sessionId] = InteractivityOf(result["_meta"] as JsonObject);
@@ -554,6 +576,25 @@ public sealed class ResumableLink
         }
         if (method == AcpMethods.Client.SessionUpdate && message["params"] is JsonObject p && Text(p["sessionId"]) is { } sessionId && p["update"] is JsonObject update)
         {
+            bool v2, internalReplay;
+            lock (state)
+            {
+                v2 = acceptedV2;
+                internalReplay = v2 && resuming.Contains(sessionId);
+            }
+            if (v2)
+            {
+                var kind = Text(update["sessionUpdate"]);
+                if (!internalReplay || kind != "replay_complete") await ToClientAsync(message);
+                if (kind == "state_update" && Text(update["state"]) == "idle")
+                {
+                    lock (state)
+                        foreach (var question in downstream.Values.Where(q => q.SessionId == sessionId && q.Answer is not null).ToList())
+                            downstream.Remove(question.ClientFacingId);
+                    await WithdrawStaleQuestionsAsync(sessionId);
+                }
+                return;
+            }
             var meta = update["_meta"] as JsonObject;
             if (Text(meta?[GorynychProtocol.MetaPosition]) is { } position) lock (state) Advance(sessionId, position);
             if (Text(update["sessionUpdate"]) == "session_info_update" && meta?[GorynychProtocol.MetaInteractivity] is not null)
@@ -597,7 +638,9 @@ public sealed class ResumableLink
         long clientFacing = 0;
         lock (state)
         {
-            if (key is not null) asked = downstream.Values.FirstOrDefault(q => q.Key == key && q.Connection.IsLost);
+            if (key is not null)
+                asked = downstream.Values.FirstOrDefault(q => q.Key == key && q.Connection.IsLost &&
+                    (!acceptedV2 || JsonNode.DeepEquals(q.Parameters, @params)));
             if (asked is not null)
             {
                 asked.Connection = connection;
@@ -608,7 +651,8 @@ public sealed class ResumableLink
                 clientFacing = ++nextDownstream;
                 downstream[clientFacing] = new Downstream
                 {
-                    ClientFacingId = clientFacing, Key = key, SessionId = Text(@params?["sessionId"]), Connection = connection, ServiceId = id.DeepClone(),
+                    ClientFacingId = clientFacing, Key = key, SessionId = Text(@params?["sessionId"]),
+                    Parameters = acceptedV2 ? @params?.DeepClone() : null, Connection = connection, ServiceId = id.DeepClone(),
                 };
             }
         }
@@ -629,7 +673,9 @@ public sealed class ResumableLink
         if (sessionId is null) return null;
         var toolCall = method switch
         {
-            AcpMethods.Client.SessionRequestPermission => Text(@params!["toolCall"]?["toolCallId"]),
+            AcpMethods.Client.SessionRequestPermission => Text(@params!["_meta"]?[GorynychProtocol.MetaQuestionId]) is { } question
+                ? "question:" + question
+                : Text(@params["toolCall"]?["toolCallId"]) ?? Text(@params["subject"]?["toolCall"]?["toolCallId"]),
             AcpMethods.Client.ElicitationCreate => Text(@params!["toolCallId"]) ?? Text(@params["message"]),
             _ => null,
         };
@@ -670,7 +716,7 @@ public sealed class ResumableLink
         var over = new List<Upstream>();
         lock (state)
             foreach (var request in upstream.Values.Where(r => r.Generation == connection.Generation).ToList())
-                switch (PolicyOf(request.Method))
+                switch (ReconnectPolicy(request))
                 {
                     case Policy.Hold when request.Steering && request.PromptId is null:
                         // No correlation: replay absence proves nothing, and nothing may be resent.
@@ -690,19 +736,45 @@ public sealed class ResumableLink
                         again.Add(request);
                         break;
                     default:
+                        if (acceptedV2 && request.Method == AcpMethods.Agent.SessionClose && request.SessionId is { } closing)
+                            UntrackSession(closing);
                         Forget(request);
                         failed.Add(request);
                         break;
                 }
         foreach (var request in failed)
-            await AnswerAsync(request, Error(JsonRpcException.InternalError,
-                $"The connection to the Gorynych service was lost while {request.Method} was on its way, so it may or may not have been carried out."));
+            await ReportUncertainAsync(request);
         foreach (var request in over) await AnswerAsync(request, Outcome(request.Ended!));
         Log("lost the connection to the service; connecting again");
         _ = Task.Run(ReconnectAsync);
     }
 
     enum Policy { Fail, Again, Reopen, Hold }
+
+    // Under state. Only a v2 prompt that already supplied a key can be retried
+    // without accidentally inserting a second message.
+    Policy ReconnectPolicy(Upstream request)
+    {
+        if (UnsafeV2Retry(request)) return Policy.Fail;
+        if (acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt) return Policy.Again;
+        return PolicyOf(request.Method);
+    }
+
+    bool UnsafeV2Retry(Upstream request) => acceptedV2 &&
+        (request.Method == AcpMethods.Agent.SessionClose || request.Method == AcpMethods.Agent.SessionPrompt &&
+            (Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 } || KeyedRetryExpired(request)));
+
+    bool KeyedRetryExpired(Upstream request) => acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt &&
+        request.FirstSentAt is { } sent && options.Time.GetElapsedTime(sent) >= KeyedV2RetryWindow;
+
+    void MarkSent(Upstream request, Connection connection)
+    {
+        request.Generation = connection.Generation;
+        request.FirstSentAt ??= options.Time.GetTimestamp();
+    }
+
+    Task ReportUncertainAsync(Upstream request) => AnswerAsync(request, Error(JsonRpcException.InternalError,
+        $"The connection to the Gorynych service was lost while {request.Method} was on its way, so it may or may not have been carried out."));
 
     /// <summary>
     /// What happens to a client's request that was on its way when the connection went: a prompt stays
@@ -774,11 +846,19 @@ public sealed class ResumableLink
         JsonObject init;
         lock (state) init = (JsonObject)(initialize ?? []).DeepClone();
         var answer = await RequestAsync(connection, AcpMethods.Agent.Initialize, init);
-        if (!(answer["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1))
-            throw new NotResumableException("the service that came back does not resume sessions (an older version)");
+        bool v2;
         List<(string Id, JsonObject Open)> sessions;
-        lock (state) sessions = live.Select(s => (s.Key, (JsonObject)s.Value.DeepClone())).ToList();
-        await Task.WhenAll(sessions.Select(s => ResumeAsync(connection, s.Id, s.Open)));
+        lock (state)
+        {
+            v2 = acceptedV2;
+            sessions = live.Select(s => (s.Key, (JsonObject)s.Value.DeepClone())).ToList();
+        }
+        var returnedV2 = Number(answer["protocolVersion"]) == V2.AcpMethods.ProtocolVersion;
+        if (v2 != returnedV2 || !(v2 ? answer["capabilities"]?["session"] is JsonObject :
+            answer["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1))
+            throw new NotResumableException("the service that came back cannot resume the negotiated ACP version");
+        await Task.WhenAll(sessions.Select(s => v2 ? ResumeV2Async(connection, s.Id, s.Open) : ResumeAsync(connection, s.Id, s.Open)));
+        if (v2) return sessions.Count;
         // A prompt in flight for a session the client did not have open runs nowhere now.
         List<Upstream> orphans;
         lock (state)
@@ -788,6 +868,24 @@ public sealed class ResumableLink
         }
         foreach (var r in orphans) await AnswerAsync(r, Result(StopReason.Cancelled));
         return sessions.Count;
+    }
+
+    async Task ResumeV2Async(Connection connection, string sessionId, JsonObject open)
+    {
+        open["sessionId"] = sessionId;
+        open["replayFrom"] = new JsonObject { ["type"] = "start" };
+        lock (state) resuming.Add(sessionId);
+        try { await RequestAsync(connection, AcpMethods.Agent.SessionResume, open); }
+        catch (JsonRpcException e)
+        {
+            Log($"session {sessionId} could not be resumed: {e.Message}");
+            lock (state) UntrackSession(sessionId);
+            await WithdrawStaleQuestionsAsync(sessionId);
+        }
+        finally
+        {
+            lock (state) resuming.Remove(sessionId);
+        }
     }
 
     async Task ResumeAsync(Connection connection, string sessionId, JsonObject open)
@@ -917,11 +1015,29 @@ public sealed class ResumableLink
             for (var i = 0; i < waiting.Count; i++)
             {
                 var (message, request) = waiting[i];
-                if (request is not null) lock (state) request.Generation = connection.Generation;
+                var expired = false;
+                if (request is not null)
+                    lock (state)
+                    {
+                        expired = KeyedRetryExpired(request);
+                        if (expired) Forget(request);
+                        else MarkSent(request, connection);
+                    }
+                if (expired)
+                {
+                    await ReportUncertainAsync(request!);
+                    continue;
+                }
                 if (await TryWriteAsync(connection, message)) continue;
                 // Lost again: the rest waits for the next one (LostAsync takes the one sent).
-                if (request is not null) lock (state) request.Generation = 0;
-                outbox.AddRange(waiting.Skip(i));
+                var remaining = i;
+                if (request is not null)
+                    lock (state)
+                    {
+                        if (UnsafeV2Retry(request)) remaining++; // LostAsync reports uncertainty
+                        else request.Generation = 0;
+                    }
+                outbox.AddRange(waiting.Skip(remaining));
                 return;
             }
         }
@@ -937,7 +1053,7 @@ public sealed class ResumableLink
     /// </summary>
     JsonObject Again(Upstream request)
     {
-        if (PolicyOf(request.Method) != Policy.Reopen || request.SessionId is not { } sessionId || !cursors.TryGetValue(sessionId, out var position))
+        if (acceptedV2 || PolicyOf(request.Method) != Policy.Reopen || request.SessionId is not { } sessionId || !cursors.TryGetValue(sessionId, out var position))
             return request.Message;
         var message = (JsonObject)request.Message.DeepClone();
         message["method"] = AcpMethods.Agent.SessionResume;
@@ -1215,6 +1331,7 @@ public sealed class ResumableLink
 
         /// <summary>The connection it went out on; 0 while it waits to go.</summary>
         public int Generation { get; set; }
+        public long? FirstSentAt { get; set; }
 
         /// <summary>A prompt in flight when its connection went: answered by how its turn ends.</summary>
         public bool Held { get; set; }
@@ -1232,6 +1349,7 @@ public sealed class ResumableLink
         public required long ClientFacingId { get; init; }
         public string? Key { get; init; }
         public string? SessionId { get; init; }
+        public JsonNode? Parameters { get; init; }
 
         /// <summary>The connection that asks it now: the one that asked it, or the next one that asked it again.</summary>
         public required Connection Connection { get; set; }

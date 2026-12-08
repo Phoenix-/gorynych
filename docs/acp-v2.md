@@ -251,11 +251,34 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
-     to exercise the preview. The v2 session capability is withheld until the full
-     baseline and durable keyed retry are supported. V2 bridge reconnection is deferred.
-   - **4b.** Finish the baseline with list and close, complete resume and reconnect
-     semantics, and persist prompt idempotency keys. Advertise the session capability
-     once the baseline is complete.
+     to exercise the preview.
+   - **4b (implemented).** Advertise the v2 session capability with paged, folder-scoped
+     list, close, resume, and durable prompt retry. Resume without a cursor synchronizes
+     current state. The standard start cursor replays retained history before
+     `replay_complete` and the state snapshot. An already attached watcher pauses for
+     an explicit full replay. V2 close cancels foreground and held v2 submissions
+     before releasing the calling connection. In mixed sessions, other watchers retain
+     their attachment and the v1 prompt queue keeps its existing cancellation scope.
+     A close with known background work succeeds only when an exclusive negotiated
+     v2 native route confirms it stopped the work. Otherwise the client gets an
+     error and stays attached.
+     On pipe reconnect the bridge synchronizes retained history with standard v2
+     resume, then retries unacknowledged keyed prompts within two minutes of their
+     first send. It reports uncertainty for a close with a lost response and for
+     prompt requests it cannot safely retry. The bridge reuses a v2 answer only
+     when the request parameters match. Fallback form fields carry distinct
+     approval IDs.
+     The service stores a bounded receipt next to the journal. It writes the
+     pending receipt before journaling the message and confirms it after the full
+     journal append and adapter request write. If cancellation wins after append
+     but before dispatch, it confirms insertion with the same message ID and ends
+     the turn as cancelled without dispatching it. An outstanding pending
+     receipt reports uncertainty on retry. Receipts outlive trim for at least
+     24 hours after the latest lookup and are kept longer while their messages are
+     retained. A receipt contains a key digest and a fresh message ID. The raw key
+     is private.
+     Use `gorynych-test` with `--acp-v2`, `--idempotency-key` and `--insert-only` to check a
+     retry after the service restarts.
    - **4c.** Complete config-option actions, foreground permission and background
      state, and the v2 subagent view for spawned children. Check the Zed fork's
      `acp-beta` client and its Gorynych extensions against the v2 face.

@@ -468,6 +468,7 @@ public sealed partial class SessionJournal
             File.Delete(path);
             File.Delete(TrimmedPath);
             File.Delete(MarkPath);
+            File.Delete(PromptReceiptPath);
             foreach (var kept in KeptHistories()) File.Delete(kept);
             held.RemoveRevisionAfterDelete();
         }

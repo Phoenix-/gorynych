@@ -188,6 +188,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     {
         lock (nativeActivityGate) return ReferenceEquals(completeBackgroundRoute, rpc) ? completeBackgroundStream : null;
     }
+    internal int UsersOutsideBackground
+    {
+        get { lock (nativeActivityGate) return Users - (backgroundUse ? 1 : 0) - (knownBackgroundUse ? 1 : 0); }
+    }
+
     public bool HasBackgroundWork
     {
         get { lock (nativeActivityGate) return backgroundUse || knownBackgroundUse; }
@@ -948,6 +953,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
 
     /// <summary>Whether the agent has sent a list of commands for the session (for tests).</summary>
     internal bool HasCommands => Volatile.Read(ref commands) is not null;
+    internal JsonNode? AvailableCommands() => Volatile.Read(ref commands)?["availableCommands"]?.DeepClone();
 
     readonly HashSet<ClientConnection> unanswered = []; // under clientsGate
 
@@ -1285,8 +1291,92 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         }
     }
 
-    /// <summary>Commits the entire v2 submission before acknowledging it, with the same rows for v1 watchers.</summary>
-    internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, TaskCompletionSource inserted,
+    sealed class KeyedPrompt
+    {
+        public readonly TaskCompletionSource<string> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly CancellationTokenSource Cancel = new();
+    }
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, KeyedPrompt> pendingKeyedPrompts = new(StringComparer.Ordinal);
+
+    internal async Task<string> InsertKeyedPromptAsync(string key, Func<CancellationToken, Task<string>> insert, CancellationToken ct)
+    {
+        var submission = new KeyedPrompt();
+        var pending = pendingKeyedPrompts.GetOrAdd(key, submission);
+        if (!ReferenceEquals(pending, submission))
+        {
+            try { return await pending.Result.Task.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                pending.Cancel.Cancel();
+                throw;
+            }
+        }
+        using var registration = ct.Register(submission.Cancel.Cancel);
+        try
+        {
+            pending.Cancel.Token.ThrowIfCancellationRequested();
+            var messageId = await insert(pending.Cancel.Token);
+            submission.Result.TrySetResult(messageId);
+            return messageId;
+        }
+        catch (OperationCanceledException)
+        {
+            var cancelled = new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+            submission.Result.TrySetException(cancelled);
+            _ = submission.Result.Task.Exception;
+            throw cancelled;
+        }
+        catch (Exception e)
+        {
+            submission.Result.TrySetException(e);
+            _ = submission.Result.Task.Exception;
+            throw;
+        }
+        finally { pendingKeyedPrompts.TryRemove(key, out _); }
+    }
+
+    internal sealed class V2Insertion(Action? checkReservation = null,
+        Action<SessionJournal.PromptReceiptState>? commitReceipt = null)
+    {
+        public TaskCompletionSource Acknowledged { get; } = NewSignal();
+        public bool JournalAttempted { get; private set; }
+        public bool Journaled { get; private set; }
+        public bool Keyed => commitReceipt is not null;
+
+        public void BeforeAppend()
+        {
+            checkReservation?.Invoke();
+            JournalAttempted = true;
+        }
+
+        public void AfterAppend()
+        {
+            Journaled = true;
+            if (!Keyed) Acknowledged.TrySetResult();
+        }
+
+        public void Complete(SessionJournal.PromptReceiptState state)
+        {
+            if (commitReceipt is null) return;
+            try
+            {
+                commitReceipt(state);
+                Acknowledged.TrySetResult();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                ServiceLog.Warn("Could not commit a keyed prompt receipt: " + e.Message);
+                Acknowledged.TrySetException(UncertainKeyedPrompt());
+            }
+        }
+    }
+
+    internal static JsonRpcException UncertainKeyedPrompt() =>
+        new(JsonRpcException.InternalError, "The keyed prompt's handoff is uncertain. It may have been carried out.");
+
+    /// <summary>Commits the entire v2 submission, with the same journal rows for v1 watchers.</summary>
+    internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, V2Insertion insertion,
         Func<bool> cancelled, CancellationToken ct)
     {
         await gate.WaitAsync(ct);
@@ -1298,8 +1388,9 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 ct.ThrowIfCancellationRequested();
                 if (Retired || cancelled())
                     throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+                insertion.BeforeAppend();
                 model = Journal.AppendModel(blocks);
-                inserted.TrySetResult();
+                insertion.AfterAppend();
             }
             for (var index = 0; index < blocks.Count; index++)
                 RememberConductorStart(blocks[index], model[index] as JsonObject);
@@ -1467,16 +1558,16 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     /// attaches it, without losing updates in between.
     /// </summary>
     /// <returns>The position the client is at: what it gets next follows it.</returns>
-    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source, bool codex)
+    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source, bool codex, CancellationToken ct)
     {
-        await gate.WaitAsync();
+        await gate.WaitAsync(client.IsV2 ? ct : CancellationToken.None);
         try
         {
             var position = Journal.LastPosition;
             if (Retired) return position;
             if (client.IsV2)
             {
-                await ResumeV2UnderGateAsync(client, source, replay: after is not null);
+                await ResumeV2UnderGateAsync(client, source, replay: after is not null, ct);
                 return position;
             }
             if (client.TakesSubagents)
@@ -1505,13 +1596,14 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         }
     }
 
-    async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay)
+    async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay, CancellationToken ct)
     {
         if (replay)
         {
             var messages = new HashSet<(string Kind, string Id)>();
             foreach (var row in Journal.ReadModel())
             {
+                ct.ThrowIfCancellationRequested();
                 if (SubagentRouting.SessionOf(row) is not null) continue;
                 var kind = UpdateMetadata.Text(row["sessionUpdate"]);
                 if (kind is "user_message" or "agent_message" or "agent_thought" &&
@@ -1524,14 +1616,16 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 }
                 if (!await SendV2UpdateAsync(client, row, history: true)) return;
             }
+            ct.ThrowIfCancellationRequested();
             if (!await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" })) return;
         }
 
+        ct.ThrowIfCancellationRequested();
         var state = upstreamForeground is { Source.IsClosed: false } foreground && foreground.Source == source && foreground.State != "idle"
             ? foreground.State : UpdateMetadata.Text(Activity.Snapshot()["state"]) ?? "idle";
         var current = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
         if (!await SendV2UpdateAsync(client, current, snapshot: true)) return;
-        if (commands is { } list && !await SendUpdateAsync(client, list)) return;
+        if (client.IsV2Bridge && commands is { } list && !await SendUpdateAsync(client, list)) return;
         Attach(client);
     }
 
@@ -1939,6 +2033,31 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 await SendV2UpdateAsync(client, update);
     }
 
+    TaskCompletionSource v2StateChanged = NewSignal();
+
+    internal async Task WaitForV2IdleAsync(ClientConnection client, CancellationToken ct)
+    {
+        while (true)
+        {
+            await gate.WaitAsync(ct);
+            Task changed;
+            try
+            {
+                if (!client.HasNonIdleV2State(SessionId) || client.Rpc.IsClosed) return;
+                changed = v2StateChanged.Task;
+            }
+            finally { gate.Release(); }
+            await changed.WaitAsync(ct);
+        }
+    }
+
+    internal async Task DetachV2Async(ClientConnection client, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try { Detach(client, notify: false); }
+        finally { gate.Release(); }
+    }
+
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false)
     {
         if (!history && UpdateMetadata.Text(row["sessionUpdate"]) != "state_update" &&
@@ -1947,11 +2066,14 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             return false;
         var update = V2ClientProjection.Update(row, history);
         if (update is null) return true;
-        if (UpdateMetadata.Text(update["sessionUpdate"]) == "state_update" &&
-            UpdateMetadata.Text(update["state"]) is { } state &&
-            !client.RememberV2State(SessionId, state) && update["stopReason"] is null && !snapshot)
+        if (UpdateMetadata.Text(update["sessionUpdate"]) != "state_update" || UpdateMetadata.Text(update["state"]) is not { } state)
+            return await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update));
+        if (!client.RememberV2State(SessionId, state) && update["stopReason"] is null && !snapshot)
             return true;
-        return await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update));
+        var sent = await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update));
+        v2StateChanged.TrySetResult();
+        v2StateChanged = NewSignal();
+        return sent;
     }
 
     static JsonNode WithoutHistoricalState(JsonNode update)
