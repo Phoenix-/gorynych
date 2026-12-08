@@ -10,6 +10,9 @@ public sealed class SessionRecord
 {
     public string SessionId { get; set; } = "";
     public string Agent { get; set; } = "";
+    /// <summary>A durable stop requested by the person using this session.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SessionHold? Hold { get; set; }
     /// <summary>A changed driver must open successfully before journal-only fallback is allowed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool SwitchedOpenPending { get; set; }
@@ -114,6 +117,13 @@ public sealed class SessionRecord
     /// <summary>Shown in client lists: neither a draft nor deleted.</summary>
     [JsonIgnore]
     public bool Listed => !Draft && !Deleted;
+}
+
+public sealed class SessionHold
+{
+    public string Owner { get; set; } = "user";
+    public DateTimeOffset Since { get; set; }
+    public long Sequence { get; set; }
 }
 
 public sealed class ServiceState
@@ -374,6 +384,7 @@ public sealed partial class SessionStore
     static SessionRecord Clone(SessionRecord r) => new()
     {
         SessionId = r.SessionId, Agent = r.Agent, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
+        Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Since = r.Hold.Since, Sequence = r.Hold.Sequence },
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,

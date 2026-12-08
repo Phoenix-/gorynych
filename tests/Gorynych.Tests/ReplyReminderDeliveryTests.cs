@@ -313,6 +313,8 @@ public sealed class ReplyReminderDeliveryTests
             "native order: " + string.Join(",", first) + "; wait: " + service.ReplyMailbox.ListReplyWaits(a.Id, 0, 10).ToJsonString());
         Assert.AreEqual("full", (string?)feed.State()["modes"]!["currentModeId"]);
         await SetMode("safe").WaitAsync(Wait);
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = b.Id, Prompt = [new TextContent { Text = "resume after stop" }] }).WaitAsync(Wait);
         await Send("q2");
         await LinkHarness.Until(() => (string?)service.ReplyMailbox.ListReplyWaits(a.Id, 0, 10)["items"]![1]!["requestDelivery"] == "delivered" && !feed.TurnRunning && feed.Users == 0,
             "second request delivered").WaitAsync(Wait);
@@ -339,7 +341,10 @@ public sealed class ReplyReminderDeliveryTests
         service.Feed(a.Id).SetCurrent("modes", "currentModeId", JsonValue.Create("safe"));
         await client.Rpc.SendRequestAsync(GorynychProtocol.MethodCancelReplyWait, new JsonObject
         { ["messageId"] = "q2", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = a.Token } }).WaitAsync(Wait);
-        await SetMode("safe").WaitAsync(Wait); await Send("q3");
+        await SetMode("safe").WaitAsync(Wait);
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = b.Id, Prompt = [new TextContent { Text = "resume after stop" }] }).WaitAsync(Wait);
+        await Send("q3");
         await LinkHarness.Until(() => (string?)service.ReplyMailbox.ListReplyWaits(a.Id, 0, 10)["items"]![2]!["requestDelivery"] == "delivered" && !feed.TurnRunning && feed.Users == 0,
             "third request delivered").WaitAsync(Wait);
         using var finalEntered = new ManualResetEventSlim(); using var finalRelease = new ManualResetEventSlim();

@@ -487,6 +487,7 @@ public sealed partial class Conductor
         {
             while (!cleanupStop.IsCancellationRequested && !Draining)
             {
+                if (store.Get(recipient)?.Hold is not null) break;
                 var dispatchGate = MailboxDispatchGate(recipient);
                 await dispatchGate.WaitAsync(cleanupStop.Token);
                 JsonObject? item;
@@ -542,7 +543,7 @@ public sealed partial class Conductor
                 mailboxWorkers.Remove(recipient);
                 // Acceptance and worker removal share this lock, so a message arriving at the
                 // end of a pump always gets a worker even when the previous read was empty.
-                if (!cleanupStop.IsCancellationRequested && !Draining && ReadManagedQueue(recipient, 1).Count > 0)
+                if (!cleanupStop.IsCancellationRequested && !Draining && store.Get(recipient)?.Hold is null && ReadManagedQueue(recipient, 1).Count > 0)
                     QueueMailbox(recipient);
             }
         }
@@ -579,6 +580,11 @@ public sealed partial class Conductor
             await feed.TurnGate.WaitAsync(ct);
             try
             {
+                if (store.Get(recipient)?.Hold is not null)
+                {
+                    feed.TurnGate.Release();
+                    return;
+                }
                 if (!MailboxStore.IsCoordinatorNotice(item))
                 {
                     var current = mailbox.Find(id);
@@ -699,6 +705,7 @@ public sealed partial class Conductor
             if (!forwardHeld) { await feed.ForwardGate.WaitAsync(ct); forwardHeld = true; }
             try
             {
+                if (!suppliedGates && store.Get(recipient)?.Hold is not null) return;
                 if (feed.Retired || store.Get(recipient) is not { Deleted: false }) throw NotFound(recipient);
             RetrySpawnAdmission:
                 ct.ThrowIfCancellationRequested();

@@ -3446,6 +3446,9 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
+        var liftedUserHold = store.Get(prompt.SessionId)?.Hold?.Owner == "user";
+        if (liftedUserHold)
+            store.Update(prompt.SessionId, use.Record.Agent, r => { if (r.Hold?.Owner == "user") r.Hold = null; }, durable: true);
         var cancelled = client.PromptCancellation(prompt.SessionId, request.Sequence);
         var key = use.Feed.BeginPrompt(promptId);
         // A restart that began while this prompt found its session saw nothing in progress: refused
@@ -3507,6 +3510,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 (insertion is null || insertion.Journaled))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
+            if (liftedUserHold) QueueMailbox(prompt.SessionId);
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
             // learns why here rather than waiting for a turn that did not start.
             if (handedSignal is { Task.IsCompleted: false })
@@ -4250,11 +4254,17 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (store.Get(sessionId) is not { } record) return;
         var host = HostOf(record);
-        if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
         var feed = Feed(sessionId);
         await feed.ForwardGate.WaitAsync();
         try
         {
+            if (method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client")
+            {
+                var sequence = mailbox.LastSequence;
+                store.Update(sessionId, record.Agent, r => r.Hold = new SessionHold
+                { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence }, durable: true);
+            }
+            if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
             var forwarded = @params?.DeepClone();
             if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
             if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
