@@ -279,6 +279,7 @@ public sealed partial class ClientV2FaceTests
     [DataRow("live")]
     [DataRow("append")]
     [DataRow("replace")]
+    [DataRow("steer")]
     public async Task ManagedChildUpdatesDuringParentReplayFollowTheReplayMarker(string updatePath)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -313,13 +314,16 @@ public sealed partial class ClientV2FaceTests
             ["sessionId"] = parent, ["replayFrom"] = new JsonObject { ["type"] = "start" },
         }, ct);
         await read.Task.WaitAsync(ct);
+        var kind = updatePath == "steer" ? "user_message_chunk" : "agent_message_chunk";
         var row = new JsonObject
         {
-            ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "late",
+            ["sessionUpdate"] = kind, ["messageId"] = "late",
             ["content"] = new JsonObject { ["type"] = "text", ["text"] = updatePath },
         };
-        var update = updatePath switch
+        Task update = updatePath switch
         {
+            "steer" => feed.PublishSteeredAsync([row], "late", null, null, () => { },
+                new JournalUpdateFormat.InsertionDetails(JournalUpdateFormat.InsertionEvidence.Response, null)),
             "append" => feed.AppendHistoryAsync([row]),
             "replace" => feed.ReplaceHistoryAsync([row], DateTimeOffset.UtcNow, null, false),
             _ => feed.PublishAsync(row, null, () => { }),
@@ -336,7 +340,7 @@ public sealed partial class ClientV2FaceTests
             (string?)row.Update["messageId"] == "late"), "the child update was delivered");
         var childRows = client.RoutedRows.Where(row => row.SessionId == child).Select(row => row.Update).ToArray();
         Assert.AreEqual("replay_complete", (string?)childRows[0]["sessionUpdate"]);
-        Assert.HasCount(1, childRows.Where(row => (string?)row["sessionUpdate"] == "agent_message_chunk" &&
+        Assert.HasCount(1, childRows.Where(row => (string?)row["sessionUpdate"] == kind &&
             (string?)row["content"]?["text"] == updatePath));
     }
 
@@ -367,6 +371,17 @@ public sealed partial class ClientV2FaceTests
         Assert.IsNotNull(pending);
         await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "requires_action",
             "the legacy foreground may synthesize a permission wait");
+        Assert.IsTrue(BackgroundWorkSnapshot.TryParse(
+            JsonNode.Parse("""[{"type":"tool_call","toolCallId":"foreground"}]"""), out var afterBackground));
+        feed.ReportBackground(afterBackground);
+        await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "running" &&
+            (string?)client.Rows.LastOrDefault()?["background"]?[0]?["toolCallId"] == "foreground",
+            "the first approval no longer blocks the foreground");
+        var second = await feed.BeginV2ApprovalAsync("second-foreground", null);
+        Assert.IsNotNull(second);
+        await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "requires_action",
+            "the next foreground approval blocks even while the first is pending in the background");
+
         await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = "running" }, route);
         await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "running",
             "native running supersedes synthetic blocking");
@@ -374,8 +389,58 @@ public sealed partial class ClientV2FaceTests
         await LinkHarness.Until(() => (string?)client.Rows.LastOrDefault()?["state"] == "idle",
             "native idle without a stop reason also supersedes blocking");
         await feed.EndV2ApprovalAsync(pending);
+        await feed.EndV2ApprovalAsync(second);
         Assert.IsNull(await feed.BeginV2ApprovalAsync("after-idle", null));
         feed.ReleaseBackground();
+    }
+
+    [TestMethod]
+    public async Task APreviousLiveRouteDoesNotOwnTheReplacementForeground()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Closes = true };
+        var hosts = new InProcessHosts(_ => agent);
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "approval-route", AcpV2 = true,
+            Hosts = hosts, HostToken = InProcessHosts.Token, SessionHosts = new HashSet<string>(StringComparer.Ordinal) { "turns" },
+        }, [agent]);
+        hosts.Service = service;
+
+        await using var client = await ConnectAsync(service, 2, ct);
+        var cwd = Path.GetTempPath();
+        JsonObject NewParams() => new() { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() };
+        var created = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, NewParams(), ct);
+        var session = (string)created!["sessionId"]!;
+        var host = service.Agents["turns"];
+        var old = host.RouteOf(session)!.Rpc;
+        var sibling = await old.SendRequestAsync(AcpMethods.Agent.SessionNew, NewParams(), ct);
+        var other = (string)sibling!["sessionId"]!;
+        host.MarkLive(other, old);
+        var feed = service.Feed(session);
+        await feed.ObserveUpstreamForegroundAsync(new JsonObject { ["state"] = "running" }, old);
+        Assert.IsNull(await feed.BeginV2ApprovalAsync("on-old", null), "the current host supplies its own state");
+
+        await old.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = session }, ct);
+        host.MarkClosed(session);
+        var next = await host.OpenTargetAsync(session, ct);
+        Assert.AreNotSame(old, next);
+        var resume = NewParams();
+        resume["sessionId"] = session;
+        await next.SendRequestAsync(AcpMethods.Agent.SessionResume, resume, ct);
+        host.MarkLive(session, next);
+        host.DoneOpening(next);
+        Assert.IsFalse(old.IsClosed);
+        Assert.AreSame(old, host.RouteOf(other)!.Rpc);
+        Assert.AreSame(next, host.RouteOf(session)!.Rpc);
+
+        await feed.PublishV2StateAsync("running");
+        var approval = await feed.BeginV2ApprovalAsync("on-replacement", null);
+        Assert.IsNotNull(approval, "the current fallback host has no foreground stream");
+        await LinkHarness.Until(() => client.RoutedRows.Any(row => row.SessionId == session &&
+            (string?)row.Update["state"] == "requires_action"), "the fallback approval reaches the existing v2 watcher");
+        await feed.EndV2ApprovalAsync(approval);
     }
 
     [TestMethod]

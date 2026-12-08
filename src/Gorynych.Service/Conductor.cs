@@ -1697,6 +1697,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     KeptHostSeen = store.Get(id)?.HostSeen,
                     ManagedV2Children = options.AcpV2 ? () => ManagedV2Children(id) : null,
                     MirrorV2ManagedUpdate = options.AcpV2 ? (rows, history) => MirrorV2ManagedUpdateAsync(id, rows, history) : null,
+                    V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
@@ -1705,6 +1706,10 @@ public sealed partial class Conductor : IAsyncDisposable
         retired.Retire();
         return retired;
     }
+
+    JsonRpcConnection? RouteForV2State(string sessionId) =>
+        store.Get(sessionId) is { Deleted: false } record && agents.TryGetValue(record.Agent, out var host)
+            ? host.RouteOf(sessionId)?.Rpc : null;
 
     string JournalPath(string sessionId) => Path.Combine(journalDirectory, SessionJournal.FileNameFor(sessionId));
 

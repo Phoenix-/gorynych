@@ -448,6 +448,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     if (client.IsV2 || !ReferenceEquals(client, except))
                         for (var index = 0; index < blocks.Count; index++)
                             if (!await SendUpdateAsync(client, blocks[index], model[index] as JsonObject)) break;
+                if (MirrorV2ManagedUpdate is not null)
+                    await MirrorV2ManagedUpdate(model.OfType<JsonObject>().ToArray(), false);
                 return new(position, turn);
             }
             finally
@@ -2022,7 +2024,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         return true;
     }
 
-    (string State, JsonRpcConnection Source)? upstreamForeground;
+    internal Func<JsonRpcConnection?>? V2CurrentRoute { get; init; }
+    JsonRpcConnection? upstreamForegroundSource;
+
+    bool HasAuthoritativeV2Foreground() => upstreamForegroundSource is { IsClosed: false } source &&
+        ReferenceEquals(source, V2CurrentRoute?.Invoke());
     string? conductorForegroundPrompt;
     volatile string? lastV2Foreground;
     internal sealed record V2Approval(string? ToolId, string? TerminalId);
@@ -2057,13 +2063,15 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         await gate.WaitAsync();
         try
         {
-            // Adapters with a foreground stream report their own blocking state.
-            if (Retired || upstreamForeground is { Source.IsClosed: false } ||
+            // A foreground stream is authoritative while its route owns this session.
+            if (Retired || HasAuthoritativeV2Foreground() ||
                 UpdateMetadata.Text(CurrentV2State()["state"]) != "running") return null;
             var approval = new V2Approval(toolId, terminalId);
-            if (IsBackgroundApproval(approval, Activity.Snapshot())) return null;
+            var activity = Activity.Snapshot();
+            if (IsBackgroundApproval(approval, activity)) return null;
+            var alreadyBlocked = v2Approvals.Any(pending => !IsBackgroundApproval(pending, activity));
             v2Approvals = [.. v2Approvals, approval];
-            if (v2Approvals.Length == 1) await SendV2StateUnderGateAsync(CurrentV2State(), remember: false);
+            if (!alreadyBlocked) await SendV2StateUnderGateAsync(CurrentV2State(), remember: false);
             return approval;
         }
         finally { gate.Release(); }
@@ -2120,7 +2128,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         try
         {
             if (Retired || source.IsClosed) return;
-            upstreamForeground = (state, source);
+            upstreamForegroundSource = source;
             v2Approvals = [];
             // The journal boundary carries the reason for a conductor-owned turn.
             if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null)) return;
@@ -2142,8 +2150,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             if (Retired || conductorForegroundPrompt is not null || Adopted is not null) return;
             // Opening a replacement says nothing about foreground state until it reports one.
-            if (upstreamForeground is { Source.IsClosed: false } current && current.Source != source) return;
-            if (upstreamForeground is { } old && old.Source == source) upstreamForeground = null;
+            if (upstreamForegroundSource != source && HasAuthoritativeV2Foreground()) return;
+            if (upstreamForegroundSource == source) upstreamForegroundSource = null;
             await SendV2StateUnderGateAsync(new JsonObject
             {
                 ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = "cancelled",
