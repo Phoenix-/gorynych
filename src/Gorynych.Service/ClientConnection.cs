@@ -136,12 +136,6 @@ internal sealed class ClientConnection
     internal bool HasNonIdleV2State(string sessionId) =>
         v2Foreground.TryGetValue(sessionId, out var state) && UpdateMetadata.Text(state["state"]) != "idle";
 
-    internal bool HasActiveV2Work(string sessionId) =>
-        v2Foreground.TryGetValue(sessionId, out var state) &&
-        (UpdateMetadata.Text(state["state"]) is "running" or "requires_action" ||
-            state["background"] is JsonArray { Count: > 0 } ||
-            state["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray { Count: > 0 });
-
     internal bool RememberV2State(string sessionId, JsonObject update)
     {
         var changed = !v2Foreground.TryGetValue(sessionId, out var previous) ||
@@ -181,12 +175,6 @@ internal sealed class ClientConnection
     public bool TakesSubagents => IsV2 || Init?.ClientCapabilities?.Subagents is not null;
     public bool TakesTerminalOutput => Init?.ClientCapabilities?.Meta?["terminal_output"] is JsonValue v && v.TryGetValue<bool>(out var enabled) && enabled;
     internal SubagentRouting Subagents { get; } = new();
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> managedReplayPositions = new(StringComparer.Ordinal);
-
-    internal void RememberManagedReplay(string child, long position) => managedReplayPositions[child] = position;
-
-    internal bool ReplayedManagedPosition(string child, long position) =>
-        position > 0 && managedReplayPositions.TryGetValue(child, out var replayed) && position <= replayed;
 
     // What this client was told of each session's interactivity (null: full): on this connection, or
     // before it, as its resumable link says when it resumes the session after a reconnect.
@@ -272,9 +260,6 @@ internal sealed class ClientConnection
         if (request.Params?["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId)
             && conductor.RootOfSubagent(sessionId) is not null)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "A native subagent is available through its parent session.");
-        if (IsV2 && (request.Method.StartsWith("session/", StringComparison.Ordinal) || request.Method == GorynychProtocol.MethodSteering) &&
-            UpdateMetadata.Text(request.Params?["sessionId"]) is { } child && conductor.ManagedV2Parent(child) is not null)
-            throw new JsonRpcException(JsonRpcException.InvalidParams, "A spawned child is available through its parent session.");
         if (IsV2 && request.Method.StartsWith("session/", StringComparison.Ordinal))
             return await HandleV2SessionAsync(request, ct);
         if (IsV2 && request.Method == GorynychProtocol.MethodCatchUp)
@@ -427,7 +412,7 @@ internal sealed class ClientConnection
             GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
         if (conductor.RootOfSubagent(sid) is not null || IsV2 &&
-            (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel || conductor.ManagedV2Parent(sid) is not null)) return;
+            (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
         if (method == AcpMethods.Agent.SessionCancel)
         {
             cancelledAt[sid] = Rpc.NotificationSequence;

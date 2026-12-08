@@ -96,14 +96,13 @@ ingest path in any design.
 | `_gorynych/status` / `gorynych/status` (running, waiting) | `state_update` |
 | retries of peer messages | `idempotencyKey` |
 | `gorynych/backgroundWork` (already v2-shaped) | `background` on state snapshots, `paused`, `tool_call/cancel` |
-| spawn and the parent link, as shown to a client | subagent sessions (`subagent_update`, `session_message`) |
 | our message IDs on chunks | required `messageId` |
 | shell approvals titled by their command | permission `subject: command` with cwd; display terminals ([adapters.md](adapters.md#command-tool-display-and-acp-alignment)) |
 
 These stay ours whatever the version: archive (`session-archive` RFD still a draft),
 `session/status` (draft), `sessions_changed`, session interactivity
 ([proposal](proposals/acp-session-interactivity.md)), the peer tools (opinions, messages,
-reports, assignments), host restarts. `session/set_title` reached Preview on 3 December and is
+reports, assignments), the managed-session parent link, host restarts. `session/set_title` reached Preview on 3 December and is
 additive in both versions, so it does not wait for v2.
 
 ## Decisions
@@ -294,13 +293,14 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      any remaining observations go in `gorynych/backgroundKnown`. The
      underlying background hold remains in force. Unknown and confirmed empty
      are distinct.
-     Managed spawned children are announced by their parent with
-     `subagent_update`. Their output and approval requests retain the child
-     ID, and replay uses their existing journals and separate `replay_complete`
-     markers. A managed child has no client mutation capabilities. V1 still
-     opens it as an ordinary session. A v2 close of the parent fails while a
-     managed child has active work, preserving the attachment. Journals keep
-     the v1 writer.
+     A child created by `spawn_session` is an ordinary session on both
+     faces. Its `session/list` entry carries `_meta["gorynych/parentSessionId"]`
+     for the client's session tree. Open, prompt, steer and close each session
+     directly. Its live updates, approvals and replay go to clients attached
+     to that session, and closing the parent leaves the child's work running.
+     Native harness subagents use `subagent_update` and their owning session's
+     connection, per the [Subagent Sessions RFD](https://agentclientprotocol.com/rfds/subagents).
+     Journals keep the v1 writer.
      See [the Zed smoke steps](external-clients.md#acp-v2-in-zed) for the
      Preview flag and the expected wire events.
 5. **When v2 is stable.** v2 becomes the default answer; `docs/adapter-contract.md` is written

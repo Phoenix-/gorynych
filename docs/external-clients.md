@@ -54,10 +54,13 @@ and verify that the `initialize` response reports `protocolVersion: 2` with
   `state_update` list remains visible after foreground completion and clears
   with `background: []` when the harness confirms it. Partial observations use
   `_meta["gorynych/backgroundKnown"]`.
-- Use `spawn_session` to start a short worker. Check its entry in the parent
-  thread and the separate child transcript. Reopen the parent with history
-  and check that the child association precedes child updates and that each
-  session gets its own `replay_complete`.
+- Use `spawn_session` to start a worker. Open it from the session tree, then prompt
+  it directly. In the logs, its `session/list` entry carries
+  `_meta["gorynych/parentSessionId"]`. Reopen the parent with history and check
+  that only the parent's history replays. The worker's own history replays
+  when you reopen the worker.
+- Start a native harness subagent, such as a Claude Task. In the owning thread,
+  check for a `subagent_update` announcement before the native subagent's updates.
 
 For a terminal check of the selectors, run
 `gorynych-test --acp-v2 config <sessionId>` to read them, or
