@@ -319,6 +319,25 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
+    public void UpstreamReplayFixtureProjectsTheCurrentEmptyBackground()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "UpstreamV2", "session-load-replay.jsonl");
+        var session = new UpstreamV2Session();
+        _ = session.BeginReplay();
+        var snapshots = new List<JsonNode?>();
+        foreach (var frame in File.ReadLines(path).Select(Object))
+        {
+            if (frame["payload"]?["update"] is not JsonObject row) continue;
+            foreach (var projection in session.Updates(row))
+                if (projection.Update["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaBackgroundWork))
+                    snapshots.Add(meta[GorynychProtocol.MetaBackgroundWork]);
+            session.ObserveBoundary(row);
+        }
+        Assert.AreEqual(1, snapshots.Count);
+        Assert.IsTrue(JsonNode.DeepEquals(new JsonArray(), snapshots[0]));
+    }
+
+    [TestMethod]
     public void UpstreamGitPatchStaysVisibleInPermissionAndJournalReplay()
     {
         var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "UpstreamV2", "edit-with-permission.jsonl");

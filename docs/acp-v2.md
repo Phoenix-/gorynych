@@ -191,9 +191,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      without full before-and-after files appear as patch text, and terminal frames are
      published as output arrives. A v2 prompt's acknowledgement supplies the native
      message ID. The v1 prompt response uses the idle state after foreground work began.
-     Held submissions
-     are tracked as awaiting acknowledgement until the upstream exposes them. AIR
-     continues to drive the background display. The on-disk writer stays v1.
+     Held submissions are tracked as awaiting acknowledgement until the upstream
+     exposes them. The on-disk writer stays v1.
 
      **Steering on a negotiated v2 connection is unavailable.** Claude ACP 0.115.0
      offers no insert-only operation in v2. The service advertises steering per session
@@ -209,11 +208,16 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      unknown. V1 and v1 fallback keep P7 off.
      Steered mail still queues on v2. Its turn binding, report listing, and unread check
      wait for upstream insert-only delivery.
-   - 3c: the `background` snapshot replaces the AIR projection for `claude-acp`. Until then,
-     the v2 compatibility link feeds only presence into the existing AIR hold. A nonempty
-     list keeps the session open, an empty list clears the hold, and null or omission
-     leaves the previous observation in place. The compatibility event is transient and
-     uses the existing `backgroundKnown` field.
+   - 3c (implemented): negotiated v2 `claude-acp` uses the full `state_update.background`
+     snapshot. The v1 face carries it as `background` in the session state metadata and
+     notifications. V1 and v1 fallbacks still report AIR observations as `backgroundKnown`.
+     Null or omission reports unknown and retains the hold. On reopen, a confirmed
+     inventory from the new process replaces the old hold in either protocol, including
+     when negotiation changes versions. An empty inventory releases it. V2 reopen applies
+     the current snapshot after `replay_complete`. Host reattachment restores the snapshot
+     and hold from host activity. The observations are transient and the journal writer
+     stays v1. A live background Bash terminal appeared after foreground completion and
+     cleared when it exited.
    - 3d: the same for `codex-acp`, P7 after codex-acp#849.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
    (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),

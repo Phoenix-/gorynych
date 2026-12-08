@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -24,8 +25,24 @@ public sealed class UpstreamAirTasksTests
         ["sessionUpdate"] = "async_task_state_update", ["asyncTaskId"] = id, ["state"] = state,
     };
 
-    static Task Send(ScriptedAgent agent, JsonObject update) => agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
-        new JsonObject { ["sessionId"] = Session, ["update"] = update });
+    static Task Send(ScriptedAgent agent, JsonObject update, string sessionId = Session) => agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+        new JsonObject { ["sessionId"] = sessionId, ["update"] = update });
+
+    static JsonObject AirReplayEnd() => new()
+    {
+        ["sessionUpdate"] = "session_info_update",
+        ["_meta"] = new JsonObject { ["jetbrains"] = new JsonObject
+        {
+            ["air"] = new JsonObject { ["version"] = 1, ["loadReplayEnd"] = true },
+        } },
+    };
+
+    static JsonObject Background(JsonArray? items) => new()
+    {
+        ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = items,
+    };
+
+    static JsonObject Tool(string id) => new() { ["type"] = "tool_call", ["toolCallId"] = id };
 
     static ScriptedAdapter Adapter(string name, bool sendOnLoad = false) => new(name, async (agent, req, _) =>
     {
@@ -42,14 +59,7 @@ public sealed class UpstreamAirTasksTests
                 if (name == "claude-acp")
                 {
                     if (sendOnLoad) await Send(agent, Spawn("replayed", "shell", "old-call"));
-                    await Send(agent, new JsonObject
-                    {
-                        ["sessionUpdate"] = "session_info_update",
-                        ["_meta"] = new JsonObject { ["jetbrains"] = new JsonObject
-                        {
-                            ["air"] = new JsonObject { ["version"] = 1, ["loadReplayEnd"] = true },
-                        } },
-                    });
+                    await Send(agent, AirReplayEnd());
                 }
                 if (sendOnLoad) await Send(agent, Spawn("live", name == "claude-acp" ? "monitor" : "shell", null));
                 return new JsonObject();
@@ -163,10 +173,13 @@ public sealed class UpstreamAirTasksTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task HostedV2BackgroundPresenceKeepsDetachedSessionOnItsOldHostUntilCleared()
+    public async Task HostedV2BackgroundSnapshotKeepsDetachedSessionOnItsOldHostUntilCleared()
     {
         const string name = "claude-acp";
         var dir = TestDirs.New();
+        var live = new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = "bash-terminal" },
+            Tool("workflow"), new JsonObject { ["type"] = "subagent", ["sessionId"] = "child" },
+            new JsonObject { ["type"] = "_future" });
         var native = new ScriptedAdapter(name, async (agent, req, _) =>
         {
             switch (req.Method)
@@ -179,12 +192,12 @@ public sealed class UpstreamAirTasksTests
                         ["capabilities"] = new JsonObject { ["session"] = new JsonObject() },
                     };
                 case "session/resume":
-                    await Send(agent, new JsonObject
-                    {
-                        ["sessionUpdate"] = "state_update", ["state"] = "idle",
-                        ["background"] = new JsonArray(new JsonObject { ["type"] = "tool_call", ["toolCallId"] = "historical" }),
-                    });
+                    await Send(agent, Background(new JsonArray(Tool("historical"))));
                     await Send(agent, new JsonObject { ["sessionUpdate"] = "replay_complete" });
+                    await Send(agent, Spawn("ignored-air", "shell", "ignored"));
+                    await Send(agent, new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = "child" });
+                    await Send(agent, Background(new JsonArray(Tool("inside-child"))), "child");
+                    await Send(agent, Background(live.DeepClone().AsArray()));
                     return new JsonObject();
                 case "session/close":
                     return new JsonObject();
@@ -200,26 +213,42 @@ public sealed class UpstreamAirTasksTests
         try
         {
             Add(service, name);
+            var notifications = new ConcurrentQueue<JsonObject>();
             await using (var client = await TestClient.ConnectAsync(service, agent: name))
-                await Load(client);
-            Assert.IsNull(Known(service), "A historical state does not establish a live background observation");
+            {
+                var otherNotifications = client.Rpc.NotificationHandler!;
+                client.Rpc.NotificationHandler = (method, args) =>
+                {
+                    if (method == GorynychProtocol.MethodSessionState && args is JsonObject activity)
+                        notifications.Enqueue(activity);
+                    return otherNotifications(method, args);
+                };
+                var opened = await Load(client);
+                var state = opened?["_meta"]?[GorynychProtocol.MetaSessionState];
+                Assert.IsTrue(JsonNode.DeepEquals(live, state?["background"]));
+                Assert.IsNull(state?["backgroundKnown"]);
+                await LinkHarness.Until(() => notifications.Any(n => JsonNode.DeepEquals(live, n["background"])),
+                    "v1 session_state carries the native snapshot");
+                Assert.IsFalse(notifications.Any(n => n["background"] is JsonArray && !JsonNode.DeepEquals(live, n["background"])),
+                    "historical and child-internal state are not published as current root activity");
+            }
 
             var first = hosts[name];
             var agent = native.Current!;
-            await Send(agent, new JsonObject
-            {
-                ["sessionUpdate"] = "state_update", ["state"] = "idle",
-                ["background"] = new JsonArray(new JsonObject { ["type"] = "tool_call", ["toolCallId"] = "active" }),
-            });
-            await LinkHarness.Until(() => service.Feed(Session).HasBackgroundWork, "native background presence holds the old host");
-            Assert.AreEqual(1, Known(service));
-            Assert.IsNull(service.Feed(Session).Activity.Snapshot()["background"]);
+            var feed = service.Feed(Session);
+            Assert.IsTrue(feed.HasBackgroundWork);
+            Assert.IsNull(Known(service), "v2 ignores the AIR task inventory");
 
-            await Send(agent, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null });
+            await Send(agent, Background(null));
+            await LinkHarness.Until(() => feed.Activity.Snapshot()["background"] is null, "null reports unknown");
+            Assert.IsTrue(feed.HasBackgroundWork);
+            await Send(agent, Background(live.DeepClone().AsArray()));
+            await LinkHarness.Until(() => JsonNode.DeepEquals(live, feed.Activity.Snapshot()["background"]), "known snapshot restored");
             await Send(agent, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle" });
             await Send(agent, new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = "observed" });
             await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().Any(row => (string?)row["title"] == "observed"),
                 "states without a background list have passed");
+            Assert.IsNull(feed.Activity.Snapshot()["background"], "omission reports unknown");
             await service.CleanupsIdleAsync();
             Assert.IsTrue(service.Feed(Session).HasBackgroundWork);
             Assert.IsFalse(native.Methods.Contains("session/close"));
@@ -231,21 +260,87 @@ public sealed class UpstreamAirTasksTests
             hosts.Service = service;
             await LinkHarness.Until(() => service.Agents[name].IsStale(Session) && service.Feed(Session).HasBackgroundWork,
                 "the old v2 host reattaches with its background hold");
+            Assert.IsNull(service.Feed(Session).Activity.Snapshot()["background"]);
             Assert.AreEqual(Conductor.Move.Stay, await service.TryMoveAsync(Session, false, CancellationToken.None));
 
-            await Send(agent, new JsonObject
-            {
-                ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = new JsonArray(),
-            });
+            await Send(agent, Background(new JsonArray()));
             await LinkHarness.Until(() => first.Run.IsCompleted, "old host retires after the native list clears");
             Assert.IsFalse(service.Feed(Session).HasBackgroundWork);
             Assert.IsFalse(HostTests.Journal(service, Session).Any(row =>
                 (string?)row["sessionUpdate"] is "state_update" or "async_task_state_update" ||
-                row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is not null));
+                row["_meta"] is JsonObject meta && (meta.ContainsKey(GorynychProtocol.MetaBackgroundWork) ||
+                    meta.ContainsKey(GorynychProtocol.MetaBackgroundKnown))));
         }
         finally
         {
             await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(2, 2, false, false)]
+    [DataRow(2, 2, true, false)]
+    [DataRow(1, 2, false, false)]
+    [DataRow(1, 2, true, false)]
+    [DataRow(2, 1, false, false)]
+    [DataRow(2, 1, true, false)]
+    [DataRow(2, 1, false, true)]
+    [DataRow(2, 1, true, true)]
+    public async Task ReopenReplacesThePreviousProcessBackground(int firstVersion, int nextVersion, bool reannounce, bool hosted)
+    {
+        const string name = "claude-acp";
+        var generation = 0;
+        var native = new ScriptedAdapter(name, async (agent, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    if ((Interlocked.Increment(ref generation) == 1 ? firstVersion : nextVersion) == 1)
+                        return ScriptedAgent.Init(load: true, resume: false, close: true);
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+                case "session/load":
+                    await Send(agent, AirReplayEnd());
+                    if (generation == 1) await Send(agent, Spawn("old-air", "shell", "old"));
+                    else if (reannounce) await Send(agent, Spawn("new-air", "shell", "new"));
+                    return new JsonObject();
+                case "session/resume":
+                    await Send(agent, Background(new JsonArray(Tool("historic"))));
+                    await Send(agent, new JsonObject { ["sessionUpdate"] = "replay_complete" });
+                    await Send(agent, Background(generation == 1 ? new JsonArray(Tool("old")) :
+                        reannounce ? new JsonArray(Tool("new")) : new JsonArray()));
+                    return new JsonObject();
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = hosted ? new InProcessHosts(_ => adapter) : null;
+        var dir = TestDirs.New();
+        await using var service = hosts?.Conductor(dir, adapter) ?? TestDirs.Conductor(dir, adapter);
+        if (hosts is not null) hosts.Service = service;
+        Add(service, name);
+        await using var client = await TestClient.ConnectAsync(service, agent: name);
+        var opened = await Load(client);
+        var backgroundField = firstVersion == 1 ? "backgroundKnown" : "background";
+        Assert.AreEqual("old", (string?)opened?["_meta"]?[GorynychProtocol.MetaSessionState]?[backgroundField]?[0]?["toolCallId"]);
+        var feed = service.Feed(Session);
+        Assert.IsTrue(feed.HasBackgroundWork);
+        await native.Current!.Rpc.DisposeAsync();
+        await LinkHarness.Until(() => feed.Activity.Snapshot()[backgroundField] is null, "disconnect reports unknown");
+        Assert.IsTrue(feed.HasBackgroundWork, "disconnect retains the pin until the new process reports its inventory");
+
+        var reopened = await Load(client);
+        var state = reopened?["_meta"]?[GorynychProtocol.MetaSessionState];
+        Assert.AreEqual(2, generation);
+        Assert.IsNull(state?[nextVersion == 1 ? "background" : "backgroundKnown"]);
+        Assert.IsTrue(JsonNode.DeepEquals(reannounce ? new JsonArray(Tool("new")) : new JsonArray(),
+            state?[nextVersion == 1 ? "backgroundKnown" : "background"]));
+        Assert.AreEqual(reannounce, feed.HasBackgroundWork);
+
+        if (reannounce)
+        {
+            await Send(native.Current!, nextVersion == 1 ? State("new-air", "completed") : Background(new JsonArray()));
+            await LinkHarness.Until(() => !feed.HasBackgroundWork, "completing the replacement task releases both holds");
         }
     }
 

@@ -21,15 +21,16 @@ internal sealed class SessionActivity(string epoch, Action<JsonObject>? changed 
 
     JsonObject SnapshotLocked() => new() { ["state"] = state, ["epoch"] = epoch, ["revision"] = revision, ["background"] = background?.DeepClone(), ["backgroundKnown"] = backgroundKnown?.DeepClone() };
 
-    public void ReportKnownBackground(BackgroundWorkSnapshot? tasks)
+    public void ReportKnownBackground(BackgroundWorkSnapshot? tasks, bool clearComplete = false)
     {
         JsonObject? snapshot = null;
         var next = tasks?.ToJson();
         lock (gate)
         {
-            if (!JsonNode.DeepEquals(backgroundKnown, next))
+            if (!JsonNode.DeepEquals(backgroundKnown, next) || clearComplete && background is not null)
             {
                 backgroundKnown = next;
+                if (clearComplete) background = null;
                 revision++;
                 snapshot = SnapshotLocked();
             }
@@ -38,15 +39,16 @@ internal sealed class SessionActivity(string epoch, Action<JsonObject>? changed 
     }
 
     /// <summary>Replaces the live background snapshot; null means it is unavailable.</summary>
-    public void ReportBackground(BackgroundWorkSnapshot? tasks)
+    public void ReportBackground(BackgroundWorkSnapshot? tasks, bool clearKnown = false)
     {
         JsonObject? snapshot = null;
         var next = tasks?.ToJson();
         lock (gate)
         {
-            if (!JsonNode.DeepEquals(background, next))
+            if (!JsonNode.DeepEquals(background, next) || clearKnown && backgroundKnown is not null)
             {
                 background = next;
+                if (clearKnown) backgroundKnown = null;
                 revision++;
                 snapshot = SnapshotLocked();
             }
