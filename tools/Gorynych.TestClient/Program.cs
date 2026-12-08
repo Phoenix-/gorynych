@@ -10,14 +10,14 @@ using Gorynych.Acp.JsonRpc;
 //   gorynych-test [--pipe <name>] [--service <exe>] [--acp-v2] [--approve ask|allow|deny] <command>
 //     status | list | shutdown
 //     new --agent <claude|kimi> --cwd <dir> [--wait-title <s>] <prompt…>
-//     prompt <sessionId> <prompt…>
+//     prompt <sessionId> [--idempotency-key <key>] [--insert-only] <prompt…>
 //     load <sessionId> [--follow]          replay the history, then optionally keep watching
 //     opinion --to <sessionId> [--sender <name>] <question…>
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 var options = Options.Parse(args);
 if (options.Command is null)
 {
-    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|load|delete|opinion|shutdown …");
+    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|load|close|delete|opinion|shutdown …");
     return 2;
 }
 
@@ -50,6 +50,7 @@ var offer = AcpJson.ToNode(new InitializeRequest
 if (options.AcpV2)
 {
     offer["info"] = offer["clientInfo"]?.DeepClone();
+    if (options.Agent is { } scope) offer["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = scope };
     offer["capabilities"] = new JsonObject { ["elicitation"] = new JsonObject { ["form"] = new JsonObject() } };
 }
 var init = await client.Rpc.SendRequestAsync(AcpMethods.Agent.Initialize, offer);
@@ -98,7 +99,7 @@ switch (options.Command)
             Meta = options.Agent is null ? null : new JsonObject { [GorynychProtocol.MetaAgent] = options.Agent },
         });
         Info($"session {created.SessionId} ({(string?)created.Meta?[GorynychProtocol.MetaAgent]}) in {cwd}");
-        var stop = await PromptAsync(client, created.SessionId, options.Text, printer, v2);
+        var stop = await PromptAsync(client, created.SessionId, options.Text, printer, v2, options);
         await WaitForTitleAsync(printer, options.WaitTitleSeconds);
         Info($"session {created.SessionId}: {stop}; title: {printer.Title ?? "(none yet)"}");
         return 0;
@@ -107,7 +108,7 @@ switch (options.Command)
     {
         var id = options.Positional(0);
         if (v2) await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = id });
-        var stop = await PromptAsync(client, id, options.TextAfter(1), printer, v2);
+        var stop = await PromptAsync(client, id, options.TextAfter(1), printer, v2, options);
         await WaitForTitleAsync(printer, options.WaitTitleSeconds);
         Info($"stop: {stop}; title: {printer.Title ?? "(unchanged)"}");
         return 0;
@@ -130,6 +131,15 @@ switch (options.Command)
             Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
             try { await Task.Delay(Timeout.Infinite, stop.Token); } catch (OperationCanceledException) { }
         }
+        return 0;
+    }
+    case "close":
+    {
+        var id = options.Positional(0);
+        if (v2)
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = id, ["cwd"] = options.Cwd });
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id });
+        Info($"session {id} closed");
         return 0;
     }
     case "delete":
@@ -156,7 +166,7 @@ switch (options.Command)
 }
 }
 
-static async Task<string> PromptAsync(Client client, string sessionId, string text, FeedPrinter printer, bool v2)
+static async Task<string> PromptAsync(Client client, string sessionId, string text, FeedPrinter printer, bool v2, Options options)
 {
     if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException("a prompt is required");
     using var cancel = new CancellationTokenSource();
@@ -169,8 +179,11 @@ static async Task<string> PromptAsync(Client client, string sessionId, string te
     if (v2)
     {
         var ended = printer.TrackTurn(sessionId);
-        var inserted = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(prompt));
+        var parameters = AcpJson.ToNode(prompt)!.AsObject();
+        if (options.IdempotencyKey is { } key) parameters["idempotencyKey"] = key;
+        var inserted = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, parameters);
         Info($"inserted message {(string?)inserted?["messageId"]}");
+        if (options.InsertOnly) return "inserted";
         if (await Task.WhenAny(ended, client.Rpc.Completion) != ended)
             throw new JsonRpcException(JsonRpcException.InternalError, "The connection closed before the turn ended.");
         return await ended;
@@ -202,6 +215,8 @@ sealed class Options
     public string? Sender { get; private set; }
     public bool Follow { get; private set; }
     public bool AcpV2 { get; private set; }
+    public string? IdempotencyKey { get; private set; }
+    public bool InsertOnly { get; private set; }
     public int WaitTitleSeconds { get; private set; }
 
     public string Text => string.Join(' ', positional);
@@ -226,6 +241,8 @@ sealed class Options
                 case "--wait-title": o.WaitTitleSeconds = int.Parse(Next()); break;
                 case "--follow": o.Follow = true; break;
                 case "--acp-v2": o.AcpV2 = true; break;
+                case "--idempotency-key": o.IdempotencyKey = Next(); break;
+                case "--insert-only": o.InsertOnly = true; break;
                 default:
                     if (o.Command is null) o.Command = args[i];
                     else o.positional.Add(args[i]);

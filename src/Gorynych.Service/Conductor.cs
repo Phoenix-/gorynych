@@ -2237,10 +2237,12 @@ public sealed partial class Conductor : IAsyncDisposable
     // ---------------------------------------------------------------- for clients
 
     /// <param name="agentScope">Only this adapter's sessions (a client scoped to one agent), or all.</param>
-    internal async Task<ListSessionsResponse> ListAsync(ListSessionsRequest request, CancellationToken ct, string? agentScope = null)
+    internal async Task<ListSessionsResponse> ListAsync(ListSessionsRequest request, CancellationToken ct, string? agentScope = null, bool v2 = false)
     {
         // Archived sessions are left out unless the client asks for them, as Codex and Kimi do.
         var includeArchived = request.Meta?[GorynychProtocol.MetaIncludeArchived] is JsonValue all && all.TryGetValue<bool>(out var include) && include;
+        if (v2 && request.Cwd is not null && !Path.IsPathFullyQualified(request.Cwd))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "session/list cwd must be absolute.");
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
         foreach (var host in agents.Values)
         {
@@ -2286,11 +2288,14 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (found.ContainsKey(r.SessionId) || r.Draft || r.Deleted || (r.Archived && !includeArchived)) continue;
             if (agentScope is not null && r.Agent != agentScope) continue;
-            if (request.Cwd is not null && !string.Equals(Path.GetFullPath(r.Cwd), Path.GetFullPath(request.Cwd), StringComparison.OrdinalIgnoreCase)) continue;
+            if (!v2 && request.Cwd is not null && !string.Equals(Path.GetFullPath(r.Cwd), Path.GetFullPath(request.Cwd), StringComparison.OrdinalIgnoreCase)) continue;
             if (agents.TryGetValue(r.Agent, out var host) && host.IsRunning && host.CanList) continue; // the agent no longer has it
             found[r.SessionId] = Describe(r, null);
         }
-        var ordered = found.Values.OrderByDescending(s => ParseTime(s.UpdatedAt) ?? DateTimeOffset.MinValue).ToList();
+        var ordered = found.Values
+            .Where(s => !v2 || Path.IsPathFullyQualified(s.Cwd) && RootOfSubagent(s.SessionId) is null && (request.Cwd is null || string.Equals(FolderPath.Normalize(s.Cwd), FolderPath.Normalize(request.Cwd),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+            .OrderByDescending(s => ParseTime(s.UpdatedAt) ?? DateTimeOffset.MinValue).ToList();
         var offset = DecodeCursor(request.Cursor);
         var pageItems = ordered.Skip(offset).Take(options.ListPageSize).ToList();
         var next = offset + pageItems.Count < ordered.Count ? EncodeCursor(offset + pageItems.Count) : null;
@@ -2825,7 +2830,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// session, whose end starts its idle timer (<see cref="IdleFromNow"/>).
     /// </summary>
     /// <param name="holdingTurn">The caller holds the session's turn (<see cref="RpcForTurnAsync"/>): a session in a stale host moves now.</param>
-    internal async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> EnsureLiveAsync(SessionRecord record, CancellationToken ct, bool holdingTurn = false)
+    internal async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> EnsureLiveAsync(SessionRecord record, CancellationToken ct, bool holdingTurn = false, List<McpServer>? resumeServers = null)
     {
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
@@ -2855,18 +2860,18 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (host.RouteOf(record.SessionId) is { } open)
                 return store.Get(record.SessionId)?.SwitchedOpenPending == true
-                    ? (open.Rpc, await OpenAsync(host, open.Rpc, record, ct)) : (open.Rpc, null);
+                    ? (open.Rpc, await OpenAsync(host, open.Rpc, record, ct, resumeServers)) : (open.Rpc, null);
             var rpc = await host.OpenTargetAsync(record.SessionId, ct);
             // A host that came back with it open while this waited for a host: it is open there.
             if (host.RouteOf(record.SessionId) is { } came)
             {
                 host.DoneOpening(rpc);
                 return store.Get(record.SessionId)?.SwitchedOpenPending == true
-                    ? (came.Rpc, await OpenAsync(host, came.Rpc, record, ct)) : (came.Rpc, null);
+                    ? (came.Rpc, await OpenAsync(host, came.Rpc, record, ct, resumeServers)) : (came.Rpc, null);
             }
             try
             {
-                var opened = await OpenAsync(host, rpc, record, ct);
+                var opened = await OpenAsync(host, rpc, record, ct, resumeServers);
                 return (rpc, opened);
             }
             finally
@@ -2895,7 +2900,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal Func<Task>? BeforeUpstreamSettingForTests { get; set; }
     internal Action<bool>? UpstreamSettingGateWaitForTests { get; set; }
 
-    async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct)
+    async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct, List<McpServer>? resumeServers = null)
     {
         var feed = Feed(record.SessionId);
         // Callers hold OpenGate first. Client changes hold this same mode gate only after
@@ -2904,12 +2909,13 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             var savedConfig = host.Name is ("claude-acp" or "codex-acp") && host.RouteOf(record.SessionId) is null ? feed.State() : null;
-            return await OpenCoreAsync(host, rpc, record, savedConfig, ct);
+            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers);
         }
         finally { feed.ReminderModeGate.Release(); }
     }
 
-    async Task<JsonObject?> OpenCoreAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig, CancellationToken ct)
+    async Task<JsonObject?> OpenCoreAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig, CancellationToken ct,
+        List<McpServer>? resumeServers = null)
     {
         var feed = Feed(record.SessionId);
         JsonNode? opened;
@@ -2934,7 +2940,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (record.Draft || !feed.Journal.HasTurns) meta[GorynychProtocol.MetaDraft] = true;
             var resume = new ResumeSessionRequest
             {
-                SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
+                SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId, resumeServers), SystemPrompt = SystemPromptFor(host),
                 Meta = PeerMetaFor(host, meta.Count > 0 ? meta : null),
             };
             if (host.ReplaysFrom) feed.BeginHistoryImport(rpc);
@@ -2971,7 +2977,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
                     AcpJson.ToNode(new LoadSessionRequest
                     {
-                        SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
+                        SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId, resumeServers), SystemPrompt = SystemPromptFor(host),
                         Meta = PeerMetaFor(host, null),
                     }), ct);
             }
@@ -3217,9 +3223,24 @@ public sealed partial class Conductor : IAsyncDisposable
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
         using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
+        // A replay on an already active connection must not interleave with live delivery
+        // while the agent is being opened. The feed attaches again under its publication gate.
+        var paused = client.IsV2 && after is not null && use.Feed.Detach(client, notify: false);
+        try { return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct); }
+        catch
+        {
+            if (paused && !client.Rpc.IsClosed) use.Feed.Attach(client);
+            throw;
+        }
+    }
+
+    async Task<JsonNode?> ResumeUnderUseAsync(ClientConnection client, ResumeSessionRequest request, SessionUse use, long? after,
+        Action<Func<Task>> afterAnswer, CancellationToken ct)
+    {
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
-        var (rpc, opened) = await EnsureLiveAsync(use.Record, ct);
+        var resumeServers = client.IsV2 ? request.McpServers : null;
+        var (rpc, opened) = await EnsureLiveAsync(use.Record, ct, resumeServers: resumeServers);
         // On reattach the watcher state and the native open authority are independent.
         // An explicit resume refreshes both before reporting interactivity to this client.
         if (ReferenceEquals(use.Feed.ReattachedOpenRoute, rpc) && use.Feed.TurnGate.Wait(0))
@@ -3233,7 +3254,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     {
                         if (ReferenceEquals(use.Feed.ReattachedOpenRoute, rpc) && host.RouteOf(request.SessionId) is { } current && current.Rpc == rpc)
                         {
-                            opened = await OpenAsync(host, rpc, store.Get(request.SessionId) ?? use.Record, ct);
+                            opened = await OpenAsync(host, rpc, store.Get(request.SessionId) ?? use.Record, ct, resumeServers);
                             use.Feed.ClearReattachedOpenRoute(rpc);
                         }
                     }
@@ -3242,7 +3263,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             finally { use.Feed.TurnGate.Release(); }
         }
-        var position = await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex");
+        var position = await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex", ct);
         if (client.TakesSubagents && host.Name is "codex" or "claude")
             afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, request.SessionId));
         await NoticeOnOpenAsync(use.Feed, client);
@@ -3255,7 +3276,10 @@ public sealed partial class Conductor : IAsyncDisposable
         else
             SendAttachedActivity(client, feed);
         // An already open session gets the state the agent last reported, so every client sees its switches.
-        return WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.SteersOn(rpc));
+        var stateResult = WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.SteersOn(rpc));
+        if (client.IsV2 && use.Feed.AvailableCommands() is { } commands)
+            stateResult.AsObject()["availableCommands"] = commands;
+        return stateResult;
     }
 
     static async Task SendAttachedUpstreamStateAsync(AgentHost host, JsonRpcConnection rpc, ClientConnection client, SessionFeed feed)
@@ -3336,9 +3360,28 @@ public sealed partial class Conductor : IAsyncDisposable
     /// the others one of its own), so its client finds out how it ended should its answer be lost
     /// (<see cref="MarkPromptEndAsync"/>), and every client that shows turns sees it end.
     /// </summary>
-    internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
+    internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, string sessionId,
+        string? idempotencyKey, CancellationToken ct)
     {
-        var messageId = SessionFeed.NewMessageId();
+        if (idempotencyKey is null) return await InsertV2PromptAsync(client, request, SessionFeed.NewMessageId(), ct);
+        // The journal commits the ID with the user message, so retries use the same insertion
+        // boundary and survive a restart in either journal format. The key stays private.
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            FormattableString.Invariant($"gorynych-acp-v2-prompt:{sessionId.Length}:{sessionId}{idempotencyKey}")));
+        var messageId = "keyed-" + Convert.ToHexStringLower(hash);
+        var feed = Feed(sessionId);
+        return new JsonObject
+        {
+            ["messageId"] = await feed.InsertKeyedPromptAsync(messageId, async () =>
+            {
+                if (!feed.Journal.ContainsUserMessage(messageId))
+                    await InsertV2PromptAsync(client, request, messageId, ct);
+            }, ct),
+        };
+    }
+
+    async Task<JsonNode?> InsertV2PromptAsync(ClientConnection client, JsonRpcRequest request, string messageId, CancellationToken ct)
+    {
         var inserted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var turn = PromptAsync(client, request, ct, messageId, insertedSignal: inserted);
         await Task.WhenAny(turn, inserted.Task);
@@ -3838,7 +3881,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var record = localCommand ? use.Record : Promote(use.Record);
         var (rpc, _) = await EnsureLiveAsync(record, ct);
         var feed = use.Feed;
-        feed.Attach(client);
+        if (!client.IsV2) feed.Attach(client);
         if (cancelled()) return Cancelled();
         // One turn at a time: an opinion request delivered as a turn waits for this one, and
         // this one for it.
@@ -4220,7 +4263,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!record.Draft) feed?.CancelDiscardAfterClose();
         if (record.Draft)
         {
-            if (feed is { ClientTurn: true })
+            if (!client.IsV2 && feed is { ClientTurn: true })
             {
                 ServiceLog.Info($"{record.Agent} {sessionId}: draft closed by its last client during a client's turn; cancelling the turn");
                 try
@@ -4239,7 +4282,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // The timer first: a failed cancel must not leave the session loaded. A running turn keeps it from
         // being idle, and the turn's end starts the timer.
         var unload = StartIdle(sessionId);
-        if (feed is { ClientTurn: true })
+        if (!client.IsV2 && feed is { ClientTurn: true })
         {
             ServiceLog.Info($"{record.Agent} {sessionId}: closed by its last client during a client's turn; cancelling the turn");
             try
@@ -4253,6 +4296,38 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (unload is not null) await unload();
         return new JsonObject();
+    }
+
+    internal async Task CloseV2Async(ClientConnection client, string sessionId, CancellationToken ct)
+    {
+        var feed = Feed(sessionId);
+        feed.CancelV2Prompts();
+        try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }); }
+        catch (IOException) when (store.Get(sessionId) is not { } current || HostOf(current).RouteOf(sessionId) is null)
+        {
+            // The loss path supplies the final state if the connection closed while cancelling.
+        }
+        await client.WithdrawV2RequestsAsync(sessionId);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, cleanupStop.Token);
+        deadline.CancelAfter(MoveCloseTimeout);
+        try { await feed.DetachV2AfterIdleAsync(client, deadline.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && !cleanupStop.IsCancellationRequested)
+        {
+            throw new JsonRpcException(JsonRpcException.InternalError, "The agent did not finish cancelling the session before close timed out.");
+        }
+        // Reuse draft handling and resource ownership rules for the last watcher. Another
+        // connection remains attached, including a v1 client with a prompt still queued.
+        await CloseAsync(client, sessionId, ct);
+        if (store.Get(sessionId) is not { Draft: false, Deleted: false } record || feed.Clients().Length != 0) return;
+        var host = HostOf(record);
+        await feed.LifeGate.WaitAsync(ct);
+        try
+        {
+            if (feed.Clients().Length == 0 && feed.Users == 0 && host.RouteOf(sessionId) is { CanClose: true } route &&
+                !await CloseInAgentAsync(host, route.Rpc, sessionId, ct, deadline.Token))
+                throw new JsonRpcException(JsonRpcException.InternalError, "The agent could not close the native session.");
+        }
+        finally { feed.LifeGate.Release(); }
     }
 
     // ---------------------------------------------------------------- drafts and deletion
@@ -6784,7 +6859,7 @@ public sealed partial class Conductor : IAsyncDisposable
         options.PeerServerCommand is { Count: > 0 } && managedPeerRoutes.TryGetValue(sessionId, out var bound) &&
         ReferenceEquals(bound, rpc) && !rpc.IsClosed;
 
-    List<McpServer> PeersFor(string sessionId)
+    List<McpServer> PeersFor(string sessionId, List<McpServer>? clientServers = null)
     {
         managedPeerRoutes.TryRemove(sessionId, out _); // load/resume may reuse an existing native process
 
@@ -6795,7 +6870,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var recordForPeer = store.Get(sessionId);
         var host = recordForPeer is null ? null : HostOf(recordForPeer);
         var rpc = host?.RouteOf(sessionId)?.Rpc;
-        return WithPeers([], token, host is not null && rpc is not null && PeerProofSupported(host, rpc));
+        return WithPeers(clientServers ?? [], token, host is not null && rpc is not null && PeerProofSupported(host, rpc));
     }
 
     bool PeerProofSupported(AgentHost host, JsonRpcConnection rpc) =>

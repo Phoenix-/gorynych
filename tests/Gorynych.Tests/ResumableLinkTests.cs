@@ -29,6 +29,57 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task V2BridgeResumesAndRetriesOnlyKeyedPromptsWhoseAckWasLost(bool keyed)
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Hold = true };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
+        await using var client = new LinkHarness(service);
+        var init = await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        Assert.AreEqual(2, (int?)init?["protocolVersion"]);
+        var session = await client.NewSessionAsync();
+        client.Current.PauseLink();
+        var input = new JsonObject
+        {
+            ["sessionId"] = session, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "send once" }),
+        };
+        if (keyed) input["idempotencyKey"] = "bridge-test";
+        var reply = client.Zed.SendRequestAsync(AcpMethods.Agent.SessionPrompt, input, ct);
+        await LinkHarness.Until(() => agent.Prompts.Count == 1, "the submitted prompt reached the agent");
+        client.Break();
+
+        string? inserted = null;
+        if (keyed)
+        {
+            inserted = (string?)(await reply)?["messageId"];
+            Assert.IsNotNull(inserted);
+        }
+        else
+        {
+            var lost = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reply);
+            StringAssert.Contains(lost.Message, "may or may not have been carried out");
+        }
+        await LinkHarness.Until(() => client.Log().Contains("connected again"), "the bridge resumed the session");
+        Assert.HasCount(1, agent.Prompts);
+        Assert.AreEqual(2, client.Connects);
+        lock (client.Updates)
+        {
+            var replayed = client.Updates.Single(row => (string?)row["sessionUpdate"] == "user_message");
+            if (keyed) Assert.AreEqual(inserted, (string?)replayed["messageId"]);
+            Assert.IsFalse(client.Updates.Any(row => (string?)row["sessionUpdate"] == "replay_complete"));
+        }
+        agent.Release();
+        await LinkHarness.Until(() =>
+        {
+            lock (client.Updates) return client.Updates.Any(row => (string?)row["stopReason"] == "end_turn");
+        }, "live updates continue after the bridge resume");
+    }
+
+    [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
     [DataRow(true, DisplayName = "the turn ends while the connection is down")]
     [DataRow(false, DisplayName = "the turn ends after the link resumed")]

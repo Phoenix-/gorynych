@@ -251,11 +251,22 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
-     to exercise the preview. The v2 session capability is withheld until the full
-     baseline and durable keyed retry are supported. V2 bridge reconnection is deferred.
-   - **4b.** Finish the baseline with list and close, complete resume and reconnect
-     semantics, and persist prompt idempotency keys. Advertise the session capability
-     once the baseline is complete.
+     to exercise the preview.
+   - **4b (implemented).** Advertise the v2 session capability with paged, folder-scoped
+     list, close, resume, and durable prompt retry. Resume without a cursor synchronizes
+     current state. The standard start cursor replays retained history before
+     `replay_complete` and the state snapshot. An already attached watcher pauses for
+     an explicit full replay. V2 close cancels foreground and held v2 submissions
+     before releasing the calling connection. In mixed sessions, other watchers retain
+     their attachment and the v1 prompt queue keeps its existing cancellation scope.
+     The last watcher releases the native session when its adapter supports close.
+     On pipe reconnect the bridge synchronizes retained history with standard v2
+     resume, then retries unacknowledged keyed prompts. An unkeyed prompt whose reply
+     was lost is reported as uncertain. The key deterministically identifies the
+     journaled user message and survives a restart in either journal format while
+     that message is retained. The raw key is private.
+     Use `gorynych-test` with `--acp-v2`, `--idempotency-key` and `--insert-only` to check a
+     retry after the service restarts.
    - **4c.** Complete config-option actions, foreground permission and background
      state, and the v2 subagent view for spawned children. Check the Zed fork's
      `acp-beta` client and its Gorynych extensions against the v2 face.

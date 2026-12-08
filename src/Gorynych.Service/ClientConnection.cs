@@ -65,13 +65,44 @@ internal sealed class ClientConnection
     public InitializeRequest? Init { get; private set; }
     public bool IsV2 { get; private set; }
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> v2Foreground = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> v2Lifecycles = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> closingV2 = new(StringComparer.Ordinal);
 
-    internal Task<JsonNode?> SendClientRequestAsync(string method, JsonNode? parameters, CancellationToken ct)
+    internal SemaphoreSlim V2Lifecycle(string sessionId) => v2Lifecycles.GetOrAdd(sessionId, static _ => new(1, 1));
+    internal bool IsClosingV2(string sessionId) => closingV2.ContainsKey(sessionId);
+    internal void BeginV2Close(string sessionId) => closingV2[sessionId] = 0;
+    internal void EndV2Close(string sessionId) => closingV2.TryRemove(sessionId, out _);
+
+    internal async Task<JsonNode?> SendClientRequestAsync(string method, JsonNode? parameters, CancellationToken ct)
     {
-        if (IsV2 && method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
+        if (!IsV2 || method is not (AcpMethods.Client.SessionRequestPermission or AcpMethods.Client.ElicitationCreate))
+            return await Rpc.SendRequestAsync(method, parameters, ct);
+        if (method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
             V2ClientProjection.Permission(permission);
-        return Rpc.SendRequestAsync(method, parameters, ct);
+        if (UpdateMetadata.Text(parameters?["sessionId"]) is not { } sessionId)
+            return await Rpc.SendRequestAsync(method, parameters, ct);
+
+        // A session close withdraws this connection's outstanding permission and form requests.
+        var signal = V2RequestLifetime(sessionId);
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(ct, signal);
+        try { return await Rpc.SendRequestAsync(method, parameters, request.Token); }
+        catch (OperationCanceledException) when (signal.IsCancellationRequested)
+        {
+            return method == AcpMethods.Client.SessionRequestPermission
+                ? AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() })
+                : AcpJson.ToNode<CreateElicitationResponse>(new CreateElicitationResponseCancel());
+        }
     }
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> v2Requests = new(StringComparer.Ordinal);
+
+    CancellationToken V2RequestLifetime(string sessionId) =>
+        v2Requests.GetOrAdd(sessionId, static _ => new()).Token;
+
+    internal async Task WithdrawV2RequestsAsync(string sessionId) =>
+        await v2Requests.GetOrAdd(sessionId, static _ => new()).CancelAsync();
+
+    internal void ResetV2Requests(string sessionId) => v2Requests.TryRemove(sessionId, out _);
 
     internal async Task<RequestPermissionResponse> AskPermissionAsync(RequestPermissionRequest request, CancellationToken ct)
     {
@@ -102,7 +133,9 @@ internal sealed class ClientConnection
     /// The client is on the resumable link (<c>initialize</c> <c>_meta["gorynych/link"]</c>): when it
     /// goes, it may come back and resume its sessions, drafts too.
     /// </summary>
-    public bool OnLink => !IsV2 && Init?.Meta?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
+    bool OfferedLink => Init?.Meta?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
+    public bool OnLink => !IsV2 && OfferedLink;
+    internal bool IsV2Bridge => IsV2 && OfferedLink;
 
     /// <summary>
     /// Whether the agents' requests (approvals, forms) may go to this client: not when its
@@ -374,26 +407,62 @@ internal sealed class ClientConnection
                 var create = request with { Params = V2ClientProjection.SessionRequest(request.Params) };
                 return V2ClientProjection.SessionResult(AcpJson.ToNode(await conductor.NewSessionAsync(this,
                     create.ParamsAs<NewSessionRequest>(), request.AfterResult, ct)));
+            case AcpMethods.Agent.SessionList:
+                var list = request with { Params = V2ClientProjection.SessionRequest(request.Params ?? new JsonObject()) };
+                var sessions = await conductor.ListAsync(list.ParamsAs<ListSessionsRequest>(), ct, AgentScope, v2: true);
+                return V2ClientProjection.SessionList(AcpJson.ToNode(sessions)!.AsObject());
             case AcpMethods.Agent.SessionPrompt:
-                if (!held.ContainsKey(RequireSession(request)))
+                var sessionId = RequireSession(request);
+                if (!held.ContainsKey(sessionId) || IsClosingV2(sessionId))
                     throw new JsonRpcException(-32002, "Session is not active on this connection.");
                 if (request.Params?["prompt"] is not JsonArray { Count: > 0 })
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "session/prompt needs a nonempty prompt.");
-                if (request.Params?["idempotencyKey"] is not null)
-                    throw new JsonRpcException(JsonRpcException.InvalidParams, "This client-face preview does not support idempotencyKey.");
-                return await conductor.PromptV2Async(this,
-                    request with { Params = V2ClientProjection.SessionRequest(request.Params) }, ct);
+                var key = UpdateMetadata.Text(request.Params?["idempotencyKey"]);
+                if (request.Params?["idempotencyKey"] is not null &&
+                    (key is null || key.Length == 0 || key.EnumerateRunes().Count() > 255))
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, "idempotencyKey must be a nonempty string of up to 255 characters.");
+                var prompt = V2ClientProjection.SessionRequest(request.Params);
+                prompt.Remove("idempotencyKey");
+                return await conductor.PromptV2Async(this, request with { Params = prompt }, sessionId, key, ct);
             case AcpMethods.Agent.SessionResume:
                 var parameters = V2ClientProjection.SessionRequest(request.Params);
                 var resume = (request with { Params = parameters }).ParamsAs<ResumeSessionRequest>();
                 if (parameters["replayFrom"] is { } replay)
                 {
                     if (replay is not JsonObject || UpdateMetadata.Text(replay["type"]) != "start")
-                        throw new JsonRpcException(JsonRpcException.InvalidParams, "This client-face preview accepts replayFrom.type start.");
+                        throw new JsonRpcException(JsonRpcException.InvalidParams, "Unsupported or malformed replayFrom. Expected type start.");
                     resume.Meta ??= [];
                     resume.Meta[GorynychProtocol.MetaReplayFrom] = new JsonObject { ["type"] = "start" };
                 }
-                return V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct));
+                var resumeGate = V2Lifecycle(resume.SessionId);
+                await resumeGate.WaitAsync(ct);
+                try
+                {
+                    if (!held.ContainsKey(resume.SessionId)) ResetV2Requests(resume.SessionId);
+                    return V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct));
+                }
+                finally { resumeGate.Release(); }
+            case AcpMethods.Agent.SessionClose:
+                var closing = RequireSession(request);
+                if (conductor.RootOfSubagent(closing) is not null)
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, "Close the parent session to stop its subagents.");
+                var closeGate = V2Lifecycle(closing);
+                await closeGate.WaitAsync(ct);
+                try
+                {
+                    if (held.ContainsKey(closing))
+                    {
+                        BeginV2Close(closing);
+                        try { await conductor.CloseV2Async(this, closing, ct); }
+                        finally
+                        {
+                            EndV2Close(closing);
+                            if (held.ContainsKey(closing)) ResetV2Requests(closing);
+                        }
+                    }
+                    return new JsonObject();
+                }
+                finally { closeGate.Release(); }
             default:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not available on the v2 client face: {request.Method}");
         }
@@ -411,7 +480,11 @@ internal sealed class ClientConnection
             ["protocolVersion"] = Gorynych.Acp.V2.AcpMethods.ProtocolVersion,
             ["info"] = legacy["agentInfo"]?.DeepClone(),
             // The session capability promises all baseline methods and durable keyed retry.
-            ["capabilities"] = new JsonObject { ["_meta"] = capabilities },
+            ["capabilities"] = new JsonObject
+            {
+                ["session"] = new JsonObject(),
+                ["_meta"] = capabilities,
+            },
             ["_meta"] = legacy["_meta"]?.DeepClone(),
         };
     }

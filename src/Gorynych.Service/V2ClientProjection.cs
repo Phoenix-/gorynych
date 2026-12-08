@@ -35,6 +35,14 @@ internal static class V2ClientProjection
         return request;
     }
 
+    internal static JsonObject SessionList(JsonObject result)
+    {
+        if (result["sessions"] is JsonArray sessions)
+            foreach (var session in sessions.OfType<JsonObject>()) CleanMeta(session);
+        CleanMeta(result);
+        return result;
+    }
+
     internal static JsonObject SessionResult(JsonNode? result)
     {
         var visible = result as JsonObject ?? [];
