@@ -562,6 +562,37 @@ public sealed partial class Conductor
     IReadOnlyList<JsonObject> ReadManagedQueue(string recipient, int limit) =>
         mailbox.ReadManagedQueue(recipient, limit, includeNotices: store.Get(recipient)?.Archived != true);
 
+    async Task<bool> RecoverV2UninsertedAsync(SessionFeed feed, string recipient, string? promptId, JsonNode? result, string? hostSeq = null)
+    {
+        if (promptId is null ||
+            (string?)result?["stopReason"] != "cancelled" || result?["_meta"]?[GorynychProtocol.MetaV2Uninserted] is not JsonObject proof ||
+            proof.Count != 3 || (string?)proof["sessionId"] != recipient || (string?)proof["promptId"] != promptId ||
+            (string?)proof["mailboxMessage"] is not { Length: > 0 } mailboxId) return false;
+        var gate = MailboxDispatchGate(recipient);
+        while (true)
+        {
+            await gate.WaitAsync(cleanupStop.Token);
+            try
+            {
+                foreach (var report in reports.FindByPrompt(recipient, promptId).Where(r => r.Status == "reserved"))
+                    reports.AbandonReservation(report.ReportId, report.Identity);
+                mailbox.ReleaseV2Uninserted(recipient, promptId, mailboxId);
+                var clean = result!.DeepClone();
+                if (clean["_meta"] is JsonObject meta) { meta.Remove(GorynychProtocol.MetaV2Uninserted); if (meta.Count == 0) clean.AsObject().Remove("_meta"); }
+                if (!await MarkPromptEndAsync(feed, promptId, clean, null, hostSeq) && !feed.HasEndMark(promptId))
+                    throw new IOException("Uninserted prompt terminal could not be journaled");
+                if (hostSeq is not null) feed.TakeFromHost(hostSeq);
+                break;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+            { ServiceLog.Warn($"uninserted mailbox prompt {recipient} recovery waits: {e.Message}"); }
+            finally { gate.Release(); }
+            await Task.Delay(TimeSpan.FromSeconds(1), cleanupStop.Token);
+        }
+        QueueMailbox(recipient);
+        return true;
+    }
+
     sealed class PeerAdmissionDeferredException : Exception;
 
     async Task PumpMailboxAsync(string recipient)
@@ -751,6 +782,8 @@ public sealed partial class Conductor
             // ordinary/legacy mailbox ID from spelling a generated delegation key.
             var messageId = unreadBatch is not null ? "mailbox-" + unreadBatch : batchCommit ? "inbox-" + (long)item["sequence"]! :
                 assignmentGeneration is null ? "mailbox-" + id : "delegation-" + assignmentGeneration + "-" + id;
+            var attempt = (long?)item["notInsertedAttempts"] ?? 0;
+            if (attempt > 0) messageId += "-retry-" + attempt.ToString(CultureInfo.InvariantCulture);
             var sequence = (long)item["sequence"]!;
             var peerEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !suppliedGates && !batchCommit && assignmentGeneration is null &&
                 (string?)item["delivery"] != "steer" &&
@@ -760,7 +793,7 @@ public sealed partial class Conductor
                 HostOf(use.Record).RouteOf(recipient) is { } peerLink && peerLink.Rpc == rpc && !rpc.IsClosed &&
                 peerLink.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue peerCap &&
                 peerCap.TryGetValue<bool>(out var peerSupported) && peerSupported;
-            promptId = peerEligible ? $"service-peer-{sequence}-{id}" : ServicePromptId(messageId);
+            promptId = peerEligible ? $"service-peer-{sequence}-{id}" + (attempt > 0 ? "-retry-" + attempt.ToString(CultureInfo.InvariantCulture) : "") : ServicePromptId(messageId);
             var peerRoute = peerEligible ? new PeerTurnIdentity(id, sequence, sender, recipient, promptId) : null;
             var isDelegation = unreadBatch is null && (bool?)item["delegation"] == true;
             if (!isDelegation && !batchCommit) key = feed.BeginPrompt(promptId);
@@ -807,6 +840,7 @@ public sealed partial class Conductor
                     item["replyTo"] is not null ? ReportCause.Reply : ReportCause.Peer;
                 var turnKey = unreadBatch is not null ? "mailbox-unread:" + unreadBatch : peerRoute is not null ? $"peer:{sequence}:{id}" : batchCommit ? "mailbox-batch:" + (long)item["sequence"]! :
                     assignmentGeneration is null ? "mailbox:" + id : "delegation:" + assignmentGeneration + ":" + id;
+                if (attempt > 0) turnKey += ":retry:" + attempt.ToString(CultureInfo.InvariantCulture);
                 if (peerRoute is not null && options.DeferPeerAdmissionForTests?.Invoke() == true) throw new PeerAdmissionDeferredException();
                 report = AdmitReport(use.Record, rpc, promptId, turnKey, cause,
                     cause == ReportCause.Delegation ? (string?)item["assignmentId"] : resume?.AssignmentId, unreadBatch is null ? id : null,
@@ -823,8 +857,9 @@ public sealed partial class Conductor
                 if (isDelegation && assignmentGeneration is not null)
                     assignmentRouteEpoch = HostOf(use.Record).OnCurrentRoute<long?>(recipient, rpc,
                         link => link.HostId is not null ? feed.AssignmentEvidenceEpoch : null, null);
-                bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch, resume, use.Record.ParentSessionId)
-                    : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute, onlyUnstarted: !suppliedGates);
+                var trackedPrompt = HostOf(use.Record).IsUpstreamV2(rpc) ? promptId : null;
+                bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch, resume, use.Record.ParentSessionId, trackedPrompt)
+                    : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute, onlyUnstarted: !suppliedGates, attemptPrompt: trackedPrompt);
                 var claimed = unreadBatch is null && (bool?)item["spawnAssignment"] == true
                     ? store.ClaimSpawnContinuation(recipient, sender, (string)item["assignmentId"]!, assignmentGeneration!, Claim, sequence)
                     : Claim();
@@ -878,6 +913,7 @@ public sealed partial class Conductor
             JsonNode? result;
             try { result = await response; if (AfterMailboxResponseForTests is { } barrier) await barrier(); }
             catch (JsonRpcException error) { ImportLocalReport(report, feed, null, error); await HandleReportResponseErrorAsync(report, error); throw; }
+            if (await RecoverV2UninsertedAsync(feed, recipient, promptId, result)) return;
             ImportLocalReport(report, feed, result);
             await RequireImportedAsync(report);
             feed.ConfirmIdle(rpc);

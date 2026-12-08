@@ -486,7 +486,7 @@ internal sealed partial class MailboxStore
         if (!TryMarkStarted(id, recipient)) throw new InvalidOperationException("Assignment was cancelled before dispatch");
     }
 
-    internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null, bool onlyUnstarted = false)
+    internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null, bool onlyUnstarted = false, string? attemptPrompt = null)
     {
         lock (gate)
         {
@@ -500,6 +500,7 @@ internal sealed partial class MailboxStore
             if ((bool?)item["started"] == true) return !onlyUnstarted && (peerTurn is null || PeerTurnMatches(item, peerTurn));
             if (peerTurn is not null && !InitializePeerTurn(item, peerTurn)) return false;
             item["started"] = true;
+            if (attemptPrompt is not null) item["attemptPrompt"] = attemptPrompt;
             var updated = WithAssignmentDelivery(id, "started");
             Save(copy, next, waits: WithWaitDelivery(item, "handoff_started"), assigned: updated,
                 completionClaimId: peerTurn is null ? null : "peer-turn:" + id);

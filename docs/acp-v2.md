@@ -193,7 +193,9 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      published as output arrives. A v2 prompt's acknowledgement supplies the native
      message ID. The v1 prompt response uses the idle state after foreground work began.
      Held submissions are tracked as awaiting acknowledgement until the upstream
-     exposes them. The on-disk writer stays v1.
+     exposes them. If cancellation refuses a mailbox prompt before insertion with
+     `-32800`, its correlated mailbox entries return to pending under the user hold.
+     An inserted prompt remains part of the cancelled turn. The on-disk writer stays v1.
 
      **Steering on a negotiated v2 connection is unavailable.** Claude ACP 0.115.0
      offers no insert-only operation in v2. The service advertises steering per session

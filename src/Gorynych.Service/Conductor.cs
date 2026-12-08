@@ -955,6 +955,7 @@ public sealed partial class Conductor : IAsyncDisposable
             Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true); }));
             return;
         }
+        if (await RecoverV2UninsertedAsync(feed, sessionId, (string?)report["promptId"], report["result"], hostSeq)) return;
         if (!ImportTerminal(report, sessionId)) return; // no cursor or end mark before durable import and ACK
         try
         {

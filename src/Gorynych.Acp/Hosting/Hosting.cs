@@ -55,6 +55,8 @@ public static class GorynychProtocol
     public const string MetaReportCapture = "gorynych/reportCapture";
     /// <summary>Trusted host-only error data proving a report prompt was refused before dispatch.</summary>
     public const string MetaReportRefused = "gorynych/reportRefused";
+    /// <summary>Private proof that upstream v2 refused a mailbox prompt before insertion.</summary>
+    public const string MetaV2Uninserted = "gorynych/v2Uninserted";
     /// <summary>Host-generated kind of an in-flight turn for adoption.</summary>
     public const string MetaHostTurnKind = "gorynych/hostTurnKind";
 
