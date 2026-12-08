@@ -29,10 +29,11 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    public async Task V2BridgeKeepsOnlyTheSameQuestionAnswerAcrossReconnect(bool separateField, bool changedOptions)
+    [DataRow(false, false, false)]
+    [DataRow(true, false, false)]
+    [DataRow(false, true, false)]
+    [DataRow(false, false, true)]
+    public async Task V2BridgeKeepsOnlyTheSameQuestionAnswerAcrossReconnect(bool separateField, bool changedOptions, bool command)
     {
         using var limit = new CancellationTokenSource(Wait);
         var ct = limit.Token;
@@ -56,6 +57,11 @@ public sealed class ResumableLinkTests
                     var reply = await upstream.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(
                         AcpMethods.Client.SessionRequestPermission, question, token);
                     Assert.AreEqual(expected, ((SelectedPermissionOutcome)reply.Outcome).OptionId);
+                }
+                if (command)
+                {
+                    question.ToolCall.Kind = ToolKind.Execute;
+                    question.ToolCall.RawInput = new JsonObject { ["command"] = "echo approval", ["cwd"] = Path.GetTempPath() };
                 }
                 if (separateField) question.Meta = new JsonObject { [GorynychProtocol.MetaQuestionId] = "form:field-one" };
                 await Ask("allow");
@@ -170,6 +176,68 @@ public sealed class ResumableLinkTests
         StringAssert.Contains(error.Message, "may or may not have been carried out");
         Assert.HasCount(1, agent.Prompts);
         agent.Release();
+    }
+
+    [TestMethod]
+    public async Task V2BridgeDoesNotReplayAConfigChangeOverANewerChoice()
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var changes = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var mode = "ask";
+        JsonObject State() => new()
+        {
+            ["sessionId"] = "configured-session",
+            ["configOptions"] = new JsonArray(new JsonObject
+            {
+                ["type"] = "select", ["id"] = "mode", ["name"] = "Mode", ["category"] = "mode",
+                ["currentValue"] = mode,
+                ["options"] = new JsonArray(new JsonObject { ["value"] = "ask", ["name"] = "Ask" },
+                    new JsonObject { ["value"] = "auto", ["name"] = "Auto" },
+                    new JsonObject { ["value"] = "review", ["name"] = "Review" }),
+            }),
+        };
+        var agent = new ScriptedAdapter("turns", (_, request, _) =>
+        {
+            JsonNode? result;
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: result = ScriptedAgent.Init(); break;
+                case AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume: result = State(); break;
+                case AcpMethods.Agent.SessionPrompt: result = new JsonObject { ["stopReason"] = "end_turn" }; break;
+                case AcpMethods.Agent.SessionSetConfigOption:
+                    mode = (string)request.Params!["value"]!;
+                    changes.Enqueue(mode);
+                    result = State();
+                    break;
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+            return Task.FromResult(result);
+        });
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
+        await using var client = new LinkHarness(service);
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        var session = await client.NewSessionAsync();
+        await client.PromptAsync(session, "retain the session");
+        await using var other = await TestClient.ConnectAsync(service);
+        await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = session }, ct);
+        JsonObject Set(string value, string type) => new()
+        {
+            ["sessionId"] = session, ["configId"] = "mode", ["type"] = type, ["value"] = value,
+        };
+
+        client.Current.PauseLink();
+        var lost = client.Zed.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption, Set("auto", "id"), ct);
+        await LinkHarness.Until(() => changes.Contains("auto"), "the first setting reached the adapter");
+        await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption, Set("review", "value_id"), ct);
+        client.Break();
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => lost);
+        StringAssert.Contains(error.Message, "may or may not have been carried out");
+        await LinkHarness.Until(() => client.Log().Contains("connected again"), "the bridge resynchronized settings");
+        CollectionAssert.AreEqual(new[] { "auto", "review" }, changes.ToArray());
+        lock (client.Updates)
+            Assert.IsTrue(client.Updates.Any(row => (string?)row["configOptions"]?[0]?["currentValue"] == "review"));
     }
 
     [TestMethod]

@@ -264,7 +264,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      error and stays attached.
      On pipe reconnect the bridge synchronizes retained history with standard v2
      resume, then retries unacknowledged keyed prompts within two minutes of their
-     first send. It reports uncertainty for a close with a lost response and for
+     first send. It reports uncertainty for a close or configuration change with a lost response and for
      prompt requests it cannot safely retry. The bridge reuses a v2 answer only
      when the request parameters match. Fallback form fields carry distinct
      approval IDs.
@@ -279,9 +279,28 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      is private.
      Use `gorynych-test` with `--acp-v2`, `--idempotency-key` and `--insert-only` to check a
      retry after the service restarts.
-   - **4c.** Complete config-option actions, foreground permission and background
-     state, and the v2 subagent view for spawned children. Check the Zed fork's
-     `acp-beta` client and its Gorynych extensions against the v2 face.
+   - **4c (implemented, Zed smoke pending).** The v2 face accepts typed
+     `session/set_config_option` requests and reports the full configuration
+     on setup, change and bridge reconnect. Legacy mode and model selectors
+     appear as config options when the adapter only offers the legacy methods.
+     Adapters that report foreground state are authoritative. For the others,
+     an approval of active foreground work reports `requires_action`. Shell
+     approvals with a known command and absolute working directory use the
+     command subject. Complete background observations travel in
+     `state_update.background` when their entities have been announced.
+     Terminals represented only as tool text are omitted from this list, so
+     any remaining observations go in `gorynych/backgroundKnown`. The
+     underlying background hold remains in force. Unknown and confirmed empty
+     are distinct.
+     Managed spawned children are announced by their parent with
+     `subagent_update`. Their output and approval requests retain the child
+     ID, and replay uses their existing journals and separate `replay_complete`
+     markers. A managed child has no client mutation capabilities. V1 still
+     opens it as an ordinary session. A v2 close of the parent fails while a
+     managed child has active work, preserving the attachment. Journals keep
+     the v1 writer.
+     See [the Zed smoke steps](external-clients.md#acp-v2-in-zed) for the
+     Preview flag and the expected wire events.
 5. **When v2 is stable.** v2 becomes the default answer; `docs/adapter-contract.md` is written
    against v2, with v1 as the ingest for external harnesses and for our own adapters while they
    are kept; the replaced extensions are retired from v1 connections after one release. omp
@@ -392,7 +411,5 @@ even when it reads a v2 journal.
   shape beyond our current extensions.
 - Native v2 replay after a cursor will need the metadata state at the cursor when
   an upsert relies on values set in an earlier record.
-- Whether our Zed fork's flags can reach Zed's v2 Client without patching it further, and
-  whether upstream Zed has moved v2 out of `acp-beta` by the time step 3 lands.
 - Reverse-DNS extension keys (ACP's extensibility rules): still waiting for a domain; a v2 connection is a
   natural moment to switch, but not a requirement.

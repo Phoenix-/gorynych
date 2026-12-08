@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 
@@ -11,6 +12,7 @@ internal static class V2ClientProjection
     [
         "user_message", "user_message_chunk", "agent_message", "agent_message_chunk", "agent_thought", "agent_thought_chunk",
         "tool_call_update", "plan_update", "plan_removed", "terminal_update", "terminal_output_chunk", "compaction_update",
+        "subagent_update", "session_message", "session_message_chunk",
     ];
 
     static readonly string[] InternalOrReplacedMeta =
@@ -20,7 +22,8 @@ internal static class V2ClientProjection
         GorynychProtocol.MetaAgentTurn, GorynychProtocol.MetaStopReason, GorynychProtocol.MetaError,
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
         GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState,
-        GorynychProtocol.MetaBackgroundWork, GorynychProtocol.MetaBackgroundKnown, "gorynych/v1Diff",
+        GorynychProtocol.MetaBackgroundWork, GorynychProtocol.MetaBackgroundKnown, GorynychProtocol.MetaParentSessionId,
+        GorynychProtocol.MetaSubagentSnapshot, GorynychProtocol.MetaSubagentLiveState, "gorynych/v1Diff",
     ];
 
     internal static JsonObject SessionRequest(JsonNode? parameters)
@@ -46,9 +49,7 @@ internal static class V2ClientProjection
     internal static JsonObject SessionResult(JsonNode? result)
     {
         var visible = result as JsonObject ?? [];
-        visible.Remove("modes");
-        visible.Remove("models");
-        ConfigOptions(visible);
+        Configuration(visible);
         CleanMeta(visible);
         return visible;
     }
@@ -64,23 +65,107 @@ internal static class V2ClientProjection
         visible.Remove(JournalUpdateFormat.Marker);
         CleanMeta(visible);
         if (kind == "session_info_update" && visible.Count == 1) return null;
+        if (history && kind == "subagent_update")
+        {
+            visible.Remove("state");
+            visible.Remove("capabilities");
+        }
         if (kind == "config_option_update") ConfigOptions(visible);
         if (kind == "tool_call_update")
         {
+            visible.Remove("capabilities");
             SessionFeed.ProjectTerminalOutput(visible, takesTerminalOutput: false);
             if (visible["content"] is JsonArray content)
                 for (var index = content.Count - 1; index >= 0; index--)
                 {
                     if (content[index] is not JsonObject item) continue;
-                    if (UpdateMetadata.Text(item["type"]) == "session") content.RemoveAt(index); // Subagent projection follows in 4c.
-                    else
-                    {
-                        UpdateDiffs.AddLegacyPatch(item);
-                        CleanMeta(item);
-                    }
+                    UpdateDiffs.AddLegacyPatch(item);
+                    CleanMeta(item);
                 }
         }
         return visible;
+    }
+
+    internal static JsonObject ConfigChange(JsonObject request, JsonObject state, out string method)
+    {
+        method = AcpMethods.Agent.SessionSetConfigOption;
+        var id = UpdateMetadata.Text(request["configId"]);
+        var type = UpdateMetadata.Text(request["type"]);
+        var value = request["value"];
+        if (string.IsNullOrEmpty(id) || value is not JsonValue json ||
+            !(type == "id" && json.TryGetValue<string>(out _) || type == "boolean" && json.TryGetValue<bool>(out _)))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected a configId and a typed configuration value.");
+
+        var native = (state["configOptions"] as JsonArray)?.OfType<JsonObject>()
+            .FirstOrDefault(option => UpdateMetadata.Text(option["id"]) == id);
+        if (native is not null)
+        {
+            if ((UpdateMetadata.Text(native["type"]) == "boolean") != (type == "boolean"))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "The value type does not match the configuration option.");
+            request["type"] = type == "id" ? "value_id" : type;
+            return request;
+        }
+
+        var legacy = LegacyOptions(state).FirstOrDefault(option => UpdateMetadata.Text(option["id"]) == id);
+        if (legacy is null || type != "id" || legacy["options"] is not JsonArray choices ||
+            !choices.Any(option => JsonNode.DeepEquals(option?["value"], value)))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Unknown configuration option or value.");
+        method = id == "mode" ? AcpMethods.Agent.SessionSetMode : "session/set_model";
+        request.Remove("configId");
+        request.Remove("type");
+        request.Remove("value");
+        request[id == "mode" ? "modeId" : "modelId"] = value;
+        return request;
+    }
+
+    internal static JsonObject ConfigurationUpdate(JsonObject state)
+    {
+        Configuration(state);
+        return new JsonObject
+        {
+            ["sessionUpdate"] = "config_option_update",
+            ["configOptions"] = state["configOptions"]!.DeepClone(),
+        };
+    }
+
+    static void Configuration(JsonObject visible)
+    {
+        var options = visible["configOptions"] as JsonArray ?? [];
+        foreach (var legacy in LegacyOptions(visible))
+            options.Add((JsonNode)legacy);
+        visible.Remove("modes");
+        visible.Remove("models");
+        if (visible["configOptions"] is null) visible["configOptions"] = options;
+        ConfigOptions(visible);
+    }
+
+    static IEnumerable<JsonObject> LegacyOptions(JsonObject state)
+    {
+        var native = (state["configOptions"] as JsonArray)?.OfType<JsonObject>().ToArray() ?? [];
+        foreach (var (id, name, key, current, available) in new[]
+        {
+            ("mode", "Mode", "modes", "currentModeId", "availableModes"),
+            ("model", "Model", "models", "currentModelId", "availableModels"),
+        })
+        {
+            if (native.Any(option => UpdateMetadata.Text(option["id"]) == id || UpdateMetadata.Text(option["category"]) == id) ||
+                state[key] is not JsonObject legacy || legacy[available] is not JsonArray choices ||
+                UpdateMetadata.Text(legacy[current]) is not { } value)
+                continue;
+            var options = new JsonArray();
+            foreach (var entry in choices.OfType<JsonObject>())
+                if (entry.DeepClone() is JsonObject choice && choice.Remove(id == "model" && choice.ContainsKey("modelId") ? "modelId" : "id", out var choiceId))
+                {
+                    choice["value"] = choiceId;
+                    options.Add((JsonNode)choice);
+                }
+            if (options.Count != 0)
+                yield return new JsonObject
+                {
+                    ["id"] = id, ["category"] = id, ["name"] = name, ["type"] = "select",
+                    ["currentValue"] = value, ["options"] = options,
+                };
+        }
     }
 
     static void ConfigOptions(JsonObject visible)
@@ -102,10 +187,25 @@ internal static class V2ClientProjection
         if (meta.Count == 0) visible.Remove("_meta");
     }
 
-    internal static void Permission(JsonObject request)
+    internal static void Permission(JsonObject request, string? recordedTitle = null)
     {
         if (!request.Remove("toolCall", out var value) || value is not JsonObject tool) return;
-        request["title"] = UpdateMetadata.Text(tool["title"]) ?? "Tool permission";
+        request["title"] = UpdateMetadata.Text(tool["title"]) ?? recordedTitle ?? "Tool permission";
+        var terminal = (tool["_meta"] as JsonObject)?["terminal_info"] as JsonObject;
+        var input = tool["rawInput"] as JsonObject;
+        var command = UpdateMetadata.Text(terminal?["command"] ?? input?["command"]);
+        var cwd = UpdateMetadata.Text(terminal?["cwd"] ?? input?["cwd"]);
+        if ((terminal is not null || UpdateMetadata.Text(tool["kind"]) == "execute") &&
+            command is { Length: > 0 } && cwd is not null && Path.IsPathFullyQualified(cwd))
+        {
+            request["subject"] = new JsonObject
+            {
+                ["type"] = "command", ["command"] = command, ["cwd"] = cwd,
+                ["toolCallId"] = tool["toolCallId"]?.DeepClone(),
+            };
+            CleanMeta(request);
+            return;
+        }
         tool["sessionUpdate"] = "tool_call_update";
         var projected = Update(new V1ToV2Updates().Convert(tool), history: false)!;
         projected.Remove("sessionUpdate");
