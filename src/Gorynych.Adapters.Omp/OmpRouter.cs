@@ -550,6 +550,7 @@ internal sealed class OmpRouter
         }
         var closed = false;
         var lowering = target == OmpModes.ReadOnly;
+        lock (gate) switchingOpen.Add(sessionId);
         try
         {
             lock (gate) Hold(from);
@@ -611,7 +612,11 @@ internal sealed class OmpRouter
         }
         finally
         {
-            lock (gate) foreach (var lane in held) lane.Holds--;
+            lock (gate)
+            {
+                switchingOpen.Remove(sessionId);
+                foreach (var lane in held) lane.Holds--;
+            }
             foreach (var lane in held.Distinct()) StopIfIdle(lane);
         }
     }
@@ -623,24 +628,17 @@ internal sealed class OmpRouter
     async Task<(JsonObject? Answer, Live? Opened, string Why)> ResumeInAsync(OmpMode mode, JsonObject resume, Live was, Action<OmpLane> hold)
     {
         var id = Str(resume["sessionId"])!;
-        if ((await HeldElsewhereAsync([id])).Contains(id))
-            return (null, null, "This Oh My Pi session is open in another omp process. Close it there to write here.");
         var lane = await ReserveAsync(mode, hold);
-        lock (gate) switchingOpen.Add(id);
-        try
+        var answer = await RequestAsync(lane, AcpMethods.Agent.SessionResume, resume);
+        if (answer["result"] is not JsonObject result) return (answer, null, Str(answer["error"]?["message"]) ?? "no reason given");
+        if (options.BeforeResumeRegistration is { } before) await before();
+        var opened = Opened(lane, was.Cwd, was.McpServers, result);
+        lock (gate)
         {
-            var answer = await RequestAsync(lane, AcpMethods.Agent.SessionResume, resume);
-            if (answer["result"] is not JsonObject result) return (answer, null, Str(answer["error"]?["message"]) ?? "no reason given");
-            if (options.BeforeResumeRegistration is { } before) await before();
-            var opened = Opened(lane, was.Cwd, was.McpServers, result);
-            lock (gate)
-            {
-                if (lane.Ended) return (answer, null, "The process ended after resume.");
-                live[id] = opened;
-            }
-            return (answer, opened, "");
+            if (lane.Ended) return (answer, null, "The process ended after resume.");
+            live[id] = opened;
         }
-        finally { lock (gate) switchingOpen.Remove(id); }
+        return (answer, opened, "");
     }
 
     bool TrySave(string sessionId, OmpMode mode)

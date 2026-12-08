@@ -204,6 +204,33 @@ public sealed class OmpAdapterTests
     }
 
     [TestMethod]
+    public async Task Lease_SwitchIgnoresOwnLingeringHold()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var h = new Harness
+        {
+            Lease = (ids, _) => Task.FromResult<IReadOnlySet<string>>(ids.ToHashSet(StringComparer.Ordinal)),
+            BeforeResumeRegistration = async () => { entered.TrySetResult(); await release.Task; },
+        };
+        await h.StartAsync();
+        var id = await h.New(h.Data);
+        var switching = h.Mode(id, "full-access");
+        try
+        {
+            await entered.Task.WaitAsync(Bound);
+            var answer = await h.Call(GorynychProtocol.MethodOpenElsewhere,
+                new JsonObject { ["sessionIds"] = new JsonArray(id, "other") });
+            Assert.IsNull(answer!["sessions"]![id]);
+            Assert.AreEqual("another omp process", (string?)answer["sessions"]!["other"]);
+        }
+        finally { release.TrySetResult(); }
+        var result = await switching;
+        Assert.AreEqual("full-access", (string?)result!["configOptions"]![0]!["currentValue"]);
+        Assert.IsTrue(h.Agents[1].Calls.Contains((AcpMethods.Agent.SessionResume, id)));
+    }
+
+    [TestMethod]
     public async Task Lease_FailureFallsOpen()
     {
         await using var h = new Harness { Lease = (_, _) => throw new IOException("lease failed") };
