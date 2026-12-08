@@ -146,7 +146,7 @@ its own since its surface differs.
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
 | F2 | ✅ stdin | ✅ channel | ❌ ours: `turn/steer` could carry it | ❌ upstream | ❌ upstream | ❌ no live-note path |
-| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | 🟡 19.4.9 outside turn imported once in order via rewrite fallback; adapter now aligns by text (fake-tested) |
+| F3 | ✅ | ✅ | ✅ | 🟡 whole replay aligned by text | ❌ ours/upstream: ACP replays nothing; native log is zstd JSONL | 🟡 whole replay aligned by text, as Kimi: omp's message IDs change on every replay; live on 19.4.9, an outside turn was appended once, in order |
 | F4 | ✅ | ❌ needs the terminal | ✅ | ❌ upstream | ❌ upstream | ❌ no native title setter |
 | F5 | ✅ | 🟡 native `ai-title` only | ✅ | ❌ upstream | ✅ native generator | ❌ ACP title generation disabled |
 | F6 | ❌ upstream: tombstone | ❌ upstream: tombstone | ✅ | ✅ | ❌ upstream: tombstone | 🟡 upstream: native command only; no ACP delete |
@@ -319,7 +319,7 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
 | F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |
 | F2 | ❌ |
-| F3 | 🟡 19.4.9 live via installed service: an outside turn appeared once and in order, but through the rewritten-history fallback. The adapter now drops unstable replay chunk IDs so whole `session/load` history aligns by text like Kimi; fake-tested, not yet live verified |
+| F3 | 🟡 live on 19.4.9 via the installed service: omp gives every message a new ID on each replay, so the adapter drops the IDs of `session/load` replay chunks and the whole replay is aligned by text, as Kimi's. With that, a turn made by a separate omp process while the session was unloaded was appended to the journal once, in order ("2 updates of its own history added"); before it, the same check went through the rewritten-history fallback. Stable IDs need an upstream change |
 | F4 | ❔ |
 | F5 | ❌ upstream: off in ACP mode (above) |
 | F6 | 🟡 only the `/session delete` command; no `session/delete` |
