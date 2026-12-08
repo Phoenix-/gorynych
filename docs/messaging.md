@@ -142,8 +142,8 @@ receipts identify the user hold; senders with waiting mail get one queued servic
 Notice obligations survive restart and retry if mailbox capacity or storage is unavailable.
 For a machine sender, an original return route pruned after its 24-hour retention cannot
 authenticate a first notice; a definite refusal marks that notice failed and later notices continue.
-An upstream ACP v2 refusal of a not-yet-inserted mailbox prompt returns its entries to the
-pending queue; an inserted prompt stays in the cancelled turn. Stages 2 and 3 remain future work.
+An upstream ACP v2 refusal of a not-yet-inserted mailbox prompt fails its entries definitively
+and notifies their senders; an inserted prompt stays in the cancelled turn. Stages 2 and 3 remain future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -172,9 +172,8 @@ that saw its child go the wrong way could only add one more message to that queu
   session that stopped answering other sessions resumes when the person types a prompt in it
   ([cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md)).
 
-Gorynych follows ACP v2 for what a stop covers, but holds agent mail instead of refusing it:
-an ACP client resubmits a refused prompt, an agent's message would simply be lost. The hold
-lasts until its owner lets go, as in Claude Code.
+Gorynych holds queued agent mail until its owner lets go, as in Claude Code. The exceptional
+ACP v2 prompt already handed off but refused before insertion fails with a notice to the sender.
 
 ### The hold
 
@@ -240,8 +239,8 @@ that turn. A message that needs a turn of its own (see
 
 The hold is stored with the session's overlay and survives a service restart; a restart never
 lifts it. A host that holds prompts itself (an upstream ACP v2 connection) answers prompts it
-had not inserted with `-32800` on cancel; the conductor keeps such mailbox entries pending
-under the hold rather than failing them. A later stage can show the hold on the client face in
+had not inserted with `-32800` on cancel; the conductor marks such mailbox entries not delivered
+and notifies their senders, who can send them again after the session resumes. A later stage can show the hold on the client face in
 `session_info_update` `_meta` (`gorynych/hold`) and add `_gorynych/release_hold` to lift it
 without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
 

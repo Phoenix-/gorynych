@@ -386,6 +386,42 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedHoldReleaseWriteStillAwaitsRunningUserTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await Send(client, sender, target.Id, "waiting mail", "release-write-mail", delivery: "queue");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, text) => { if (text == "resume") { entered.TrySetResult(); await release.Task.WaitAsync(Wait); } };
+        var writer = service.Store.WriteFile; var failed = 0;
+        service.Store.WriteFile = (path, json, retry) =>
+        {
+            if (!json.Contains("\"owner\": \"user\"", StringComparison.Ordinal) && Interlocked.Exchange(ref failed, 1) == 0)
+                throw new IOException("injected release write failure");
+            writer(path, json, retry);
+        };
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await entered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => Volatile.Read(ref failed) == 1, "release write failed").WaitAsync(Wait);
+            Assert.IsNull(service.Store.Get(target.Id)?.Hold);
+            await Task.Delay(250);
+            Assert.IsFalse(prompt.IsCompleted, "the client prompt still waits for the native turn");
+            Assert.AreEqual(0, service.Feed(target.Id).TurnGate.CurrentCount);
+            Assert.IsFalse(target.Prompts.Any(p => p.Contains("waiting mail")), "mail stays queued during the user turn");
+        }
+        finally { service.Store.WriteFile = writer; release.TrySetResult(); }
+        await prompt.WaitAsync(Wait);
+        await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("waiting mail")), "mail delivered after user turn").WaitAsync(Wait);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task UserHoldSurvivesServiceRestart()
     {
         var directory = TestDirs.New(); var target = new Peer("beta");

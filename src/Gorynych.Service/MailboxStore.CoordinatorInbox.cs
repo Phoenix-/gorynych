@@ -184,55 +184,11 @@ internal sealed partial class MailboxStore
 
     // Every member of the batch is claimed in the same mailbox publication. A lost reply
     // or restart after the claim leaves every member uncertain and ineligible for replay.
-    internal bool TryStartCoordinatorBatch(IReadOnlyList<JsonObject> batch, CoordinatorReplyResume? resume = null, string? parent = null, string? attemptPrompt = null) => WriteCoordinatorBatch(batch, "handoff_started", resume, parent, attemptPrompt);
+    internal bool TryStartCoordinatorBatch(IReadOnlyList<JsonObject> batch, CoordinatorReplyResume? resume = null, string? parent = null) => WriteCoordinatorBatch(batch, "handoff_started", resume, parent);
 
     internal void CompleteCoordinatorBatch(IReadOnlyList<JsonObject> batch) => WriteCoordinatorBatch(batch, "delivered");
 
-    // Only the v2 projector's correlated -32800 proof can release an already-started claim.
-    internal bool ReleaseV2Uninserted(string recipient, string promptId, string mailboxMessage) =>
-        ReleaseV2Uninserted(recipient, promptId, mailboxMessage, null, out _);
-
-    internal bool ReleaseV2Uninserted(string recipient, string promptId, string mailboxMessage, SessionHold? hold, out string[] notified)
-    {
-        notified = [];
-        lock (gate)
-        {
-            var entryCopy = entries.DeepClone().AsArray();
-            var assignmentCopy = assignments.DeepClone().AsObject();
-            var waits = replyWaits.DeepClone().AsObject();
-            var rows = entryCopy.OfType<JsonObject>().Concat(CoordinatorNotices(assignmentCopy))
-                .Where(e => (string?)e["recipient"] == recipient && (string?)e["attemptPrompt"] == promptId &&
-                    (bool?)e["started"] == true && (bool?)e["delivered"] != true).ToArray();
-            if (rows.Length == 0 || !rows.Any(e => (string?)e["id"] == mailboxMessage || (string?)e["unreadBatch"] == mailboxMessage)) return false;
-            foreach (var row in rows)
-            {
-                row.Remove("started"); row.Remove("attemptPrompt"); row.Remove("peerTurn");
-                row["notInsertedAttempts"] = ((long?)row["notInsertedAttempts"] ?? 0) + 1;
-                row["notInsertedGroup"] = promptId;
-                if (IsCoordinatorNotice(row)) row["delivery"] = "queued";
-                ApplyWaitDelivery(waits, row, "queued");
-                if (assignmentCopy[(string)row["id"]!] is JsonObject assignment &&
-                    (string?)assignment["delivery"] == "started" && (string?)assignment["generation"] == (string?)row["assignmentGeneration"])
-                    assignment["delivery"] = "queued";
-            }
-            var sequences = rows.Select(e => (long)e["sequence"]!).ToHashSet();
-            foreach (var assignment in assignmentCopy.Select(p => p.Value).OfType<JsonObject>())
-                if ((string?)assignment["parent"] == recipient && (long?)assignment["coordinatorReplyClaim"]?["replySequence"] is { } sequence && sequences.Contains(sequence))
-                    assignment.Remove("coordinatorReplyClaim");
-            var ledger = holdNoticeLedger.DeepClone().AsObject();
-            var sequenceNext = next; var trimmed = trimmedThrough;
-            if (hold?.Owner == "user")
-            {
-                var targets = new JsonArray(rows.Where(row => (long?)row["sequence"] <= hold.Sequence && (string?)row["sender"] is { } sender && sender != "service")
-                    .Select(row => (JsonNode)new JsonObject { ["sender"] = row["sender"]!.DeepClone(), ["original"] = row["id"]!.DeepClone(), ["machineOrigin"] = row["machineOrigin"]?.DeepClone() }).ToArray());
-                notified = AddHoldNotices(entryCopy, ledger, recipient, hold, targets, ref sequenceNext, ref trimmed);
-            }
-            Save(entryCopy, sequenceNext, trimmed, waits: waits, assigned: assignmentCopy, newHoldNoticeLedger: ledger);
-            return true;
-        }
-    }
-
-    bool WriteCoordinatorBatch(IReadOnlyList<JsonObject> batch, string disposition, CoordinatorReplyResume? resume = null, string? parent = null, string? attemptPrompt = null)
+    bool WriteCoordinatorBatch(IReadOnlyList<JsonObject> batch, string disposition, CoordinatorReplyResume? resume = null, string? parent = null)
     {
         lock (gate)
         {
@@ -257,7 +213,6 @@ internal sealed partial class MailboxStore
                 }
 
                 item[starting ? "started" : "delivered"] = true;
-                if (starting && attemptPrompt is not null) item["attemptPrompt"] = attemptPrompt;
                 if (IsCoordinatorNotice(item)) item["delivery"] = disposition;
                 ApplyWaitDelivery(waitCopy, item, disposition);
                 changed = true;

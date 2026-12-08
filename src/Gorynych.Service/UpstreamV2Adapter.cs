@@ -378,9 +378,9 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             catch (JsonRpcException e) when (e.Code == JsonRpcException.RequestCancelled)
             {
                 if (!session.HasObservedInsertion(exchange) && promptId is { Length: > 0 } &&
-                    UpdateMetadata.Text(meta?[GorynychProtocol.MetaMailboxMessage]) is { Length: > 0 } mailboxId)
-                    return new JsonObject { ["stopReason"] = "cancelled", ["_meta"] = new JsonObject
-                    { [GorynychProtocol.MetaV2Uninserted] = new JsonObject { ["sessionId"] = sessionId, ["promptId"] = promptId, ["mailboxMessage"] = mailboxId } } };
+                    UpdateMetadata.Text(meta?[GorynychProtocol.MetaMailboxMessage]) is { Length: > 0 })
+                    throw new JsonRpcException(JsonRpcException.RequestCancelled,
+                        $"Not delivered: {sessionId} was stopped by the user before it took the message. Send it again after the session resumes if it still applies.");
                 return new JsonObject { ["stopReason"] = "cancelled" };
             }
             if (exchange.NativeMessageId is null)

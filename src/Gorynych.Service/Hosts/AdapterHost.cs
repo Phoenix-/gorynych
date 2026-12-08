@@ -1899,15 +1899,6 @@ public sealed class AdapterHost
     void SealReport(Forwarded request, JsonObject response)
     {
         if (request.Capture is not { } capture) return;
-        // A v2 mailbox prompt refused before insertion did not run and has no report.
-        // Leave the reservation unsealed for the conductor to abandon on terminal replay;
-        // publishing producer evidence here would make restart recovery import a false report.
-        if (response["result"]?["_meta"]?[GorynychProtocol.MetaV2Uninserted] is JsonObject refused &&
-            Text(refused["sessionId"]) == request.SessionId && Text(refused["promptId"]) == request.PromptId)
-        {
-            capture.Dispose();
-            return;
-        }
         var error = response["error"] is { } nativeError ? BoundError(nativeError.ToJsonString()) : null;
         var outcome = ReportTerminalOutcome.From(response["result"], error is not null);
         if (outcome == "cancelled" && request.CancelOrigin is { } origin) outcome += ":" + origin;

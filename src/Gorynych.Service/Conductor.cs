@@ -957,12 +957,6 @@ public sealed partial class Conductor : IAsyncDisposable
             Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true); }));
             return;
         }
-        if (IsV2Uninserted(sessionId, (string?)report["promptId"], report["result"]))
-        {
-            var terminal = report.DeepClone();
-            Track(Task.Run(() => RecoverV2UninsertedAsync(feed, sessionId, (string?)terminal["promptId"], terminal["result"], hostSeq)));
-            return;
-        }
         if (!ImportTerminal(report, sessionId)) return; // no cursor or end mark before durable import and ACK
         try
         {
@@ -3463,11 +3457,16 @@ public sealed partial class Conductor : IAsyncDisposable
             use.Feed.Handed(key);
             var liftedHold = store.Get(prompt.SessionId)?.Hold;
             if (liftedHold?.Owner != "user") return;
-            lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
+            try
             {
-                if (r.Hold?.Owner == "user")
-                { r.Hold = null; liftedUserHold = true; }
-            }, durable: true);
+                lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
+                {
+                    if (r.Hold?.Owner == "user")
+                    { r.Hold = null; liftedUserHold = true; }
+                }, durable: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { ServiceLog.Warn($"{prompt.SessionId}: lifted user hold could not be saved: {e.Message}"); }
             if (liftedUserHold)
             {
                 _ = Task.Run(() =>
