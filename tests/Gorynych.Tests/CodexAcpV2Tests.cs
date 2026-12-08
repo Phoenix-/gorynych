@@ -194,6 +194,119 @@ public sealed class CodexAcpV2Tests
     }
 
     [TestMethod]
+    [DataRow("foreign-before-injected", "injected", "native:first,agent:between,native:different,agent:done")]
+    [DataRow("prompt-required", "promptRequired", "native:first,agent:between,native:second,agent:done")]
+    [DataRow("mismatch-after-injected", "injected", "native:first,agent:between,native:different,agent:done")]
+    [DataRow("error", "error", "native:first,agent:between,native:second,agent:done")]
+    [DataRow("turn-end", "injected", "native:first,agent:between,agent:done")]
+    [DataRow("extra-block", "injected", "native:first,native:second,native:extra,agent:done")]
+    [DataRow("match-across-injected", "injected", "agent:between,agent:done")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task V2SteerBufferPreservesNativeChunksInOrder(string scenario, string outcome, string expected)
+    {
+        const string session = "codex-root";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        static Task Chunk(ScriptedAgent agent, string id, string text, bool user = true) => Update(agent, session, new JsonObject
+        {
+            ["sessionUpdate"] = user ? "user_message_chunk" : "agent_message_chunk", ["messageId"] = id,
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+        });
+
+        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return Initialize(steering: true);
+                case "session/new":
+                    return new JsonObject { ["sessionId"] = session };
+                case GorynychProtocol.MethodSteering:
+                    var id = scenario == "match-across-injected" ? "echo" : "native";
+                    await Chunk(agent, id, "first");
+                    if (scenario is "mismatch-after-injected" or "match-across-injected")
+                    {
+                        req.AfterResult(async () =>
+                        {
+                            await Chunk(agent, "agent", "between", user: false);
+                            await Chunk(agent, id, scenario == "match-across-injected" ? "second" : "different");
+                            if (scenario == "mismatch-after-injected")
+                            {
+                                await Chunk(agent, "echo", "first");
+                                await Chunk(agent, "echo", "second");
+                            }
+                            await Chunk(agent, "agent", "done", user: false);
+                        });
+                    }
+                    else if (scenario == "extra-block")
+                    {
+                        await Chunk(agent, id, "second");
+                        await Chunk(agent, id, "extra");
+                        await Chunk(agent, "echo", "first");
+                        await Chunk(agent, "echo", "second");
+                        await Chunk(agent, "agent", "done", user: false);
+                    }
+                    else
+                    {
+                        await Chunk(agent, "agent", "between", user: false);
+                        if (scenario == "turn-end")
+                            await Update(agent, session, Row("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}"""));
+                        else if (scenario == "foreign-before-injected")
+                        {
+                            await Chunk(agent, id, "different");
+                            await Chunk(agent, "echo", "first");
+                            await Chunk(agent, "echo", "second");
+                        }
+                        else
+                            await Chunk(agent, id, "second");
+                        await Chunk(agent, "agent", "done", user: false);
+                    }
+                    if (outcome == "error") throw new JsonRpcException(JsonRpcException.InvalidParams, "test steer rejected");
+                    return new JsonObject { ["outcome"] = outcome };
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+
+        await using var projected = await new ProjectedAdapter(native).StartAsync(ct);
+        await using var client = new JsonRpcConnection(projected.Input, projected.Output, "codex v1 projection");
+        var observed = new List<string>();
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.NotificationHandler = (_, parameters) =>
+        {
+            if (parameters?["update"] is JsonObject row && (string?)row["content"]?["text"] is { } text)
+            {
+                lock (observed) observed.Add($"{(string?)row["messageId"]}:{text}");
+                if (text == "barrier") complete.TrySetResult();
+            }
+            return Task.CompletedTask;
+        };
+        client.Start();
+        await client.SendRequestAsync("initialize", Row("""
+            {"protocolVersion":1,"clientInfo":{"name":"steering-test","version":"1"}}
+            """), ct);
+        await client.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }, ct);
+        await Update(native.Current!, session, Row("""{"sessionUpdate":"state_update","state":"running"}"""));
+        var steering = client.SendRequestAsync(GorynychProtocol.MethodSteering, Row("""
+            {"sessionId":"codex-root","prompt":[{"type":"text","text":"first"},{"type":"text","text":"second"}],
+             "_meta":{"gorynych/messageId":"service-steer","steering":{"idleBehavior":"promptRequired"}}}
+            """), ct);
+        if (outcome == "error")
+        {
+            var failure = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => steering);
+            Assert.AreEqual(JsonRpcException.InvalidParams, failure.Code);
+        }
+        else
+            Assert.AreEqual(outcome, (string?)(await steering)?["outcome"]);
+
+        await LinkHarness.Until(() => { lock (observed) return observed.Contains("agent:done"); }, "the projection released the earlier frames");
+        await Chunk(native.Current!, "agent", "barrier", user: false);
+        await complete.Task.WaitAsync(ct);
+        lock (observed)
+            CollectionAssert.AreEqual(expected.Split(',').Append("agent:barrier").ToArray(), observed.ToArray());
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task HostedV2SendsCurrentStateAfterLoadAndResumeAnswers()
     {
