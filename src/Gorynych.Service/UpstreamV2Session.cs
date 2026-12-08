@@ -10,6 +10,7 @@ internal sealed class UpstreamV2Session
 {
     readonly Lock gate = new();
     readonly Dictionary<string, string> legacyUserIds = new(StringComparer.Ordinal);
+    readonly List<SteerEcho> steerEchoes = [];
     UpstreamV2Updates updates = new();
     PromptExchange? prompt;
     bool foregroundActive;
@@ -18,6 +19,14 @@ internal sealed class UpstreamV2Session
     ProjectedUpdate? pendingMessage;
     internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId);
     readonly HashSet<(string Kind, string Id)> chunked = [];
+
+    internal sealed class SteerEcho(string messageId, JsonArray blocks)
+    {
+        public string MessageId { get; } = messageId;
+        public JsonArray Blocks { get; } = blocks;
+        public int NextBlock { get; set; }
+        public string? NativeId { get; set; }
+    }
 
     // Owned by the session lock. Insertion into active work can share its existing
     // running or requires_action state without a second foreground notification.
@@ -95,13 +104,48 @@ internal sealed class UpstreamV2Session
     {
         lock (gate)
         {
-            if (legacyMessageId is { Length: > 0 })
-            {
-                if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
-                legacyUserIds[messageId] = legacyMessageId;
-            }
+            if (legacyMessageId is { Length: > 0 }) RememberLegacyUserId(messageId, legacyMessageId);
             exchange.Accept(messageId, foregroundActive);
         }
+    }
+
+    void RememberLegacyUserId(string nativeId, string legacyId)
+    {
+        if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
+        legacyUserIds[nativeId] = legacyId;
+    }
+
+    public SteerEcho ExpectSteerEcho(string messageId, JsonArray blocks)
+    {
+        lock (gate)
+        {
+            var echo = new SteerEcho(messageId, blocks);
+            if (steerEchoes.Count >= 64) steerEchoes.RemoveAt(0);
+            steerEchoes.Add(echo);
+            return echo;
+        }
+    }
+
+    public void ForgetSteerEcho(SteerEcho echo)
+    {
+        lock (gate) steerEchoes.Remove(echo);
+    }
+
+    bool ObserveSteerEcho(string nativeId, JsonNode? content)
+    {
+        if (!foregroundActive || legacyUserIds.ContainsKey(nativeId)) return false;
+        // Codex ACP emits the submitted blocks under a fresh ID when they land.
+        // This can race the injected response. All blocks of one echo share its ID.
+        var echo = steerEchoes.FirstOrDefault(e => e.NativeId == nativeId) ??
+            steerEchoes.FirstOrDefault(e => e.NativeId is null && JsonNode.DeepEquals(e.Blocks[0], content));
+        if (echo is null || !JsonNode.DeepEquals(echo.Blocks[echo.NextBlock], content)) return false;
+        echo.NativeId = nativeId;
+        if (++echo.NextBlock == echo.Blocks.Count)
+        {
+            RememberLegacyUserId(nativeId, echo.MessageId);
+            steerEchoes.Remove(echo);
+        }
+        return true;
     }
 
     public void EndPrompt(PromptExchange exchange)
@@ -125,6 +169,7 @@ internal sealed class UpstreamV2Session
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session is already replaying.");
             updates = new UpstreamV2Updates();
             replayComplete = false;
+            steerEchoes.Clear();
             chunked.Clear();
             return (replay = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
@@ -182,6 +227,8 @@ internal sealed class UpstreamV2Session
             {
                 case "user_message":
                 case "user_message_chunk":
+                    if (replay is null && id is not null && kind == "user_message_chunk" && ObserveSteerEcho(id, row["content"]))
+                        return output; // the conductor publishes the steer under its own ID
                     if (replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
                     {
                         if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id, foregroundActive);
@@ -271,6 +318,7 @@ internal sealed class UpstreamV2Session
                 case "state_update" when replay is null || replay.Task.IsCompleted:
                     var state = UpdateMetadata.Text(row["state"]);
                     foregroundActive = state is "running" or "requires_action";
+                    if (state == "idle") steerEchoes.Clear();
                     prompt?.ObserveForeground(state, row);
                     break;
             }

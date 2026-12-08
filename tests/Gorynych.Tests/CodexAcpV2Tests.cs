@@ -12,6 +12,17 @@ public sealed class CodexAcpV2Tests
     const string Name = "codex-acp";
     static JsonObject Row(string json) => JsonNode.Parse(json)!.AsObject();
 
+    static JsonObject Initialize(bool steering = false) => new()
+    {
+        ["protocolVersion"] = 2,
+        ["info"] = new JsonObject { ["name"] = Name, ["version"] = "2.13.0" },
+        ["capabilities"] = new JsonObject { ["session"] = new JsonObject() },
+        ["_meta"] = new JsonObject { [GorynychProtocol.MetaSteering] = new JsonObject { ["supported"] = steering } },
+    };
+
+    static Task Update(ScriptedAgent agent, string session, JsonObject update) =>
+        agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject { ["sessionId"] = session, ["update"] = update });
+
     [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
@@ -30,17 +41,9 @@ public sealed class CodexAcpV2Tests
             {
                 case "initialize":
                     Assert.AreEqual(2, (int?)req.Params?["protocolVersion"]);
-                    return new JsonObject
-                    {
-                        ["protocolVersion"] = 2,
-                        ["info"] = new JsonObject { ["name"] = "codex-acp", ["version"] = "2.13.0" },
-                        ["capabilities"] = new JsonObject { ["session"] = new JsonObject() },
-                        ["_meta"] = new JsonObject
-                        {
-                            [GorynychProtocol.MetaSteering] = new JsonObject { ["supported"] = steers },
-                            [GorynychProtocol.CapPeerTerminalAdapter] = true,
-                        },
-                    };
+                    var initialized = Initialize(steers);
+                    initialized["_meta"]![GorynychProtocol.CapPeerTerminalAdapter] = true;
+                    return initialized;
                 case "session/new":
                     return new JsonObject { ["sessionId"] = session };
                 case GorynychProtocol.MethodSteering:
@@ -109,6 +112,143 @@ public sealed class CodexAcpV2Tests
         }
         Assert.IsTrue(service.Feed(session).Journal.ReadAll().Any(update =>
             (string?)update["_meta"]?[SubagentRouting.MetaSession] == child));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostedV2JournalsASteerIntoANativeTurnOnce(bool echoBeforeResult)
+    {
+        const string session = "codex-root";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        static Task Echo(ScriptedAgent agent, string id, string text) => Update(agent, session, new JsonObject
+        {
+            ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+        });
+        static async Task SteerEcho(ScriptedAgent agent)
+        {
+            await Echo(agent, "codex-steer-uuid", "steer the goal turn");
+            await Echo(agent, "codex-steer-uuid", "second block");
+        }
+
+        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return Initialize(steering: true);
+                case "session/new":
+                    return new JsonObject { ["sessionId"] = session };
+                case GorynychProtocol.MethodSteering:
+                    if (echoBeforeResult && (string?)req.Params?["prompt"]?[0]?["text"] == "steer the goal turn")
+                        await SteerEcho(agent);
+                    return Row("""{"outcome":"injected"}""");
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+
+        await using var client = await TestClient.ConnectAsync(service, agent: Name);
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] }, ct);
+        var agent = native.Current!;
+        const string running = """{"sessionUpdate":"state_update","state":"running","background":[]}""";
+        await Update(agent, session, Row(running));
+        await Echo(agent, "codex-unrelated", "native input");
+        await LinkHarness.Until(() => client.Snapshot().Any(u => (string?)u["messageId"] == "codex-unrelated"),
+            "the native foreground is running before the steer");
+        var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, Row("""
+            {"sessionId":"codex-root","prompt":[{"type":"text","text":"steer the goal turn"},{"type":"text","text":"second block"}],
+             "_meta":{"steering":{"idleBehavior":"promptRequired"}}}
+            """), ct);
+        Assert.AreEqual("injected", (string?)result?["outcome"]);
+        if (!echoBeforeResult) await SteerEcho(agent);
+
+        var dropped = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, Row("""
+            {"sessionId":"codex-root","prompt":[{"type":"text","text":"dropped steer"}],
+             "_meta":{"steering":{"idleBehavior":"promptRequired"}}}
+            """), ct);
+        Assert.AreEqual("injected", (string?)dropped?["outcome"]);
+        await Update(agent, session, Row("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}"""));
+        await Update(agent, session, Row(running));
+        await Echo(agent, "codex-next-input", "dropped steer");
+        await LinkHarness.Until(() => client.Snapshot().Any(u => (string?)u["messageId"] == "codex-next-input"),
+            "an independent native message with the same text still appears");
+
+        var journal = service.Feed(session).Journal.ReadAll().Where(u => (string?)u["sessionUpdate"] == "user_message_chunk").ToArray();
+        CollectionAssert.AreEqual(new[] { "native input", "steer the goal turn", "second block", "dropped steer", "dropped steer" },
+            journal.Select(u => (string?)u["content"]?["text"]).ToArray());
+        var steered = journal.Where(u => (bool?)u["_meta"]?[GorynychProtocol.MetaSteered] == true).ToArray();
+        Assert.HasCount(3, steered);
+        Assert.AreEqual((string?)steered[0]["messageId"], (string?)steered[1]["messageId"]);
+        Assert.AreEqual("codex-next-input", (string?)journal[^1]["messageId"]);
+        Assert.IsFalse(journal.Any(u => (string?)u["messageId"] == "codex-steer-uuid"));
+        Assert.IsFalse(native.Methods.Contains(AcpMethods.Agent.SessionPrompt));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostedV2SendsCurrentStateAfterLoadAndResumeAnswers()
+    {
+        const string session = "codex-root";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return Initialize();
+                case "session/resume":
+                    await Update(agent, session, Row("""{"sessionUpdate":"subagent_update","sessionId":"child"}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"replay_complete"}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"}}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"subagent","sessionId":"child"}]}"""));
+                    return new JsonObject();
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+        service.Store.Update(session, Name, r => r.Cwd = Path.GetTempPath());
+
+        await CheckClient(AcpMethods.Agent.SessionLoad);
+        await CheckClient(AcpMethods.Agent.SessionResume);
+        Assert.AreEqual(1, native.Methods.Count(method => method == "session/resume"), "resume on the open route uses retained state");
+        Assert.IsFalse(service.Feed(session).Journal.ReadAll().Any(u =>
+            (string?)u["sessionUpdate"] == "subagent_update" && u["state"] is not null), "the snapshot remains transient");
+
+        async Task CheckClient(string open)
+        {
+            await using var client = await TestClient.ConnectAsync(service, agent: Name, subagents: true);
+            var activeChild = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var background = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var answered = false;
+            var observe = client.Rpc.NotificationHandler!;
+            client.Rpc.NotificationHandler = (method, args) =>
+            {
+                if (method == AcpMethods.Client.SessionUpdate && (string?)args?["update"]?["state"]?["state"] == "running")
+                    activeChild.TrySetResult(answered);
+                if (answered && method == GorynychProtocol.MethodSessionState && args?["background"] is JsonArray { Count: 1 })
+                    background.TrySetResult(true);
+                return observe(method, args);
+            };
+            var response = await client.Rpc.StartRequestWithResultObserverAsync(open,
+                new JsonObject { ["sessionId"] = session, ["cwd"] = Path.GetTempPath() }, _ => answered = true, ct);
+            await response;
+            Assert.IsTrue(await activeChild.Task.WaitAsync(ct), "the child state must arrive as live state");
+            Assert.IsTrue(await background.Task.WaitAsync(ct), "the background inventory must arrive as live state");
+        }
     }
 
     [TestMethod]

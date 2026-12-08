@@ -3165,7 +3165,9 @@ public sealed partial class Conductor : IAsyncDisposable
             // Opening it catches the journal up with the agent's own history first (OpenAsync); a
             // session the journal has never seen is imported so.
             var (rpc, opened) = await EnsureLiveAsync(record, ct);
-            if (client.TakesSubagents && host.Name is "codex" or "claude")
+            if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
+                afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
+            else if (client.TakesSubagents && host.Name is "codex" or "claude")
                 afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, record.SessionId));
             response = opened ?? feed.State();
         }
@@ -3227,11 +3229,27 @@ public sealed partial class Conductor : IAsyncDisposable
         // The bridge consumes resume responses when reconnecting its service pipe while
         // keeping Zed's stdio alive. Send a live snapshot even without a transition so
         // the client learns the new conductor epoch and its current state.
-        var activity = use.Feed.Activity.Snapshot();
-        activity["sessionId"] = request.SessionId;
-        client.Notify(GorynychProtocol.MethodSessionState, activity);
+        var feed = use.Feed;
+        if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
+            afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
+        else
+            SendAttachedActivity(client, feed);
         // An already open session gets the state the agent last reported, so every client sees its switches.
         return WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.SteersOn(rpc));
+    }
+
+    static async Task SendAttachedUpstreamStateAsync(AgentHost host, JsonRpcConnection rpc, ClientConnection client, SessionFeed feed)
+    {
+        if (client.Rpc.IsClosed || host.RouteOf(feed.SessionId)?.Rpc != rpc) return;
+        SendAttachedActivity(client, feed);
+        await feed.SendCurrentSubagentStatesAsync(client, rpc);
+    }
+
+    static void SendAttachedActivity(ClientConnection client, SessionFeed feed)
+    {
+        var activity = feed.Activity.Snapshot();
+        activity["sessionId"] = feed.SessionId;
+        client.Notify(GorynychProtocol.MethodSessionState, activity);
     }
 
     // ACP v1 treats state sent before the load/resume answer as historical. Ask the

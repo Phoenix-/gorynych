@@ -135,8 +135,14 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             finally { PromptWritten(sessionId, request.Sequence); }
         }
         if (!IsV2) return await upstream.SendRequestAsync(request.Method, request.Params, ct);
-        if (request.Method == GorynychProtocol.MethodSteering && !v2Steering)
-            throw AcpSteering.Refused("notSupported", "The upstream ACP v2 connection has no insert-only steering operation.");
+        if (request.Method == GorynychProtocol.MethodSteering)
+        {
+            if (!v2Steering)
+                throw AcpSteering.Refused("notSupported", "The upstream ACP v2 connection has no insert-only steering operation.");
+            if (sessionId is not null && parameters?["prompt"] is JsonArray { Count: > 0 } blocks &&
+                UpdateMetadata.Text(parameters["_meta"]?[GorynychProtocol.MetaMessageId]) is { Length: > 0 } messageId)
+                return await SteerAsync(Session(sessionId), request, blocks, messageId, ct);
+        }
 
         switch (request.Method)
         {
@@ -223,6 +229,24 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             if (subagents.RootOf(child) == id)
                 sessions.TryRemove(child, out _);
         subagents.Forget(id);
+    }
+
+    async Task<JsonNode?> SteerAsync(UpstreamV2Session session, JsonRpcRequest request, JsonArray blocks, string messageId, CancellationToken ct)
+    {
+        var echo = session.ExpectSteerEcho(messageId, blocks);
+        try
+        {
+            var response = await upstream.StartRequestWithResultObserverAsync(request.Method, request.Params, result =>
+            {
+                if (UpdateMetadata.Text(result?["outcome"]) != AcpSteering.Injected) session.ForgetSteerEcho(echo);
+            }, ct);
+            return await response;
+        }
+        catch
+        {
+            session.ForgetSteerEcho(echo);
+            throw;
+        }
     }
 
     async Task<JsonNode?> SendPromptAsync(string sessionId, JsonRpcRequest request, CancellationToken ct,
