@@ -1302,10 +1302,11 @@ public sealed partial class ClaudeHeadlessTests
         var interrupt = Controls(sessionId).Last(c => (string?)c["subtype"] == "interrupt");
         Assert.IsTrue((bool?)interrupt["cancel_queued"] == true);
 
-        // Dropped from the live-note path, the request is asked in a turn: the fake answers it in its text.
+        // The dropped live note waits through the hold, then is asked in a turn.
+        Assert.IsFalse(opinion.IsCompleted);
+        Assert.AreEqual(StopReason.EndTurn, (await PromptAsync(client, sessionId, "after")).StopReason);
         var answer = (string?)(await opinion)?["text"];
         StringAssert.Contains(answer, "Tabs?");
-        Assert.AreEqual(StopReason.EndTurn, (await PromptAsync(client, sessionId, "after")).StopReason);
     }
 
     [TestMethod]

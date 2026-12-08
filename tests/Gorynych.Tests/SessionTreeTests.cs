@@ -71,6 +71,36 @@ public sealed class SessionTreeTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HeldSpawnWaitsForUserPrompt()
+    {
+        var parentAgent = new LifecycleAgent("claude", canDelete: false);
+        var childAgent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(null, parentAgent.Adapter, childAgent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate work");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        conductor.BeforeSpawnForwardForTests = async () => { entered.TrySetResult(); await release.Task; };
+        var spawned = await SpawnAsync(client, parentAgent.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "spawn work", ["report"] = false });
+        var child = (string)spawned!["sessionId"]!;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            await Until(() => conductor.Store.Get(child)?.Hold is not null, "spawn held");
+            release.TrySetResult();
+            await Until(() => conductor.Feed(child).TurnGate.CurrentCount == 1, "held spawn releases turn gate");
+            Assert.AreEqual(0, Prompts(childAgent, child).Length);
+            await PromptAsync(client, child, "resume");
+            await Until(() => Prompts(childAgent, child).Any(p => p.Contains("spawn work")), "spawn resumed");
+            var prompts = Prompts(childAgent, child);
+            Assert.AreEqual("resume", prompts[0]);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     public void SpawnAssignmentWriteFailureDoesNotPublishCandidate()
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");

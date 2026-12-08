@@ -25,6 +25,8 @@ public sealed partial class Conductor
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> mailboxDispatchGates = new(StringComparer.Ordinal);
     readonly Dictionary<string, Task> mailboxSteerWorkers = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> mailboxSteerSignals = new(StringComparer.Ordinal);
+    readonly Dictionary<string, long> releasedMailboxThrough = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> heldTurnWaiters = new(StringComparer.Ordinal);
     SemaphoreSlim MailboxDispatchGate(string recipient) => mailboxDispatchGates.GetOrAdd(recipient, _ => new SemaphoreSlim(1, 1));
     internal bool MailboxRunningForTests(string recipient) { lock (mailboxGate) return mailboxWorkers.ContainsKey(recipient); }
 
@@ -316,12 +318,13 @@ public sealed partial class Conductor
         }
     }
 
-    void QueueMailboxSteer(string recipient)
+    void QueueMailboxSteer(string recipient, long? releasedThrough = null)
     {
         if (recipient.StartsWith("outside:", StringComparison.Ordinal)) return;
         lock (mailboxGate)
         {
-            if (cleanupStop.IsCancellationRequested) return;
+            if (cleanupStop.IsCancellationRequested || store.Get(recipient)?.Hold is not null) return;
+            if (releasedThrough is { } through) releasedMailboxThrough[recipient] = through;
             var signal = mailboxSteerSignals.GetValueOrDefault(recipient) + 1;
             mailboxSteerSignals[recipient] = signal;
             if (mailboxSteerWorkers.ContainsKey(recipient)) return;
@@ -339,9 +342,15 @@ public sealed partial class Conductor
             await gate.WaitAsync(cleanupStop.Token);
             try
             {
-                if (Draining || Feed(recipient).TurnGate.CurrentCount != 0) return;
+                if (Draining || store.Get(recipient)?.Hold is not null || Feed(recipient).TurnGate.CurrentCount != 0) return;
                 var pending = mailbox.SteerCandidates(recipient);
-                var selected = pending.FirstOrDefault(e => (string?)e["delivery"] == "steer" && (bool?)e["started"] != true);
+                long? releasedThrough;
+                lock (mailboxGate) releasedThrough = releasedMailboxThrough.Remove(recipient, out var through) ? through : null;
+                var first = pending.FirstOrDefault(e => (bool?)e["started"] != true);
+                var releasedSender = first is not null && (long)first["sequence"]! <= releasedThrough ? (string?)first["sender"] : null;
+                var selected = releasedSender is not null
+                    ? pending.LastOrDefault(e => (string?)e["sender"] == releasedSender && (long)e["sequence"]! <= releasedThrough && (bool?)e["started"] != true)
+                    : pending.FirstOrDefault(e => (string?)e["delivery"] == "steer" && (bool?)e["started"] != true);
                 if (selected is null) return;
                 var sender = (string)selected["sender"]!;
                 var sequence = (long)selected["sequence"]!;
@@ -469,7 +478,7 @@ public sealed partial class Conductor
             lock (mailboxGate)
             {
                 mailboxSteerWorkers.Remove(recipient);
-                if (!cleanupStop.IsCancellationRequested && (completed || mailboxSteerSignals.GetValueOrDefault(recipient) != signal))
+                if (!cleanupStop.IsCancellationRequested && store.Get(recipient)?.Hold is null && (completed || mailboxSteerSignals.GetValueOrDefault(recipient) != signal))
                     QueueMailboxSteer(recipient);
                 else mailboxSteerSignals.Remove(recipient);
             }

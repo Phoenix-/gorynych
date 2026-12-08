@@ -114,7 +114,7 @@ public sealed partial class Conductor
         if (!ReminderGroupExists(policy) || !ReminderGroupMember(target, policy) || !ReminderGroupMember(source, policy))
         { mailbox.ReminderReason(id, "Participants are no longer in the configured group"); return; }
         if (!feeds.TryGetValue(target, out var feed) || store.Get(target) is not { Deleted: false, Archived: false } record ||
-            IsStopping(record.Agent) || feed.Retired || feed.ReadOnly is not null || feed.OpenedReadOnly)
+            record.Hold is not null || IsStopping(record.Agent) || feed.Retired || feed.ReadOnly is not null || feed.OpenedReadOnly)
         { mailbox.ReminderReason(id, "Recipient is archived, unavailable, stopped or read-only"); return; }
         var route = HostOf(record).RouteOf(target);
         if (route is null || !route.Current || route.Rpc.IsClosed || !feed.HasConfirmedIdle(route.Rpc))
@@ -165,7 +165,7 @@ public sealed partial class Conductor
                 feed.Asking != 0 || feed.PendingRequests != 0 || feed.AgentTurnRunning || feed.HasSteeringInFlight || feed.Users != 1 ||
                 (string?)activity["state"] != "idle" || activity["background"] is not JsonArray b || b.Count != 0 ||
                 (activity["backgroundKnown"] is JsonArray k && k.Count != 0) || !feed.HasFreshReminderBackground(route.Rpc) ||
-                store.Get(target) is not { Deleted: false, Archived: false } final || IsStopping(final.Agent) ||
+                store.Get(target) is not { Deleted: false, Archived: false, Hold: null } final || IsStopping(final.Agent) ||
                 store.Get(source) is not { Deleted: false } || HostOf(final).RouteOf(target) != route || !feed.HasConfirmedIdle(route.Rpc) || !ReminderGroupExists(policy) ||
                 !ReminderGroupMember(target, policy) || !ReminderGroupMember(source, policy) || !ReminderModeKnown(feed.State()) ||
                 (InFullAccess(target) && !sourceMode) || !ReminderAuthorityAllows(target, source)) return;

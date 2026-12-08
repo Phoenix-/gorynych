@@ -144,6 +144,13 @@ public sealed class ReplyReminderDeliveryTests
         await service.SweepReplyRemindersAsync().WaitAsync(Wait);
         Assert.AreEqual(0, b.Prompts.Count(p => p.Text.Contains("original_message_id q", StringComparison.Ordinal)), "background work cannot wake");
         await ObserveEmptyBackground(b.Live!, b.Id, feed, service);
+        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = b.Id });
+        await LinkHarness.Until(() => service.Store.Get(b.Id)?.Hold is not null, "reminder recipient held").WaitAsync(Wait);
+        await service.SweepReplyRemindersAsync().WaitAsync(Wait);
+        Assert.AreEqual(0, b.Prompts.Count(p => p.Text.Contains("original_message_id q", StringComparison.Ordinal)), "held recipient cannot be reminded");
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = b.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        await LinkHarness.Until(() => !feed.TurnRunning && feed.Users == 0, "resuming turn ended").WaitAsync(Wait);
         service.Store.Update(b.Id, "b", r => r.Archived = true);
         await service.SweepReplyRemindersAsync().WaitAsync(Wait);
         Assert.AreEqual(0, b.Prompts.Count(p => p.Text.Contains("original_message_id q", StringComparison.Ordinal)), "archived cannot wake");

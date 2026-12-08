@@ -134,9 +134,12 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 
 ## Stop and hold
 
-**Status:** specified 2026-12-08; stage 1 is partially built. The durable user hold gates the
-ordinary mailbox pump; steering, reminders, sender feedback and ACP v2 cancellation handling
-remain to be implemented. Stages are listed at the end.
+**Status:** specified 2026-12-08; stage 1 is partially built. The durable user hold gates
+mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
+mail is steered as a same-sender batch where supported, otherwise delivered after the turn.
+Legacy synchronous opinion requests wait for the user to resume the session.
+Sender feedback and ACP v2 cancellation handling remain to be implemented. Stages are listed
+at the end.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
