@@ -11,13 +11,14 @@ using Gorynych.Acp.JsonRpc;
 //     status | list | shutdown
 //     new --agent <claude|kimi> --cwd <dir> [--wait-title <s>] <prompt…>
 //     prompt <sessionId> [--idempotency-key <key>] [--insert-only] <prompt…>
+//     config <sessionId> [<configId> id|boolean <value>]
 //     load <sessionId> [--follow]          replay the history, then optionally keep watching
 //     opinion --to <sessionId> [--sender <name>] <question…>
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 var options = Options.Parse(args);
 if (options.Command is null)
 {
-    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|load|close|delete|opinion|shutdown …");
+    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|config|load|close|delete|opinion|shutdown …");
     return 2;
 }
 
@@ -111,6 +112,30 @@ switch (options.Command)
         var stop = await PromptAsync(client, id, options.TextAfter(1), printer, v2, options);
         await WaitForTitleAsync(printer, options.WaitTitleSeconds);
         Info($"stop: {stop}; title: {printer.Title ?? "(unchanged)"}");
+        return 0;
+    }
+    case "config":
+    {
+        if (!v2) throw new JsonRpcException(JsonRpcException.MethodNotFound, "The config command needs a negotiated ACP v2 connection.");
+        var session = options.Positional(0);
+        var state = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = session });
+        if (options.HasPositional(1))
+        {
+            var id = options.Positional(1);
+            var type = options.Positional(2);
+            var text = options.Positional(3);
+            var value = type switch
+            {
+                "id" => JsonValue.Create(text),
+                "boolean" when bool.TryParse(text, out var enabled) => JsonValue.Create(enabled),
+                _ => throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected 'id <value>' or 'boolean true|false'."),
+            };
+            state = await client.Rpc.SendRequestAsync(Gorynych.Acp.V2.AcpMethods.Agent.SessionSetConfigOption, new JsonObject
+            {
+                ["sessionId"] = session, ["configId"] = id, ["type"] = type, ["value"] = value,
+            });
+        }
+        Console.WriteLine(state?["configOptions"]?.ToJsonString(new() { WriteIndented = true }) ?? "[]");
         return 0;
     }
     case "load":
@@ -221,6 +246,8 @@ sealed class Options
 
     public string Text => string.Join(' ', positional);
     public string TextAfter(int index) => string.Join(' ', positional.Skip(index));
+    public bool HasPositional(int index) => index < positional.Count;
+
     public string Positional(int index) => index < positional.Count ? positional[index] : throw new ArgumentException("missing argument");
 
     public static Options Parse(string[] args)
@@ -335,7 +362,12 @@ sealed class FeedPrinter
                     var state = (string?)u["state"];
                     if (state == "idle" && (string?)u["stopReason"] is { } stop && (string?)p["sessionId"] == trackedSession)
                         terminal?.TrySetResult(stop);
-                    Line($"  [state] {state}{((string?)u["stopReason"] is { } reason ? $" ({reason})" : "")}");
+                    var background = u["background"] is JsonArray complete ? $"; background: {complete.Count}" :
+                        u["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray known ? $"; background known: {known.Count}" : "";
+                    Line($"  [state] {state}{((string?)u["stopReason"] is { } reason ? $" ({reason})" : "")}{background}");
+                    break;
+                case "subagent_update":
+                    Line($"  [subagent] {(string?)u["sessionId"]} {(string?)u["title"]} {(string?)u["state"]?["state"]}");
                     break;
                 case "agent_message_chunk":
                     Stream("message", "", (string?)u["content"]?["text"] ?? "");

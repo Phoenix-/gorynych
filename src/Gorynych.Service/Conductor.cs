@@ -206,6 +206,8 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
         machinePeers?.LocalChanged();
+        if (options.AcpV2 && feeds.TryGetValue(sessionId, out var feed))
+            Track(feed.PublishV2BackgroundAsync());
         foreach (var client in clients.Keys)
         {
             if (client.Init is null || client.IsV2 || (client.AgentScope is { } scope && !SameFamily(scope, record.Agent))) continue;
@@ -1693,6 +1695,8 @@ public sealed partial class Conductor : IAsyncDisposable
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     KeptHostSeen = store.Get(id)?.HostSeen,
+                    ManagedV2Children = options.AcpV2 ? () => ManagedV2Children(id) : null,
+                    MirrorV2ManagedUpdate = options.AcpV2 ? model => MirrorV2ManagedUpdateAsync(id, model) : null,
                 };
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
@@ -2199,7 +2203,8 @@ public sealed partial class Conductor : IAsyncDisposable
             string? fallbackFormId = null;
             while (true)
             {
-                var client = await feed.WaitForClientAsync(c => c.Accepts(request.Method) && (root is null || c.Subagents.RootOf(sessionId) == root), ct);
+                var (client, attached) = await WaitForAgentClientAsync(feed, sessionId,
+                    c => c.Accepts(request.Method) && (root is null || c.Subagents.RootOf(sessionId) == root), ct);
                 try
                 {
                     var outgoing = filteredPermission is null ? request : request with { Params = filteredPermission };
@@ -2212,7 +2217,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
                         return await FormFallback.AskAsync(client, outgoing, fallbackFormId ??= SessionFeed.NewMessageId(), ct);
                     var parameters = outgoing.Params?.DeepClone();
-                    if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
+                    if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
                     var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct);
                     if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
@@ -2221,7 +2226,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
                 {
-                    feed.Detach(client);
+                    attached.Detach(client);
                 }
             }
         }
@@ -2294,7 +2299,8 @@ public sealed partial class Conductor : IAsyncDisposable
             found[r.SessionId] = Describe(r, null);
         }
         var ordered = found.Values
-            .Where(s => !v2 || Path.IsPathFullyQualified(s.Cwd) && RootOfSubagent(s.SessionId) is null && (request.Cwd is null || string.Equals(FolderPath.Normalize(s.Cwd), FolderPath.Normalize(request.Cwd),
+            .Where(s => !v2 || Path.IsPathFullyQualified(s.Cwd) && RootOfSubagent(s.SessionId) is null &&
+                ManagedV2Parent(s.SessionId) is null && (request.Cwd is null || string.Equals(FolderPath.Normalize(s.Cwd), FolderPath.Normalize(request.Cwd),
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
             .OrderByDescending(s => ParseTime(s.UpdatedAt) ?? DateTimeOffset.MinValue).ToList();
         var offset = DecodeCursor(request.Cursor);
@@ -3278,8 +3284,11 @@ public sealed partial class Conductor : IAsyncDisposable
             SendAttachedActivity(client, feed);
         // An already open session gets the state the agent last reported, so every client sees its switches.
         var stateResult = WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.SteersOn(rpc));
-        if (client.IsV2 && use.Feed.AvailableCommands() is { } commands)
-            stateResult.AsObject()["availableCommands"] = commands;
+        if (client.IsV2)
+        {
+            foreach (var (key, value) in use.Feed.State()) stateResult.AsObject()[key] = value?.DeepClone();
+            if (use.Feed.AvailableCommands() is { } commands) stateResult.AsObject()["availableCommands"] = commands;
+        }
         return stateResult;
     }
 
@@ -4155,13 +4164,13 @@ public sealed partial class Conductor : IAsyncDisposable
 
     static JsonNode? Cancelled() => AcpJson.ToNode(new PromptResponse { StopReason = StopReason.Cancelled });
 
-    internal async Task<JsonNode?> ForwardAsync(JsonRpcRequest request, string sessionId, CancellationToken ct)
+    internal async Task<JsonNode?> ForwardAsync(JsonRpcRequest request, string sessionId, CancellationToken ct, bool configV2 = false)
     {
         // Once a setting has been handed to the native agent, client cancellation must not
         // cancel the native RPC or release its authority gate before the result is observed.
         if (request.Method is AcpMethods.Agent.SessionSetConfigOption or AcpMethods.Agent.SessionSetMode or "session/set_model")
         {
-            var operation = ForwardCoreAsync(request, sessionId, ct);
+            var operation = ForwardCoreAsync(request, sessionId, ct, configV2);
             try { return await operation.WaitAsync(ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -4172,7 +4181,7 @@ public sealed partial class Conductor : IAsyncDisposable
         return await ForwardCoreAsync(request, sessionId, ct);
     }
 
-    async Task<JsonNode?> ForwardCoreAsync(JsonRpcRequest request, string sessionId, CancellationToken ct)
+    async Task<JsonNode?> ForwardCoreAsync(JsonRpcRequest request, string sessionId, CancellationToken ct, bool configV2 = false)
     {
         var modeChange = request.Method is AcpMethods.Agent.SessionSetConfigOption or AcpMethods.Agent.SessionSetMode;
         var settingsChange = modeChange || request.Method == "session/set_model";
@@ -4199,6 +4208,11 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             if (pilot.Fenced) ConfirmCompletionMembershipMutation(pilot.Saved, pilot.Verdict);
+            if (configV2)
+            {
+                var setting = V2ClientProjection.ConfigChange(request.Params!.AsObject(), use.Feed.State(), out var method);
+                request = request with { Method = method, Params = setting };
+            }
             JsonNode? response;
             if (settingsChange)
             {
@@ -4225,8 +4239,8 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 case AcpMethods.Agent.SessionSetConfigOption:
                     use.Feed.CaptureState(response); // the full list with the new values
-                    if (response?["configOptions"] is JsonArray options)
-                        await use.Feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = options.DeepClone() },
+                    if (response?["configOptions"] is JsonArray configOptions)
+                        await use.Feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = configOptions.DeepClone() },
                             except: null, () => { }, journal: false);
                     break;
                 case AcpMethods.Agent.SessionSetMode:
@@ -4237,9 +4251,11 @@ public sealed partial class Conductor : IAsyncDisposable
                     break;
                 case "session/set_model": // unstable in ACP; agents that have it answer the same way
                     use.Feed.SetCurrent("models", "currentModelId", request.Params?["modelId"]);
+                    if (options.AcpV2) await use.Feed.PublishV2ConfigurationAsync();
                     break;
             }
-            pilotApplied = true; return response;
+            pilotApplied = true;
+            return configV2 ? V2ClientProjection.SessionResult(use.Feed.State()) : response;
         }
         finally { if (settingsChange) use.Feed.ReminderModeGate.Release(); }
         }
@@ -4326,6 +4342,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task CloseV2Async(ClientConnection client, string sessionId, CancellationToken ct)
     {
         var feed = Feed(sessionId);
+        RefuseV2CloseWithManagedWork(sessionId);
         if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
             throw BackgroundCloseUnavailable();
         feed.CancelV2Prompts();
@@ -4345,6 +4362,7 @@ public sealed partial class Conductor : IAsyncDisposable
         await feed.LifeGate.WaitAsync(ct);
         try
         {
+            RefuseV2CloseWithManagedWork(sessionId);
             var host = store.Get(sessionId) is { Deleted: false } record ? HostOf(record) : null;
             var route = host?.RouteOf(sessionId);
             var canClose = feed.UsersOutsideBackground == 0 && !feed.Clients().Any(watcher => watcher != client) &&
@@ -5146,7 +5164,7 @@ public sealed partial class Conductor : IAsyncDisposable
         };
         while (true)
         {
-            var client = await feed.WaitForClientAsync(_ => true, ct);
+            var (client, attached) = await WaitForAgentClientAsync(feed, caller.SessionId, _ => true, ct);
             try
             {
                 // A withdrawn request (ct) sends the client $/cancel_request for this request.
@@ -5155,7 +5173,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
             {
-                feed.Detach(client); // gone before answering: ask the next one
+                attached.Detach(client); // gone before answering: ask the next one
             }
         }
     }
@@ -5339,6 +5357,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await AbandonNewSessionAsync(host, rpc, id, cwd);
             throw;
         }
+        if (options.AcpV2) await MirrorV2ManagedUpdateAsync(id, null);
         feed.Activity.Begin();
         var wasApproved = approved();
         Track(Task.Run(() => SpawnedTurnAsync(feed, record, parent, prompt, wasApproved)));

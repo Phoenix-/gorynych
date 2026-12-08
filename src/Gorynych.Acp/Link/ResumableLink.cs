@@ -77,6 +77,9 @@ public sealed class ResumableLink
     bool resumable;
     bool restarting;
     JsonObject? initialize;
+    // The child replay markers from an internal root resume are private too.
+    readonly Dictionary<string, string> v2ReplayChildren = new(StringComparer.Ordinal);
+    readonly Dictionary<string, JsonArray> v2ObservedBackground = new(StringComparer.Ordinal);
     bool acceptedV2;
     readonly Dictionary<long, Upstream> upstream = [];
     readonly List<Upstream> again = [];
@@ -508,6 +511,7 @@ public sealed class ResumableLink
         live.Remove(sessionId);
         cursors.Remove(sessionId);
         shown.Remove(sessionId);
+        v2ObservedBackground.Remove(sessionId);
     }
 
     /// <summary>A session the client has open: kept with the params to resume it with, and its position. Under <see cref="state"/>.</summary>
@@ -577,21 +581,33 @@ public sealed class ResumableLink
         if (method == AcpMethods.Client.SessionUpdate && message["params"] is JsonObject p && Text(p["sessionId"]) is { } sessionId && p["update"] is JsonObject update)
         {
             bool v2, internalReplay;
+            JsonArray? background = null;
+            var kind = Text(update["sessionUpdate"]);
             lock (state)
             {
                 v2 = acceptedV2;
-                internalReplay = v2 && resuming.Contains(sessionId);
+                var replayRoot = resuming.Contains(sessionId) ? sessionId : v2ReplayChildren.GetValueOrDefault(sessionId);
+                internalReplay = v2 && replayRoot is not null;
+                if (internalReplay && kind == "subagent_update" && Text(update["sessionId"]) is { } child)
+                    v2ReplayChildren[child] = replayRoot!;
+                if (v2 && kind == "state_update")
+                {
+                    if ((update["background"] ?? update["_meta"]?[GorynychProtocol.MetaBackgroundKnown]) is JsonArray current)
+                        v2ObservedBackground[sessionId] = current;
+                    // An unreported snapshot does not confirm that the previous work stopped.
+                    background = v2ObservedBackground.GetValueOrDefault(sessionId);
+                }
             }
             if (v2)
             {
-                var kind = Text(update["sessionUpdate"]);
                 if (!internalReplay || kind != "replay_complete") await ToClientAsync(message);
                 if (kind == "state_update" && Text(update["state"]) == "idle")
                 {
                     lock (state)
-                        foreach (var question in downstream.Values.Where(q => q.SessionId == sessionId && q.Answer is not null).ToList())
+                        foreach (var question in downstream.Values.Where(q => q.SessionId == sessionId && q.Answer is not null &&
+                            !BelongsToV2Background(q, background)).ToList())
                             downstream.Remove(question.ClientFacingId);
-                    await WithdrawStaleQuestionsAsync(sessionId);
+                    await WithdrawStaleQuestionsAsync(sessionId, q => !BelongsToV2Background(q, background));
                 }
                 return;
             }
@@ -884,7 +900,12 @@ public sealed class ResumableLink
         }
         finally
         {
-            lock (state) resuming.Remove(sessionId);
+            lock (state)
+            {
+                resuming.Remove(sessionId);
+                foreach (var child in v2ReplayChildren.Where(pair => pair.Value == sessionId).Select(pair => pair.Key).ToArray())
+                    v2ReplayChildren.Remove(child);
+            }
         }
     }
 
@@ -1093,16 +1114,31 @@ public sealed class ResumableLink
         ? Error(error["code"] is JsonValue c && c.TryGetValue<int>(out var code) ? code : JsonRpcException.InternalError, Text(error["message"]) ?? "the prompt failed")
         : Result(Text(meta[GorynychProtocol.MetaStopReason]) is { } reason ? new StopReason(reason) : StopReason.EndTurn);
 
+    static bool BelongsToV2Background(Downstream question, JsonArray? work)
+    {
+        if (work is null or { Count: 0 }) return false;
+        var subject = question.Parameters?["subject"] as JsonObject;
+        var tool = subject?["toolCall"] as JsonObject;
+        var toolId = Text(tool?["toolCallId"] ?? subject?["toolCallId"] ?? question.Parameters?["toolCallId"]);
+        var terminalId = Text(subject?["terminalId"]);
+        if (toolId is null && terminalId is null) return false;
+        return work.Any(item => toolId is not null && Text(item?["toolCallId"]) == toolId ||
+            terminalId is not null && Text(item?["terminalId"]) == terminalId ||
+            item?["terminalId"] is JsonValue terminal && tool?["content"] is JsonArray content &&
+                content.Any(block => JsonNode.DeepEquals(block?["terminalId"], terminal)));
+    }
+
     /// <summary>
     /// The session has no turn left that an earlier connection's question belongs to: those the client
     /// still shows are withdrawn (<c>$/cancel_request</c>), and answers kept for them dropped.
     /// </summary>
-    async Task WithdrawStaleQuestionsAsync(string sessionId)
+    async Task WithdrawStaleQuestionsAsync(string sessionId, Func<Downstream, bool>? eligible = null)
     {
         List<Downstream> stale;
         lock (state)
         {
-            stale = downstream.Values.Where(q => q.SessionId == sessionId && q.Connection.IsLost).ToList();
+            stale = downstream.Values.Where(q => q.SessionId == sessionId && q.Connection.IsLost &&
+                (eligible is null || eligible(q))).ToList();
             foreach (var q in stale) downstream.Remove(q.ClientFacingId);
         }
         foreach (var q in stale.Where(q => q.Answer is null))

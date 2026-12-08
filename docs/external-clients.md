@@ -27,6 +27,43 @@ client's job object allows it, outside that job.
 The bridge passes through the protocol version negotiated by the client and service.
 The v2 preview does not use the v1 resumable-link extensions.
 
+## ACP v2 in Zed
+
+Start the service with `--acp-v2`. The existing `acp --agent …` bridge passes the
+negotiation through. `--upstream-acp-v2` controls the separate adapter connection.
+
+On the Phoenix Zed fork's `gorynych` branch, set the flag in the user `settings.json`.
+
+```json
+{ "feature_flags": { "acp-beta": "on" } }
+```
+
+Use a debug build with `ZED_DISABLE_STAFF` unset, or a release build where staff
+overrides are enabled. A non-staff release needs the server-delivered `acp-beta`
+flag. Start a fresh ACP connection after setting the flag. In Zed's command
+palette, open `dev: open acp logs` and verify that the `initialize` response
+reports `protocolVersion: 2` with `info` and `capabilities`.
+
+- Switch an advertised mode, model or effort. Look for `session/set_config_option`
+  and the full `configOptions` in its response. Reopen the session and check the
+  adapter's current selection.
+- Trigger a shell approval in an ask mode. Look for `requires_action`, a permission
+  subject with its command and working directory when both are reported, then
+  `running` after approving and `idle` after completion.
+- Run a harness task that reports complete background snapshots. Check that the
+  `state_update` list remains visible after foreground completion and clears
+  with `background: []` when the harness confirms it. Partial observations use
+  `_meta["gorynych/backgroundKnown"]`.
+- Use `spawn_session` to start a short worker. Check its entry in the parent
+  thread and the separate child transcript. Reopen the parent with history
+  and check that the child association precedes child updates and that each
+  session gets its own `replay_complete`.
+
+For a terminal check of the selectors, run
+`gorynych-test --acp-v2 config <sessionId>` to read them, or
+`gorynych-test --acp-v2 config <sessionId> <configId> id <value>` to select one.
+For a boolean option, use `boolean true` or `boolean false`.
+
 ## What a plain client gets
 
 Checked by `BridgeTests` (a client that sends no `_meta` and declares no forms, fs or

@@ -8,7 +8,7 @@ using Gorynych.Service;
 namespace Gorynych.Tests;
 
 [TestClass]
-public sealed class ClientV2FaceTests
+public sealed partial class ClientV2FaceTests
 {
     const string Session = "v2-face-session";
 
@@ -1034,23 +1034,27 @@ public sealed class ClientV2FaceTests
         var rpc = new JsonRpcConnection(from, to, "v2 wire");
         var rows = new ConcurrentQueue<JsonObject>();
         var notifications = new ConcurrentQueue<string>();
+        var routedRows = new ConcurrentQueue<(string SessionId, JsonObject Update)>();
         if (answer is not null) rpc.RequestHandler = (req, _) => Task.FromResult<JsonNode?>(answer(req));
         rpc.NotificationHandler = (method, parameters) =>
         {
             notifications.Enqueue(method);
             if (method == AcpMethods.Client.SessionUpdate && parameters?["update"] is JsonObject row)
+            {
                 rows.Enqueue(row);
+                routedRows.Enqueue(((string)parameters["sessionId"]!, row));
+            }
             return Task.CompletedTask;
         };
         rpc.Start();
         var info = new JsonObject { ["name"] = "v2 tests", ["version"] = "1" };
         var init = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize,
             new JsonObject { ["protocolVersion"] = protocol, ["info"] = info, ["clientInfo"] = info.DeepClone() }, ct);
-        return new V2Wire(rpc, serving, init, rows, notifications);
+        return new V2Wire(rpc, serving, init, rows, notifications, routedRows);
     }
 
     sealed record V2Wire(JsonRpcConnection Rpc, Task Serving, JsonNode? Init, ConcurrentQueue<JsonObject> Rows,
-        ConcurrentQueue<string> Notifications) : IAsyncDisposable
+        ConcurrentQueue<string> Notifications, ConcurrentQueue<(string SessionId, JsonObject Update)> RoutedRows) : IAsyncDisposable
     {
         public async ValueTask DisposeAsync()
         {
