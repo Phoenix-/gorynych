@@ -288,7 +288,9 @@ field names the message that each `agent_message_chunk`, `agent_thought_chunk` a
 - The adapter SHOULD give every such chunk a `messageId`: the same on all chunks of one
   message, never the same for two messages of the session, and taken from the harness where it
   has one (its native state is the source of truth), generated otherwise. Claude's are in
-  [adapters.md](adapters.md#claude-code).
+  [adapters.md](adapters.md#claude-code). An adapter whose harness generates different IDs on each
+  replay SHOULD omit those IDs from replayed chunks, so whole-history alignment can use text
+  (Oh My Pi); live IDs may still be relayed.
 - A thought and an answer are two messages. An adapter whose harness gives both one ID derives a
   distinct, stable one for the thought (DSH: `<id>:thought`). (DSH)
 - The service passes an adapter's IDs on unchanged. Fallback: a chunk without one gets one from

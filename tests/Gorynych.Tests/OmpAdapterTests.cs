@@ -3,6 +3,7 @@ using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Adapters.Omp;
+using Gorynych.Service;
 
 namespace Gorynych.Tests;
 
@@ -149,6 +150,60 @@ public sealed class OmpAdapterTests
         Assert.IsNull(OmpAdapter.VersionWarning("19.3.0"));
         StringAssert.Contains(OmpAdapter.VersionWarning("19.4.1")!, "19.4.1");
         StringAssert.Contains(OmpAdapter.VersionWarning(null)!, "unknown");
+    }
+
+    [TestMethod]
+    public async Task LoadReplay_DropsUnstableIdsOnlyForTheLoadingSession_AndAlignsHistory()
+    {
+        await using var h = new Harness(); await h.StartAsync();
+        var received = new List<JsonObject>();
+        var count = new SemaphoreSlim(0);
+        h.Rpc.NotificationHandler = (method, p) =>
+        {
+            if (method == AcpMethods.Client.SessionUpdate && p?["update"] is JsonObject update)
+            {
+                lock (received) received.Add((JsonObject)update.DeepClone());
+                count.Release();
+            }
+            return Task.CompletedTask;
+        };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Agents[0].HoldOpen = release;
+        var load = h.Call(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = "loading", ["cwd"] = h.Data, ["mcpServers"] = new JsonArray() });
+        async Task Emit(string sid, string kind, string text, string id)
+        {
+            await h.Agents[0].Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+            {
+                ["sessionId"] = sid, ["update"] = new JsonObject { ["sessionUpdate"] = kind,
+                    ["messageId"] = id, ["content"] = new JsonObject { ["type"] = "text", ["text"] = text } }
+            });
+            Assert.IsTrue(await count.WaitAsync(Bound));
+        }
+        try
+        {
+            await h.Agents[0].OpenEntered.Task.WaitAsync(Bound);
+            await Emit("loading", "user_message_chunk", "ALPHA-ONE", Guid.NewGuid().ToString());
+            await Emit("loading", "agent_thought_chunk", "thinking", Guid.NewGuid().ToString());
+            await Emit("loading", "agent_message_chunk", "READY", Guid.NewGuid().ToString());
+            await Emit("loading", "user_message_chunk", "BRAVO-TWO", Guid.NewGuid().ToString());
+            await Emit("loading", "agent_message_chunk", "OK2", Guid.NewGuid().ToString());
+            await Emit("another", "agent_message_chunk", "live other", "other-live-id");
+        }
+        finally { release.TrySetResult(); }
+        await load;
+        await Emit("loading", "agent_message_chunk", "live after", "live-id");
+        Assert.IsTrue(received.Take(5).All(u => !u.ContainsKey("messageId")));
+        Assert.AreEqual("other-live-id", (string?)received[5]["messageId"]);
+        Assert.AreEqual("live-id", (string?)received[6]["messageId"]);
+        JsonNode[] journal =
+        [
+            new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["messageId"] = "user-live", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "ALPHA-ONE" } },
+            new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "agent-live", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "READY" } },
+        ];
+        var plan = HistoryCatchUp.Make(journal, received.Take(5).ToArray(), HistoryCatchUp.Replayed.All, "Oh My Pi");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        CollectionAssert.AreEqual(new[] { "BRAVO-TWO", "OK2" }, plan.Updates.Select(u => (string?)u["content"]?["text"]).ToArray());
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], received.Take(5).ToArray(), HistoryCatchUp.Replayed.All, "Oh My Pi").Kind);
     }
 
     [TestMethod]
