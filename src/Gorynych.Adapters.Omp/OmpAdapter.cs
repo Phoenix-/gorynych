@@ -12,12 +12,13 @@ public sealed class OmpAdapterOptions
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Action<string>? Log { get; init; }
     internal Func<Task>? BeforeResumeRegistration { get; init; }
+    internal Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease { get; init; }
     public Func<bool, string, CancellationToken, Task<AgentInstance>>? Launch { get; init; }
 }
 
 public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
 {
-    public static readonly string[] CheckedVersions = ["19.3.0"];
+    public static readonly string[] CheckedVersions = ["19.3.0", "19.4.9"];
     internal static string? VersionWarning(string? version) =>
         version is not null && CheckedVersions.Contains(version, StringComparer.Ordinal) ? null :
         $"omp: warning: version {version ?? "unknown"} is not one Gorynych was checked against ({string.Join(", ", CheckedVersions)})";
@@ -40,7 +41,9 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         var link = new DuplexLink();
         var modes = new OmpModeStore(Path.Combine(options.DataDirectory, "modes.json"), options.Log);
         var router = new OmpRouter(options, link.AgentEnd, main,
-            mode => StartLaneAsync(mode, executable, CancellationToken.None), modes);
+            mode => StartLaneAsync(mode, executable, CancellationToken.None), modes,
+            options.Lease ?? (executable is null ? ((_, _) => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>())) :
+                (ids, token) => OmpLease.FindAsync(executable, options.DataDirectory, ids, token)));
         router.Start();
         var (input, output) = link.ClientEnd;
         return new AgentInstance(input, output, router.Completion, async () =>
