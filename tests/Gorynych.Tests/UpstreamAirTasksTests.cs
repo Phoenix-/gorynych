@@ -278,10 +278,15 @@ public sealed class UpstreamAirTasksTests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    public async Task V2ReopenReplacesThePreviousProcessBackground(bool reannounce, bool firstProcessFallbackToV1)
+    [DataRow(2, 2, false, false)]
+    [DataRow(2, 2, true, false)]
+    [DataRow(1, 2, false, false)]
+    [DataRow(1, 2, true, false)]
+    [DataRow(2, 1, false, false)]
+    [DataRow(2, 1, true, false)]
+    [DataRow(2, 1, false, true)]
+    [DataRow(2, 1, true, true)]
+    public async Task ReopenReplacesThePreviousProcessBackground(int firstVersion, int nextVersion, bool reannounce, bool hosted)
     {
         const string name = "claude-acp";
         var generation = 0;
@@ -290,13 +295,13 @@ public sealed class UpstreamAirTasksTests
             switch (req.Method)
             {
                 case "initialize":
-                    if (Interlocked.Increment(ref generation) == 1 && firstProcessFallbackToV1)
+                    if ((Interlocked.Increment(ref generation) == 1 ? firstVersion : nextVersion) == 1)
                         return ScriptedAgent.Init(load: true, resume: false, close: true);
                     return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
                 case "session/load":
-                    Assert.IsTrue(firstProcessFallbackToV1);
                     await Send(agent, AirReplayEnd());
-                    await Send(agent, Spawn("old-air", "shell", "old"));
+                    if (generation == 1) await Send(agent, Spawn("old-air", "shell", "old"));
+                    else if (reannounce) await Send(agent, Spawn("new-air", "shell", "new"));
                     return new JsonObject();
                 case "session/resume":
                     await Send(agent, Background(new JsonArray(Tool("historic"))));
@@ -309,11 +314,14 @@ public sealed class UpstreamAirTasksTests
             }
         });
         var adapter = new ProjectedAdapter(native);
-        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        var hosts = hosted ? new InProcessHosts(_ => adapter) : null;
+        var dir = TestDirs.New();
+        await using var service = hosts?.Conductor(dir, adapter) ?? TestDirs.Conductor(dir, adapter);
+        if (hosts is not null) hosts.Service = service;
         Add(service, name);
         await using var client = await TestClient.ConnectAsync(service, agent: name);
         var opened = await Load(client);
-        var backgroundField = firstProcessFallbackToV1 ? "backgroundKnown" : "background";
+        var backgroundField = firstVersion == 1 ? "backgroundKnown" : "background";
         Assert.AreEqual("old", (string?)opened?["_meta"]?[GorynychProtocol.MetaSessionState]?[backgroundField]?[0]?["toolCallId"]);
         var feed = service.Feed(Session);
         Assert.IsTrue(feed.HasBackgroundWork);
@@ -324,9 +332,16 @@ public sealed class UpstreamAirTasksTests
         var reopened = await Load(client);
         var state = reopened?["_meta"]?[GorynychProtocol.MetaSessionState];
         Assert.AreEqual(2, generation);
-        Assert.IsNull(state?["backgroundKnown"]);
-        Assert.IsTrue(JsonNode.DeepEquals(reannounce ? new JsonArray(Tool("new")) : new JsonArray(), state?["background"]));
+        Assert.IsNull(state?[nextVersion == 1 ? "background" : "backgroundKnown"]);
+        Assert.IsTrue(JsonNode.DeepEquals(reannounce ? new JsonArray(Tool("new")) : new JsonArray(),
+            state?[nextVersion == 1 ? "backgroundKnown" : "background"]));
         Assert.AreEqual(reannounce, feed.HasBackgroundWork);
+
+        if (reannounce)
+        {
+            await Send(native.Current!, nextVersion == 1 ? State("new-air", "completed") : Background(new JsonArray()));
+            await LinkHarness.Until(() => !feed.HasBackgroundWork, "completing the replacement task releases both holds");
+        }
     }
 
     [TestMethod]

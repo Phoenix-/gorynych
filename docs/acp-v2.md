@@ -211,9 +211,10 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
    - 3c (implemented): negotiated v2 `claude-acp` uses the full `state_update.background`
      snapshot. The v1 face carries it as `background` in the session state metadata and
      notifications. V1 and v1 fallbacks still report AIR observations as `backgroundKnown`.
-     Null or omission reports unknown and retains the hold. A concrete list replaces the
-     previous inventory and any older AIR hold, and `[]` releases it. Reopen applies the
-     current snapshot after `replay_complete`. Host reattachment restores the snapshot
+     Null or omission reports unknown and retains the hold. On reopen, a confirmed
+     inventory from the new process replaces the old hold in either protocol, including
+     when negotiation changes versions. An empty inventory releases it. V2 reopen applies
+     the current snapshot after `replay_complete`. Host reattachment restores the snapshot
      and hold from host activity. The observations are transient and the journal writer
      stays v1. A live background Bash terminal appeared after foreground completion and
      cleared when it exited.

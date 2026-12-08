@@ -1753,9 +1753,8 @@ public sealed partial class Conductor : IAsyncDisposable
                         if (snapshot["backgroundHeld"] is JsonValue held && held.TryGetValue<bool>(out var pinned) && pinned) restoredFeed.PinBackground();
                         if (snapshot["backgroundKnownHeld"] is JsonValue knownHeld && knownHeld.TryGetValue<bool>(out var knownPinned) && knownPinned) restoredFeed.PinKnownBackground();
                         if ((string?)snapshot["foreground"] is { } foreground) NativeActivity(restoredFeed, foreground);
-                        if (snapshot.ContainsKey("background")) NativeBackground(restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
-                            replacesKnown: host.Name == "claude-acp");
-                        if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(restoredFeed, snapshot["backgroundKnown"]);
+                        if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
+                        if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(host, restoredFeed, snapshot["backgroundKnown"]);
                         if (snapshot["agentTurn"] is JsonValue value && value.TryGetValue<bool>(out var active))
                             AgentTurn(restoredFeed, new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = active ? "started" : "ended",
                                 [GorynychProtocol.MetaOrigin] = (string?)snapshot["agentTurnKind"] == "report" ? "report" : "unknown",
@@ -1871,11 +1870,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (host.Name == "claude" && source is not null && activityMeta.ContainsKey(GorynychProtocol.MetaHostBackgroundEvidence))
                     host.ObserveBackgroundEvidence(sessionId, source, activityMeta[GorynychProtocol.MetaHostBackgroundEvidence], feed);
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork))
-                    NativeBackground(feed, activityMeta[GorynychProtocol.MetaBackgroundWork], activityMeta[GorynychProtocol.MetaBackgroundProcessExited] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
+                    NativeBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundWork], activityMeta[GorynychProtocol.MetaBackgroundProcessExited] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
                         ReferenceEquals(host.RouteOf(sessionId)?.Rpc, source) ? source : null,
                         activityMeta[GorynychProtocol.MetaBackgroundCompleteStream] is JsonValue stream && stream.TryGetValue<string>(out var token) &&
-                            Guid.TryParseExact(token, "N", out _) ? token : null, replacesKnown: host.Name == "claude-acp");
-                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
+                            Guid.TryParseExact(token, "N", out _) ? token : null);
+                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { NativeActivity(feed, accompanyingForeground); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
                 {
@@ -1944,20 +1943,23 @@ public sealed partial class Conductor : IAsyncDisposable
         if (foreground == "idle" && feed.EndNativeActivity()) IdleFromNow(feed.SessionId);
     }
 
-    void NativeBackground(SessionFeed feed, JsonNode? value, bool processExited, JsonRpcConnection? source = null,
-        string? stream = null, bool replacesKnown = false)
+    void NativeBackground(AgentHost host, SessionFeed feed, JsonNode? value, bool processExited, JsonRpcConnection? source = null,
+        string? stream = null)
     {
         var valid = BackgroundWorkSnapshot.TryParse(value, out var snapshot);
         var released = valid && value is null && processExited
             ? feed.ReleaseBackground()
-            : feed.ReportBackground(valid ? snapshot : null, source, stream, replacesKnown);
+            : feed.ReportBackground(valid ? snapshot : null, source, stream, replacesKnown: host.Name == "claude-acp");
         if (released) IdleFromNow(feed.SessionId);
     }
 
-    void NativeKnownBackground(SessionFeed feed, JsonNode? value)
+    void NativeKnownBackground(AgentHost host, SessionFeed feed, JsonNode? value)
     {
         var valid = BackgroundWorkSnapshot.TryParse(value, out var snapshot);
-        if (feed.ReportKnownBackground(valid ? snapshot : null)) IdleFromNow(feed.SessionId);
+        // Claude ACP selects one protocol per process. A verified AIR snapshot on
+        // fallback supersedes any complete hold left by the former v2 process.
+        if (feed.ReportKnownBackground(valid ? snapshot : null, replacesComplete: host.Name == "claude-acp"))
+            IdleFromNow(feed.SessionId);
     }
 
     /// <summary>
@@ -3004,12 +3006,12 @@ public sealed partial class Conductor : IAsyncDisposable
             if (meta?["gorynych/airOpenSnapshot"] is JsonObject observed)
             {
                 if (TextOf(observed["sequence"]) is { } sequence && feed.TakeFromHost(sequence))
-                    NativeKnownBackground(feed, observed["tasks"]);
+                    NativeKnownBackground(host, feed, observed["tasks"]);
                 meta.Remove("gorynych/airOpenSnapshot");
             }
             else if (this.options.Hosts is null && host.RouteOf(record.SessionId)?.Rpc == rpc)
             {
-                host.ApplyAirSnapshot(record.SessionId, rpc, snapshot => NativeKnownBackground(feed, snapshot));
+                host.ApplyAirSnapshot(record.SessionId, rpc, snapshot => NativeKnownBackground(host, feed, snapshot));
             }
         }
         // What the other app made meanwhile is in the journal and with the clients first; then, taken

@@ -21,15 +21,16 @@ internal sealed class SessionActivity(string epoch, Action<JsonObject>? changed 
 
     JsonObject SnapshotLocked() => new() { ["state"] = state, ["epoch"] = epoch, ["revision"] = revision, ["background"] = background?.DeepClone(), ["backgroundKnown"] = backgroundKnown?.DeepClone() };
 
-    public void ReportKnownBackground(BackgroundWorkSnapshot? tasks)
+    public void ReportKnownBackground(BackgroundWorkSnapshot? tasks, bool clearComplete = false)
     {
         JsonObject? snapshot = null;
         var next = tasks?.ToJson();
         lock (gate)
         {
-            if (!JsonNode.DeepEquals(backgroundKnown, next))
+            if (!JsonNode.DeepEquals(backgroundKnown, next) || clearComplete && background is not null)
             {
                 backgroundKnown = next;
+                if (clearComplete) background = null;
                 revision++;
                 snapshot = SnapshotLocked();
             }
