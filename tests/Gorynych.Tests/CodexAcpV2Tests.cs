@@ -307,6 +307,114 @@ public sealed class CodexAcpV2Tests
     }
 
     [TestMethod]
+    [DataRow("timeout")]
+    [DataRow("upstream-eof")]
+    [DataRow("host-exit")]
+    [DataRow("dispose")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task V2SteerBufferReleasesHeldChunksOnDeadlineOrClose(string trigger)
+    {
+        const string session = "codex-root";
+        const string other = "other-session";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var time = new ManualTime();
+        var nativeExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        static Task Chunk(ScriptedAgent agent, string owner, string id, string text, bool user = false) => Update(agent, owner, new JsonObject
+        {
+            ["sessionUpdate"] = user ? "user_message_chunk" : "agent_message_chunk", ["messageId"] = id,
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+        });
+
+        var native = new ScriptedAdapter(Name, async (agent, req, token) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return Initialize(steering: true);
+                case "session/new":
+                    return new JsonObject { ["sessionId"] = session };
+                case GorynychProtocol.MethodSteering:
+                    await Chunk(agent, session, "native", "first", user: true);
+                    await Chunk(agent, session, "agent", "after");
+                    await Chunk(agent, other, "witness", "ready");
+                    if (trigger == "timeout") await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    return new JsonObject { ["outcome"] = "injected" };
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var process = await native.StartAsync(ct);
+        await using var projected = UpstreamV2Adapter.Project(
+            new AgentInstance(process.Input, process.Output, nativeExited.Task, process.DisposeAsync), Name, time);
+        await using var client = new JsonRpcConnection(projected.Input, projected.Output, "codex v1 projection");
+        var observed = new List<string>();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stillOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.NotificationHandler = (_, parameters) =>
+        {
+            if (parameters?["update"] is JsonObject row && (string?)row["content"]?["text"] is { } text)
+            {
+                if ((string?)parameters["sessionId"] == session)
+                    lock (observed) observed.Add($"{(string?)row["messageId"]}:{text}");
+                else if (text == "ready") ready.TrySetResult();
+                else if (text == "still-open") stillOpen.TrySetResult();
+            }
+            return Task.CompletedTask;
+        };
+        client.Start();
+        await client.SendRequestAsync("initialize", Row("""
+            {"protocolVersion":1,"clientInfo":{"name":"steering-test","version":"1"}}
+            """), ct);
+        await client.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }, ct);
+        var agent = native.Current!;
+        await Update(agent, session, Row("""{"sessionUpdate":"state_update","state":"running"}"""));
+        var steering = client.SendRequestAsync(GorynychProtocol.MethodSteering, Row("""
+            {"sessionId":"codex-root","prompt":[{"type":"text","text":"first"},{"type":"text","text":"second"}],
+             "_meta":{"gorynych/messageId":"service-steer","steering":{"idleBehavior":"promptRequired"}}}
+            """), ct);
+        await ready.Task.WaitAsync(ct);
+        Assert.AreEqual(1, time.Waiting);
+        if (trigger != "timeout") Assert.AreEqual("injected", (string?)(await steering)?["outcome"]);
+        lock (observed) Assert.HasCount(0, observed, "the ambiguous prefix is holding later updates");
+
+        if (trigger == "timeout")
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            await Chunk(agent, session, "agent", "later");
+            await Chunk(agent, other, "witness", "still-open");
+            await stillOpen.Task.WaitAsync(ct);
+            lock (observed) Assert.HasCount(0, observed);
+            time.Advance(TimeSpan.FromSeconds(1));
+            await LinkHarness.Until(() => { lock (observed) return observed.Count >= 3; }, "the first held chunk bounds the wait");
+            lock (observed)
+                CollectionAssert.AreEqual(new[] { "native:first", "agent:after", "agent:later" }, observed.ToArray());
+            Assert.IsFalse(steering.IsCompleted, "no steering reply or turn end was needed");
+            await projected.DisposeAsync();
+            await Assert.ThrowsAsync<Exception>(() => steering);
+            return;
+        }
+
+        // Keep the manual clock frozen so only ending the link can release the held frames.
+        switch (trigger)
+        {
+            case "upstream-eof":
+                await agent.Rpc.DisposeAsync();
+                break;
+            case "host-exit":
+                nativeExited.TrySetResult();
+                break;
+            case "dispose":
+                await projected.DisposeAsync();
+                break;
+        }
+        await projected.Exited.WaitAsync(ct);
+        await client.Completion.WaitAsync(ct);
+        lock (observed)
+            CollectionAssert.AreEqual(new[] { "native:first", "agent:after" }, observed.ToArray());
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task HostedV2SendsCurrentStateAfterLoadAndResumeAnswers()
     {

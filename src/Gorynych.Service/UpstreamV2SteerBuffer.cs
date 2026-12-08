@@ -25,6 +25,7 @@ internal sealed class UpstreamV2SteerBuffer
     readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
     readonly Queue<(string SessionId, UpstreamV2Session.ProjectedUpdate Update, Candidate? Candidate)> pending = new();
     Candidate? lastChunk;
+    object? hold;
 
     public Steer Expect(string messageId, JsonArray blocks)
     {
@@ -91,6 +92,20 @@ internal sealed class UpstreamV2SteerBuffer
         if (pending.Count >= 128) KeepUnresolved();
     }
 
+    // One deadline for the whole blocked queue. Later chunks cannot extend it.
+    public object? BeginHold()
+    {
+        if (pending.Count == 0 || hold is not null) return null;
+        return hold = new object();
+    }
+
+    public bool ReleaseHold(object token)
+    {
+        if (!ReferenceEquals(token, hold)) return false;
+        KeepUnresolved();
+        return true;
+    }
+
     public async Task DrainAsync(Func<string, JsonObject, string?, Task> send)
     {
         while (pending.TryPeek(out var item) && (item.Candidate is null || item.Candidate.Suppress is not null))
@@ -99,6 +114,7 @@ internal sealed class UpstreamV2SteerBuffer
             if (item.Candidate?.Suppress != true)
                 await send(item.SessionId, item.Update.Update, item.Update.CapturePromptId);
         }
+        if (pending.Count == 0) hold = null;
     }
 
     public void FinishTurn(Action<string, string> remember)

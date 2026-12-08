@@ -229,8 +229,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      current child and background state again after its load or resume answer.
      Codex ACP 2.13.0 retains [insert-only steering](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/steering.md)
      through its advertised `_session/steering` extension with `idleBehavior: "promptRequired"`.
-     The v1 journal keeps one copy under the service's message ID when Codex echoes
-     the insertion. The steering response keeps its acceptance semantics. P7 stays off
+     Gorynych matches steering echoes by content in the active turn. It forwards held
+     updates in order after at most two seconds or when the upstream connection closes.
+     The steering response has no message ID, and the echo uses the ordinary user
+     message format. If an accepted steer never arrives, an independent native message
+     with identical blocks can be mistaken for its echo. Reliable correlation requires
+     Codex ACP to return the message ID in the steering response. P7 stays off
      pending [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
      The journal writer stays v1.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
