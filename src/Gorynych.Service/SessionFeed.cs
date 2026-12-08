@@ -1840,16 +1840,40 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
 
     (string State, JsonRpcConnection Source)? upstreamForeground;
 
-    internal async Task ObserveUpstreamForegroundAsync(string state, JsonRpcConnection source)
+    internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source)
     {
+        var state = UpdateMetadata.Text(snapshot["state"]);
         if (state is not ("running" or "requires_action" or "idle" or "unknown")) return;
         await gate.WaitAsync();
         try
         {
             if (Retired || source.IsClosed) return;
             upstreamForeground = (state, source);
-            if (state != "idle" || TurnGate.CurrentCount != 0)
-                await SendV2StateUnderGateAsync(state);
+            // The journal boundary carries the reason for a conductor-owned turn.
+            if (state == "idle" && TurnGate.CurrentCount == 0) return;
+            var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
+            if (state == "idle" && UpdateMetadata.Text(snapshot["stopReason"]) is { Length: > 0 } reason)
+            {
+                update["stopReason"] = reason;
+                if (reason == "error" && snapshot["error"] is JsonObject error) update["error"] = error.DeepClone();
+            }
+            await SendV2StateUnderGateAsync(update);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task PublishV2HostStoppedAsync(JsonRpcConnection source, Func<bool> routeReplaced)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            // A replacement may have started reporting before this host-loss task got the gate.
+            if (Retired || routeReplaced() || upstreamForeground is { Source.IsClosed: false } current && current.Source != source) return;
+            if (upstreamForeground is { } old && old.Source == source) upstreamForeground = null;
+            await SendV2StateUnderGateAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = "cancelled",
+            }, nonIdleOnly: true);
         }
         finally { gate.Release(); }
     }
@@ -1859,21 +1883,23 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         await gate.WaitAsync();
         try
         {
-            if (!Retired) await SendV2StateUnderGateAsync(state, error);
+            if (Retired) return;
+            var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
+            if (error is not null)
+            {
+                update["stopReason"] = "error";
+                update["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = error };
+            }
+            await SendV2StateUnderGateAsync(update);
         }
         finally { gate.Release(); }
     }
 
-    async Task SendV2StateUnderGateAsync(string state, string? error = null)
+    async Task SendV2StateUnderGateAsync(JsonObject update, bool nonIdleOnly = false)
     {
-        var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
-        if (error is not null)
-        {
-            update["stopReason"] = "error";
-            update["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = error };
-        }
         foreach (var client in Clients())
-            if (client.IsV2) await SendV2UpdateAsync(client, update);
+            if (client.IsV2 && (!nonIdleOnly || client.HasNonIdleV2State(SessionId)))
+                await SendV2UpdateAsync(client, update);
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false)

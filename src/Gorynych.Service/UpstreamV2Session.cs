@@ -216,7 +216,12 @@ internal sealed class UpstreamV2Session
                             ["_meta"] = new JsonObject
                             {
                                 [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone(),
-                                [GorynychProtocol.MetaUpstreamForeground] = row["state"]?.DeepClone(),
+                                [GorynychProtocol.MetaUpstreamForeground] = new JsonObject
+                                {
+                                    ["state"] = row["state"]?.DeepClone(),
+                                    ["stopReason"] = row["stopReason"]?.DeepClone(),
+                                    ["error"] = row["error"]?.DeepClone(),
+                                },
                             },
                         }, null));
                     break;

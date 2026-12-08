@@ -21,7 +21,7 @@ internal sealed class ClientConnection
         {
             rpc.RequestArrived = request =>
             {
-                if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } sessionId)
+                if (IsV2 && request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } sessionId)
                     promptEpochs[request.Sequence] = conductor.PromptCancelEpoch(sessionId);
             };
             rpc.RequestDone = request => promptEpochs.TryRemove(request.Sequence, out _);
@@ -79,6 +79,9 @@ internal sealed class ClientConnection
         return AcpJson.FromNode<RequestPermissionResponse>(result ?? new JsonObject())
             ?? throw new JsonRpcException(JsonRpcException.InternalError, $"{AcpMethods.Client.SessionRequestPermission}: empty result");
     }
+
+    internal bool HasNonIdleV2State(string sessionId) =>
+        v2Foreground.TryGetValue(sessionId, out var state) && state != "idle";
 
     internal bool RememberV2State(string sessionId, string state)
     {

@@ -1763,7 +1763,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         if (snapshot["backgroundHeld"] is JsonValue held && held.TryGetValue<bool>(out var pinned) && pinned) restoredFeed.PinBackground();
                         if (snapshot["backgroundKnownHeld"] is JsonValue knownHeld && knownHeld.TryGetValue<bool>(out var knownPinned) && knownPinned) restoredFeed.PinKnownBackground();
                         if ((string?)snapshot["foreground"] is { } foreground) await NativeActivityAsync(restoredFeed, foreground);
-                        if (options.AcpV2 && source is not null && UpdateMetadata.Text(snapshot["upstreamForeground"]) is { } upstream)
+                        if (options.AcpV2 && source is not null && snapshot["upstreamForeground"] is JsonObject upstream)
                             await restoredFeed.ObserveUpstreamForegroundAsync(upstream, source);
                         if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
                         if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(host, restoredFeed, snapshot["backgroundKnown"]);
@@ -1891,7 +1891,7 @@ public sealed partial class Conductor : IAsyncDisposable
                             Guid.TryParseExact(token, "N", out _) ? token : null);
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
                 if (activityMeta.Remove(GorynychProtocol.MetaUpstreamForeground, out var snapshot) && options.AcpV2 &&
-                    source is not null && UpdateMetadata.Text(snapshot) is { } upstream)
+                    source is not null && snapshot is JsonObject upstream)
                     await feed.ObserveUpstreamForegroundAsync(upstream, source);
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
@@ -2062,6 +2062,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 // resource pin until an authoritative empty snapshot or native-exit report.
                 feed.ReportBackground(null);
                 feed.ReportKnownBackground(null);
+                if (options.AcpV2)
+                    Track(Task.Run(() => feed.PublishV2HostStoppedAsync(link.Rpc, () => host.RouteOf(feed.SessionId) is not null)));
             }
             if (its && feed.EndAgentTurn())
             {

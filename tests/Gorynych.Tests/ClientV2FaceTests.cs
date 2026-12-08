@@ -161,6 +161,61 @@ public sealed class ClientV2FaceTests
     }
 
     [TestMethod]
+    public async Task V2CancelDropsHeldV2PromptsAndPreservesAHeldV1Prompt()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var reachedAgent = new ConcurrentQueue<string>();
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agent = new ScriptedAdapter("claude", async (host, req, token) =>
+        {
+            switch (req.Method)
+            {
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init();
+                case AcpMethods.Agent.SessionNew:
+                    host.Rpc.NotificationHandler = (method, _) =>
+                    {
+                        if (method == AcpMethods.Agent.SessionCancel) cancelled.TrySetResult();
+                        return Task.CompletedTask;
+                    };
+                    return new JsonObject { ["sessionId"] = Session };
+                case AcpMethods.Agent.SessionPrompt:
+                    var text = (string)req.Params!["prompt"]![0]!["text"]!;
+                    reachedAgent.Enqueue(text);
+                    if (text == "active")
+                    {
+                        await cancelled.Task.WaitAsync(token);
+                        return new JsonObject { ["stopReason"] = "cancelled" };
+                    }
+                    return new JsonObject { ["stopReason"] = "end_turn" };
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var sender = await ConnectAsync(service, 2, ct);
+        await using var v2 = await ConnectAsync(service, 2, ct);
+        await using var v1 = await TestClient.ConnectAsync(service);
+        await sender.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        await v2.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
+        await v1.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+            new JsonObject { ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }, ct);
+
+        var active = await sender.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("active"), ct);
+        Assert.IsNotNull(active?["messageId"]);
+        await LinkHarness.Until(() => reachedAgent.Contains("active"), "the active prompt reached the agent");
+        var heldV2 = await v2.Rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("held v2"), ct);
+        var heldV1 = await v1.Rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("held v1"), ct);
+        await LinkHarness.Until(() => service.Feed(Session).PromptsInProgress().Count() == 3, "both clients have a held prompt");
+        await sender.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = Session });
+
+        var rejected = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => heldV2);
+        Assert.AreEqual(JsonRpcException.RequestCancelled, rejected.Code);
+        Assert.AreEqual("end_turn", (string?)(await heldV1)?["stopReason"]);
+        CollectionAssert.AreEqual(new[] { "active", "held v1" }, reachedAgent.ToArray());
+        await LinkHarness.Until(() => sender.Rows.Any(u => (string?)u["stopReason"] == "cancelled"), "the v2 client sees the active work cancel");
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task FailureAfterInsertionIsAnIdleUpdateAndNoHistoryResumeHasNoReplayComplete()
     {
@@ -223,9 +278,11 @@ public sealed class ClientV2FaceTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task V2ProjectionOfNativeV2ForegroundReachesNewlyAttachedAndExistingClients(bool hosted)
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task V2ProjectionOfNativeV2ForegroundReachesNewlyAttachedAndExistingClients(bool hosted, bool hostLost)
     {
         const string name = "claude-acp";
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -255,8 +312,18 @@ public sealed class ClientV2FaceTests
         await using var watcher = await ConnectAsync(service, 2, ct);
         await watcher.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
         Assert.AreEqual("requires_action", (string?)watcher.Rows.Single()["state"]);
-        await State("idle");
-        await LinkHarness.Until(() => watcher.Rows.Any(row => (string?)row["state"] == "idle"), "native v2 idle");
+        if (hostLost)
+        {
+            if (hosts is not null) await hosts.KillAsync(name);
+            else await upstream.DisposeAsync();
+        }
+        else
+            await State("idle", "end_turn");
+        await LinkHarness.Until(() => watcher.Rows.Any(row => (string?)row["state"] == "idle") &&
+            client.Rows.Any(row => (string?)row["state"] == "idle"), "both clients see native foreground end");
+        var reason = hostLost ? "cancelled" : "end_turn";
+        foreach (var rows in new[] { watcher.Rows, client.Rows })
+            Assert.AreEqual(reason, (string?)rows.Single(row => (string?)row["state"] == "idle")["stopReason"]);
         Assert.IsFalse(service.Feed(Session).Journal.ReadModel().Any(row => (string?)row["sessionUpdate"] == "state_update"));
 
         JsonNode Open(ScriptedAgent transport)
@@ -265,9 +332,10 @@ public sealed class ClientV2FaceTests
             return new JsonObject { ["sessionId"] = Session };
         }
 
-        Task State(string state) => upstream.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+        Task State(string state, string? stopReason = null) => upstream.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
         {
-            ["sessionId"] = Session, ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state },
+            ["sessionId"] = Session,
+            ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["stopReason"] = stopReason },
         });
     }
 
