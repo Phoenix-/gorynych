@@ -70,6 +70,12 @@ public sealed class MachineMessageTests
             Assert.IsNotNull(notices[0]["error"]);
             Assert.IsNull(notices[1]["error"]);
             Assert.AreEqual(true, (bool?)notices[1]["delivered"]);
+            home.Store.Update("home-id", "fake", r => r.Archived = true, durable: true);
+            work.ReplyMailbox.EnqueueHoldNotices("work-id", new SessionHold { Owner = "user", Since = now.AddTicks(2), Sequence = 3 }, Target(original));
+            work.QueueMailbox(sender);
+            await Wait(() => work.ReplyMailbox.Read(sender, 0, 10).Count(e => e["holdMachine"] is not null && e["error"] is not null) == 2);
+            var archived = work.ReplyMailbox.Read(sender, 0, 10).Last(e => e["holdMachine"] is not null);
+            StringAssert.Contains((string)archived["error"]!, "is archived; the hold notice was not delivered");
         }
         finally { stop.Cancel(); await listener; }
     }

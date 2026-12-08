@@ -142,6 +142,7 @@ receipts identify the user hold; senders with waiting mail get one queued servic
 Notice obligations survive restart and retry if mailbox capacity or storage is unavailable.
 For a machine sender, an original return route pruned after its 24-hour retention cannot
 authenticate a first notice; a definite refusal marks that notice failed and later notices continue.
+A notice to an archived sender also fails, with an explicit archive-specific reason.
 An upstream ACP v2 refusal of a not-yet-inserted mailbox prompt fails its entries definitively
 and notifies their senders; an inserted prompt stays in the cancelled turn. Stages 2 and 3 remain future work.
 

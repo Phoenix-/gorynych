@@ -188,6 +188,38 @@ public sealed class SessionTreeTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RecoveredSpawnRetriesTemporaryOpenFailure(bool timeout)
+    {
+        var directory = TestDirs.New();
+        var records = new SessionStore(Path.Combine(directory, "sessions.json"));
+        records.Update("parent", "kimi", r => { r.Cwd = Cwd; r.Draft = false; }, durable: true);
+        records.Update("child", "kimi", r => { r.Cwd = Cwd; r.Draft = false; r.ParentSessionId = "parent"; }, durable: true);
+        records.CommitSpawnAssignment("child", "spawn-retry", "recover the work");
+        records.Update("child", "kimi", r => r.SpawnAssignment!["heldBeforeClaim"] = true, durable: true);
+        var agent = new LifecycleAgent("kimi", canDelete: true, existing: ["parent", "child"]);
+        var attempts = 0;
+        agent.BeforeResume = _ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                if (timeout) throw new TimeoutException("temporary open timeout");
+                throw new IOException("temporary open failure");
+            }
+            return Task.CompletedTask;
+        };
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "spawn-retry" }, [agent.Adapter]);
+        var forwards = 0;
+        conductor.BeforeSpawnForwardForTests = () => Interlocked.Increment(ref forwards) == 1
+            ? Task.FromException(new IOException("temporary preclaim failure")) : Task.CompletedTask;
+        await Until(() => Volatile.Read(ref attempts) >= 2 && Volatile.Read(ref forwards) >= 2 && Prompts(agent, "child").Any(p => p.Contains("recover the work")), "recovered spawn retries and runs");
+        Assert.AreEqual(1, Prompts(agent, "child").Count(p => p.Contains("recover the work")));
+        await Until(() => (string?)conductor.Store.Get("child")?.SpawnAssignment?["delivery"] == "delivered", "spawn delivery settled");
+    }
+
+    [TestMethod]
     public void SpawnAssignmentWriteFailureDoesNotPublishCandidate()
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");

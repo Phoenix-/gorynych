@@ -242,8 +242,15 @@ public sealed partial class Conductor
         if (holdNotice && !mailbox.IsMachineReplyRoute(peer, inReplyTo, target, fromSession))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid hold notice correlation");
 
-        if (store.Get(target) is not { Deleted: false, Archived: false })
-            throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
+        void CheckTarget()
+        {
+            var current = store.Get(target);
+            if (holdNotice && current is { Deleted: false, Archived: true })
+                throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived; the hold notice was not delivered.");
+            if (current is not { Deleted: false, Archived: false })
+                throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
+        }
+        CheckTarget();
         if (BeforeMachineMessageUseForTests is { } beforeUse) await beforeUse();
         using var use = await UseAsync(target, ct);
         await EnsureLiveAsync(use.Record, ct);
@@ -254,8 +261,7 @@ public sealed partial class Conductor
             JsonObject receipt;
             lock (holdAdmissionGate)
             {
-            if (store.Get(target) is not { Deleted: false, Archived: false })
-                throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
+            CheckTarget();
             if (InFullAccess(target) && !senderFullAccess && !holdNotice)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, $"session_id {target} on machine \"{MachineName}\" runs in full access and the sending session does not. Cross-machine approval is unavailable; the user can relay the message by hand.");
             Promote(use.Record);

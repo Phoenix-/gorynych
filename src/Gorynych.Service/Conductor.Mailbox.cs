@@ -15,6 +15,7 @@ public sealed partial class Conductor
     internal Func<Task>? BeforeSteerDispatchForTests { get; set; }
     internal Func<Task>? AfterSteerAuthorityForTests { get; set; }
     internal Func<Task>? AfterSteerClaimForTests { get; set; }
+    internal Func<Task>? BeforeSteerForwardForTests { get; set; }
     internal Action? BeforeSteerJournalCallbackForTests { get; set; }
     internal Action<string>? BeforeMailboxTurnGateForTests { get; set; }
     internal Func<Task>? AfterMailboxResponseForTests { get; set; }
@@ -26,7 +27,7 @@ public sealed partial class Conductor
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> mailboxDispatchGates = new(StringComparer.Ordinal);
     readonly Dictionary<string, Task> mailboxSteerWorkers = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> mailboxSteerSignals = new(StringComparer.Ordinal);
-    readonly Dictionary<string, (long Through, string PromptId)> releasedMailboxThrough = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (long Through, string PromptId, long TurnKey)> releasedMailboxThrough = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> heldTurnWaiters = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> holdNoticeWorkers = new(StringComparer.Ordinal);
     SemaphoreSlim MailboxDispatchGate(string recipient) => mailboxDispatchGates.GetOrAdd(recipient, _ => new SemaphoreSlim(1, 1));
@@ -408,13 +409,13 @@ public sealed partial class Conductor
         }
     }
 
-    void QueueMailboxSteer(string recipient, long? releasedThrough = null, string? releasePromptId = null)
+    void QueueMailboxSteer(string recipient, long? releasedThrough = null, string? releasePromptId = null, long? releaseTurnKey = null)
     {
         if (recipient.StartsWith("outside:", StringComparison.Ordinal)) return;
         lock (mailboxGate)
         {
             if (cleanupStop.IsCancellationRequested || store.Get(recipient)?.Hold is not null) return;
-            if (releasedThrough is { } through && releasePromptId is not null) releasedMailboxThrough[recipient] = (through, releasePromptId);
+            if (releasedThrough is { } through && releasePromptId is not null && releaseTurnKey is { } turnKey) releasedMailboxThrough[recipient] = (through, releasePromptId, turnKey);
             var signal = mailboxSteerSignals.GetValueOrDefault(recipient) + 1;
             mailboxSteerSignals[recipient] = signal;
             if (mailboxSteerWorkers.ContainsKey(recipient)) return;
@@ -434,7 +435,7 @@ public sealed partial class Conductor
             {
                 if (Draining || store.Get(recipient)?.Hold is not null || Feed(recipient).TurnGate.CurrentCount != 0) return;
                 var pending = mailbox.SteerCandidates(recipient);
-                (long Through, string PromptId)? release;
+                (long Through, string PromptId, long TurnKey)? release;
                 lock (mailboxGate) release = releasedMailboxThrough.Remove(recipient, out var through) ? through : null;
                 var releasedThrough = release?.Through;
                 if (release is { } expected && (!Feed(recipient).HandedPromptIds().Contains(expected.PromptId, StringComparer.Ordinal) || Feed(recipient).HasEndMark(expected.PromptId)))
@@ -517,11 +518,12 @@ public sealed partial class Conductor
                     }
                     // The terminal must not settle readCheck until the adapter response is durable.
                     using var settlement = use.Feed.BeginSteering();
+                    if (BeforeSteerForwardForTests is { } beforeForward) await beforeForward();
                     InsertResult result;
                     try
                     {
                         result = await InsertMessageOnRouteAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
-                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta, OnJournaled: OnJournaled, RequiredTurnId: release?.PromptId), use, rpc, cleanupStop.Token);
+                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta, OnJournaled: OnJournaled, RequiredTurnKey: release?.TurnKey, RequiredTurnId: release?.PromptId), use, rpc, cleanupStop.Token);
                     }
                     catch (Exception e)
                     {

@@ -317,6 +317,48 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ReleaseSteerWaitingAfterRegistrationCannotJoinNextTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var resumeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var steerRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowSteer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishLater = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.BeforeSteerForwardForTests = async () => { steerRegistered.TrySetResult(); await allowSteer.Task; };
+        target.Prompt = async (_, _, text) =>
+        {
+            if (text == "resume") { resumeEntered.TrySetResult(); await finishResume.Task; }
+            if (text == "later") { laterEntered.TrySetResult(); await finishLater.Task; }
+        };
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await Send(client, sender, target.Id, "held mail", "registered-late", delivery: "queue");
+        var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await resumeEntered.Task.WaitAsync(Wait); await steerRegistered.Task.WaitAsync(Wait);
+            finishResume.TrySetResult();
+            await LinkHarness.Until(() => service.Feed(target.Id).TurnGate.CurrentCount == 1, "resume released turn gate while steer is in flight").WaitAsync(Wait);
+            Assert.IsFalse(resume.IsCompleted, "resume end mark still waits for the registered steer");
+            var later = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "later" }] });
+            await laterEntered.Task.WaitAsync(Wait);
+            Assert.IsTrue(service.Feed(target.Id).HandedPromptIds().Length >= 2, "the previous prompt is still listed as handed");
+            allowSteer.TrySetResult();
+            await resume.WaitAsync(Wait);
+            Assert.IsTrue(target.Steers.IsEmpty, "the held mail cannot join the later native turn");
+            finishLater.TrySetResult(); await later.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held mail")), "ordinary queued fallback").WaitAsync(Wait);
+        }
+        finally { finishResume.TrySetResult(); allowSteer.TrySetResult(); finishLater.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task CancelAfterSteerClaimPreventsHandoff()
     {
         var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
