@@ -188,6 +188,11 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
     {
         lock (nativeActivityGate) return ReferenceEquals(completeBackgroundRoute, rpc) ? completeBackgroundStream : null;
     }
+    internal int UsersOutsideBackground
+    {
+        get { lock (nativeActivityGate) return Users - (backgroundUse ? 1 : 0) - (knownBackgroundUse ? 1 : 0); }
+    }
+
     public bool HasBackgroundWork
     {
         get { lock (nativeActivityGate) return backgroundUse || knownBackgroundUse; }
@@ -1286,38 +1291,91 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         }
     }
 
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<string>> pendingKeyedPrompts = new(StringComparer.Ordinal);
-
-    internal async Task<string> InsertKeyedPromptAsync(string messageId, Func<Task> insert, CancellationToken ct)
+    sealed class KeyedPrompt
     {
-        var submission = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pending = pendingKeyedPrompts.GetOrAdd(messageId, submission);
-        if (!ReferenceEquals(pending, submission)) return await pending.Task;
+        public readonly TaskCompletionSource<string> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly CancellationTokenSource Cancel = new();
+    }
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, KeyedPrompt> pendingKeyedPrompts = new(StringComparer.Ordinal);
+
+    internal async Task<string> InsertKeyedPromptAsync(string key, Func<CancellationToken, Task<string>> insert, CancellationToken ct)
+    {
+        var submission = new KeyedPrompt();
+        var pending = pendingKeyedPrompts.GetOrAdd(key, submission);
+        if (!ReferenceEquals(pending, submission))
+        {
+            try { return await pending.Result.Task.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                pending.Cancel.Cancel();
+                throw;
+            }
+        }
+        using var registration = ct.Register(submission.Cancel.Cancel);
         try
         {
-            ct.ThrowIfCancellationRequested();
-            await insert();
-            submission.TrySetResult(messageId);
+            pending.Cancel.Token.ThrowIfCancellationRequested();
+            var messageId = await insert(pending.Cancel.Token);
+            submission.Result.TrySetResult(messageId);
             return messageId;
         }
         catch (OperationCanceledException)
         {
             var cancelled = new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
-            submission.TrySetException(cancelled);
-            _ = submission.Task.Exception;
+            submission.Result.TrySetException(cancelled);
+            _ = submission.Result.Task.Exception;
             throw cancelled;
         }
         catch (Exception e)
         {
-            submission.TrySetException(e);
-            _ = submission.Task.Exception;
+            submission.Result.TrySetException(e);
+            _ = submission.Result.Task.Exception;
             throw;
         }
-        finally { pendingKeyedPrompts.TryRemove(messageId, out _); }
+        finally { pendingKeyedPrompts.TryRemove(key, out _); }
     }
 
-    /// <summary>Commits the entire v2 submission before acknowledging it, with the same rows for v1 watchers.</summary>
-    internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, TaskCompletionSource inserted,
+    internal sealed class V2Insertion(Action? checkReservation = null, Action? commitReceipt = null)
+    {
+        public TaskCompletionSource Acknowledged { get; } = NewSignal();
+        public bool JournalAttempted { get; private set; }
+        public bool Journaled { get; private set; }
+        public bool Keyed => commitReceipt is not null;
+
+        public void BeforeAppend()
+        {
+            checkReservation?.Invoke();
+            JournalAttempted = true;
+        }
+
+        public void AfterAppend()
+        {
+            Journaled = true;
+            if (!Keyed) Acknowledged.TrySetResult();
+        }
+
+        public void AfterHandoff()
+        {
+            if (commitReceipt is null) return;
+            try
+            {
+                commitReceipt();
+                Acknowledged.TrySetResult();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                ServiceLog.Warn("Could not commit a keyed prompt receipt: " + e.Message);
+                Acknowledged.TrySetException(UncertainKeyedPrompt());
+            }
+        }
+    }
+
+    internal static JsonRpcException UncertainKeyedPrompt() =>
+        new(JsonRpcException.InternalError, "The keyed prompt's handoff is uncertain. It may have been carried out.");
+
+    /// <summary>Commits the entire v2 submission, with the same journal rows for v1 watchers.</summary>
+    internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, V2Insertion insertion,
         Func<bool> cancelled, CancellationToken ct)
     {
         await gate.WaitAsync(ct);
@@ -1329,8 +1387,9 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
                 ct.ThrowIfCancellationRequested();
                 if (Retired || cancelled())
                     throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+                insertion.BeforeAppend();
                 model = Journal.AppendModel(blocks);
-                inserted.TrySetResult();
+                insertion.AfterAppend();
             }
             for (var index = 0; index < blocks.Count; index++)
                 RememberConductorStart(blocks[index], model[index] as JsonObject);
@@ -1975,7 +2034,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
 
     TaskCompletionSource v2StateChanged = NewSignal();
 
-    internal async Task DetachV2AfterIdleAsync(ClientConnection client, CancellationToken ct)
+    internal async Task WaitForV2IdleAsync(ClientConnection client, CancellationToken ct)
     {
         while (true)
         {
@@ -1983,16 +2042,19 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             Task changed;
             try
             {
-                if (!client.HasNonIdleV2State(SessionId) || client.Rpc.IsClosed)
-                {
-                    Detach(client, notify: false);
-                    return;
-                }
+                if (!client.HasNonIdleV2State(SessionId) || client.Rpc.IsClosed) return;
                 changed = v2StateChanged.Task;
             }
             finally { gate.Release(); }
             await changed.WaitAsync(ct);
         }
+    }
+
+    internal async Task DetachV2Async(ClientConnection client, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try { Detach(client, notify: false); }
+        finally { gate.Release(); }
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false)

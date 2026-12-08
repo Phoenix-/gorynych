@@ -255,10 +255,6 @@ public sealed partial class SessionJournal
             && e["_meta"]?[Gorynych.Acp.Hosting.GorynychProtocol.MetaSteered] is JsonValue v && v.TryGetValue<bool>(out var steered) && steered)
         .Select(e => (string?)e["messageId"]).OfType<string>().ToHashSet(StringComparer.Ordinal);
 
-    internal bool ContainsUserMessage(string messageId) => ReadAll().Any(row =>
-        UpdateMetadata.Text(row["sessionUpdate"]) is "user_message" or "user_message_chunk" &&
-        UpdateMetadata.Text(row["messageId"]) == messageId);
-
     /// <summary>The prompts whose end the journal has the mark of.</summary>
     public HashSet<string> EndMarkedPromptIds() => ReadAll().OfType<JsonObject>()
         .Select(e => e["_meta"] is JsonObject meta && meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaAgentTurn] is JsonValue t
@@ -472,6 +468,7 @@ public sealed partial class SessionJournal
             File.Delete(path);
             File.Delete(TrimmedPath);
             File.Delete(MarkPath);
+            File.Delete(PromptReceiptPath);
             foreach (var kept in KeptHistories()) File.Delete(kept);
             held.RemoveRevisionAfterDelete();
         }

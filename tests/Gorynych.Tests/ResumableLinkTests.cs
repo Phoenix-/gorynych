@@ -29,7 +29,9 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
-    public async Task V2BridgeKeepsAnApprovedQuestionWhileForegroundIsActiveAcrossReconnect()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task V2BridgeKeepsOnlyTheSameQuestionAnswerAcrossReconnect(bool separateField)
     {
         using var limit = new CancellationTokenSource(Wait);
         var ct = limit.Token;
@@ -42,18 +44,24 @@ public sealed class ResumableLinkTests
                 var question = new RequestPermissionRequest
                 {
                     SessionId = sessionId, ToolCall = new ToolCallUpdate { ToolCallId = "same-tool", Title = "Approval" },
-                    Options = [new PermissionOption { OptionId = "allow", Name = "Allow", Kind = PermissionOptionKind.AllowOnce }],
+                    Options =
+                    [
+                        new PermissionOption { OptionId = "allow", Name = "Allow", Kind = PermissionOptionKind.AllowOnce },
+                        new PermissionOption { OptionId = "skip", Name = "Skip", Kind = PermissionOptionKind.RejectOnce },
+                    ],
                 };
-                async Task Ask()
+                async Task Ask(string expected)
                 {
                     var reply = await upstream.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(
                         AcpMethods.Client.SessionRequestPermission, question, token);
-                    Assert.AreEqual("allow", ((SelectedPermissionOutcome)reply.Outcome).OptionId);
+                    Assert.AreEqual(expected, ((SelectedPermissionOutcome)reply.Outcome).OptionId);
                 }
-                await Ask();
+                if (separateField) question.Meta = new JsonObject { [GorynychProtocol.MetaQuestionId] = "form:field-one" };
+                await Ask("allow");
                 answered.TrySetResult();
                 await repeat.Task.WaitAsync(token);
-                await Ask();
+                if (separateField) question.Meta![GorynychProtocol.MetaQuestionId] = "form:field-two";
+                await Ask(separateField ? "skip" : "allow");
             },
         };
         await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
@@ -61,6 +69,8 @@ public sealed class ResumableLinkTests
         await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
             """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
         var session = await client.NewSessionAsync();
+        var approvalCount = 0;
+        client.Approve = (_, _) => Task.FromResult(Interlocked.Increment(ref approvalCount) == 1 ? "allow" : "skip");
         var ack = await client.PromptAsync(session, "tool");
         Assert.IsNotNull(ack?["messageId"]);
         await answered.Task.WaitAsync(ct);
@@ -70,8 +80,8 @@ public sealed class ResumableLinkTests
         await LinkHarness.Until(() =>
         {
             lock (client.Updates) return client.Updates.Any(row => (string?)row["stopReason"] == "end_turn");
-        }, "the repeated approval was answered after reconnect");
-        lock (client.Approvals) Assert.HasCount(1, client.Approvals);
+        }, "the approval was answered after reconnect");
+        lock (client.Approvals) Assert.HasCount(separateField ? 2 : 1, client.Approvals);
     }
 
     [TestMethod]
@@ -123,6 +133,76 @@ public sealed class ResumableLinkTests
         {
             lock (client.Updates) return client.Updates.Any(row => (string?)row["stopReason"] == "end_turn");
         }, "live updates continue after the bridge resume");
+    }
+
+    [TestMethod]
+    public async Task V2BridgeStopsRetryingWhenTheKeyedWindowExpiresDuringReconnect()
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Hold = true };
+        var clock = new ManualTime();
+        var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
+        await using var client = new LinkHarness(service, new ResumableLinkOptions
+        {
+            Time = clock, RetryDelays = [TimeSpan.FromMilliseconds(10)],
+            Log = message => { if (message.Contains("lost the connection", StringComparison.Ordinal)) lost.TrySetResult(); },
+        });
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        var session = await client.NewSessionAsync();
+        client.Current.PauseLink();
+        var reply = client.Zed.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
+        {
+            ["sessionId"] = session, ["idempotencyKey"] = "expire",
+            ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "once" }),
+        }, ct);
+        await LinkHarness.Until(() => agent.Prompts.Count == 1, "the submitted prompt reached the agent");
+        client.ConnectGate = new TaskCompletionSource();
+        client.Break();
+        await lost.Task.WaitAsync(ct);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        client.ConnectGate.SetResult();
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reply);
+        StringAssert.Contains(error.Message, "may or may not have been carried out");
+        Assert.HasCount(1, agent.Prompts);
+        agent.Release();
+    }
+
+    [TestMethod]
+    public async Task V2BridgeDoesNotReplayACloseWhoseResponseWasLost()
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Closes = true };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
+        await using var client = new LinkHarness(service);
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        var session = await client.NewSessionAsync();
+        await client.PromptAsync(session, "before close");
+        await LinkHarness.Until(() =>
+        {
+            lock (client.Updates) return client.Updates.Any(row => (string?)row["stopReason"] == "end_turn");
+        }, "the session is retained");
+        client.Current.PauseLink();
+        var close = client.Zed.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = session }, ct);
+        await LinkHarness.Until(() => !service.Agents["turns"].IsLive(session), "the first close took effect");
+        var cancels = agent.Cancels;
+
+        await using var other = await TestClient.ConnectAsync(service);
+        await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = session }, ct);
+        agent.Hold = true;
+        var newer = HostTests.Prompt(other, session, "new work");
+        await LinkHarness.Until(() => agent.Prompts.Contains("new work"), "another client has started work");
+        client.Break();
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => close);
+        StringAssert.Contains(error.Message, "may or may not have been carried out");
+        await LinkHarness.Until(() => client.Log().Contains("connected again"), "the bridge reconnected without the closed session");
+        agent.Release();
+        Assert.AreEqual("end_turn", (string?)(await newer.WaitAsync(ct))?["stopReason"]);
+        Assert.AreEqual(cancels, agent.Cancels);
     }
 
     [TestMethod]

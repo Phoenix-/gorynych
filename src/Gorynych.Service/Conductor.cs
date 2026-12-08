@@ -2196,6 +2196,7 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { feed.LifeGate.Release(); }
         try
         {
+            string? fallbackFormId = null;
             while (true)
             {
                 var client = await feed.WaitForClientAsync(c => c.Accepts(request.Method) && (root is null || c.Subagents.RootOf(sessionId) == root), ct);
@@ -2209,7 +2210,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         outgoing = request with { Params = fallback };
                     }
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
-                        return await FormFallback.AskAsync(client, outgoing, ct);
+                        return await FormFallback.AskAsync(client, outgoing, fallbackFormId ??= SessionFeed.NewMessageId(), ct);
                     var parameters = outgoing.Params?.DeepClone();
                     if (outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
@@ -3363,35 +3364,52 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, string sessionId,
         string? idempotencyKey, CancellationToken ct)
     {
-        if (idempotencyKey is null) return await InsertV2PromptAsync(client, request, SessionFeed.NewMessageId(), ct);
-        // The journal commits the ID with the user message, so retries use the same insertion
-        // boundary and survive a restart in either journal format. The key stays private.
-        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-            FormattableString.Invariant($"gorynych-acp-v2-prompt:{sessionId.Length}:{sessionId}{idempotencyKey}")));
-        var messageId = "keyed-" + Convert.ToHexStringLower(hash);
-        var feed = Feed(sessionId);
-        return new JsonObject
+        if (idempotencyKey is null)
         {
-            ["messageId"] = await feed.InsertKeyedPromptAsync(messageId, async () =>
+            var id = SessionFeed.NewMessageId();
+            await InsertV2PromptAsync(client, request, id, new SessionFeed.V2Insertion(), ct);
+            return new JsonObject { ["messageId"] = id };
+        }
+
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(idempotencyKey));
+        var key = Convert.ToHexStringLower(hash);
+        var feed = Feed(sessionId);
+        var messageId = await feed.InsertKeyedPromptAsync(key, async token =>
+        {
+            var receipt = feed.Journal.ReservePromptReceipt(key, options.Time.GetUtcNow());
+            if (receipt.Existing)
             {
-                if (!feed.Journal.ContainsUserMessage(messageId))
-                    await InsertV2PromptAsync(client, request, messageId, ct);
-            }, ct),
-        };
+                if (!receipt.Handed) throw SessionFeed.UncertainKeyedPrompt();
+                return receipt.MessageId;
+            }
+
+            var id = receipt.MessageId;
+            var insertion = new SessionFeed.V2Insertion(
+                () => feed.Journal.UpdatePromptReceipt(key, id, options.Time.GetUtcNow(), handed: false),
+                () => feed.Journal.UpdatePromptReceipt(key, id, options.Time.GetUtcNow(), handed: true));
+            try { await InsertV2PromptAsync(client, request, id, insertion, token); }
+            catch
+            {
+                if (!insertion.JournalAttempted) feed.Journal.AbandonPromptReceipt(key, id);
+                throw;
+            }
+            return id;
+        }, ct);
+        return new JsonObject { ["messageId"] = messageId };
     }
 
-    async Task<JsonNode?> InsertV2PromptAsync(ClientConnection client, JsonRpcRequest request, string messageId, CancellationToken ct)
+    async Task InsertV2PromptAsync(ClientConnection client, JsonRpcRequest request, string messageId, SessionFeed.V2Insertion insertion,
+        CancellationToken ct)
     {
-        var inserted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var turn = PromptAsync(client, request, ct, messageId, insertedSignal: inserted);
-        await Task.WhenAny(turn, inserted.Task);
-        if (!inserted.Task.IsCompletedSuccessfully)
+        var turn = PromptAsync(client, request, ct, messageId, insertion: insertion);
+        await Task.WhenAny(turn, insertion.Acknowledged.Task);
+        if (!insertion.Acknowledged.Task.IsCompleted)
         {
             await turn;
             throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt was cancelled before insertion.");
         }
         Track(ObserveTurnAsync());
-        return new JsonObject { ["messageId"] = messageId };
+        await insertion.Acknowledged.Task;
 
         async Task ObserveTurnAsync()
         {
@@ -3401,7 +3419,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     internal async Task<JsonNode?> PromptAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct,
-        string? messageId = null, TaskCompletionSource? handedSignal = null, TaskCompletionSource? insertedSignal = null)
+        string? messageId = null, TaskCompletionSource? handedSignal = null, SessionFeed.V2Insertion? insertion = null)
     {
         if (Draining) throw Restarting();
         var prompt = request.ParamsAs<PromptRequest>();
@@ -3445,7 +3463,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             return result = await PromptInProgressAsync(client, request, prompt, use, () => use.Feed.Handed(key), cancelled,
-                () => contentRefused = true, ct, messageId, handedSignal, insertedSignal);
+                () => contentRefused = true, ct, messageId, handedSignal, insertion);
         }
         catch (IOException e) when (LivesOnInHost(e))
         {
@@ -3486,7 +3504,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!IsRestartingRefusal(failure) && !livesOn)
                 await use.Feed.WaitForSteeringAsync();
             if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException &&
-                (insertedSignal is null || insertedSignal.Task.IsCompletedSuccessfully))
+                (insertion is null || insertion.Journaled))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
@@ -3875,7 +3893,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     async Task<JsonNode?> PromptInProgressAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionUse use, Action handed, Func<bool> cancelled,
         Action contentRefused, CancellationToken ct, string? messageId = null, TaskCompletionSource? handedSignal = null,
-        TaskCompletionSource? insertedSignal = null)
+        SessionFeed.V2Insertion? insertion = null)
     {
         var localCommand = IsLocalCommand(HostOf(use.Record), prompt);
         var record = localCommand ? use.Record : Promote(use.Record);
@@ -3889,7 +3907,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // host: the wait ends, and the prompt goes to the next service, as one that got here first.
         try
         {
-            using var waiting = handedSignal is not null || insertedSignal is not null
+            using var waiting = handedSignal is not null || insertion is not null
                 ? CancellationTokenSource.CreateLinkedTokenSource(ct, drainStop.Token) : null;
             await feed.TurnGate.WaitAsync(waiting?.Token ?? (options.Hosts is null ? CancellationToken.None : drainStop.Token));
         }
@@ -3925,13 +3943,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
                 }
             }
-            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertedSignal);
+            if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
             JsonNode? result;
             try
             {
-                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertedSignal);
+                result = await PromptTurnAsync(client, request, prompt, record, rpc, feed, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
             }
             catch (Exception e)
             {
@@ -3953,9 +3971,9 @@ public sealed partial class Conductor : IAsyncDisposable
 
     async Task<JsonNode?> PromptTurnAsync(ClientConnection client, JsonRpcRequest request, PromptRequest prompt, SessionRecord record,
         JsonRpcConnection rpc, SessionFeed feed, Action handed, Func<bool> cancelled, bool localCommand, string? messageId = null, TaskCompletionSource? handedSignal = null,
-        CancellationToken ct = default, TaskCompletionSource? insertedSignal = null)
+        CancellationToken ct = default, SessionFeed.V2Insertion? insertion = null)
     {
-        if (handedSignal is not null || insertedSignal is not null) ct.ThrowIfCancellationRequested();
+        if (handedSignal is not null || insertion is not null) ct.ThrowIfCancellationRequested();
         if (cancelled()) return Cancelled();
         // Journal the user's message, show it to the session's other clients, and use the
         // first prompt as the title until the harness provides one.
@@ -3963,7 +3981,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // The prompt's ID goes with its text: a client on the link never gets its own text live, and
         // drops it when a resume after a reconnect sends it from the journal; the others learn its turn.
         var promptId = PromptIdOf(prompt);
-        List<JsonObject>? blocks = insertedSignal is null ? null : [];
+        List<JsonObject>? blocks = insertion is null ? null : [];
         foreach (var block in prompt.Prompt)
         {
             var meta = new JsonObject();
@@ -3979,7 +3997,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (blocks is not null)
             await feed.PublishV2PromptAsync(blocks, () => store.Touch(record.SessionId),
-                insertedSignal!, cancelled, ct);
+                insertion!, cancelled, ct);
         await ProvisionalTitleAsync(feed, record, rpc, prompt.Prompt);
         // A turn outlives the client that started it: closing the GUI must not stop the agent.
         // Stopping a turn is an explicit session/cancel, which must reach the agent after the
@@ -3992,7 +4010,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.ForwardGate.WaitAsync(CancellationToken.None);
             try
             {
-                if (handedSignal is not null) ct.ThrowIfCancellationRequested();
+                if (handedSignal is not null || insertion?.Keyed == true) ct.ThrowIfCancellationRequested();
                 if (cancelled()) return Cancelled();
                 // Read the trusted stored assignment at admission, after the turn gates.
                 var assignment = store.Get(record.SessionId)?.SpawnAssignment;
@@ -4007,6 +4025,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 response = await rpc.StartRequestAsync(request.Method, forwarded, CancellationToken.None);
                 handed();
                 handedSignal?.TrySetResult();
+                insertion?.AfterHandoff();
             }
             finally
             {
@@ -4301,6 +4320,8 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task CloseV2Async(ClientConnection client, string sessionId, CancellationToken ct)
     {
         var feed = Feed(sessionId);
+        if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
+            throw BackgroundCloseUnavailable();
         feed.CancelV2Prompts();
         try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }); }
         catch (IOException) when (store.Get(sessionId) is not { } current || HostOf(current).RouteOf(sessionId) is null)
@@ -4310,25 +4331,35 @@ public sealed partial class Conductor : IAsyncDisposable
         await client.WithdrawV2RequestsAsync(sessionId);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, cleanupStop.Token);
         deadline.CancelAfter(MoveCloseTimeout);
-        try { await feed.DetachV2AfterIdleAsync(client, deadline.Token); }
+        try { await feed.WaitForV2IdleAsync(client, deadline.Token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && !cleanupStop.IsCancellationRequested)
         {
             throw new JsonRpcException(JsonRpcException.InternalError, "The agent did not finish cancelling the session before close timed out.");
         }
-        // Reuse draft handling and resource ownership rules for the last watcher. Another
-        // connection remains attached, including a v1 client with a prompt still queued.
-        await CloseAsync(client, sessionId, ct);
-        if (store.Get(sessionId) is not { Draft: false, Deleted: false } record || feed.Clients().Length != 0) return;
-        var host = HostOf(record);
         await feed.LifeGate.WaitAsync(ct);
         try
         {
-            if (feed.Clients().Length == 0 && feed.Users == 0 && host.RouteOf(sessionId) is { CanClose: true } route &&
-                !await CloseInAgentAsync(host, route.Rpc, sessionId, ct, deadline.Token))
+            var host = store.Get(sessionId) is { Deleted: false } record ? HostOf(record) : null;
+            var route = host?.RouteOf(sessionId);
+            var canClose = feed.UsersOutsideBackground == 0 && !feed.Clients().Any(watcher => watcher != client) &&
+                route is { CanClose: true };
+            // Only negotiated ACP v2 promises that native close stops independent background work.
+            var stopsBackground = canClose && host!.IsUpstreamV2(route!.Rpc);
+            if (feed.HasBackgroundWork && !stopsBackground) throw BackgroundCloseUnavailable();
+            if (canClose && !await CloseInAgentAsync(host!, route!.Rpc, sessionId, ct, deadline.Token))
                 throw new JsonRpcException(JsonRpcException.InternalError, "The agent could not close the native session.");
+            if (stopsBackground) feed.ReleaseBackground();
+            else if (feed.HasBackgroundWork) throw BackgroundCloseUnavailable();
+            // Detach only after the close can succeed. The publication gate fences late
+            // updates before the close response, including when another watcher is attached.
+            await feed.DetachV2Async(client, ct);
         }
         finally { feed.LifeGate.Release(); }
+        await CloseAsync(client, sessionId, ct);
     }
+
+    static JsonRpcException BackgroundCloseUnavailable() =>
+        new(JsonRpcException.InternalError, "The session still has background work and its native session cannot be closed.");
 
     // ---------------------------------------------------------------- drafts and deletion
 

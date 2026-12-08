@@ -26,6 +26,8 @@ public sealed class ResumableLinkOptions
 
     /// <summary>How long one request of the handshake (<c>initialize</c>, a <c>session/resume</c>) may take.</summary>
     public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
 /// <summary>
@@ -52,6 +54,7 @@ public sealed class ResumableLinkOptions
 public sealed class ResumableLink
 {
     static readonly JsonSerializerOptions Wire = AcpJson.TextOptions;
+    internal static readonly TimeSpan KeyedV2RetryWindow = TimeSpan.FromMinutes(2);
 
     readonly Stream clientInput;
     readonly Stream clientOutput;
@@ -211,8 +214,8 @@ public sealed class ResumableLink
         if (method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete && request.SessionId is { } closed)
             lock (state)
             {
-                // V2 closes only once the agent has acknowledged it. If the connection
-                // drops first, resume the session so the retried close can stop its work.
+                // V2 tracks the session until it sees the close result or loses the
+                // connection during that close.
                 if (!acceptedV2) UntrackSession(closed);
             }
         message["id"] = request.Id;
@@ -362,12 +365,13 @@ public sealed class ResumableLink
             var behind = sessionId is not null && outbox.Any(q => SessionOf(q) == sessionId);
             if (current is { IsLost: false } connection && !behind && !hold)
             {
-                if (request is not null) lock (state) request.Generation = connection.Generation;
+                if (request is not null)
+                    lock (state) MarkSent(request, connection);
                 if (await TryWriteAsync(connection, message)) return;
                 if (request is not null)
                     lock (state)
                     {
-                        if (UnkeyedV2Prompt(request)) return; // the failed write may have arrived
+                        if (UnsafeV2Retry(request)) return; // the failed write may have arrived
                         request.Generation = 0;
                     }
             }
@@ -666,8 +670,9 @@ public sealed class ResumableLink
         if (sessionId is null) return null;
         var toolCall = method switch
         {
-            AcpMethods.Client.SessionRequestPermission => Text(@params!["toolCall"]?["toolCallId"]) ??
-                Text(@params["subject"]?["toolCall"]?["toolCallId"]),
+            AcpMethods.Client.SessionRequestPermission => Text(@params!["_meta"]?[GorynychProtocol.MetaQuestionId]) is { } question
+                ? "question:" + question
+                : Text(@params["toolCall"]?["toolCallId"]) ?? Text(@params["subject"]?["toolCall"]?["toolCallId"]),
             AcpMethods.Client.ElicitationCreate => Text(@params!["toolCallId"]) ?? Text(@params["message"]),
             _ => null,
         };
@@ -728,13 +733,14 @@ public sealed class ResumableLink
                         again.Add(request);
                         break;
                     default:
+                        if (acceptedV2 && request.Method == AcpMethods.Agent.SessionClose && request.SessionId is { } closing)
+                            UntrackSession(closing);
                         Forget(request);
                         failed.Add(request);
                         break;
                 }
         foreach (var request in failed)
-            await AnswerAsync(request, Error(JsonRpcException.InternalError,
-                $"The connection to the Gorynych service was lost while {request.Method} was on its way, so it may or may not have been carried out."));
+            await ReportUncertainAsync(request);
         foreach (var request in over) await AnswerAsync(request, Outcome(request.Ended!));
         Log("lost the connection to the service; connecting again");
         _ = Task.Run(ReconnectAsync);
@@ -746,13 +752,26 @@ public sealed class ResumableLink
     // without accidentally inserting a second message.
     Policy ReconnectPolicy(Upstream request)
     {
-        if (acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt)
-            return UnkeyedV2Prompt(request) ? Policy.Fail : Policy.Again;
+        if (UnsafeV2Retry(request)) return Policy.Fail;
+        if (acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt) return Policy.Again;
         return PolicyOf(request.Method);
     }
 
-    bool UnkeyedV2Prompt(Upstream request) => acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt &&
-        Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 };
+    bool UnsafeV2Retry(Upstream request) => acceptedV2 &&
+        (request.Method == AcpMethods.Agent.SessionClose || request.Method == AcpMethods.Agent.SessionPrompt &&
+            (Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 } || KeyedRetryExpired(request)));
+
+    bool KeyedRetryExpired(Upstream request) => acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt &&
+        request.FirstSentAt is { } sent && options.Time.GetElapsedTime(sent) >= KeyedV2RetryWindow;
+
+    void MarkSent(Upstream request, Connection connection)
+    {
+        request.Generation = connection.Generation;
+        request.FirstSentAt ??= options.Time.GetTimestamp();
+    }
+
+    Task ReportUncertainAsync(Upstream request) => AnswerAsync(request, Error(JsonRpcException.InternalError,
+        $"The connection to the Gorynych service was lost while {request.Method} was on its way, so it may or may not have been carried out."));
 
     /// <summary>
     /// What happens to a client's request that was on its way when the connection went: a prompt stays
@@ -993,14 +1012,26 @@ public sealed class ResumableLink
             for (var i = 0; i < waiting.Count; i++)
             {
                 var (message, request) = waiting[i];
-                if (request is not null) lock (state) request.Generation = connection.Generation;
+                var expired = false;
+                if (request is not null)
+                    lock (state)
+                    {
+                        expired = KeyedRetryExpired(request);
+                        if (expired) Forget(request);
+                        else MarkSent(request, connection);
+                    }
+                if (expired)
+                {
+                    await ReportUncertainAsync(request!);
+                    continue;
+                }
                 if (await TryWriteAsync(connection, message)) continue;
                 // Lost again: the rest waits for the next one (LostAsync takes the one sent).
                 var remaining = i;
                 if (request is not null)
                     lock (state)
                     {
-                        if (UnkeyedV2Prompt(request)) remaining++; // LostAsync reports uncertainty
+                        if (UnsafeV2Retry(request)) remaining++; // LostAsync reports uncertainty
                         else request.Generation = 0;
                     }
                 outbox.AddRange(waiting.Skip(remaining));
@@ -1297,6 +1328,7 @@ public sealed class ResumableLink
 
         /// <summary>The connection it went out on; 0 while it waits to go.</summary>
         public int Generation { get; set; }
+        public long? FirstSentAt { get; set; }
 
         /// <summary>A prompt in flight when its connection went: answered by how its turn ends.</summary>
         public bool Held { get; set; }

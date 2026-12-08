@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
@@ -14,7 +15,7 @@ internal static class FormFallback
 {
     public const string SkipOptionId = "skip";
 
-    public static async Task<JsonNode?> AskAsync(ClientConnection client, JsonRpcRequest request, CancellationToken ct)
+    public static async Task<JsonNode?> AskAsync(ClientConnection client, JsonRpcRequest request, string formId, CancellationToken ct)
     {
         if (request.ParamsAs<CreateElicitationRequest>() is not ElicitationFormMode form)
             return Respond(new CreateElicitationResponseDecline());
@@ -60,6 +61,7 @@ internal static class FormFallback
                     Status = ToolCallStatus.Pending,
                 },
                 Options = options,
+                Meta = client.IsV2 ? new JsonObject { [GorynychProtocol.MetaQuestionId] = $"{formId}:{key}" } : null,
             };
             var response = await client.AskPermissionAsync(asked, ct);
             if (response.Outcome is not SelectedPermissionOutcome { OptionId: var id } || !id.StartsWith("choice:", StringComparison.Ordinal))

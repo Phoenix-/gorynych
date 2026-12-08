@@ -269,6 +269,7 @@ public static class GorynychProtocol
     public const string MetaForegroundState = "gorynych/foregroundState";
     // Native ACP v2 foreground observation for the v2 client face only.
     public const string MetaUpstreamForeground = "gorynych/upstreamForeground";
+    public const string MetaQuestionId = "gorynych/questionId";
     public const string MetaCodexLoadedIdle = "gorynych/_codexLoadedIdle";
     public const string MethodCodexProvisionalIdle = "_gorynych/codex_provisional_idle";
     public const string MethodHostCodexProvisionalIdle = "_gorynych/host_codex_provisional_idle";

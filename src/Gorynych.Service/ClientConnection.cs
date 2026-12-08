@@ -102,7 +102,11 @@ internal sealed class ClientConnection
     internal async Task WithdrawV2RequestsAsync(string sessionId) =>
         await v2Requests.GetOrAdd(sessionId, static _ => new()).CancelAsync();
 
-    internal void ResetV2Requests(string sessionId) => v2Requests.TryRemove(sessionId, out _);
+    internal void ResetV2Requests(string sessionId)
+    {
+        if (v2Requests.TryGetValue(sessionId, out var lifetime) && lifetime.IsCancellationRequested)
+            v2Requests.TryRemove(new KeyValuePair<string, CancellationTokenSource>(sessionId, lifetime));
+    }
 
     internal async Task<RequestPermissionResponse> AskPermissionAsync(RequestPermissionRequest request, CancellationToken ct)
     {

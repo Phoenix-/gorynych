@@ -230,7 +230,9 @@ public sealed class ClientV2FaceTests
     }
 
     [TestMethod]
-    public async Task ClosingV2WithdrawsTheApprovalBeforeAnswering()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ClosingV2WithdrawsTheApprovalBeforeAnswering(bool refusedFirst)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -267,6 +269,17 @@ public sealed class ClientV2FaceTests
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Ask before closing"), ct);
         await asked.Task.WaitAsync(ct);
+        if (refusedFirst)
+        {
+            await using var shared = await TestClient.ConnectAsync(service);
+            await shared.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
+            service.Feed(Session).PinBackground();
+            var failed = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(
+                AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = Session }, ct));
+            StringAssert.Contains(failed.Message, "still has background work");
+            Assert.IsFalse(approval.IsCancellationRequested);
+            service.Feed(Session).ReleaseBackground();
+        }
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = Session }, ct);
         Assert.IsTrue(client.Rows.Any(row => (string?)row["stopReason"] == "cancelled"));
         Assert.IsTrue(approval.IsCancellationRequested, "the permission is withdrawn before the close response");
@@ -326,7 +339,43 @@ public sealed class ClientV2FaceTests
     }
 
     [TestMethod]
-    public async Task KeyedPromptWithFailedJournalAppendCanBeRetried()
+    public async Task KeyedAckWaitsForHandoffAfterTheWholeMessageIsJournaled()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        var created = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var session = (string)created!["sessionId"]!;
+        var feed = service.Feed(session);
+        var prompt = Keyed(session, "two-blocks", "first");
+        prompt["prompt"]!.AsArray().Add(new JsonObject { ["type"] = "text", ["text"] = "second" });
+        await feed.ForwardGate.WaitAsync(ct);
+        Task<JsonNode?> ack;
+        try
+        {
+            ack = await client.Rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, prompt, ct);
+            await LinkHarness.Until(() => client.Rows.Count(row => (string?)row["sessionUpdate"] == "user_message_chunk") == 2,
+                "both blocks were journaled");
+            Assert.IsFalse(ack.IsCompleted);
+            Assert.IsEmpty(agent.Prompts);
+        }
+        finally { feed.ForwardGate.Release(); }
+        var result = await ack.WaitAsync(ct);
+        var messageId = (string?)result?["messageId"];
+        Assert.IsNotNull(messageId);
+        Assert.IsTrue(client.Rows.Where(row => (string?)row["sessionUpdate"] == "user_message_chunk")
+            .All(row => (string?)row["messageId"] == messageId));
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["stopReason"] == "end_turn"), "the submitted turn ended");
+        Assert.HasCount(1, agent.Prompts);
+    }
+
+    [TestMethod]
+    public async Task FaultedKeyedJournalAppendLeavesAnUncertainReceipt()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -349,10 +398,159 @@ public sealed class ClientV2FaceTests
         Assert.IsEmpty(agent.Prompts);
 
         journal.BeforeWrite = null;
-        var accepted = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Keyed(session, "fault-key", "test"), ct);
+        var uncertain = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(
+            AcpMethods.Agent.SessionPrompt, Keyed(session, "fault-key", "test"), ct));
+        StringAssert.Contains(uncertain.Message, "handoff is uncertain");
+        Assert.IsEmpty(agent.Prompts);
+        var accepted = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Keyed(session, "fresh-key", "test"), ct);
         Assert.IsNotNull(accepted?["messageId"]);
         await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["stopReason"] == "end_turn"), "retry completed exactly one turn");
         Assert.HasCount(1, agent.Prompts);
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    public async Task PendingReceiptIsUncertainAfterRestartWithPartialOrCompleteJournal(int writtenBlocks)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        var data = TestDirs.New();
+        Conductor Start() => new(new ConductorOptions { DataDirectory = data, ServiceId = "test-service", AcpV2 = true }, [agent]);
+        var cwd = Path.GetTempPath();
+        string session;
+        await using (var first = Start())
+        {
+            await using var a = await ConnectAsync(first, 2, ct);
+            var created = await a.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = cwd }, ct);
+            session = (string)created!["sessionId"]!;
+            first.Store.Update(session, "turns", row => row.Draft = false);
+            var journal = first.Feed(session).Journal;
+            var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("pending-key")));
+            var pending = journal.ReservePromptReceipt(digest, DateTimeOffset.UtcNow);
+            for (var index = 0; index < writtenBlocks; index++)
+                journal.AppendMany([UserChunk(pending.MessageId, $"block {index}")]);
+        }
+
+        await using var next = Start();
+        await using var b = await ConnectAsync(next, 2, ct);
+        await b.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = session, ["cwd"] = cwd }, ct);
+        var retry = Keyed(session, "pending-key", "block 0");
+        retry["prompt"]!.AsArray().Add(new JsonObject { ["type"] = "text", ["text"] = "block 1" });
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => b.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, retry, ct));
+        StringAssert.Contains(error.Message, "handoff is uncertain");
+        Assert.IsEmpty(agent.Prompts);
+    }
+
+    [TestMethod]
+    public void KeyedReceiptOutlivesTrimAndAForgottenKeyGetsAFreshMessageId()
+    {
+        var path = Path.Combine(TestDirs.New(), "receipt-test.jsonl");
+        const int maxEntries = 16;
+        var journal = new SessionJournal(path, maxEntries);
+        var now = DateTimeOffset.UtcNow;
+        var first = journal.ReservePromptReceipt("key", now);
+        journal.AppendMany([UserChunk(first.MessageId, "original")]);
+        journal.UpdatePromptReceipt("key", first.MessageId, now, handed: true);
+        var later = now + SessionJournal.PromptReceiptRetention + TimeSpan.FromMinutes(1);
+        Assert.AreEqual(first.MessageId, journal.ReservePromptReceipt("key", later).MessageId, "a retained message still keeps its key");
+        for (var i = 0; i < maxEntries * 4; i++) journal.AppendMany([UserChunk($"new-{i}", $"new {i}")]);
+        Assert.IsFalse(journal.ReadAll().Any(row => (string?)row["messageId"] == first.MessageId), "the original message is trimmed");
+
+        var reopened = new SessionJournal(path, maxEntries);
+        var recent = reopened.ReservePromptReceipt("key", now + TimeSpan.FromMinutes(5));
+        Assert.IsTrue(recent is { Handed: true, Existing: true });
+        Assert.AreEqual(first.MessageId, recent.MessageId);
+        var forgotten = reopened.ReservePromptReceipt("key", later);
+        Assert.IsFalse(forgotten.Existing);
+        Assert.AreNotEqual(first.MessageId, forgotten.MessageId);
+    }
+
+    static JsonObject UserChunk(string messageId, string text) => new()
+    {
+        ["sessionUpdate"] = "user_message_chunk", ["messageId"] = messageId,
+        ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+    };
+
+    [TestMethod]
+    public async Task CancellingACoalescedWaiterWithdrawsThePendingSubmission()
+    {
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "cancel-keyed.jsonl"), 16);
+        var feed = new SessionFeed("session", journal);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var leader = feed.InsertKeyedPromptAsync("key", async token =>
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return "unused";
+        }, deadline.Token);
+        await entered.Task.WaitAsync(deadline.Token);
+        using var cancel = new CancellationTokenSource();
+        var waiter = feed.InsertKeyedPromptAsync("key", _ => throw new AssertFailedException("the duplicate dispatched"), cancel.Token);
+        await cancel.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => waiter.WaitAsync(deadline.Token));
+        var outcome = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => leader.WaitAsync(deadline.Token));
+        Assert.AreEqual(JsonRpcException.RequestCancelled, outcome.Code);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task V2CloseKeepsTheAttachmentWhenItCannotStopBackground(bool shared)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        await using var watcher = await TestClient.ConnectAsync(service);
+        var result = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var session = (string)result!["sessionId"]!;
+        if (shared)
+            await watcher.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = session }, ct);
+        var feed = service.Feed(session);
+        feed.PinBackground();
+        var failed = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(
+            AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = session }, ct));
+        StringAssert.Contains(failed.Message, "still has background work");
+        Assert.IsTrue(feed.HasBackgroundWork);
+        Assert.HasCount(shared ? 2 : 1, feed.Clients());
+        feed.ReleaseBackground();
+    }
+
+    [TestMethod]
+    public async Task V2CloseReleasesBackgroundAfterTheNativeV2Close()
+    {
+        const string name = "claude-acp";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter(name, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Session },
+            "session/close" => new JsonObject(),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true,
+        }, [new V2Upstream(agent)]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
+        {
+            ["cwd"] = Path.GetTempPath(), ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name },
+        }, ct);
+        var feed = service.Feed(Session);
+        feed.PinBackground();
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = Session }, ct);
+        CollectionAssert.Contains(agent.Methods, "session/close");
+        Assert.IsFalse(feed.HasBackgroundWork);
+        Assert.IsEmpty(feed.Clients());
     }
 
     [TestMethod]
@@ -690,21 +888,30 @@ public sealed class ClientV2FaceTests
                 case AcpMethods.Agent.SessionPrompt:
                     answered.SetResult(await host.Rpc.SendRequestAsync(AcpMethods.Client.ElicitationCreate, JsonNode.Parse("""
                         {"mode":"form","message":"Pick a color","sessionId":"v2-face-session","toolCallId":"pick",
-                         "requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Color","enum":["red","blue"]}},"required":["color"]}}
+                         "requestedSchema":{"type":"object","properties":{
+                           "color":{"type":"string","title":"Color","enum":["red","blue"]},
+                           "shape":{"type":"string","title":"Shape","enum":["circle","square"]}},"required":["color","shape"]}}
                         """), token));
                     return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
                 default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
             }
         });
         await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        var ids = new HashSet<string>();
         await using var client = await ConnectAsync(service, 2, ct, req =>
         {
             CheckPermission(req, "pick");
+            var id = (string?)req.Params?["_meta"]?[GorynychProtocol.MetaQuestionId];
+            Assert.IsNotNull(id);
+            Assert.IsTrue(ids.Add(id));
             return Select("choice:0");
         });
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Ask me"), ct);
-        Assert.AreEqual("red", (string?)(await answered.Task.WaitAsync(ct))?["content"]?["color"]);
+        var content = (await answered.Task.WaitAsync(ct))?["content"];
+        Assert.AreEqual("red", (string?)content?["color"]);
+        Assert.AreEqual("circle", (string?)content?["shape"]);
+        Assert.HasCount(2, ids);
     }
 
     [TestMethod]

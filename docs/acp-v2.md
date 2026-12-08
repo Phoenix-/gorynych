@@ -259,12 +259,20 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      an explicit full replay. V2 close cancels foreground and held v2 submissions
      before releasing the calling connection. In mixed sessions, other watchers retain
      their attachment and the v1 prompt queue keeps its existing cancellation scope.
-     The last watcher releases the native session when its adapter supports close.
+     A close with known background work succeeds only when an exclusive negotiated
+     v2 native route confirms it stopped the work. Otherwise the client gets an
+     error and stays attached.
      On pipe reconnect the bridge synchronizes retained history with standard v2
-     resume, then retries unacknowledged keyed prompts. An unkeyed prompt whose reply
-     was lost is reported as uncertain. The key deterministically identifies the
-     journaled user message and survives a restart in either journal format while
-     that message is retained. The raw key is private.
+     resume, then retries unacknowledged keyed prompts within two minutes of their
+     first send. It reports uncertainty for a close with a lost response and for
+     prompt requests it cannot safely retry. Fallback form fields carry distinct
+     approval IDs so a reconnected client only reuses an answer to the same field.
+     The service stores a bounded receipt next to the journal. It writes the
+     pending receipt before journaling the message, then confirms handoff after the
+     full journal append and adapter request write. An outstanding pending receipt
+     reports uncertainty on retry. Receipts outlive trim for at least 24 hours and
+     are kept longer while their messages are retained. The receipt contains a key
+     digest and a fresh message ID. The raw key is private.
      Use `gorynych-test` with `--acp-v2`, `--idempotency-key` and `--insert-only` to check a
      retry after the service restarts.
    - **4c.** Complete config-option actions, foreground permission and background
