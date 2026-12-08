@@ -172,10 +172,11 @@ public sealed class UpstreamAirTasksTests
     }
 
     [TestMethod]
+    [DataRow("claude-acp")]
+    [DataRow("codex-acp")]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task HostedV2BackgroundSnapshotKeepsDetachedSessionOnItsOldHostUntilCleared()
+    public async Task HostedV2BackgroundSnapshotKeepsDetachedSessionOnItsOldHostUntilCleared(string name)
     {
-        const string name = "claude-acp";
         var dir = TestDirs.New();
         var live = new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = "bash-terminal" },
             Tool("workflow"), new JsonObject { ["type"] = "subagent", ["sessionId"] = "child" },
@@ -278,17 +279,20 @@ public sealed class UpstreamAirTasksTests
     }
 
     [TestMethod]
-    [DataRow(2, 2, false, false)]
-    [DataRow(2, 2, true, false)]
-    [DataRow(1, 2, false, false)]
-    [DataRow(1, 2, true, false)]
-    [DataRow(2, 1, false, false)]
-    [DataRow(2, 1, true, false)]
-    [DataRow(2, 1, false, true)]
-    [DataRow(2, 1, true, true)]
-    public async Task ReopenReplacesThePreviousProcessBackground(int firstVersion, int nextVersion, bool reannounce, bool hosted)
+    [DataRow("claude-acp", 2, 2, false, false)]
+    [DataRow("claude-acp", 2, 2, true, false)]
+    [DataRow("claude-acp", 1, 2, false, false)]
+    [DataRow("claude-acp", 1, 2, true, false)]
+    [DataRow("claude-acp", 2, 1, false, false)]
+    [DataRow("claude-acp", 2, 1, true, false)]
+    [DataRow("claude-acp", 2, 1, false, true)]
+    [DataRow("claude-acp", 2, 1, true, true)]
+    [DataRow("codex-acp", 2, 2, true, false)]
+    [DataRow("codex-acp", 2, 2, true, true)]
+    [DataRow("codex-acp", 1, 2, true, true)]
+    [DataRow("codex-acp", 2, 1, false, true)]
+    public async Task ReopenReplacesThePreviousProcessBackground(string name, int firstVersion, int nextVersion, bool reannounce, bool hosted)
     {
-        const string name = "claude-acp";
         var generation = 0;
         var native = new ScriptedAdapter(name, async (agent, req, _) =>
         {
@@ -299,7 +303,7 @@ public sealed class UpstreamAirTasksTests
                         return ScriptedAgent.Init(load: true, resume: false, close: true);
                     return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
                 case "session/load":
-                    await Send(agent, AirReplayEnd());
+                    if (name == "claude-acp") await Send(agent, AirReplayEnd());
                     if (generation == 1) await Send(agent, Spawn("old-air", "shell", "old"));
                     else if (reannounce) await Send(agent, Spawn("new-air", "shell", "new"));
                     return new JsonObject();

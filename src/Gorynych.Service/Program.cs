@@ -253,8 +253,8 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
     new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
-    ClaudeAcpAdapter(line, dataDirectory),
-    new UpstreamAdapter("codex-acp", line.Value("--codex-acp-executable"), Path.Combine(dataDirectory, "codex-acp"), ServiceLog.Info),
+    UpstreamAcpAdapter(line, dataDirectory, "claude-acp"),
+    UpstreamAcpAdapter(line, dataDirectory, "codex-acp"),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = line.Value("--omp-executable"), Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
     {
@@ -264,10 +264,10 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
     }),
 ];
 
-static IAgentAdapter ClaudeAcpAdapter(CommandLine line, string dataDirectory)
+static IAgentAdapter UpstreamAcpAdapter(CommandLine line, string dataDirectory, string name)
 {
-    var adapter = new UpstreamAdapter("claude-acp", line.Value("--claude-acp-executable"),
-        Path.Combine(dataDirectory, "claude-acp"), ServiceLog.Info);
+    var adapter = new UpstreamAdapter(name, line.Value($"--{name}-executable"),
+        Path.Combine(dataDirectory, name), ServiceLog.Info);
     return line.Flag("--upstream-acp-v2") ? new UpstreamV2Adapter(adapter) : adapter;
 }
 
@@ -283,8 +283,7 @@ static List<string> AdapterArguments(CommandLine line, string adapter)
         "codex" => ([], ["--peer-turn-replies"]),
         "dsh" => ([], ["--no-peers"]),
         "omp" => (["--omp-executable"], ["--no-peers"]),
-        "claude-acp" => (["--claude-acp-executable"], ["--upstream-acp-v2"]),
-        "codex-acp" => (["--codex-acp-executable"], []),
+        "claude-acp" or "codex-acp" => ([$"--{adapter}-executable"], ["--upstream-acp-v2"]),
         _ => ([], []),
     };
     if ((adapter is "claude" or "codex" || adapter == "claude-acp" && line.Flag("--upstream-acp-v2")) &&

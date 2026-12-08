@@ -14,6 +14,7 @@ internal sealed class UpstreamV2Session
     PromptExchange? prompt;
     bool foregroundActive;
     TaskCompletionSource? replay;
+    bool replayComplete;
     ProjectedUpdate? pendingMessage;
     internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId);
     readonly HashSet<(string Kind, string Id)> chunked = [];
@@ -109,6 +110,13 @@ internal sealed class UpstreamV2Session
             if (ReferenceEquals(prompt, exchange)) prompt = null;
     }
 
+    public bool Reopening { get { lock (gate) return replay is not null; } }
+
+    public void ResetReplayCompletion()
+    {
+        lock (gate) replayComplete = false;
+    }
+
     public Task BeginReplay()
     {
         lock (gate)
@@ -116,6 +124,7 @@ internal sealed class UpstreamV2Session
             if (replay is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session is already replaying.");
             updates = new UpstreamV2Updates();
+            replayComplete = false;
             chunked.Clear();
             return (replay = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
@@ -141,7 +150,8 @@ internal sealed class UpstreamV2Session
             if (replay is null || replay.Task.IsCompleted) prompt?.ObserveTool(child, row);
     }
 
-    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row, bool emitBackground = true)
+    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row, bool emitBackground = true,
+        bool projectSubagents = false, bool ownerReopening = false)
     {
         lock (gate)
         {
@@ -194,6 +204,16 @@ internal sealed class UpstreamV2Session
                     break;
                 case "replay_complete":
                     break;
+                case "subagent_update" when projectSubagents:
+                    var announcement = row.DeepClone().AsObject();
+                    // The v1 child transcript is read-only through its owning session.
+                    announcement.Remove("capabilities");
+                    string? marker = null;
+                    if (row["state"] is JsonObject && (replayComplete || replay is null && !ownerReopening))
+                        marker = replay is not null || ownerReopening
+                            ? GorynychProtocol.MetaSubagentSnapshot : GorynychProtocol.MetaSubagentLiveState;
+                    AddUpdate(output, announcement, capturePromptId, marker);
+                    break;
                 case "tool_call_update" when replay is null || replay.Task.IsCompleted:
                     prompt?.ObserveTool(null, row);
                     AddUpdate(output, row, capturePromptId);
@@ -213,7 +233,7 @@ internal sealed class UpstreamV2Session
             pendingMessage = new(row, capturePromptId);
     }
 
-    void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId)
+    void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId, string? subagentStateMarker = null)
     {
         var kind = UpdateMetadata.Text(row["sessionUpdate"]);
         if (kind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" &&
@@ -224,6 +244,11 @@ internal sealed class UpstreamV2Session
         }
 
         if (updates.Convert(row) is not { } update) return;
+        if (subagentStateMarker is not null)
+        {
+            if (update["_meta"] is not JsonObject meta) update["_meta"] = meta = new JsonObject();
+            meta[subagentStateMarker] = true;
+        }
         if (UpdateMetadata.Text(update["sessionUpdate"]) == "user_message_chunk" &&
             UpdateMetadata.Text(update["messageId"]) is { } userId && legacyUserIds.TryGetValue(userId, out var legacyId))
             update["messageId"] = legacyId;
@@ -240,6 +265,7 @@ internal sealed class UpstreamV2Session
             switch (UpdateMetadata.Text(row["sessionUpdate"]))
             {
                 case "replay_complete":
+                    replayComplete = true;
                     replay?.TrySetResult();
                     break;
                 case "state_update" when replay is null || replay.Task.IsCompleted:

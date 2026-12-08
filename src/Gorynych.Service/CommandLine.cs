@@ -66,7 +66,7 @@ internal sealed class CommandLine
           --default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp
           --omp-executable <path>
           --claude-acp-executable <path>  --codex-acp-executable <path>
-          --upstream-acp-v2                     negotiate preview ACP v2 with claude-acp (default off)
+          --upstream-acp-v2                     negotiate preview ACP v2 with upstream agents (default off)
           --claude-model <model>
           --unload-after <minutes>              how long an idle session with no client stays loaded (default 10)
           --claude-transport headless|tui

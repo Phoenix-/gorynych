@@ -236,7 +236,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             throw;
         }
         ServiceLog.Info($"{Name}: initialized {init.AgentInfo?.Name} {init.AgentInfo?.Version}");
-        var link = new HostLink(rpc, init) { Current = true, AirTasks = airTasks };
+        var link = new HostLink(rpc, init) { Current = true, AirTasks = UpstreamV2Projection.IsNegotiated(init.Meta) ? null : airTasks };
         var previous = instance;
         List<HostLink> old;
         lock (linksGate)
@@ -922,9 +922,15 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
 
     internal bool PrefersUpstreamV2 => adapter is UpstreamV2Adapter;
 
+    internal bool IsUpstreamV2(JsonRpcConnection? rpc)
+    {
+        if (rpc is null) return false;
+        lock (linksGate) return UpstreamV2Projection.IsNegotiated(links.FirstOrDefault(link => link.Rpc == rpc)?.Info.Meta);
+    }
+
     internal bool SteersOn(JsonRpcConnection? rpc)
     {
-        if (rpc is null || Name != "claude-acp") return Steers;
+        if (rpc is null || !UpstreamAirTasks.Supports(Name)) return Steers;
         lock (linksGate) return AcpSteering.Supports(links.FirstOrDefault(link => link.Rpc == rpc)?.Info);
     }
 

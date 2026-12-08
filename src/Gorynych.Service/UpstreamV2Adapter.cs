@@ -26,7 +26,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
         var (input, output) = link.AgentEnd;
         var local = new JsonRpcConnection(input, output, name + " compatibility");
         var upstream = new JsonRpcConnection(native.Input, native.Output, name + " upstream");
-        var connection = new UpstreamV2Connection(local, upstream);
+        var connection = new UpstreamV2Connection(local, upstream, name);
         connection.Start();
 
         var service = link.ClientEnd;
@@ -47,7 +47,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
 }
 
 /// <summary>Projects a negotiated ACP connection onto the host's v1 adapter contract.</summary>
-internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream)
+internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream, string name)
 {
     readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
@@ -56,6 +56,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     readonly string peerStream = Guid.NewGuid().ToString("N");
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
+    bool v2Steering;
     sealed record PromptWrite(long Sequence)
     {
         public readonly TaskCompletionSource Written = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -109,15 +110,17 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
                 receiver.TryGetValue<bool>(out var enabled) && enabled;
             v1.Meta?.Remove(GorynychProtocol.CapPeerTerminalReceiver);
             var selected = await UpstreamAcpHandshake.InitializeAsync(upstream, v1, v2, ct);
-            peerTerminal = acceptsPeerTerminal && selected is UpstreamAcpHandshake.Version2;
-            Volatile.Write(ref handshake, selected);
-            ServiceLog.Info($"claude-acp: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
-            return selected switch
+            peerTerminal = name == "claude-acp" && acceptsPeerTerminal && selected is UpstreamAcpHandshake.Version2;
+            var projected = selected switch
             {
                 UpstreamAcpHandshake.Version1 one => AcpJson.ToNode(one.Response),
-                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal),
+                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal, preserveSteering: name == "codex-acp"),
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
+            v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
+            Volatile.Write(ref handshake, selected);
+            ServiceLog.Info($"{name}: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
+            return projected;
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
@@ -132,7 +135,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             finally { PromptWritten(sessionId, request.Sequence); }
         }
         if (!IsV2) return await upstream.SendRequestAsync(request.Method, request.Params, ct);
-        if (request.Method == GorynychProtocol.MethodSteering)
+        if (request.Method == GorynychProtocol.MethodSteering && !v2Steering)
             throw AcpSteering.Refused("notSupported", "The upstream ACP v2 connection has no insert-only steering operation.");
 
         switch (request.Method)
@@ -191,6 +194,9 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     {
         var sessionId = (string)parameters["sessionId"]!;
         var replay = session.BeginReplay();
+        if (name == "codex-acp")
+            foreach (var (child, projected) in sessions)
+                if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
         var opening = openSessions.TryAdd(sessionId, 0);
         try
         {
@@ -333,7 +339,9 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
 
         var session = Session(id);
         // The parent snapshot already accounts for background child sessions on the v1 face.
-        foreach (var projection in session.Updates(update, emitBackground: owner is null))
+        var projectSubagents = name == "codex-acp";
+        var ownerReopening = projectSubagents && owner is not null && sessions.TryGetValue(owner, out var rootSession) && rootSession.Reopening;
+        foreach (var projection in session.Updates(update, emitBackground: owner is null, projectSubagents, ownerReopening))
             await SendUpdateAsync(id, projection.Update, projection.CapturePromptId);
         // Replay and completion promises must run after the v1 projections are queued on the wire.
         session.ObserveBoundary(update);

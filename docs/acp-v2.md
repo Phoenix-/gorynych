@@ -218,7 +218,19 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      and hold from host activity. The observations are transient and the journal writer
      stays v1. A live background Bash terminal appeared after foreground completion and
      cleared when it exited.
-   - 3d: the same for `codex-acp`, P7 after codex-acp#849.
+   - 3d (implemented): `--upstream-acp-v2` also selects the Codex upstream host
+     generation. Codex uses the shared v2 handshake and v1 projection, including the
+     prompt's acknowledgement and bound idle, Git patches, terminals, and read-only
+     transcripts of declared child sessions. Child permission requests reach the owning session. On
+     reopen, `replay_complete` precedes the current state, which may report unknown
+     foreground along with a confirmed background list. Negotiated v2 takes background
+     work from that list. V1 and v1 fallback use AIR, with a confirmed inventory in
+     either protocol replacing the previous process's hold.
+     Codex ACP 2.13.0 retains [insert-only steering](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/steering.md)
+     through its advertised `_session/steering` extension with `idleBehavior: "promptRequired"`.
+     It keeps the existing acceptance semantics for a running turn. P7 stays off
+     pending [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
+     The journal writer stays v1.
 4. **v2 client face behind `--acp-v2`** (decisions 3 and 4): the v2 baseline methods
    (`session/new`, `list`, `resume` with `replayFrom`, `close`, `prompt`, `cancel`),
    `replay_complete`, subagents for spawned children, config options in place of modes.
