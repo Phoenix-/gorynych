@@ -10,10 +10,12 @@ internal sealed class UpstreamV2Session
 {
     readonly Lock gate = new();
     readonly Dictionary<string, string> legacyUserIds = new(StringComparer.Ordinal);
+    public UpstreamV2SteerBuffer Steering { get; } = new();
     UpstreamV2Updates updates = new();
     PromptExchange? prompt;
     bool foregroundActive;
     TaskCompletionSource? replay;
+    bool replayComplete;
     ProjectedUpdate? pendingMessage;
     internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId);
     readonly HashSet<(string Kind, string Id)> chunked = [];
@@ -94,19 +96,39 @@ internal sealed class UpstreamV2Session
     {
         lock (gate)
         {
-            if (legacyMessageId is { Length: > 0 })
-            {
-                if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
-                legacyUserIds[messageId] = legacyMessageId;
-            }
+            if (legacyMessageId is { Length: > 0 }) RememberLegacyUserId(messageId, legacyMessageId);
             exchange.Accept(messageId, foregroundActive);
         }
+    }
+
+    void RememberLegacyUserId(string nativeId, string legacyId)
+    {
+        if (legacyUserIds.Count >= 256) legacyUserIds.Remove(legacyUserIds.Keys.First());
+        legacyUserIds[nativeId] = legacyId;
+    }
+
+    public bool CanMatchSteerEcho(string nativeId)
+    {
+        lock (gate) return replay is null && foregroundActive && !legacyUserIds.ContainsKey(nativeId) &&
+            !chunked.Contains(("user_message_chunk", nativeId));
+    }
+
+    public void RememberSteerEcho(string nativeId, string messageId)
+    {
+        lock (gate) RememberLegacyUserId(nativeId, messageId);
     }
 
     public void EndPrompt(PromptExchange exchange)
     {
         lock (gate)
             if (ReferenceEquals(prompt, exchange)) prompt = null;
+    }
+
+    public bool Reopening { get { lock (gate) return replay is not null; } }
+
+    public void ResetReplayCompletion()
+    {
+        lock (gate) replayComplete = false;
     }
 
     public Task BeginReplay()
@@ -116,6 +138,7 @@ internal sealed class UpstreamV2Session
             if (replay is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session is already replaying.");
             updates = new UpstreamV2Updates();
+            replayComplete = false;
             chunked.Clear();
             return (replay = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
@@ -141,7 +164,8 @@ internal sealed class UpstreamV2Session
             if (replay is null || replay.Task.IsCompleted) prompt?.ObserveTool(child, row);
     }
 
-    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row, bool emitBackground = true)
+    public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row, bool emitBackground = true,
+        bool projectSubagents = false, bool ownerReopening = false, bool classifySteerChunk = false)
     {
         lock (gate)
         {
@@ -172,13 +196,13 @@ internal sealed class UpstreamV2Session
             {
                 case "user_message":
                 case "user_message_chunk":
-                    if (replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
+                    if (!classifySteerChunk && replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
                     {
                         if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id, foregroundActive);
                         return output; // the conductor has already published the user's prompt
                     }
                     if (kind == "user_message") RememberMessage(row, kind, id, capturePromptId);
-                    else AddUpdate(output, row, capturePromptId);
+                    else AddUpdate(output, row, capturePromptId, retainNativeUserId: classifySteerChunk);
                     break;
                 case "agent_message":
                 case "agent_thought":
@@ -193,6 +217,16 @@ internal sealed class UpstreamV2Session
                         }, null));
                     break;
                 case "replay_complete":
+                    break;
+                case "subagent_update" when projectSubagents:
+                    var announcement = row.DeepClone().AsObject();
+                    // The v1 child transcript is read-only through its owning session.
+                    announcement.Remove("capabilities");
+                    string? marker = null;
+                    if (row["state"] is JsonObject && (replayComplete || replay is null && !ownerReopening))
+                        marker = replay is not null || ownerReopening
+                            ? GorynychProtocol.MetaSubagentSnapshot : GorynychProtocol.MetaSubagentLiveState;
+                    AddUpdate(output, announcement, capturePromptId, marker);
                     break;
                 case "tool_call_update" when replay is null || replay.Task.IsCompleted:
                     prompt?.ObserveTool(null, row);
@@ -213,7 +247,8 @@ internal sealed class UpstreamV2Session
             pendingMessage = new(row, capturePromptId);
     }
 
-    void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId)
+    void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId, string? subagentStateMarker = null,
+        bool retainNativeUserId = false)
     {
         var kind = UpdateMetadata.Text(row["sessionUpdate"]);
         if (kind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" &&
@@ -224,7 +259,12 @@ internal sealed class UpstreamV2Session
         }
 
         if (updates.Convert(row) is not { } update) return;
-        if (UpdateMetadata.Text(update["sessionUpdate"]) == "user_message_chunk" &&
+        if (subagentStateMarker is not null)
+        {
+            if (update["_meta"] is not JsonObject meta) update["_meta"] = meta = new JsonObject();
+            meta[subagentStateMarker] = true;
+        }
+        if (!retainNativeUserId && UpdateMetadata.Text(update["sessionUpdate"]) == "user_message_chunk" &&
             UpdateMetadata.Text(update["messageId"]) is { } userId && legacyUserIds.TryGetValue(userId, out var legacyId))
             update["messageId"] = legacyId;
         var captureKind = UpdateMetadata.Text(update["sessionUpdate"]) is "agent_message_chunk" or "tool_call";
@@ -240,6 +280,7 @@ internal sealed class UpstreamV2Session
             switch (UpdateMetadata.Text(row["sessionUpdate"]))
             {
                 case "replay_complete":
+                    replayComplete = true;
                     replay?.TrySetResult();
                     break;
                 case "state_update" when replay is null || replay.Task.IsCompleted:

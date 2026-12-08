@@ -1804,7 +1804,8 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var sessionId = (string?)@params?["sessionId"];
         if (sessionId is null || removed.ContainsKey(sessionId)) return;
-        var root = host.Name is "codex" or "claude" ? RootOfSubagent(sessionId) : null;
+        var supportsSubagents = host.Name is "codex" or "claude" || host.Name == "codex-acp" && host.IsUpstreamV2(source);
+        var root = supportsSubagents ? RootOfSubagent(sessionId) : null;
         var feed = Feed(root ?? sessionId);
         if (method == AcpMethods.Client.SessionUpdate)
         {
@@ -1812,11 +1813,13 @@ public sealed partial class Conductor : IAsyncDisposable
             UpstreamAcp.MarkFullAccess(host.Name, update);
             if (root is not null || SubagentRouting.IsPreview(update))
             {
-                if (host.Name is not ("codex" or "claude") || store.Get(feed.SessionId) is not { Deleted: false } owner || owner.Agent != host.Name) return;
+                if (!supportsSubagents || store.Get(feed.SessionId) is not { Deleted: false } owner || owner.Agent != host.Name) return;
                 var currentSnapshot = SubagentRouting.IsCurrentSnapshot(update);
                 var liveState = SubagentRouting.IsLiveState(update);
-                var historical = !currentSnapshot && !liveState && feed.IsHistoryImport(source);
-                if (currentSnapshot && (source is null || host.RouteOf(feed.SessionId)?.Rpc != source)) return;
+                var importing = feed.IsHistoryImport(source);
+                var historical = !currentSnapshot && !liveState && importing;
+                if (currentSnapshot && (source is null || host.RouteOf(feed.SessionId)?.Rpc != source &&
+                    !(host.Name == "codex-acp" && importing))) return;
                 if (!historical && source is not null && (source.IsClosed || host.RouteOf(feed.SessionId) is { } active && active.Rpc != source)) return;
                 if (SubagentRouting.Announcement(update) is { } child
                     && (child.Length == 0 || store.Get(child) is not null || !subagents.Announce(sessionId, child, feed.SessionId))) return;
@@ -1949,16 +1952,16 @@ public sealed partial class Conductor : IAsyncDisposable
         var valid = BackgroundWorkSnapshot.TryParse(value, out var snapshot);
         var released = valid && value is null && processExited
             ? feed.ReleaseBackground()
-            : feed.ReportBackground(valid ? snapshot : null, source, stream, replacesKnown: host.Name == "claude-acp");
+            : feed.ReportBackground(valid ? snapshot : null, source, stream, replacesKnown: UpstreamAirTasks.Supports(host.Name));
         if (released) IdleFromNow(feed.SessionId);
     }
 
     void NativeKnownBackground(AgentHost host, SessionFeed feed, JsonNode? value)
     {
         var valid = BackgroundWorkSnapshot.TryParse(value, out var snapshot);
-        // Claude ACP selects one protocol per process. A verified AIR snapshot on
-        // fallback supersedes any complete hold left by the former v2 process.
-        if (feed.ReportKnownBackground(valid ? snapshot : null, replacesComplete: host.Name == "claude-acp"))
+        // Upstream adapters select one protocol per process. A verified AIR fallback
+        // snapshot supersedes any complete hold left by the former v2 process.
+        if (feed.ReportKnownBackground(valid ? snapshot : null, replacesComplete: UpstreamAirTasks.Supports(host.Name)))
             IdleFromNow(feed.SessionId);
     }
 
@@ -2031,7 +2034,8 @@ public sealed partial class Conductor : IAsyncDisposable
             if (store.Get(feed.SessionId)?.Agent != host.Name) continue;
             // The adapter in this process runs all its sessions; a host, those open in it.
             var its = link.HostId is null || open.Contains(feed.SessionId);
-            if (its && host.Name is "codex" or "claude") Track(Task.Run(() => feed.SubagentHostLostAsync(link.Rpc)));
+            if (its && (host.Name is "codex" or "claude" || host.Name == "codex-acp" && UpstreamV2Projection.IsNegotiated(link.Info.Meta)))
+                Track(Task.Run(() => feed.SubagentHostLostAsync(link.Rpc)));
             if (its)
             {
                 feed.Activity.Report("idle");
@@ -3161,7 +3165,9 @@ public sealed partial class Conductor : IAsyncDisposable
             // Opening it catches the journal up with the agent's own history first (OpenAsync); a
             // session the journal has never seen is imported so.
             var (rpc, opened) = await EnsureLiveAsync(record, ct);
-            if (client.TakesSubagents && host.Name is "codex" or "claude")
+            if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
+                afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
+            else if (client.TakesSubagents && host.Name is "codex" or "claude")
                 afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, record.SessionId));
             response = opened ?? feed.State();
         }
@@ -3223,11 +3229,27 @@ public sealed partial class Conductor : IAsyncDisposable
         // The bridge consumes resume responses when reconnecting its service pipe while
         // keeping Zed's stdio alive. Send a live snapshot even without a transition so
         // the client learns the new conductor epoch and its current state.
-        var activity = use.Feed.Activity.Snapshot();
-        activity["sessionId"] = request.SessionId;
-        client.Notify(GorynychProtocol.MethodSessionState, activity);
+        var feed = use.Feed;
+        if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
+            afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
+        else
+            SendAttachedActivity(client, feed);
         // An already open session gets the state the agent last reported, so every client sees its switches.
         return WithLinkState(opened ?? use.Feed.State(), use.Feed, position, host.SteersOn(rpc));
+    }
+
+    static async Task SendAttachedUpstreamStateAsync(AgentHost host, JsonRpcConnection rpc, ClientConnection client, SessionFeed feed)
+    {
+        if (client.Rpc.IsClosed || host.RouteOf(feed.SessionId)?.Rpc != rpc) return;
+        SendAttachedActivity(client, feed);
+        await feed.SendCurrentSubagentStatesAsync(client, rpc);
+    }
+
+    static void SendAttachedActivity(ClientConnection client, SessionFeed feed)
+    {
+        var activity = feed.Activity.Snapshot();
+        activity["sessionId"] = feed.SessionId;
+        client.Notify(GorynychProtocol.MethodSessionState, activity);
     }
 
     // ACP v1 treats state sent before the load/resume answer as historical. Ask the
@@ -3455,7 +3477,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var rpc = pinnedRpc ?? (await EnsureLiveAsync(use.Record, ct)).Rpc;
         if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
             return new(InsertOutcome.RouteChanged, request.MessageId);
-        if (host.Name == "claude-acp" && !host.SteersOn(rpc)) return Unsupported();
+        if (UpstreamAirTasks.Supports(host.Name) && !host.SteersOn(rpc)) return Unsupported();
         var capabilities = host.PromptCapabilitiesFor(rpc);
         var forwarded = request.ForwardedParams?.DeepClone().AsObject() ?? new JsonObject
         {

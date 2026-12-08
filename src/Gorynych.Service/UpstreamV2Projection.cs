@@ -9,7 +9,13 @@ namespace Gorynych.Service;
 
 internal static class UpstreamV2Projection
 {
-    internal static JsonObject Initialize(V2.InitializeResponse response, bool peerTerminal = false)
+    // The adapter and host use this negotiated marker to select one background source.
+    const string MetaNegotiatedV2 = "gorynych/upstreamAcpV2";
+
+    internal static bool IsNegotiated(JsonNode? meta) =>
+        meta?[MetaNegotiatedV2] is JsonValue value && value.TryGetValue<bool>(out var negotiated) && negotiated;
+
+    internal static JsonObject Initialize(V2.InitializeResponse response, bool peerTerminal, bool preserveSteering)
     {
         var native = JsonSerializer.SerializeToNode(response, V2.AcpV2JsonContext.Default.InitializeResponse)!.AsObject();
         var legacy = new JsonObject
@@ -18,20 +24,13 @@ internal static class UpstreamV2Projection
             ["agentInfo"] = native["info"]!.DeepClone(),
             ["authMethods"] = native["authMethods"]?.DeepClone(),
         };
-        if (native["_meta"] is JsonObject meta)
-        {
-            var visible = meta.DeepClone().AsObject();
-            visible.Remove(GorynychProtocol.MetaSteering);
-            visible.Remove(GorynychProtocol.CapPeerTerminalAdapter);
-            visible.Remove(GorynychProtocol.CapPeerTerminalReceiver);
-            legacy["_meta"] = visible;
-        }
-
-        if (peerTerminal)
-        {
-            if (legacy["_meta"] is not JsonObject metaForHost) legacy["_meta"] = metaForHost = new JsonObject();
-            metaForHost[GorynychProtocol.CapPeerTerminalAdapter] = true;
-        }
+        var visible = (native["_meta"] as JsonObject)?.DeepClone().AsObject() ?? new JsonObject();
+        if (!preserveSteering) visible.Remove(GorynychProtocol.MetaSteering);
+        visible.Remove(GorynychProtocol.CapPeerTerminalAdapter);
+        visible.Remove(GorynychProtocol.CapPeerTerminalReceiver);
+        visible[MetaNegotiatedV2] = true;
+        if (peerTerminal) visible[GorynychProtocol.CapPeerTerminalAdapter] = true;
+        legacy["_meta"] = visible;
 
         if (native["capabilities"]?["session"] is JsonObject session)
         {

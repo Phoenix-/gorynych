@@ -14,7 +14,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
 {
     // Both state ownership and delivery are serialized by gate, so a late host-loss callback
     // cannot replace a newer host's already-delivered observation.
-    readonly Dictionary<string, (string Parent, JsonRpcConnection Source)> subagentStateOwners = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (JsonObject Update, JsonRpcConnection Source)> subagentStates = new(StringComparer.Ordinal);
     JsonRpcConnection? importingHistory;
 
     public void BeginHistoryImport(JsonRpcConnection source) { lock (clientsGate) importingHistory = source; }
@@ -1287,7 +1287,7 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
             if (Retired) return; // a late update of a deleted session must not bring its journal back
             if (stateSource?.IsClosed == true) return;
             if (!historical && stateSource is not null && SubagentRouting.Announcement(update) is { } child && update["state"] is JsonObject)
-                subagentStateOwners[child] = (SubagentRouting.SessionOf(update) ?? SessionId, stateSource);
+                subagentStates[child] = (update.DeepClone().AsObject(), stateSource);
             if (SubagentRouting.SessionOf(update) is null)
             {
                 StampMessageId(update);
@@ -1763,6 +1763,20 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         return copy;
     }
 
+    /// <summary>Sends the current states after a client has attached and received its open answer.</summary>
+    public async Task SendCurrentSubagentStatesAsync(ClientConnection client, JsonRpcConnection source)
+    {
+        if (!client.TakesSubagents) return;
+        await gate.WaitAsync();
+        try
+        {
+            if (Retired || source.IsClosed || client.Rpc.IsClosed || !Clients().Contains(client)) return;
+            foreach (var (update, observedFrom) in subagentStates.Values)
+                if (ReferenceEquals(observedFrom, source) && !await SendUpdateAsync(client, update)) break;
+        }
+        finally { gate.Release(); }
+    }
+
     /// <summary>Withdraw only snapshots last observed on this lost connection.</summary>
     public async Task SubagentHostLostAsync(JsonRpcConnection source)
     {
@@ -1770,12 +1784,13 @@ internal sealed class SessionFeed(string sessionId, SessionJournal journal)
         try
         {
             if (Retired) return;
-            foreach (var (child, owner) in subagentStateOwners.Where(p => ReferenceEquals(p.Value.Source, source)).ToArray())
+            foreach (var (child, snapshot) in subagentStates.Where(p => ReferenceEquals(p.Value.Source, source)).ToArray())
             {
-                subagentStateOwners.Remove(child);
+                subagentStates.Remove(child);
                 var update = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child,
                     ["state"] = new JsonObject { ["state"] = "unknown" } };
-                if (owner.Parent != SessionId) SubagentRouting.SetSession(update, owner.Parent);
+                if (SubagentRouting.SessionOf(snapshot.Update) is { } parent && parent != SessionId)
+                    SubagentRouting.SetSession(update, parent);
                 foreach (var client in Clients()) await SendUpdateAsync(client, update);
             }
         }

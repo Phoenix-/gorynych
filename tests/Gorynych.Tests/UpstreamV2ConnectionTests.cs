@@ -130,7 +130,7 @@ public sealed class UpstreamV2ConnectionTests
         }
 
         fake.Start();
-        new UpstreamV2Connection(local, upstream).Start();
+        new UpstreamV2Connection(local, upstream, "claude-acp").Start();
         client.Start();
         var init = await client.RequestAsync<InitializeRequest, InitializeResponse>("initialize",
             new InitializeRequest { ProtocolVersion = 1, ClientInfo = new Implementation { Name = "test", Version = "1" } }, ct);
@@ -200,7 +200,7 @@ public sealed class UpstreamV2ConnectionTests
         });
 
         fake.Start();
-        new UpstreamV2Connection(local, upstream).Start();
+        new UpstreamV2Connection(local, upstream, "claude-acp").Start();
         client.Start();
         await client.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"}}"""), ct);
         await client.SendRequestAsync("session/new", new JsonObject(), ct);
@@ -449,7 +449,7 @@ public sealed class UpstreamV2ConnectionTests
         };
 
         fake.Start();
-        new UpstreamV2Connection(local, upstream).Start();
+        new UpstreamV2Connection(local, upstream, "claude-acp").Start();
         client.Start();
         await client.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"}}"""), ct);
         await client.SendRequestAsync("session/load", Object("""{"sessionId":"<session>","cwd":"<cwd>","mcpServers":[]}"""), ct);

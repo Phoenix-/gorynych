@@ -20,47 +20,62 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
     public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
         Project(await adapter.StartAsync(ct), Name);
 
-    internal static AgentInstance Project(AgentInstance native, string name)
+    internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
         var local = new JsonRpcConnection(input, output, name + " compatibility");
         var upstream = new JsonRpcConnection(native.Input, native.Output, name + " upstream");
-        var connection = new UpstreamV2Connection(local, upstream);
+        var connection = new UpstreamV2Connection(local, upstream, name, time);
         connection.Start();
 
         var service = link.ClientEnd;
         return new AgentInstance(service.Input, service.Output, RelayExitAsync(),
             async () =>
             {
-                await local.DisposeAsync();
+                await CloseLocalAsync();
                 await upstream.DisposeAsync();
                 await native.DisposeAsync();
             });
 
         async Task RelayExitAsync()
         {
-            await Task.WhenAny(native.Exited, upstream.Completion, local.Completion);
-            await local.DisposeAsync();
+            var first = await Task.WhenAny(native.Exited, upstream.Completion, local.Completion);
+            // Process exit can be observed before the stdout reader sees the last frames.
+            if (first == native.Exited && connection.BuffersSteering)
+                await Task.WhenAny(upstream.Completion, local.Completion, Task.Delay(TimeSpan.FromMilliseconds(250)));
+            await CloseLocalAsync();
+        }
+
+        async Task CloseLocalAsync()
+        {
+            try { await connection.FlushSteeringOnCloseAsync(); }
+            finally { await local.DisposeAsync(); }
         }
     }
 }
 
 /// <summary>Projects a negotiated ACP connection onto the host's v1 adapter contract.</summary>
-internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream)
+internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream, string name, TimeProvider? clock = null)
 {
+    readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
     readonly string peerStream = Guid.NewGuid().ToString("N");
+    readonly SemaphoreSlim projectionGate = new(1, 1);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
+    bool v2Steering;
+    bool steeringClosing;
+    static readonly TimeSpan SteerHoldLimit = TimeSpan.FromSeconds(2);
     sealed record PromptWrite(long Sequence)
     {
         public readonly TaskCompletionSource Written = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
     bool IsV2 => Volatile.Read(ref handshake) is UpstreamAcpHandshake.Version2;
+    public bool BuffersSteering => IsV2 && v2Steering;
     const string Initialize = AcpMethods.Agent.Initialize;
     const string Update = AcpMethods.Client.SessionUpdate;
 
@@ -109,15 +124,17 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
                 receiver.TryGetValue<bool>(out var enabled) && enabled;
             v1.Meta?.Remove(GorynychProtocol.CapPeerTerminalReceiver);
             var selected = await UpstreamAcpHandshake.InitializeAsync(upstream, v1, v2, ct);
-            peerTerminal = acceptsPeerTerminal && selected is UpstreamAcpHandshake.Version2;
-            Volatile.Write(ref handshake, selected);
-            ServiceLog.Info($"claude-acp: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
-            return selected switch
+            peerTerminal = name == "claude-acp" && acceptsPeerTerminal && selected is UpstreamAcpHandshake.Version2;
+            var projected = selected switch
             {
                 UpstreamAcpHandshake.Version1 one => AcpJson.ToNode(one.Response),
-                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal),
+                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal, preserveSteering: name == "codex-acp"),
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
+            v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
+            Volatile.Write(ref handshake, selected);
+            ServiceLog.Info($"{name}: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
+            return projected;
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
@@ -133,7 +150,13 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         }
         if (!IsV2) return await upstream.SendRequestAsync(request.Method, request.Params, ct);
         if (request.Method == GorynychProtocol.MethodSteering)
-            throw AcpSteering.Refused("notSupported", "The upstream ACP v2 connection has no insert-only steering operation.");
+        {
+            if (!v2Steering)
+                throw AcpSteering.Refused("notSupported", "The upstream ACP v2 connection has no insert-only steering operation.");
+            if (sessionId is not null && parameters?["prompt"] is JsonArray { Count: > 0 } blocks &&
+                UpdateMetadata.Text(parameters["_meta"]?[GorynychProtocol.MetaMessageId]) is { Length: > 0 } messageId)
+                return await SteerAsync(Session(sessionId), request, blocks, messageId, ct);
+        }
 
         switch (request.Method)
         {
@@ -167,7 +190,10 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
 
         var result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
         if (sessionId is not null && request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
+        {
+            if (v2Steering && sessions.TryGetValue(sessionId, out var closing)) await FinishSteerBufferAsync(closing);
             ForgetSession(sessionId);
+        }
         return result;
     }
 
@@ -190,7 +216,11 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     async Task<JsonNode?> LoadAsync(UpstreamV2Session session, JsonObject parameters, JsonRpcRequest request, CancellationToken ct)
     {
         var sessionId = (string)parameters["sessionId"]!;
+        if (v2Steering) await FinishSteerBufferAsync(session);
         var replay = session.BeginReplay();
+        if (name == "codex-acp")
+            foreach (var (child, projected) in sessions)
+                if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
         var opening = openSessions.TryAdd(sessionId, 0);
         try
         {
@@ -217,6 +247,96 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             if (subagents.RootOf(child) == id)
                 sessions.TryRemove(child, out _);
         subagents.Forget(id);
+    }
+
+    async Task<JsonNode?> SteerAsync(UpstreamV2Session session, JsonRpcRequest request, JsonArray blocks, string messageId, CancellationToken ct)
+    {
+        UpstreamV2SteerBuffer.Steer steer;
+        await projectionGate.WaitAsync(ct);
+        try
+        {
+            if (steeringClosing) throw new IOException("Upstream ACP connection is closing.");
+            steer = session.Steering.Expect(messageId, blocks);
+        }
+        finally { projectionGate.Release(); }
+
+        Task flush = Task.CompletedTask;
+        JsonNode? result;
+        try
+        {
+            // Start the decision on the wire reader so the next update can't overtake it.
+            var response = await upstream.StartRequestWithResultObserverAsync(request.Method, request.Params, reply =>
+                flush = CompleteAsync(reply is JsonObject && UpdateMetadata.Text(reply["outcome"]) == AcpSteering.Injected), ct);
+            result = await response;
+        }
+        catch
+        {
+            await CompleteAsync(injected: false);
+            throw;
+        }
+        await flush;
+        return result;
+
+        async Task CompleteAsync(bool injected)
+        {
+            await projectionGate.WaitAsync();
+            try
+            {
+                session.Steering.OnResult(steer, injected, session.RememberSteerEcho);
+                await DrainSteeringAsync(session.Steering);
+            }
+            finally { projectionGate.Release(); }
+        }
+    }
+
+    async Task DrainSteeringAsync(UpstreamV2SteerBuffer buffer)
+    {
+        await buffer.DrainAsync(SendUpdateAsync);
+        if (!steeringClosing && buffer.BeginHold() is { } token)
+            _ = ReleaseSteeringAfterDelayAsync(buffer, token);
+    }
+
+    async Task ReleaseSteeringAfterDelayAsync(UpstreamV2SteerBuffer buffer, object token)
+    {
+        await Task.Delay(SteerHoldLimit, time, CancellationToken.None);
+        await projectionGate.WaitAsync();
+        try
+        {
+            if (!steeringClosing && !local.IsClosed && buffer.ReleaseHold(token))
+                await buffer.DrainAsync(SendUpdateAsync);
+        }
+        catch (IOException e) { ServiceLog.Warn($"{name}: could not send held steering updates: {e.Message}"); }
+        finally { projectionGate.Release(); }
+    }
+
+    public async Task FlushSteeringOnCloseAsync()
+    {
+        if (!BuffersSteering) return;
+        await projectionGate.WaitAsync();
+        try
+        {
+            if (steeringClosing) return;
+            steeringClosing = true;
+            if (local.IsClosed) return;
+            foreach (var session in sessions.Values)
+            {
+                session.Steering.KeepUnresolved();
+                await session.Steering.DrainAsync(SendUpdateAsync);
+            }
+        }
+        catch (IOException e) { ServiceLog.Warn($"{name}: could not send held steering updates before close: {e.Message}"); }
+        finally { projectionGate.Release(); }
+    }
+
+    async Task FinishSteerBufferAsync(UpstreamV2Session session)
+    {
+        await projectionGate.WaitAsync();
+        try
+        {
+            session.Steering.FinishTurn(session.RememberSteerEcho);
+            await session.Steering.DrainAsync(SendUpdateAsync);
+        }
+        finally { projectionGate.Release(); }
     }
 
     async Task<JsonNode?> SendPromptAsync(string sessionId, JsonRpcRequest request, CancellationToken ct,
@@ -318,6 +438,18 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             return;
         }
         if (UpdateMetadata.Text(args?["sessionId"]) is not { } id || args?["update"] is not JsonObject update) return;
+        if (!v2Steering)
+        {
+            await ProjectUpdateAsync(id, update);
+            return;
+        }
+        await projectionGate.WaitAsync();
+        try { await ProjectUpdateAsync(id, update); }
+        finally { projectionGate.Release(); }
+    }
+
+    async Task ProjectUpdateAsync(string id, JsonObject update)
+    {
         var owner = subagents.RootOf(id);
         if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
         {
@@ -333,8 +465,17 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
 
         var session = Session(id);
         // The parent snapshot already accounts for background child sessions on the v1 face.
-        foreach (var projection in session.Updates(update, emitBackground: owner is null))
-            await SendUpdateAsync(id, projection.Update, projection.CapturePromptId);
+        var projectSubagents = name == "codex-acp";
+        var ownerReopening = projectSubagents && owner is not null && sessions.TryGetValue(owner, out var rootSession) && rootSession.Reopening;
+        var steering = v2Steering && !steeringClosing ? Session(owner ?? id).Steering : null;
+        var candidate = owner is null ? steering?.OnRootUpdate(update, session.CanMatchSteerEcho, session.RememberSteerEcho) : null;
+        foreach (var projection in session.Updates(update, emitBackground: owner is null, projectSubagents,
+            ownerReopening, classifySteerChunk: candidate is not null))
+        {
+            if (steering is null) await SendUpdateAsync(id, projection.Update, projection.CapturePromptId);
+            else steering.Enqueue(id, projection, candidate);
+        }
+        if (steering is not null) await DrainSteeringAsync(steering);
         // Replay and completion promises must run after the v1 projections are queued on the wire.
         session.ObserveBoundary(update);
     }
