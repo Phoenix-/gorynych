@@ -174,16 +174,16 @@ public sealed partial class Conductor
         { ct.ThrowIfCancellationRequested(); return Unresolved($"abort exception: {e.GetType().Name}: {e.Message}"); }
     }
 
-    internal async Task CompletionUserCancelAsync(string session, JsonNode? parameters)
+    internal async Task CompletionUserCancelAsync(string session, JsonNode? parameters, string origin = "client")
     {
         bool fenced = false; CompletionReminderRecovery? saved = null;
-        try { saved = BeginCompletionMembershipMutation("test-only/participant-policy", new JsonObject { ["sessionId"] = session }, out fenced); }
-        catch (Exception e) when (e is JsonRpcException or InvalidOperationException or IOException or UnauthorizedAccessException)
-        { /* Cancellation of user work must remain available. */ }
         try
         {
             // Deliver user cancellation before waiting on the independent completion abort.
-            await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, session, "client");
+            await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, session, origin);
+            try { saved = BeginCompletionMembershipMutation("test-only/participant-policy", new JsonObject { ["sessionId"] = session }, out fenced); }
+            catch (Exception e) when (e is JsonRpcException or InvalidOperationException or IOException or UnauthorizedAccessException)
+            { /* Cancellation of user work must remain available. */ }
             if (fenced && saved is not null)
             {
                 if (BeforeCompletionPolicyAbortForTests is { } barrier) await barrier();

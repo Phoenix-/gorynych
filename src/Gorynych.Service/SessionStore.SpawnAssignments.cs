@@ -20,7 +20,7 @@ public sealed partial class SessionStore
 
     static JsonObject SpawnView(JsonObject state)
     {
-        var result = state.DeepClone().AsObject(); result.Remove("operations"); result.Remove("initialPrompt"); result.Remove("initialApproved"); return result;
+        var result = state.DeepClone().AsObject(); result.Remove("operations"); result.Remove("initialPrompt"); result.Remove("initialApproved"); result.Remove("heldBeforeClaim"); return result;
     }
 
     internal JsonObject? FindSpawnAssignment(string id, string participant)
@@ -140,7 +140,7 @@ public sealed partial class SessionStore
         if ((string?)state["assignmentId"] != id) throw new InvalidOperationException("Spawn assignment identity mismatch");
         if (candidate.Deleted || (string?)state["status"] == "cancelled" || (string?)state["delivery"] != "queued") return (false, false);
         state["delivery"] = "started"; state["promptId"] = promptId;
-        state.Remove("initialPrompt"); state.Remove("initialApproved");
+        state.Remove("initialPrompt"); state.Remove("initialApproved"); state.Remove("heldBeforeClaim");
         if (reportId is not null) state["reportId"] = reportId;
         return (true, true);
     });
@@ -248,7 +248,7 @@ public sealed partial class SessionStore
         lock (gate)
         {
             var changeset = records.Values.Where(r => ((string?)r.SpawnAssignment?["delivery"] is "queued" or "started") &&
-                !(r.Hold?.Owner == "user" && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)).ToArray();
+                !((r.Hold?.Owner == "user" || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)).ToArray();
             if (changeset.Length == 0) return;
             var copies = changeset.ToDictionary(r => r.SessionId, Clone, StringComparer.Ordinal);
             foreach (var c in copies.Values)

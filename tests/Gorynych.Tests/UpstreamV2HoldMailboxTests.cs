@@ -18,6 +18,61 @@ public sealed class UpstreamV2HoldMailboxTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RefusalStorageFailureDoesNotBlockHostReader()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failedWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = 0;
+        var native = new ScriptedAdapter("claude-acp", async (agent, req, ct) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    agent.Rpc.NotificationHandler = (method, _) => { if (method == "session/cancel") cancelled.TrySetResult(); return Task.CompletedTask; };
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+                case "session/new": return new JsonObject { ["sessionId"] = Interlocked.Increment(ref sessions) == 1 ? "target" : "other" };
+                case "session/prompt":
+                    if ((string?)req.Params?["sessionId"] == "other")
+                    {
+                        req.AfterResult(async () =>
+                        {
+                            await agent.Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = "other", ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "running" } });
+                            await agent.Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = "other", ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = "end_turn" } });
+                        });
+                        return new JsonObject { ["messageId"] = Guid.NewGuid().ToString("D") };
+                    }
+                    entered.TrySetResult(); await cancelled.Task.WaitAsync(ct);
+                    throw new JsonRpcException(JsonRpcException.RequestCancelled, "not inserted");
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new Projected(native); var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "claude-acp" } });
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "claude-acp" } });
+        Assert.AreSame(service.Agents["claude-acp"].RouteOf("target")!.Rpc, service.Agents["claude-acp"].RouteOf("other")!.Rpc);
+        await service.AcceptMailboxAsync("outside:test", "target", "mail", "mail-fault", false, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        var writer = service.ReplyMailbox.WriteFile;
+        service.ReplyMailbox.WriteFile = (_, _) => { failedWrite.TrySetResult(); throw new IOException("injected mailbox failure"); };
+        try
+        {
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = "target" });
+            await failedWrite.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            var answer = await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = "other", Prompt = [new TextContent { Text = "other session" }] }).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(StopReason.EndTurn, answer.StopReason);
+        }
+        finally { service.ReplyMailbox.WriteFile = writer; }
+        await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("mail-fault")?["started"] != true, "refusal recovered after storage returned").WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    [TestMethod]
     public void CorrelatedRefusalReleasesWholeBatchAndIsIdempotent()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json"); var mailbox = new MailboxStore(path);

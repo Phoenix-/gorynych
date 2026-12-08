@@ -562,34 +562,39 @@ public sealed partial class Conductor
     IReadOnlyList<JsonObject> ReadManagedQueue(string recipient, int limit) =>
         mailbox.ReadManagedQueue(recipient, limit, includeNotices: store.Get(recipient)?.Archived != true);
 
+    static bool IsV2Uninserted(string recipient, string? promptId, JsonNode? result) =>
+        promptId is not null && (string?)result?["stopReason"] == "cancelled" &&
+        result?["_meta"]?[GorynychProtocol.MetaV2Uninserted] is JsonObject proof && proof.Count == 3 &&
+        (string?)proof["sessionId"] == recipient && (string?)proof["promptId"] == promptId &&
+        (string?)proof["mailboxMessage"] is { Length: > 0 };
+
     async Task<bool> RecoverV2UninsertedAsync(SessionFeed feed, string recipient, string? promptId, JsonNode? result, string? hostSeq = null)
     {
-        if (promptId is null ||
-            (string?)result?["stopReason"] != "cancelled" || result?["_meta"]?[GorynychProtocol.MetaV2Uninserted] is not JsonObject proof ||
-            proof.Count != 3 || (string?)proof["sessionId"] != recipient || (string?)proof["promptId"] != promptId ||
-            (string?)proof["mailboxMessage"] is not { Length: > 0 } mailboxId) return false;
+        if (!IsV2Uninserted(recipient, promptId, result)) return false;
+        var mailboxId = (string)result!["_meta"]![GorynychProtocol.MetaV2Uninserted]!["mailboxMessage"]!;
         var gate = MailboxDispatchGate(recipient);
-        while (true)
+        for (var attempt = 0; attempt < 8; attempt++)
         {
             await gate.WaitAsync(cleanupStop.Token);
             try
             {
-                foreach (var report in reports.FindByPrompt(recipient, promptId).Where(r => r.Status == "reserved"))
+                foreach (var report in reports.FindByPrompt(recipient, promptId!).Where(r => r.Status == "reserved"))
                     reports.AbandonReservation(report.ReportId, report.Identity);
-                mailbox.ReleaseV2Uninserted(recipient, promptId, mailboxId);
+                mailbox.ReleaseV2Uninserted(recipient, promptId!, mailboxId);
                 var clean = result!.DeepClone();
                 if (clean["_meta"] is JsonObject meta) { meta.Remove(GorynychProtocol.MetaV2Uninserted); if (meta.Count == 0) clean.AsObject().Remove("_meta"); }
-                if (!await MarkPromptEndAsync(feed, promptId, clean, null, hostSeq) && !feed.HasEndMark(promptId))
+                if (!await MarkPromptEndAsync(feed, promptId!, clean, null, hostSeq) && !feed.HasEndMark(promptId!))
                     throw new IOException("Uninserted prompt terminal could not be journaled");
                 if (hostSeq is not null) feed.TakeFromHost(hostSeq);
-                break;
+                QueueMailbox(recipient);
+                return true;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
             { ServiceLog.Warn($"uninserted mailbox prompt {recipient} recovery waits: {e.Message}"); }
             finally { gate.Release(); }
-            await Task.Delay(TimeSpan.FromSeconds(1), cleanupStop.Token);
+            if (attempt < 7) await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << attempt))), cleanupStop.Token);
         }
-        QueueMailbox(recipient);
+        ServiceLog.Warn($"uninserted mailbox prompt {recipient} recovery exhausted retries; terminal remains available for replay");
         return true;
     }
 

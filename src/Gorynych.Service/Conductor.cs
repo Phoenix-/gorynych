@@ -272,7 +272,7 @@ public sealed partial class Conductor : IAsyncDisposable
         Directory.CreateDirectory(journalDirectory);
         store = new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
         store.ReconcileSpawnAssignments();
-        foreach (var r in store.All().Where(r => r.Hold?.Owner == "user" && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
+        foreach (var r in store.All().Where(r => (r.Hold?.Owner == "user" || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
             recoveredHeldSpawns.TryAdd(r.SessionId, 0);
         uiMetadata = new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
         if (options.CompletionConfiguration is { } configured &&
@@ -310,6 +310,8 @@ public sealed partial class Conductor : IAsyncDisposable
         StartReminderSweep();
         StartCompletionAutoSweep();
         Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
+        foreach (var session in recoveredHeldSpawns.Keys)
+            if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
     }
 
     public string DefaultAgent { get; }
@@ -955,7 +957,12 @@ public sealed partial class Conductor : IAsyncDisposable
             Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true); }));
             return;
         }
-        if (await RecoverV2UninsertedAsync(feed, sessionId, (string?)report["promptId"], report["result"], hostSeq)) return;
+        if (IsV2Uninserted(sessionId, (string?)report["promptId"], report["result"]))
+        {
+            var terminal = report.DeepClone();
+            Track(Task.Run(() => RecoverV2UninsertedAsync(feed, sessionId, (string?)terminal["promptId"], terminal["result"], hostSeq)));
+            return;
+        }
         if (!ImportTerminal(report, sessionId)) return; // no cursor or end mark before durable import and ACK
         try
         {
@@ -4278,35 +4285,50 @@ public sealed partial class Conductor : IAsyncDisposable
         await feed.ForwardGate.WaitAsync();
         try
         {
-            if (method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client")
+            try
             {
-                lock (holdAdmissionGate)
+                if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is { } rpc)
                 {
-                    var sequence = mailbox.LastSequence;
-                    var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
-                    var targets = mailbox.HoldNoticeTargets(sessionId, sequence);
-                    store.Update(sessionId, record.Agent, r =>
+                    var forwarded = @params?.DeepClone();
+                    if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
+                    if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
                     {
-                        r.Hold = hold;
-                        if (targets.Count > 0)
-                        {
-                            r.HoldNoticeBacklog ??= [];
-                            r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
-                                ["since"] = hold.Since.ToString("O"), ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
-                        }
-                    }, durable: true);
-                    QueueHoldNotices(sessionId);
+                        if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
+                        meta["gorynych/cancelOrigin"] = cancelOrigin;
+                    }
+                    await rpc.SendNotificationAsync(method, forwarded);
                 }
             }
-            if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is not { } rpc) return;
-            var forwarded = @params?.DeepClone();
-            if (method == AcpMethods.Agent.SessionCancel && options.Hosts is null) CancelLocalNativeReport(sessionId, cancelOrigin);
-            if (method == AcpMethods.Agent.SessionCancel && host.RouteOf(sessionId) is not null && forwarded is JsonObject obj)
+            finally
             {
-                if (obj["_meta"] is not JsonObject meta) obj["_meta"] = meta = new JsonObject();
-                meta["gorynych/cancelOrigin"] = cancelOrigin;
+                try
+                {
+                    if (method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client")
+                    {
+                        lock (holdAdmissionGate)
+                        {
+                            var sequence = mailbox.LastSequence;
+                            var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
+                            var targets = mailbox.HoldNoticeTargets(sessionId, sequence);
+                            store.Update(sessionId, record.Agent, r =>
+                            {
+                                r.Hold = hold;
+                                if ((string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)
+                                    r.SpawnAssignment!["heldBeforeClaim"] = true;
+                                if (targets.Count > 0)
+                                {
+                                    r.HoldNoticeBacklog ??= [];
+                                    r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
+                                        ["since"] = hold.Since.ToString("O"), ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
+                                }
+                            }, durable: true);
+                            QueueHoldNotices(sessionId);
+                        }
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { ServiceLog.Warn($"{sessionId}: user hold could not be saved: {e.Message}"); }
             }
-            await rpc.SendNotificationAsync(method, forwarded);
         }
         finally { feed.ForwardGate.Release(); }
     }
@@ -4373,7 +4395,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
             throw BackgroundCloseUnavailable();
         feed.CancelV2Prompts();
-        try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }); }
+        try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }, "service"); }
         catch (IOException) when (store.Get(sessionId) is not { } current || HostOf(current).RouteOf(sessionId) is null)
         {
             // The loss path supplies the final state if the connection closed while cancelling.
@@ -5457,6 +5479,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 (string?)assignment["delivery"] != "queued" || (string?)assignment["initialPrompt"] is not { } prompt ||
                 store.Get(parentId) is not { } parent) return;
             var feed = Feed(sessionId);
+            using var use = await UseAsync(sessionId, cleanupStop.Token);
+            await EnsureLiveAsync(use.Record, cleanupStop.Token);
             await feed.TurnGate.WaitAsync(cleanupStop.Token);
             feed.Activity.Begin();
             await SpawnedTurnAsync(feed, record, parent, prompt, (bool?)assignment["initialApproved"] == true);
