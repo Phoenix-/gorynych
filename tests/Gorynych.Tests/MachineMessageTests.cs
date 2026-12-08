@@ -39,6 +39,43 @@ public sealed class MachineMessageTests
 
     [TestMethod]
     [Timeout(90000, CooperativeCancellation = true)]
+    public async Task RefusedHoldNoticeDoesNotBlockLaterValidNotice()
+    {
+        var workDir = TestDirs.New(); var homeDir = TestDirs.New();
+        var pipe = "gorynych-peer-notice-" + Guid.NewGuid().ToString("N");
+        var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
+        await using var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
+        Add(work, "work-id", "Work");
+        using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
+        await using var home = new Conductor(new ConductorOptions { DataDirectory = homeDir, ServiceId = "home", MachineName = "home" }, [Adapter(homePrompts)]);
+        Add(home, "home-id", "Home");
+        try
+        {
+            await Wait(() => home.MachineConnection("work") is not null && home.PeerListAsync(null, false, CancellationToken.None)
+                .GetAwaiter().GetResult()["remoteMachines"]![0]!["sessions"]!.AsArray().Count > 0);
+            var sent = await home.SendMachineMessageAsync("home-id", "work-id", "original", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
+            var original = (string)sent!["messageId"]!;
+            var source = work.ReplyMailbox.Find(original)!;
+            var sender = (string)source["sender"]!;
+            JsonArray Target(string id) => new(new JsonObject { ["sender"] = sender, ["original"] = id, ["machineOrigin"] = source["machineOrigin"]!.DeepClone() });
+            var now = DateTimeOffset.UtcNow;
+            work.ReplyMailbox.EnqueueHoldNotices("work-id", new SessionHold { Owner = "user", Since = now, Sequence = 1 }, Target(Guid.NewGuid().ToString("N")));
+            work.ReplyMailbox.EnqueueHoldNotices("work-id", new SessionHold { Owner = "user", Since = now.AddTicks(1), Sequence = 2 }, Target(original));
+            work.QueueMailbox(sender);
+            await Wait(() => homePrompts.Any(p => p.Contains("user stopped")));
+            var notices = work.ReplyMailbox.Read(sender, 0, 10).Where(e => e["holdMachine"] is not null).ToArray();
+            Assert.AreEqual(2, notices.Length);
+            Assert.IsNotNull(notices[0]["error"]);
+            Assert.IsNull(notices[1]["error"]);
+            Assert.AreEqual(true, (bool?)notices[1]["delivered"]);
+        }
+        finally { stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    [Timeout(90000, CooperativeCancellation = true)]
     public async Task HeldRemoteReceiptsAndWaitingSenderNotice()
     {
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();

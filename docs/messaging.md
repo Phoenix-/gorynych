@@ -136,12 +136,12 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 
 **Status:** specified 2026-12-08; stage 1 is built. The durable user hold gates
 mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
-mail is steered as a same-sender batch where supported, otherwise delivered after the turn.
+mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
 Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
 receipts identify the user hold; senders with waiting mail get one queued service notice per hold.
 Notice obligations survive restart and retry if mailbox capacity or storage is unavailable.
 For a machine sender, an original return route pruned after its 24-hour retention cannot
-authenticate a first notice; the notice remains pending for operator attention.
+authenticate a first notice; a definite refusal marks that notice failed and later notices continue.
 An upstream ACP v2 refusal of a not-yet-inserted mailbox prompt returns its entries to the
 pending queue; an inserted prompt stays in the cancelled turn. Stages 2 and 3 remain future work.
 
@@ -202,8 +202,9 @@ archiving.
   and says so. A user's stop on a parent-held session makes the hold the user's.
 - **Lifting a user hold.** The next `session/prompt` from any client. The person's prompt
   runs first. The held messages then reach that turn by the ordinary [steer](#steer-or-queue)
-  path, as one batch in mailbox order, where the host steers; otherwise they follow as one
-  batch turn when the person's turn ends. In both cases they keep their envelopes, so the
+  path, as one batch in mailbox order, where the host steers; otherwise they follow through
+  ordinary queued delivery when the person's turn ends. Cross-sender batching comes in stage 3.
+  In both cases they keep their envelopes, so the
   model sees which text is the person's and which came from whom.
 - **Lifting a parent hold.** The parent's next `send_message` to that child, or a client
   prompt. The parent's message starts the turn, carrying the other held messages as one batch

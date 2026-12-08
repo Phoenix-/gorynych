@@ -242,7 +242,68 @@ public sealed class MailboxDeliveryTests
         }
         finally { release.TrySetResult(); await prompt.WaitAsync(Wait); }
         if (!steers || refuses)
+        {
             await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held first")) && target.Prompts.Any(p => p.Contains("held second")), "queued fallback").WaitAsync(Wait);
+            Assert.AreEqual(2, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback uses ordinary separate mailbox turns");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task PromptSubmittedBeforeCancelWinsGateLiftsNewHold()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var feed = service.Feed(target.Id);
+        await feed.ForwardGate.WaitAsync();
+        var cancel = service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await LinkHarness.Until(() => feed.PromptsInProgress().Length > 0, "prompt arrived before hold").WaitAsync(Wait);
+            Assert.IsNull(service.Store.Get(target.Id)?.Hold);
+        }
+        finally { feed.ForwardGate.Release(); }
+        await cancel.WaitAsync(Wait); await prompt.WaitAsync(Wait);
+        Assert.IsNull(service.Store.Get(target.Id)?.Hold);
+        Assert.IsTrue(target.Prompts.Any(p => p == "resume"));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task DelayedReleaseSteerDoesNotJoinLaterTurn()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var later = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishLater = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queueRelease = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "held-late") queueRelease.Wait(TimeSpan.FromSeconds(15)); };
+        service.BeforeSteerDispatchForTests = async () => { worker.TrySetResult(); await release.Task; };
+        target.Prompt = async (_, _, text) => { if (text == "later") { later.TrySetResult(); await finishLater.Task; } };
+        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await Send(client, sender, target.Id, "held mail", "held-late", delivery: "queue");
+        var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
+        try
+        {
+            await worker.Task.WaitAsync(Wait); await resume.WaitAsync(Wait);
+            var laterPrompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "later" }] });
+            await later.Task.WaitAsync(Wait);
+            release.TrySetResult();
+            await Task.Delay(250);
+            Assert.IsTrue(target.Steers.IsEmpty, "release mail must not join a subsequent turn");
+            finishLater.TrySetResult(); await laterPrompt.WaitAsync(Wait);
+            queueRelease.Set();
+            await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held mail")), "mail delivered via queue").WaitAsync(Wait);
+        }
+        finally { release.TrySetResult(); finishLater.TrySetResult(); queueRelease.Set(); }
     }
 
     [TestMethod]

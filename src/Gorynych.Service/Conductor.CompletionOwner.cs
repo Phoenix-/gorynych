@@ -446,13 +446,17 @@ public sealed partial class Conductor
         var binding = new CompletionReminderBinding(scope.Project, scope.Group, scope.Instance, first.Prompt, native, first.BackgroundStream,
             observationRevision, digest, route.HostId, route.Generation.Key, route.ProcessId, started);
         if (!binding.Valid()) return Defer("identity");
-        var mode = false; var archive = false; var metadata = false;
+        var mode = false; var archive = false; var metadata = false; var forward = false;
         CompletionReminderRecovery? claimed = null;
+        try
+        {
         try
         {
             mode = await feed.ReminderModeGate.WaitAsync(0, ct); if (!mode) return Defer("mode_busy");
             archive = await archiveGate.WaitAsync(0, ct); if (!archive) return Defer("archive_busy");
             metadata = await uiMetadataGate.WaitAsync(0, ct); if (!metadata) return Defer("metadata_busy");
+            forward = await feed.ForwardGate.WaitAsync(0, ct); if (!forward) return Defer("forward_busy");
+            if (store.Get(child)?.Hold is not null) return Defer("held");
             bool Member(string sid) { var g = uiMetadata.Get(sid)[GorynychProtocol.MetaGroup]; return (string?)g?["projectKey"] == scope.Project && (string?)g?["groupId"] == scope.Group; }
             var latest = AssignmentFor("delegation", id, owner);
             var activity = feed.Activity.Snapshot();
@@ -490,9 +494,12 @@ public sealed partial class Conductor
                 }
             }
         }
-        finally { if (metadata) uiMetadataGate.Release(); if (archive) archiveGate.Release(); if (mode) feed.ReminderModeGate.Release(); }
+        finally { if (forward) { feed.ForwardGate.Release(); forward = false; } if (metadata) uiMetadataGate.Release(); if (archive) archiveGate.Release(); if (mode) feed.ReminderModeGate.Release(); }
         if (claimed is null) return Defer("claim_unknown");
         if (AfterCompletionOwnerClaimForTests is { } afterClaim) await afterClaim().WaitAsync(ct);
+        await feed.ForwardGate.WaitAsync(ct); forward = true;
+        if (store.Get(child)?.Hold is not null)
+            return new JsonObject { ["state"] = "uncertain", ["attemptId"] = claimed.AttemptId };
         lock (completionPilotGate)
             if (completionMembershipMutation || completionRevokeIntent == claimed.AttemptId)
                 return new JsonObject { ["state"] = "uncertain", ["attemptId"] = claimed.AttemptId };
@@ -502,7 +509,9 @@ public sealed partial class Conductor
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostCompletionGuardedSubmit, new JsonObject { ["_meta"] = fields }, timeout.Token);
+            var answer = await route.Rpc.StartRequestAsync(GorynychProtocol.MethodHostCompletionGuardedSubmit, new JsonObject { ["_meta"] = fields }, timeout.Token);
+            feed.ForwardGate.Release(); forward = false;
+            await answer;
         }
         catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException or ObjectDisposedException)
         { return new JsonObject { ["state"] = "uncertain", ["attemptId"] = claimed.AttemptId }; }
@@ -521,6 +530,8 @@ public sealed partial class Conductor
         }
         catch (OperationCanceledException) { }
         return new JsonObject { ["state"] = "uncertain", ["attemptId"] = claimed.AttemptId, ["nativeTaken"] = taken };
+        }
+        finally { if (forward) feed.ForwardGate.Release(); }
     }
 
 }

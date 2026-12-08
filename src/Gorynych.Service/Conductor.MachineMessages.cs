@@ -31,6 +31,11 @@ public sealed partial class Conductor
                     await SendMachineWireAsync(machine, rpc, args, cleanupStop.Token);
                     mailbox.MarkDelivered(id, recipient);
                 }
+                catch (JsonRpcException e) when (e.Code is JsonRpcException.InvalidParams or JsonRpcException.ResourceNotFound)
+                {
+                    mailbox.MarkFailed(id, recipient, e.Message);
+                    ServiceLog.Warn($"peer {machine}: hold notice refused: {e.Message}");
+                }
                 catch (Exception e) when (e is IOException or JsonRpcException or InvalidOperationException or UnauthorizedAccessException)
                 {
                     ServiceLog.Warn($"peer {machine}: hold notice waits: {e.Message}");

@@ -3456,22 +3456,21 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
-        var oldHold = store.Get(prompt.SessionId)?.Hold;
         var liftedUserHold = false;
         var key = use.Feed.BeginPrompt(promptId);
         void PromptHanded()
         {
             use.Feed.Handed(key);
-            if (oldHold?.Owner != "user") return;
+            if (store.Get(prompt.SessionId)?.Hold?.Owner != "user") return;
             lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
             {
-                if (r.Hold?.Owner == "user" && r.Hold.Since == oldHold.Since && r.Hold.Sequence == oldHold.Sequence)
+                if (r.Hold?.Owner == "user")
                 { r.Hold = null; liftedUserHold = true; }
             }, durable: true);
             if (liftedUserHold)
             {
                 if (heldTurnWaiters.TryRemove(prompt.SessionId, out var waiter)) waiter.TrySetResult();
-                QueueMailboxSteer(prompt.SessionId, mailbox.LastSequence);
+                QueueMailboxSteer(prompt.SessionId, mailbox.LastSequence, promptId);
             }
         }
         var cancelled = client.PromptCancellation(prompt.SessionId, request.Sequence);
@@ -3551,7 +3550,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
         InsertOrigin Origin, InsertIdleBehavior IdleBehavior, string? PromptId = null,
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
-        JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null);
+        JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null, string? RequiredTurnId = null);
     internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
         string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null);
 
@@ -3652,6 +3651,9 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             if (request.Origin is MailboxInsertOrigin && store.Get(request.SessionId)?.Hold is not null)
+                return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
+            if (request.RequiredTurnId is { } required &&
+                (!feed.HandedPromptIds().Contains(required, StringComparer.Ordinal) || feed.HasEndMark(required)))
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
                 return new(InsertOutcome.RouteChanged, messageId);

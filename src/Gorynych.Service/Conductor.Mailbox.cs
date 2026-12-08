@@ -26,7 +26,7 @@ public sealed partial class Conductor
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> mailboxDispatchGates = new(StringComparer.Ordinal);
     readonly Dictionary<string, Task> mailboxSteerWorkers = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> mailboxSteerSignals = new(StringComparer.Ordinal);
-    readonly Dictionary<string, long> releasedMailboxThrough = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (long Through, string PromptId)> releasedMailboxThrough = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> heldTurnWaiters = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> holdNoticeWorkers = new(StringComparer.Ordinal);
     SemaphoreSlim MailboxDispatchGate(string recipient) => mailboxDispatchGates.GetOrAdd(recipient, _ => new SemaphoreSlim(1, 1));
@@ -392,13 +392,13 @@ public sealed partial class Conductor
         }
     }
 
-    void QueueMailboxSteer(string recipient, long? releasedThrough = null)
+    void QueueMailboxSteer(string recipient, long? releasedThrough = null, string? releasePromptId = null)
     {
         if (recipient.StartsWith("outside:", StringComparison.Ordinal)) return;
         lock (mailboxGate)
         {
             if (cleanupStop.IsCancellationRequested || store.Get(recipient)?.Hold is not null) return;
-            if (releasedThrough is { } through) releasedMailboxThrough[recipient] = through;
+            if (releasedThrough is { } through && releasePromptId is not null) releasedMailboxThrough[recipient] = (through, releasePromptId);
             var signal = mailboxSteerSignals.GetValueOrDefault(recipient) + 1;
             mailboxSteerSignals[recipient] = signal;
             if (mailboxSteerWorkers.ContainsKey(recipient)) return;
@@ -418,8 +418,11 @@ public sealed partial class Conductor
             {
                 if (Draining || store.Get(recipient)?.Hold is not null || Feed(recipient).TurnGate.CurrentCount != 0) return;
                 var pending = mailbox.SteerCandidates(recipient);
-                long? releasedThrough;
-                lock (mailboxGate) releasedThrough = releasedMailboxThrough.Remove(recipient, out var through) ? through : null;
+                (long Through, string PromptId)? release;
+                lock (mailboxGate) release = releasedMailboxThrough.Remove(recipient, out var through) ? through : null;
+                var releasedThrough = release?.Through;
+                if (release is { } expected && (!Feed(recipient).HandedPromptIds().Contains(expected.PromptId, StringComparer.Ordinal) || Feed(recipient).HasEndMark(expected.PromptId)))
+                { QueueMailbox(recipient); return; }
                 var first = pending.FirstOrDefault(e => (bool?)e["started"] != true);
                 var releasedSender = first is not null && (long)first["sequence"]! <= releasedThrough ? (string?)first["sender"] : null;
                 var selected = releasedSender is not null
@@ -502,7 +505,7 @@ public sealed partial class Conductor
                     try
                     {
                         result = await InsertMessageOnRouteAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
-                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta, OnJournaled: OnJournaled), use, rpc, cleanupStop.Token);
+                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta, OnJournaled: OnJournaled, RequiredTurnId: release?.PromptId), use, rpc, cleanupStop.Token);
                     }
                     catch (Exception e)
                     {
@@ -788,7 +791,6 @@ public sealed partial class Conductor
             var messageId = unreadBatch is not null ? "mailbox-" + unreadBatch : batchCommit ? "inbox-" + (long)item["sequence"]! :
                 assignmentGeneration is null ? "mailbox-" + id : "delegation-" + assignmentGeneration + "-" + id;
             var attempt = (long?)item["notInsertedAttempts"] ?? 0;
-            if (attempt > 0) messageId += "-retry-" + attempt.ToString(CultureInfo.InvariantCulture);
             var sequence = (long)item["sequence"]!;
             var peerEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !suppliedGates && !batchCommit && assignmentGeneration is null &&
                 (string?)item["delivery"] != "steer" &&
@@ -798,7 +800,7 @@ public sealed partial class Conductor
                 HostOf(use.Record).RouteOf(recipient) is { } peerLink && peerLink.Rpc == rpc && !rpc.IsClosed &&
                 peerLink.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue peerCap &&
                 peerCap.TryGetValue<bool>(out var peerSupported) && peerSupported;
-            promptId = peerEligible ? $"service-peer-{sequence}-{id}" + (attempt > 0 ? "-retry-" + attempt.ToString(CultureInfo.InvariantCulture) : "") : ServicePromptId(messageId);
+            promptId = (peerEligible ? $"service-peer-{sequence}-{id}" : ServicePromptId(messageId)) + (attempt > 0 ? "-retry-" + attempt.ToString(CultureInfo.InvariantCulture) : "");
             var peerRoute = peerEligible ? new PeerTurnIdentity(id, sequence, sender, recipient, promptId) : null;
             var isDelegation = unreadBatch is null && (bool?)item["delegation"] == true;
             if (!isDelegation && !batchCommit) key = feed.BeginPrompt(promptId);
@@ -880,7 +882,7 @@ public sealed partial class Conductor
                     }
                     return;
                 }
-                if (!isDelegation && !batchCommit) await PublishMessageAsync();
+                if (!isDelegation && !batchCommit && attempt == 0) await PublishMessageAsync();
                 if (isDelegation || batchCommit)
                 {
                     key = feed.BeginPrompt(promptId);
@@ -892,7 +894,7 @@ public sealed partial class Conductor
                                 feed.BeginEarlyIdleCandidate(earlyEpoch, id, assignmentGeneration, promptId, rpc);
                             return true;
                         }, false);
-                    if (unreadBatch is null) await PublishMessageAsync();
+                    if (unreadBatch is null && attempt == 0) await PublishMessageAsync();
                     else await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = new JsonObject
                     { [GorynychProtocol.MetaAgentTurn] = "started", [GorynychProtocol.MetaPromptId] = promptId } })!.AsObject(), null, () => { });
                 }
@@ -988,6 +990,7 @@ public sealed partial class Conductor
         foreach (var item in queue.Skip(1))
         {
             if (!MailboxStore.IsCoordinatorItem(item) || (bool?)item["started"] == true) break;
+            if ((string?)queue[0]["notInsertedGroup"] != (string?)item["notInsertedGroup"]) break;
             var sender = (string)item["sender"]!;
             if (sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal) &&
                 InFullAccess(recipient) && (bool?)item["approvedFullAccess"] != true) break;

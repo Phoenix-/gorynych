@@ -204,6 +204,7 @@ internal sealed partial class MailboxStore
             {
                 row.Remove("started"); row.Remove("attemptPrompt"); row.Remove("peerTurn");
                 row["notInsertedAttempts"] = ((long?)row["notInsertedAttempts"] ?? 0) + 1;
+                row["notInsertedGroup"] = promptId;
                 if (IsCoordinatorNotice(row)) row["delivery"] = "queued";
                 ApplyWaitDelivery(waits, row, "queued");
                 if (assignmentCopy[(string)row["id"]!] is JsonObject assignment &&

@@ -88,6 +88,8 @@ public sealed partial class ClaudeHeadlessTests
     [DataRow("foreign_scope")]
     [DataRow("wrong_producer")]
     [DataRow("mutual")]
+    [DataRow("held")]
+    [DataRow("hold_race")]
     [Timeout(120000, CooperativeCancellation = true)]
     public async Task CompletionAutoUsesHostedGuardWithoutReplay(string scenario)
     {
@@ -198,6 +200,9 @@ public sealed partial class ClaudeHeadlessTests
             Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("auto-assignment", owner, child, generation));
             clock.Advance(TimeSpan.FromSeconds(1));
 
+            if (scenario == "held")
+                await service.CompletionUserCancelAsync(child, new JsonObject { ["sessionId"] = child });
+
             if (holdsResult) File.WriteAllText(Path.Combine(dir, "hold-completion-result"), "");
             if (scenario == "race")
             {
@@ -221,6 +226,24 @@ public sealed partial class ClaudeHeadlessTests
                 finally { allow.TrySetResult(); }
                 await auto.WaitAsync(TimeSpan.FromSeconds(30));
             }
+            else if (scenario == "hold_race")
+            {
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                service.AfterCompletionOwnerClaimForTests = () => { entered.TrySetResult(); return allow.Task; };
+                var auto = service.SweepCompletionAutoAsync();
+                try
+                {
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                    var cancel = service.CompletionUserCancelAsync(child, new JsonObject { ["sessionId"] = child });
+                    await LinkHarness.Until(() => service.Store.Get(child)?.Hold is not null, "hold saved during completion claim").WaitAsync(TimeSpan.FromSeconds(15));
+                    allow.TrySetResult();
+                    await Task.WhenAll(auto, cancel).WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.AreEqual(1, Inputs(), "a stopped child must not receive the guarded reminder");
+                }
+                finally { allow.TrySetResult(); }
+                return;
+            }
             else if (scenario == "lost")
             {
                 var auto = service.SweepCompletionAutoAsync();
@@ -233,7 +256,7 @@ public sealed partial class ClaudeHeadlessTests
             }
             else await service.SweepCompletionAutoAsync();
 
-            if (scenario is "disabled" or "no_scope" or "out_of_group" or "background" or "intervention" or "mutual")
+            if (scenario is "disabled" or "no_scope" or "out_of_group" or "background" or "intervention" or "mutual" or "held")
             {
                 if (scenario == "intervention") service.Feed(child).EndAsking();
                 Assert.AreEqual(1, Inputs()); Assert.IsNull(service.ReplyMailbox.ReadCompletionReminder("auto-assignment", owner, child, generation));

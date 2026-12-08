@@ -252,5 +252,9 @@ public sealed class UpstreamV2HoldMailboxTests
         if (!inserted) await LinkHarness.Until(() => seen.Count(t => t.Contains("queued mail")) == 2, "mail retried").WaitAsync(TimeSpan.FromSeconds(15));
         else await Task.Delay(200);
         Assert.AreEqual(inserted ? 1 : 2, seen.Count(t => t.Contains("queued mail")));
+        var mailRows = service.Feed("target").Journal.ReadAll().OfType<JsonObject>()
+            .Where(row => (string?)row["_meta"]?[GorynychProtocol.MetaMailboxMessage] == "mail-test" && (string?)row["sessionUpdate"] == "user_message_chunk").ToArray();
+        Assert.AreEqual(1, mailRows.Length, "a refused insertion is not journaled a second time");
+        Assert.AreEqual("mailbox-mail-test", (string?)mailRows[0]["messageId"]);
     }
 }
