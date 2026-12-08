@@ -29,6 +29,52 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
+    public async Task V2BridgeKeepsAnApprovedQuestionWhileForegroundIsActiveAcrossReconnect()
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var repeat = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agent = new TurnAgent("turns")
+        {
+            During = async (upstream, sessionId, token) =>
+            {
+                var question = new RequestPermissionRequest
+                {
+                    SessionId = sessionId, ToolCall = new ToolCallUpdate { ToolCallId = "same-tool", Title = "Approval" },
+                    Options = [new PermissionOption { OptionId = "allow", Name = "Allow", Kind = PermissionOptionKind.AllowOnce }],
+                };
+                async Task Ask()
+                {
+                    var reply = await upstream.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(
+                        AcpMethods.Client.SessionRequestPermission, question, token);
+                    Assert.AreEqual("allow", ((SelectedPermissionOutcome)reply.Outcome).OptionId);
+                }
+                await Ask();
+                answered.TrySetResult();
+                await repeat.Task.WaitAsync(token);
+                await Ask();
+            },
+        };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
+        await using var client = new LinkHarness(service);
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        var session = await client.NewSessionAsync();
+        var ack = await client.PromptAsync(session, "tool");
+        Assert.IsNotNull(ack?["messageId"]);
+        await answered.Task.WaitAsync(ct);
+        client.Break();
+        await LinkHarness.Until(() => client.Log().Contains("connected again"), "the bridge resumed the active session");
+        repeat.TrySetResult();
+        await LinkHarness.Until(() =>
+        {
+            lock (client.Updates) return client.Updates.Any(row => (string?)row["stopReason"] == "end_turn");
+        }, "the repeated approval was answered after reconnect");
+        lock (client.Approvals) Assert.HasCount(1, client.Approvals);
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task V2BridgeResumesAndRetriesOnlyKeyedPromptsWhoseAckWasLost(bool keyed)

@@ -456,8 +456,9 @@ public sealed class ResumableLink
                 if (request.Steering && request.PromptId is { } acceptedId
                     && Text(message["result"]?["outcome"]) is AcpSteering.Injected or AcpSteering.StartedNewTurn)
                     RememberAcceptedSteer(acceptedId);
-                // The turn is over: the answers kept for its questions go.
-                if (request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } turnOver)
+                // A v1 prompt response ends the turn. V2 answers at insertion and
+                // keeps its permission answers until the foreground goes idle.
+                if (!acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } turnOver)
                     foreach (var q in downstream.Values.Where(q => q.SessionId == turnOver && q.Answer is not null).ToList())
                         downstream.Remove(q.ClientFacingId);
             }
@@ -579,8 +580,15 @@ public sealed class ResumableLink
             }
             if (v2)
             {
-                if (!internalReplay || Text(update["sessionUpdate"]) != "replay_complete")
-                    await ToClientAsync(message);
+                var kind = Text(update["sessionUpdate"]);
+                if (!internalReplay || kind != "replay_complete") await ToClientAsync(message);
+                if (kind == "state_update" && Text(update["state"]) == "idle")
+                {
+                    lock (state)
+                        foreach (var question in downstream.Values.Where(q => q.SessionId == sessionId && q.Answer is not null).ToList())
+                            downstream.Remove(question.ClientFacingId);
+                    await WithdrawStaleQuestionsAsync(sessionId);
+                }
                 return;
             }
             var meta = update["_meta"] as JsonObject;
@@ -850,11 +858,11 @@ public sealed class ResumableLink
         {
             Log($"session {sessionId} could not be resumed: {e.Message}");
             lock (state) UntrackSession(sessionId);
+            await WithdrawStaleQuestionsAsync(sessionId);
         }
         finally
         {
             lock (state) resuming.Remove(sessionId);
-            await WithdrawStaleQuestionsAsync(sessionId);
         }
     }
 
