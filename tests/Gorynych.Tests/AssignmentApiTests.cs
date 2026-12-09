@@ -12,6 +12,153 @@ public sealed class AssignmentApiTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
+    [DataRow("completed", false)]
+    [DataRow("failed", false)]
+    [DataRow("blocked", false)]
+    [DataRow("completed", true)]
+    public async Task ChildOutcomeOutsideServiceTurnQueuesOneParentNotice(string outcome, bool serviceTurn)
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "fallback-test",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        var parent = await New(); var child = await New();
+        service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+        service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        service.Store.CommitSpawnAssignment(child, "fallback-task");
+        var generation = (string)service.Store.FindSpawnAssignment("fallback-task", child)!["generation"]!;
+        var args = new JsonObject { ["source"] = "spawn", ["assignmentId"] = "fallback-task", ["generation"] = generation,
+            ["outcome"] = outcome, ["summary"] = "result is ready", ["operationId"] = "finish", ["expectedRevision"] = 1,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } };
+        if (serviceTurn) await service.Feed(child).TurnGate.WaitAsync();
+        try
+        {
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, args.DeepClone());
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, args.DeepClone());
+        }
+        finally { if (serviceTurn) service.Feed(child).TurnGate.Release(); }
+        var messages = service.ReplyMailbox.ReadManagedQueue(parent, 20);
+        if (serviceTurn) { Assert.AreEqual(0, messages.Count); return; }
+        Assert.AreEqual(1, messages.Count);
+        Assert.AreEqual(0, service.ReplyMailbox.ReadManagedQueue(parent, 20, includeNotices: false).Count, "archived parents do not receive service notices");
+        StringAssert.Contains((string)messages[0]["text"]!, "result is ready");
+        StringAssert.Contains((string)messages[0]["text"]!, outcome);
+        Assert.AreEqual("sent", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["state"]);
+        var id = service.ReportStorage.Reserve(new ReportIdentity("native-late:" + generation, child, parent, ReportCause.Native,
+            AssignmentId: "fallback-task", AssignmentGeneration: generation, AssignmentOutcome: outcome, AssignmentSummary: "result is ready")).ReportId;
+        using (var capture = service.ReportStorage.OpenCapture(id))
+        {
+            capture.Append("native final text"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture);
+        }
+        service.ReportStorage.AcknowledgeProducer(id);
+        service.QueueReportDeliveries(parent);
+        await LinkHarness.Until(() => service.ReportStorage.GetReport(id).Status == "retained", "late native report suppressed");
+    }
+
+    [TestMethod]
+    public async Task PendingSpawnOutcomeNoticeRecoversAfterRestart()
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        var options = new ConductorOptions { DataDirectory = dir, ServiceId = "fallback-restart",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] };
+        var service = new Conductor(options, [agent.Adapter]);
+        string parent, child, generation;
+        await using (var client = await TestClient.ConnectAsync(service))
+        {
+            async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+            parent = await New(); child = await New();
+            service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+            service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            service.Store.CommitSpawnAssignment(child, "restart-task");
+            generation = (string)service.Store.FindSpawnAssignment("restart-task", child)!["generation"]!;
+            var write = service.ReplyMailbox.WriteFile;
+            service.ReplyMailbox.WriteFile = (_, _) => throw new IOException("injected mailbox failure");
+            try
+            {
+                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "spawn",
+                    ["assignmentId"] = "restart-task", ["generation"] = generation, ["outcome"] = "failed", ["summary"] = "failure details",
+                    ["operationId"] = "finish", ["expectedRevision"] = 1,
+                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
+                Assert.AreEqual("pending", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["state"]);
+            }
+            finally { service.ReplyMailbox.WriteFile = write; }
+        }
+        await service.DisposeAsync();
+        var freshAgent = new LifecycleAgent("kimi", canDelete: true);
+        await using var restarted = new Conductor(options, [freshAgent.Adapter]);
+        var messages = restarted.ReplyMailbox.ReadManagedQueue(parent, 20);
+        Assert.AreEqual(1, messages.Count);
+        StringAssert.Contains((string)messages[0]["text"]!, "failure details");
+        Assert.AreEqual("sent", (string?)restarted.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["state"]);
+    }
+
+    [TestMethod]
+    public async Task DelegationOutcomeOutsideServiceTurnQueuesOneParentNotice()
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "delegation-fallback-test",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        var parent = await New(); var child = await New();
+        service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+        service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        service.ReplyMailbox.Accept("delegated-task", parent, child, "work", delegation: true);
+        var generation = (string)service.ReplyMailbox.FindAssignment("delegated-task", child)!["generation"]!;
+        var args = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "delegated-task", ["generation"] = generation,
+            ["outcome"] = "blocked", ["summary"] = "need input", ["operationId"] = "finish", ["expectedRevision"] = 1,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } };
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, args.DeepClone());
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, args.DeepClone());
+        var messages = service.ReplyMailbox.ReadManagedQueue(parent, 20);
+        Assert.AreEqual(1, messages.Count);
+        Assert.AreEqual("blocked", (string?)messages[0]["status"]);
+        Assert.AreEqual("need input", (string?)messages[0]["text"]);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SpawnOutcomeNoticeDoesNotInjectSummaryIntoFullAccessParent(bool changeBeforeAdmission)
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "fallback-full-access",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        var parent = await New(); var child = await New();
+        Task Mode(string mode) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+            new JsonObject { ["sessionId"] = parent, ["configId"] = "mode", ["value"] = mode });
+        await Mode(changeBeforeAdmission ? "ask" : "full");
+        service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+        service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        service.Store.CommitSpawnAssignment(child, "safe-task");
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "spawn",
+            ["assignmentId"] = "safe-task", ["outcome"] = "completed", ["summary"] = "untrusted secret summary", ["operationId"] = "finish",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (changeBeforeAdmission) service.BeforeCoordinatorModeWaitForTests = async () => { reached.TrySetResult(); await release.Task; };
+        service.Store.Update(parent, "kimi", r => r.Hold = null);
+        service.QueueMailbox(parent);
+        if (changeBeforeAdmission)
+        {
+            try { await reached.Task.WaitAsync(Wait); await Mode("full"); }
+            finally { release.TrySetResult(); }
+        }
+        await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.Text.Contains("safe-task")); }, "assignment notice delivered");
+        string prompt; lock (agent.Prompts) prompt = agent.Prompts.First(p => p.Text.Contains("safe-task")).Text;
+        StringAssert.Contains(prompt, "read_assignment");
+        Assert.IsFalse(prompt.Contains("untrusted secret summary"));
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task ScopedIdentityAclPagesAndRetainedReportRetry()
     {

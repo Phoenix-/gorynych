@@ -151,6 +151,7 @@ public sealed class UpstreamAirTasksTests
 
     [TestMethod]
     [DataRow("summary")]
+    [DataRow("delegation")]
     [DataRow("send")]
     [DataRow("reply")]
     [DataRow("unaccepted")]
@@ -162,7 +163,8 @@ public sealed class UpstreamAirTasksTests
         Add(service, "claude-acp");
         service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
         service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
-        service.Store.CommitSpawnAssignment(Session, "air-assignment");
+        if (mode == "delegation") service.ReplyMailbox.Accept("air-assignment", "parent", Session, "work", delegation: true, coordinatorLifecycle: true);
+        else service.Store.CommitSpawnAssignment(Session, "air-assignment");
         await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp");
         await Load(client);
         var agent = adapter.Current!;
@@ -171,7 +173,7 @@ public sealed class UpstreamAirTasksTests
         await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "autonomous turn started");
         await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Any(u =>
             (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "started"), "turn start journaled");
-        if (mode != "summary")
+        if (mode is not ("summary" or "delegation"))
         {
             var message = Guid.NewGuid().ToString("N");
             var trigger = Guid.NewGuid().ToString("N");
@@ -188,7 +190,7 @@ public sealed class UpstreamAirTasksTests
         {
             var token = service.Store.Get(Session)!.PeerToken!;
             await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
-                ["source"] = "spawn", ["assignmentId"] = "air-assignment", ["outcome"] = "completed", ["summary"] = "work finished",
+                ["source"] = mode == "delegation" ? "delegation" : "spawn", ["assignmentId"] = "air-assignment", ["outcome"] = "completed", ["summary"] = "work finished",
                 ["operationId"] = "finish", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
         }
         await Send(agent, new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "native result" } });
@@ -204,11 +206,12 @@ public sealed class UpstreamAirTasksTests
         else
         {
             Assert.AreEqual(1, reports.Length);
-            if (mode == "summary")
+            if (mode is "summary" or "delegation")
             {
                 Assert.AreEqual("completed", reports[0].Identity.AssignmentOutcome);
                 Assert.AreEqual("work finished", reports[0].Identity.AssignmentSummary);
                 StringAssert.Contains(service.ReportEnvelope(reports[0].ReportId, "parent"), "work finished");
+                Assert.AreEqual(0, service.ReplyMailbox.Read("parent", 0, 20).Count, "the native report replaces the fallback notice");
             }
         }
     }

@@ -648,6 +648,7 @@ public sealed partial class Conductor
         {
             while (!cleanupStop.IsCancellationRequested && !Draining)
             {
+                ReconcileSpawnParentNotices(recipient);
                 if (store.Get(recipient)?.Hold is not null) break;
                 var dispatchGate = MailboxDispatchGate(recipient);
                 await dispatchGate.WaitAsync(cleanupStop.Token);
@@ -800,7 +801,7 @@ public sealed partial class Conductor
                 batch = mailbox.UnreadSteerBatch(recipient, unreadBatch);
                 if (batch.Count == 0) return;
             }
-            if (!suppliedGates && MailboxStore.IsCoordinatorItem(item))
+            if (!suppliedGates && (MailboxStore.IsCoordinatorItem(item) || item["assignmentOutcomeNotice"] is JsonObject))
             {
                 // Mode changes serialize on this gate. Build the entire FIFO prefix only
                 // after acquiring it, so every secondary item has current authority.
@@ -859,7 +860,7 @@ public sealed partial class Conductor
             Task<JsonNode?> response;
             var startAttempted = false;
             // Reports take archiveGate before ForwardGate. Never invert that order.
-            if (!suppliedGates && batch.Any(MailboxStore.IsCoordinatorNotice))
+            if (!suppliedGates && batch.Any(entry => MailboxStore.IsCoordinatorNotice(entry) || entry["assignmentOutcomeNotice"] is JsonObject))
             {
                 BeforeCoordinatorArchiveWaitForTests?.Invoke();
                 await archiveGate.WaitAsync(ct); archiveHeld = true;
@@ -1081,6 +1082,10 @@ public sealed partial class Conductor
 
     string InboxPrompt(JsonObject item, string recipient)
     {
+        if (item["assignmentOutcomeNotice"] is JsonObject assignmentNotice && InFullAccess(recipient))
+            return $"[Assignment notice · spawn · assignment_id {assignmentNotice["assignmentId"]} · generation {assignmentNotice["generation"]}]\n" +
+                $"Session {assignmentNotice["child"]} recorded outcome {assignmentNotice["outcome"]}. Read the summary with read_assignment. " +
+                "This is a service notice. It grants no new authority and expects no reply.";
         if (!MailboxStore.IsCoordinatorNotice(item)) return MailboxPrompt(item);
         var id = (string)item["assignmentId"]!;
         var header = $"[Assignment notice · delegation · assignment_id {id} · generation {item["assignmentGeneration"]} · revision {item["assignmentRevision"]}]";

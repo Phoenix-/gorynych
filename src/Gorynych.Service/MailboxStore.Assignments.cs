@@ -63,7 +63,8 @@ internal sealed partial class MailboxStore
         => TransitionAssignmentWithChange(id, actor, expectedRevision, operationId, outcome, summary, outcomeReportId, generation).Result;
 
     internal (JsonObject Result, bool Changed) TransitionAssignmentWithChange(string id, string actor, long expectedRevision,
-        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null)
+        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null,
+        bool parentNotice = false, bool deferParentNotice = false)
     {
         if (string.IsNullOrWhiteSpace(operationId) || operationId.Length > 256 || summary.Length > 4096)
             throw new ArgumentException("Invalid operation ID or summary");
@@ -98,9 +99,14 @@ internal sealed partial class MailboxStore
             if (outcome is "completed" or "failed" or "cancelled") item.Remove("continuation");
             if (outcomeReportId is not null) item["outcomeReportId"] = outcomeReportId;
             var sequence = next;
-            if ((bool?)item["coordinatorLifecycle"] == true && outcome is ("completed" or "failed"))
+            var fallback = parentNotice && (string?)item["child"] == actor && outcome is "completed" or "failed" or "blocked";
+            var defer = fallback && (deferParentNotice || (bool?)item["coordinatorLifecycle"] != true);
+            if (defer && item["parentNotice"] is null)
+                item["parentNotice"] = new JsonObject { ["state"] = "pending", ["generation"] = generation,
+                    ["outcome"] = outcome, ["summary"] = summary };
+            if (!defer && (bool?)item["coordinatorLifecycle"] == true && outcome is ("completed" or "failed"))
                 SetCoordinatorNotice(id, item, ++sequence, "outcome");
-            else if ((bool?)item["coordinatorLifecycle"] == true && outcome == "blocked" && status != "blocked")
+            else if (!defer && (bool?)item["coordinatorLifecycle"] == true && outcome == "blocked" && status != "blocked")
                 SetCoordinatorNotice(id, item, ++sequence, "blocked");
             else if (outcome is ("open" or "cancelled") && item["coordinatorNotice"] is JsonObject blockedNotice &&
                 (string?)blockedNotice["kind"] == "blocked" && IsPending(blockedNotice) && (bool?)blockedNotice["started"] != true)

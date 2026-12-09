@@ -89,6 +89,12 @@ public sealed partial class Conductor
 
     void EndLocalNativeReport(SessionFeed feed, bool interrupted, bool shutdown = false, bool failed = false, bool hosted = false)
     {
+        lock (nativeParentNoticeGate) EndLocalNativeReportLocked(feed, interrupted, shutdown, failed, hosted);
+        if (!shutdown) ReconcileSpawnParentNotices();
+    }
+
+    void EndLocalNativeReportLocked(SessionFeed feed, bool interrupted, bool shutdown, bool failed, bool hosted)
+    {
         if (!localNativeReports.TryRemove(feed.SessionId, out var report)) return;
         var text = feed.EndTurnText();
         if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
@@ -97,7 +103,15 @@ public sealed partial class Conductor
         if (interrupted && hosted) return; // the adapter host publishes the interrupted capture
         if (interrupted && origin is null) return;
         if (!interrupted && (report.Assignment is null || report.Generation is null || text.Length == 0)) return;
-        lock (report) if (!interrupted && report.MessagedParent) return;
+        lock (report) if (!interrupted && report.MessagedParent)
+        {
+            if (report.Assignment is not null && report.Generation is not null && report.AssignmentOutcome is not null &&
+                store.Get(report.Child)?.SpawnAssignmentId == report.Assignment)
+                store.CompleteSpawnParentNotice(report.Child, report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary);
+            else if (report.Assignment is not null && report.Generation is not null && report.AssignmentOutcome is not null)
+                mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary);
+            return;
+        }
         try
         {
             string? outcome, summary;
@@ -116,6 +130,11 @@ public sealed partial class Conductor
                 reports.Commit(id, capture, storedOnly: !interrupted && !failed && (background || queued));
             }
             reports.AcknowledgeProducer(id);
+            if (report.Assignment is not null && report.Generation is not null && outcome is not null &&
+                store.Get(report.Child)?.SpawnAssignmentId == report.Assignment)
+                store.CompleteSpawnParentNotice(report.Child, report.Assignment, report.Generation, "report", outcome, summary);
+            else if (report.Assignment is not null && report.Generation is not null && outcome is not null)
+                mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "report", outcome, summary);
             if (!shutdown) QueueReportDelivery(id);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)

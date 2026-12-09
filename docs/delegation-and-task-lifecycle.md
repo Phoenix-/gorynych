@@ -21,6 +21,17 @@ Session activity remains separate from assignment status. Background work observ
 not itself prove completion. The historical `_gorynych/delegate_task` method still accepts
 calls from older clients, but the managed tool is no longer advertised.
 
+A child's terminal assignment update outside a service-started turn records a pending
+parent notice with the assignment transition. The service reconciles it at startup and
+when pumping the parent's mailbox. The notice identifies the child, assignment generation,
+outcome and summary; its stable identity makes admission retryable. If a native turn is
+being captured, reconciliation waits for it: a report carrying the outcome or an accepted
+message to the parent replaces the notice. If a notice was already queued, a later native
+report carrying the same outcome is retained without a second wake. A service-started turn
+continues to use its existing report and coordinator paths. An archived parent retains the
+notice until restored. For a full-access parent, the notice gives the outcome and asks it
+to read the summary with `read_assignment`, as for other coordinator notices.
+
 ## Tried and removed
 
 Usage from 16–29 November 2026 covered about 3,300 messages, 1,900 turn results and 31
