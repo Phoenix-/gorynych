@@ -71,60 +71,39 @@ The host durably publishes terminal evidence with the capture. A confirmed termi
 Settlement and any outbound message share a mailbox COW commit. The exact source and report remain pinned until the report is durably retained and the matching mailbox/report acknowledgement completes. Recovery uses the saved identity and mailbox incarnation, including after restart without the launch option; an interrupted or uncertain native handoff is not replayed. Disabling the option stops new peer admissions and does not discard in-flight recovery.
 
 Windows tests exercise the ordinary service executable, its separate AdapterHost, FakeClaude and the managed MCP server, including an accepted explicit reply, an automatic result, fallback and uncertain recovery. An isolated Windows smoke with Claude Code 2.1.302 also confirmed that an accepted reply suppresses the automatic result and that the versioned pre-accept refusal is preserved in native output and yields one automatic result.
-## Planned: reports for self-started turns
+## Reports for self-started turns
 
-This section is a design proposal, not implemented behavior. ACP v1 is the current
-standard; [ACP v2 preview](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
-models autonomous foreground activity and complete background snapshots. Use v1's
-[extension points](https://agentclientprotocol.com/protocol/v1/extensibility) for
-Gorynych metadata. Do not equate an empty observed subset with a complete snapshot.
+The conductor captures self-started turns from Claude headless's `gorynych/agentTurn`
+markers and Claude ACP v1's AIR `autonomous-turn` tasks. It binds an open parent
+assignment and includes a terminal outcome, summary and revision observed during the
+turn. A native report identifies the turn as self-started. Successful empty turns with
+no outcome do not produce a report; failures and recorded assignment outcomes do, even
+without final text. Captures contain bounded observed text and say when it may be
+incomplete. Published conductor-owned captures are acknowledged on recovery.
 
-| Host | Self-started boundary | Background evidence | Parent-message evidence |
-| --- | --- | --- | --- |
-| Claude headless | `HeadlessSession` marks `gorynych/agentTurn` start/end; `AdapterHost.CaptureNativeUpdate` and `Conductor.AgentTurn` consume it. Currently only interrupted native reports are published. | `background_tasks_changed` becomes a complete native task snapshot (`adapters.md`); coverage of Monitor and scheduled wakeups specifically needs a probe. | Service-prompt P7 is supported; native-turn correlation and complete proof for both managed message tools still need implementation and verification. |
-| Codex | Native `turn/started` and `thread/status/changed` mark activity (`session-activity.md`); native report capture is not wired. | Terminal registry polling gives `backgroundKnown`, a subset; empty is not proof of no other work. | P7 exists for controlled turns; native turn attribution and `send_message` suppression are not established. |
-| upstream claude-acp | ACP v2 can express autonomous running/idle; the current prompt-bound P7 path does not establish a native report boundary. V1 autonomous boundaries are unproven. | V2 background snapshot; v1 AIR is only a subset (`UpstreamAirTasks`). Coverage of scheduled wakeups is unproven. | V2 P7 is prompt-bound; v1 has deferred hooks and no complete barrier. Neither proves native-turn message dedup today. |
-| upstream codex-acp | V2 state updates can express autonomous foreground activity; current report capture is prompt-bound, native boundary unproven. | V2 snapshot; v1 AIR observes terminal subset. Coverage beyond observed work needs proof. | P7 off even on v2: upstream notification errors can be swallowed (`adapters.md`). |
-| Kimi | No self-started turns observed; ACP prompt boundaries only. | F10 says no own turns; no complete background inventory established. | P7 not built; MCP visibility blocked on checked 2.8.1. |
-| DSH | Autonomous turn boundaries not established; idle since last update is a fallback. | No reliable complete inventory (F10). | Tool updates contain evidence, but P7 is not built and subagent attribution remains unresolved. |
-| omp | Autonomous background boundaries not established; 19.4.9 smoke kept async bash and follow-up inside prompt. | That smoke is not a complete background inventory or scheduled-wakeup proof. | P7 off: no ordered complete terminal barrier. |
+An accepted `send_message` or `reply_message` to the parent suppresses the report only
+when the tool evidence and mailbox receipt identify that message in the native turn.
+Unknown evidence does not suppress it. Successful turns with positively observed
+background work or queued child work are retained without waking the parent; unknown or
+partial background evidence permits a wake. Failed turns wake even with background work.
+The AIR task representing the autonomous turn itself is not background work. Clearing
+background work does not later deliver an intermediate report.
 
-Evidence: `adapter-contract.md` section 7, `session-activity.md`, `harness-support.md`
-F10/P7 and upstream preview tables, `adapters.md`, and the versioned smoke artifacts in
-`harness-probes/`. These do not prove all autonomous cases. In particular, foreground idle
-alone and `backgroundKnown: []` do not establish really idle.
+A terminal `update_assignment` outside a service-started turn has a durable fallback
+notice, keyed by assignment, generation and revision. It is reconciled on startup and
+mailbox pumping and is suppressed when the matching acknowledged native report carries
+the outcome. A report that arrives after its matching notice was queued is retained
+without another wake. See [report storage](report-storage.md) and [messaging](messaging.md).
 
-Implementation outline:
-
-1. Start with Claude headless and upstream claude-acp, using available native turn
-   markers, including v1 activity markers where present. Extend the existing
-   `EndLocalNativeReport` and `Hosts/AdapterHost.cs` interrupted-report path for normal
-   and failed turns; do not introduce a parallel pipeline. Bind the eligible parent and
-   assignment generation and capture the final text and any terminal assignment outcome.
-   Codex follows if inexpensive; Kimi, DSH and omp use the assignment fallback only.
-2. Suppress only on positive, turn-bound evidence of an accepted `send_message` or
-   `reply_message` to the parent. Reuse existing P7 evidence where applicable; unknown
-   evidence means deliver the report, accepting a possible duplicate. Exclude subagent
-   calls and messages addressed elsewhere.
-3. Wake unless live background work is positively observed, such as a nonempty snapshot,
-   AIR or terminal subset, or a visible pending scheduled wakeup. Unknown or partial
-   evidence counts as idle. A failed native turn always wakes. For positively observed
-   work, commit the report with a durable stored-only disposition, readable via
-   `read_report` and bypassing both live note and prompt delivery. Do not wake later
-   merely because background work clears. Keep existing recovery semantics; add only
-   the persistence needed for stored-only delivery. The header identifies a self-started
-   turn and the same report carries any assignment outcome and summary.
-4. In a later stage, add an idempotent terminal `update_assignment` fallback when no
-   service-started turn or adequate host boundary/background observation exists. Carry
-   the outcome and summary, avoid a second notice for a matching native report, and
-   retain assignment generation identity. Also fix `send_message` receipts in
-   `Conductor.Mailbox.cs` and `docs/messaging.md`: return the accepted delivery choice
-   and a reason for a known downgrade. A later refusal is observed by the mailbox,
-   after the acceptance receipt. Preserve ACP extension placement and cover the
-   decisions with focused tests.
-
-Isolated live probes should exercise Monitor, background commands and ScheduleWakeup
-through each relevant host/version, recording ordered foreground/background snapshots,
-accepted receipts and final text, including failure and restart. These require real
-harnesses and possibly network; they were not run in this investigation. Missing
-observation must not silently prevent the parent from hearing the result.
+Codex, Kimi, DSH and omp do not have this native report capture; their terminal
+assignment updates use the fallback. The host's independent orphan capture remains
+limited to interrupted Claude turns: a normal native turn ending while the conductor is
+absent has no native report, although a later assignment update can trigger the fallback.
+Coverage of Monitor and scheduled wakeups in each background observation is not proven.
+ACP v1 uses its [extension points](https://agentclientprotocol.com/protocol/v1/extensibility);
+[ACP v2 preview](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle) defines
+foreground state and background snapshots. An empty observed subset does not establish a
+complete empty inventory. The versioned evidence and limitations are in
+[harness-support](harness-support.md), [session activity](session-activity.md),
+[adapters](adapters.md), and `harness-probes/`. Live Monitor, background command and
+ScheduleWakeup probes remain to be run separately.
