@@ -351,8 +351,10 @@ internal static class UpdateCommand
                         if (current is null)
                         {
                             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
-                            if (await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
-                                    ServiceOptions.Read(dataDirectory)) != ManagementCommand.StartResult.Ready)
+                            // The restored build may not understand settings.json. Let it validate its own inputs.
+                            var start = await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
+                                ServiceOptions.Read(dataDirectory), validateSettings: false);
+                            if (start != ManagementCommand.StartResult.Ready)
                                 throw new PackageException("the previous service did not open its pipe after rollback");
                         }
                         var restored = await WaitForStatusAsync(pipe, TimeSpan.FromSeconds(15), CancellationToken.None);
@@ -366,7 +368,7 @@ internal static class UpdateCommand
                     Console.Error.WriteLine($"gorynych update: rollback recovery failed: {recovery.Message}");
                 }
             }
-            return FailedExitCode;
+            return e is InvalidLaunchOptionsException ? CommandLine.UsageExitCode : FailedExitCode;
         }
     }
 
@@ -438,9 +440,12 @@ internal static class UpdateCommand
         {
             ManagementCommand.StartResult.Refused => new ActivationResult(true, null, null, Deferred: true),
             ManagementCommand.StartResult.Ready => new ActivationResult(true, null, null),
+            ManagementCommand.StartResult.InvalidOptions => throw new InvalidLaunchOptionsException(),
             _ => throw new PackageException("the new service did not open its pipe within 30 s"),
         };
     }
+
+    internal sealed class InvalidLaunchOptionsException() : Exception("the service launch options were rejected; see the diagnostic above");
 
     internal static async Task<ServiceInfo?> QueryStatusAsync(string pipe, CancellationToken ct)
     {

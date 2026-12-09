@@ -145,9 +145,20 @@ In Zed run `zed: open settings file` from the command palette and add the agents
   own selectors and checks. A missing file leaves every agent on its own choices. Restart the
   service after editing it; a malformed file stops the start with the reason. The full rules are
   in [service-protocol.md](service-protocol.md#default-session-configuration).
-- Arguments after `--agent` such as `--unload-after <minutes>`, `--claude-transport headless|tui`
-  or `--claude-channels ask|accept|decline` configure the service. They apply only when the bridge
-  starts it ([external-clients.md](external-clients.md)).
+- Put per-machine service options in `%LOCALAPPDATA%\Gorynych\settings.json`, separate from
+  `session-defaults.json`. The minimal `acp --agent` entries above then work for every starter:
+
+  ```json
+  {
+    "$schema": "https://raw.githubusercontent.com/Phoenix-/gorynych/main/docs/schemas/service-settings.schema.json",
+    "agents": ["claude", "kimi", "codex", "dsh"],
+    "unloadAfter": 10,
+    "claudeTransport": "headless"
+  }
+  ```
+
+  Restart the service after editing. Flags passed by the starter override file values; options after
+  `--agent` apply only when that bridge starts the service. See [service options](service-protocol.md#endpoint).
 
 `Gorynych.Service.exe acp --agent …` is a small bridge. It starts the service if it is not
 running, then passes ACP between Zed and the service. The service keeps running after Zed
@@ -455,6 +466,7 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
   - `sessions.json`: the service's list of sessions, with titles, parents and archive flags.
   - `session-defaults.json`: optional per-agent model-related defaults for new sessions
     ([above](#set-up-zed)); missing means none.
+  - `settings.json`: optional per-machine service options, read at service start ([above](#set-up-zed)).
   - `journal\`: what each session said, as the service relayed it.
   - `claude\`: the Claude adapter's session list (with each session's selector choices),
     `trusted.json` (folders you trusted in Gorynych), `channels.json` (TUI only), and per session
@@ -464,8 +476,8 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
   - `host.token`: what proves an adapter host to the service; the service writes it.
   - `maintenance.json`: adapters a management `stop` disabled, and whether everything was stopped
     (`stop --all`). `start` clears it; a bridge will not start a stopped-all service.
-  - `service-options.json`: the behavioural service options of the last start, so `start --all`
-    starts it the same way (`--hosts off`, `--no-peers`, `--claude-model`, `--agents`, …). It holds no secrets.
+  - `service-options.json`: the explicit service flags of the last start, for `start --all`;
+    settings from `settings.json` are read again rather than copied here. It holds no secrets.
   - `logs\`: `service-<date>.log`, `host-<adapter>-<date>.log` for each adapter host, and
     `outside-<date>.log`.
 - **The agents' own state** stays in their folders (`~/.claude`, `~/.codex`, `~/.kimi-code`,

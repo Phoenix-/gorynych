@@ -1158,6 +1158,19 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
+    public async Task ReconnectStartupErrorEndsTheLinkWithUsageExitCode()
+    {
+        await using var service = Service(TestDirs.New(), new TurnAgent("turns"));
+        await using var zed = new LinkHarness(service);
+        await zed.InitializeAsync().WaitAsync(Wait);
+        zed.ReconnectError = new ResumableLink.StartupException("settings.json (hosts): invalid value", 2);
+        zed.Break();
+
+        Assert.AreEqual(2, await zed.Running.WaitAsync(TimeSpan.FromSeconds(5)));
+        StringAssert.Contains(zed.Log(), "settings.json (hosts): invalid value");
+    }
+
+    [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
     public async Task ALinkToAServiceThatDoesNotResume_EndsWithTheConnection_AsAPipeWould()
     {

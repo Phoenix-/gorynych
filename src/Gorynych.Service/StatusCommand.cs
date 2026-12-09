@@ -35,6 +35,7 @@ internal static class StatusCommand
             Console.WriteLine(report["json"]!.ToJsonString(AcpJson.IndentedTextOptions));
             return status is null ? 1 : 0;
         }
+        PrintSettings((JsonObject)report["json"]!);
         if (tree)
         {
             PrintTree(report, pipe, status);
@@ -77,6 +78,8 @@ internal static class StatusCommand
         var service = status is null ? null : ServiceReport(status, byPid, snapshot);
         var external = ExternalReport(snapshot, status);
         var marker = ManagementState.Read(dataDirectory);
+        var settings = status?["_meta"]?["gorynych/serviceSettings"]?.DeepClone() ??
+            SettingsOnDisk((string?)status?["dataDirectory"] ?? dataDirectory, validate: status is null);
         var maintenance = status?["maintenance"]?.DeepClone() as JsonObject ?? new JsonObject
         {
             ["stoppedAll"] = marker.StoppedAll,
@@ -89,6 +92,7 @@ internal static class StatusCommand
             ["schemaVersion"] = 1,
             ["pipe"] = pipe,
             ["dataDirectory"] = dataDirectory,
+            ["settings"] = settings,
             ["generatedAt"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             ["service"] = service?.DeepClone(),
             ["maintenance"] = maintenance.DeepClone(),
@@ -355,6 +359,43 @@ internal static class StatusCommand
             ? parsed.UtcDateTime : null;
 
     // ---------------------------------------------------------------- text
+
+    static JsonObject SettingsOnDisk(string dataDirectory, bool validate)
+    {
+        var path = Path.Combine(dataDirectory, "settings.json");
+        var settings = new JsonObject { ["path"] = path, ["options"] = null };
+        if (!validate)
+        {
+            settings["found"] = File.Exists(path);
+            return settings;
+        }
+
+        CommandLine command;
+        try { command = CommandLine.Parse([.. ServiceOptions.Read(dataDirectory)]); }
+        catch (UsageException) { command = CommandLine.Parse([]); }
+
+        try
+        {
+            ServiceSettings.Load(dataDirectory, command, out var snapshot);
+            settings["found"] = (bool?)snapshot["found"] == true;
+        }
+        catch (InvalidDataException e)
+        {
+            settings["found"] = true;
+            settings["error"] = e.Message;
+        }
+        return settings;
+    }
+
+    static void PrintSettings(JsonObject report)
+    {
+        var settings = (JsonObject)report["settings"]!;
+        Console.WriteLine($"settings: {Text(settings["path"])} ({((bool?)settings["found"] == true ? "found" : "not found")})");
+        if (settings["error"] is JsonValue error) Console.WriteLine($"  error: {Text(error)}");
+        if (settings["options"] is not JsonObject options) { Console.WriteLine("  effective options: unavailable"); return; }
+        foreach (var (key, entry) in options)
+            Console.WriteLine($"  {key}: {entry?["value"]?.ToJsonString() ?? "null"} ({Text(entry?["source"])})");
+    }
 
     static void PrintDefault(JsonObject report, string pipe, JsonObject? status, string dataDirectory)
     {
