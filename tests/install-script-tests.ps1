@@ -40,7 +40,11 @@ class FakeService {
     function Invoke-WebRequest {
         param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
         if ($Uri.EndsWith('/gorynych-windows-x64.zip')) { Copy-Item -LiteralPath $script:fixtureArchive -Destination $OutFile }
-        elseif ($Uri.EndsWith('/SHA256SUMS')) { Copy-Item -LiteralPath $script:fixtureSums -Destination $OutFile }
+        elseif ($Uri.EndsWith('/SHA256SUMS')) {
+            # Simulates a nightly republished mid-download: the first read is stale.
+            if ($script:staleSumsReads -gt 0) { $script:staleSumsReads--; [IO.File]::WriteAllText($OutFile, (('0' * 64) + '  gorynych-windows-x64.zip' + "`n")) }
+            else { Copy-Item -LiteralPath $script:fixtureSums -Destination $OutFile }
+        }
         else { throw "Unexpected URL: $Uri" }
     }
     $text = [IO.File]::ReadAllText($InstallerPath)
@@ -66,17 +70,26 @@ class FakeService {
     $calls = @(Get-Content -LiteralPath $env:GORYNYCH_TEST_LOG)
     Assert ($calls.Count -eq 4 -and $calls[3].StartsWith('update|')) 'Setup ran after a failed update.'
 
+    $env:GORYNYCH_TEST_UPDATE_CODE = '0'
+    $env:GORYNYCH_TEST_SETUP_CODE = '0'
+    $script:staleSumsReads = 1
+    & $installer
+    Assert ($global:LASTEXITCODE -eq 0) 'A nightly republished during the download was not accepted on its new SHA256SUMS.'
+    Assert ($script:staleSumsReads -eq 0) 'The stale SHA256SUMS was not read.'
+    $calls = @(Get-Content -LiteralPath $env:GORYNYCH_TEST_LOG)
+    Assert ($calls.Count -eq 6 -and $calls[4].StartsWith('update|') -and $calls[5].StartsWith('setup|')) ("Republished nightly did not install: " + ($calls -join ', '))
+
     [IO.File]::WriteAllText($script:fixtureSums, (('0' * 64) + '  gorynych-windows-x64.zip' + "`n"))
     $env:LOCALAPPDATA = Join-Path $root 'bad-checksum'
     & $installer
     Assert ($global:LASTEXITCODE -eq 1) 'A bad checksum was accepted.'
     Assert (-not (Test-Path -LiteralPath $env:LOCALAPPDATA)) 'A bad checksum wrote an installation.'
-    Assert (@(Get-Content -LiteralPath $env:GORYNYCH_TEST_LOG).Count -eq 4) 'A bad checksum started the service.'
+    Assert (@(Get-Content -LiteralPath $env:GORYNYCH_TEST_LOG).Count -eq 6) 'A bad checksum started the service.'
     Assert (@(Get-ChildItem -LiteralPath $root -Directory -Filter 'gorynych-install-*').Count -eq 0) 'Installer temporary files were not cleaned up.'
     $env:GORYNYCH_INSTALL_ARGS = '--yes; throw "must not run"'
     & $installer
     Assert ($global:LASTEXITCODE -eq 1) 'PowerShell expressions were accepted in environment arguments.'
-    Assert (@(Get-Content -LiteralPath $env:GORYNYCH_TEST_LOG).Count -eq 4) 'Invalid environment arguments started the service.'
+    Assert (@(Get-Content -LiteralPath $env:GORYNYCH_TEST_LOG).Count -eq 6) 'Invalid environment arguments started the service.'
     Write-Host 'Installer checks passed.'
     $global:LASTEXITCODE = 0
 } finally {
