@@ -297,7 +297,10 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Terminals represented only as tool text are omitted from this list, so
      any remaining observations go in `gorynych/backgroundKnown`. The
      underlying background hold remains in force. Unknown and confirmed empty
-     are distinct.
+     are distinct. For the sidebar, v2 also advertises the aggregate
+     `gorynych/sessionState` capability. Its snapshots appear in `session/list`
+     and `_gorynych/session_state` notifications, including for sessions the
+     connection has yet to open. Attached turns use standard `state_update`.
      A child created by `spawn_session` is an ordinary session on both
      faces. Its `session/list` entry carries `_meta["gorynych/parentSessionId"]`
      for the client's session tree. Open, prompt, steer and close each session

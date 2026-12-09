@@ -41,7 +41,7 @@ internal static class V2ClientProjection
     internal static JsonObject SessionList(JsonObject result)
     {
         if (result["sessions"] is JsonArray sessions)
-            foreach (var session in sessions.OfType<JsonObject>()) CleanMeta(session);
+            foreach (var session in sessions.OfType<JsonObject>()) CleanMeta(session, keepListActivity: true);
         CleanMeta(result);
         return result;
     }
@@ -180,10 +180,11 @@ internal static class V2ClientProjection
         }
     }
 
-    internal static void CleanMeta(JsonObject visible)
+    internal static void CleanMeta(JsonObject visible, bool keepListActivity = false)
     {
         if (visible["_meta"] is not JsonObject meta) return;
-        foreach (var name in InternalOrReplacedMeta) meta.Remove(name);
+        foreach (var name in InternalOrReplacedMeta)
+            if (!keepListActivity || name != GorynychProtocol.MetaSessionState) meta.Remove(name);
         if (meta.Count == 0) visible.Remove("_meta");
     }
 

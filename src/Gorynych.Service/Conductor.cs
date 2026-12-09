@@ -210,7 +210,7 @@ public sealed partial class Conductor : IAsyncDisposable
             Track(feed.PublishV2BackgroundAsync());
         foreach (var client in clients.Keys)
         {
-            if (client.Init is null || client.IsV2 || (client.AgentScope is { } scope && !SameFamily(scope, record.Agent))) continue;
+            if (client.Init is null || (client.AgentScope is { } scope && !SameFamily(scope, record.Agent))) continue;
             var notification = snapshot.DeepClone().AsObject();
             notification["sessionId"] = sessionId;
             client.Notify(GorynychProtocol.MethodSessionState, notification);
