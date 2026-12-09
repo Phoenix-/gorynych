@@ -256,7 +256,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | Name | Where | Meaning |
 | --- | --- | --- |
 | `gorynych/agent` | `session/new` params, `SessionInfo._meta`, `session/new` result | the adapter that owns the session |
-| `gorynych/agent` | `initialize` params `_meta` | scopes the connection to one adapter: its default for `session/new` and the only one in `session/list` (the stdio bridge sets it for plain clients) |
+| `gorynych/agent` | `initialize` params `_meta` | scopes the connection to one adapter: its default for `session/new` and the only one asked in `session/list`, which also shows the overlay's sessions of the other member of its shared native family (the stdio bridge sets it for plain clients) |
 | `gorynych/serviceId` | `initialize` result `_meta` | the service's persistent ID; a GUI keys sessions as service/session |
 | `gorynych/agents` | `initialize` result `_meta` | the adapters this service offers (`name`, `displayName`) |
 | `gorynych/sessionsChanged` | `initialize` result `agentCapabilities._meta` (deprecated: also the result's `_meta`, for one release) | `true`: the service sends `_gorynych/sessions_changed` |
@@ -1763,6 +1763,10 @@ the new owner, and opens it there. If a transfer is blocked, the client uses the
 with the same replay, live updates, configuration, prompts, cancellation, and approvals as an
 unscoped client. An attached client holds the current owner regardless of the client's scope.
 A later open can try the transfer again after all clients detach and the session is idle.
+
+A scoped `session/list` shows the sessions the other family member owns, from the overlay (a
+child that `spawn_session` started on `codex` is listed for a `codex-acp` client), so opening
+one there is the transfer above. Only the adapter the list asked can drop a row as gone.
 
 An explicit `_meta["gorynych/agent"]` naming the other family member requests a transfer from any
 client. If the current owner cannot release the session, the request returns a JSON-RPC
