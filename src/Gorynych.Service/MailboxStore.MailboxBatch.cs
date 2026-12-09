@@ -70,7 +70,7 @@ internal sealed partial class MailboxStore
     }
 
     internal void FinishMailboxBatch(IReadOnlyList<JsonObject> batch, string recipient, string? reason,
-        IReadOnlySet<string>? notify = null)
+        IReadOnlySet<string>? notify = null, bool uncertain = true)
     {
         if (batch.Count == 0) return;
         lock (gate)
@@ -86,8 +86,9 @@ internal sealed partial class MailboxStore
                     throw new InvalidOperationException("Mailbox batch changed during handoff");
                 row["delivered"] = true;
                 if (reason is not null) row["error"] = reason.Length > MaxTextLength - 1500 ? reason[..(MaxTextLength - 1500)] : reason;
-                ApplyWaitDelivery(waits, row, reason is null ? "delivered" : "uncertain");
-                if (assigned[(string)row["id"]!] is JsonObject assignment) assignment["delivery"] = reason is null ? "delivered" : "uncertain";
+                var disposition = reason is null ? "delivered" : uncertain ? "uncertain" : "failed";
+                ApplyWaitDelivery(waits, row, disposition);
+                if (assigned[(string)row["id"]!] is JsonObject assignment) assignment["delivery"] = disposition;
             }
             var sequence = next; var trimmed = trimmedThrough;
             if (reason is not null && notify is not null)
