@@ -3,6 +3,8 @@
 & {
 param([bool]$calledFromFile, [object[]]$providedArgs)
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 downloads many times slower while it draws a progress bar.
+$ProgressPreference = 'SilentlyContinue'
 $exitCode = 1
 $workDir = $null
 $createdWorkDir = $false
@@ -10,6 +12,10 @@ try {
     $asset = 'gorynych-windows-x64.zip'
     $base = 'https://github.com/Phoenix-/gorynych/releases/download/nightly'
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not set.' }
+    # GitHub requires TLS 1.2, which older .NET Framework defaults leave out; add it, remove nothing.
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
 
     # Treat environment arguments as literals, never as PowerShell code.
     $setupArgs = @($providedArgs | ForEach-Object { $_ })
