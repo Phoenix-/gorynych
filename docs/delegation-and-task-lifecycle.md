@@ -85,45 +85,34 @@ alone and `backgroundKnown: []` do not establish really idle.
 
 Implementation outline:
 
-1. Extend host and in-process native capture (`Hosts/AdapterHost.cs`,
-   `Conductor.Reports.cs`, adapter activity projections and `SessionFeed.cs`). Bind a unique
-   native turn and the exact parent, assignment ID and generation at start, excluding service
-   prompts, history and subagent output. Reserve durably once per turn and stream final-candidate
-   text through `ReportCapture`, resetting at tool boundaries. Seal terminal outcome and commit;
-   preserve incomplete/unknown on loss, and retain existing interrupted recovery. Correlate a
-   terminal assignment transition during this exact turn, including summary, without treating a
-   previously closed or reopened generation as this turn's result.
-2. Reuse P7's native tool evidence plus accepted mailbox receipt verification, extended to
-   both message methods addressed to this parent. Serialize settlement with mailbox state and
-   bind to this turn, identity and accepted message; distinguish confirmed absence from unknown,
-   exclude subagents, and do not infer absence from an incomplete stream. Existing ordinary
-   peer P7 is prompt-bound and only suppresses exact replies, so it cannot be reused unchanged.
-   Unknown evidence must not assert dedup success or dispatch a possibly duplicate wake; retain
-   an inspectable report and explicit uncertainty.
-3. Decide wake at the ordered terminal boundary under the same coordination as mailbox admission:
-   no queued child work, no foreground work and an authoritative complete empty background
-   snapshot, including pending scheduled wakeups. A nonempty or unknown inventory is not idle.
-   A failed native turn wakes regardless of background; preserve existing interruption semantics.
-   Capture the decision durably with publication. Add a stored-only disposition to `ReportStore`
-   and `Conductor.ReportDelivery.cs`; it must survive recovery and eviction bookkeeping and
-   bypass both prompt and live-note paths, while remaining visible to `read_report`. It must not
-   later wake merely because background work clears. Format native headers explicitly as
-   self-started, not a reply to the parent. Keep assignment outcome in that same report.
-4. In `Conductor.Assignments.cs` and mailbox/store transaction paths, enqueue an idempotent
-   terminal-assignment notice carrying outcome and summary when a terminal child update is
-   outside a service turn and the host cannot establish native boundaries or complete background
-   evidence. Coordinate the transition, notice and any native report with generation and operation
-   identity so races and restart cannot create two notices. Do not fabricate a native turn or
-   final text. Define uncertainty explicitly for races with a live native capture.
-5. In `Conductor.Mailbox.cs`, `PeersServer.cs`, and `docs/messaging.md`, return `started` only
-   after actual immediate start; otherwise return `queue` with the actual reason
-   (`reopensAssignment`, `notSupported`, `turnNotSteerable`, `hold`, or `busy`). Preserve ACP
-   extension placement and document managed-tool receipt fields. Add focused fake-host, mailbox,
-   store/restart and adapter tests for every branch, ordering race, dedup and no-wake behavior.
+1. Start with Claude headless and upstream claude-acp, using available native turn
+   markers, including v1 activity markers where present. Extend the existing
+   `EndLocalNativeReport` and `Hosts/AdapterHost.cs` interrupted-report path for normal
+   and failed turns; do not introduce a parallel pipeline. Bind the eligible parent and
+   assignment generation and capture the final text and any terminal assignment outcome.
+   Codex follows if inexpensive; Kimi, DSH and omp use the assignment fallback only.
+2. Suppress only on positive, turn-bound evidence of an accepted `send_message` or
+   `reply_message` to the parent. Reuse existing P7 evidence where applicable; unknown
+   evidence means deliver the report, accepting a possible duplicate. Exclude subagent
+   calls and messages addressed elsewhere.
+3. Wake unless live background work is positively observed, such as a nonempty snapshot,
+   AIR or terminal subset, or a visible pending scheduled wakeup. Unknown or partial
+   evidence counts as idle. A failed native turn always wakes. For positively observed
+   work, commit the report with a durable stored-only disposition, readable via
+   `read_report` and bypassing both live note and prompt delivery. Do not wake later
+   merely because background work clears. Keep existing recovery semantics; add only
+   the persistence needed for stored-only delivery. The header identifies a self-started
+   turn and the same report carries any assignment outcome and summary.
+4. In a later stage, add an idempotent terminal `update_assignment` fallback when no
+   service-started turn or adequate host boundary/background observation exists. Carry
+   the outcome and summary, avoid a second notice for a matching native report, and
+   retain assignment generation identity. Also fix `send_message` receipts in
+   `Conductor.Mailbox.cs`, `PeersServer.cs`, and `docs/messaging.md`: report `started`
+   for an immediate start or `queue` with the actual reason. Preserve ACP extension
+   placement and cover the decisions with focused tests.
 
-Before enabling really-idle decisions, isolated live probes should run Monitor, background
-commands and ScheduleWakeup independently and together through each relevant host/version,
-record ordered foreground/background snapshots, accepted message receipts and final text, then
-verify clearing, failure and restart. These require real harnesses and possibly network; they were
-not run in this read-only investigation. Unsupported or incomplete observations use the assignment
-fallback; do not claim the specific wakeup gap is fixed until that coverage is established.
+Isolated live probes should exercise Monitor, background commands and ScheduleWakeup
+through each relevant host/version, recording ordered foreground/background snapshots,
+accepted receipts and final text, including failure and restart. These require real
+harnesses and possibly network; they were not run in this investigation. Missing
+observation must not silently prevent the parent from hearing the result.
