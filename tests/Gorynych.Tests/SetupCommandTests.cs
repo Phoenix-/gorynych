@@ -29,7 +29,7 @@ public sealed class SetupCommandTests
             calls++;
             return Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([Found("claude"), Found("kimi")]);
         });
-        Assert.AreEqual(1, code); Assert.AreEqual(1, calls);
+        Assert.AreEqual(0, code); Assert.AreEqual(1, calls);
         StringAssert.Contains(output.ToString(), "No interactive console; using defaults.");
         StringAssert.Contains(output.ToString(), "Available agents: claude-acp, kimi");
         StringAssert.Contains(output.ToString(), "Selected agents: claude-acp");
@@ -42,7 +42,7 @@ public sealed class SetupCommandTests
         var output = new StringWriter();
         var code = await SetupCommand.RunCoreAsync(Options(), new StringReader("\nwrong\nkimi,omp\n"), output, true,
             _ => Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([Found("claude"), Found("kimi"), Found("omp")]));
-        Assert.AreEqual(1, code);
+        Assert.AreEqual(0, code);
         StringAssert.Contains(output.ToString(), "Run doctor? [Y/n]");
         StringAssert.Contains(output.ToString(), "[claude-acp]");
         StringAssert.Contains(output.ToString(), "Choose distinct names");
@@ -55,7 +55,7 @@ public sealed class SetupCommandTests
         var output = new StringWriter();
         var code = await SetupCommand.RunCoreAsync(Options(yes: true, agents: ["codex-acp"]), new ThrowingReader(), output, true,
             _ => Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([Found("claude")]));
-        Assert.AreEqual(1, code); StringAssert.Contains(output.ToString(), "Selected agents: codex-acp");
+        Assert.AreEqual(0, code); StringAssert.Contains(output.ToString(), "Selected agents: codex-acp");
         StringAssert.Contains(output.ToString(), "codex was not detected");
     }
 
@@ -65,7 +65,7 @@ public sealed class SetupCommandTests
         var output = new StringWriter(); var calls = 0;
         var code = await SetupCommand.RunCoreAsync(Options(), new StringReader("n\nnone\n"), output, true, _ =>
         { calls++; return Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]); });
-        Assert.AreEqual(1, code); Assert.AreEqual(0, calls);
+        Assert.AreEqual(0, code); Assert.AreEqual(0, calls);
         StringAssert.Contains(output.ToString(), "Diagnosis skipped."); StringAssert.Contains(output.ToString(), "Selected agents: none");
     }
 

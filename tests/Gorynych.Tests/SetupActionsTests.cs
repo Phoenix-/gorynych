@@ -17,6 +17,12 @@ public sealed class SetupActionsTests
         public bool Windows { get; set; } = true;
         public string ServiceExecutable => Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe");
         public string ZedDestination => "/fake/Zed Gorynych";
+        public string SettingsPath => "/fake/settings.json";
+        public string? Settings;
+        public string? ReadSettings() => Settings;
+        public string? WriteSettings(string? original, string updated) { Calls.Add("entries"); Settings = updated; return original is null ? null : "/fake/backup"; }
+        public string? StartTask() { Calls.Add("start"); return null; }
+        public System.Threading.Tasks.Task<bool> WaitForServiceAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(true);
         public List<string> Calls = [];
         public string? Zed;
         public string? NpmError;
@@ -30,7 +36,7 @@ public sealed class SetupActionsTests
         { reads++; return System.Threading.Tasks.Task.FromResult(Race && reads > 1 ? Task with { Arguments = "changed" } : Task); }
         public string[] ParseTaskArguments(string? arguments) => Parsed;
         public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments)
-        { Calls.Add("task:" + string.Join(' ', arguments)); return (0, ""); }
+        { Calls.Add("task:" + string.Join(' ', arguments)); Task = new(true, executable, string.Join(' ', arguments), null, 0, true); return (0, ""); }
         public System.Threading.Tasks.Task<string?> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(Zed);
         public System.Threading.Tasks.Task<string?> InstallZedAsync(CancellationToken ct)
         { Calls.Add("zed"); return System.Threading.Tasks.Task.FromResult<string?>(null); }
@@ -39,12 +45,13 @@ public sealed class SetupActionsTests
     [TestMethod]
     public async Task YesRunsOnlyInjectedApprovedSteps()
     {
-        var fake = new Fake(); var output = new StringWriter();
+        var fake = new Fake(); var output = new StringWriter(); var diagnoses = 0;
         var code = await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
-        Assert.AreEqual(1, code, "remaining setup stages are not yet implemented");
-        CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:--upstream-acp-v2 codex-acp", "zed" }, fake.Calls);
-        StringAssert.Contains(output.ToString(), "Earlier approved steps completed");
+            _ => { diagnoses++; return System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()); }, actions: fake);
+        Assert.AreEqual(0, code);
+        Assert.AreEqual(2, diagnoses);
+        CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:--upstream-acp-v2 codex-acp", "zed", "entries", "start" }, fake.Calls);
+        StringAssert.Contains(output.ToString(), "Setup steps completed");
     }
 
     [TestMethod]
@@ -53,7 +60,7 @@ public sealed class SetupActionsTests
         var fake = new Fake(); var output = new StringWriter();
         var code = await SetupCommand.RunCoreAsync(new(false, false, false, false, false, null), new StringReader("\n\nn\nn\nn\nn\n"), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
-        Assert.AreEqual(1, code); Assert.AreEqual(0, fake.Calls.Count);
+        Assert.AreEqual(0, code); Assert.AreEqual(0, fake.Calls.Count);
         StringAssert.Contains(output.ToString(), "Run this command? [Y/n]");
         StringAssert.Contains(output.ToString(), "Register or update this task? [Y/n]");
         StringAssert.Contains(output.ToString(), "Download and install the Zed fork? [Y/n]");
@@ -62,12 +69,12 @@ public sealed class SetupActionsTests
     [TestMethod]
     public async Task CurrentStateIsNotChangedAgain()
     {
-        var fake = new Fake { Zed = "/fake/zed.exe", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
+        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{\"agent_servers\":{\"Gorynych: Claude ACP\":{},\"Gorynych: Codex ACP\":{}}}", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
             "--upstream-acp-v2 codex-acp", "today", 0, true), Parsed = ["--upstream-acp-v2", "codex-acp"] };
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(installed: true)), actions: fake);
-        Assert.AreEqual(0, fake.Calls.Count);
+        CollectionAssert.AreEqual(new[] { "start" }, fake.Calls);
         StringAssert.Contains(output.ToString(), "already installed"); StringAssert.Contains(output.ToString(), "already has the required options");
     }
 

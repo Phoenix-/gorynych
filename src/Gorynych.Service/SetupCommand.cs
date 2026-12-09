@@ -1,6 +1,6 @@
 namespace Gorynych.Service;
 
-/// <summary>Interactive setup. Remaining entry and final-check steps are added separately.</summary>
+/// <summary>Interactive, opt-in machine setup.</summary>
 internal static class SetupCommand
 {
     internal sealed record Options(bool Yes, bool NoNpm, bool NoTask, bool NoZed, bool NoZedEntries, IReadOnlyList<string>? Agents);
@@ -110,9 +110,65 @@ internal static class SetupCommand
                 { output.WriteLine("Cannot determine Zed fork state: " + e.Message); return 1; }
             }
         }
-        // Never report a successful setup while entry editing and the final check are absent.
-        output.WriteLine("Setup is not complete yet: Zed entries and final checks are not implemented." + (changed ? " Earlier approved steps completed." : " No changes were made."));
-        return 1;
+        if (actions is not null)
+        {
+            if (options.NoZedEntries) output.WriteLine("Zed entries skipped (--no-zed-entries).");
+            else if (plan.Selected.Count == 0) output.WriteLine("Zed entries skipped: no agents selected.");
+            else
+            {
+                try
+                {
+                    var original = actions.ReadSettings();
+                    var entries = SetupZedEntries.Build(original ?? "{}", plan.Selected, actions.ServiceExecutable);
+                    foreach (var name in entries.Existing) output.WriteLine($"{name}: existing entry left unchanged.");
+                    if (entries.Added.Count == 0) output.WriteLine("Zed entries already exist.");
+                    else
+                    {
+                        output.WriteLine("Add to " + actions.SettingsPath + ": " + string.Join(", ", entries.Added));
+                        if (defaults || await ConfirmAsync(input, output, "Add these Zed entries", true, ct))
+                        {
+                            var backup = actions.WriteSettings(original, entries.Text);
+                            changed = true;
+                            output.WriteLine(backup is null ? "Zed entries added." : "Zed entries added; backup: " + backup);
+                        }
+                        else output.WriteLine("Zed entries skipped.");
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
+                { output.WriteLine("Cannot safely edit Zed settings: " + e.Message); return 1; }
+            }
+
+            if (options.NoTask || !actions.Windows) output.WriteLine("Start through logon task skipped.");
+            else if (checks.Any(c => c.Name == "pipe" && (bool?)c.Details?["reachable"] == true)) output.WriteLine("Service is already reachable; no task start needed.");
+            else
+            {
+                try
+                {
+                    var task = await actions.ReadTaskAsync(ct);
+                    if (!task.Found) output.WriteLine("Start through logon task skipped: no task registered.");
+                    else if (defaults || await ConfirmAsync(input, output, "Start service through the logon task", true, ct))
+                    {
+                        var error = actions.StartTask();
+                        if (error is not null) { output.WriteLine("Cannot start the logon task: " + error); return 1; }
+                        output.WriteLine("Logon task start requested.");
+                        if (!await actions.WaitForServiceAsync(ct)) output.WriteLine("Service did not become reachable before the deadline.");
+                    }
+                    else output.WriteLine("Task start skipped.");
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                { output.WriteLine("Cannot start the logon task: " + e.Message); return 1; }
+            }
+            if (defaults || await ConfirmAsync(input, output, "Run doctor again", true, ct))
+            {
+                output.WriteLine("Final diagnosis:");
+                var finalChecks = await diagnose(ct);
+                foreach (var check in finalChecks) output.WriteLine(DoctorCommand.FormatLine(check));
+                if (finalChecks.Any(c => c.Status == "fail")) return 1;
+            }
+            else output.WriteLine("Final diagnosis skipped.");
+        }
+        output.WriteLine(changed ? "Setup steps completed." : "No changes were made.");
+        return 0;
     }
 
     static async Task<bool> ConfirmAsync(TextReader input, TextWriter output, string text, bool defaultYes, CancellationToken ct)

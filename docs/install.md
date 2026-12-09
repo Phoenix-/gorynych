@@ -1,6 +1,6 @@
 # One-command install
 
-**Status:** `doctor` is built. `setup` diagnoses, selects agents, installs adapters, manages the logon task and can install the Zed fork; entry editing and the final check are not yet built.
+**Status:** `doctor` and the interactive `setup` command are built. The one-command installation script is planned.
 
 Why: since the agents moved to the upstream ACP adapters, a working setup takes several
 manual steps spread over [getting-started.md](getting-started.md). You install Gorynych from a
@@ -57,9 +57,8 @@ non-zero only when Gorynych itself cannot run.
 
 ## `setup`
 
-The current command is a preview: it returns a non-zero exit code after the implemented
-steps because Zed entries and the final check are not yet built. Each implemented change
-is shown and requires confirmation unless defaults were explicitly or non-interactively selected.
+Each change is shown and requires confirmation unless defaults were explicitly or
+non-interactively selected.
 
 Interactive by default. Every step shows what it will do and asks first, with the default in
 brackets:
@@ -69,7 +68,7 @@ brackets:
    harnesses are found. Kimi, DeepSeek Harness and Oh My Pi are offered when found.
 3. **Adapters.** For a chosen ACP agent whose adapter is missing or at another version, offer
    `npm install -g <package>@<checked version>`, run through `npm.cmd` so PowerShell's
-   execution policy does not matter. Without Node, say so and print the command to install it.
+   execution policy does not matter. Without Node, say so and print the adapter command for later.
    Node itself is not installed.
 4. **Logon task.** Register it, or update its options, with the flags the chosen agents need,
    such as `--upstream-acp-v2 codex-acp`.
@@ -82,7 +81,8 @@ brackets:
    goes next to it first. An existing entry with the same name is left alone and reported. This
    is the client's configuration, not an agent's, so the rule against editing agent
    configuration does not apply, but nothing is written without a yes.
-7. **Check.** Starts the service through the task and runs `doctor` again.
+7. **Check.** Starts the service through the task if it is not already reachable, waits briefly
+   for it to answer, and runs `doctor` again. `--no-task` skips the task start.
 
 Run again on an installed machine, `setup` acts as repair: it changes only what differs.
 
