@@ -2309,9 +2309,12 @@ public sealed partial class Conductor : IAsyncDisposable
         foreach (var r in store.All())
         {
             if (found.ContainsKey(r.SessionId) || r.Draft || r.Deleted || (r.Archived && !includeArchived)) continue;
-            if (agentScope is not null && r.Agent != agentScope) continue;
+            // A scoped client sees its whole native family: a session another member owns (a child
+            // spawned on codex, seen from codex-acp) is the same native session, and opening it here
+            // switches its owner. Only an agent this list asked can say it no longer has a session.
+            if (agentScope is not null && !SameFamily(agentScope, r.Agent)) continue;
             if (!v2 && request.Cwd is not null && !string.Equals(Path.GetFullPath(r.Cwd), Path.GetFullPath(request.Cwd), StringComparison.OrdinalIgnoreCase)) continue;
-            if (agents.TryGetValue(r.Agent, out var host) && host.IsRunning && host.CanList) continue; // the agent no longer has it
+            if ((agentScope is null || r.Agent == agentScope) && agents.TryGetValue(r.Agent, out var host) && host.IsRunning && host.CanList) continue; // the agent no longer has it
             found[r.SessionId] = Describe(r, null);
         }
         var ordered = found.Values

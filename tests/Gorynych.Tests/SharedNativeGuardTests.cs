@@ -58,6 +58,29 @@ public sealed class SharedNativeGuardTests
         StringAssert.Contains(client.Text(), "claude-acp");
     }
     [TestMethod]
+    public async Task ScopedListShowsSessionsOwnedByAnotherFamilyMember()
+    {
+        // The native list of codex-acp leaves out what the other member made (a spawned child on
+        // codex); the scoped list must still show it, even while codex runs, and nothing outside the family.
+        ScriptedAdapter Listing(string name, params string[] ids) => new(name, (agent, req, ct) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(load: true, close: true),
+            AcpMethods.Agent.SessionList => AcpJson.ToNode(new ListSessionsResponse { Sessions = [.. ids.Select(id => new SessionInfo { SessionId = id, Cwd = Path.GetTempPath() })] }),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), Listing("codex", "child"), Listing("codex-acp", "own"), Listing("claude", "other"));
+        foreach (var agent in new[] { "codex", "claude" })
+        {
+            await using var owner = await TestClient.ConnectAsync(conductor, agent: agent);
+            await owner.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
+        }
+        await using var zed = await TestClient.ConnectAsync(conductor, agent: "codex-acp");
+        var list = await zed.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
+        CollectionAssert.AreEquivalent(new[] { "child", "own" }, list.Sessions.Select(s => s.SessionId).ToArray());
+        Assert.AreEqual("codex", (string?)list.Sessions.Single(s => s.SessionId == "child").Meta![GorynychProtocol.MetaAgent]);
+    }
+
+    [TestMethod]
     public async Task ConcurrentOpensLeaveOnlyOneDriver()
     {
         var a = Adapter("claude"); var b = Adapter("claude-acp");
