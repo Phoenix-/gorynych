@@ -241,10 +241,13 @@ from any sender in mailbox order, with one envelope per message, up to 10 messag
 32,000 text characters. A larger head goes alone. Special paths, including assignments,
 legacy asks, coordinator items, reminders and already-started messages, are boundaries.
 Additional messages needing their own full-access consent remain queued. The parent stop
-line precedes the envelopes once. The durable claim covers the whole batch; an interrupted
+line precedes the envelopes once. A message eligible for a peer-turn result always goes
+alone: the existing capture and settlement bind one peer route to a turn. Parent messages,
+replies and ordinary service notices without a peer route can batch together. A second
+peer message starts a separate turn. The durable claim covers the whole batch; an interrupted
 handoff is not replayed and each affected sender receives one failure notice. The turn's
-report lists the member IDs. The head retains its existing peer-turn result; results for
-other senders are future work.
+report lists the member IDs. Capturing results for several peers in one batch is a possible
+follow-up.
 
 ### Persistence and the wire
 

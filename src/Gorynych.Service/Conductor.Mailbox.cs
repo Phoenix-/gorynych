@@ -822,6 +822,20 @@ public sealed partial class Conductor
             if (feed.Retired || store.Get(recipient) is not { Deleted: false }) throw NotFound(recipient);
             if (!suppliedGates) rpc = await RpcForTurnAsync(use.Record, rpc, ct, forAgent: true);
             else if (HostOf(use.Record).RouteOf(recipient)?.Rpc != rpc) throw new IOException("Reminder route changed after handoff claim");
+            var peerHostEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !suppliedGates &&
+                !recipient.StartsWith("outside:", StringComparison.Ordinal) && (use.Record.Agent is "claude" or "codex" or "claude-acp") && ManagedPeerRoute(recipient, rpc) &&
+                HostOf(use.Record).RouteOf(recipient) is { } peerLink && peerLink.Rpc == rpc && !rpc.IsClosed &&
+                peerLink.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue peerCap &&
+                peerCap.TryGetValue<bool>(out var peerSupported) && peerSupported;
+            bool PeerCandidate(JsonObject entry)
+            {
+                var from = (string)entry["sender"]!;
+                return peerHostEligible && (string?)entry["delivery"] != "steer" && (bool?)entry["expectReply"] != true &&
+                    (bool?)entry["delegation"] != true && (bool?)entry["spawnAssignment"] != true &&
+                    entry["replyTo"] is null && entry["unreadBatch"] is null && entry["reminderFor"] is null &&
+                    !MailboxStore.IsCoordinatorItem(entry) && (bool?)entry["peerAutoReply"] != true &&
+                    from != recipient && from != "service" && from != use.Record.ParentSessionId;
+            }
             if (unreadBatch is not null)
             {
                 batch = mailbox.UnreadSteerBatch(recipient, unreadBatch);
@@ -853,7 +867,7 @@ public sealed partial class Conductor
                         !InFullAccess(from) && (bool?)entry["approvedFullAccess"] != true ? (string)entry["id"]! : null;
                 }
                 if (current[0]["machineOrigin"] is null && Consent(current[0]) is not null && !headConsent) return;
-                batch = MailboxStore.SelectMailboxBatch(current, Consent);
+                batch = MailboxStore.SelectMailboxBatch(current, Consent, PeerCandidate);
                 mailboxTurnBatch = batch.Count > 1;
                 if (!mailboxTurnBatch) { feed.ReminderModeGate.Release(); noticeModeHeld = false; }
             }
@@ -875,14 +889,7 @@ public sealed partial class Conductor
             var messageId = unreadBatch is not null ? "mailbox-" + unreadBatch : batchCommit ? "inbox-" + (long)item["sequence"]! :
                 assignmentGeneration is null ? "mailbox-" + id : "delegation-" + assignmentGeneration + "-" + id;
             var sequence = (long)item["sequence"]!;
-            var peerEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !suppliedGates && !batchCommit && assignmentGeneration is null &&
-                (string?)item["delivery"] != "steer" &&
-                (bool?)item["expectReply"] != true && item["replyTo"] is null && (bool?)item["peerAutoReply"] != true &&
-                sender != recipient && sender != "service" &&
-                !recipient.StartsWith("outside:", StringComparison.Ordinal) && (use.Record.Agent is "claude" or "codex" or "claude-acp") && ManagedPeerRoute(recipient, rpc) &&
-                HostOf(use.Record).RouteOf(recipient) is { } peerLink && peerLink.Rpc == rpc && !rpc.IsClosed &&
-                peerLink.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue peerCap &&
-                peerCap.TryGetValue<bool>(out var peerSupported) && peerSupported;
+            var peerEligible = !batchCommit && assignmentGeneration is null && PeerCandidate(item);
             promptId = peerEligible ? $"service-peer-{sequence}-{id}" : ServicePromptId(messageId);
             var peerRoute = peerEligible ? new PeerTurnIdentity(id, sequence, sender, recipient, promptId) : null;
             var isDelegation = unreadBatch is null && (bool?)item["delegation"] == true;

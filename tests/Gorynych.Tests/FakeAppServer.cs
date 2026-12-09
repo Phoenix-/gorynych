@@ -518,6 +518,12 @@ sealed class FakeAppServer
             var body = text.IndexOf('\n');
             if (body >= 0 && body < guidance) text = text[(body + 1)..guidance];
         }
+        if (text.StartsWith("[Delegation · ", StringComparison.Ordinal) &&
+            text.IndexOf("\n\nThis continues the user's already authorized work.", StringComparison.Ordinal) is var workGuidance && workGuidance >= 0)
+        {
+            var body = text.IndexOf('\n');
+            if (body >= 0 && body < workGuidance) text = text[(body + 1)..workGuidance];
+        }
         // The service adds a message provenance footer containing words such as
         // "waiting". Fake script commands come from the message body, not that footer.
         if (text.StartsWith("[Message · ", StringComparison.Ordinal) &&

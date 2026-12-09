@@ -13,23 +13,24 @@ internal sealed partial class MailboxStore
     // boundaries, not candidates to skip over.
     // consentCheck identifies the exact consent needed for an entry, or null when
     // none is needed. A secondary entry may need no check or the head's same check.
-    internal static IReadOnlyList<JsonObject> SelectMailboxBatch(IReadOnlyList<JsonObject> queue, Func<JsonObject, string?> consentCheck)
+    internal static IReadOnlyList<JsonObject> SelectMailboxBatch(IReadOnlyList<JsonObject> queue, Func<JsonObject, string?> consentCheck,
+        Func<JsonObject, bool>? hasPeerRoute = null)
     {
         if (queue.Count == 0) return [];
         static bool Ordinary(JsonObject row) => !IsCoordinatorItem(row) &&
             (bool?)row["started"] != true && (bool?)row["delivered"] != true &&
             (bool?)row["expectReply"] != true && (bool?)row["delegation"] != true &&
             (bool?)row["spawnAssignment"] != true && row["previousAssignmentGeneration"] is null &&
-            row["unreadBatch"] is null && row["machineOrigin"] is null && row["reminderFor"] is null &&
-            (bool?)row["peerAutoReply"] != true &&
-            (string?)row["sender"] != "service";
+            row["unreadBatch"] is null && row["machineOrigin"] is null && row["reminderFor"] is null;
         if (!Ordinary(queue[0])) return [queue[0]];
         var result = new List<JsonObject> { queue[0] };
+        if (hasPeerRoute?.Invoke(queue[0]) == true) return result;
         var headConsent = consentCheck(queue[0]);
         var length = ((string?)queue[0]["text"])?.Length ?? 0;
         foreach (var row in queue.Skip(1))
         {
             if (!Ordinary(row) || result.Count == MailboxBatchMaxMessages) break;
+            if (hasPeerRoute?.Invoke(row) == true) break;
             var consent = consentCheck(row);
             if (consent is not null && consent != headConsent) break;
             var nextLength = ((string?)row["text"])?.Length ?? 0;

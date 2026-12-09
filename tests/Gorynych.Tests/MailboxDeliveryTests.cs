@@ -105,7 +105,7 @@ public sealed class MailboxDeliveryTests
             ("reminderKind", JsonValue.Create("escalation")!), ("unreadBatch", JsonValue.Create("batch")!),
             ("reminderFor", JsonValue.Create("id")!), ("started", JsonValue.Create(true)!),
             ("delivered", JsonValue.Create(true)!), ("machineOrigin", new JsonObject()),
-            ("peerAutoReply", JsonValue.Create(true)!), ("sender", JsonValue.Create("service")!) };
+        };
         foreach (var (field, value) in boundaries)
         {
             var boundary = Message("boundary", "x"); boundary[field] = value;
@@ -131,6 +131,19 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
+    public void MailboxBatchKeepsPeerRoutesAlone()
+    {
+        JsonObject Row(string id, bool routed) => new() { ["id"] = id, ["sender"] = id, ["text"] = id, ["routed"] = routed };
+        static bool Route(JsonObject row) => (bool?)row["routed"] == true;
+        static string? NoConsent(JsonObject _) => null;
+        var plain = Row("reply", false); var first = Row("first", true); var anotherPlain = Row("service", false); var second = Row("second", true);
+        CollectionAssert.AreEqual(new[] { plain }, MailboxStore.SelectMailboxBatch([plain, first, anotherPlain, second], NoConsent, Route).ToArray());
+        CollectionAssert.AreEqual(new[] { first }, MailboxStore.SelectMailboxBatch([first, plain, second], NoConsent, Route).ToArray());
+        CollectionAssert.AreEqual(new[] { plain, anotherPlain }, MailboxStore.SelectMailboxBatch([plain, anotherPlain, second], NoConsent, Route).ToArray());
+        CollectionAssert.AreEqual(new[] { second }, MailboxStore.SelectMailboxBatch([second], NoConsent, Route).ToArray());
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task QueuedMessagesFromMultipleSendersShareOneTurn()
     {
@@ -149,7 +162,7 @@ public sealed class MailboxDeliveryTests
             await Send(client, c, target.Id, "three", "batch-3", delivery: "queue");
             await Send(client, a, target.Id, "four", "batch-4", delivery: "queue");
             await Send(client, b, target.Id, "five", "batch-5", delivery: "queue");
-            service.ReplyMailbox.Accept("batch-notice", "service", target.Id, "notice");
+            service.ReplyMailbox.Accept("batch-notice", a.Id, target.Id, "notice", expectReply: true);
             await Send(client, c, target.Id, "after notice", "batch-after", delivery: "queue");
             proceed.Set();
             var prompt = await received.Task.WaitAsync(Wait);
@@ -160,6 +173,35 @@ public sealed class MailboxDeliveryTests
             Assert.AreEqual(3, target.Prompts.Count);
             Assert.IsTrue(target.Prompts.ElementAt(1).Contains("batch-notice", StringComparison.Ordinal));
             Assert.IsTrue(target.Prompts.ElementAt(2).Contains("batch-after", StringComparison.Ordinal));
+        }
+        finally { proceed.Set(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentMessageAndRepliesShareOneTurn()
+    {
+        var parent = new Peer("batchparent"); var other = new Peer("batchother"); var target = new Peer("batchchild");
+        await using var service = Create(TestDirs.New(), parent, other, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, other, target);
+        service.Store.Update(target.Id, "batchchild", r => r.ParentSessionId = parent.Id, durable: true);
+        using var selected = new ManualResetEventSlim(); using var proceed = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "parent-batch") { selected.Set(); proceed.Wait(Wait); } };
+        var received = new TaskCompletionSource<PromptRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = (_, prompt, _) => { received.TrySetResult(prompt); return Task.CompletedTask; };
+        try
+        {
+            service.ReplyMailbox.Accept("parent-batch", parent.Id, target.Id, "parent instruction", parentMessage: true);
+            service.QueueMailbox(target.Id);
+            Assert.IsTrue(await Task.Run(() => selected.Wait(Wait)));
+            service.ReplyMailbox.Accept("reply-original", target.Id, other.Id, "question");
+            service.ReplyMailbox.Accept("parent-batch-reply", other.Id, target.Id, "answer", replyTo: "reply-original");
+            proceed.Set();
+            var prompt = await received.Task.WaitAsync(Wait);
+            Assert.AreEqual(2, prompt.Prompt.Count);
+            StringAssert.Contains(((TextContent)prompt.Prompt[0]).Text, "parent-batch");
+            StringAssert.Contains(((TextContent)prompt.Prompt[1]).Text, "parent-batch-reply");
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("parent-batch-reply")?["delivered"] == true, "batch settled").WaitAsync(Wait);
         }
         finally { proceed.Set(); }
     }
