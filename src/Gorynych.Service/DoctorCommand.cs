@@ -20,7 +20,13 @@ internal static class DoctorCommand
         foreach (var name in Names)
         {
             var path = find(name);
-            if (path is null) { result.Add(new(name, "missing", null, null, $"Install {name} and add it to PATH.")); continue; }
+            if (path is null)
+            {
+                result.Add(name is "kimi" or "dsh" or "omp"
+                    ? new(name, "skip", null, "not installed (optional)", null)
+                    : new(name, "missing", null, null, $"Install {name} and add it to PATH."));
+                continue;
+            }
             string? version;
             try { version = await probe(name, path, ct); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -112,7 +118,7 @@ internal static class DoctorCommand
         return $"{c.Status} {c.Name}: {value}" + (c.Hint is null ? "" : "; " + c.Hint);
     }
 
-    internal static async Task<int> RunAsync(bool json, bool verbose = false)
+    internal static async Task<IReadOnlyList<Check>> CollectAsync()
     {
         var checks = (await CheckAsync(ExecutableLocator.Find, ProbeAsync)).ToList();
         try { checks.AddRange(await DoctorEnvironment.CheckAsync()); }
@@ -121,6 +127,12 @@ internal static class DoctorCommand
         try { checks.AddRange(await DoctorClients.CheckAsync()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
         { checks.Add(new("clients", "warn", null, null, "Cannot inspect clients: " + e.Message)); }
+        return checks;
+    }
+
+    internal static async Task<int> RunAsync(bool json, bool verbose = false)
+    {
+        var checks = await CollectAsync();
         if (json) Console.WriteLine(ToJson(checks).ToJsonString());
         else foreach (var c in checks) Console.WriteLine(FormatLine(c, verbose));
         return 0;

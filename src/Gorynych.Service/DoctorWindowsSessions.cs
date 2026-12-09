@@ -63,7 +63,10 @@ internal static class DoctorWindowsSessions
         var risk = sessions.Any(s => s.Id != current && s.State is "Disconnected" or "Down") ||
             lastResult is { } result && unchecked((uint)result) == 0xC0000142;
         var others = sessions.Where(s => s.Id != current).ToArray();
-        var value = "current session " + current + "; " + (others.Length == 0 ? "no other sessions of this user" : string.Join(", ", others.Select(s => $"{s.Id} {s.State}")));
+        var currentLabel = "current session " + current + (current == 0 ? " (services/ssh)" : "");
+        var value = currentLabel + "; " + (others.Length == 0 ? "no other sessions of this user" :
+            $"{others.Length} other {(others.Length == 1 ? "session" : "sessions")} of this user: " +
+            string.Join(", ", others.Select(s => $"{s.Id} {s.State.ToLowerInvariant()}")));
         return new("windows-sessions", risk ? "warn" : "ok", null, value,
             risk ? "A disconnected or dead session can make the logon task start in a dead session. End that session or reboot." : null,
             new JsonObject { ["currentSessionId"] = current, ["sessions"] = new JsonArray(sessions.Select(s => (JsonNode)new JsonObject { ["id"] = s.Id, ["state"] = s.State }).ToArray()) });

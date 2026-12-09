@@ -6,6 +6,14 @@ namespace Gorynych.Tests;
 public sealed class DoctorEnvironmentTests
 {
     [TestMethod]
+    public void SessionsDescribeServiceSessionAndOtherUsersSessions()
+    {
+        var check = DoctorWindowsSessions.Describe(0, [new(2, "Active"), new(3, "Disconnected")], null);
+        StringAssert.Contains(DoctorCommand.FormatLine(check), "current session 0 (services/ssh); 2 other sessions of this user: 2 active, 3 disconnected");
+        Assert.AreEqual("warn", check.Status);
+    }
+
+    [TestMethod]
     public void SettingsAcceptJsoncAndIdentifyAgents()
     {
         var text = """
@@ -27,13 +35,17 @@ public sealed class DoctorEnvironmentTests
     public void ClientChecksUseOnlyInjectedFiles()
     {
         var local = Path.Combine("root", "local"); var app = Path.Combine("root", "app");
-        var fork = Path.Combine(local, "Programs", "zed-gorynych", OperatingSystem.IsWindows() ? "zed.exe" : "zed");
+        var fork = Path.Combine(local, "Programs", "Zed Gorynych", OperatingSystem.IsWindows() ? "zed.exe" : "zed");
         var settings = Path.Combine(app, OperatingSystem.IsWindows() ? "Zed" : "zed", "settings.json");
         var files = new Dictionary<string, string> { [fork] = "", [settings] = "{ // comment\n \"agent_servers\":{\"Gorynych: Codex\":{\"args\":[\"--agent\",\"codex\"]},},}" };
         var checks = DoctorClients.Check(local, app, files.ContainsKey, p => files[p], _ => "1.2.3");
         Assert.AreEqual("ok", checks.Single(c => c.Name == "zed-gorynych").Status);
-        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed").Status);
+        Assert.AreEqual("skip zed: not installed (optional)", DoctorCommand.FormatLine(checks.Single(c => c.Name == "zed")));
+        var neither = DoctorClients.Check(local, app, _ => false, _ => "", _ => null);
+        Assert.AreEqual("missing zed: not found", DoctorCommand.FormatLine(neither.Single(c => c.Name == "zed")));
         StringAssert.Contains(checks.Single(c => c.Name == "zed-settings").Version!, "Gorynych: Codex -> codex");
+        Assert.AreEqual("warn", checks.Single(c => c.Name == "zed-settings").Status);
+        StringAssert.Contains(checks.Single(c => c.Name == "zed-settings").Hint!, "type: custom");
         Assert.AreEqual("codex", (string?)checks.Single(c => c.Name == "zed-settings").Details?[0]?["agent"]);
         var stock = Path.Combine(local, "Programs", "Zed", OperatingSystem.IsWindows() ? "zed.exe" : "zed");
         files[stock] = "";
@@ -105,7 +117,7 @@ public sealed class DoctorEnvironmentTests
     {
         var local = Path.Combine("root", "local"); var app = Path.Combine("root", "app");
         var exe = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
-        var fork = Path.Combine(local, "Programs", "zed-gorynych", exe);
+        var fork = Path.Combine(local, "Programs", "Zed Gorynych", exe);
         var stock = Path.Combine(local, "Programs", "Zed", exe);
         var files = new HashSet<string> { fork, stock };
         var checks = DoctorClients.Check(local, app, files.Contains, _ => "{}", p => p == fork ? "1.2.3-dev" : "1.2.3");
@@ -122,15 +134,28 @@ public sealed class DoctorEnvironmentTests
         var local = Path.Combine("root", "local"); var app = Path.Combine("root", "app");
         var exe = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
         var running = Path.Combine("root", "portable", exe);
-        var sibling = Path.Combine("root", "portable", "zed-gorynych", exe);
+        var sibling = Path.Combine("root", "portable", "Zed Gorynych", exe);
         var files = new HashSet<string> { running, sibling };
         var checks = DoctorClients.Check(local, app, files.Contains, _ => "{}", p => p == running ? "1.0.0" : "1.0.0-dev", runningPaths: [running]);
         Assert.AreEqual(sibling, checks.Single(c => c.Name == "zed-gorynych").Path);
         Assert.AreEqual(running, checks.Single(c => c.Name == "zed").Path);
         files.Remove(sibling);
         checks = DoctorClients.Check(local, app, files.Contains, _ => "{}", _ => "1.0.0-dev", runningPaths: [running]);
+        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed-gorynych").Status);
+        Assert.AreEqual(running, checks.Single(c => c.Name == "zed").Path);
+    }
+
+    [TestMethod]
+    public void DetectsLegacyForkFolder()
+    {
+        var exe = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
+        var local = Path.Combine("root", "local");
+        var fork = Path.Combine(local, "Programs", "zed-gorynych", exe);
+        var checks = DoctorClients.Check(local, "app", p => p == fork, _ => "{}", _ => null);
+        Assert.AreEqual(fork, checks.Single(c => c.Name == "zed-gorynych").Path);
+        var running = Path.Combine("root", "download", "zed-gorynych", exe);
+        checks = DoctorClients.Check("other", "app", p => p == running, _ => "{}", _ => null, runningPaths: [running]);
         Assert.AreEqual(running, checks.Single(c => c.Name == "zed-gorynych").Path);
-        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed").Status);
     }
 
     [TestMethod]
@@ -150,8 +175,17 @@ public sealed class DoctorEnvironmentTests
         var user = Path.Combine("/home/u", "Applications", "Zed.app", "Contents", "MacOS", "zed");
         var files = new HashSet<string> { mac, user };
         var checks = DoctorClients.Check("local", "app", files.Contains, _ => "{}", p => p == user ? "dev" : "stable", macOS: true, userHome: "/home/u");
-        Assert.AreEqual(user, checks.Single(c => c.Name == "zed-gorynych").Path);
+        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed-gorynych").Status);
         Assert.AreEqual(mac, checks.Single(c => c.Name == "zed").Path);
+    }
+
+    [TestMethod]
+    public void SettingsPathUsesZedConfigLocations()
+    {
+        Assert.AreEqual(Path.Combine("app", "Zed", "settings.json"), DoctorClients.SettingsPath(true, false, "app", "home", "xdg"));
+        Assert.AreEqual(Path.Combine("home", ".config", "zed", "settings.json"), DoctorClients.SettingsPath(false, true, "app", "home", null));
+        var xdg = Path.GetFullPath("custom-config");
+        Assert.AreEqual(Path.Combine(xdg, "zed", "settings.json"), DoctorClients.SettingsPath(false, false, "app", "home", xdg));
     }
 
     [TestMethod]
