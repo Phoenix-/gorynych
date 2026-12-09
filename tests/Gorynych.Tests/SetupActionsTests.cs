@@ -1,0 +1,95 @@
+using Gorynych.Acp.Hosting;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class SetupActionsTests
+{
+    static DoctorCommand.Check Found(string name, string? version = null) => new(name, "ok", "/fake/" + name, version, null);
+    static DoctorCommand.Check[] Checks(bool installed = false) =>
+        [Found("claude"), Found("codex"), Found("node"), Found("npm"),
+         new("claude-agent-acp", installed ? "ok" : "missing", installed ? "/fake/claude-acp" : null, installed ? CheckedVersions.ClaudeAcp : null, null),
+         new("codex-acp", installed ? "ok" : "missing", installed ? "/fake/codex-acp" : null, installed ? CheckedVersions.CodexAcp : null, null)];
+
+    sealed class Fake : ISetupActions
+    {
+        public bool Windows { get; set; } = true;
+        public string ServiceExecutable => Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe");
+        public string ZedDestination => "/fake/Zed Gorynych";
+        public List<string> Calls = [];
+        public string? Zed;
+        public string? NpmError;
+        public DoctorEnvironment.TaskInfo Task = new(false, null, null, null, null);
+        public string[] Parsed = [];
+        public bool Race;
+        int reads;
+        public System.Threading.Tasks.Task<string?> InstallNpmAsync(SetupPlan.NpmAction action, CancellationToken ct)
+        { Calls.Add("npm:" + action.Agent); return System.Threading.Tasks.Task.FromResult(NpmError); }
+        public System.Threading.Tasks.Task<DoctorEnvironment.TaskInfo> ReadTaskAsync(CancellationToken ct)
+        { reads++; return System.Threading.Tasks.Task.FromResult(Race && reads > 1 ? Task with { Arguments = "changed" } : Task); }
+        public string[] ParseTaskArguments(string? arguments) => Parsed;
+        public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments)
+        { Calls.Add("task:" + string.Join(' ', arguments)); return (0, ""); }
+        public System.Threading.Tasks.Task<string?> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(Zed);
+        public System.Threading.Tasks.Task<string?> InstallZedAsync(CancellationToken ct)
+        { Calls.Add("zed"); return System.Threading.Tasks.Task.FromResult<string?>(null); }
+    }
+
+    [TestMethod]
+    public async Task YesRunsOnlyInjectedApprovedSteps()
+    {
+        var fake = new Fake(); var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
+        Assert.AreEqual(1, code, "remaining setup stages are not yet implemented");
+        CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:--upstream-acp-v2 codex-acp", "zed" }, fake.Calls);
+        StringAssert.Contains(output.ToString(), "Earlier approved steps completed");
+    }
+
+    [TestMethod]
+    public async Task DecliningEachStepMakesNoChanges()
+    {
+        var fake = new Fake(); var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(false, false, false, false, false, null), new StringReader("\n\nn\nn\nn\nn\n"), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
+        Assert.AreEqual(1, code); Assert.AreEqual(0, fake.Calls.Count);
+        StringAssert.Contains(output.ToString(), "Run this command? [Y/n]");
+        StringAssert.Contains(output.ToString(), "Register or update this task? [Y/n]");
+        StringAssert.Contains(output.ToString(), "Download and install the Zed fork? [Y/n]");
+    }
+
+    [TestMethod]
+    public async Task CurrentStateIsNotChangedAgain()
+    {
+        var fake = new Fake { Zed = "/fake/zed.exe", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
+            "--upstream-acp-v2 codex-acp", "today", 0, true), Parsed = ["--upstream-acp-v2", "codex-acp"] };
+        var output = new StringWriter();
+        await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(installed: true)), actions: fake);
+        Assert.AreEqual(0, fake.Calls.Count);
+        StringAssert.Contains(output.ToString(), "already installed"); StringAssert.Contains(output.ToString(), "already has the required options");
+    }
+
+    [TestMethod]
+    public async Task DisabledStepsAndConcurrentTaskChangeCannotMutate()
+    {
+        var fake = new Fake(); var output = new StringWriter();
+        await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["codex-acp"]), new StringReader(""), output, false,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
+        Assert.AreEqual(0, fake.Calls.Count);
+        fake = new Fake { Race = true };
+        await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
+        Assert.AreEqual(0, fake.Calls.Count); StringAssert.Contains(output.ToString(), "changed during confirmation");
+    }
+
+    [TestMethod]
+    public async Task FailedNpmStopsSubsequentChanges()
+    {
+        var fake = new Fake { NpmError = "failed" };
+        await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), new StringWriter(), true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
+        CollectionAssert.AreEqual(new[] { "npm:claude-acp" }, fake.Calls);
+    }
+}

@@ -111,7 +111,7 @@ internal static class DoctorEnvironment
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException) { return null; }
     }
 
-    static async Task<TaskInfo> ReadTaskAsync(string pipe)
+    internal static async Task<TaskInfo> ReadTaskAsync(string pipe)
     {
         const string script = "$ErrorActionPreference='Stop'; try { $t=Get-ScheduledTask -TaskName $env:GORYNYCH_DOCTOR_TASK -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { '{\"found\":false}'; exit }; throw }; $i=$t | Get-ScheduledTaskInfo; $a=$t.Actions | Select-Object -First 1; @{found=$true; executable=$a.Execute; arguments=$a.Arguments; lastRun=$i.LastRunTime.ToString('o'); lastResult=[long]$i.LastTaskResult} | ConvertTo-Json -Compress";
         var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");

@@ -1,6 +1,6 @@
 # One-command install
 
-**Status:** `doctor` is built. `setup` currently diagnoses and selects agents; its installation steps are not yet built.
+**Status:** `doctor` is built. `setup` diagnoses, selects agents, installs adapters, manages the logon task and can install the Zed fork; entry editing and the final check are not yet built.
 
 Why: since the agents moved to the upstream ACP adapters, a working setup takes several
 manual steps spread over [getting-started.md](getting-started.md). You install Gorynych from a
@@ -57,9 +57,9 @@ non-zero only when Gorynych itself cannot run.
 
 ## `setup`
 
-The current command is a preview: it returns a non-zero exit code after diagnosis and
-selection because it does not yet install or change anything. The steps below describe the
-intended completed workflow.
+The current command is a preview: it returns a non-zero exit code after the implemented
+steps because Zed entries and the final check are not yet built. Each implemented change
+is shown and requires confirmation unless defaults were explicitly or non-interactively selected.
 
 Interactive by default. Every step shows what it will do and asks first, with the default in
 brackets:
