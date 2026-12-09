@@ -564,11 +564,11 @@ internal sealed partial class ReportStore
         return new ReportCapture(path, bodyLimit, owned);
     }
     internal const string MissingProducerEvidence = "Producer exited after seal before durable capture evidence";
-    internal ReportReceipt Commit(string id, ReportCapture capture) => CommitCore(id, capture, null, false);
+    internal ReportReceipt Commit(string id, ReportCapture capture, bool storedOnly = false) => CommitCore(id, capture, null, false, storedOnly);
     // The caller must first establish producer exit and hold the producer lease. The valid
     // sealed text/outcome are retained while completeness is explicitly downgraded.
     internal ReportReceipt CommitUnconfirmed(string id, ReportCapture capture, bool exactProducerExit = false) => CommitCore(id, capture, MissingProducerEvidence, exactProducerExit);
-    ReportReceipt CommitCore(string id, ReportCapture capture, string? confidenceReason, bool exactProducerExit)
+    ReportReceipt CommitCore(string id, ReportCapture capture, string? confidenceReason, bool exactProducerExit, bool storedOnly = false)
     {
         ValidateId(id);
         if (!string.Equals(capture.Path, Path.GetFullPath(CapturePath(id)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -606,7 +606,8 @@ internal sealed partial class ReportStore
                         if ((string?)item["digest"] != digest || (string?)item["outcome"] != outcome ||
                             (bool?)item["hasText"] != snapshot.HasText || (string?)item["incompleteReason"] != incompleteReason ||
                             (string?)item["captureConfidenceReason"] != confidenceReason || (string?)item["error"] != snapshot.Error ||
-                            ((bool?)item["exactProducerExit"] == true) != exactProducerExit)
+                            ((bool?)item["exactProducerExit"] == true) != exactProducerExit ||
+                            ((bool?)item["storedOnly"] == true) != storedOnly)
                             throw new InvalidOperationException("Report ID is already committed with different content");
                         return new(id, (string)item["status"]!);
                     }
@@ -616,10 +617,16 @@ internal sealed partial class ReportStore
                     item["hasText"] = snapshot.HasText; item["incompleteReason"] = incompleteReason; item["error"] = snapshot.Error;
                     if (confidenceReason is not null) item["captureConfidenceReason"] = confidenceReason;
                     if (exactProducerExit) item["exactProducerExit"] = true;
-                    item["status"] = "pending";
+                    item["status"] = storedOnly ? "retained" : "pending";
+                    if (storedOnly)
+                    {
+                        item["storedOnly"] = true;
+                        item["reason"] = "Intermediate native report; background work observed";
+                        item["terminalAt"] = Now().ToUnixTimeMilliseconds();
+                    }
                     item.Remove("producerOutcome"); item.Remove("producerError"); item.Remove("producerFailure");
                     Save(entries);
-                    return new(id, "pending");
+                    return new(id, storedOnly ? "retained" : "pending");
                 }
             }
             finally { File.Delete(stage); }

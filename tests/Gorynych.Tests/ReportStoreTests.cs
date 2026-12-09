@@ -7,6 +7,25 @@ namespace Gorynych.Tests;
 public sealed class ReportStoreTests
 {
     [TestMethod]
+    public void StoredOnlyPublicationIsAtomicAndSurvivesReopen()
+    {
+        var directory = TestDirs.New();
+        var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        var id = store.Reserve(new ReportIdentity("native:one", "child", "parent", ReportCause.Native)).ReportId;
+        using (var capture = Sealed(store, id, "still waiting"))
+        {
+            Assert.AreEqual("retained", store.Commit(id, capture, storedOnly: true).Status);
+            Assert.AreEqual("retained", store.Commit(id, capture, storedOnly: true).Status);
+            Assert.ThrowsExactly<InvalidOperationException>(() => store.Commit(id, capture));
+        }
+        store.AcknowledgeProducer(id);
+        store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        Assert.AreEqual("retained", store.GetReport(id).Status);
+        Assert.AreEqual("still waiting", store.Read(id, "parent").Text);
+        Assert.IsFalse(store.Inventory().Items.Any(item => item.ReportId == id && item.Status == "pending"));
+    }
+
+    [TestMethod]
     public void SteeredMessagesPersistWithAdmissionAndCannotChangeAfterPublication()
     {
         var directory = TestDirs.New();
