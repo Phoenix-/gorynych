@@ -16,7 +16,7 @@ internal sealed partial class ReportStore
                     r.Identity.AssignmentId == assignmentId && r.Identity.AssignmentGeneration == generation &&
                     r.Identity.Parent == parent && r.Identity.Child == child &&
                     (r.Identity.Cause == ReportCause.Delegation || source == "spawn" && r.Identity.Cause == ReportCause.Spawn ||
-                     r.Identity.Cause is ReportCause.User or ReportCause.Peer or ReportCause.Reply))
+                     r.Identity.Cause is ReportCause.User or ReportCause.Peer or ReportCause.Reply or ReportCause.Native))
                 .OrderBy(r => r.ReportId, StringComparer.Ordinal).LastOrDefault()?.ReportId;
         }
     }

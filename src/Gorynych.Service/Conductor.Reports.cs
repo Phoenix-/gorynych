@@ -15,17 +15,69 @@ public sealed partial class Conductor
     internal ReportStore ReportStorage => reports;
     readonly ConcurrentDictionary<string, ReportAdmission> admittedReports = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, Lazy<bool>> reportImports = new(StringComparer.Ordinal);
-    sealed class LocalNativeReport(string child, string parent)
+    sealed class LocalNativeReport(string child, string parent, string? assignment, string? generation, long mailboxSequence)
     {
         internal readonly string Child = child, Parent = parent, Key = "native:local:" + Guid.NewGuid().ToString("N");
+        internal readonly string? Assignment = assignment, Generation = generation;
+        internal readonly long MailboxSequence = mailboxSequence;
         internal string? CancelOrigin;
+        internal string? AssignmentOutcome, AssignmentSummary;
+        internal readonly Dictionary<string, string> ParentCalls = new(StringComparer.Ordinal);
+        internal bool MessagedParent;
+    }
+
+    void ObserveNativeParentMessage(string session, JsonObject update)
+    {
+        if (!localNativeReports.TryGetValue(session, out var report) || update["_meta"]?["claudeCode"]?["parentToolUseId"] is not null) return;
+        var type = (string?)update["sessionUpdate"];
+        var id = (string?)update["toolCallId"];
+        if (id is null) return;
+        lock (report)
+        {
+            if (type == "tool_call")
+            {
+                var name = (string?)update["name"] ?? (string?)update["_meta"]?["claudeCode"]?["toolName"];
+                var input = update["rawInput"];
+                var target = name == "mcp__gorynych__send_message" ? (string?)input?["session_id"] :
+                    name == "mcp__gorynych__reply_message" && (string?)input?["message_id"] is { } trigger &&
+                    mailbox.FindAddress(trigger) is { } address && address.Recipient == session ? address.Sender : null;
+                if (target == report.Parent && report.ParentCalls.Count < 64) report.ParentCalls[id] = target;
+            }
+            if (type != "tool_call_update" || (string?)update["status"] != "completed" || !report.ParentCalls.ContainsKey(id)) return;
+            var raw = update["rawOutput"];
+            if (raw is JsonObject container && container["content"] is JsonArray content) raw = content;
+            var text = raw is JsonArray { Count: 1 } parts ? (string?)parts[0]?["text"] : raw is JsonValue value && value.TryGetValue<string>(out var s) ? s : null;
+            if (text is { Length: > 4096 }) return;
+            try
+            {
+                var receipt = text is null ? raw as JsonObject : JsonNode.Parse(text) as JsonObject;
+                if (receipt is null || (string?)receipt["status"] is not ("accepted" or "held") ||
+                    (string?)receipt["messageId"] is not { } message || mailbox.Find(message) is not { } accepted) return;
+                if ((string?)accepted["sender"] == session && (string?)accepted["recipient"] == report.Parent &&
+                    (long?)accepted["sequence"] > report.MailboxSequence)
+                    report.MessagedParent = true;
+            }
+            catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException) { }
+        }
+    }
+
+    void ObserveNativeAssignmentOutcome(string actor, string id, string generation, string outcome, string summary)
+    {
+        if (outcome is not ("completed" or "failed" or "blocked") || !localNativeReports.TryGetValue(actor, out var report)) return;
+        lock (report)
+            if (report.Assignment == id && report.Generation == generation)
+            { report.AssignmentOutcome = outcome; report.AssignmentSummary = summary; }
     }
     readonly ConcurrentDictionary<string, LocalNativeReport> localNativeReports = new(StringComparer.Ordinal);
 
     void BeginLocalNativeReport(SessionFeed feed, SessionRecord child)
     {
         if (child.ParentSessionId is not { } parent) return;
-        if (localNativeReports.TryAdd(feed.SessionId, new LocalNativeReport(feed.SessionId, parent)))
+        var assignment = (string?)child.SpawnAssignment?["status"] == "open" ? child.SpawnAssignment : null;
+        assignment ??= mailbox.AssignmentViews(child.SessionId).Where(a => (string?)a["parent"] == parent &&
+            (string?)a["child"] == child.SessionId && (string?)a["status"] == "open").OrderByDescending(a => (long?)a["sequence"] ?? 0).FirstOrDefault();
+        if (localNativeReports.TryAdd(feed.SessionId, new LocalNativeReport(feed.SessionId, parent,
+            (string?)assignment?["assignmentId"], (string?)assignment?["generation"], mailbox.LastSequence)))
             feed.BeginTurnText(ReportLimit + 1);
     }
 
@@ -35,28 +87,39 @@ public sealed partial class Conductor
         lock (report) report.CancelOrigin = report.CancelOrigin is null || report.CancelOrigin == origin ? origin : "unknown";
     }
 
-    void EndLocalNativeReport(SessionFeed feed, bool interrupted, bool shutdown = false)
+    void EndLocalNativeReport(SessionFeed feed, bool interrupted, bool shutdown = false, bool failed = false, bool hosted = false)
     {
         if (!localNativeReports.TryRemove(feed.SessionId, out var report)) return;
         var text = feed.EndTurnText();
         if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
         string? origin;
         lock (report) origin = report.CancelOrigin ?? (shutdown ? "service" : null);
-        if (!interrupted || origin is null) return;
+        if (interrupted && hosted) return; // the adapter host publishes the interrupted capture
+        if (interrupted && origin is null) return;
+        if (!interrupted && (report.Assignment is null || report.Generation is null || text.Length == 0)) return;
+        lock (report) if (!interrupted && report.MessagedParent) return;
         try
         {
-            var id = reports.Reserve(new ReportIdentity(report.Key, report.Child, report.Parent, ReportCause.Native)).ReportId;
+            string? outcome, summary;
+            lock (report) { outcome = report.AssignmentOutcome; summary = report.AssignmentSummary; }
+            var id = reports.Reserve(new ReportIdentity(report.Key, report.Child, report.Parent, ReportCause.Native,
+                AssignmentId: report.Assignment, AssignmentGeneration: report.Generation,
+                AssignmentOutcome: outcome, AssignmentSummary: summary)).ReportId;
             using (var capture = reports.OpenCapture(id))
             {
                 if (text.Length > 0) capture.Append(text);
-                capture.SealIncomplete("Native turn output may be incomplete", "cancelled:" + origin);
-                reports.Commit(id, capture);
+                capture.SealIncomplete("Native turn output may be incomplete", interrupted ? "cancelled:" + origin : failed ? "failed" : "ended");
+                var activity = feed.Activity.Snapshot();
+                var background = activity["background"] is JsonArray full && full.Count > 0 ||
+                    activity["backgroundKnown"] is JsonArray partial && partial.Count > 0;
+                var queued = mailbox.Read(report.Child, 0, 1, pendingOnly: true).Count != 0;
+                reports.Commit(id, capture, storedOnly: !interrupted && !failed && (background || queued));
             }
             reports.AcknowledgeProducer(id);
             if (!shutdown) QueueReportDelivery(id);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
-        { Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException("Native interrupted report failed: " + e.Message, e)))); }
+        { Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException("Native report failed: " + e.Message, e)))); }
     }
     sealed class ReportPersistenceException(string message, Exception? inner = null) : Exception(message, inner);
     sealed class ReportAdmission(string id, ReportIdentity identity, bool created)

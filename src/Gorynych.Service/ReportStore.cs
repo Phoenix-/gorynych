@@ -12,7 +12,7 @@ internal sealed record ReportIdentity(string TurnKey, string Child, string? Pare
     string? HostId = null, string? HostGeneration = null, int? HostProcessId = null, string? HostProcessStart = null,
     bool LegacyCapture = false, string? AssignmentGeneration = null,
     string? ReplyWaitId = null, long? ReplyWaitSequence = null, long? ReplyMessageSequence = null,
-    PeerTurnIdentity? PeerRoute = null);
+    PeerTurnIdentity? PeerRoute = null, string? AssignmentOutcome = null, string? AssignmentSummary = null);
 internal sealed record ReportDeliveryClaim(string AttemptId, string Parent, string MessageId, string PromptId,
     string Route, string? HostId, string? HostGeneration, bool DispatchStarted = false,
     bool? ReceiptAckPending = null, bool? ReceiptConflict = null, int? HostProcessId = null, string? HostProcessStart = null,
@@ -157,6 +157,9 @@ internal sealed partial class ReportStore
             i.TurnKey != $"peer:{peer.Sequence}:{peer.MessageId}" || i.PromptId != $"service-peer-{peer.Sequence}-{peer.MessageId}"))
             throw new ArgumentException("Invalid exact peer report route");
         if (!Enum.IsDefined(i.Cause)) throw new ArgumentException("Invalid report cause");
+        if (i.AssignmentOutcome is not null && (i.Cause != ReportCause.Native || i.AssignmentOutcome is not ("completed" or "failed" or "blocked") ||
+            i.AssignmentSummary is null || i.AssignmentSummary.Length > 4096)) throw new ArgumentException("Invalid assignment outcome");
+        if (i.AssignmentOutcome is null && i.AssignmentSummary is not null) throw new ArgumentException("Assignment summary requires an outcome");
         if ((i.ReplyWaitId is not null || i.ReplyWaitSequence is not null || i.ReplyMessageSequence is not null) &&
             (i.Cause != ReportCause.Reply || string.IsNullOrWhiteSpace(i.AssignmentId) ||
              string.IsNullOrWhiteSpace(i.AssignmentGeneration) || string.IsNullOrWhiteSpace(i.MessageId) ||
@@ -177,6 +180,7 @@ internal sealed partial class ReportStore
         if (i.HostProcessStart is not null) value["hostProcessStart"] = i.HostProcessStart;
         if (i.LegacyCapture) value["legacyCapture"] = true;
         if (i.AssignmentGeneration is not null) value["assignmentGeneration"] = i.AssignmentGeneration;
+        if (i.AssignmentOutcome is not null) { value["assignmentOutcome"] = i.AssignmentOutcome; value["assignmentSummary"] = i.AssignmentSummary; }
         if (i.ReplyWaitId is not null) value["replyWaitId"] = i.ReplyWaitId;
         if (i.ReplyWaitSequence is not null) value["replyWaitSequence"] = i.ReplyWaitSequence;
         if (i.ReplyMessageSequence is not null) value["replyMessageSequence"] = i.ReplyMessageSequence;
@@ -193,7 +197,8 @@ internal sealed partial class ReportStore
         var identity = new ReportIdentity((string)n!["turnKey"]!, (string)n["child"]!, (string?)n["parent"], cause,
             (string?)n["promptId"], (string?)n["assignmentId"], (string?)n["messageId"],
             (string?)n["hostId"], (string?)n["hostGeneration"], (int?)n["hostProcessId"], (string?)n["hostProcessStart"], (bool?)n["legacyCapture"] == true, (string?)n["assignmentGeneration"],
-            (string?)n["replyWaitId"], (long?)n["replyWaitSequence"], (long?)n["replyMessageSequence"], route);
+            (string?)n["replyWaitId"], (long?)n["replyWaitSequence"], (long?)n["replyMessageSequence"], route,
+            (string?)n["assignmentOutcome"], (string?)n["assignmentSummary"]);
         ValidateIdentity(identity);
         return identity;
     }
@@ -621,7 +626,7 @@ internal sealed partial class ReportStore
                     if (storedOnly)
                     {
                         item["storedOnly"] = true;
-                        item["reason"] = "Intermediate native report; background work observed";
+                        item["reason"] = "Intermediate native report; child has outstanding work";
                         item["terminalAt"] = Now().ToUnixTimeMilliseconds();
                     }
                     item.Remove("producerOutcome"); item.Remove("producerError"); item.Remove("producerFailure");

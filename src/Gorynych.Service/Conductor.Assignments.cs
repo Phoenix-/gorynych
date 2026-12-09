@@ -393,6 +393,7 @@ public sealed partial class Conductor
             }
             var result = reportId is null ? Commit() : reports.WithAssignmentReport(reportId, actor, parent, child, id,
                 generation, source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation, Commit);
+            if (changed && actor == child) ObserveNativeAssignmentOutcome(actor, id, generation, outcome, summary);
             if (source == "delegation" && changed) Track(Task.Run(() => QueueMailbox(parent)));
             return PublicAssignment(result);
         }

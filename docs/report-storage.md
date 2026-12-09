@@ -12,6 +12,16 @@ an interruption. A host without a conductor can publish the report before its
 forced orphan exit; the next conductor delivers the pending outbox item.
 `Recoverable` is a trusted service-side inventory, not a peer API.
 
+For an observed self-started Claude headless or Claude ACP v1 AIR turn with an open
+parent assignment, the conductor also captures the final text at its end. A failed
+turn is delivered; a successful turn with observed background or queued child work
+is retained without a wake. Unknown background evidence permits delivery. A matching
+accepted parent message observed in the turn suppresses the report. The native report
+identity can include the exact assignment generation and an outcome recorded during
+the turn. These captures use the bounded observed text and say when it may be incomplete.
+The host's independent orphan capture remains limited to interruptions: normal native
+capture currently requires the conductor to observe both turn boundaries.
+
 Assignment reads expose the most recently reserved published, non-legacy report with the exact
 assignment ID, generation, parent and child, including direct user turns linked to an open
 spawn assignment. A reserved but unpublished report is not returned. This projection does not

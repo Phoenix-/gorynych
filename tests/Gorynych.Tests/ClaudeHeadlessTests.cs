@@ -545,6 +545,44 @@ public sealed partial class ClaudeHeadlessTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AssignedNativeTurnPublishesReport(bool hosted)
+    {
+        var dir = TestDirs.New();
+        var adapter = new ClaudeAdapter(Options(dir));
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await NewAsync(client, dir);
+        var child = await NewAsync(client, dir);
+        try
+        {
+            await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
+            await Until(() => service.Feed(child).HasBackgroundWork);
+            service.Store.Update(parent, "claude", r => r.Archived = true);
+            service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            service.Store.CommitSpawnAssignment(child, "native-assignment");
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            await Until(() => service.Feed(child).AgentTurnRunning);
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+            await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.Cause == ReportCause.Native && x.Status == "pending"), "native report retained");
+            var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
+            Assert.AreEqual("native-assignment", report.Identity.AssignmentId);
+            Assert.AreEqual("ended", report.Outcome);
+            service.Store.Update(parent, "claude", r => r.Archived = false);
+            service.QueueReportDeliveries(parent);
+            await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent receives native report");
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(dir, "release-background"), "");
+            File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
+        }
+    }
+
+    [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(true, true)]

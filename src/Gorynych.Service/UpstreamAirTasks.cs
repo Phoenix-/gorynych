@@ -10,6 +10,7 @@ internal sealed class UpstreamAirTasks(string agent)
     readonly HashSet<string> replayEnded = new(StringComparer.Ordinal);
     readonly HashSet<string> verifiedImports = new(StringComparer.Ordinal);
     readonly Dictionary<string, Dictionary<string, string?>> sessions = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> autonomousTurns = new(StringComparer.Ordinal);
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
@@ -51,6 +52,7 @@ internal sealed class UpstreamAirTasks(string agent)
             replayEnded.Remove(sessionId);
             verifiedImports.Remove(sessionId);
             sessions.Remove(sessionId);
+            autonomousTurns.Remove(sessionId);
         }
     }
 
@@ -76,8 +78,21 @@ internal sealed class UpstreamAirTasks(string agent)
         var tool = Text(update["toolCallId"]);
         lock (gate)
         {
-            sessions.TryGetValue(sessionId, out var tasks);
             var kind = Text(update["sessionUpdate"]);
+            if (agent == "claude-acp" && kind == "async_task_spawned" &&
+                Text(update["taskType"]) == "turn" && id.StartsWith("autonomous-turn-", StringComparison.Ordinal))
+            {
+                if (autonomousTurns.ContainsKey(sessionId)) return null;
+                autonomousTurns[sessionId] = id;
+                return NativeTurn("started", null);
+            }
+            if (agent == "claude-acp" && autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId)
+            {
+                if (kind != "async_task_state_update" || Text(update["state"]) is not ("completed" or "failed" or "stopped")) return null;
+                autonomousTurns.Remove(sessionId);
+                return NativeTurn("ended", Text(update["state"]) == "failed" ? "failed" : null);
+            }
+            sessions.TryGetValue(sessionId, out var tasks);
             if (kind == "async_task_spawned")
             {
                 if (tasks is null) sessions[sessionId] = tasks = new(StringComparer.Ordinal);
@@ -115,6 +130,13 @@ internal sealed class UpstreamAirTasks(string agent)
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaBackgroundKnown] = references },
             };
         }
+    }
+
+    static JsonObject NativeTurn(string mark, string? outcome)
+    {
+        var meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = mark };
+        if (outcome is not null) meta["gorynych/nativeTurnOutcome"] = outcome;
+        return new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = meta };
     }
 
     internal T Synchronized<T>(Func<T> action)
