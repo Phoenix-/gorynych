@@ -517,7 +517,6 @@ internal sealed class ClientConnection
         var capabilities = initialize.AgentCapabilities!;
         var extensions = capabilities.Meta!;
         extensions.Remove(GorynychProtocol.CapLink);
-        extensions.Remove(GorynychProtocol.MetaSessionState);
         V2ClientProjection.CleanMeta(legacy);
 
         // List, resume (including replay) and close are part of the v2 session baseline.

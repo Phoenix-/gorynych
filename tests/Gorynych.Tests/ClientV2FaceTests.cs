@@ -93,7 +93,7 @@ public sealed partial class ClientV2FaceTests
         {
             Assert.IsInstanceOfType<JsonObject>(client.Init?["capabilities"]?["session"]);
             Assert.IsNull(client.Init?["capabilities"]?["_meta"]?[GorynychProtocol.CapLink]);
-            Assert.IsNull(client.Init?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSessionState]);
+            Assert.AreEqual(1, (int?)client.Init?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSessionState]);
             Assert.IsNull(client.Init?["_meta"]?[GorynychProtocol.MetaSessionState]);
             Assert.AreEqual(true, (bool?)client.Init?["_meta"]?[GorynychProtocol.MetaSteering]?["supported"]);
         }
@@ -192,7 +192,6 @@ public sealed partial class ClientV2FaceTests
             .Select(u => (string?)u["content"]?["text"]).ToArray());
         CollectionAssert.AreEqual(new[] { "running", "requires_action", "running", "idle" }, live
             .Where(u => (string?)u["sessionUpdate"] == "state_update").Select(u => (string?)u["state"]).ToArray());
-        CollectionAssert.DoesNotContain(v2.Notifications.ToArray(), GorynychProtocol.MethodSessionState);
         Assert.AreEqual(1, Volatile.Read(ref promptCount));
         Assert.HasCount(2, live.Where(u => (string?)u["sessionUpdate"] == "user_message_chunk"));
         Assert.HasCount(2, live.Where(u => UpdateMetadata.Text(u["sessionUpdate"]) == "tool_call_update"));
@@ -648,6 +647,43 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    public async Task V2ListWatcherSeesActivityOfASessionItHasNotOpened()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Hold = true };
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "sidebar-state", AcpV2 = true,
+        }, [agent]);
+        await using var observer = await ConnectAsync(service, 2, ct);
+        var activity = new ConcurrentQueue<JsonObject>();
+        observer.Rpc.NotificationHandler = (method, parameters) =>
+        {
+            if (method == GorynychProtocol.MethodSessionState && parameters is JsonObject snapshot)
+                activity.Enqueue(snapshot);
+            return Task.CompletedTask;
+        };
+        await using var actor = await ConnectAsync(service, 2, ct);
+        var cwd = Path.GetTempPath();
+        var opened = await actor.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = cwd }, ct);
+        var id = (string)opened!["sessionId"]!;
+        agent.ListedSessions.Enqueue(new SessionInfo { SessionId = id, Cwd = cwd });
+        await actor.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("sidebar activity", id), ct);
+        await LinkHarness.Until(() => activity.Any(snapshot => (string?)snapshot["sessionId"] == id &&
+            (string?)snapshot["state"] == "running"), "the list-only connection sees running");
+        await LinkHarness.Until(() => service.Store.Get(id) is { Draft: false }, "the session appears in the list");
+
+        var listing = await observer.Rpc.SendRequestAsync(AcpMethods.Agent.SessionList, new JsonObject(), ct);
+        var row = listing!["sessions"]!.AsArray().Single(item => (string?)item?["sessionId"] == id);
+        Assert.AreEqual("running", (string?)row?["_meta"]?[GorynychProtocol.MetaSessionState]?["state"]);
+        agent.Release();
+        await LinkHarness.Until(() => activity.LastOrDefault() is { } snapshot && (string?)snapshot["sessionId"] == id &&
+            (string?)snapshot["state"] == "idle", "the list-only connection sees idle");
+        Assert.IsTrue(actor.Rows.Any(row => (string?)row["sessionUpdate"] == "state_update"));
+    }
+
+    [TestMethod]
     public async Task V2ListUsesPagingAndKeepsOnlyTheExactFolderAndVisibleMetadata()
     {
         var cwd = Path.GetFullPath(Path.GetTempPath());
@@ -678,7 +714,7 @@ public sealed partial class ClientV2FaceTests
         Assert.IsNull(second["nextCursor"]);
         foreach (var row in rows)
         {
-            Assert.IsNull(row["_meta"]?[GorynychProtocol.MetaSessionState]);
+            Assert.IsInstanceOfType<JsonObject>(row["_meta"]?[GorynychProtocol.MetaSessionState]);
             Assert.AreEqual("claude", (string?)row["_meta"]?[GorynychProtocol.MetaAgent]);
         }
     }

@@ -65,7 +65,6 @@ public sealed partial class ClientV2FaceTests
 
             var expectedExtensions = baseline["_meta"]!.DeepClone().AsObject();
             expectedExtensions.Remove(GorynychProtocol.CapLink);
-            expectedExtensions.Remove(GorynychProtocol.MetaSessionState);
             Assert.IsTrue(JsonNode.DeepEquals(expectedExtensions, capabilities["_meta"]), name);
             Assert.IsTrue(JsonNode.DeepEquals(v1.Init["_meta"], v2.Init["_meta"]), name);
         }
