@@ -196,8 +196,9 @@ On ACP v2 the service advertises `gorynych/steeringEcho: true` in
 `capabilities._meta`. An accepted insertion appears as a user message in the
 initiator's update stream and history, with its normal v2 `messageId`. If the
 steer supplied `gorynych/promptId`, its echoed chunks carry that ID in `_meta`.
-The bridge can use a matching echo seen live or during reconnect replay to
-recover a lost `injected` response. Without that evidence it reports the outcome
+The v2 bridge supplies a unique prompt ID for each steering request so that its
+live or replayed echo can recover a lost `injected` response, even if a client
+reuses its own correlation ID. Without that evidence it reports the outcome
 as uncertain. It sends the original message at most once.
 
 The host report's concrete internal encoding is in

@@ -219,10 +219,12 @@ public sealed class ResumableLinkTests
         var steering = client.SteerAsync(session, "deliver once", key);
         await LinkHarness.Until(() => journal.SteeredMessageIds().Count == 1, "the accepted steer was journaled");
 
+        var requestId = V2SteerIdsSent(client).Single();
+        Assert.AreNotEqual(key, requestId);
         string[] EchoIds()
         {
             lock (client.Updates)
-                return client.Updates.Where(row => (string?)row["_meta"]?[GorynychProtocol.MetaPromptId] == key)
+                return client.Updates.Where(row => (string?)row["_meta"]?[GorynychProtocol.MetaPromptId] == requestId)
                     .Select(row => (string)row["messageId"]!).ToArray();
         }
 
@@ -257,6 +259,58 @@ public sealed class ResumableLinkTests
             Assert.AreEqual(1, client.Connects, "the live echo settles the request even before the service returns");
             reconnect.SetResult();
         }
+        agent.Release();
+    }
+
+    static string[] V2SteerIdsSent(LinkHarness client) => client.Sent().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        .Select(line => JsonNode.Parse(line))
+        .Where(message => (string?)message?["method"] == GorynychProtocol.MethodSteering)
+        .Select(message => (string)message!["params"]!["_meta"]![GorynychProtocol.MetaPromptId]!)
+        .ToArray();
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task V2BridgeCorrelatesSteersWhenAClientReusesItsPromptId(bool acceptedBeforeLoss)
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Hold = true, Steers = true };
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true,
+        }, [agent]);
+        await using var client = new LinkHarness(service);
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        var session = await client.NewSessionAsync();
+        await client.PromptAsync(session, "one");
+        await LinkHarness.Until(() => client.Text() == "started:one ", "the turn is running");
+
+        const string reusedId = "client-correlation";
+        var first = await client.SteerAsync(session, "first steer", reusedId).WaitAsync(ct);
+        Assert.AreEqual(AcpSteering.Injected, (string?)first?["outcome"]);
+        var firstId = V2SteerIdsSent(client).Single();
+
+        if (acceptedBeforeLoss) client.Current.PauseLink();
+        else client.Current.PauseService();
+        var second = client.SteerAsync(session, "second steer", reusedId);
+        var journal = service.Feed(session).Journal;
+        await LinkHarness.Until(() => V2SteerIdsSent(client).Length == 2, "the second steer was sent");
+        if (acceptedBeforeLoss)
+            await LinkHarness.Until(() => journal.SteeredMessageIds().Count == 2, "the second steer was journaled");
+
+        client.Break();
+        if (acceptedBeforeLoss)
+            Assert.AreEqual(AcpSteering.Injected, (string?)(await second.WaitAsync(ct))?["outcome"]);
+        else
+        {
+            var uncertain = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => second.WaitAsync(ct));
+            StringAssert.Contains(uncertain.Message, "may or may not have been carried out");
+        }
+
+        Assert.AreNotEqual(firstId, V2SteerIdsSent(client)[1]);
+        Assert.AreEqual(acceptedBeforeLoss ? 2 : 1, agent.SteersCount);
         agent.Release();
     }
 

@@ -194,11 +194,12 @@ public sealed class ResumableLink
             Id = Interlocked.Increment(ref nextUpstream), ClientId = id.DeepClone(), Method = method, SessionId = Text(@params?["sessionId"]),
             Steering = method == GorynychProtocol.MethodSteering,
         };
-        bool tagPrompts, tagSteers;
+        bool tagPrompts, tagSteers, v2;
         lock (state)
         {
-            tagPrompts = resumable && !acceptedV2;
-            tagSteers = resumable && (!acceptedV2 || v2SteeringEcho);
+            v2 = acceptedV2;
+            tagPrompts = resumable && !v2;
+            tagSteers = resumable && (!v2 || v2SteeringEcho);
         }
         if (method == AcpMethods.Agent.SessionPrompt && tagPrompts && @params is not null)
         {
@@ -211,13 +212,14 @@ public sealed class ResumableLink
         }
         else if (method == GorynychProtocol.MethodSteering && tagSteers && @params is not null)
         {
-            // The client's ID correlates the steered message in the journal; if it gave none, the
-            // link adds one, as it does for its prompts. Neither starts nor names a turn.
+            // V2 replays from the start. Give each submission a fresh identity so
+            // an older steer cannot confirm a later one that reused a client ID.
             var meta = @params["_meta"] as JsonObject ?? [];
-            request.PromptId = Text(meta[GorynychProtocol.MetaPromptId]) ?? $"{tag}-s{request.Id}";
+            request.PromptId = v2 ? Guid.NewGuid().ToString("N") :
+                Text(meta[GorynychProtocol.MetaPromptId]) ?? $"{tag}-s{request.Id}";
             meta[GorynychProtocol.MetaPromptId] = request.PromptId;
             @params["_meta"] = meta;
-            lock (state) steerIds.Add(request.PromptId);
+            if (!v2) lock (state) steerIds.Add(request.PromptId);
         }
         if (method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete && request.SessionId is { } closed)
             lock (state)
