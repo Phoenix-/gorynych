@@ -28,6 +28,24 @@ public sealed class ConductorReportDeliveryTests
     static int ReportPrompts(TurnAgent agent) => agent.Prompts.Count(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
 
     [TestMethod]
+    public async Task ReadOnlyStatusDoesNotStartReportDelivery()
+    {
+        var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        await Task.Delay(100); // Let initial host-attachment inventory finish before seeding.
+        var id = Seed(service, child, parent, "answer");
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDoctorStatus, new JsonObject());
+        await Task.Delay(150);
+        Assert.AreEqual("pending", service.ReportStorage.GetReport(id).Status);
+        Assert.IsFalse(service.ReportDeliveryRunning(id)); Assert.AreEqual(0, ReportPrompts(agent));
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject());
+        await UntilReport(service, id, item => item.Status == "completed", "normal status still triggers recovery");
+        Assert.AreEqual(1, ReportPrompts(agent));
+    }
+
+    [TestMethod]
     public async Task HeldParentDoesNotReceiveReportUntilPrompt()
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);

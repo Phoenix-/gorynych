@@ -62,7 +62,7 @@ public sealed class DshAdapterOptions
 public sealed class DshAdapter(DshAdapterOptions options) : IAgentAdapter
 {
     /// <summary>The DSH versions this adapter was checked against; another one is used, with a warning.</summary>
-    public static readonly string[] CheckedVersions = ["0.2.2-rc.1", "0.2.2-rc.5"];
+    public static readonly string[] CheckedVersions = Gorynych.Acp.Hosting.CheckedVersions.Dsh;
 
     /// <summary>The read-only process's patch file in <see cref="DshAdapterOptions.DataDirectory"/>.</summary>
     public const string PatchFile = "gorynych.patch.yml";
@@ -163,7 +163,7 @@ public sealed class DshAdapter(DshAdapterOptions options) : IAgentAdapter
     /// The <c>@deepseek-ai/dsh</c> package behind the <c>dsh</c> on PATH: on Windows npm's shim sits
     /// next to <c>node_modules</c>; elsewhere <c>bin/dsh</c> links to the package's <c>lib/bin.js</c>.
     /// </summary>
-    internal static string? FindPackage()
+    public static string? FindPackage()
     {
         var found = ExecutableLocator.Find("dsh");
         if (found is null) return null;
@@ -183,7 +183,7 @@ public sealed class DshAdapter(DshAdapterOptions options) : IAgentAdapter
         return null;
     }
 
-    static string? VersionOf(string package)
+    public static string? VersionOf(string package)
     {
         try { return (string?)JsonNode.Parse(File.ReadAllText(Path.Combine(package, "package.json")))?["version"]; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return null; }

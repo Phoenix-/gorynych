@@ -357,6 +357,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/localCommand` | `_meta` of a local command's user and agent updates | `true`: this is local command output, not native history when a draft is discarded |
 | `gorynych/fullAccess` | `_meta` of a mode's value: a `SessionConfigSelectOption` of the option with category `mode`, or a `SessionMode` | `true`: in that mode the agent runs anything without asking the person (Claude's `bypassPermissions`, DSH's and Codex's `full-access`), so the service asks the person before a session not in such a mode asks one that is ([Approvals](#approvals)) |
 | `_gorynych/status` | method | service ID, process, `processPath`, `processStartedAt`, data folder, `ahp` (with the [AHP face](ahp-face.md): `{port, error, clients, sessions, open}`; null without it), `dataFolderOpen` (why the data folder, or an item in it, could not be closed to other accounts at this start; null when it is closed), clients, sessions, pending requests, `restarting`, `maintenance` (stopped and stopping adapters, `stopInProgress`), `hosts` (the adapters run in [adapter hosts](#adapter-hosts)), `build` (this executable's), `sessions` (the count, as before) and `sessionDetails` (live sessions with `state`, `open`, `turnRunning`, `pendingRequests`, `users`, `agentTurn`, `blockers`; see [Management stop and start](#management-stop-and-start)), adapters: each with its `generation` (what a host it starts now runs), `host` (the ID of its adapter-wide host of that generation) and `hosts`: every host it has, `{hostId, slot, current, forSession, build, options, processId, processStartedAt, sessions, turns, stopping, waiting}` ([Updating adapters](#updating-adapters)) |
+| `_gorynych/doctor_status` | method | read-only service ID, process ID and path, data directory, version and build; does not open feeds or schedule report recovery; unknown on older services |
 | `_gorynych/stop` | method, `{agents?: [name], all?: bool, wait?: bool, timeoutSeconds?: number}` | enters maintenance for the adapters atomically, enumerates running and queued turns, approvals/forms, opinions, reports, spawns, loads and native work, waits up to the timeout with `wait`, unloads idle sessions and stops their hosts; `{stopped: true, all, agents, unloadedSessions, hosts, serviceExits, waitedSeconds}` or `{stopped: false, blockers: [{sessionId, agent, title, reasons}], waitedSeconds, reason}`; a refusal leaves every adapter usable and cancels nothing. With `all` the service exits after the answer |
 | `_gorynych/start` | method, `{agents?: [name], all?: bool}` | clears a management stop so those adapters are available again (`all` also clears the stopped-all marker); `{started: true, all, agents}`. Availability only: an adapter starts at its next use |
 | `_gorynych/shutdown` | method | asks the service to exit |
@@ -1886,6 +1887,9 @@ for it and opens the session again. Each session has one timer: starting it agai
 wait before, so a session read over and over keeps a single wait.
 
 ## Management stop and start
+
+`Gorynych.Service doctor [--json]` checks harness executables and versions without connecting
+to the service or inspecting authentication. See [install.md](install.md#doctor).
 
 `Gorynych.Service stop` disables adapters safely and `start` restores them. It is not
 `shutdown`: shutdown cancels client turns, while a management stop never cancels or ends work. The

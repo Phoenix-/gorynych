@@ -7216,6 +7216,17 @@ public sealed partial class Conductor : IAsyncDisposable
         return list;
     }
 
+    // A small snapshot that never opens feeds or initiates report recovery.
+    internal JsonObject DoctorStatus() => new()
+    {
+        ["serviceId"] = options.ServiceId,
+        ["processId"] = Environment.ProcessId,
+        ["processPath"] = Environment.ProcessPath,
+        ["dataDirectory"] = options.DataDirectory,
+        ["version"] = HostGeneration.ThisBuild.Split('+')[0],
+        ["build"] = HostGeneration.ThisBuild,
+    };
+
     internal JsonObject Status() => new()
     {
         ["serviceId"] = options.ServiceId,
