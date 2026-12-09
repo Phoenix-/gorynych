@@ -327,6 +327,41 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentReleaseIsQueuedBehindEarlierHeldMessagesEvenIfSteerRequested()
+    {
+        var parent = new Peer("alpha"); var sender = new Peer("gamma"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, sender, target);
+        service.Store.Update(target.Id, "beta", r => r.ParentSessionId = parent.Id, durable: true);
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = target.Id,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token } });
+        foreach (var name in new[] { "A", "B", "C" }) await Send(client, sender, target.Id, name, "fifo-" + name, delivery: "queue");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new ConcurrentQueue<string>();
+        target.Prompt = async (_, prompt, _) =>
+        {
+            var joined = string.Join("\n", prompt.Prompt.OfType<TextContent>().Select(b => b.Text));
+            observed.Enqueue(joined);
+            if (joined.Contains("message_id fifo-A")) { entered.TrySetResult(); await finish.Task.WaitAsync(Wait); }
+        };
+        try
+        {
+            var receipt = await Send(client, parent, target.Id, "lifting L", "fifo-L", delivery: "steer");
+            Assert.AreEqual("accepted", (string?)receipt?["status"]); Assert.AreEqual("queue", (string?)receipt?["delivery"]);
+            await entered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Steers.Any(s => s.Contains("message_id fifo-C")), "B and C steered in order").WaitAsync(Wait);
+            Assert.IsFalse(target.Steers.Any(s => s.Contains("lifting L")));
+            var batch = target.Steers.Single(s => s.Contains("message_id fifo-C"));
+            Assert.IsTrue(batch.IndexOf("message_id fifo-B", StringComparison.Ordinal) < batch.IndexOf("message_id fifo-C", StringComparison.Ordinal));
+            finish.TrySetResult();
+            await LinkHarness.Until(() => observed.Any(s => s.Contains("lifting L")), "L delivered after A").WaitAsync(Wait);
+        }
+        finally { finish.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task SelectedMailReceivesStopLineAfterParentRelease()
     {
         var parent = new Peer("alpha"); var sender = new Peer("gamma"); var target = new Peer("beta");

@@ -216,6 +216,29 @@ public sealed class StopSessionTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task NewParentSendLiftsRestoredHoldAfterEarlierReleaseWasDelivered()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = Create(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => r.ParentSessionId = parent, durable: true);
+        await Stop(client, agent.Tokens[parent], child, "restored");
+        var oldHold = service.Store.Get(child)!.Hold!;
+        Task<JsonNode?> Send(string id) => client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject {
+            ["sessionId"] = child, ["text"] = id, ["_meta"] = new JsonObject {
+                [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = id } });
+        await Send("first-release");
+        await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("first-release")?["delivered"] == true, "first release delivered").WaitAsync(Wait);
+        service.Store.Update(child, "kimi", r => { r.Hold = oldHold; r.PendingStopLine = null; }, durable: true);
+        var result = await Send("second-release");
+        Assert.AreEqual("accepted", (string?)result?["status"]); Assert.AreEqual("queue", (string?)result?["delivery"]);
+        Assert.IsNull(service.Store.Get(child)?.Hold);
+        await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("second-release")?["delivered"] == true, "second release delivered").WaitAsync(Wait);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task RestartRecoversAcceptedParentMessageBeforeHoldWasCleared()
     {
         var directory = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
@@ -258,5 +281,24 @@ public sealed class StopSessionTests
             lock (agent.Prompts) StringAssert.StartsWith(agent.Prompts.First(p => p.SessionId == child).Text, line);
         }
         finally { await client.DisposeAsync(); await service.DisposeAsync(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task StopLineIsClearedDurablyBeforeAgentReceivesIt()
+    {
+        var directory = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = Create(directory, agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => { r.Draft = false; r.ParentSessionId = parent; }, durable: true);
+        await Stop(client, agent.Tokens[parent], child);
+        var persisted = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        agent.DuringPrompt = (_, _) => { persisted.TrySetResult(new SessionStore(Path.Combine(directory, "sessions.json")).Get(child)?.PendingStopLine); return Task.CompletedTask; };
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject {
+            ["sessionId"] = child, ["text"] = "resume", ["_meta"] = new JsonObject {
+                [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "durable-clear" } });
+        Assert.IsNull(await persisted.Task.WaitAsync(Wait));
+        lock (agent.Prompts) StringAssert.StartsWith(agent.Prompts.First(p => p.SessionId == child).Text, "[Your previous turn was stopped by your parent session ");
     }
 }
