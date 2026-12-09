@@ -677,7 +677,12 @@ public sealed partial class ClaudeHeadlessTests
             await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
             await Until(() => !service.Feed(child).AgentTurnRunning);
             Assert.AreEqual(0, service.ReportStorage.List(child).Items.Count(x => x.Identity.Cause == ReportCause.Native));
-            if (probe == "native-auth-after-interrupt") StringAssert.Contains(client.Text(), "authentication_failed");
+            if (probe == "native-auth-after-interrupt")
+            {
+                StringAssert.Contains(client.Text(), "authentication_failed");
+                await LinkHarness.Until(() => service.Feed(child).Journal.ReadAll().OfType<JsonObject>().Any(u =>
+                    (string?)u["_meta"]?["gorynych/nativeTurnOutcome"] == "failed"), "native failure marker");
+            }
         }
         finally
         {

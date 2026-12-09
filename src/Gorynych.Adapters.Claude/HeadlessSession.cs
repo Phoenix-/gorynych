@@ -1749,7 +1749,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             bool closeOwn;
             lock (stateGate) closeOwn = own && !deferred && !steers.Values.Any(s => s.Owner is null);
-            if (closeOwn) await MarkOwnTurnAsync("ended", cancelledOwn ? "cancelled" : null);
+            if (closeOwn) await MarkOwnTurnAsync("ended", cancelledOwn ? "cancelled" : errorText is not null ? "failed" : null);
             await agent.TouchAsync(Id);
         }
         finally
