@@ -386,13 +386,17 @@ public sealed partial class Conductor
             var changed = true;
             JsonObject Commit()
             {
-                if (source == "spawn") return store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation, outcome == "cancelled" ? mailbox.LastSequence : null);
-                var transition = mailbox.TransitionAssignmentWithChange(id, actor, revision, operation, outcome, summary, reportId, generation);
+                if (source == "spawn") return store.TransitionSpawnAssignment(child, id, actor, revision, operation, outcome, summary, reportId, generation, outcome == "cancelled" ? mailbox.LastSequence : null,
+                    parentNotice: actor == child && store.Get(child) is { ReportToParent: true } owner && owner.ParentSessionId == parent && Feed(child).TurnGate.CurrentCount != 0);
+                var transition = mailbox.TransitionAssignmentWithChange(id, actor, revision, operation, outcome, summary, reportId, generation,
+                    parentNotice: actor == child && store.Get(child) is { ReportToParent: true } delegationOwner && delegationOwner.ParentSessionId == parent && Feed(child).TurnGate.CurrentCount != 0);
                 changed = transition.Changed;
                 return transition.Result;
             }
             var result = reportId is null ? Commit() : reports.WithAssignmentReport(reportId, actor, parent, child, id,
                 generation, source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation, Commit);
+            if (changed && actor == child) ObserveNativeAssignmentOutcome(actor, id, generation, outcome, summary, (long)result["revision"]!);
+            if (changed) ReconcileSpawnParentNotices(parent);
             if (source == "delegation" && changed) Track(Task.Run(() => QueueMailbox(parent)));
             return PublicAssignment(result);
         }

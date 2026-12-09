@@ -1367,12 +1367,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     try
                     {
                         if (JsonNode.Parse(text) is not JsonObject receipt ||
-                            receipt["status"] is not JsonValue status || !status.TryGetValue<string>(out var state) ||
-                            !(state == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && (string?)receipt["delivery"] is "steer" or "queue") ||
-                              state == "held" && (string?)receipt["heldBy"] is "user" or "parent" &&
-                              receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id") &&
-                              (receipt["delivery"] is null || (string?)receipt["delivery"] is "steer" or "queue") &&
-                              (receipt["session_id"] is null || (string?)receipt["session_id"] is { Length: > 0 and <= 512 })) ||
+                            !IsAcceptedPeerReceipt(receipt) ||
                             receipt["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var accepted) ||
                             !Guid.TryParseExact(accepted, "N", out _) || accepted != accepted.ToLowerInvariant())
                         { current.PeerEvidenceIncomplete = true; continue; }
@@ -1387,6 +1382,18 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
         }
         foreach (var witness in witnesses) options.PeerReplyWitnessForTests?.Invoke(witness);
+    }
+
+    internal static bool IsAcceptedPeerReceipt(JsonObject receipt)
+    {
+        var state = (string?)receipt["status"]; var delivery = (string?)receipt["delivery"]; var reason = (string?)receipt["queueReason"];
+        return state == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && delivery is "steer" or "queue" ||
+                   receipt.Count == 4 && delivery == "queue" && reason is "reopensAssignment" or "notSupported" or "hold" or "forced") ||
+               state == "held" && (string?)receipt["heldBy"] is "user" or "parent" &&
+               receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id" or "queueReason") &&
+               (receipt["delivery"] is null || delivery is "steer" or "queue") &&
+               (receipt["queueReason"] is null || delivery == "queue" && reason is "reopensAssignment" or "notSupported" or "hold" or "forced") &&
+               (receipt["session_id"] is null || (string?)receipt["session_id"] is { Length: > 0 and <= 512 });
     }
 
     internal static bool IsExactPreAcceptRefusal(StreamJson.ToolResultDetail detail, string trigger)
@@ -1749,7 +1756,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             bool closeOwn;
             lock (stateGate) closeOwn = own && !deferred && !steers.Values.Any(s => s.Owner is null);
-            if (closeOwn) await MarkOwnTurnAsync("ended", cancelledOwn ? "cancelled" : null);
+            if (closeOwn) await MarkOwnTurnAsync("ended", cancelledOwn ? "cancelled" : errorText is not null ? "failed" : null);
             await agent.TouchAsync(Id);
         }
         finally

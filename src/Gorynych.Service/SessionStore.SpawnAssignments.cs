@@ -183,7 +183,8 @@ public sealed partial class SessionStore
     }
 
     internal JsonObject TransitionSpawnAssignment(string child, string id, string actor, long expectedRevision,
-        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null, long? cancelledAtSequence = null)
+        string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null, long? cancelledAtSequence = null,
+        bool parentNotice = false)
     {
         if (string.IsNullOrWhiteSpace(operationId) || operationId.Length > 256 || summary.Length > 4096)
             throw new ArgumentException("Invalid operation ID or summary");
@@ -218,6 +219,22 @@ public sealed partial class SessionStore
                 if (cancelledAtSequence is not null) state["cancelledAtSequence"] = cancelledAtSequence;
             }
             state["status"] = outcome; state["summary"] = summary; state["revision"] = expectedRevision + 1;
+            if (parentNotice && (string?)state["child"] == actor && outcome is "completed" or "failed" or "blocked")
+            {
+                if (state["parentNotices"] is not JsonObject notices) state["parentNotices"] = notices = new JsonObject();
+                var noticeKey = generation + ":" + (expectedRevision + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (notices[noticeKey] is null)
+                {
+                    while (notices.Count >= SpawnOperationCapacity)
+                    {
+                        var old = notices.FirstOrDefault(entry => (string?)entry.Value?["state"] == "sent").Key;
+                        if (old is null) throw new InvalidOperationException("Too many pending assignment notices");
+                        notices.Remove(old);
+                    }
+                    notices[noticeKey] = new JsonObject { ["state"] = "pending", ["generation"] = generation, ["revision"] = expectedRevision + 1, ["outcome"] = outcome, ["summary"] = summary,
+                        ["assignmentId"] = id, ["parent"] = (string?)state["parent"], ["child"] = child };
+                }
+            }
             if (outcome is "completed" or "failed" or "cancelled") state.Remove("continuation");
             if (outcomeReportId is not null) state["outcomeReportId"] = outcomeReportId;
             if (outcome == "cancelled" && (string?)state["delivery"] == "queued") state["delivery"] = "suppressed";
@@ -227,6 +244,20 @@ public sealed partial class SessionStore
             ops[operationId] = new JsonObject { ["actor"] = actor, ["generation"] = generation, ["outcome"] = outcome, ["summaryFingerprint"] = fingerprint,
                 ["outcomeReportId"] = outcomeReportId, ["expectedRevision"] = expectedRevision, ["result"] = result.DeepClone() };
             return (true, result);
+        });
+    }
+
+    internal void CompleteSpawnParentNotice(string child, string assignmentId, string generation, string disposition,
+        string? expectedOutcome = null, string? expectedSummary = null, long? revision = null)
+    {
+        ChangeSpawn(child, (_, state) =>
+        {
+            var noticeKey = revision is null ? generation : generation + ":" + revision.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if ((string?)state["assignmentId"] != assignmentId || state["parentNotices"]?[noticeKey] is not JsonObject notice ||
+                (string?)notice["state"] != "pending" || expectedOutcome is not null &&
+                ((string?)notice["outcome"] != expectedOutcome || (string?)notice["summary"] != expectedSummary)) return (false, false);
+            notice["state"] = "sent"; notice["disposition"] = disposition;
+            return (true, true);
         });
     }
 

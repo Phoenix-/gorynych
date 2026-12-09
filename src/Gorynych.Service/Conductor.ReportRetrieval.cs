@@ -11,6 +11,8 @@ public sealed partial class Conductor
         ["turnKey"] = i.TurnKey, ["child"] = i.Child, ["parent"] = i.Parent,
         ["cause"] = i.Cause.ToString().ToLowerInvariant(), ["promptId"] = i.PromptId,
         ["assignmentId"] = i.AssignmentId, ["assignmentGeneration"] = i.AssignmentGeneration, ["messageId"] = i.MessageId,
+        ["assignmentOutcome"] = i.AssignmentOutcome, ["assignmentSummary"] = i.AssignmentSummary,
+        ["assignmentRevision"] = i.AssignmentRevision,
         ["hostId"] = i.HostId, ["hostGeneration"] = i.HostGeneration, ["legacyCapture"] = i.LegacyCapture,
     };
 
@@ -146,7 +148,11 @@ public sealed partial class Conductor
             var list = ReportStore.LimitPreview(string.Join(", ", messages.Select(m => $"{m.MessageId} (from {m.Sender})")));
             inserted = "Steered messages: " + list.Text + (list.Truncated ? " [truncated; see read_report]" : "") + ". ";
         }
-        return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " +
+        var origin = page.Identity.Cause == ReportCause.Native
+            ? "The agent started this turn itself, not in reply to a parent message. " : "";
+        if (page.Identity.AssignmentOutcome is { } assignmentOutcome)
+            origin += $"Assignment outcome: {assignmentOutcome}; summary: {page.Identity.AssignmentSummary}. ";
+        return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " + origin +
             $"Per-turn result; not assignment completion. Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +
             $"message: {page.Identity.MessageId ?? "unknown"}; native outcome: {page.NativeOutcome}; " +
             (page.NativeOutcome is "cancelled" or "interrupted" ? $"cancelReason: {page.CancelReason}; " : "") + $"native error: {page.Error ?? "none"}. " +

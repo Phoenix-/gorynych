@@ -11,6 +11,27 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClaudeHeadlessTests
 {
+    [TestMethod]
+    [DataRow("hold", true)]
+    [DataRow("notSupported", true)]
+    [DataRow("invalid", false)]
+    public void QueuedReceiptReasonKeepsClaudeReplyEvidence(string reason, bool valid)
+    {
+        var receipt = new JsonObject { ["messageId"] = Guid.NewGuid().ToString("N"), ["status"] = "accepted",
+            ["delivery"] = "queue", ["queueReason"] = reason };
+        Assert.AreEqual(valid, HeadlessSession.IsAcceptedPeerReceipt(receipt));
+    }
+
+    [TestMethod]
+    public void HeldReceiptWithQueueReasonKeepsClaudeReplyEvidence()
+    {
+        var receipt = new JsonObject { ["messageId"] = Guid.NewGuid().ToString("N"), ["status"] = "held", ["heldBy"] = "user",
+            ["delivery"] = "queue", ["queueReason"] = "hold", ["session_id"] = "recipient" };
+        Assert.IsTrue(HeadlessSession.IsAcceptedPeerReceipt(receipt));
+        receipt["queueReason"] = "unknown";
+        Assert.IsFalse(HeadlessSession.IsAcceptedPeerReceipt(receipt));
+    }
+
     static string PeerServiceExecutable()
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_SERVICE") is { Length: > 0 } explicitPath)

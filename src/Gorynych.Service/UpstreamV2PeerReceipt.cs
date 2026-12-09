@@ -69,10 +69,12 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
         if (status != "completed" ||
             UpdateMetadata.Text(receipt["messageId"]) is not { } message ||
             !IsMessageId(message) ||
-            !(UpdateMetadata.Text(receipt["status"]) == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue") ||
+            !(UpdateMetadata.Text(receipt["status"]) == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue" ||
+                receipt.Count == 4 && UpdateMetadata.Text(receipt["delivery"]) == "queue" && UpdateMetadata.Text(receipt["queueReason"]) is "reopensAssignment" or "notSupported" or "hold" or "forced") ||
               UpdateMetadata.Text(receipt["status"]) == "held" && UpdateMetadata.Text(receipt["heldBy"]) is "user" or "parent" &&
-              receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id") &&
+              receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id" or "queueReason") &&
               (receipt["delivery"] is null || UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue") &&
+              (receipt["queueReason"] is null || UpdateMetadata.Text(receipt["delivery"]) == "queue" && UpdateMetadata.Text(receipt["queueReason"]) is "reopensAssignment" or "notSupported" or "hold" or "forced") &&
               (receipt["session_id"] is null || UpdateMetadata.Text(receipt["session_id"]) is { Length: > 0 and <= 512 })))
         {
             Invalidate();
@@ -99,7 +101,7 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
         if (output.Length is 0 or > 4096) return null;
         try
         {
-            return JsonNode.Parse(output) is JsonObject receipt && receipt.Count is 2 or 3 or 4 or 5 ? receipt : null;
+            return JsonNode.Parse(output) is JsonObject receipt && receipt.Count is 2 or 3 or 4 or 5 or 6 ? receipt : null;
         }
         catch (Exception e) when (e is JsonException or ArgumentException) { return null; }
     }

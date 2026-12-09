@@ -21,6 +21,17 @@ Session activity remains separate from assignment status. Background work observ
 not itself prove completion. The historical `_gorynych/delegate_task` method still accepts
 calls from older clients, but the managed tool is no longer advertised.
 
+A child's terminal assignment update outside a service-started turn records a pending
+parent notice with the assignment transition. The service reconciles it at startup and
+when pumping the parent's mailbox. The notice identifies the child, assignment generation,
+outcome and summary; its stable identity makes admission retryable. If a native turn is
+being captured, reconciliation waits for it: a report carrying the outcome or an accepted
+message to the parent replaces the notice. If a notice was already queued, a later native
+report carrying the same outcome is retained without a second wake. A service-started turn
+continues to use its existing report and coordinator paths. An archived parent retains the
+notice until restored. For a full-access parent, the notice gives the outcome and asks it
+to read the summary with `read_assignment`, as for other coordinator notices.
+
 ## Tried and removed
 
 Usage from 16–29 November 2026 covered about 3,300 messages, 1,900 turn results and 31
@@ -60,3 +71,39 @@ The host durably publishes terminal evidence with the capture. A confirmed termi
 Settlement and any outbound message share a mailbox COW commit. The exact source and report remain pinned until the report is durably retained and the matching mailbox/report acknowledgement completes. Recovery uses the saved identity and mailbox incarnation, including after restart without the launch option; an interrupted or uncertain native handoff is not replayed. Disabling the option stops new peer admissions and does not discard in-flight recovery.
 
 Windows tests exercise the ordinary service executable, its separate AdapterHost, FakeClaude and the managed MCP server, including an accepted explicit reply, an automatic result, fallback and uncertain recovery. An isolated Windows smoke with Claude Code 2.1.302 also confirmed that an accepted reply suppresses the automatic result and that the versioned pre-accept refusal is preserved in native output and yields one automatic result.
+## Reports for self-started turns
+
+The conductor captures self-started turns from Claude headless's `gorynych/agentTurn`
+markers and Claude ACP v1's AIR `autonomous-turn` tasks. It binds an open parent
+assignment and includes a terminal outcome, summary and revision observed during the
+turn. A native report identifies the turn as self-started. Successful empty turns with
+no outcome do not produce a report; failures and recorded assignment outcomes do, even
+without final text. Captures contain bounded observed text and say when it may be
+incomplete. Published conductor-owned captures are acknowledged on recovery.
+
+An accepted `send_message` or `reply_message` to the parent suppresses the report only
+when the tool evidence and mailbox receipt identify that message in the native turn.
+Unknown evidence does not suppress it. Successful turns with positively observed
+background work or queued child work are retained without waking the parent; unknown or
+partial background evidence permits a wake. Failed turns wake even with background work.
+The AIR task representing the autonomous turn itself is not background work. Clearing
+background work does not later deliver an intermediate report.
+
+A terminal `update_assignment` outside a service-started turn has a durable fallback
+notice, keyed by assignment, generation and revision. It is reconciled on startup and
+mailbox pumping and is suppressed when the matching acknowledged native report carries
+the outcome. A report that arrives after its matching notice was queued is retained
+without another wake. See [report storage](report-storage.md) and [messaging](messaging.md).
+
+Codex, Kimi, DSH and omp do not have this native report capture; their terminal
+assignment updates use the fallback. The host's independent orphan capture remains
+limited to interrupted Claude turns: a normal native turn ending while the conductor is
+absent has no native report, although a later assignment update can trigger the fallback.
+Coverage of Monitor and scheduled wakeups in each background observation is not proven.
+ACP v1 uses its [extension points](https://agentclientprotocol.com/protocol/v1/extensibility);
+[ACP v2 preview](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle) defines
+foreground state and background snapshots. An empty observed subset does not establish a
+complete empty inventory. The versioned evidence and limitations are in
+[harness-support](harness-support.md), [session activity](session-activity.md),
+[adapters](adapters.md), and `harness-probes/`. Live Monitor, background command and
+ScheduleWakeup probes remain to be run separately.

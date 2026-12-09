@@ -68,6 +68,39 @@ public sealed class MailboxDeliveryTests
         });
 
     [TestMethod]
+    public async Task ReplyWaitForcesQueueAndReportsReason()
+    {
+        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        var result = await service.AcceptMailboxAsync(sender.Id, target.Id, "question", "forced-reply-wait", false,
+            CancellationToken.None, expectReply: true, requestedDelivery: "steer");
+        Assert.AreEqual("queue", (string?)result?["delivery"]);
+        Assert.AreEqual("forced", (string?)result?["queueReason"]);
+    }
+
+    [TestMethod]
+    public void QueueReasonSurvivesMailboxRestart()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("reason-id", "sender", "target", "message", delivery: "queue", queueReason: "notSupported");
+        var reopened = new MailboxStore(path);
+        Assert.AreEqual("queue", (string?)reopened.Find("reason-id")?["delivery"]);
+        Assert.AreEqual("notSupported", (string?)reopened.Find("reason-id")?["queueReason"]);
+    }
+
+    [TestMethod]
+    public void HeldCorrelatedReplyKeepsHoldReason()
+    {
+        var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        mailbox.Accept("question", "sender", "target", "question", expectReply: true);
+        var receipt = mailbox.Accept("reply", "target", "sender", "answer", replyTo: "question", delivery: "steer", queueReason: "hold");
+        Assert.AreEqual("queue", (string?)receipt["delivery"]);
+        Assert.AreEqual("hold", (string?)receipt["queueReason"]);
+    }
+
+    [TestMethod]
     public void HoldNoticeDeduplicationSurvivesMailboxRestart()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
@@ -225,6 +258,7 @@ public sealed class MailboxDeliveryTests
         StringAssert.Contains(a.Prompts.Single(p => p.Contains("user stopped")), target.Id);
         var receipt = await Send(client, a, target.Id, "new", "held-receipt", delivery: "queue");
         Assert.AreEqual("held", (string?)receipt?["status"]); Assert.AreEqual("user", (string?)receipt?["heldBy"]);
+        Assert.AreEqual("queue", (string?)receipt?["delivery"]); Assert.AreEqual("hold", (string?)receipt?["queueReason"]);
         Assert.AreEqual(target.Id, (string?)receipt?["session_id"]);
         var listed = await service.PeerListAsync(a.Id, false, CancellationToken.None);
         Assert.AreEqual("held (stopped by the user)", (string?)listed["sessions"]!.AsArray().First(x => (string?)x?["session_id"] == target.Id)?["status"]);
@@ -818,6 +852,9 @@ public sealed class MailboxDeliveryTests
             await busy.Task.WaitAsync(Wait);
             var first = await Send(client, parent, child.Id, "reopen work", "forced-reopen", delivery: "steer");
             Assert.AreEqual("queue", (string?)first?["delivery"]);
+            Assert.AreEqual("reopensAssignment", (string?)first?["queueReason"]);
+            var repeated = await Send(client, parent, child.Id, "reopen work", "forced-reopen", delivery: "steer");
+            Assert.AreEqual("reopensAssignment", (string?)repeated?["queueReason"]);
             Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("forced-reopen")?["forcedQueue"]);
             var second = await Send(client, parent, child.Id, "later correction", "after-reopen", delivery: "steer");
             Assert.AreEqual("steer", (string?)second?["delivery"]);
@@ -1044,7 +1081,10 @@ public sealed class MailboxDeliveryTests
         try
         {
             await started.Task.WaitAsync(Wait);
-            await Send(client, sender, target.Id, "later", "unsupported-steer", delivery: "steer");
+            var receipt = await Send(client, sender, target.Id, "later", "unsupported-steer", delivery: "steer");
+            Assert.AreEqual("queue", (string?)receipt?["delivery"]); Assert.AreEqual("notSupported", (string?)receipt?["queueReason"]);
+            var retry = await Send(client, sender, target.Id, "later", "unsupported-steer", delivery: "steer");
+            Assert.AreEqual("notSupported", (string?)retry?["queueReason"]);
             await Task.Delay(150);
             Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("unsupported-steer")?["started"]);
             Assert.IsTrue(target.Steers.IsEmpty);

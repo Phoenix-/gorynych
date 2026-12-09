@@ -316,6 +316,7 @@ public sealed partial class Conductor : IAsyncDisposable
         InitializeMailbox();
         machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
+        ReconcileSpawnParentNotices();
         StartReminderSweep();
         StartCompletionAutoSweep();
         Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
@@ -1952,6 +1953,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 return;
             }
             feed.ApplyStateUpdate(update);
+            ObserveNativeParentMessage(feed.SessionId, update);
             feed.Active(options.Time.GetUtcNow()); // an agent that sends something is not idle (UnloadIfIdleAsync)
             if (!activityTurnHandled) AgentTurn(feed, update);
             if (feed.CollectReplay(update)) return; // the agent's history, replayed for a catch-up (OpenAsync)
@@ -2042,7 +2044,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 !feed.ClientTurn && feed.TurnGate.CurrentCount != 0 && feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
                 store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true } child)
             {
-                if (options.Hosts is null && child.Agent == "claude" && (string?)update["_meta"]?[GorynychProtocol.MetaOrigin] is null) BeginLocalNativeReport(feed, child);
+                if (child.Agent is "claude" or "claude-acp" && (string?)update["_meta"]?[GorynychProtocol.MetaOrigin] is null) BeginLocalNativeReport(feed, child);
                 else if (child.Agent != "claude" || (bool?)HostOf(child).RouteOf(feed.SessionId)?.Info.Meta?["gorynych/nativeTurnReports"] != true)
                     Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(
                         "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
@@ -2050,8 +2052,9 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         else if (mark == "ended" && feed.EndAgentTurn())
         {
-            if (options.Hosts is null) EndLocalNativeReport(feed, (string?)update["_meta"]?["gorynych/nativeTurnOutcome"] == "cancelled",
-                shutdown: Volatile.Read(ref disposed) != 0);
+            var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
+            EndLocalNativeReport(feed, nativeOutcome == "cancelled", shutdown: Volatile.Read(ref disposed) != 0,
+                failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
             feed.TurnEnded();
             feed.ExitUse();
             IdleFromNow(feed.SessionId);

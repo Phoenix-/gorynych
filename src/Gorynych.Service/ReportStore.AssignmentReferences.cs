@@ -7,7 +7,8 @@ namespace Gorynych.Service;
 internal sealed partial class ReportStore
 {
     // Return only published reports with the exact retained assignment identity.
-    internal string? LatestAssignmentReport(string assignmentId, string generation, string parent, string child, string source)
+    internal string? LatestAssignmentReport(string assignmentId, string generation, string parent, string child, string source,
+        string? outcome = null, string? summary = null, long? revision = null)
     {
         using (AcquireManifest())
         {
@@ -15,8 +16,10 @@ internal sealed partial class ReportStore
                 .Where(r => r.Status != "reserved" && !r.Identity.LegacyCapture &&
                     r.Identity.AssignmentId == assignmentId && r.Identity.AssignmentGeneration == generation &&
                     r.Identity.Parent == parent && r.Identity.Child == child &&
+                    (outcome is null || r.Identity.AssignmentOutcome == outcome && r.Identity.AssignmentSummary == summary) &&
+                    (revision is null || r.Identity.AssignmentRevision == revision) &&
                     (r.Identity.Cause == ReportCause.Delegation || source == "spawn" && r.Identity.Cause == ReportCause.Spawn ||
-                     r.Identity.Cause is ReportCause.User or ReportCause.Peer or ReportCause.Reply))
+                     r.Identity.Cause is ReportCause.User or ReportCause.Peer or ReportCause.Reply or ReportCause.Native))
                 .OrderBy(r => r.ReportId, StringComparer.Ordinal).LastOrDefault()?.ReportId;
         }
     }

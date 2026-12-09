@@ -396,6 +396,7 @@ public sealed partial class Conductor
             info = reports.GetReport(id);
         }
         if (info.Status != "pending" || !info.ProducerAck) return;
+        if (RetainNativeReportWhenNoticeAlreadyQueued(info)) return;
         if (RetainCoordinatorReport(info)) return;
         var parentId = info.Identity.Parent;
         if (parentId is null) return;

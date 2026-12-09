@@ -88,6 +88,7 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InternalError, $"The reply was accepted by machine \"{machine}\", but its local confirmation could not be saved. Do not send it again; check with the recipient.");
         }
         accepted["delivery"] = "queue";
+        accepted["queueReason"] = (string?)accepted["status"] == "held" ? "hold" : "forced";
         if ((string?)accepted["status"] == "held") accepted["session_id"] = target;
         return accepted;
     }
@@ -152,6 +153,7 @@ public sealed partial class Conductor
         try { mailbox.AssociateMachineOutbound(requestId, (string)receipt["messageId"]!); }
         catch (InvalidOperationException e) { throw MailboxInputError(e); }
         receipt["machine"] = canonical; receipt["delivery"] = "queue";
+        receipt["queueReason"] = (string?)receipt["status"] == "held" ? "hold" : "forced";
         if ((string?)receipt["status"] == "held") receipt["session_id"] = target;
         return receipt;
     }

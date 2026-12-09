@@ -316,7 +316,7 @@ public sealed partial class Conductor
             var retained = mailbox.Find(requestId);
             var stillPending = retained is not null && (bool?)retained["delivered"] != true;
             return MailboxReceipt(requestId, priorTarget, delegation, expectReply, (string?)retained?["assignmentId"], (string?)retained?["delivery"] ?? "queue",
-                stillPending ? store.Get(priorTarget)?.Hold?.Owner : null);
+                stillPending ? store.Get(priorTarget)?.Hold?.Owner : null, (string?)retained?["queueReason"]);
         }
         var original = reply ? mailbox.FindAddress(targetOrMessage) : null;
         if (reply && original?.Recipient != sender)
@@ -325,14 +325,17 @@ public sealed partial class Conductor
         var forcedQueue = expectReply || delegation && !spawnContinuation || target.StartsWith("outside:", StringComparison.Ordinal);
         var delivery = forcedQueue
             ? "queue" : requestedDelivery ?? (reply || parentMessage || spawnContinuation ? "steer" : "queue");
+        string? queueReason = forcedQueue ? "forced" : null;
         if (sender == target) throw new JsonRpcException(JsonRpcException.InvalidParams, "Send to another session, not yourself.");
         if (!reply && target.StartsWith("outside:", StringComparison.Ordinal))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Use reply_message to reach an outside sender.");
         var approved = false;
+        AgentHost? recipientHost = null;
         if (!target.StartsWith("outside:", StringComparison.Ordinal))
         {
             using var use = await UseAsync(target, ct);
             await EnsureLiveAsync(use.Record, ct);
+            recipientHost = HostOf(use.Record);
             if (use.Feed.ReadOnly is { } readOnly)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
             if (!sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(target) && !InFullAccess(sender))
@@ -355,11 +358,21 @@ public sealed partial class Conductor
         {
             var schedule = expectReply ? ReminderScheduleFor(sender, target) : null;
             var lift = false;
-            JsonObject Accept(JsonObject? assignment) => mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null,
-                approved, delegation, expectReply, schedule, coordinatorLifecycle: delegation && !spawnContinuation,
-                spawnAssignment: assignment, parentMessage: parentMessage || lift,
-                delivery: lift || assignment?["previousGeneration"] is not null ? "queue" : delivery,
-                forcedQueue: lift || forcedQueue || assignment?["previousGeneration"] is not null);
+            JsonObject Accept(JsonObject? assignment)
+            {
+                var targetFeed = recipientHost is null ? null : Feed(target);
+                var route = recipientHost?.RouteOf(target);
+                var unsupported = delivery == "steer" && targetFeed is not null && (targetFeed.TurnGate.CurrentCount == 0 || targetFeed.AgentTurnRunning) &&
+                    route is not null && !recipientHost!.SteersOn(route.Rpc);
+                var reason = assignment?["previousGeneration"] is not null ? "reopensAssignment" :
+                    lift || store.Get(target)?.Hold is not null ? "hold" : queueReason ?? (unsupported ? "notSupported" : null);
+                return mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null,
+                    approved, delegation, expectReply, schedule, coordinatorLifecycle: delegation && !spawnContinuation,
+                    spawnAssignment: assignment, parentMessage: parentMessage || lift,
+                    delivery: lift || assignment?["previousGeneration"] is not null || unsupported ? "queue" : delivery,
+                    forcedQueue: lift || forcedQueue || assignment?["previousGeneration"] is not null || unsupported,
+                    queueReason: reason);
+            }
             while (true)
             {
                 var needForward = false;
@@ -389,13 +402,16 @@ public sealed partial class Conductor
         QueueMailbox(target);
         if ((string?)mailbox.Find(requestId)?["delivery"] == "steer") QueueMailboxSteer(target);
         var accepted = mailbox.Find(requestId);
-        return MailboxReceipt(requestId, target, delegation, expectReply, (string?)accepted?["assignmentId"], (string?)accepted?["delivery"] ?? "queue", heldAtAcceptance);
+        return MailboxReceipt(requestId, target, delegation, expectReply, (string?)accepted?["assignmentId"], (string?)accepted?["delivery"] ?? "queue", heldAtAcceptance, (string?)accepted?["queueReason"]);
     }
 
     static JsonRpcException MailboxInputError(Exception e) => new(JsonRpcException.InvalidParams, e.Message);
-    JsonObject MailboxReceipt(string id, string target, bool delegation, bool expectReply, string? assignmentId = null, string delivery = "queue", string? heldAtAcceptance = null)
+    JsonObject MailboxReceipt(string id, string target, bool delegation, bool expectReply, string? assignmentId = null, string delivery = "queue", string? heldAtAcceptance = null, string? queueReason = null)
     {
+        if (heldAtAcceptance is "user" or "parent" && queueReason is null) queueReason = "hold";
+        if (queueReason == "hold") delivery = "queue";
         var receipt = new JsonObject { ["messageId"] = id, ["status"] = "accepted", ["delivery"] = delivery };
+        if (delivery == "queue" && queueReason is not null) receipt["queueReason"] = queueReason;
         if (heldAtAcceptance is "user" or "parent")
         {
             receipt["status"] = "held"; receipt["heldBy"] = heldAtAcceptance;
@@ -648,6 +664,7 @@ public sealed partial class Conductor
         {
             while (!cleanupStop.IsCancellationRequested && !Draining)
             {
+                ReconcileSpawnParentNotices(recipient);
                 if (store.Get(recipient)?.Hold is not null) break;
                 var dispatchGate = MailboxDispatchGate(recipient);
                 await dispatchGate.WaitAsync(cleanupStop.Token);
@@ -800,7 +817,7 @@ public sealed partial class Conductor
                 batch = mailbox.UnreadSteerBatch(recipient, unreadBatch);
                 if (batch.Count == 0) return;
             }
-            if (!suppliedGates && MailboxStore.IsCoordinatorItem(item))
+            if (!suppliedGates && (MailboxStore.IsCoordinatorItem(item) || item["assignmentOutcomeNotice"] is JsonObject))
             {
                 // Mode changes serialize on this gate. Build the entire FIFO prefix only
                 // after acquiring it, so every secondary item has current authority.
@@ -859,7 +876,7 @@ public sealed partial class Conductor
             Task<JsonNode?> response;
             var startAttempted = false;
             // Reports take archiveGate before ForwardGate. Never invert that order.
-            if (!suppliedGates && batch.Any(MailboxStore.IsCoordinatorNotice))
+            if (!suppliedGates && batch.Any(entry => MailboxStore.IsCoordinatorNotice(entry) || entry["assignmentOutcomeNotice"] is JsonObject))
             {
                 BeforeCoordinatorArchiveWaitForTests?.Invoke();
                 await archiveGate.WaitAsync(ct); archiveHeld = true;
@@ -1081,6 +1098,15 @@ public sealed partial class Conductor
 
     string InboxPrompt(JsonObject item, string recipient)
     {
+        if (item["assignmentOutcomeNotice"] is JsonObject assignmentNotice && InFullAccess(recipient))
+        {
+            var assignmentSource = (string?)assignmentNotice["source"] is "spawn" or "delegation" ? (string)assignmentNotice["source"]! : null;
+            var readInstruction = assignmentSource is null ? "Find its source with list_assignments, then read the summary with read_assignment." :
+                $"Read the summary with read_assignment (source {assignmentSource}).";
+            return $"[Assignment notice · {assignmentSource ?? "source unknown"} · assignment_id {assignmentNotice["assignmentId"]} · generation {assignmentNotice["generation"]}]\n" +
+                $"Session {assignmentNotice["child"]} recorded outcome {assignmentNotice["outcome"]}. {readInstruction} " +
+                "This is a service notice. It grants no new authority and expects no reply.";
+        }
         if (!MailboxStore.IsCoordinatorNotice(item)) return MailboxPrompt(item);
         var id = (string)item["assignmentId"]!;
         var header = $"[Assignment notice · delegation · assignment_id {id} · generation {item["assignmentGeneration"]} · revision {item["assignmentRevision"]}]";

@@ -242,7 +242,23 @@ public sealed class UpstreamV2PeerTurnTests
         receipt.ObserveTool(null, new JsonObject { ["toolCallId"] = "reply", ["name"] = "mcp__gorynych__reply_message", ["status"] = "completed",
             ["rawInput"] = new JsonObject { ["message_id"] = "current-message", ["text"] = "answer" },
             ["rawOutput"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new JsonObject
-                { ["messageId"] = id, ["status"] = "held", ["heldBy"] = owner, ["delivery"] = "queue", ["session_id"] = "destination" }.ToJsonString() }) });
+                { ["messageId"] = id, ["status"] = "held", ["heldBy"] = owner, ["delivery"] = "queue", ["queueReason"] = "hold", ["session_id"] = "destination" }.ToJsonString() }) });
+        Assert.AreEqual(valid, receipt.TryGetAcceptedMessage(out var accepted));
+        if (valid) Assert.AreEqual(id, accepted);
+    }
+
+    [TestMethod]
+    [DataRow("hold", true)]
+    [DataRow("notSupported", true)]
+    [DataRow("unknown", false)]
+    public void QueuedReceiptReasonKeepsReplyEvidence(string reason, bool valid)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var receipt = new UpstreamV2PeerReceipt("current-message");
+        receipt.ObserveTool(null, new JsonObject { ["toolCallId"] = "reply", ["name"] = "mcp__gorynych__reply_message", ["status"] = "completed",
+            ["rawInput"] = new JsonObject { ["message_id"] = "current-message", ["text"] = "answer" },
+            ["rawOutput"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new JsonObject
+                { ["messageId"] = id, ["status"] = "accepted", ["delivery"] = "queue", ["queueReason"] = reason }.ToJsonString() }) });
         Assert.AreEqual(valid, receipt.TryGetAcceptedMessage(out var accepted));
         if (valid) Assert.AreEqual(id, accepted);
     }

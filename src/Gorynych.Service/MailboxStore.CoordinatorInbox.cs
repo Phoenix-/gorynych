@@ -23,7 +23,8 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
             return entries.OfType<JsonObject>().Concat(includeNotices ? CoordinatorNotices() : [])
-                .Where(item => (string?)item["recipient"] == recipient && IsPending(item))
+                .Where(item => (string?)item["recipient"] == recipient && IsPending(item) &&
+                    (includeNotices || item["assignmentOutcomeNotice"] is null))
                 .OrderBy(item => (long)item["sequence"]!).Take(limit)
                 .Select(item => item.DeepClone().AsObject()).ToArray();
     }
