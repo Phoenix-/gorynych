@@ -60,6 +60,7 @@ public sealed class MachineMessageTests
                 GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = "work-id" }));
             StringAssert.Contains(denied.Message, "only stop your own immediate child");
             var sent = await home.SendMachineMessageAsync("home-id", "work-id", "original", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
+            Assert.AreEqual("forced", (string?)sent?["queueReason"]);
             var original = (string)sent!["messageId"]!;
             var source = work.ReplyMailbox.Find(original)!;
             var sender = (string)source["sender"]!;
@@ -111,6 +112,7 @@ public sealed class MachineMessageTests
                 await work.CompletionUserCancelAsync("work-id", new JsonObject { ["sessionId"] = "work-id" });
                 var held = await home.SendMachineMessageAsync("home-id", "work-id", "later", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
                 Assert.AreEqual("held", (string?)held?["status"]); Assert.AreEqual("user", (string?)held?["heldBy"]);
+                Assert.AreEqual("hold", (string?)held?["queueReason"]);
                 Assert.AreEqual("work-id", (string?)held?["session_id"]);
                 await Wait(() => home.PeerListAsync(null, false, CancellationToken.None).GetAwaiter().GetResult()["remoteMachines"]![0]!["sessions"]!
                     .AsArray().Any(s => (string?)s?["session_id"] == "work-id" && (string?)s?["status"] == "held (stopped by the user)"));
@@ -123,6 +125,7 @@ public sealed class MachineMessageTests
             await home.CompletionUserCancelAsync("home-id", new JsonObject { ["sessionId"] = "home-id" });
             var reply = await work.SendMachineReplyAsync("work-id", original, "reply to held home", Guid.NewGuid().ToString("N"), CancellationToken.None);
             Assert.AreEqual("held", (string?)reply?["status"]); Assert.AreEqual("user", (string?)reply?["heldBy"]);
+            Assert.AreEqual("hold", (string?)reply?["queueReason"]);
             Assert.AreEqual("home-id", (string?)reply?["session_id"]);
         }
         finally { stop.Cancel(); await listener; }

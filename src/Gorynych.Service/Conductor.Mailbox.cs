@@ -316,7 +316,7 @@ public sealed partial class Conductor
             var retained = mailbox.Find(requestId);
             var stillPending = retained is not null && (bool?)retained["delivered"] != true;
             return MailboxReceipt(requestId, priorTarget, delegation, expectReply, (string?)retained?["assignmentId"], (string?)retained?["delivery"] ?? "queue",
-                stillPending ? store.Get(priorTarget)?.Hold?.Owner : null);
+                stillPending ? store.Get(priorTarget)?.Hold?.Owner : null, (string?)retained?["queueReason"]);
         }
         var original = reply ? mailbox.FindAddress(targetOrMessage) : null;
         if (reply && original?.Recipient != sender)
@@ -325,14 +325,17 @@ public sealed partial class Conductor
         var forcedQueue = expectReply || delegation && !spawnContinuation || target.StartsWith("outside:", StringComparison.Ordinal);
         var delivery = forcedQueue
             ? "queue" : requestedDelivery ?? (reply || parentMessage || spawnContinuation ? "steer" : "queue");
+        string? queueReason = forcedQueue ? "forced" : null;
         if (sender == target) throw new JsonRpcException(JsonRpcException.InvalidParams, "Send to another session, not yourself.");
         if (!reply && target.StartsWith("outside:", StringComparison.Ordinal))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Use reply_message to reach an outside sender.");
         var approved = false;
+        AgentHost? recipientHost = null;
         if (!target.StartsWith("outside:", StringComparison.Ordinal))
         {
             using var use = await UseAsync(target, ct);
             await EnsureLiveAsync(use.Record, ct);
+            recipientHost = HostOf(use.Record);
             if (use.Feed.ReadOnly is { } readOnly)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
             if (!sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(target) && !InFullAccess(sender))
@@ -355,11 +358,21 @@ public sealed partial class Conductor
         {
             var schedule = expectReply ? ReminderScheduleFor(sender, target) : null;
             var lift = false;
-            JsonObject Accept(JsonObject? assignment) => mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null,
-                approved, delegation, expectReply, schedule, coordinatorLifecycle: delegation && !spawnContinuation,
-                spawnAssignment: assignment, parentMessage: parentMessage || lift,
-                delivery: lift || assignment?["previousGeneration"] is not null ? "queue" : delivery,
-                forcedQueue: lift || forcedQueue || assignment?["previousGeneration"] is not null);
+            JsonObject Accept(JsonObject? assignment)
+            {
+                var targetFeed = recipientHost is null ? null : Feed(target);
+                var route = recipientHost?.RouteOf(target);
+                var unsupported = delivery == "steer" && targetFeed is not null && (targetFeed.TurnGate.CurrentCount == 0 || targetFeed.AgentTurnRunning) &&
+                    route is not null && !recipientHost!.SteersOn(route.Rpc);
+                var reason = assignment?["previousGeneration"] is not null ? "reopensAssignment" :
+                    lift || store.Get(target)?.Hold is not null ? "hold" : queueReason ?? (unsupported ? "notSupported" : null);
+                return mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null,
+                    approved, delegation, expectReply, schedule, coordinatorLifecycle: delegation && !spawnContinuation,
+                    spawnAssignment: assignment, parentMessage: parentMessage || lift,
+                    delivery: lift || assignment?["previousGeneration"] is not null || unsupported ? "queue" : delivery,
+                    forcedQueue: lift || forcedQueue || assignment?["previousGeneration"] is not null || unsupported,
+                    queueReason: reason);
+            }
             while (true)
             {
                 var needForward = false;
@@ -389,13 +402,16 @@ public sealed partial class Conductor
         QueueMailbox(target);
         if ((string?)mailbox.Find(requestId)?["delivery"] == "steer") QueueMailboxSteer(target);
         var accepted = mailbox.Find(requestId);
-        return MailboxReceipt(requestId, target, delegation, expectReply, (string?)accepted?["assignmentId"], (string?)accepted?["delivery"] ?? "queue", heldAtAcceptance);
+        return MailboxReceipt(requestId, target, delegation, expectReply, (string?)accepted?["assignmentId"], (string?)accepted?["delivery"] ?? "queue", heldAtAcceptance, (string?)accepted?["queueReason"]);
     }
 
     static JsonRpcException MailboxInputError(Exception e) => new(JsonRpcException.InvalidParams, e.Message);
-    JsonObject MailboxReceipt(string id, string target, bool delegation, bool expectReply, string? assignmentId = null, string delivery = "queue", string? heldAtAcceptance = null)
+    JsonObject MailboxReceipt(string id, string target, bool delegation, bool expectReply, string? assignmentId = null, string delivery = "queue", string? heldAtAcceptance = null, string? queueReason = null)
     {
+        if (heldAtAcceptance is "user" or "parent" && queueReason is null) queueReason = "hold";
+        if (queueReason == "hold") delivery = "queue";
         var receipt = new JsonObject { ["messageId"] = id, ["status"] = "accepted", ["delivery"] = delivery };
+        if (delivery == "queue" && queueReason is not null) receipt["queueReason"] = queueReason;
         if (heldAtAcceptance is "user" or "parent")
         {
             receipt["status"] = "held"; receipt["heldBy"] = heldAtAcceptance;

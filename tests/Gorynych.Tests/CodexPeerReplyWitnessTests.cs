@@ -179,4 +179,29 @@ public sealed class CodexPeerReplyWitnessTests
         Assert.AreEqual(valid, thread.CompletePeerReplyEvidence("native", call) is not null);
         thread.End(done);
     }
+
+    [TestMethod]
+    [DataRow("hold", true)]
+    [DataRow("notSupported", true)]
+    [DataRow("unknown", false)]
+    public void QueuedReceiptReasonPreservesOnlyKnownReplyWitness(string reason, bool valid)
+    {
+        var thread = Thread(); var done = thread.Begin(1, "prompt")!; thread.Named("native");
+        var call = Call(); call.Result!.Content[0]!["text"] = new JsonObject
+        { ["messageId"] = Accepted, ["status"] = "accepted", ["delivery"] = "queue", ["queueReason"] = reason }.ToJsonString();
+        thread.BeginPeerReplyEvidence("native", call);
+        Assert.AreEqual(valid, thread.CompletePeerReplyEvidence("native", call) is not null);
+        thread.End(done);
+    }
+
+    [TestMethod]
+    public void HeldReceiptWithQueueReasonPreservesReplyWitness()
+    {
+        var thread = Thread(); var done = thread.Begin(1, "prompt")!; thread.Named("native");
+        var call = Call(); call.Result!.Content[0]!["text"] = new JsonObject { ["messageId"] = Accepted,
+            ["status"] = "held", ["heldBy"] = "user", ["delivery"] = "queue", ["queueReason"] = "hold", ["session_id"] = "recipient" }.ToJsonString();
+        thread.BeginPeerReplyEvidence("native", call);
+        Assert.IsNotNull(thread.CompletePeerReplyEvidence("native", call));
+        thread.End(done);
+    }
 }

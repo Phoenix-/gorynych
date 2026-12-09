@@ -129,8 +129,16 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   messages as delivered on insertion only. The optional Claude ACP v2 connection has P7 and
   queues mail until upstream offers insert-only delivery. See [ACP v2 step 3](acp-v2.md)
   and issue #68 for upstream report binding and unread detection.
-- **The result.** `send_message` still returns on acceptance. Its result says which delivery
-  applies, so a sender relying on the default can see it.
+- **The result.** `send_message` returns on acceptance, before the asynchronous handoff.
+  `delivery: "steer"` is the accepted choice: insert into the running turn when possible,
+  or start an ordinary turn when idle. `delivery: "queue"` is a separate turn. A known
+  downgrade carries `queueReason`: `reopensAssignment`, `notSupported`, `hold`, or
+  `forced` (for example an `expectReply` request or a cross-machine message). A held message retains its requested
+  steering preference for release, even though its current receipt says `queue` and `hold`.
+  The receipt is not a handoff confirmation: a later `turnNotSteerable` refusal leaves
+  the message queued, and cannot be announced in this already returned receipt. Retried
+  acceptance returns the retained decision and reason, with a current hold reported if one
+  has since been applied.
 
 ## Stop and hold
 

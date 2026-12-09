@@ -79,7 +79,7 @@ internal sealed partial class MailboxStore
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
         bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false, string delivery = "queue", bool forcedQueue = false,
-        JsonObject? assignmentOutcomeNotice = null)
+        JsonObject? assignmentOutcomeNotice = null, string? queueReason = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -88,6 +88,9 @@ internal sealed partial class MailboxStore
         if (requestId.Length > 256 || sender.Length > 512 || recipient.Length > 512 || replyTo?.Length > 256)
             throw new ArgumentException("Mailbox address or message ID is too long");
         if (text.Length > MaxTextLength) throw new ArgumentException($"Message exceeds {MaxTextLength} characters", nameof(text));
+        if (queueReason is not null && ((delivery != "queue" && !(delivery == "steer" && queueReason == "hold")) ||
+            queueReason is not ("reopensAssignment" or "notSupported" or "hold" or "forced")))
+            throw new ArgumentException("Invalid queue reason");
         if (expectReply && (replyTo is not null || delegation || sender == recipient || sender == "service" ||
             sender.StartsWith("outside:", StringComparison.Ordinal) || recipient.StartsWith("outside:", StringComparison.Ordinal)))
             throw new ArgumentException("Only a new message between managed peers can request a reply");
@@ -127,13 +130,14 @@ internal sealed partial class MailboxStore
                 }
             }
             if (parentMessage) item["parentMessage"] = true;
+            if (queueReason is not null) item["queueReason"] = queueReason;
             if (assignmentOutcomeNotice is not null) item["assignmentOutcomeNotice"] = assignmentOutcomeNotice.DeepClone();
             if (forcedQueue) item["forcedQueue"] = true;
             if (expectReply) item["expectReply"] = true;
             replacement.Add((JsonNode)item);
             var peerAcceptance = RecordPeerAcceptance(replacement, requestId, sender, recipient, replyTo, next + 1);
             var waits = AdmitOrResolveWait(requestId, sender, recipient, text, replyTo, expectReply, schedule);
-            if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) { item["coordinatorReply"] = true; item["delivery"] = "queue"; item["forcedQueue"] = true; }
+            if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) { item["coordinatorReply"] = true; item["delivery"] = "queue"; item["forcedQueue"] = true; item["queueReason"] = queueReason == "hold" ? "hold" : "forced"; }
             var admitted = delegation && spawnAssignment is null ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
             Save(replacement, next + 1, trimmed, waits, admitted,
                 completionClaimId: peerAcceptance ? "peer-accept:" + requestId : null);

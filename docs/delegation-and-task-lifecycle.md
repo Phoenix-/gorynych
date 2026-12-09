@@ -118,9 +118,10 @@ Implementation outline:
    service-started turn or adequate host boundary/background observation exists. Carry
    the outcome and summary, avoid a second notice for a matching native report, and
    retain assignment generation identity. Also fix `send_message` receipts in
-   `Conductor.Mailbox.cs`, `PeersServer.cs`, and `docs/messaging.md`: report `started`
-   for an immediate start or `queue` with the actual reason. Preserve ACP extension
-   placement and cover the decisions with focused tests.
+   `Conductor.Mailbox.cs` and `docs/messaging.md`: return the accepted delivery choice
+   and a reason for a known downgrade. A later refusal is observed by the mailbox,
+   after the acceptance receipt. Preserve ACP extension placement and cover the
+   decisions with focused tests.
 
 Isolated live probes should exercise Monitor, background commands and ScheduleWakeup
 through each relevant host/version, recording ordered foreground/background snapshots,
