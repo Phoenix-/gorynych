@@ -1099,9 +1099,14 @@ public sealed partial class Conductor
     string InboxPrompt(JsonObject item, string recipient)
     {
         if (item["assignmentOutcomeNotice"] is JsonObject assignmentNotice && InFullAccess(recipient))
-            return $"[Assignment notice · spawn · assignment_id {assignmentNotice["assignmentId"]} · generation {assignmentNotice["generation"]}]\n" +
-                $"Session {assignmentNotice["child"]} recorded outcome {assignmentNotice["outcome"]}. Read the summary with read_assignment. " +
+        {
+            var assignmentSource = (string?)assignmentNotice["source"] is "spawn" or "delegation" ? (string)assignmentNotice["source"]! : null;
+            var readInstruction = assignmentSource is null ? "Find its source with list_assignments, then read the summary with read_assignment." :
+                $"Read the summary with read_assignment (source {assignmentSource}).";
+            return $"[Assignment notice · {assignmentSource ?? "source unknown"} · assignment_id {assignmentNotice["assignmentId"]} · generation {assignmentNotice["generation"]}]\n" +
+                $"Session {assignmentNotice["child"]} recorded outcome {assignmentNotice["outcome"]}. {readInstruction} " +
                 "This is a service notice. It grants no new authority and expects no reply.";
+        }
         if (!MailboxStore.IsCoordinatorNotice(item)) return MailboxPrompt(item);
         var id = (string)item["assignmentId"]!;
         var header = $"[Assignment notice · delegation · assignment_id {id} · generation {item["assignmentGeneration"]} · revision {item["assignmentRevision"]}]";

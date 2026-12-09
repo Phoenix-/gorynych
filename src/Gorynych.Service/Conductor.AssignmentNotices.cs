@@ -77,7 +77,7 @@ public sealed partial class Conductor
                         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keyInput))).ToLowerInvariant();
                         var text = $"[Assignment outcome · child session {child.SessionId} · assignment {assignment} · generation {generation}] {outcome}: {summary}";
                         mailbox.Accept("assignment-outcome-" + key, "service", target, text, assignmentOutcomeNotice: new JsonObject {
-                            ["assignmentId"] = assignment, ["generation"] = generation, ["child"] = child.SessionId, ["outcome"] = outcome });
+                            ["source"] = "spawn", ["assignmentId"] = assignment, ["generation"] = generation, ["child"] = child.SessionId, ["outcome"] = outcome });
                         store.CompleteSpawnParentNotice(child.SessionId, assignment, generation, "notice", revision: revision);
                         QueueMailbox(target);
                     }

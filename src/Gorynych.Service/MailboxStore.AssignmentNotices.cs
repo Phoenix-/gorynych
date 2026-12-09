@@ -57,7 +57,7 @@ internal sealed partial class MailboxStore
                     messages.Add((JsonNode)new JsonObject { ["id"] = noticeId, ["sequence"] = ++sequence, ["sender"] = "service", ["recipient"] = (string)item["parent"]!,
                         ["text"] = $"[Assignment outcome · child session {child} · assignment {id} · generation {generation}] {outcome}: {notice["summary"]}",
                         ["delivered"] = false, ["delivery"] = "queue", ["assignmentOutcomeNotice"] = new JsonObject { ["assignmentId"] = id,
-                            ["generation"] = generation, ["child"] = child, ["outcome"] = outcome } });
+                            ["source"] = "delegation", ["generation"] = generation, ["child"] = child, ["outcome"] = outcome } });
                 }
             }
             notice["state"] = "sent"; notice["disposition"] = disposition;

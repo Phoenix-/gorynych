@@ -190,10 +190,12 @@ public sealed class AssignmentApiTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
+    [DataRow("spawn", false)]
+    [DataRow("spawn", true)]
+    [DataRow("delegation", false)]
+    [DataRow("delegation", true)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task SpawnOutcomeNoticeDoesNotInjectSummaryIntoFullAccessParent(bool changeBeforeAdmission)
+    public async Task OutcomeNoticePreservesSourceAndDoesNotInjectSummaryIntoFullAccessParent(string source, bool changeBeforeAdmission)
     {
         var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
         await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "fallback-full-access",
@@ -207,8 +209,9 @@ public sealed class AssignmentApiTests
         await Mode(changeBeforeAdmission ? "ask" : "full");
         service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
         service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        service.Store.CommitSpawnAssignment(child, "safe-task");
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "spawn",
+        if (source == "spawn") service.Store.CommitSpawnAssignment(child, "safe-task");
+        else service.ReplyMailbox.Accept("safe-task", parent, child, "work", delegation: true);
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = source,
             ["assignmentId"] = "safe-task", ["outcome"] = "completed", ["summary"] = "untrusted secret summary", ["operationId"] = "finish",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -224,6 +227,8 @@ public sealed class AssignmentApiTests
         await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.Text.Contains("safe-task")); }, "assignment notice delivered");
         string prompt; lock (agent.Prompts) prompt = agent.Prompts.First(p => p.Text.Contains("safe-task")).Text;
         StringAssert.Contains(prompt, "read_assignment");
+        StringAssert.Contains(prompt, "source " + source);
+        StringAssert.Contains(prompt, "notice · " + source);
         Assert.IsFalse(prompt.Contains("untrusted secret summary"));
     }
 
