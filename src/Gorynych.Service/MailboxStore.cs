@@ -78,7 +78,7 @@ internal sealed partial class MailboxStore
     // cannot be reused with different contents, including a different sender or recipient.
     internal JsonObject Accept(string requestId, string sender, string recipient, string text, string? replyTo = null,
         bool approvedFullAccess = false, bool delegation = false, bool expectReply = false, ReplyReminderSchedule? schedule = null,
-        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false, string delivery = "queue", bool forcedQueue = false, string? stopLine = null)
+        bool coordinatorLifecycle = false, JsonObject? spawnAssignment = null, bool parentMessage = false, string delivery = "queue", bool forcedQueue = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sender);
@@ -126,7 +126,6 @@ internal sealed partial class MailboxStore
                 }
             }
             if (parentMessage) item["parentMessage"] = true;
-            if (stopLine is not null) item["parentStopLine"] = stopLine;
             if (forcedQueue) item["forcedQueue"] = true;
             if (expectReply) item["expectReply"] = true;
             replacement.Add((JsonNode)item);

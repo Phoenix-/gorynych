@@ -94,7 +94,11 @@ public sealed partial class Conductor
             try { store.Update(recipient, record!.Agent, r =>
             {
                 if (r.Hold is { Owner: "parent" } current && current.Since == hold.Since && current.Sequence == hold.Sequence)
+                {
+                    r.PendingStopLine = $"[Your previous turn was stopped by your parent session {parent}" +
+                        (string.IsNullOrEmpty(current.Reason) ? "]" : $": {current.Reason}]");
                     r.Hold = null;
+                }
             }, durable: true); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             { ServiceLog.Warn($"{recipient}: lifted parent hold could not be saved: {e.Message}"); }
@@ -350,12 +354,12 @@ public sealed partial class Conductor
         try
         {
             var schedule = expectReply ? ReminderScheduleFor(sender, target) : null;
-            string? stopLine = null;
+            var lift = false;
             JsonObject Accept(JsonObject? assignment) => mailbox.Accept(requestId, sender, target, text, reply ? targetOrMessage : null,
                 approved, delegation, expectReply, schedule, coordinatorLifecycle: delegation && !spawnContinuation,
-                spawnAssignment: assignment, parentMessage: parentMessage,
+                spawnAssignment: assignment, parentMessage: parentMessage || lift,
                 delivery: assignment?["previousGeneration"] is not null ? "queue" : delivery,
-                forcedQueue: forcedQueue || assignment?["previousGeneration"] is not null, stopLine: stopLine);
+                forcedQueue: forcedQueue || assignment?["previousGeneration"] is not null);
             while (true)
             {
                 var needForward = false;
@@ -364,14 +368,13 @@ public sealed partial class Conductor
                     if (liftingSend && store.Get(target)?.Hold is { Owner: "parent" } hold && hold.Parent == sender)
                     {
                         if (forward is null) needForward = true;
-                        else stopLine = $"[Your previous turn was stopped by your parent session {sender}" +
-                            (string.IsNullOrEmpty(hold.Reason) ? "]" : $": {hold.Reason}]");
+                        else lift = true;
                     }
                     if (!needForward)
                     {
                         if (spawnContinuation) store.AcceptSpawnContinuation(target, sender, assignment => Accept(assignment));
                         else Accept(null);
-                        if (stopLine is not null) RecoverParentHold(target);
+                        if (lift) RecoverParentHold(target);
                         heldAtAcceptance = store.Get(target)?.Hold?.Owner;
                     }
                 }
@@ -489,7 +492,6 @@ public sealed partial class Conductor
             {
                 if (Draining || store.Get(recipient)?.Hold is not null || Feed(recipient).TurnGate.CurrentCount != 0) return;
                 var pending = mailbox.SteerCandidates(recipient);
-                if (pending.Any(e => e["parentStopLine"] is not null && (bool?)e["started"] != true)) return;
                 (long Through, string PromptId, long TurnKey)? release;
                 lock (mailboxGate) release = releasedMailboxThrough.Remove(recipient, out var through) ? through : null;
                 var releasedThrough = release?.Through;
@@ -768,6 +770,7 @@ public sealed partial class Conductor
         ReportAdmission? report = null;
         IReadOnlyList<JsonObject> batch = [item];
         var unreadBatch = (string?)item["unreadBatch"];
+        string? stopLine = null;
         var archiveHeld = false;
         var noticeModeHeld = false;
         var headConsent = false;
@@ -932,16 +935,20 @@ public sealed partial class Conductor
                     else await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = new JsonObject
                     { [GorynychProtocol.MetaAgentTurn] = "started", [GorynychProtocol.MetaPromptId] = promptId } })!.AsObject(), null, () => { });
                 }
+                stopLine = store.Get(recipient)?.PendingStopLine;
                 var forwarded = WithReport(WithMessageId(AcpJson.ToNode(new PromptRequest
-                { SessionId = recipient, Prompt = item["parentStopLine"] is JsonValue line ? [new TextContent { Text = line.GetValue<string>() }, block] : [block], Meta = meta }), messageId), report);
+                { SessionId = recipient, Prompt = stopLine is not null ? [new TextContent { Text = stopLine }, block] : [block], Meta = meta }), messageId), report);
                 feed.BeginReminderActivityEpoch();
                 startAttempted = true;
                 response = await rpc.StartRequestObservedAsync(AcpMethods.Agent.SessionPrompt, forwarded,
                     assignmentRouteEpoch is null ? null : () => Interlocked.Exchange(ref responseActivityFence, feed.AssignmentActivityFence), CancellationToken.None);
                 handed = true;
                 feed.Handed(key ?? throw new InvalidOperationException("Mailbox prompt was not started"));
-                if (item["parentStopLine"] is not null && key is { } releaseKey)
+                if (stopLine is not null && key is { } releaseKey)
                 {
+                    try { store.Update(recipient, use.Record.Agent, r => { if (r.PendingStopLine == stopLine) r.PendingStopLine = null; }, durable: true); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    { ServiceLog.Warn($"{recipient}: consumed parent stop line could not be saved: {e.Message}"); }
                     feed.ForwardedMailboxTurn = releaseKey;
                     QueueMailboxSteer(recipient, mailbox.LastSequence, promptId, releaseKey);
                 }
@@ -1033,7 +1040,7 @@ public sealed partial class Conductor
             if (forwardHeld) feed.ForwardGate.Release();
             ForgetAdmission(report);
             if (key is not null) feed.EndPrompt(key.Value);
-            if (item["parentStopLine"] is not null && key is { } completedKey)
+            if (stopLine is not null && key is { } completedKey)
             {
                 await feed.ForwardGate.WaitAsync(CancellationToken.None);
                 try { if (feed.ForwardedMailboxTurn == completedKey) feed.ForwardedMailboxTurn = null; }
@@ -1042,7 +1049,7 @@ public sealed partial class Conductor
             feed.Activity.End();
             feed.TurnEnded();
             feed.TurnGate.Release();
-            if (item["parentStopLine"] is not null && handed)
+            if (stopLine is not null && handed)
             { QueueReportDeliveries(recipient); QueueRecoveredHeldSpawn(recipient); }
         }
     }

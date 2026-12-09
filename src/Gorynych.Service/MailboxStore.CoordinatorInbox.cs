@@ -24,7 +24,7 @@ internal sealed partial class MailboxStore
         lock (gate)
             return entries.OfType<JsonObject>().Concat(includeNotices ? CoordinatorNotices() : [])
                 .Where(item => (string?)item["recipient"] == recipient && IsPending(item))
-                .OrderBy(item => item["parentStopLine"] is null ? 1 : 0).ThenBy(item => (long)item["sequence"]!).Take(limit)
+                .OrderBy(item => (long)item["sequence"]!).Take(limit)
                 .Select(item => item.DeepClone().AsObject()).ToArray();
     }
 
@@ -32,7 +32,9 @@ internal sealed partial class MailboxStore
     {
         lock (gate) return entries.OfType<JsonObject>().FirstOrDefault(item =>
             (string?)item["recipient"] == recipient && (string?)item["sender"] == parent &&
-            (long?)item["sequence"] > after && IsPending(item) && item["parentStopLine"] is not null)?.DeepClone().AsObject();
+            (long?)item["sequence"] > after && IsPending(item) &&
+            ((bool?)item["parentMessage"] == true || (bool?)item["spawnAssignment"] == true) &&
+            item["replyTo"] is null && (bool?)item["expectReply"] != true)?.DeepClone().AsObject();
     }
 
     static void SetCoordinatorNotice(string assignmentId, JsonObject assignment, long sequence, string kind)

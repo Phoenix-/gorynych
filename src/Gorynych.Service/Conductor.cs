@@ -3496,13 +3496,14 @@ public sealed partial class Conductor : IAsyncDisposable
             use.Feed.ForwardedClientTurn = key;
             use.Feed.Handed(key);
             var previousHold = store.Get(prompt.SessionId)?.Hold;
-            if (previousHold is null) return;
+            if (previousHold is null && store.Get(prompt.SessionId)?.PendingStopLine is null) return;
             try
             {
                 lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
                 {
                     if (r.Hold is not null)
                     { r.Hold = null; liftedHold = true; }
+                    r.PendingStopLine = null;
                 }, durable: true);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -3512,7 +3513,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 QueueHoldNotices(prompt.SessionId);
                 _ = Task.Run(() =>
                 {
-                    try { ForgetSettledHoldNoticeLedger(prompt.SessionId, previousHold); }
+                    try { if (previousHold is not null) ForgetSettledHoldNoticeLedger(prompt.SessionId, previousHold); }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                     { ServiceLog.Warn($"hold notice ledger cleanup for {prompt.SessionId}: {e.Message}"); }
                 });

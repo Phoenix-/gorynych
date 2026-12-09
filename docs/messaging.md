@@ -149,9 +149,7 @@ outside senders; an inserted prompt stays in the cancelled turn. A machine-peer 
 failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
 Parent `stop_session` and its durable hold, parent-held receipts and lifting are built.
-The parent's lifting message carries the stop line in its durable mailbox entry. Stage 3 remains future work.
-The intended priority of that message has an unresolved race with already selected mailbox work,
-held spawns and opinions; another turn can start first.
+The session retains the stop line until the next mailbox turn or a client prompt. Stage 3 remains future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -214,9 +212,10 @@ archiving.
   In both cases they keep their envelopes, so the
   model sees which text is the person's and which came from whom.
 - **Lifting a parent hold.** The parent's next `send_message` to that child, or a client
-  prompt. The parent's message starts the turn, carrying the other held messages as one batch
-  after it where steering is supported; otherwise they follow via the ordinary queue. A client
-  prompt adds no stop line. A parent message that lifts the hold returns `accepted`.
+  prompt. Held mail, including the parent's message, is delivered in mailbox order. The next
+  mailbox turn starts with the service line; eligible held messages can join it by steering,
+  otherwise they follow via the ordinary queue. A client prompt clears any pending stop line.
+  A parent message that lifts the hold returns `accepted`.
 - **What the stopped session sees.** The batch that ends a parent hold starts with one service
   line: the previous turn was stopped by the parent, with its `reason` if given. A user hold
   needs no line: the person is the one who typed.
