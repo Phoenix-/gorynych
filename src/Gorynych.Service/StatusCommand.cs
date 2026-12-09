@@ -363,12 +363,26 @@ internal static class StatusCommand
     static JsonObject SettingsOnDisk(string dataDirectory, bool validate)
     {
         var path = Path.Combine(dataDirectory, "settings.json");
-        var found = File.Exists(path);
-        var settings = new JsonObject { ["path"] = path, ["found"] = found, ["options"] = null };
-        if (validate && found)
+        var settings = new JsonObject { ["path"] = path, ["options"] = null };
+        if (!validate)
         {
-            try { ServiceSettings.Load(dataDirectory, CommandLine.Parse([.. ServiceOptions.Read(dataDirectory)])); }
-            catch (Exception e) when (e is InvalidDataException or UsageException) { settings["error"] = e.Message; }
+            settings["found"] = File.Exists(path);
+            return settings;
+        }
+
+        CommandLine command;
+        try { command = CommandLine.Parse([.. ServiceOptions.Read(dataDirectory)]); }
+        catch (UsageException) { command = CommandLine.Parse([]); }
+
+        try
+        {
+            ServiceSettings.Load(dataDirectory, command, out var snapshot);
+            settings["found"] = (bool?)snapshot["found"] == true;
+        }
+        catch (InvalidDataException e)
+        {
+            settings["found"] = true;
+            settings["error"] = e.Message;
         }
         return settings;
     }

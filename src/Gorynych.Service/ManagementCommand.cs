@@ -329,8 +329,8 @@ internal static class ManagementCommand
 
     /// <summary>Starts according to the common launch policy and waits for the pipe.</summary>
     internal static async Task<StartResult> StartServiceAsync(string pipe, string dataDirectory, string? executable = null, TimeSpan? wait = null,
-        IReadOnlyList<string>? extraArguments = null, Func<string, string, IReadOnlyList<string>, ServiceLaunch.Way>? launch = null,
-        Func<Task<bool>>? ready = null)
+        IReadOnlyList<string>? extraArguments = null, bool validateSettings = true, ServiceLaunch.Way? decision = null,
+        Func<string, string?>? runTask = null, Func<string, IReadOnlyList<string>, bool>? startProcess = null, Func<Task<bool>>? ready = null)
     {
         var exe = executable ?? Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe)) return StartResult.Failed;
@@ -339,10 +339,11 @@ internal static class ManagementCommand
         ServiceLaunch.Way way;
         try
         {
-            way = launch is not null ? launch(pipe, exe, args) : ServiceLaunch.Start(pipe, exe, args, true,
+            way = ServiceLaunch.Start(pipe, exe, args, true,
                 message => Console.Error.WriteLine($"gorynych start: {message}"),
                 message => Console.Error.WriteLine($"gorynych start: {message}"),
-                () => { if (DataFolder.Refusal(dataDirectory) is { } refusal) throw new InvalidOperationException(refusal); });
+                () => { if (DataFolder.Refusal(dataDirectory) is { } refusal) throw new InvalidOperationException(refusal); },
+                decision, runTask, startProcess, validateSettings);
         }
         catch (ServiceLaunch.RefusedException e)
         {

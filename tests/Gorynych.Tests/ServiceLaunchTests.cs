@@ -24,10 +24,9 @@ public sealed class ServiceLaunchTests
             var taskRuns = 0;
             var processRuns = 0;
             var waits = 0;
-            var result = await ManagementCommand.StartServiceAsync("test", TestDirs.New(), "service", launch: (pipe, exe, args) =>
-                ServiceLaunch.Start(pipe, exe, args, true, _ => { }, _ => { }, decision: way,
-                    runTask: _ => { taskRuns++; return null; },
-                    startProcess: (_, _) => { processRuns++; return true; }),
+            var result = await ManagementCommand.StartServiceAsync("test", TestDirs.New(), "service", decision: way,
+                runTask: _ => { taskRuns++; return null; },
+                startProcess: (_, _) => { processRuns++; return true; },
                 ready: () => { waits++; return Task.FromResult(true); });
             Assert.AreEqual(way == ServiceLaunch.Way.Refuse ? ManagementCommand.StartResult.Refused : ManagementCommand.StartResult.Ready, result);
             Assert.AreEqual(way == ServiceLaunch.Way.RunTask ? 1 : 0, taskRuns);
@@ -37,16 +36,29 @@ public sealed class ServiceLaunchTests
     }
 
     [TestMethod]
-    public async Task InvalidDetachedSettingsPreventLaunchAndReadinessWait()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task InvalidDetachedSettingsBlockActivationButAllowRollback(bool validateSettings)
     {
         var data = TestDirs.New();
+        DataFolder.Claim(data);
         File.WriteAllText(Path.Combine(data, "settings.json"), """{"defaultAgent":"codex"}""");
-        var result = await ManagementCommand.StartServiceAsync("test", data, "service", extraArguments: ["--agents", "kimi"],
-            launch: (pipe, exe, args) => ServiceLaunch.Start(pipe, exe, args, true, _ => { }, _ => { },
-                decision: ServiceLaunch.Way.StartProcess,
-                startProcess: (_, _) => throw new AssertFailedException("invalid settings must prevent process launch")),
-            ready: () => throw new AssertFailedException("invalid settings must not wait for readiness"));
-        Assert.AreEqual(ManagementCommand.StartResult.InvalidOptions, result);
+        var executable = validateSettings ? "new-service" : "restored-service";
+        var launches = 0;
+        var waits = 0;
+        var result = await ManagementCommand.StartServiceAsync("test", data, executable, extraArguments: ["--agents", "kimi"],
+            validateSettings: validateSettings, decision: ServiceLaunch.Way.StartProcess,
+            startProcess: (exe, args) =>
+            {
+                launches++;
+                Assert.AreEqual(executable, exe);
+                CollectionAssert.AreEqual(new[] { "--pipe", "test", "--data", data, "--agents", "kimi" }, args.ToArray());
+                return true;
+            },
+            ready: () => { waits++; return Task.FromResult(true); });
+        Assert.AreEqual(validateSettings ? ManagementCommand.StartResult.InvalidOptions : ManagementCommand.StartResult.Ready, result);
+        Assert.AreEqual(validateSettings ? 0 : 1, launches);
+        Assert.AreEqual(validateSettings ? 0 : 1, waits);
     }
 
     [TestMethod]

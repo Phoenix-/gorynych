@@ -77,6 +77,37 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void OfflineStatusTellsAMissingFileFromADirectory()
+    {
+        var dir = TestDirs.New();
+        var path = Path.Combine(dir, "settings.json");
+        var missing = StatusCommand.Report("unused", dir, null, [])["json"]!["settings"]!;
+        Assert.AreEqual(false, (bool?)missing["found"]);
+        Assert.IsNull(missing["error"]);
+
+        Directory.CreateDirectory(path);
+        AssertOfflineStatusMatchesServeError(dir);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Windows, IgnoreMessage = "Tests Windows file sharing enforcement")]
+    public void OfflineStatusReportsAnUnreadableSettingsFile()
+    {
+        var dir = FileIn("{}");
+        using var locked = File.Open(Path.Combine(dir, "settings.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        AssertOfflineStatusMatchesServeError(dir);
+    }
+
+    static void AssertOfflineStatusMatchesServeError(string dir)
+    {
+        var error = Assert.ThrowsExactly<InvalidDataException>(() => ServiceSettings.Load(dir, CommandLine.Parse([])));
+        var settings = StatusCommand.Report("unused", dir, null, [])["json"]!["settings"]!;
+        Assert.AreEqual(true, (bool?)settings["found"]);
+        Assert.AreEqual(error.Message, (string?)settings["error"]);
+        Assert.IsNull(settings["options"]);
+    }
+
+    [TestMethod]
     public async Task StatusReportsStartupSnapshotInTextAndJson()
     {
         var dir = FileIn("""{"claudeModel":"file","noPeers":false,"unloadAfter":3}""");

@@ -108,7 +108,8 @@ Each explicit command-line option wins over the corresponding file value, which 
 default. A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
 values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
 the key. Before a detached launch, the starter checks the file against the service arguments and
-reports errors without waiting for the pipe. A service that starts directly or via the logon task
+reports errors without waiting for the pipe. After an update rollback, the restored build checks its
+own configuration. A service that starts directly or via the logon task
 also records startup settings errors in its service log. The file is read on each service start,
 including restart/update, and changes take effect at the next start.
 `start --all` remembers only the original flags, so file values are read afresh.

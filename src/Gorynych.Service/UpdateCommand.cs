@@ -351,9 +351,9 @@ internal static class UpdateCommand
                         if (current is null)
                         {
                             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
+                            // The restored build may not understand settings.json. Let it validate its own inputs.
                             var start = await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
-                                ServiceOptions.Read(dataDirectory));
-                            if (start == ManagementCommand.StartResult.InvalidOptions) return CommandLine.UsageExitCode;
+                                ServiceOptions.Read(dataDirectory), validateSettings: false);
                             if (start != ManagementCommand.StartResult.Ready)
                                 throw new PackageException("the previous service did not open its pipe after rollback");
                         }
