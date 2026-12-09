@@ -63,7 +63,10 @@ public sealed class StopSessionTests
         var after = service.Store.FindSpawnAssignment(assignmentId, parent)!;
         Assert.AreEqual((string?)before["status"], (string?)after["status"]);
         Assert.AreEqual((string?)before["generation"], (string?)after["generation"]);
-        await service.AcceptMailboxAsync(parent, child, "queued after stop", "parent-held-mail", false, CancellationToken.None);
+        var heldReceipt = await service.AcceptMailboxAsync(stranger, child, "queued after stop", "parent-held-mail", false, CancellationToken.None);
+        Assert.AreEqual("held", (string?)heldReceipt?["status"]);
+        Assert.AreEqual("parent", (string?)heldReceipt?["heldBy"]);
+        Assert.AreEqual(child, (string?)heldReceipt?["session_id"]);
         await Task.Delay(250);
         lock (childAgent.Prompts) Assert.IsFalse(childAgent.Prompts.Any(p => p.Text.Contains("queued after stop")));
         Assert.AreNotEqual(true, (bool?)service.ReplyMailbox.Find("parent-held-mail")?["delivered"]);
@@ -93,7 +96,7 @@ public sealed class StopSessionTests
             var result = await Stop(client, agent.Tokens[parent], child);
             Assert.AreEqual("held", (string?)result?["status"]); Assert.AreEqual(false, (bool?)result?["turnRunning"]);
             Assert.AreEqual(false, (bool?)result?["cancelRequested"]);
-            await service.AcceptMailboxAsync(parent, child, "held after restart", "restart-parent-hold", false, CancellationToken.None);
+            await service.AcceptMailboxAsync("outside:test", child, "held after restart", "restart-parent-hold", false, CancellationToken.None);
             await client.DisposeAsync(); await service.DisposeAsync();
             service = Create(directory, agent.Adapter); client = await TestClient.ConnectAsync(service);
             Assert.AreEqual("parent", service.Store.Get(child)?.Hold?.Owner); Assert.AreEqual(parent, service.Store.Get(child)?.Hold?.Parent);
@@ -109,5 +112,94 @@ public sealed class StopSessionTests
     {
         Assert.AreEqual("cancelled", ReportTerminalOutcome.Normalize("cancelled:parent"));
         Assert.AreEqual("parent", ReportTerminalOutcome.CancelReason("cancelled:parent"));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ClientPromptLiftsParentHoldWithoutServiceLine()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = Create(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => r.ParentSessionId = parent, durable: true);
+        await Stop(client, agent.Tokens[parent], child, "wrong direction");
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = child, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
+        Assert.IsNull(service.Store.Get(child)?.Hold);
+        var journal = service.Feed(child).Journal.ReadAll().OfType<JsonObject>().ToArray();
+        Assert.IsFalse(journal.Any(row => row.ToJsonString().Contains("Your previous turn was stopped by your parent session", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentMessageLiftsHoldAndStartsWithServiceLine()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = Create(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var peer = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => r.ParentSessionId = parent, durable: true);
+        await Stop(client, agent.Tokens[parent], child, "wrong direction");
+        var held = await service.AcceptMailboxAsync(peer, child, "peer text", "peer-held", false, CancellationToken.None);
+        Assert.AreEqual("held", (string?)held?["status"]); Assert.AreEqual("parent", (string?)held?["heldBy"]);
+        var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject {
+            ["sessionId"] = child, ["text"] = "parent text",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "parent-release" } });
+        Assert.AreEqual("accepted", (string?)result?["status"]);
+        await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.SessionId == child && p.Text.Contains("parent text")); }, "parent message delivered").WaitAsync(Wait);
+        lock (agent.Prompts)
+        {
+            var first = agent.Prompts.First(p => p.SessionId == child).Text;
+            StringAssert.StartsWith(first, $"[Your previous turn was stopped by your parent session {parent}: wrong direction]");
+            StringAssert.Contains(first, "parent text");
+        }
+        Assert.IsNull(service.Store.Get(child)?.Hold);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task RestartRecoversAcceptedParentMessageBeforeHoldWasCleared()
+    {
+        var directory = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        var service = Create(directory, agent.Adapter); var client = await TestClient.ConnectAsync(service);
+        try
+        {
+            var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+            service.Store.Update(parent, "kimi", r => r.Draft = false, durable: true);
+            service.Store.Update(child, "kimi", r => { r.Draft = false; r.ParentSessionId = parent; }, durable: true);
+            await Stop(client, agent.Tokens[parent], child, "recover");
+            var line = $"[Your previous turn was stopped by your parent session {parent}: recover]";
+            service.ReplyMailbox.Accept("recovery-release", parent, child, "resume after crash", parentMessage: true, delivery: "steer", stopLine: line);
+            await client.DisposeAsync(); await service.DisposeAsync();
+            service = Create(directory, agent.Adapter); client = await TestClient.ConnectAsync(service);
+            await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.SessionId == child && p.Text.Contains("resume after crash")); }, "recovered parent release").WaitAsync(Wait);
+            Assert.IsNull(service.Store.Get(child)?.Hold);
+            lock (agent.Prompts) StringAssert.StartsWith(agent.Prompts.First(p => p.SessionId == child).Text, line);
+        }
+        finally { await client.DisposeAsync(); await service.DisposeAsync(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task StopLineSurvivesRestartAfterLiftBeforeDelivery()
+    {
+        var directory = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        var service = Create(directory, agent.Adapter); var client = await TestClient.ConnectAsync(service);
+        try
+        {
+            var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+            service.Store.Update(parent, "kimi", r => r.Draft = false, durable: true);
+            service.Store.Update(child, "kimi", r => { r.Draft = false; r.ParentSessionId = parent; }, durable: true);
+            await Stop(client, agent.Tokens[parent], child);
+            var line = $"[Your previous turn was stopped by your parent session {parent}]";
+            service.ReplyMailbox.Accept("restart-release", parent, child, "after restart", parentMessage: true, delivery: "steer", stopLine: line);
+            service.Store.Update(child, "kimi", r => r.Hold = null, durable: true);
+            await client.DisposeAsync(); await service.DisposeAsync();
+            service = Create(directory, agent.Adapter); client = await TestClient.ConnectAsync(service);
+            await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.SessionId == child && p.Text.Contains("after restart")); }, "restart delivery").WaitAsync(Wait);
+            lock (agent.Prompts) StringAssert.StartsWith(agent.Prompts.First(p => p.SessionId == child).Text, line);
+        }
+        finally { await client.DisposeAsync(); await service.DisposeAsync(); }
     }
 }

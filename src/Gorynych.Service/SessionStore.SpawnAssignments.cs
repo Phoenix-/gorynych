@@ -248,7 +248,7 @@ public sealed partial class SessionStore
         lock (gate)
         {
             var changeset = records.Values.Where(r => ((string?)r.SpawnAssignment?["delivery"] is "queued" or "started") &&
-                !((r.Hold?.Owner == "user" || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)).ToArray();
+                !((r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)).ToArray();
             if (changeset.Length == 0) return;
             var copies = changeset.ToDictionary(r => r.SessionId, Clone, StringComparer.Ordinal);
             foreach (var c in copies.Values)

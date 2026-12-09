@@ -134,7 +134,7 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 
 ## Stop and hold
 
-**Status:** specified 2026-12-08; stage 1 and stage 2a are built. The durable user hold gates
+**Status:** specified 2026-12-08; stages 1 and 2 are built. The durable hold gates
 mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
 mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
 Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
@@ -148,8 +148,8 @@ not-yet-inserted mailbox prompt fails its entries definitively and notifies loca
 outside senders; an inserted prompt stays in the cancelled turn. A machine-peer sender gets no
 failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
-Parent `stop_session` and its durable hold are built; lifting the parent hold and the related
-service line and parent-held receipts are future work. Stage 3 remains future work.
+Parent `stop_session` and its durable hold, parent-held receipts and lifting are built.
+The parent's lifting message carries the stop line in its durable mailbox entry. Stage 3 remains future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -190,7 +190,7 @@ reply, no service notice, reminder, coordinator batch or child report. Messages 
 accepted and wait in the mailbox in order. A held session's running work is already
 cancelled, so steering has nothing to join.
 
-What is not held: the person's own prompts (they lift a user hold, below), answers to
+What is not held: the person's own prompts (they lift a hold, below), answers to
 approvals and questions, and work that is not a turn, such as listing, reading reports or
 archiving.
 
@@ -213,7 +213,8 @@ archiving.
   model sees which text is the person's and which came from whom.
 - **Lifting a parent hold.** The parent's next `send_message` to that child, or a client
   prompt. The parent's message starts the turn, carrying the other held messages as one batch
-  after it.
+  after it where steering is supported; otherwise they follow via the ordinary queue. A client
+  prompt adds no stop line. A parent message that lifts the hold returns `accepted`.
 - **What the stopped session sees.** The batch that ends a parent hold starts with one service
   line: the previous turn was stopped by the parent, with its `reason` if given. A user hold
   needs no line: the person is the one who typed.

@@ -20,6 +20,8 @@ public sealed partial class Conductor
         };
         if ((string?)state["child"] is { } heldChild && store.Get(heldChild)?.Hold?.Owner == "user")
             result["childStatus"] = "held (stopped by the user)";
+        else if ((string?)state["child"] is { } parentHeldChild && store.Get(parentHeldChild)?.Hold?.Owner == "parent")
+            result["childStatus"] = "held (stopped by its parent)";
         if (includeDiagnostic)
         {
             result["diagnostic"] = AssignmentDiagnostic(state, continuation);

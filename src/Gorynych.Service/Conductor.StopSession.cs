@@ -56,18 +56,27 @@ public sealed partial class Conductor
                 {
                     if (current.Hold?.Owner == "parent") status = "already_held";
                     var sequence = mailbox.LastSequence;
+                    var targets = current.Hold is null ? mailbox.HoldNoticeTargets(target, sequence) : new JsonArray();
                     store.Update(target, current.Agent, r =>
                     {
                         if (r.Hold?.Owner == "parent") return;
                         r.Hold = new SessionHold { Owner = "parent", Parent = parent, Reason = reason,
-                            Since = DateTimeOffset.UtcNow, Sequence = sequence };
+                            Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
+                        if (targets.Count > 0)
+                        {
+                            r.HoldNoticeBacklog ??= [];
+                            r.HoldNoticeBacklog.Add((JsonNode)new JsonObject { ["id"] = Guid.NewGuid().ToString("N"),
+                                ["owner"] = "parent", ["since"] = r.Hold.Since.ToString("O"),
+                                ["sequence"] = sequence, ["targets"] = targets.DeepClone() });
+                        }
                         if ((string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)
                             r.SpawnAssignment!["heldBeforeClaim"] = true;
                     }, durable: true);
+                    QueueHoldNotices(target);
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { persisted = false; ServiceLog.Warn($"{target}: parent hold could not be saved: {e.Message}"); }
+            { persisted = false; ServiceLog.Warn($"{target}: parent hold could not be saved: {e.Message}"); QueueHoldNotices(target); }
         }
         finally { feed.ForwardGate.Release(); }
         await CompletionAfterCancelAsync(target);

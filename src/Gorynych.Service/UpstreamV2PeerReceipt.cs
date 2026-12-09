@@ -70,7 +70,7 @@ internal sealed class UpstreamV2PeerReceipt(string sourceMessageId)
             UpdateMetadata.Text(receipt["messageId"]) is not { } message ||
             !IsMessageId(message) ||
             !(UpdateMetadata.Text(receipt["status"]) == "accepted" && (receipt.Count == 2 || receipt.Count == 3 && UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue") ||
-              UpdateMetadata.Text(receipt["status"]) == "held" && UpdateMetadata.Text(receipt["heldBy"]) == "user" &&
+              UpdateMetadata.Text(receipt["status"]) == "held" && UpdateMetadata.Text(receipt["heldBy"]) is "user" or "parent" &&
               receipt.All(p => p.Key is "messageId" or "status" or "heldBy" or "delivery" or "session_id") &&
               (receipt["delivery"] is null || UpdateMetadata.Text(receipt["delivery"]) is "steer" or "queue") &&
               (receipt["session_id"] is null || UpdateMetadata.Text(receipt["session_id"]) is { Length: > 0 and <= 512 })))

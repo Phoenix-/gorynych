@@ -82,6 +82,22 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
+    public void ParentHoldNoticeIsDeduplicatedAndNamesParent()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("one", "sender", "target", "one");
+        mailbox.Accept("two", "sender", "target", "two");
+        var hold = new SessionHold { Owner = "parent", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
+        CollectionAssert.AreEqual(new[] { "sender" }, mailbox.EnqueueHoldNotices("target", hold));
+        var reopened = new MailboxStore(path);
+        Assert.AreEqual(0, reopened.EnqueueHoldNotices("target", hold).Length);
+        var notice = reopened.Read("sender", 0, 100, pendingOnly: true).Single();
+        StringAssert.Contains((string?)notice["text"], "parent stopped");
+        StringAssert.Contains((string?)notice["text"], "parent or the user");
+    }
+
+    [TestMethod]
     public void HoldNoticePostWriteFaultDoesNotDuplicate()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json"); var mailbox = new MailboxStore(path);

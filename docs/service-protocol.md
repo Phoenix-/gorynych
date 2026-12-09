@@ -467,7 +467,8 @@ first prompt carry `gorynych/assignmentId`; the managed spawn result exposes it 
 `stop_session` uses `_gorynych/stop_session` with the peer token, `sessionId` and optional
 `reason`. Only a session's immediate spawned parent can call it. The result states whether a
 running turn was sent a cancel and whether a parent hold was saved or the user already held it.
-In stage 2a the parent hold persists and gates automatic turns; its lifting rules are not built yet.
+The parent hold persists and gates automatic turns until a client prompt or the parent's
+next `send_message` lifts it; see [Stop and hold](messaging.md#stop-and-hold).
 
 ## Machine peers
 

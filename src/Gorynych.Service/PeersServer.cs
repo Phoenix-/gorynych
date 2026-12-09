@@ -405,7 +405,7 @@ public static class PeersServer
                         var result = await RequestAsync(route!, method,
                             message, ct, retryLost: !legacyReply);
                         if (result is not JsonObject receipt || receipt["status"] is not JsonValue status ||
-                            !status.TryGetValue<string>(out var accepted) || (accepted != "accepted" && !(accepted == "held" && (string?)receipt["heldBy"] == "user") && !(legacyReply && accepted == "legacy_delivered")) ||
+                            !status.TryGetValue<string>(out var accepted) || (accepted != "accepted" && !(accepted == "held" && (string?)receipt["heldBy"] is "user" or "parent") && !(legacyReply && accepted == "legacy_delivered")) ||
                             receipt["messageId"] is not JsonValue messageId || !messageId.TryGetValue<string>(out var receivedId) ||
                             string.IsNullOrWhiteSpace(receivedId))
                             return Text($"Acceptance is unknown for request {requestId}: the service returned an invalid receipt.", error: true);
@@ -621,7 +621,8 @@ public static class PeersServer
     internal const string StatusLegend =
         "status \"open\": the session's agent has it loaded right now. status \"saved\": it is saved but not loaded; a message " +
         "wakes it, and it is unloaded again once it has been idle with no client for some minutes. " +
-        "status \"held (stopped by the user)\": messages wait until the user prompts that session.";
+        "status \"held (stopped by the user)\": messages wait until the user prompts that session. " +
+        "status \"held (stopped by its parent)\": messages wait for the parent or the user to resume it.";
 
     /// <summary>The first line of <c>list_agents</c>: the calling session, named as the service names sessions to agents.</summary>
     /// <param name="parent">The session that started the caller with <c>spawn_session</c>, named the same way.</param>
