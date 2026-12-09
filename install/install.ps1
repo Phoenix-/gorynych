@@ -39,16 +39,29 @@ try {
     $createdWorkDir = $true
     $archive = Join-Path $workDir $asset
     $sums = Join-Path $workDir 'SHA256SUMS'
-    Write-Host 'Downloading Gorynych nightly and SHA256SUMS...'
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $archive
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
-    $expected = @()
-    foreach ($line in [IO.File]::ReadAllLines($sums)) {
-        if ($line -match '^([a-fA-F0-9]{64}) [ *]gorynych-windows-x64\.zip$') { $expected += $Matches[1] }
+    $readExpected = {
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+        $found = @()
+        foreach ($line in [IO.File]::ReadAllLines($sums)) {
+            if ($line -match '^([a-fA-F0-9]{64}) [ *]gorynych-windows-x64\.zip$') { $found += $Matches[1] }
+        }
+        if ($found.Count -ne 1) { throw 'SHA256SUMS must contain exactly one entry for the Windows archive.' }
+        $found[0]
     }
-    if ($expected.Count -ne 1) { throw 'SHA256SUMS must contain exactly one entry for the Windows archive.' }
-    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-    if (-not [string]::Equals($actual, $expected[0], [StringComparison]::OrdinalIgnoreCase)) {
+    # A push to main republishes the nightly; a slow download can straddle that, so a mismatch
+    # is retried once when SHA256SUMS changed meanwhile.
+    for ($attempt = 1; ; $attempt++) {
+        Write-Host 'Downloading Gorynych nightly and SHA256SUMS...'
+        $before = & $readExpected
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $archive
+        $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ([string]::Equals($actual, $before, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $after = & $readExpected
+        if ([string]::Equals($actual, $after, [StringComparison]::OrdinalIgnoreCase)) { break }
+        if ($attempt -lt 2 -and -not [string]::Equals($before, $after, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host 'The nightly was republished during the download; downloading it again.'
+            continue
+        }
         throw 'The downloaded archive does not match SHA256SUMS; installation stopped.'
     }
 
