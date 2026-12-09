@@ -11,17 +11,17 @@ namespace Gorynych.Service;
 internal static class DoctorEnvironment
 {
     internal const int OldCopiesWarningThreshold = 20;
-    internal sealed record TaskInfo(bool Found, string? Executable, string? Arguments, string? LastRun, int? LastResult);
+    internal sealed record TaskInfo(bool Found, string? Executable, string? Arguments, string? LastRun, int? LastResult, bool? ExecutableExists = null);
     internal sealed record Snapshot(string Install, string Data, string Pipe, string? RunningBuild, string? DiskBuild,
         bool PipeReachable, string? AclError, int? OldCount, bool Windows, TaskInfo? Task,
-        int CurrentSession, IReadOnlyList<DoctorWindowsSessions.Session> Sessions, string? TaskError, string? SessionError);
+        int CurrentSession, IReadOnlyList<DoctorWindowsSessions.Session> Sessions, string? TaskError, string? SessionError, bool StatusTimedOut = false, bool StatusUnsupported = false);
 
     internal static IReadOnlyList<DoctorCommand.Check> Describe(Snapshot s)
     {
         var result = new List<DoctorCommand.Check>
         {
             new("install", "ok", s.Install, null, null),
-            new("pipe", s.PipeReachable ? "ok" : "warn", s.Pipe, null, s.PipeReachable ? null : "Service is not reachable on this pipe.", new JsonObject { ["reachable"] = s.PipeReachable }),
+            new("pipe", s.StatusTimedOut ? "fail" : s.StatusUnsupported ? "warn" : s.PipeReachable ? "ok" : "warn", s.Pipe, null, s.StatusTimedOut ? "The service accepted the connection but did not answer before the deadline." : s.StatusUnsupported ? "The running service does not support read-only doctor status; update it." : s.PipeReachable ? null : "Service is not reachable on this pipe.", new JsonObject { ["reachable"] = s.PipeReachable }),
             new("build", s.RunningBuild is not null && s.DiskBuild is not null && s.RunningBuild == s.DiskBuild ? "ok" : "warn", s.Install,
                 $"running {s.RunningBuild ?? "unknown"}; on disk {s.DiskBuild ?? "unknown"}",
                 s.RunningBuild is not null && s.DiskBuild is not null && s.RunningBuild == s.DiskBuild ? null : "The running and installed builds could not be confirmed equal.",
@@ -46,11 +46,11 @@ internal static class DoctorEnvironment
                 var code = task.LastResult is { } last ? $"0x{unchecked((uint)last):X8}" : "unknown";
                 var alreadyRunning = task.LastResult is { } resultCode && unchecked((uint)resultCode) == 0x800710E0 && s.PipeReachable;
                 var taskOk = task.LastResult is 0 or 267011 || alreadyRunning;
-                result.Add(new("logon-task", taskOk ? "ok" : "warn", task.Executable,
+                result.Add(new("logon-task", task.ExecutableExists == false ? "fail" : task.ExecutableExists is null ? "warn" : taskOk ? "ok" : "warn", task.Executable,
                     $"last run: {task.LastRun ?? "unknown"}; last result: {code}" + (alreadyRunning ? " (an instance was already running)" : ""),
-                    taskOk ? null : task.LastResult is { } lastCode && unchecked((uint)lastCode) == 0xC0000142
+                    task.ExecutableExists == false ? "The task executable does not exist; repair the logon task." : task.ExecutableExists is null ? "Could not verify the task executable." : taskOk ? null : task.LastResult is { } lastCode && unchecked((uint)lastCode) == 0xC0000142
                         ? "The task may start in a dead session. End the disconnected session or reboot." : "Inspect the task's last result.",
-                    new JsonObject { ["registered"] = true, ["executable"] = task.Executable, ["arguments"] = task.Arguments,
+                    new JsonObject { ["registered"] = true, ["executable"] = task.Executable, ["executableExists"] = task.ExecutableExists, ["arguments"] = task.Arguments,
                         ["lastRun"] = task.LastRun, ["lastResult"] = code }));
             }
             if (s.SessionError is { } sessionError) result.Add(new("windows-sessions", "warn", null, $"current {s.CurrentSession}", sessionError));
@@ -62,7 +62,8 @@ internal static class DoctorEnvironment
     internal static async Task<IReadOnlyList<DoctorCommand.Check>> CheckAsync()
     {
         var pipe = Gorynych.Acp.Hosting.GorynychProtocol.DefaultPipeName;
-        var status = await StatusCommand.TryStatusAsync(pipe);
+        var probe = await StatusCommand.ProbeAsync(pipe, readOnly: true);
+        var status = probe.Status;
         var data = (string?)status?["dataDirectory"] ?? DataFolder.DefaultPath();
         var exe = (string?)status?["processPath"] ?? Environment.ProcessPath;
         var install = exe is null ? AppContext.BaseDirectory : Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
@@ -96,11 +97,19 @@ internal static class DoctorEnvironment
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
             { taskError = "Cannot inspect the logon task: " + e.Message; }
         }
-        return Describe(new(install, data, pipe, (string?)status?["build"], disk.Build, status is not null, acl, old, OperatingSystem.IsWindows(), task, current, sessions, taskError, sessionError));
+        return Describe(new(install, data, pipe, (string?)status?["build"], disk.Build, status is not null || probe.Unsupported, acl, old, OperatingSystem.IsWindows(), task, current, sessions, taskError, sessionError, probe.TimedOut, probe.Unsupported));
     }
 
     internal static bool IsOldCopy(string path) => path.EndsWith(".old", StringComparison.OrdinalIgnoreCase) ||
         Path.GetFileName(path).StartsWith("Gorynych.Service.", StringComparison.OrdinalIgnoreCase) && path.EndsWith(".old.exe", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool? TaskExecutableExists(string? executable)
+    {
+        if (string.IsNullOrWhiteSpace(executable)) return false;
+        try { return (File.GetAttributes(Environment.ExpandEnvironmentVariables(executable).Trim('"')) & FileAttributes.Directory) == 0; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException) { return null; }
+    }
 
     static async Task<TaskInfo> ReadTaskAsync(string pipe)
     {
@@ -117,7 +126,9 @@ internal static class DoctorEnvironment
             await process.WaitForExitAsync(timeout.Token); var text = await output; var errors = await error;
             if (process.ExitCode != 0) throw new InvalidOperationException("Task query failed: " + errors.Trim());
             var value = JsonNode.Parse(text) ?? throw new InvalidOperationException("Task query returned no result");
-            return new((bool?)value["found"] == true, (string?)value["executable"], (string?)value["arguments"], (string?)value["lastRun"], unchecked((int?)(long?)value["lastResult"]));
+            var found = (bool?)value["found"] == true;
+            var taskExecutable = (string?)value["executable"];
+            return new(found, taskExecutable, (string?)value["arguments"], (string?)value["lastRun"], unchecked((int?)(long?)value["lastResult"]), found ? TaskExecutableExists(taskExecutable) : null);
         }
         catch (OperationCanceledException) { throw new InvalidOperationException("Task query timed out"); }
         finally { if (!process.HasExited) try { process.Kill(true); } catch (InvalidOperationException) { } }

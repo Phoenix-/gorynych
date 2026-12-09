@@ -47,22 +47,30 @@ internal static class StatusCommand
         return status is null ? 1 : 0;
     }
 
-    internal static async Task<JsonObject?> TryStatusAsync(string pipe)
+    internal sealed record StatusProbe(JsonObject? Status, bool TimedOut, bool Unsupported = false);
+    internal static async Task<JsonObject?> TryStatusAsync(string pipe) => (await ProbeAsync(pipe, readOnly: false)).Status;
+
+    internal static async Task<StatusProbe> ProbeAsync(string pipe, bool readOnly, TimeSpan? deadline = null)
     {
+        using var timeout = new CancellationTokenSource(deadline ?? TimeSpan.FromSeconds(3));
+        var connected = false;
         NamedPipeClientStream? stream;
-        try { stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(1)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
-        if (stream is null) return null;
+        try { stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(1), timeout.Token); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException) { return new(null, false); }
+        if (stream is null) return new(null, false);
+        connected = true;
         await using var rpc = new JsonRpcConnection(stream, stream, "gorynych-status");
         rpc.Start();
         try
         {
-            await ManagementCommand.InitializeAsync(rpc, "gorynych-status");
-            return await rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject()) as JsonObject;
+            await ManagementCommand.InitializeAsync(rpc, "gorynych-status", timeout.Token).WaitAsync(timeout.Token);
+            return new(await rpc.SendRequestAsync(readOnly ? GorynychProtocol.MethodDoctorStatus : GorynychProtocol.MethodStatus, new JsonObject(), timeout.Token).WaitAsync(timeout.Token) as JsonObject, false);
         }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested) { return new(null, connected); }
+        catch (JsonRpcException e) when (readOnly && e.Code == JsonRpcException.MethodNotFound) { return new(null, false, true); }
         catch (Exception e) when (e is IOException or JsonRpcException)
         {
-            return null;
+            return new(null, false);
         }
     }
 

@@ -44,6 +44,8 @@ public sealed class AgentInstance(Stream input, Stream output, Task exited, Func
 /// <summary>Gorynych's own ACP extensions: <c>_meta</c> keys and <c>_</c>-prefixed methods.</summary>
 public static class GorynychProtocol
 {
+    /// <summary>Read-only status for doctor; never schedules report recovery.</summary>
+    public const string MethodDoctorStatus = "_gorynych/doctor_status";
     /// <summary>Which adapter owns a session; in <c>session/new</c> params it selects one.</summary>
     public const string MetaAgent = "gorynych/agent";
 

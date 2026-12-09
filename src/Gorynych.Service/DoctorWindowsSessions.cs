@@ -30,19 +30,32 @@ internal static class DoctorWindowsSessions
         if (!Enumerate(IntPtr.Zero, 0, 1, out var pointer, out var count)) throw new Win32Exception(Marshal.GetLastWin32Error());
         try
         {
-            var result = new List<Session>(); var size = Marshal.SizeOf<WtsSession>();
-            var user = Environment.UserName; var domain = Environment.UserDomainName;
+            var rows = new List<(int Id, int State)>(); var size = Marshal.SizeOf<WtsSession>();
             for (var i = 0; i < count; i++)
             {
                 var row = Marshal.PtrToStructure<WtsSession>(IntPtr.Add(pointer, i * size));
-                if (!string.Equals(Read(row.Id, 5), user, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(Read(row.Id, 7), domain, StringComparison.OrdinalIgnoreCase)) continue;
-                string state = row.State switch { 0 => "Active", 1 => "Connected", 2 => "ConnectQuery", 3 => "Shadow", 4 => "Disconnected", 5 => "Idle", 6 => "Listen", 7 => "Reset", 8 => "Down", 9 => "Init", _ => "Unknown" };
-                result.Add(new(row.Id, state));
+                rows.Add((row.Id, row.State));
             }
-            return result;
+            return Filter(rows, Environment.UserName, Environment.UserDomainName, Read);
         }
         finally { Free(pointer); }
+    }
+
+    internal static IReadOnlyList<Session> Filter(IEnumerable<(int Id, int State)> rows, string user, string domain, Func<int, int, string> read)
+    {
+        var result = new List<Session>();
+        foreach (var row in rows)
+        {
+            try
+            {
+                if (!string.Equals(read(row.Id, 5), user, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(read(row.Id, 7), domain, StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            catch (Win32Exception) { continue; } // A session can disappear during enumeration.
+            string state = row.State switch { 0 => "Active", 1 => "Connected", 2 => "ConnectQuery", 3 => "Shadow", 4 => "Disconnected", 5 => "Idle", 6 => "Listen", 7 => "Reset", 8 => "Down", 9 => "Init", _ => "Unknown" };
+            result.Add(new(row.Id, state));
+        }
+        return result;
     }
 
     internal static DoctorCommand.Check Describe(int current, IReadOnlyList<Session> sessions, int? lastResult)

@@ -33,6 +33,10 @@ Run `Gorynych.Service doctor` for the local installation, harnesses, clients and
 session, or add `--json` for a JSON object with a `checks` array. `--verbose` includes the
 logon task arguments in text output; JSON always includes them. Checks are read-only and
 never inspect authentication. Windows-only checks are reported as `skip` on other systems.
+Doctor asks the service for read-only status with a bounded deadline and reads npm's version
+from its package metadata without starting npm. Zed discovery checks known install folders and
+a bounded set of running processes. A missing registered task
+executable is reported as a failure.
 
 Read-only. One line per check, each with `ok`, `warn`, `missing` or `fail`, and a hint for
 anything that is not `ok`. With `--json` it prints a machine-readable form. The exit code is

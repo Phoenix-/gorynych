@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
@@ -23,19 +22,22 @@ internal static class DoctorClients
         }).ToArray();
     }
 
-    internal static IReadOnlyList<DoctorCommand.Check> Check(string local, string appData, string? path,
-        Func<string, bool> exists, Func<string, string> read, Func<string, string?> version, string? stock,
-        IEnumerable<string>? runningPaths = null, IEnumerable<string>? downloadParents = null)
+    internal static IReadOnlyList<DoctorCommand.Check> Check(string local, string appData,
+        Func<string, bool> exists, Func<string, string> read, Func<string, string?> version,
+        IEnumerable<string>? runningPaths = null, bool macOS = false, string? userHome = null)
     {
-        var dirs = (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries).Select(p => p.Trim('"')).ToList();
         var executableNames = OperatingSystem.IsWindows() ? new[] { "zed.exe", "zed-gorynych.exe" } : new[] { "zed", "zed-gorynych" };
         var candidates = new List<string>();
         void AddFolder(string root) { foreach (var name in executableNames) candidates.Add(Path.Combine(root, name)); }
         AddFolder(Path.Combine(local, "Programs", "zed-gorynych"));
+        AddFolder(Path.Combine(local, "Programs", "Zed Gorynych"));
         AddFolder(Path.Combine(local, "Programs", "Zed"));
-        foreach (var dir in dirs) { AddFolder(dir); AddFolder(Path.Combine(dir, "zed-gorynych")); }
-        foreach (var dir in downloadParents ?? []) AddFolder(Path.Combine(dir, "zed-gorynych"));
-        foreach (var found in (runningPaths ?? []).Concat(stock is null ? [] : [stock]))
+        if (macOS)
+        {
+            candidates.Add(Path.Combine("/Applications", "Zed.app", "Contents", "MacOS", "zed"));
+            if (!string.IsNullOrEmpty(userHome)) candidates.Add(Path.Combine(userHome, "Applications", "Zed.app", "Contents", "MacOS", "zed"));
+        }
+        foreach (var found in runningPaths ?? [])
         {
             candidates.Add(found);
             if (Path.GetDirectoryName(found) is { } dir) AddFolder(Path.Combine(dir, "zed-gorynych"));
@@ -46,14 +48,14 @@ internal static class DoctorClients
         {
             var folder = Path.GetDirectoryName(exe) ?? "";
             if (folder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
-                .Any(part => part.Equals("zed-gorynych", StringComparison.OrdinalIgnoreCase))) return true;
+                .Any(part => part.Equals("zed-gorynych", StringComparison.OrdinalIgnoreCase) || part.Equals("Zed Gorynych", StringComparison.OrdinalIgnoreCase))) return true;
             if (Path.GetFileNameWithoutExtension(exe).Equals("zed-gorynych", StringComparison.OrdinalIgnoreCase)) return true;
             var v = VersionOf(exe);
             return v is not null && (v.Contains("gorynych", StringComparison.OrdinalIgnoreCase) || v.Contains("dev", StringComparison.OrdinalIgnoreCase));
         }
         var foundPaths = candidates.Where(exists).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray();
         var fork = foundPaths.FirstOrDefault(IsFork);
-        stock = foundPaths.FirstOrDefault(exe => !IsFork(exe));
+        var stock = foundPaths.FirstOrDefault(exe => !IsFork(exe));
         var checks = new List<DoctorCommand.Check>();
         void Client(string name, string? exe)
         {
@@ -80,28 +82,50 @@ internal static class DoctorClients
         return checks;
     }
 
-    static string[] RunningZed()
+    internal const int ProcessScanLimit = 32;
+    internal static readonly TimeSpan ProcessScanDeadline = TimeSpan.FromMilliseconds(500);
+
+    static ProcessScan RunningZed()
     {
-        var paths = new List<string>();
-        foreach (var process in Process.GetProcessesByName("zed"))
-            using (process)
-                try { if (process.MainModule?.FileName is { } path) paths.Add(path); }
-                catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException) { }
-        return paths.ToArray();
+        var processes = Process.GetProcessesByName("zed");
+        try
+        {
+            return ScanProcesses(processes, process =>
+            {
+                try { return process.MainModule?.FileName; }
+                catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException) { return null; }
+            });
+        }
+        finally { foreach (var process in processes) process.Dispose(); }
     }
 
-    static string[] DownloadParents()
+    internal sealed record ProcessScan(string[] Paths, bool Incomplete);
+    internal static ProcessScan ScanProcesses<T>(IReadOnlyList<T> processes, Func<T, string?> path)
     {
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-        try { return Directory.Exists(root) ? Directory.GetDirectories(root) : []; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        var paths = new List<string>(); var started = Stopwatch.StartNew(); var incomplete = processes.Count > ProcessScanLimit;
+        foreach (var process in processes.Take(ProcessScanLimit))
+        {
+            if (started.Elapsed >= ProcessScanDeadline) { incomplete = true; break; }
+            if (path(process) is { } found) paths.Add(found);
+        }
+        return new(paths.ToArray(), incomplete);
+    }
+    internal static async Task<ProcessScan> RunningZedAsync(Func<ProcessScan> scan, TimeSpan? deadline = null)
+    {
+        try { return await Task.Run(scan).WaitAsync(deadline ?? ProcessScanDeadline); }
+        catch (TimeoutException) { return new([], true); }
     }
 
-    internal static IReadOnlyList<DoctorCommand.Check> Check() => Check(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        Environment.GetEnvironmentVariable("PATH"), File.Exists, File.ReadAllText, p =>
+    internal static async Task<IReadOnlyList<DoctorCommand.Check>> CheckAsync()
+    {
+        var scan = await RunningZedAsync(RunningZed);
+        var checks = Check(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        File.Exists, File.ReadAllText, p =>
         {
             try { var info = FileVersionInfo.GetVersionInfo(p); return info.ProductVersion ?? info.FileVersion; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { return null; }
-        }, ExecutableLocator.Find("zed"), RunningZed(), DownloadParents());
+        }, scan.Paths, OperatingSystem.IsMacOS(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        return scan.Incomplete ? checks.Select(c => c.Name is "zed" or "zed-gorynych" && c.Status == "missing"
+            ? c with { Status = "warn", Hint = "Process scan was incomplete; the client may still be running." } : c).ToArray() : checks;
+    }
 }

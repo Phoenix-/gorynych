@@ -296,6 +296,8 @@ internal sealed class ClientConnection
                 // An explicit status check is a bounded recovery opportunity after storage heals.
                 conductor.QueueReportDeliveries();
                 return conductor.Status();
+            case GorynychProtocol.MethodDoctorStatus:
+                return conductor.DoctorStatus();
             case GorynychProtocol.MethodAttributesGet:
             case GorynychProtocol.MethodAttributesPatch:
             case GorynychProtocol.MethodGroupsList:

@@ -255,12 +255,12 @@ internal static class ManagementCommand
         return 0;
     }
 
-    internal static async Task InitializeAsync(JsonRpcConnection rpc, string name) =>
+    internal static async Task InitializeAsync(JsonRpcConnection rpc, string name, CancellationToken ct = default) =>
         await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject
         {
             ["protocolVersion"] = AcpMethods.ProtocolVersion,
             ["clientInfo"] = new JsonObject { ["name"] = name, ["version"] = AgentHost.Version },
-        });
+        }, ct);
 
     internal static string DataDirectory(CommandLine line) =>
         line.Value("--data") is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();

@@ -45,16 +45,14 @@ internal static class DoctorCommand
         return result;
     }
 
-    static async Task<string?> ProbeAsync(string name, string path, CancellationToken ct)
+    internal static async Task<string?> ProbeAsync(string name, string path, CancellationToken ct)
     {
+        if (name == "npm") return NpmVersion(path, File.Exists, File.ReadAllText);
         if (name == "dsh" && DshAdapter.FindPackage() is { } package) return DshAdapter.VersionOf(package);
-        if (name == "omp") return await OmpAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct);
-        if (name is "claude-agent-acp" or "codex-acp") return await UpstreamAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct);
         var script = OperatingSystem.IsWindows() && (path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
-        var info = new ProcessStartInfo(script ? Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe" : path)
-        { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        if (script) info.Arguments = "/d /s /c \"\"" + path + "\" --version\"";
-        else info.ArgumentList.Add("--version");
+        if (name == "omp" && !script) return await OmpAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct);
+        if (name is "claude-agent-acp" or "codex-acp") return await UpstreamAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct);
+        var info = VersionStartInfo(path, OperatingSystem.IsWindows(), Environment.GetEnvironmentVariable("ComSpec"));
         using var process = Process.Start(info);
         if (process is null) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
@@ -68,6 +66,41 @@ internal static class DoctorCommand
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
         finally { if (!process.HasExited) try { process.Kill(true); } catch (InvalidOperationException) { } }
+    }
+
+    internal static ProcessStartInfo VersionStartInfo(string path, bool windows, string? comSpec)
+    {
+        var script = windows && (path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
+        var info = new ProcessStartInfo(script ? comSpec ?? "cmd.exe" : path)
+        { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        if (script) info.Arguments = "/d /s /c \"\"" + path + "\" --version\"";
+        else info.ArgumentList.Add("--version");
+        return info;
+    }
+
+    internal static string? NpmVersion(string shim, Func<string, bool> exists, Func<string, string> read)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(shim));
+            if (dir is null) return null;
+            var candidates = new List<string> { Path.Combine(dir, "node_modules", "npm", "package.json"),
+                Path.GetFullPath(Path.Combine(dir, "..", "lib", "node_modules", "npm", "package.json")) };
+            try
+            {
+                if (File.Exists(shim) && File.ResolveLinkTarget(shim, true) is { } target && Path.GetDirectoryName(target.FullName) is { } bin && Path.GetDirectoryName(bin) is { } package)
+                    candidates.Insert(0, Path.Combine(package, "package.json"));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+            foreach (var file in candidates)
+            {
+                if (!exists(file)) continue;
+                var json = JsonNode.Parse(read(file));
+                if ((string?)json?["name"] == "npm" && (string?)json?["version"] is { Length: > 0 } value) return value;
+            }
+            return null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or System.Text.Json.JsonException or InvalidOperationException) { return null; }
     }
 
     internal static string FormatLine(Check c, bool verbose = false)
@@ -85,7 +118,7 @@ internal static class DoctorCommand
         try { checks.AddRange(await DoctorEnvironment.CheckAsync()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
         { checks.Add(new("gorynych", "warn", null, null, "Cannot inspect installation: " + e.Message)); }
-        try { checks.AddRange(DoctorClients.Check()); }
+        try { checks.AddRange(await DoctorClients.CheckAsync()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
         { checks.Add(new("clients", "warn", null, null, "Cannot inspect clients: " + e.Message)); }
         if (json) Console.WriteLine(ToJson(checks).ToJsonString());

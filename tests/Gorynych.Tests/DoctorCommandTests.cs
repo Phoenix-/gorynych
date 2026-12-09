@@ -35,4 +35,52 @@ public sealed class DoctorCommandTests
         Assert.AreEqual("doctor", CommandLine.Parse(["doctor", "--json", "--verbose"]).Command);
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["doctor", "--data", "x"]));
     }
+
+    [TestMethod]
+    public void NpmVersionReadsOnlyPackageJson()
+    {
+        var root = TestDirs.New(); var shim = Path.Combine(root, "npm.cmd");
+        var manifest = Path.Combine(root, "node_modules", "npm", "package.json");
+        var reads = new List<string>();
+        var version = DoctorCommand.NpmVersion(shim, p => p == manifest, p => { reads.Add(p); return "{\"name\":\"npm\",\"version\":\"10.1.2\"}"; });
+        Assert.AreEqual("10.1.2", version); CollectionAssert.AreEqual(new[] { manifest }, reads);
+        Assert.IsNull(DoctorCommand.NpmVersion(shim, _ => false, _ => throw new AssertFailedException("unexpected read")));
+        var unixShim = Path.Combine(root, "bin", "npm");
+        var unixManifest = Path.Combine(root, "lib", "node_modules", "npm", "package.json");
+        Assert.AreEqual("11.0.0", DoctorCommand.NpmVersion(unixShim, p => p == unixManifest, _ => "{\"name\":\"npm\",\"version\":\"11.0.0\"}"));
+    }
+
+    [TestMethod]
+    public void WindowsScriptProbeUsesCommandInterpreter()
+    {
+        var info = DoctorCommand.VersionStartInfo(@"C:\tools\omp.cmd", true, "cmd.exe");
+        Assert.AreEqual("cmd.exe", info.FileName); StringAssert.Contains(info.Arguments, "/d /s /c");
+        StringAssert.Contains(info.Arguments, "omp.cmd"); StringAssert.Contains(info.Arguments, "--version");
+        var direct = DoctorCommand.VersionStartInfo("omp", false, null);
+        Assert.AreEqual("omp", direct.FileName); Assert.AreEqual("--version", direct.ArgumentList.Single());
+    }
+
+    [TestMethod]
+    public async Task NpmShimIsNeverStarted()
+    {
+        var root = TestDirs.New(); var marker = Path.Combine(root, "ran");
+        var shim = Path.Combine(root, OperatingSystem.IsWindows() ? "npm.cmd" : "npm");
+        File.WriteAllText(shim, OperatingSystem.IsWindows() ? $"@echo ran > \"{marker}\"\r\n" : $"#!/bin/sh\necho ran > '{marker}'\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(shim, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var package = Path.Combine(root, "node_modules", "npm"); Directory.CreateDirectory(package);
+        var manifest = Path.Combine(package, "package.json"); File.WriteAllText(manifest, "{\"name\":\"npm\",\"version\":\"10.0.0\"}");
+        Assert.AreEqual("10.0.0", await DoctorCommand.ProbeAsync("npm", shim, CancellationToken.None));
+        File.Delete(manifest);
+        Assert.IsNull(await DoctorCommand.ProbeAsync("npm", shim, CancellationToken.None));
+        Assert.IsFalse(File.Exists(marker), "npm must never execute");
+    }
+
+    [TestMethod]
+    public async Task OmpCmdVersionProbeUsesTheShimOnWindows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var shim = Path.Combine(TestDirs.New(), "omp.cmd");
+        File.WriteAllText(shim, "@echo omp/19.4.9\r\n");
+        Assert.AreEqual("omp/19.4.9", await DoctorCommand.ProbeAsync("omp", shim, CancellationToken.None));
+    }
 }
