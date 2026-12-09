@@ -9,6 +9,36 @@ internal sealed partial class MailboxStore
     internal const int MailboxBatchMaxMessages = 10;
     internal const int MailboxBatchMaxTextCharacters = 32000;
 
+    // Returns a contiguous FIFO prefix. Special paths and already claimed entries are
+    // boundaries, not candidates to skip over.
+    // consentCheck identifies the exact consent needed for an entry, or null when
+    // none is needed. A secondary entry may need no check or the head's same check.
+    internal static IReadOnlyList<JsonObject> SelectMailboxBatch(IReadOnlyList<JsonObject> queue, Func<JsonObject, string?> consentCheck)
+    {
+        if (queue.Count == 0) return [];
+        static bool Ordinary(JsonObject row) => !IsCoordinatorItem(row) &&
+            (bool?)row["started"] != true && (bool?)row["delivered"] != true &&
+            (bool?)row["expectReply"] != true && (bool?)row["delegation"] != true &&
+            (bool?)row["spawnAssignment"] != true && row["previousAssignmentGeneration"] is null &&
+            row["unreadBatch"] is null && row["machineOrigin"] is null && row["reminderFor"] is null &&
+            (bool?)row["peerAutoReply"] != true &&
+            (string?)row["sender"] != "service";
+        if (!Ordinary(queue[0])) return [queue[0]];
+        var result = new List<JsonObject> { queue[0] };
+        var headConsent = consentCheck(queue[0]);
+        var length = ((string?)queue[0]["text"])?.Length ?? 0;
+        foreach (var row in queue.Skip(1))
+        {
+            if (!Ordinary(row) || result.Count == MailboxBatchMaxMessages) break;
+            var consent = consentCheck(row);
+            if (consent is not null && consent != headConsent) break;
+            var nextLength = ((string?)row["text"])?.Length ?? 0;
+            if (length + nextLength > MailboxBatchMaxTextCharacters) break;
+            result.Add(row); length += nextLength;
+        }
+        return result;
+    }
+
     // The head owns the optional peer turn. All members cross the handoff boundary together.
     internal bool TryStartMailboxBatch(IReadOnlyList<JsonObject> batch, PeerTurnIdentity? peerTurn = null)
     {

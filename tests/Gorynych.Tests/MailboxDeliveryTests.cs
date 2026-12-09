@@ -87,6 +87,50 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
+    public void MailboxBatchSelectionStopsAtBoundariesAndLimits()
+    {
+        JsonObject Message(string id, string text) => new() { ["id"] = id, ["sender"] = "sender", ["text"] = text };
+        static string? NoConsent(JsonObject _) => null;
+        var many = Enumerable.Range(0, 12).Select(i => Message(i.ToString(), "x")).ToArray();
+        Assert.AreEqual(10, MailboxStore.SelectMailboxBatch(many, NoConsent).Count);
+        Assert.AreEqual(0, MailboxStore.SelectMailboxBatch([], NoConsent).Count);
+        var exact = new[] { Message("a", new string('a', 31999)), Message("b", "b"), Message("c", "c") };
+        Assert.AreEqual(2, MailboxStore.SelectMailboxBatch(exact, NoConsent).Count);
+        Assert.AreEqual(1, MailboxStore.SelectMailboxBatch([Message("a", new string('a', 32001)), Message("b", "b")], NoConsent).Count);
+
+        var boundaries = new (string Field, JsonNode Value)[] {
+            ("spawnAssignment", JsonValue.Create(true)!), ("previousAssignmentGeneration", JsonValue.Create("old")!),
+            ("delegation", JsonValue.Create(true)!), ("expectReply", JsonValue.Create(true)!),
+            ("coordinatorNotice", JsonValue.Create(true)!), ("coordinatorReply", JsonValue.Create(true)!),
+            ("reminderKind", JsonValue.Create("escalation")!), ("unreadBatch", JsonValue.Create("batch")!),
+            ("reminderFor", JsonValue.Create("id")!), ("started", JsonValue.Create(true)!),
+            ("delivered", JsonValue.Create(true)!), ("machineOrigin", new JsonObject()),
+            ("peerAutoReply", JsonValue.Create(true)!), ("sender", JsonValue.Create("service")!) };
+        foreach (var (field, value) in boundaries)
+        {
+            var boundary = Message("boundary", "x"); boundary[field] = value;
+            var mixed = new[] { Message("a", "x"), boundary, Message("b", "x") };
+            Assert.AreEqual(1, MailboxStore.SelectMailboxBatch(mixed, NoConsent).Count, field);
+            Assert.AreSame(boundary, MailboxStore.SelectMailboxBatch([boundary, Message("b", "x")], NoConsent)[0], field);
+            Assert.AreEqual(1, MailboxStore.SelectMailboxBatch([boundary, Message("b", "x")], NoConsent).Count, field);
+        }
+    }
+
+    [TestMethod]
+    public void MailboxBatchSelectionRequiresCompatibleConsent()
+    {
+        JsonObject Message(string id, string? consent) => new() { ["id"] = id, ["sender"] = id, ["text"] = "x", ["consent"] = consent };
+        static string? Check(JsonObject row) => (string?)row["consent"];
+        var head = Message("a", "check-a");
+        var same = Message("b", "check-a");
+        var none = Message("c", null);
+        var different = Message("d", "check-d");
+        var batch = MailboxStore.SelectMailboxBatch([head, same, none, different, Message("e", null)], Check);
+        CollectionAssert.AreEqual(new[] { head, same, none }, batch.ToArray());
+        Assert.AreEqual(1, MailboxStore.SelectMailboxBatch([none, same], Check).Count);
+    }
+
+    [TestMethod]
     public void HoldNoticeDeduplicationSurvivesMailboxRestart()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
