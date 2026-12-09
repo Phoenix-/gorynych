@@ -103,7 +103,7 @@ public sealed partial class Conductor
         lock (report) origin = report.CancelOrigin ?? (shutdown ? "service" : null);
         if (interrupted && hosted) return; // the adapter host publishes the interrupted capture
         if (interrupted && origin is null) return;
-        if (!interrupted && (report.Assignment is null || report.Generation is null || text.Length == 0)) return;
+        if (!interrupted && (report.Assignment is null || report.Generation is null)) return;
         lock (report) if (!interrupted && report.MessagedParent)
         {
             if (report.Assignment is not null && report.Generation is not null && report.AssignmentOutcome is not null &&
@@ -113,6 +113,7 @@ public sealed partial class Conductor
                 mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary, report.AssignmentRevision);
             return;
         }
+        if (!interrupted && text.Length == 0 && !failed && report.AssignmentOutcome is null) return;
         try
         {
             string? outcome, summary;

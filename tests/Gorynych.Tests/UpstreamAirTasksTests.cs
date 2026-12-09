@@ -96,6 +96,32 @@ public sealed class UpstreamAirTasksTests
     static int? Known(Conductor service) => (service.Feed(Session).Activity.Snapshot()["backgroundKnown"] as JsonArray)?.Count;
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FailedNativeTurnWithoutTextStillWakesParent(bool background)
+    {
+        var adapter = Adapter("claude-acp");
+        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        Add(service, "claude-acp");
+        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
+        service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
+        service.Store.CommitSpawnAssignment(Session, "empty-failure");
+        await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp"); await Load(client);
+        var agent = adapter.Current!;
+        if (background) { await Send(agent, Spawn("shell", "shell", "call")); await LinkHarness.Until(() => Known(service) == 1, "background observed"); }
+        await Send(agent, Spawn("autonomous-turn-empty", "turn", null));
+        await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "turn started");
+        await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Any(u =>
+            (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "started"), "turn start journaled");
+        await Send(agent, State("autonomous-turn-empty", "failed"));
+        await LinkHarness.Until(() => service.ReportStorage.List(Session).Items.Any(x => x.Identity.Cause == ReportCause.Native && x.Status == "pending"), "failed native report");
+        var report = service.ReportStorage.List(Session).Items.Single(x => x.Identity.Cause == ReportCause.Native);
+        Assert.AreEqual("failed", report.Outcome); Assert.AreEqual(false, report.HasText);
+        service.Store.Update("parent", "claude-acp", r => r.Archived = false); service.QueueReportDeliveries("parent");
+        await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent received failure");
+    }
+
+    [TestMethod]
     [DataRow(false, false, false, "completed", "pending")]
     [DataRow(false, true, false, "completed", "retained")]
     [DataRow(false, true, false, "failed", "pending")]
@@ -156,6 +182,8 @@ public sealed class UpstreamAirTasksTests
     [DataRow("reply")]
     [DataRow("unaccepted")]
     [DataRow("subagent")]
+    [DataRow("send-outcome-empty")]
+    [DataRow("summary-empty")]
     public async Task AutonomousTurnIncludesAssignmentOutcomeAndSuppressesAcceptedParentMessage(string mode)
     {
         var adapter = Adapter("claude-acp");
@@ -173,7 +201,14 @@ public sealed class UpstreamAirTasksTests
         await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "autonomous turn started");
         await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Any(u =>
             (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "started"), "turn start journaled");
-        if (mode is not ("summary" or "delegation"))
+        if (mode is "summary" or "delegation" or "send-outcome-empty" or "summary-empty")
+        {
+            var token = service.Store.Get(Session)!.PeerToken!;
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+                ["source"] = mode == "delegation" ? "delegation" : "spawn", ["assignmentId"] = "air-assignment", ["outcome"] = "completed", ["summary"] = "work finished",
+                ["operationId"] = "finish", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
+        }
+        if (mode is not ("summary" or "delegation" or "summary-empty"))
         {
             var message = Guid.NewGuid().ToString("N");
             var trigger = Guid.NewGuid().ToString("N");
@@ -186,30 +221,29 @@ public sealed class UpstreamAirTasksTests
             await Send(agent, new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "tool-1", ["status"] = "completed",
                 ["rawOutput"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new JsonObject { ["messageId"] = message, ["status"] = "accepted" }.ToJsonString() }) });
         }
-        else
-        {
-            var token = service.Store.Get(Session)!.PeerToken!;
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
-                ["source"] = mode == "delegation" ? "delegation" : "spawn", ["assignmentId"] = "air-assignment", ["outcome"] = "completed", ["summary"] = "work finished",
-                ["operationId"] = "finish", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
-        }
-        await Send(agent, new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "native result" } });
+        if (mode is not ("send-outcome-empty" or "summary-empty"))
+            await Send(agent, new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "native result" } });
         await Send(agent, State(turn, "completed"));
         await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "autonomous turn ended");
-        if (mode is not ("send" or "reply"))
+        if (mode is not ("send" or "reply" or "send-outcome-empty"))
             await LinkHarness.Until(() => service.ReportStorage.List(Session).Items.Any(x => x.Identity.Cause == ReportCause.Native && x.Status != "reserved"), "report published");
         else
             await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Any(u =>
                 (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended"), "terminal update journaled");
         var reports = service.ReportStorage.List(Session).Items.Where(x => x.Identity.Cause == ReportCause.Native).ToArray();
-        if (mode is "send" or "reply") Assert.AreEqual(0, reports.Length);
+        if (mode is "send" or "reply" or "send-outcome-empty")
+        {
+            Assert.AreEqual(0, reports.Length);
+            if (mode == "send-outcome-empty") Assert.AreEqual(1, service.ReplyMailbox.Read("parent", 0, 20).Count, "only the explicit message was sent");
+        }
         else
         {
             Assert.AreEqual(1, reports.Length);
-            if (mode is "summary" or "delegation")
+            if (mode is "summary" or "delegation" or "summary-empty")
             {
                 Assert.AreEqual("completed", reports[0].Identity.AssignmentOutcome);
                 Assert.AreEqual("work finished", reports[0].Identity.AssignmentSummary);
+                if (mode == "summary-empty") Assert.AreEqual(false, reports[0].HasText);
                 StringAssert.Contains(service.ReportEnvelope(reports[0].ReportId, "parent"), "work finished");
                 Assert.AreEqual(0, service.ReplyMailbox.Read("parent", 0, 20).Count, "the native report replaces the fallback notice");
             }
