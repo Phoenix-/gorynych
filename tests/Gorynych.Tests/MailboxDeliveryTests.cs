@@ -301,6 +301,31 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentReleaseSteersHeldMailIntoMailboxTurn()
+    {
+        var parent = new Peer("alpha"); var sender = new Peer("gamma"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, sender, target);
+        service.Store.Update(target.Id, "beta", r => r.ParentSessionId = parent.Id, durable: true);
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = target.Id,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token } });
+        var held = await Send(client, sender, target.Id, "waiting message", "wait-for-parent", delivery: "queue");
+        Assert.AreEqual("held", (string?)held?["status"]);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, _) => { entered.TrySetResult(); await finish.Task.WaitAsync(Wait); };
+        try
+        {
+            var receipt = await Send(client, parent, target.Id, "resume child", "parent-resume");
+            Assert.AreEqual("accepted", (string?)receipt?["status"]);
+            await entered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Steers.Any(s => s.Contains("waiting message")), "held message steered").WaitAsync(Wait);
+        }
+        finally { finish.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task PromptSubmittedBeforeCancelWinsGateLiftsNewHold()
     {
         var sender = new Peer("alpha"); var target = new Peer("beta");

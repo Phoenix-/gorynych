@@ -22,8 +22,9 @@ public sealed class CodexPeerReplyWitnessTests
 
     [TestMethod]
     [DataRow("user", true)]
-    [DataRow("parent", false)]
-    public void HeldReplyIsProofOnlyWithUserHold(string owner, bool valid)
+    [DataRow("parent", true)]
+    [DataRow("other", false)]
+    public void HeldReplyIsProofWithKnownHoldOwner(string owner, bool valid)
     {
         var thread = Thread(); var done = thread.Begin(1, "prompt")!; thread.Named("native");
         var call = Call();

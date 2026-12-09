@@ -91,11 +91,13 @@ public sealed partial class Conductor
             var hold = record?.Hold;
             if (hold is not { Owner: "parent", Parent: { } parent } ||
                 mailbox.PendingParentStopLift(recipient, parent, hold.Sequence) is null) return false;
-            store.Update(recipient, record!.Agent, r =>
+            try { store.Update(recipient, record!.Agent, r =>
             {
                 if (r.Hold is { Owner: "parent" } current && current.Since == hold.Since && current.Sequence == hold.Sequence)
                     r.Hold = null;
-            }, durable: true);
+            }, durable: true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { ServiceLog.Warn($"{recipient}: lifted parent hold could not be saved: {e.Message}"); }
             if (heldTurnWaiters.TryRemove(recipient, out var waiter)) waiter.TrySetResult();
             QueueHoldNotices(recipient);
             return true;
@@ -298,7 +300,8 @@ public sealed partial class Conductor
         catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
         if (priorTarget is not null)
         {
-            if (store.Get(priorTarget)?.Hold is { Owner: "parent" } retryHold && retryHold.Parent == sender)
+            if (!reply && !expectReply && (!delegation || spawnContinuation) &&
+                store.Get(priorTarget)?.Hold is { Owner: "parent" } retryHold && retryHold.Parent == sender)
             {
                 var retryGate = Feed(priorTarget).ForwardGate;
                 await retryGate.WaitAsync(ct);
@@ -340,7 +343,7 @@ public sealed partial class Conductor
         if (Draining) throw Restarting();
         if (expectReply) await uiMetadataGate.WaitAsync(ct);
         string? heldAtAcceptance = null;
-        var liftingSend = !reply && !expectReply && !target.StartsWith("outside:", StringComparison.Ordinal);
+        var liftingSend = !reply && !expectReply && (!delegation || spawnContinuation) && !target.StartsWith("outside:", StringComparison.Ordinal);
         var forward = liftingSend && store.Get(target)?.Hold is { Owner: "parent" } held && held.Parent == sender
             ? Feed(target).ForwardGate : null;
         if (forward is not null) await forward.WaitAsync(ct);
@@ -938,7 +941,10 @@ public sealed partial class Conductor
                 handed = true;
                 feed.Handed(key ?? throw new InvalidOperationException("Mailbox prompt was not started"));
                 if (item["parentStopLine"] is not null && key is { } releaseKey)
+                {
+                    feed.ForwardedMailboxTurn = releaseKey;
                     QueueMailboxSteer(recipient, mailbox.LastSequence, promptId, releaseKey);
+                }
             }
             finally
             {
@@ -1027,6 +1033,12 @@ public sealed partial class Conductor
             if (forwardHeld) feed.ForwardGate.Release();
             ForgetAdmission(report);
             if (key is not null) feed.EndPrompt(key.Value);
+            if (item["parentStopLine"] is not null && key is { } completedKey)
+            {
+                await feed.ForwardGate.WaitAsync(CancellationToken.None);
+                try { if (feed.ForwardedMailboxTurn == completedKey) feed.ForwardedMailboxTurn = null; }
+                finally { feed.ForwardGate.Release(); }
+            }
             feed.Activity.End();
             feed.TurnEnded();
             feed.TurnGate.Release();

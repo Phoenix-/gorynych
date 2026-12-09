@@ -150,6 +150,8 @@ failure notice. If the conductor restarts between sending the prompt and the ref
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
 Parent `stop_session` and its durable hold, parent-held receipts and lifting are built.
 The parent's lifting message carries the stop line in its durable mailbox entry. Stage 3 remains future work.
+The intended priority of that message has an unresolved race with already selected mailbox work,
+held spawns and opinions; another turn can start first.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one

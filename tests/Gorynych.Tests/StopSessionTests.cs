@@ -159,6 +159,46 @@ public sealed class StopSessionTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task DelegateTaskDoesNotLiftParentHold()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = Create(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => r.ParentSessionId = parent, durable: true);
+        await Stop(client, agent.Tokens[parent], child);
+        var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject {
+            ["sessionId"] = child, ["text"] = "delegated work",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "held-delegation" } });
+        Assert.AreEqual("held", (string?)receipt?["status"]); Assert.AreEqual("parent", (string?)receipt?["heldBy"]);
+        Assert.AreEqual("parent", service.Store.Get(child)?.Hold?.Owner);
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedHoldClearWriteStillWakesAcceptedMessage()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = Create(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => { r.Draft = false; r.ParentSessionId = parent; }, durable: true);
+        await Stop(client, agent.Tokens[parent], child);
+        var write = service.Store.WriteFile;
+        service.Store.WriteFile = (_, _, _) => throw new IOException("injected hold write failure");
+        try
+        {
+            var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject {
+                ["sessionId"] = child, ["text"] = "resume despite failure",
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "failed-hold-write" } });
+            Assert.AreEqual("accepted", (string?)result?["status"]);
+            await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.SessionId == child && p.Text.Contains("resume despite failure")); }, "accepted message delivered").WaitAsync(Wait);
+        }
+        finally { service.Store.WriteFile = write; }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task RestartRecoversAcceptedParentMessageBeforeHoldWasCleared()
     {
         var directory = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);

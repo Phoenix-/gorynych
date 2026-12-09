@@ -3699,7 +3699,7 @@ public sealed partial class Conductor : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             if (request.Origin is MailboxInsertOrigin && store.Get(request.SessionId)?.Hold is not null)
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
-            if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required ||
+            if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required && feed.ForwardedMailboxTurn != required ||
                 request.RequiredTurnId is { } requiredId && feed.HasEndMark(requiredId)))
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
