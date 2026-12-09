@@ -64,7 +64,7 @@ internal sealed partial class MailboxStore
 
     internal (JsonObject Result, bool Changed) TransitionAssignmentWithChange(string id, string actor, long expectedRevision,
         string operationId, string outcome, string summary, string? outcomeReportId = null, string? generation = null,
-        bool parentNotice = false, bool deferParentNotice = false)
+        bool parentNotice = false)
     {
         if (string.IsNullOrWhiteSpace(operationId) || operationId.Length > 256 || summary.Length > 4096)
             throw new ArgumentException("Invalid operation ID or summary");
@@ -100,10 +100,20 @@ internal sealed partial class MailboxStore
             if (outcomeReportId is not null) item["outcomeReportId"] = outcomeReportId;
             var sequence = next;
             var fallback = parentNotice && (string?)item["child"] == actor && outcome is "completed" or "failed" or "blocked";
-            var defer = fallback && (deferParentNotice || (bool?)item["coordinatorLifecycle"] != true);
-            if (defer && item["parentNotice"] is null)
-                item["parentNotice"] = new JsonObject { ["state"] = "pending", ["generation"] = generation,
-                    ["outcome"] = outcome, ["summary"] = summary };
+            var defer = fallback;
+            if (defer)
+            {
+                if (item["parentNotices"] is not JsonObject notices) item["parentNotices"] = notices = new JsonObject();
+                while (notices.Count >= AssignmentOperationLimit)
+                {
+                    var old = notices.FirstOrDefault(entry => (string?)entry.Value?["state"] == "sent").Key;
+                    if (old is null) throw new InvalidOperationException("Too many pending assignment notices");
+                    notices.Remove(old);
+                }
+                var noticeKey = generation + ":" + (expectedRevision + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                notices[noticeKey] = new JsonObject { ["state"] = "pending", ["generation"] = generation,
+                    ["revision"] = expectedRevision + 1, ["outcome"] = outcome, ["summary"] = summary };
+            }
             if (!defer && (bool?)item["coordinatorLifecycle"] == true && outcome is ("completed" or "failed"))
                 SetCoordinatorNotice(id, item, ++sequence, "outcome");
             else if (!defer && (bool?)item["coordinatorLifecycle"] == true && outcome == "blocked" && status != "blocked")

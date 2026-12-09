@@ -22,6 +22,7 @@ public sealed partial class Conductor
         internal readonly long MailboxSequence = mailboxSequence;
         internal string? CancelOrigin;
         internal string? AssignmentOutcome, AssignmentSummary;
+        internal long? AssignmentRevision;
         internal readonly Dictionary<string, string> ParentCalls = new(StringComparer.Ordinal);
         internal bool MessagedParent;
     }
@@ -61,12 +62,12 @@ public sealed partial class Conductor
         }
     }
 
-    void ObserveNativeAssignmentOutcome(string actor, string id, string generation, string outcome, string summary)
+    void ObserveNativeAssignmentOutcome(string actor, string id, string generation, string outcome, string summary, long revision)
     {
         if (outcome is not ("completed" or "failed" or "blocked") || !localNativeReports.TryGetValue(actor, out var report)) return;
         lock (report)
             if (report.Assignment == id && report.Generation == generation)
-            { report.AssignmentOutcome = outcome; report.AssignmentSummary = summary; }
+            { report.AssignmentOutcome = outcome; report.AssignmentSummary = summary; report.AssignmentRevision = revision; }
     }
     readonly ConcurrentDictionary<string, LocalNativeReport> localNativeReports = new(StringComparer.Ordinal);
 
@@ -107,9 +108,9 @@ public sealed partial class Conductor
         {
             if (report.Assignment is not null && report.Generation is not null && report.AssignmentOutcome is not null &&
                 store.Get(report.Child)?.SpawnAssignmentId == report.Assignment)
-                store.CompleteSpawnParentNotice(report.Child, report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary);
+                store.CompleteSpawnParentNotice(report.Child, report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary, report.AssignmentRevision);
             else if (report.Assignment is not null && report.Generation is not null && report.AssignmentOutcome is not null)
-                mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary);
+                mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "message", report.AssignmentOutcome, report.AssignmentSummary, report.AssignmentRevision);
             return;
         }
         try
@@ -118,7 +119,7 @@ public sealed partial class Conductor
             lock (report) { outcome = report.AssignmentOutcome; summary = report.AssignmentSummary; }
             var id = reports.Reserve(new ReportIdentity(report.Key, report.Child, report.Parent, ReportCause.Native,
                 AssignmentId: report.Assignment, AssignmentGeneration: report.Generation,
-                AssignmentOutcome: outcome, AssignmentSummary: summary)).ReportId;
+                AssignmentOutcome: outcome, AssignmentSummary: summary, AssignmentRevision: report.AssignmentRevision)).ReportId;
             using (var capture = reports.OpenCapture(id))
             {
                 if (text.Length > 0) capture.Append(text);
@@ -132,9 +133,9 @@ public sealed partial class Conductor
             reports.AcknowledgeProducer(id);
             if (report.Assignment is not null && report.Generation is not null && outcome is not null &&
                 store.Get(report.Child)?.SpawnAssignmentId == report.Assignment)
-                store.CompleteSpawnParentNotice(report.Child, report.Assignment, report.Generation, "report", outcome, summary);
+                store.CompleteSpawnParentNotice(report.Child, report.Assignment, report.Generation, "report", outcome, summary, report.AssignmentRevision);
             else if (report.Assignment is not null && report.Generation is not null && outcome is not null)
-                mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "report", outcome, summary);
+                mailbox.ResolveAssignmentParentNotice(report.Assignment, report.Generation, "report", outcome, summary, report.AssignmentRevision);
             if (!shutdown) QueueReportDelivery(id);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)

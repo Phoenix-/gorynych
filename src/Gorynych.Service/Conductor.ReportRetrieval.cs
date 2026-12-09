@@ -12,6 +12,7 @@ public sealed partial class Conductor
         ["cause"] = i.Cause.ToString().ToLowerInvariant(), ["promptId"] = i.PromptId,
         ["assignmentId"] = i.AssignmentId, ["assignmentGeneration"] = i.AssignmentGeneration, ["messageId"] = i.MessageId,
         ["assignmentOutcome"] = i.AssignmentOutcome, ["assignmentSummary"] = i.AssignmentSummary,
+        ["assignmentRevision"] = i.AssignmentRevision,
         ["hostId"] = i.HostId, ["hostGeneration"] = i.HostGeneration, ["legacyCapture"] = i.LegacyCapture,
     };
 

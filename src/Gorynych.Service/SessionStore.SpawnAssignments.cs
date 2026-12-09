@@ -222,7 +222,8 @@ public sealed partial class SessionStore
             if (parentNotice && (string?)state["child"] == actor && outcome is "completed" or "failed" or "blocked")
             {
                 if (state["parentNotices"] is not JsonObject notices) state["parentNotices"] = notices = new JsonObject();
-                if (notices[generation] is null)
+                var noticeKey = generation + ":" + (expectedRevision + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (notices[noticeKey] is null)
                 {
                     while (notices.Count >= SpawnOperationCapacity)
                     {
@@ -230,7 +231,7 @@ public sealed partial class SessionStore
                         if (old is null) throw new InvalidOperationException("Too many pending assignment notices");
                         notices.Remove(old);
                     }
-                    notices[generation] = new JsonObject { ["state"] = "pending", ["outcome"] = outcome, ["summary"] = summary,
+                    notices[noticeKey] = new JsonObject { ["state"] = "pending", ["generation"] = generation, ["revision"] = expectedRevision + 1, ["outcome"] = outcome, ["summary"] = summary,
                         ["assignmentId"] = id, ["parent"] = (string?)state["parent"], ["child"] = child };
                 }
             }
@@ -247,11 +248,12 @@ public sealed partial class SessionStore
     }
 
     internal void CompleteSpawnParentNotice(string child, string assignmentId, string generation, string disposition,
-        string? expectedOutcome = null, string? expectedSummary = null)
+        string? expectedOutcome = null, string? expectedSummary = null, long? revision = null)
     {
         ChangeSpawn(child, (_, state) =>
         {
-            if ((string?)state["assignmentId"] != assignmentId || state["parentNotices"]?[generation] is not JsonObject notice ||
+            var noticeKey = revision is null ? generation : generation + ":" + revision.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if ((string?)state["assignmentId"] != assignmentId || state["parentNotices"]?[noticeKey] is not JsonObject notice ||
                 (string?)notice["state"] != "pending" || expectedOutcome is not null &&
                 ((string?)notice["outcome"] != expectedOutcome || (string?)notice["summary"] != expectedSummary)) return (false, false);
             notice["state"] = "sent"; notice["disposition"] = disposition;

@@ -12,6 +12,49 @@ public sealed class AssignmentApiTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
+    [DataRow("spawn")]
+    [DataRow("delegation")]
+    [DataRow("coordinator")]
+    public async Task RepeatedOutcomesInOneGenerationSurviveRestart(string source)
+    {
+        var coordinator = source == "coordinator";
+        if (coordinator) source = "delegation";
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        var options = new ConductorOptions { DataDirectory = dir, ServiceId = "outcome-revisions",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] };
+        var first = new Conductor(options, [agent.Adapter]); string parent, child, generation;
+        await using (var client = await TestClient.ConnectAsync(first))
+        {
+            async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+            parent = await New(); child = await New();
+            first.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+            first.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            if (source == "spawn") first.Store.CommitSpawnAssignment(child, "revision-task");
+            else { first.ReplyMailbox.Accept("revision-task", parent, child, "work", delegation: true, coordinatorLifecycle: coordinator); first.ReplyMailbox.MarkStarted("revision-task", child); first.ReplyMailbox.MarkDelivered("revision-task", child); }
+            generation = (string)(source == "spawn" ? first.Store.FindSpawnAssignment("revision-task", child) : first.ReplyMailbox.FindAssignment("revision-task", child))!["generation"]!;
+            async Task Update(string outcome, string summary, int revision) => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+                ["source"] = source, ["assignmentId"] = "revision-task", ["generation"] = generation, ["expectedRevision"] = revision,
+                ["operationId"] = "op-" + revision, ["outcome"] = outcome, ["summary"] = summary,
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
+            await Update("blocked", "first outcome", 1); await Update("open", "", 2);
+            Assert.AreEqual(1, first.ReplyMailbox.ReadManagedQueue(parent, 20).Count);
+        }
+        await first.DisposeAsync();
+        var resumedAgent = new LifecycleAgent("kimi", canDelete: true);
+        await using var resumed = new Conductor(options, [resumedAgent.Adapter]);
+        await using var resumedClient = await TestClient.ConnectAsync(resumed);
+        await resumedClient.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = source,
+            ["assignmentId"] = "revision-task", ["generation"] = generation, ["expectedRevision"] = 3, ["operationId"] = "op-3",
+            ["outcome"] = "completed", ["summary"] = "second outcome", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = resumed.Store.Get(child)!.PeerToken } });
+        var notices = resumed.ReplyMailbox.ReadManagedQueue(parent, 20);
+        Assert.AreEqual(2, notices.Count);
+        StringAssert.Contains((string)notices[0]["text"]!, "first outcome");
+        StringAssert.Contains((string)notices[1]["text"]!, "second outcome");
+        Assert.AreNotEqual((string)notices[0]["id"]!, (string)notices[1]["id"]!);
+    }
+
+    [TestMethod]
     public async Task UnacknowledgedNativeReportDoesNotRetireOutcomeNotice()
     {
         var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
@@ -28,12 +71,12 @@ public sealed class AssignmentApiTests
         service.Store.TransitionSpawnAssignment(child, "unacked-task", child, 1, "finish", "completed", "done",
             generation: generation, parentNotice: true);
         var id = service.ReportStorage.Reserve(new ReportIdentity("native:unconfirmed-test", child, parent, ReportCause.Native,
-            AssignmentId: "unacked-task", AssignmentGeneration: generation, AssignmentOutcome: "completed", AssignmentSummary: "done")).ReportId;
+            AssignmentId: "unacked-task", AssignmentGeneration: generation, AssignmentOutcome: "completed", AssignmentSummary: "done", AssignmentRevision: 2)).ReportId;
         using (var capture = service.ReportStorage.OpenCapture(id))
         { capture.Append("answer"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture); }
         service.ReconcileSpawnParentNotices(parent);
         Assert.IsFalse(service.ReportStorage.GetReport(id).ProducerAck);
-        Assert.AreEqual("notice", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["disposition"]);
+        Assert.AreEqual("notice", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation + ":2"]?["disposition"]);
         Assert.AreEqual(1, service.ReplyMailbox.ReadManagedQueue(parent, 20).Count);
     }
 
@@ -71,9 +114,9 @@ public sealed class AssignmentApiTests
         Assert.AreEqual(0, service.ReplyMailbox.ReadManagedQueue(parent, 20, includeNotices: false).Count, "archived parents do not receive service notices");
         StringAssert.Contains((string)messages[0]["text"]!, "result is ready");
         StringAssert.Contains((string)messages[0]["text"]!, outcome);
-        Assert.AreEqual("sent", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["state"]);
+        Assert.AreEqual("sent", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation + ":2"]?["state"]);
         var id = service.ReportStorage.Reserve(new ReportIdentity("native-late:" + generation, child, parent, ReportCause.Native,
-            AssignmentId: "fallback-task", AssignmentGeneration: generation, AssignmentOutcome: outcome, AssignmentSummary: "result is ready")).ReportId;
+            AssignmentId: "fallback-task", AssignmentGeneration: generation, AssignmentOutcome: outcome, AssignmentSummary: "result is ready", AssignmentRevision: 2)).ReportId;
         using (var capture = service.ReportStorage.OpenCapture(id))
         {
             capture.Append("native final text"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture);
@@ -108,7 +151,7 @@ public sealed class AssignmentApiTests
                     ["assignmentId"] = "restart-task", ["generation"] = generation, ["outcome"] = "failed", ["summary"] = "failure details",
                     ["operationId"] = "finish", ["expectedRevision"] = 1,
                     ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
-                Assert.AreEqual("pending", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["state"]);
+                Assert.AreEqual("pending", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation + ":2"]?["state"]);
             }
             finally { service.ReplyMailbox.WriteFile = write; }
         }
@@ -118,7 +161,7 @@ public sealed class AssignmentApiTests
         var messages = restarted.ReplyMailbox.ReadManagedQueue(parent, 20);
         Assert.AreEqual(1, messages.Count);
         StringAssert.Contains((string)messages[0]["text"]!, "failure details");
-        Assert.AreEqual("sent", (string?)restarted.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["state"]);
+        Assert.AreEqual("sent", (string?)restarted.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation + ":2"]?["state"]);
     }
 
     [TestMethod]
@@ -142,8 +185,8 @@ public sealed class AssignmentApiTests
         await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, args.DeepClone());
         var messages = service.ReplyMailbox.ReadManagedQueue(parent, 20);
         Assert.AreEqual(1, messages.Count);
-        Assert.AreEqual("blocked", (string?)messages[0]["status"]);
-        Assert.AreEqual("need input", (string?)messages[0]["text"]);
+        StringAssert.Contains((string)messages[0]["text"]!, "blocked");
+        StringAssert.Contains((string)messages[0]["text"]!, "need input");
     }
 
     [TestMethod]
