@@ -93,7 +93,7 @@ internal sealed class CommandLine
 
         """;
 
-    static readonly string[] ServiceValues =
+    internal static readonly string[] ServiceValues =
         ["--pipe", "--data", "--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance"];
 
     /// <summary>The options an adapter host takes: those of the adapters, and where the service is.</summary>
@@ -102,7 +102,7 @@ internal sealed class CommandLine
     /// <summary>The adapters a host runs, as the service names them.</summary>
     public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp", "claude-acp", "codex-acp"];
     const string UpstreamAcpV2Option = "--upstream-acp-v2";
-    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--acp-v2", UpstreamAcpV2Option];
+    internal static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--acp-v2", UpstreamAcpV2Option];
 
     readonly List<(string Name, string? Value)> options = [];
 
@@ -343,7 +343,7 @@ internal sealed class CommandLine
     }
 
     /// <summary>The values with a fixed set, checked here so that a wrong one never reaches a started service or a task.</summary>
-    static void Check(string name, string value)
+    internal static void Check(string name, string value)
     {
         var ok = name switch
         {
