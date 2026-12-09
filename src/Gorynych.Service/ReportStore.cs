@@ -41,10 +41,10 @@ internal sealed record ReportPreview(string Text, bool Truncated, bool HasText, 
 // Shared by supporting hosts and legacy-terminal import. Never replace a known stop with success.
 internal static class ReportTerminalOutcome
 {
-    internal static string? Normalize(string? outcome) => outcome is "cancelled:client" or "cancelled:service" or "cancelled:unknown" ? "cancelled" : outcome;
+    internal static string? Normalize(string? outcome) => outcome is "cancelled:client" or "cancelled:service" or "cancelled:parent" or "cancelled:unknown" ? "cancelled" : outcome;
     internal static string CancelReason(string? outcome) => outcome switch
     {
-        "cancelled:client" => "client", "cancelled:service" => "service", _ => "unknown",
+        "cancelled:client" => "client", "cancelled:service" => "service", "cancelled:parent" => "parent", _ => "unknown",
     };
     internal static string From(JsonNode? result, bool failed)
     {

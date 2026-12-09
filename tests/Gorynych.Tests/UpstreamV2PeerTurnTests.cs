@@ -233,8 +233,9 @@ public sealed class UpstreamV2PeerTurnTests
 
     [TestMethod]
     [DataRow("user", true)]
-    [DataRow("parent", false)]
-    public void HeldReplyEvidenceRequiresUserOwner(string owner, bool valid)
+    [DataRow("parent", true)]
+    [DataRow("unknown", false)]
+    public void HeldReplyEvidenceRequiresKnownOwner(string owner, bool valid)
     {
         var id = Guid.NewGuid().ToString("N");
         var receipt = new UpstreamV2PeerReceipt("current-message");

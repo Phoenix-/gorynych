@@ -176,11 +176,16 @@ public sealed partial class Conductor
 
     internal async Task CompletionUserCancelAsync(string session, JsonNode? parameters, string origin = "client")
     {
+        // The native cancel and its hold happen before the independent completion abort.
+        await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, session, origin);
+        await CompletionAfterCancelAsync(session);
+    }
+
+    async Task CompletionAfterCancelAsync(string session)
+    {
         bool fenced = false; CompletionReminderRecovery? saved = null;
         try
         {
-            // Deliver user cancellation before waiting on the independent completion abort.
-            await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, session, origin);
             try { saved = BeginCompletionMembershipMutation("test-only/participant-policy", new JsonObject { ["sessionId"] = session }, out fenced); }
             catch (Exception e) when (e is JsonRpcException or InvalidOperationException or IOException or UnauthorizedAccessException)
             { /* Cancellation of user work must remain available. */ }

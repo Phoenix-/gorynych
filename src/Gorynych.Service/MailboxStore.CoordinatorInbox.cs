@@ -28,6 +28,15 @@ internal sealed partial class MailboxStore
                 .Select(item => item.DeepClone().AsObject()).ToArray();
     }
 
+    internal JsonObject? PendingParentStopLift(string recipient, string parent, long after)
+    {
+        lock (gate) return entries.OfType<JsonObject>().FirstOrDefault(item =>
+            (string?)item["recipient"] == recipient && (string?)item["sender"] == parent &&
+            (long?)item["sequence"] > after && IsPending(item) &&
+            ((bool?)item["parentMessage"] == true || (bool?)item["spawnAssignment"] == true) &&
+            item["replyTo"] is null && (bool?)item["expectReply"] != true)?.DeepClone().AsObject();
+    }
+
     static void SetCoordinatorNotice(string assignmentId, JsonObject assignment, long sequence, string kind)
     {
         var generation = (string)assignment["generation"]!;

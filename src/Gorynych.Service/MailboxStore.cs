@@ -282,7 +282,9 @@ internal sealed partial class MailboxStore
         {
             var original = pending.First(e => (string?)e["sender"] == sender);
             var notice = new JsonObject { ["id"] = Guid.NewGuid().ToString("N"), ["sequence"] = ++sequence,
-                ["sender"] = "service", ["recipient"] = sender, ["text"] = $"Your waiting messages to session_id {recipient} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend.",
+                ["sender"] = "service", ["recipient"] = sender, ["text"] = hold.Owner == "parent"
+                    ? $"Your waiting messages to session_id {recipient} are held because its parent stopped that session. They will be delivered when the parent or the user resumes it; do not resend."
+                    : $"Your waiting messages to session_id {recipient} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend.",
                 ["delivered"] = false, ["delivery"] = "queue" };
             if (original["machineOrigin"] is JsonObject origin)
             {

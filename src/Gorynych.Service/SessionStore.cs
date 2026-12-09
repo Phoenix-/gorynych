@@ -14,6 +14,8 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SessionHold? Hold { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PendingStopLine { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonArray? HoldNoticeBacklog { get; set; }
     /// <summary>A changed driver must open successfully before journal-only fallback is allowed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -124,6 +126,8 @@ public sealed class SessionRecord
 public sealed class SessionHold
 {
     public string Owner { get; set; } = "user";
+    public string? Parent { get; set; }
+    public string? Reason { get; set; }
     public DateTimeOffset Since { get; set; }
     public long Sequence { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -408,7 +412,8 @@ public sealed partial class SessionStore
     static SessionRecord Clone(SessionRecord r) => new()
     {
         SessionId = r.SessionId, Agent = r.Agent, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
-        Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Since = r.Hold.Since, Sequence = r.Hold.Sequence, NoticesCaptured = r.Hold.NoticesCaptured },
+        Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Parent = r.Hold.Parent, Reason = r.Hold.Reason, Since = r.Hold.Since, Sequence = r.Hold.Sequence, NoticesCaptured = r.Hold.NoticesCaptured },
+        PendingStopLine = r.PendingStopLine,
         HoldNoticeBacklog = r.HoldNoticeBacklog?.DeepClone().AsArray(),
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,

@@ -36,6 +36,9 @@ public sealed class PeersMailboxTests
     {
         var tools = PeersServer.Tools(true).ToDictionary(t => (string)t["name"]!);
         Assert.IsTrue(tools.ContainsKey("send_message"));
+        Assert.IsTrue(tools.ContainsKey("stop_session"));
+        CollectionAssert.AreEqual(new[] { "session_id" }, tools["stop_session"]["inputSchema"]!["required"]!.AsArray().Select(x => (string)x!).ToArray());
+        StringAssert.Contains((string)tools["stop_session"]["description"]!, "does not end its assignment");
         Assert.IsFalse(tools.ContainsKey("delegate_task"));
         Assert.IsTrue(tools.ContainsKey("reply_message"));
         Assert.IsFalse(tools.ContainsKey("ask_agent"));
@@ -60,6 +63,29 @@ public sealed class PeersMailboxTests
             new JsonObject { ["session_id"] = "session", ["text"] = "hello", ["machine"] = "work" }, CancellationToken.None);
         var receipt = JsonNode.Parse((string)response["content"]![0]!["text"]!);
         Assert.AreEqual("work", (string?)receipt?["machine"]);
+    }
+
+    [TestMethod]
+    public async Task StopSessionPassesParentIdentityAndReason()
+    {
+        var route = Route((_, request, _) =>
+        {
+            Assert.AreEqual(GorynychProtocol.MethodStopSession, request.Method);
+            Assert.AreEqual("child", (string?)request.Params?["sessionId"]);
+            Assert.AreEqual("wrong direction", (string?)request.Params?["reason"]);
+            Assert.AreEqual("token", (string?)request.Params?["_meta"]?[GorynychProtocol.MetaPeerToken]);
+            return Task.FromResult<JsonNode?>(new JsonObject { ["status"] = "held", ["cancelRequested"] = true });
+        });
+        using var http = new HttpClient(new FailHttp());
+        var response = await PeersServer.CallAsync(http, route, "token", null, "stop_session",
+            new JsonObject { ["session_id"] = "child", ["reason"] = "wrong direction" }, CancellationToken.None);
+        Assert.AreEqual(false, (bool?)response["isError"]);
+        var result = JsonNode.Parse((string)response["content"]![0]!["text"]!);
+        Assert.AreEqual(true, (bool?)result?["cancelRequested"]);
+        var outside = await PeersServer.CallAsync(http, null, null, null, "stop_session",
+            new JsonObject { ["session_id"] = "child" }, CancellationToken.None);
+        Assert.AreEqual(true, (bool?)outside["isError"]);
+        StringAssert.Contains((string)outside["content"]![0]!["text"]!, "only stop your own immediate child");
     }
 
     static PeersServer.ServiceRoute Route(Func<int, JsonRpcRequest, JsonRpcConnection, Task<JsonNode?>> handler, double seconds = 2)

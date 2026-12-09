@@ -28,6 +28,19 @@ public sealed class OutsideMailboxTests
     static JsonNode Payload(JsonNode? response) => JsonNode.Parse((string)response!["result"]!["content"]![0]!["text"]!)!;
 
     [TestMethod]
+    public async Task OutsideStopSessionExplainsTheParentRule()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "outside-stop" }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var result = await Call(client, A, "stop_session", new JsonObject { ["session_id"] = "child" });
+        Assert.AreEqual(true, (bool?)result?["result"]?["isError"]);
+        var text = (string)result!["result"]!["content"]![0]!["text"]!;
+        StringAssert.Contains(text, "only stop your own immediate child");
+        StringAssert.Contains(text, "ask the user");
+    }
+
+    [TestMethod]
     public async Task OutsideSendAndReplyReportHeld()
     {
         var agent = new LifecycleAgent("kimi", canDelete: true);

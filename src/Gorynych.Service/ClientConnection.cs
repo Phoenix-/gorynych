@@ -257,6 +257,8 @@ internal sealed class ClientConnection
         }
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
+        if (PeerMachine is not null && request.Method == GorynychProtocol.MethodStopSession)
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, Conductor.StopSessionRule);
         if (PeerMachine is not null || request.Method.StartsWith("_gorynych/peer/", StringComparison.Ordinal))
             throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
         if (request.Params?["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId)
@@ -343,6 +345,8 @@ internal sealed class ClientConnection
                 return await conductor.DelegateTaskAsync(request, ct);
             case GorynychProtocol.MethodSendMessage:
                 return await conductor.SendMessageAsync(request, reply: false, ct);
+            case GorynychProtocol.MethodStopSession:
+                return await conductor.StopSessionAsync(request, ct);
             case GorynychProtocol.MethodRequestReply:
                 return await conductor.SendMessageAsync(request, reply: false, ct, expectReply: true);
             case GorynychProtocol.MethodObserveCompletionGroup:

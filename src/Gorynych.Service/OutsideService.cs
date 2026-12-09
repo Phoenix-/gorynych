@@ -75,6 +75,7 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
     {
         var name = (string?)call?["name"];
         var args = call?["arguments"] as JsonObject ?? [];
+        if (name == "stop_session") return OutsideTools.ToolResult(OutsideTools.CouldNotDo(Conductor.StopSessionRule), isError: true, modern);
         if (name is not ("list_sessions" or "read_session" or "ask_agent" or "send_message" or "reply_message" or "receive_messages" or "read_report"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown tool: {name}");
         try

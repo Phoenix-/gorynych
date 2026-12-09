@@ -134,11 +134,11 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 
 ## Stop and hold
 
-**Status:** specified 2026-12-08; stage 1 is built. The durable user hold gates
+**Status:** specified 2026-12-08; stages 1 and 2 are built. The durable hold gates
 mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
 mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
 Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
-receipts identify the user hold; senders with waiting mail get one queued service notice per hold.
+receipts identify the user or parent hold; senders with waiting mail get one queued service notice per hold.
 Notice obligations survive restart and retry if mailbox capacity or storage is unavailable.
 For a machine sender, an original return route pruned after its 24-hour retention cannot
 authenticate a first notice; a definite refusal marks that notice failed and later notices continue.
@@ -148,7 +148,8 @@ not-yet-inserted mailbox prompt fails its entries definitively and notifies loca
 outside senders; an inserted prompt stays in the cancelled turn. A machine-peer sender gets no
 failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
-Stages 2 and 3 remain future work.
+Parent `stop_session` and its durable hold, parent-held receipts and lifting are built.
+The session retains the stop line until the next mailbox turn or a client prompt. Stage 3 remains future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -189,7 +190,7 @@ reply, no service notice, reminder, coordinator batch or child report. Messages 
 accepted and wait in the mailbox in order. A held session's running work is already
 cancelled, so steering has nothing to join.
 
-What is not held: the person's own prompts (they lift a user hold, below), answers to
+What is not held: the person's own prompts (they lift a hold, below), answers to
 approvals and questions, and work that is not a turn, such as listing, reading reports or
 archiving.
 
@@ -211,8 +212,11 @@ archiving.
   In both cases they keep their envelopes, so the
   model sees which text is the person's and which came from whom.
 - **Lifting a parent hold.** The parent's next `send_message` to that child, or a client
-  prompt. The parent's message starts the turn, carrying the other held messages as one batch
-  after it.
+  prompt. Held mail, including the parent's message, is delivered in mailbox order. The next
+  mailbox turn starts with the service line; eligible held messages can join it by steering,
+  otherwise they follow via the ordinary queue. A client prompt clears any pending stop line.
+  A parent message that lifts the hold returns `accepted` with `delivery: "queue"`, even if
+  steering was requested, so it cannot overtake the held mail.
 - **What the stopped session sees.** The batch that ends a parent hold starts with one service
   line: the previous turn was stopped by the parent, with its `reason` if given. A user hold
   needs no line: the person is the one who typed.
@@ -243,7 +247,11 @@ that turn. A message that needs a turn of its own (see
 ### Persistence and the wire
 
 The hold is stored with the session's overlay and survives a service restart; a restart never
-lifts it. A host that holds prompts itself (an upstream ACP v2 connection) answers prompts it
+lifts it. If the overlay cannot be saved and the service then crashes, the previous hold state
+can return; the parent's next `send_message` or a client prompt lifts a restored parent hold.
+The pending service line is cleared durably before forwarding, so a crash at that boundary can
+lose the line but cannot make it appear twice.
+A host that holds prompts itself (an upstream ACP v2 connection) answers prompts it
 had not inserted with `-32800` on cancel; while the sending conductor remains running it marks
 such mailbox entries not delivered and notifies local and outside senders, who can send them
 again after the session resumes. Machine-peer failure notices and definite recovery across a
@@ -256,8 +264,8 @@ without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
 1. **Built:** the user hold: set on a client cancel, gate every automatic turn start, lift on a client
    prompt with held messages delivered as described, `held` results and notices, `list_agents`
    status, persistence.
-2. **Future:** `stop_session` for a parent, the parent hold and its lifting rules, the service line,
-   and the optional client hold metadata and explicit release method.
+2. **Built:** `stop_session`, parent hold and lifting, parent-held receipts, and the service line.
+   Client hold metadata and an explicit release method remain future work.
 3. **Future:** batches across senders.
 
 ## Outside agents

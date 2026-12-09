@@ -455,7 +455,7 @@ nothing changes the native configuration of any agent.
 
 ## Messages between agents
 
-The managed tools include `send_message` and `reply_message`, with `receive_messages` for
+The managed tools include `send_message`, `reply_message` and `stop_session`, with `receive_messages` for
 outside agents. [messaging.md](messaging.md) specifies tool and wire contracts, durable
 acceptance, queued delivery and automatic wake, external identity and long-poll reception,
 retention, failure and compatibility. Managed prompts carry `gorynych/mailboxMessage` in
@@ -464,6 +464,11 @@ retention, failure and compatibility. Managed prompts carry `gorynych/mailboxMes
 first prompt carry `gorynych/assignmentId`; the managed spawn result exposes it as
 `assignment_id`. New assignments also have explicit outcome records; see
 [assignment outcomes](messaging.md#explicit-assignment-outcomes). A turn result alone does not complete one.
+`stop_session` uses `_gorynych/stop_session` with the peer token, `sessionId` and optional
+`reason`. Only a session's immediate spawned parent can call it. The result states whether a
+running turn was sent a cancel and whether a parent hold was saved or the user already held it.
+The parent hold persists and gates automatic turns until a client prompt or the parent's
+next `send_message` lifts it; see [Stop and hold](messaging.md#stop-and-hold).
 
 ## Machine peers
 
@@ -899,7 +904,7 @@ and approval behavior depend on Kimi. Full access from a restricted caller requi
 confirmation, even when the spawn was user-requested.
 
 For a cancelled hosted turn, the report header and `read_report` include `cancelReason`:
-`client` or `service` when the host recorded that origin for a cancel sent to this exact active
+`client`, `parent` or `service` when the host recorded that origin for a cancel sent to this exact active
 capture; otherwise `unknown`. This is observed cancellation evidence, not proof that the
 cancel caused the native terminal. Conflicting origins, a racing terminal, legacy and in-process
 captures use `unknown`. Permission denials alone are not attributed as the cause.

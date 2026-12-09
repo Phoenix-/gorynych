@@ -82,6 +82,22 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
+    public void ParentHoldNoticeIsDeduplicatedAndNamesParent()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("one", "sender", "target", "one");
+        mailbox.Accept("two", "sender", "target", "two");
+        var hold = new SessionHold { Owner = "parent", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
+        CollectionAssert.AreEqual(new[] { "sender" }, mailbox.EnqueueHoldNotices("target", hold));
+        var reopened = new MailboxStore(path);
+        Assert.AreEqual(0, reopened.EnqueueHoldNotices("target", hold).Length);
+        var notice = reopened.Read("sender", 0, 100, pendingOnly: true).Single();
+        StringAssert.Contains((string?)notice["text"], "parent stopped");
+        StringAssert.Contains((string?)notice["text"], "parent or the user");
+    }
+
+    [TestMethod]
     public void HoldNoticePostWriteFaultDoesNotDuplicate()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json"); var mailbox = new MailboxStore(path);
@@ -281,6 +297,95 @@ public sealed class MailboxDeliveryTests
             await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held first")) && target.Prompts.Any(p => p.Contains("held second")), "queued fallback").WaitAsync(Wait);
             Assert.AreEqual(2, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback uses ordinary separate mailbox turns");
         }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentReleaseSteersHeldMailIntoMailboxTurn()
+    {
+        var parent = new Peer("alpha"); var sender = new Peer("gamma"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, sender, target);
+        service.Store.Update(target.Id, "beta", r => r.ParentSessionId = parent.Id, durable: true);
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = target.Id,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token } });
+        var held = await Send(client, sender, target.Id, "waiting message", "wait-for-parent", delivery: "queue");
+        Assert.AreEqual("held", (string?)held?["status"]);
+        await Send(client, sender, target.Id, "second waiting message", "wait-for-parent-two", delivery: "queue");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = async (_, _, _) => { entered.TrySetResult(); await finish.Task.WaitAsync(Wait); };
+        try
+        {
+            var receipt = await Send(client, parent, target.Id, "resume child", "parent-resume");
+            Assert.AreEqual("accepted", (string?)receipt?["status"]);
+            await entered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Steers.Any(s => s.Contains("second waiting message")), "held message steered").WaitAsync(Wait);
+        }
+        finally { finish.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentReleaseIsQueuedBehindEarlierHeldMessagesEvenIfSteerRequested()
+    {
+        var parent = new Peer("alpha"); var sender = new Peer("gamma"); var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, sender, target);
+        service.Store.Update(target.Id, "beta", r => r.ParentSessionId = parent.Id, durable: true);
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = target.Id,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token } });
+        foreach (var name in new[] { "A", "B", "C" }) await Send(client, sender, target.Id, name, "fifo-" + name, delivery: "queue");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new ConcurrentQueue<string>();
+        target.Prompt = async (_, prompt, _) =>
+        {
+            var joined = string.Join("\n", prompt.Prompt.OfType<TextContent>().Select(b => b.Text));
+            observed.Enqueue(joined);
+            if (joined.Contains("message_id fifo-A")) { entered.TrySetResult(); await finish.Task.WaitAsync(Wait); }
+        };
+        try
+        {
+            var receipt = await Send(client, parent, target.Id, "lifting L", "fifo-L", delivery: "steer");
+            Assert.AreEqual("accepted", (string?)receipt?["status"]); Assert.AreEqual("queue", (string?)receipt?["delivery"]);
+            await entered.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => target.Steers.Any(s => s.Contains("message_id fifo-C")), "B and C steered in order").WaitAsync(Wait);
+            Assert.IsFalse(target.Steers.Any(s => s.Contains("lifting L")));
+            var batch = target.Steers.Single(s => s.Contains("message_id fifo-C"));
+            Assert.IsTrue(batch.IndexOf("message_id fifo-B", StringComparison.Ordinal) < batch.IndexOf("message_id fifo-C", StringComparison.Ordinal));
+            finish.TrySetResult();
+            await LinkHarness.Until(() => observed.Any(s => s.Contains("lifting L")), "L delivered after A").WaitAsync(Wait);
+        }
+        finally { finish.TrySetResult(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SelectedMailReceivesStopLineAfterParentRelease()
+    {
+        var parent = new Peer("alpha"); var sender = new Peer("gamma"); var target = new Peer("beta");
+        await using var service = Create(TestDirs.New(), parent, sender, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, sender, target);
+        service.Store.Update(target.Id, "beta", r => r.ParentSessionId = parent.Id, durable: true);
+        using var selected = new ManualResetEventSlim(); using var proceed = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "selected-before-hold") { selected.Set(); proceed.Wait(Wait); } };
+        var delivered = new TaskCompletionSource<PromptRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = (_, prompt, _) => { delivered.TrySetResult(prompt); return Task.CompletedTask; };
+        try
+        {
+            await Send(client, sender, target.Id, "selected peer", "selected-before-hold");
+            Assert.IsTrue(await Task.Run(() => selected.Wait(Wait)));
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStopSession, new JsonObject { ["sessionId"] = target.Id,
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token } });
+            var result = await Send(client, parent, target.Id, "resume", "release-selected");
+            Assert.AreEqual("accepted", (string?)result?["status"]);
+            proceed.Set();
+            var prompt = await delivered.Task.WaitAsync(Wait);
+            StringAssert.StartsWith(((TextContent)prompt.Prompt[0]).Text, $"[Your previous turn was stopped by your parent session {parent.Id}]");
+            StringAssert.Contains(((TextContent)prompt.Prompt[1]).Text, "selected peer");
+        }
+        finally { proceed.Set(); }
     }
 
     [TestMethod]

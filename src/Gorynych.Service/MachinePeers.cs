@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 
 namespace Gorynych.Service;
@@ -191,6 +192,7 @@ internal sealed class MachinePeers : IAsyncDisposable
                             ? throw new JsonRpcException(JsonRpcException.InvalidRequest, "Peer handshake is not complete")
                             : request.Method == "_gorynych/peer/sessions" ? Task.FromResult<JsonNode?>(localSessions(request.Params))
                             : request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice" ? receiveMessage(Name, request, ct)
+                            : request.Method == GorynychProtocol.MethodStopSession ? throw new JsonRpcException(JsonRpcException.InvalidRequest, Conductor.StopSessionRule)
                             : throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
                         rpc.NotificationHandler = (method, _) => { if (method == "_gorynych/peer/sessions_changed") directory.Changed(rpc); return Task.CompletedTask; };
                         rpc.Start();

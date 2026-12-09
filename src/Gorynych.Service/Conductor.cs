@@ -276,7 +276,7 @@ public sealed partial class Conductor : IAsyncDisposable
         Directory.CreateDirectory(journalDirectory);
         store = new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
         store.ReconcileSpawnAssignments();
-        foreach (var r in store.All().Where(r => (r.Hold?.Owner == "user" || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
+        foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
             recoveredHeldSpawns.TryAdd(r.SessionId, 0);
         uiMetadata = new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
         if (options.CompletionConfiguration is { } configured &&
@@ -3489,30 +3489,31 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         using var use = await UseClientSessionAsync(client, prompt.SessionId, prompt.Meta, ct);
         if (IsStopping(HostOf(use.Record).Name)) throw Unavailable(HostOf(use.Record).Name);
-        var liftedUserHold = false;
+        var liftedHold = false;
         var key = use.Feed.BeginPrompt(promptId);
         void PromptHanded()
         {
             use.Feed.ForwardedClientTurn = key;
             use.Feed.Handed(key);
-            var liftedHold = store.Get(prompt.SessionId)?.Hold;
-            if (liftedHold?.Owner != "user") return;
+            var previousHold = store.Get(prompt.SessionId)?.Hold;
+            if (previousHold is null && store.Get(prompt.SessionId)?.PendingStopLine is null) return;
             try
             {
                 lock (holdAdmissionGate) store.Update(prompt.SessionId, use.Record.Agent, r =>
                 {
-                    if (r.Hold?.Owner == "user")
-                    { r.Hold = null; liftedUserHold = true; }
+                    if (r.Hold is not null)
+                    { r.Hold = null; liftedHold = true; }
+                    r.PendingStopLine = null;
                 }, durable: true);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { ServiceLog.Warn($"{prompt.SessionId}: lifted user hold could not be saved: {e.Message}"); }
-            if (liftedUserHold)
+            { ServiceLog.Warn($"{prompt.SessionId}: lifted hold could not be saved: {e.Message}"); }
+            if (liftedHold)
             {
                 QueueHoldNotices(prompt.SessionId);
                 _ = Task.Run(() =>
                 {
-                    try { ForgetSettledHoldNoticeLedger(prompt.SessionId, liftedHold); }
+                    try { if (previousHold is not null) ForgetSettledHoldNoticeLedger(prompt.SessionId, previousHold); }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                     { ServiceLog.Warn($"hold notice ledger cleanup for {prompt.SessionId}: {e.Message}"); }
                 });
@@ -3580,7 +3581,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 (insertion is null || insertion.Journaled))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
-            if (liftedUserHold) { QueueMailbox(prompt.SessionId); QueueReportDeliveries(prompt.SessionId); QueueRecoveredHeldSpawn(prompt.SessionId); }
+            if (liftedHold) { QueueMailbox(prompt.SessionId); QueueReportDeliveries(prompt.SessionId); QueueRecoveredHeldSpawn(prompt.SessionId); }
             // A fallback steering call waits only for the handoff; if the turn never got that far, it
             // learns why here rather than waiting for a turn that did not start.
             if (handedSignal is { Task.IsCompleted: false })
@@ -3699,7 +3700,7 @@ public sealed partial class Conductor : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             if (request.Origin is MailboxInsertOrigin && store.Get(request.SessionId)?.Hold is not null)
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
-            if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required ||
+            if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required && feed.ForwardedMailboxTurn != required ||
                 request.RequiredTurnId is { } requiredId && feed.HasEndMark(requiredId)))
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
@@ -7055,7 +7056,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 ["agent"] = r.Agent,
                 ["title"] = r.Title,
                 ["cwd"] = FolderPath.Normalize(r.Cwd),
-                ["status"] = r.Hold?.Owner == "user" ? "held (stopped by the user)" : live ? "open" : "saved",
+                ["status"] = r.Hold?.Owner == "user" ? "held (stopped by the user)" : r.Hold?.Owner == "parent" ? "held (stopped by its parent)" : live ? "open" : "saved",
                 ["updated_at"] = r.UpdatedAt.ToString("O", CultureInfo.InvariantCulture),
                 ["parent_session_id"] = r.ParentSessionId,
             };
@@ -7086,7 +7087,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var rows = new JsonArray();
         foreach (var (record, live) in entries.Skip(offset).Take(options.ListPageSize))
             rows.Add((JsonNode)new JsonObject { ["session_id"] = record.SessionId, ["agent"] = record.Agent,
-                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = record.Hold?.Owner == "user" ? "held (stopped by the user)" : live ? "open" : "saved",
+                ["title"] = record.Title, ["cwd"] = FolderPath.Normalize(record.Cwd), ["status"] = record.Hold?.Owner == "user" ? "held (stopped by the user)" : record.Hold?.Owner == "parent" ? "held (stopped by its parent)" : live ? "open" : "saved",
                 ["updated_at"] = record.UpdatedAt.ToString("O", CultureInfo.InvariantCulture), ["parent"] = record.ParentSessionId });
         return new JsonObject { ["sessions"] = rows, ["nextCursor"] = offset + rows.Count < entries.Count ? EncodeCursor(offset + rows.Count) : null };
     }

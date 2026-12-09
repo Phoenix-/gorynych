@@ -170,11 +170,12 @@ public sealed partial class Conductor
                 if (response?["messageId"] is not JsonValue id || !id.TryGetValue<string>(out var messageId) ||
                     !Guid.TryParseExact(messageId, "N", out _) || messageId != messageId.ToLowerInvariant())
                     throw new IOException("Invalid peer acceptance");
-                var held = (string?)response?["status"] == "held" && (string?)response?["heldBy"] == "user";
+                var heldBy = (string?)response?["heldBy"];
+                var held = (string?)response?["status"] == "held" && heldBy is "user" or "parent";
                 if (!held && response?["status"] is not null && (string?)response["status"] != "accepted")
                     throw new IOException("Invalid peer acceptance status");
                 var receipt = new JsonObject { ["messageId"] = messageId, ["status"] = held ? "held" : "accepted" };
-                if (held) receipt["heldBy"] = "user";
+                if (held) receipt["heldBy"] = heldBy;
                 return receipt;
             }
             catch (Exception e) when (e is IOException or TimeoutException or ObjectDisposedException || e is OperationCanceledException && !ct.IsCancellationRequested)
@@ -200,8 +201,8 @@ public sealed partial class Conductor
         JsonObject Receipt(string id)
         {
             var item = mailbox.Find(id);
-            var held = item is not null && (bool?)item["delivered"] != true && store.Get(target)?.Hold?.Owner == "user";
-            return new JsonObject { ["messageId"] = id, ["status"] = held ? "held" : "accepted", ["heldBy"] = held ? "user" : null };
+            var heldBy = item is not null && (bool?)item["delivered"] != true ? store.Get(target)?.Hold?.Owner : null;
+            return new JsonObject { ["messageId"] = id, ["status"] = heldBy is "user" or "parent" ? "held" : "accepted", ["heldBy"] = heldBy };
         }
         var text = RequiredMailboxText(request.Params, "text");
         var key = RequiredMailboxText(request.Params?["_meta"], "gorynych/idempotencyKey");
@@ -224,7 +225,8 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid sender identity");
         var origin = new JsonObject { ["sessionId"] = fromSession, ["agent"] = agent, ["title"] = title, ["machine"] = peer, ["fullAccess"] = senderFullAccess };
         if (holdNotice && (automatic || inReplyTo is null ||
-            text != $"Your waiting messages to session_id {fromSession} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend."))
+            text != $"Your waiting messages to session_id {fromSession} are held because the user stopped that session. They will be delivered when the user prompts it again; do not resend." &&
+            text != $"Your waiting messages to session_id {fromSession} are held because its parent stopped that session. They will be delivered when the parent or the user resumes it; do not resend."))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid hold notice correlation");
         try
         {
