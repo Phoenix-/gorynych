@@ -23,7 +23,7 @@ namespace Gorynych.Service.Ahp;
 internal sealed class AhpEndpoint : IAsyncDisposable
 {
     /// <summary>The port <c>--ahp on</c> means.</summary>
-    public const int DefaultPort = 8766;
+    public const int DefaultPort = CommandLine.DefaultAhpPort;
 
     /// <summary>The token file in the data folder.</summary>
     public const string TokenFile = "ahp.token";

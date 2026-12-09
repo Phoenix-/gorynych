@@ -435,6 +435,7 @@ sealed class LinkHarness : IAsyncDisposable
 
     /// <summary>While set, a new connection waits for it.</summary>
     public TaskCompletionSource? ConnectGate { get; set; }
+    public Exception? ReconnectError { get; set; }
 
     public Func<RequestPermissionRequest, CancellationToken, Task<string>>? Approve { get; set; }
     public List<string> Notices { get; } = [];
@@ -482,6 +483,7 @@ sealed class LinkHarness : IAsyncDisposable
     async Task<(Stream, Stream)> ConnectAsync(CancellationToken ct)
     {
         if (ConnectGate is { } gate) await gate.Task.WaitAsync(ct);
+        if (ReconnectError is { } error) throw error;
         return Connect();
     }
 

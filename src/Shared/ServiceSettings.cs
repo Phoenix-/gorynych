@@ -5,7 +5,7 @@ using System.Globalization;
 
 namespace Gorynych.Service;
 
-/// <summary>Per-machine service options. Command-line options take precedence.</summary>
+/// <summary>Per-machine service options, read by the service and its starters. Command-line options take precedence.</summary>
 internal static class ServiceSettings
 {
     internal static readonly string[] Excluded = ["--pipe", "--data", "--console"];

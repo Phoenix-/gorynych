@@ -53,6 +53,12 @@ public sealed class ResumableLinkOptions
 /// </summary>
 public sealed class ResumableLink
 {
+    /// <summary>A startup error the caller can report without retrying the connection.</summary>
+    public sealed class StartupException(string message, int exitCode) : Exception(message)
+    {
+        public int ExitCode { get; } = exitCode;
+    }
+
     static readonly JsonSerializerOptions Wire = AcpJson.TextOptions;
     internal static readonly TimeSpan KeyedV2RetryWindow = TimeSpan.FromMinutes(2);
 
@@ -843,6 +849,12 @@ public sealed class ResumableLink
                 await GiveUpAsync(e.Message);
                 return;
             }
+            catch (StartupException e)
+            {
+                if (connection is not null) Drop(connection);
+                await GiveUpAsync(e.Message, exitCode: e.ExitCode);
+                return;
+            }
             catch (Exception e)
             {
                 reason = e.Message;
@@ -1148,7 +1160,7 @@ public sealed class ResumableLink
     }
 
     /// <param name="linkFailed">The link itself failed, not the connection to the service.</param>
-    async Task GiveUpAsync(string why, bool linkFailed = false)
+    async Task GiveUpAsync(string why, bool linkFailed = false, int exitCode = 1)
     {
         if (ended.Task.IsCompleted) return;
         Log(linkFailed ? why : $"gave up on the service: {why}");
@@ -1173,7 +1185,7 @@ public sealed class ResumableLink
             await AnswerAsync(request, Error(JsonRpcException.InternalError, linkFailed
                 ? $"The Gorynych bridge failed: {why}"
                 : $"The connection to the Gorynych service was lost: {why}"));
-        ended.TrySetResult(1);
+        ended.TrySetResult(exitCode);
     }
 
     /// <summary>A request of the link's own on a connection not yet in use (the handshake).</summary>

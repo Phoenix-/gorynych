@@ -215,7 +215,7 @@ internal static class ManagementCommand
             if (launch != StartResult.Ready)
             {
                 Console.Error.WriteLine("gorynych start: the service was not started; the stopped-all marker was left in place.");
-                return 1;
+                return launch == StartResult.InvalidOptions ? CommandLine.UsageExitCode : 1;
             }
             stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(5));
             if (stream is null)
@@ -325,7 +325,7 @@ internal static class ManagementCommand
         catch (TimeoutException) { return false; }
     }
 
-    internal enum StartResult { Ready, Refused, Failed }
+    internal enum StartResult { Ready, Refused, Failed, InvalidOptions }
 
     /// <summary>Starts according to the common launch policy and waits for the pipe.</summary>
     internal static async Task<StartResult> StartServiceAsync(string pipe, string dataDirectory, string? executable = null, TimeSpan? wait = null,
@@ -348,6 +348,11 @@ internal static class ManagementCommand
         {
             Console.Error.WriteLine($"gorynych start: {e.Message}; alternatively, let a client start it in the user's session");
             return StartResult.Refused;
+        }
+        catch (Exception e) when (e is InvalidDataException or UsageException)
+        {
+            Console.Error.WriteLine($"gorynych start: {e.Message}");
+            return StartResult.InvalidOptions;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

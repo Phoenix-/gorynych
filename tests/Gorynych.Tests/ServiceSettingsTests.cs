@@ -68,6 +68,15 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void OfflineStatusIncludesTheSettingsDiagnostic()
+    {
+        var dir = FileIn("""{"bogus":true}""");
+        var settings = StatusCommand.Report("unused", dir, null, [])["json"]!["settings"]!;
+        Assert.AreEqual(true, (bool?)settings["found"]);
+        StringAssert.Contains((string)settings["error"]!, $"{Path.Combine(dir, "settings.json")} (bogus)");
+    }
+
+    [TestMethod]
     public async Task StatusReportsStartupSnapshotInTextAndJson()
     {
         var dir = FileIn("""{"claudeModel":"file","noPeers":false,"unloadAfter":3}""");
@@ -164,5 +173,8 @@ public sealed class ServiceSettingsTests
         Assert.AreEqual(2, process.ExitCode, stderr);
         StringAssert.Contains(stderr, Path.Combine(dir, "settings.json"));
         StringAssert.Contains(stderr, key);
+        var log = File.ReadAllText(Directory.GetFiles(Path.Combine(dir, "logs"), "service-*.log").Single());
+        StringAssert.Contains(log, Path.Combine(dir, "settings.json"));
+        StringAssert.Contains(log, key);
     }
 }

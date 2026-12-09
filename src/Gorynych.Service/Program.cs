@@ -81,6 +81,15 @@ try
 }
 catch (InvalidDataException e)
 {
+    try
+    {
+        ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: false);
+        ServiceLog.Error($"service: {e.Message}");
+    }
+    catch (Exception logError) when (logError is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"gorynych: could not log the startup error: {logError.Message}");
+    }
     Console.Error.WriteLine($"gorynych: {e.Message}");
     return CommandLine.UsageExitCode;
 }

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Xml.Linq;
 using Gorynych.Acp.Hosting;
+using Gorynych.Management;
 using Gorynych.Outside;
 using Gorynych.Service;
 
@@ -36,6 +37,65 @@ public sealed class ServiceLaunchTests
     }
 
     [TestMethod]
+    public async Task InvalidDetachedSettingsPreventLaunchAndReadinessWait()
+    {
+        var data = TestDirs.New();
+        File.WriteAllText(Path.Combine(data, "settings.json"), """{"defaultAgent":"codex"}""");
+        var result = await ManagementCommand.StartServiceAsync("test", data, "service", extraArguments: ["--agents", "kimi"],
+            launch: (pipe, exe, args) => ServiceLaunch.Start(pipe, exe, args, true, _ => { }, _ => { },
+                decision: ServiceLaunch.Way.StartProcess,
+                startProcess: (_, _) => throw new AssertFailedException("invalid settings must prevent process launch")),
+            ready: () => throw new AssertFailedException("invalid settings must not wait for readiness"));
+        Assert.AreEqual(ManagementCommand.StartResult.InvalidOptions, result);
+    }
+
+    [TestMethod]
+    public void RegisteredTaskDoesNotValidateTheCallersSettings()
+    {
+        var data = TestDirs.New();
+        File.WriteAllText(Path.Combine(data, "settings.json"), """{"typo":true}""");
+        var taskRuns = 0;
+        var way = ServiceLaunch.Start("test", "service", ["--data", data], true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.RunTask, runTask: _ => { taskRuns++; return null; });
+        Assert.AreEqual(ServiceLaunch.Way.RunTask, way);
+        Assert.AreEqual(1, taskRuns);
+    }
+
+    [TestMethod]
+    [DataRow("acp")]
+    [DataRow("peer")]
+    [DataRow("start")]
+    public async Task DetachedStarterReportsSettingsErrorAsUsageError(string command)
+    {
+        if (ServiceLaunch.IsRemoteLogon()) Assert.Inconclusive("direct service launch requires the user's session");
+        var data = TestDirs.New();
+        DataFolder.Claim(data);
+        var path = Path.Combine(data, "settings.json");
+        File.WriteAllText(path, """{"claudeTransport":"wrong"}""");
+        var pipe = "settings-rejection-" + Guid.NewGuid().ToString("N");
+        string[] commandArgs = command switch { "acp" => ["--agent", "claude"], "start" => ["--all"], _ => [] };
+        if (command == "start") ManagementState.Write(data, ManagementState.Empty.WithStopped([], all: true));
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), [command, .. commandArgs, "--pipe", pipe, "--data", data])
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
+        })!;
+        try
+        {
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var message = await stderr;
+            Assert.AreEqual(2, process.ExitCode, message);
+            StringAssert.Contains(message, $"{path} (claudeTransport)");
+            Assert.IsFalse(Directory.Exists(Path.Combine(data, "logs")), "a detached service process would have logged the error");
+            if (command == "start") Assert.IsTrue(ManagementState.Read(data).StoppedAll);
+        }
+        finally
+        {
+            if (!process.HasExited) { process.Kill(); await process.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
     public async Task Update_DefersOnlyWhenLaunchIsRefused()
     {
         var deferred = await UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Refused));
@@ -44,6 +104,8 @@ public sealed class ServiceLaunchTests
         var ready = await UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Ready));
         Assert.IsFalse(ready.Deferred);
         await Assert.ThrowsExactlyAsync<PackageException>(() => UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Failed)));
+        await Assert.ThrowsExactlyAsync<UpdateCommand.InvalidLaunchOptionsException>(() =>
+            UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.InvalidOptions)));
     }
 
     [TestMethod]

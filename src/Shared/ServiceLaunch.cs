@@ -2,6 +2,8 @@
 // service the same way when its pipe is missing.
 using System.Diagnostics;
 using System.Security.Principal;
+using Gorynych.Management;
+using Gorynych.Service;
 
 namespace Gorynych.Outside;
 
@@ -46,6 +48,9 @@ internal static class ServiceLaunch
                 break;
             case Way.StartProcess:
                 checkDirect?.Invoke();
+                var command = CommandLine.Parse([.. args]);
+                var directory = command.Value("--data") is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
+                ServiceSettings.Load(directory, command);
                 log($"starting the service ({exe} {string.Join(' ', args.Select(DetachedProcess.Quote))})");
                 if (!(startProcess ?? DetachedProcess.Start)(exe, args))
                     warn("the process cannot break away from its job; closing its parent may stop the service and its sessions");

@@ -107,11 +107,15 @@ including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `h
 Each explicit command-line option wins over the corresponding file value, which wins over the built-in
 default. A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
 values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
-the key. The file is read on each service start, including restart/update; it is not reloaded live.
+the key. Before a detached launch, the starter checks the file against the service arguments and
+reports errors without waiting for the pipe. A service that starts directly or via the logon task
+also records startup settings errors in its service log. The file is read on each service start,
+including restart/update, and changes take effect at the next start.
 `start --all` remembers only the original flags, so file values are read afresh.
 `status` shows the settings path, whether it was found at service start and each supplied effective
 value and source (`file` or `flag`); `--json` exposes this in `settings`. When the running service
 does not provide this snapshot, the path and current file presence are shown and options are unavailable.
+With no running service, `status` also reports settings errors using the last saved flags, if present.
 `--ahp` turns on the [AHP face](ahp-face.md) for VS Code's Agents window, on `ws://127.0.0.1:<port>/ahp`
 (`on` is port 8766): off by default while it is built. Its token is `ahp.token` in the data
 folder, made at its first start. A port another process holds leaves the face off, said in the

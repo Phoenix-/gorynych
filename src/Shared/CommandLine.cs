@@ -10,13 +10,14 @@ internal sealed class UsageException(string? problem) : Exception(problem ?? "us
 }
 
 /// <summary>
-/// The service executable's command line: a command (none runs the service) and its options.
+/// The service executable's command line, shared with the processes that start it.
 /// Every option must be one the command knows, and an option that takes a value must have one,
 /// so a typo or <c>--help</c> never starts the service in the foreground.
 /// </summary>
 internal sealed class CommandLine
 {
     public const int UsageExitCode = 2;
+    internal const int DefaultAhpPort = 8766;
 
     public const string Usage = """
         Usage:
@@ -376,7 +377,7 @@ internal sealed class CommandLine
     public static int? AhpPortOf(string? value) => value switch
     {
         null or "off" => null,
-        "on" => Gorynych.Service.Ahp.AhpEndpoint.DefaultPort,
+        "on" => DefaultAhpPort,
         _ => int.Parse(value, CultureInfo.InvariantCulture),
     };
 

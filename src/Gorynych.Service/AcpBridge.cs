@@ -28,6 +28,11 @@ public static class AcpBridge
         {
             service = await ConnectOrStartAsync(pipe, serviceArgs);
         }
+        catch (Exception e) when (e is InvalidDataException or UsageException)
+        {
+            Console.Error.WriteLine($"gorynych acp: {e.Message}");
+            return CommandLine.UsageExitCode;
+        }
         catch (NotStartedException e)
         {
             Console.Error.WriteLine($"gorynych acp: {e.Message}");
@@ -46,8 +51,15 @@ public static class AcpBridge
         // The client that goes cancels a reconnect: no service is started for a bridge whose client is gone.
         var link = new ResumableLink(Console.OpenStandardInput(), Console.OpenStandardOutput(), async ct =>
         {
-            var again = await ConnectOrStartAsync(pipe, serviceArgs, ct);
-            return (again, again);
+            try
+            {
+                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct);
+                return (again, again);
+            }
+            catch (Exception e) when (e is InvalidDataException or UsageException)
+            {
+                throw new ResumableLink.StartupException(e.Message, CommandLine.UsageExitCode);
+            }
         }, LinkOptions(agent));
         return await link.RunAsync((service, service));
     }
