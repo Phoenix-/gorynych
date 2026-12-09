@@ -10,6 +10,7 @@ namespace Gorynych.Service;
 
 internal static class DoctorEnvironment
 {
+    internal const int OldCopiesWarningThreshold = 20;
     internal sealed record TaskInfo(bool Found, string? Executable, string? Arguments, string? LastRun, int? LastResult);
     internal sealed record Snapshot(string Install, string Data, string Pipe, string? RunningBuild, string? DiskBuild,
         bool PipeReachable, string? AclError, int? OldCount, bool Windows, TaskInfo? Task,
@@ -26,7 +27,7 @@ internal static class DoctorEnvironment
                 s.RunningBuild is not null && s.DiskBuild is not null && s.RunningBuild == s.DiskBuild ? null : "The running and installed builds could not be confirmed equal.",
                 new JsonObject { ["runningBuild"] = s.RunningBuild, ["diskBuild"] = s.DiskBuild }),
             new("data-acl", s.AclError is null ? "ok" : "warn", s.Data, null, s.AclError),
-            new("old-copies", s.OldCount is null ? "warn" : "ok", s.Install, s.OldCount?.ToString(), s.OldCount is null ? "Could not count old copies." : null,
+            new("old-copies", s.OldCount is null || s.OldCount > OldCopiesWarningThreshold ? "warn" : "ok", s.Install, s.OldCount?.ToString(), s.OldCount is null ? "Could not count old copies." : s.OldCount > OldCopiesWarningThreshold ? "These rollback copies are safe to delete once the current build works; setup will offer to clean them." : null,
                 new JsonObject { ["count"] = s.OldCount }),
         };
         if (!s.Windows)
@@ -43,9 +44,11 @@ internal static class DoctorEnvironment
             else
             {
                 var code = task.LastResult is { } last ? $"0x{unchecked((uint)last):X8}" : "unknown";
-                result.Add(new("logon-task", task.LastResult is 0 or 267011 ? "ok" : "warn", task.Executable,
-                    $"arguments: {task.Arguments ?? ""}; last run: {task.LastRun ?? "unknown"}; last result: {code}",
-                    task.LastResult is 0 or 267011 ? null : task.LastResult is { } lastCode && unchecked((uint)lastCode) == 0xC0000142
+                var alreadyRunning = task.LastResult is { } resultCode && unchecked((uint)resultCode) == 0x800710E0 && s.PipeReachable;
+                var taskOk = task.LastResult is 0 or 267011 || alreadyRunning;
+                result.Add(new("logon-task", taskOk ? "ok" : "warn", task.Executable,
+                    $"last run: {task.LastRun ?? "unknown"}; last result: {code}" + (alreadyRunning ? " (an instance was already running)" : ""),
+                    taskOk ? null : task.LastResult is { } lastCode && unchecked((uint)lastCode) == 0xC0000142
                         ? "The task may start in a dead session. End the disconnected session or reboot." : "Inspect the task's last result.",
                     new JsonObject { ["registered"] = true, ["executable"] = task.Executable, ["arguments"] = task.Arguments,
                         ["lastRun"] = task.LastRun, ["lastResult"] = code }));

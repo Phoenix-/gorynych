@@ -79,4 +79,58 @@ public sealed class DoctorEnvironmentTests
         Assert.IsFalse(DoctorEnvironment.IsOldCopy("other.old.exe"));
         Assert.IsFalse(DoctorEnvironment.IsOldCopy("Gorynych.Service.exe"));
     }
+
+    [TestMethod]
+    public void TaskResultAndDisplayFollowPipeAndVerbose()
+    {
+        var task = new DoctorEnvironment.TaskInfo(true, "service", "serve --pipe p", "2026-01-01", unchecked((int)0x800710e0));
+        var snapshot = new DoctorEnvironment.Snapshot("install", "data", "pipe", "build", "build", true, null, 21, true, task,
+            1, [new(1, "Active")], null, null);
+        var checks = DoctorEnvironment.Describe(snapshot);
+        var check = checks.Single(c => c.Name == "logon-task");
+        Assert.AreEqual("ok", check.Status); StringAssert.Contains(check.Version!, "an instance was already running");
+        Assert.IsFalse(DoctorCommand.FormatLine(check).Contains("serve --pipe p"));
+        StringAssert.Contains(DoctorCommand.FormatLine(check, true), "serve --pipe p");
+        Assert.AreEqual("serve --pipe p", (string?)DoctorCommand.ToJson(checks)["checks"]!.AsArray().Single(x => (string?)x?["name"] == "logon-task")?["details"]?["arguments"]);
+        Assert.AreEqual("warn", checks.Single(c => c.Name == "old-copies").Status);
+        StringAssert.Contains(checks.Single(c => c.Name == "old-copies").Hint!, "rollback");
+        Assert.AreEqual("warn", DoctorEnvironment.Describe(snapshot with { PipeReachable = false }).Single(c => c.Name == "logon-task").Status);
+        Assert.AreEqual("ok", DoctorEnvironment.Describe(snapshot with { OldCount = 20 }).Single(c => c.Name == "old-copies").Status);
+        var sessions = checks.Single(c => c.Name == "windows-sessions");
+        Assert.AreEqual("ok windows-sessions: current session 1; no other sessions of this user", DoctorCommand.FormatLine(sessions));
+    }
+
+    [TestMethod]
+    public void ForkFoundInDownloadsOrRunningProcessAndStockStaysDistinct()
+    {
+        var local = Path.Combine("root", "local"); var app = Path.Combine("root", "app");
+        var exe = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
+        var download = Path.Combine("root", "Downloads", "zed-gorynych-windows-x64");
+        var fork = Path.Combine(download, "zed-gorynych", exe);
+        var stock = Path.Combine(local, "Programs", "Zed", exe);
+        var files = new HashSet<string> { fork, stock };
+        var checks = DoctorClients.Check(local, app, "", files.Contains, _ => "{}", p => p == fork ? "1.2.3-dev" : "1.2.3", null, downloadParents: [download]);
+        Assert.AreEqual(fork, checks.Single(c => c.Name == "zed-gorynych").Path);
+        Assert.AreEqual(stock, checks.Single(c => c.Name == "zed").Path);
+        checks = DoctorClients.Check(local, app, "", files.Contains, _ => "{}", _ => null, null, runningPaths: [fork]);
+        Assert.AreEqual(fork, checks.Single(c => c.Name == "zed-gorynych").Path);
+        Assert.AreEqual(stock, checks.Single(c => c.Name == "zed").Path);
+    }
+
+    [TestMethod]
+    public void ForkVersionAndSiblingDiscovery()
+    {
+        var local = Path.Combine("root", "local"); var app = Path.Combine("root", "app");
+        var exe = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
+        var running = Path.Combine("root", "portable", exe);
+        var sibling = Path.Combine("root", "portable", "zed-gorynych", exe);
+        var files = new HashSet<string> { running, sibling };
+        var checks = DoctorClients.Check(local, app, "", files.Contains, _ => "{}", p => p == running ? "1.0.0" : "1.0.0-dev", null, runningPaths: [running]);
+        Assert.AreEqual(sibling, checks.Single(c => c.Name == "zed-gorynych").Path);
+        Assert.AreEqual(running, checks.Single(c => c.Name == "zed").Path);
+        files.Remove(sibling);
+        checks = DoctorClients.Check(local, app, "", files.Contains, _ => "{}", _ => "1.0.0-dev", null, runningPaths: [running]);
+        Assert.AreEqual(running, checks.Single(c => c.Name == "zed-gorynych").Path);
+        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed").Status);
+    }
 }

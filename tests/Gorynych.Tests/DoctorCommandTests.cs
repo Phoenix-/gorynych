@@ -32,7 +32,7 @@ public sealed class DoctorCommandTests
     [TestMethod]
     public void DoctorAcceptsOnlyJsonOption()
     {
-        Assert.AreEqual("doctor", CommandLine.Parse(["doctor", "--json"]).Command);
+        Assert.AreEqual("doctor", CommandLine.Parse(["doctor", "--json", "--verbose"]).Command);
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["doctor", "--data", "x"]));
     }
 }

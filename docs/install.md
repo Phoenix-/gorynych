@@ -30,7 +30,8 @@ thin script and the logic in the executable:
 ## `doctor`
 
 Run `Gorynych.Service doctor` for the local installation, harnesses, clients and Windows
-session, or add `--json` for a JSON object with a `checks` array. Checks are read-only and
+session, or add `--json` for a JSON object with a `checks` array. `--verbose` includes the
+logon task arguments in text output; JSON always includes them. Checks are read-only and
 never inspect authentication. Windows-only checks are reported as `skip` on other systems.
 
 Read-only. One line per check, each with `ok`, `warn`, `missing` or `fail`, and a hint for

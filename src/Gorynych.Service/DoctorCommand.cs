@@ -70,7 +70,16 @@ internal static class DoctorCommand
         finally { if (!process.HasExited) try { process.Kill(true); } catch (InvalidOperationException) { } }
     }
 
-    internal static async Task<int> RunAsync(bool json)
+    internal static string FormatLine(Check c, bool verbose = false)
+    {
+        var value = c.Path is null ? c.Version ?? (c.Status == "missing" ? "not found" : "") :
+            c.Path + (c.Version is null ? "" : " (" + c.Version + ")");
+        if (verbose && c.Name == "logon-task" && (string?)c.Details?["arguments"] is { Length: > 0 } arguments)
+            value += "; arguments: " + arguments;
+        return $"{c.Status} {c.Name}: {value}" + (c.Hint is null ? "" : "; " + c.Hint);
+    }
+
+    internal static async Task<int> RunAsync(bool json, bool verbose = false)
     {
         var checks = (await CheckAsync(ExecutableLocator.Find, ProbeAsync)).ToList();
         try { checks.AddRange(await DoctorEnvironment.CheckAsync()); }
@@ -80,7 +89,7 @@ internal static class DoctorCommand
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
         { checks.Add(new("clients", "warn", null, null, "Cannot inspect clients: " + e.Message)); }
         if (json) Console.WriteLine(ToJson(checks).ToJsonString());
-        else foreach (var c in checks) Console.WriteLine($"{c.Status} {c.Name}: {c.Path ?? "not found"}{(c.Version is null ? "" : " (" + c.Version + ")")}{(c.Hint is null ? "" : "; " + c.Hint)}");
+        else foreach (var c in checks) Console.WriteLine(FormatLine(c, verbose));
         return 0;
     }
 
