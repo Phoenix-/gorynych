@@ -251,10 +251,25 @@ public sealed partial class DshAdapterTests
         var switching = SetModeAsync(service, id, "full-access");
         await entered.Task.WaitAsync(Bound);
         var full = host.FullAccess;
-        await full.EndOutputAsync();
-        await full.Stopped.Task.WaitAsync(Bound);
-        release.TrySetResult();
-        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => switching);
+        var allowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        full.BeforeExit = () => allowExit.Task;
+        try
+        {
+            await full.EndOutputAsync();
+            await full.Stopped.Task.WaitAsync(Bound);
+            Assert.IsTrue(full.IsOpen(id), "EOF leaves the target process holding the writer until it exits");
+            release.SetResult();
+            await Assert.ThrowsExactlyAsync<TimeoutException>(() => switching.WaitAsync(TimeSpan.FromMilliseconds(500)),
+                "the rollback must wait for the process to release its writer");
+            Assert.AreEqual(0, CallsTo(host.ReadOnly, AcpMethods.Agent.SessionResume, id));
+        }
+        finally
+        {
+            release.TrySetResult();
+            allowExit.TrySetResult();
+        }
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => switching);
+        StringAssert.Contains(error.Message, "ended after resume");
         Assert.IsTrue(host.ReadOnly.IsOpen(id));
         var ran = false;
         host.ReadOnly.OnPrompt = _ => { ran = true; return Task.CompletedTask; };
