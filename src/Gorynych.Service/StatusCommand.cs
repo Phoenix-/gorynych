@@ -47,7 +47,7 @@ internal static class StatusCommand
         return status is null ? 1 : 0;
     }
 
-    static async Task<JsonObject?> TryStatusAsync(string pipe)
+    internal static async Task<JsonObject?> TryStatusAsync(string pipe)
     {
         NamedPipeClientStream? stream;
         try { stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(1)); }

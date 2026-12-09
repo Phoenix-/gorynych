@@ -10,7 +10,7 @@ namespace Gorynych.Service;
 
 internal static class DoctorCommand
 {
-    internal sealed record Check(string Name, string Status, string? Path, string? Version, string? Hint);
+    internal sealed record Check(string Name, string Status, string? Path, string? Version, string? Hint, JsonNode? Details = null);
     static readonly string[] Names = ["claude", "codex", "node", "npm", "claude-agent-acp", "codex-acp", "kimi", "dsh", "omp"];
 
     internal static async Task<IReadOnlyList<Check>> CheckAsync(Func<string, string?> find,
@@ -72,12 +72,18 @@ internal static class DoctorCommand
 
     internal static async Task<int> RunAsync(bool json)
     {
-        var checks = await CheckAsync(ExecutableLocator.Find, ProbeAsync);
+        var checks = (await CheckAsync(ExecutableLocator.Find, ProbeAsync)).ToList();
+        try { checks.AddRange(await DoctorEnvironment.CheckAsync()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
+        { checks.Add(new("gorynych", "warn", null, null, "Cannot inspect installation: " + e.Message)); }
+        try { checks.AddRange(DoctorClients.Check()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
+        { checks.Add(new("clients", "warn", null, null, "Cannot inspect clients: " + e.Message)); }
         if (json) Console.WriteLine(ToJson(checks).ToJsonString());
         else foreach (var c in checks) Console.WriteLine($"{c.Status} {c.Name}: {c.Path ?? "not found"}{(c.Version is null ? "" : " (" + c.Version + ")")}{(c.Hint is null ? "" : "; " + c.Hint)}");
         return 0;
     }
 
     internal static JsonObject ToJson(IReadOnlyList<Check> checks) => new() { ["checks"] = new JsonArray(checks.Select(c => (JsonNode)new JsonObject
-        { ["name"] = c.Name, ["status"] = c.Status, ["path"] = c.Path, ["version"] = c.Version, ["hint"] = c.Hint }).ToArray()) };
+        { ["name"] = c.Name, ["status"] = c.Status, ["path"] = c.Path, ["version"] = c.Version, ["hint"] = c.Hint, ["details"] = c.Details?.DeepClone() }).ToArray()) };
 }

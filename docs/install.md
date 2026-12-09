@@ -1,6 +1,6 @@
 # One-command install
 
-**Status:** harness checks in `doctor` are built; the remaining stages are listed at the end.
+**Status:** `doctor` is built; the remaining stages are listed at the end.
 
 Why: since the agents moved to the upstream ACP adapters, a working setup takes several
 manual steps spread over [getting-started.md](getting-started.md). You install Gorynych from a
@@ -29,9 +29,9 @@ thin script and the logic in the executable:
 
 ## `doctor`
 
-Run `Gorynych.Service doctor` for the installed harnesses and adapters, or add `--json`
-for a JSON object with a `checks` array. The command only reads PATH and probes versions;
-it does not inspect authentication. The other checks below remain future work.
+Run `Gorynych.Service doctor` for the local installation, harnesses, clients and Windows
+session, or add `--json` for a JSON object with a `checks` array. Checks are read-only and
+never inspect authentication. Windows-only checks are reported as `skip` on other systems.
 
 Read-only. One line per check, each with `ok`, `warn`, `missing` or `fail`, and a hint for
 anything that is not `ok`. With `--json` it prints a machine-readable form. The exit code is
