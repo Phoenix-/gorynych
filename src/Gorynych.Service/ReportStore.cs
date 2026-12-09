@@ -24,7 +24,7 @@ internal sealed record ReportSteeredMessage(string MessageId, string Sender);
 internal sealed record ReportPage(string ReportId, ReportIdentity Identity, string Text, string? NextCursor, string Status,
     string? DispositionReason, string Outcome, string? Error, bool HasText, string? IncompleteReason, long TotalBytes,
     string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null, string CancelReason = "unknown",
-    IReadOnlyList<ReportSteeredMessage>? SteeredMessages = null)
+    IReadOnlyList<ReportSteeredMessage>? SteeredMessages = null, IReadOnlyList<ReportSteeredMessage>? MailboxMessages = null)
 {
     internal string NativeOutcome => Identity.Cause == ReportCause.Native && Outcome == "cancelled" ? "interrupted" : Outcome;
 }
@@ -698,6 +698,19 @@ internal sealed partial class ReportStore
         }
     }
 
+    internal void RecordMailboxMessages(string id, IReadOnlyList<ReportSteeredMessage> messages)
+    {
+        ValidateId(id);
+        using (AcquireManifest())
+        {
+            var entries = Load(); var item = Find(entries, id);
+            if ((string?)item["status"] != "reserved") throw new InvalidOperationException("Report is already published");
+            item["mailboxMessages"] = new JsonArray(messages.Select(m => (JsonNode)new JsonObject
+                { ["messageId"] = m.MessageId, ["sender"] = m.Sender }).ToArray());
+            Save(entries);
+        }
+    }
+
     internal void RecordEndJournaled(string id)
     {
         ValidateId(id);
@@ -960,7 +973,8 @@ internal sealed partial class ReportStore
             return new(id, IdentityFrom(item["identity"]), Utf8.GetString(data, offset, end - offset), end < data.Length ? $"{id}:{end}" : null,
                 (string)item["status"]!, (string?)item["reason"], ReportTerminalOutcome.Normalize((string)item["outcome"]!)!, (string?)item["error"], (bool)item["hasText"]!, (string?)item["incompleteReason"], data.Length,
                 (string?)item["captureConfidenceReason"], DeliveryFrom(item["delivery"], (string)item["identity"]!["parent"]!), ReportTerminalOutcome.CancelReason((string?)item["outcome"]),
-                (item["steeredMessages"] as JsonArray)?.OfType<JsonObject>().Select(e => new ReportSteeredMessage((string)e["messageId"]!, (string)e["sender"]!)).ToArray());
+                (item["steeredMessages"] as JsonArray)?.OfType<JsonObject>().Select(e => new ReportSteeredMessage((string)e["messageId"]!, (string)e["sender"]!)).ToArray(),
+                (item["mailboxMessages"] as JsonArray)?.OfType<JsonObject>().Select(e => new ReportSteeredMessage((string)e["messageId"]!, (string)e["sender"]!)).ToArray());
         }
     }
 }

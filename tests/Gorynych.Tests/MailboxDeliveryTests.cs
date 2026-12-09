@@ -36,7 +36,7 @@ public sealed class MailboxDeliveryTests
                 case AcpMethods.Agent.SessionSetMode: return new JsonObject();
                 case AcpMethods.Agent.SessionPrompt:
                     var p = request.ParamsAs<PromptRequest>();
-                    var text = ((TextContent)p.Prompt[0]).Text;
+                    var text = string.Join("\n", p.Prompt.OfType<TextContent>().Select(block => block.Text));
                     Prompts.Enqueue(text);
                     await Prompt(agent, p, text);
                     return AcpJson.ToNode(new PromptResponse { StopReason = Cancelled ? StopReason.Cancelled : StopReason.EndTurn });
@@ -66,6 +66,193 @@ public sealed class MailboxDeliveryTests
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = sender.Token,
                 [GorynychProtocol.MetaMessageRequestId] = id ?? Guid.NewGuid().ToString("N") },
         });
+
+    [TestMethod]
+    public void MailboxBatchClaimAndFailureSurviveReopenAndNotifyDistinctSenders()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("a", "sender1", "target", "one");
+        mailbox.Accept("b", "sender2", "target", "two");
+        mailbox.Accept("c", "sender1", "target", "three");
+        var batch = mailbox.ReadManagedQueue("target", 10);
+        Assert.IsTrue(mailbox.TryStartMailboxBatch(batch));
+        mailbox = new MailboxStore(path);
+        var recovered = mailbox.StartedMailboxBatch("target", "a");
+        Assert.AreEqual(3, recovered.Count);
+        mailbox.FinishMailboxBatch(recovered, "target", "uncertain", new HashSet<string> { "sender1", "sender2" });
+        Assert.AreEqual(0, mailbox.ReadManagedQueue("target", 10).Count);
+        Assert.AreEqual(1, mailbox.ReadManagedQueue("sender1", 10).Count);
+        Assert.AreEqual(1, mailbox.ReadManagedQueue("sender2", 10).Count);
+    }
+
+    [TestMethod]
+    public void MailboxBatchSelectionStopsAtBoundariesAndLimits()
+    {
+        JsonObject Message(string id, string text) => new() { ["id"] = id, ["sender"] = "sender", ["text"] = text };
+        static string? NoConsent(JsonObject _) => null;
+        var many = Enumerable.Range(0, 12).Select(i => Message(i.ToString(), "x")).ToArray();
+        Assert.AreEqual(10, MailboxStore.SelectMailboxBatch(many, NoConsent).Count);
+        Assert.AreEqual(0, MailboxStore.SelectMailboxBatch([], NoConsent).Count);
+        var exact = new[] { Message("a", new string('a', 31999)), Message("b", "b"), Message("c", "c") };
+        Assert.AreEqual(2, MailboxStore.SelectMailboxBatch(exact, NoConsent).Count);
+        Assert.AreEqual(1, MailboxStore.SelectMailboxBatch([Message("a", new string('a', 32001)), Message("b", "b")], NoConsent).Count);
+
+        var boundaries = new (string Field, JsonNode Value)[] {
+            ("spawnAssignment", JsonValue.Create(true)!), ("previousAssignmentGeneration", JsonValue.Create("old")!),
+            ("delegation", JsonValue.Create(true)!), ("expectReply", JsonValue.Create(true)!),
+            ("coordinatorNotice", JsonValue.Create(true)!), ("coordinatorReply", JsonValue.Create(true)!),
+            ("reminderKind", JsonValue.Create("escalation")!), ("unreadBatch", JsonValue.Create("batch")!),
+            ("reminderFor", JsonValue.Create("id")!), ("started", JsonValue.Create(true)!),
+            ("delivered", JsonValue.Create(true)!), ("machineOrigin", new JsonObject()),
+        };
+        foreach (var (field, value) in boundaries)
+        {
+            var boundary = Message("boundary", "x"); boundary[field] = value;
+            var mixed = new[] { Message("a", "x"), boundary, Message("b", "x") };
+            Assert.AreEqual(1, MailboxStore.SelectMailboxBatch(mixed, NoConsent).Count, field);
+            Assert.AreSame(boundary, MailboxStore.SelectMailboxBatch([boundary, Message("b", "x")], NoConsent)[0], field);
+            Assert.AreEqual(1, MailboxStore.SelectMailboxBatch([boundary, Message("b", "x")], NoConsent).Count, field);
+        }
+    }
+
+    [TestMethod]
+    public void MailboxBatchSelectionRequiresCompatibleConsent()
+    {
+        JsonObject Message(string id, string? consent) => new() { ["id"] = id, ["sender"] = id, ["text"] = "x", ["consent"] = consent };
+        static string? Check(JsonObject row) => (string?)row["consent"];
+        var head = Message("a", "check-a");
+        var same = Message("b", "check-a");
+        var none = Message("c", null);
+        var different = Message("d", "check-d");
+        var batch = MailboxStore.SelectMailboxBatch([head, same, none, different, Message("e", null)], Check);
+        CollectionAssert.AreEqual(new[] { head, same, none }, batch.ToArray());
+        Assert.AreEqual(1, MailboxStore.SelectMailboxBatch([none, same], Check).Count);
+    }
+
+    [TestMethod]
+    public void MailboxBatchKeepsPeerRoutesAlone()
+    {
+        JsonObject Row(string id, bool routed) => new() { ["id"] = id, ["sender"] = id, ["text"] = id, ["routed"] = routed };
+        static bool Route(JsonObject row) => (bool?)row["routed"] == true;
+        static string? NoConsent(JsonObject _) => null;
+        var plain = Row("reply", false); var first = Row("first", true); var anotherPlain = Row("service", false); var second = Row("second", true);
+        CollectionAssert.AreEqual(new[] { plain }, MailboxStore.SelectMailboxBatch([plain, first, anotherPlain, second], NoConsent, Route).ToArray());
+        CollectionAssert.AreEqual(new[] { first }, MailboxStore.SelectMailboxBatch([first, plain, second], NoConsent, Route).ToArray());
+        CollectionAssert.AreEqual(new[] { plain, anotherPlain }, MailboxStore.SelectMailboxBatch([plain, anotherPlain, second], NoConsent, Route).ToArray());
+        CollectionAssert.AreEqual(new[] { second }, MailboxStore.SelectMailboxBatch([second], NoConsent, Route).ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task QueuedMessagesFromMultipleSendersShareOneTurn()
+    {
+        var a = new Peer("batcha"); var b = new Peer("batchb"); var c = new Peer("batchc"); var target = new Peer("batchtarget");
+        await using var service = Create(TestDirs.New(), a, b, c, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, a, b, c, target);
+        using var selected = new ManualResetEventSlim(); using var proceed = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "batch-1") { selected.Set(); proceed.Wait(Wait); } };
+        var received = new TaskCompletionSource<PromptRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = (_, prompt, _) => { received.TrySetResult(prompt); return Task.CompletedTask; };
+        try
+        {
+            await Send(client, a, target.Id, "one", "batch-1", delivery: "queue");
+            Assert.IsTrue(await Task.Run(() => selected.Wait(Wait)));
+            await Send(client, b, target.Id, "two", "batch-2", delivery: "queue");
+            await Send(client, c, target.Id, "three", "batch-3", delivery: "queue");
+            await Send(client, a, target.Id, "four", "batch-4", delivery: "queue");
+            await Send(client, b, target.Id, "five", "batch-5", delivery: "queue");
+            service.ReplyMailbox.Accept("batch-notice", a.Id, target.Id, "notice", expectReply: true);
+            await Send(client, c, target.Id, "after notice", "batch-after", delivery: "queue");
+            proceed.Set();
+            var prompt = await received.Task.WaitAsync(Wait);
+            Assert.AreEqual(5, prompt.Prompt.Count);
+            for (var i = 0; i < 5; i++) StringAssert.Contains(((TextContent)prompt.Prompt[i]).Text, $"message_id batch-{i + 1}");
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("batch-5")?["delivered"] == true, "batch settled").WaitAsync(Wait);
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("batch-after")?["delivered"] == true, "following turns settled").WaitAsync(Wait);
+            Assert.AreEqual(3, target.Prompts.Count);
+            Assert.IsTrue(target.Prompts.ElementAt(1).Contains("batch-notice", StringComparison.Ordinal));
+            Assert.IsTrue(target.Prompts.ElementAt(2).Contains("batch-after", StringComparison.Ordinal));
+        }
+        finally { proceed.Set(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentMessageAndRepliesShareOneTurn()
+    {
+        var parent = new Peer("batchparent"); var other = new Peer("batchother"); var target = new Peer("batchchild");
+        await using var service = Create(TestDirs.New(), parent, other, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, parent, other, target);
+        service.Store.Update(target.Id, "batchchild", r => r.ParentSessionId = parent.Id, durable: true);
+        using var selected = new ManualResetEventSlim(); using var proceed = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "parent-batch") { selected.Set(); proceed.Wait(Wait); } };
+        var received = new TaskCompletionSource<PromptRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = (_, prompt, _) => { received.TrySetResult(prompt); return Task.CompletedTask; };
+        try
+        {
+            service.ReplyMailbox.Accept("parent-batch", parent.Id, target.Id, "parent instruction", parentMessage: true);
+            service.QueueMailbox(target.Id);
+            Assert.IsTrue(await Task.Run(() => selected.Wait(Wait)));
+            service.ReplyMailbox.Accept("reply-original", target.Id, other.Id, "question");
+            service.ReplyMailbox.Accept("parent-batch-reply", other.Id, target.Id, "answer", replyTo: "reply-original");
+            proceed.Set();
+            var prompt = await received.Task.WaitAsync(Wait);
+            Assert.AreEqual(2, prompt.Prompt.Count);
+            StringAssert.Contains(((TextContent)prompt.Prompt[0]).Text, "parent-batch");
+            StringAssert.Contains(((TextContent)prompt.Prompt[1]).Text, "parent-batch-reply");
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("parent-batch-reply")?["delivered"] == true, "batch settled").WaitAsync(Wait);
+        }
+        finally { proceed.Set(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FailedMailboxBatchNotifiesEachSenderOnce()
+    {
+        var a = new Peer("failurea"); var b = new Peer("failureb"); var target = new Peer("failuretarget");
+        await using var service = Create(TestDirs.New(), a, b, target);
+        await using var client = await TestClient.ConnectAsync(service); await New(client, a, b, target);
+        using var selected = new ManualResetEventSlim(); using var proceed = new ManualResetEventSlim();
+        service.BeforeMailboxTurnGateForTests = id => { if (id == "fail-batch-1") { selected.Set(); proceed.Wait(Wait); } };
+        target.Prompt = (_, _, _) => throw new JsonRpcException(JsonRpcException.InvalidRequest, "batch rejected");
+        try
+        {
+            await Send(client, a, target.Id, "one", "fail-batch-1", delivery: "queue");
+            Assert.IsTrue(await Task.Run(() => selected.Wait(Wait)));
+            await Send(client, b, target.Id, "two", "fail-batch-2", delivery: "queue");
+            await Send(client, a, target.Id, "three", "fail-batch-3", delivery: "queue");
+            proceed.Set();
+            await LinkHarness.Until(() => (string?)service.ReplyMailbox.Find("fail-batch-3")?["error"] is not null, "batch failed").WaitAsync(Wait);
+            foreach (var id in new[] { "fail-batch-1", "fail-batch-2", "fail-batch-3" })
+                StringAssert.Contains((string)service.ReplyMailbox.Find(id)!["error"]!, "batch rejected");
+            foreach (var sender in new[] { a.Id, b.Id })
+                Assert.AreEqual(1, service.ReplyMailbox.Read(sender, 0, 100, pendingOnly: false).Count(e => ((string?)e["text"])?.Contains("Delivery notice for a batch") == true));
+        }
+        finally { proceed.Set(); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task StartedMailboxBatchIsUncertainAfterRestart()
+    {
+        var directory = TestDirs.New(); var a = new Peer("restarta"); var b = new Peer("restartb"); var target = new Peer("restarttarget");
+        await using (var first = Create(directory, a, b, target))
+        await using (var client = await TestClient.ConnectAsync(first))
+            await New(client, a, b, target);
+        var persisted = new MailboxStore(Path.Combine(directory, "mailbox.json"));
+        persisted.Accept("restart-batch-1", a.Id, target.Id, "one");
+        persisted.Accept("restart-batch-2", b.Id, target.Id, "two");
+        persisted.Accept("restart-batch-3", a.Id, target.Id, "three");
+        Assert.IsTrue(persisted.TryStartMailboxBatch(persisted.ReadManagedQueue(target.Id, 10)));
+        await using var next = Create(directory, a, b, target);
+        await LinkHarness.Until(() => (string?)next.ReplyMailbox.Find("restart-batch-3")?["error"] is not null, "recovered batch failed").WaitAsync(Wait);
+        foreach (var id in new[] { "restart-batch-1", "restart-batch-2", "restart-batch-3" })
+            StringAssert.Contains((string)next.ReplyMailbox.Find(id)!["error"]!, "processing is uncertain");
+        foreach (var sender in new[] { a.Id, b.Id })
+            Assert.AreEqual(1, next.ReplyMailbox.Read(sender, 0, 100, pendingOnly: false).Count(e => ((string?)e["text"])?.Contains("Delivery notice for a batch") == true));
+        Assert.AreEqual(0, target.Prompts.Count);
+    }
 
     [TestMethod]
     public void HoldNoticeDeduplicationSurvivesMailboxRestart()
@@ -295,7 +482,7 @@ public sealed class MailboxDeliveryTests
         if (!steers || refuses)
         {
             await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held first")) && target.Prompts.Any(p => p.Contains("held second")), "queued fallback").WaitAsync(Wait);
-            Assert.AreEqual(2, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback uses ordinary separate mailbox turns");
+            Assert.AreEqual(1, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback batches queued mail");
         }
     }
 
@@ -320,7 +507,7 @@ public sealed class MailboxDeliveryTests
             var receipt = await Send(client, parent, target.Id, "resume child", "parent-resume");
             Assert.AreEqual("accepted", (string?)receipt?["status"]);
             await entered.Task.WaitAsync(Wait);
-            await LinkHarness.Until(() => target.Steers.Any(s => s.Contains("second waiting message")), "held message steered").WaitAsync(Wait);
+            Assert.IsTrue(target.Prompts.Any(s => s.Contains("waiting message") && s.Contains("second waiting message")));
         }
         finally { finish.TrySetResult(); }
     }
@@ -350,9 +537,9 @@ public sealed class MailboxDeliveryTests
             var receipt = await Send(client, parent, target.Id, "lifting L", "fifo-L", delivery: "steer");
             Assert.AreEqual("accepted", (string?)receipt?["status"]); Assert.AreEqual("queue", (string?)receipt?["delivery"]);
             await entered.Task.WaitAsync(Wait);
-            await LinkHarness.Until(() => target.Steers.Any(s => s.Contains("message_id fifo-C")), "B and C steered in order").WaitAsync(Wait);
+            await LinkHarness.Until(() => observed.Any(s => s.Contains("message_id fifo-C")), "B and C delivered in order").WaitAsync(Wait);
             Assert.IsFalse(target.Steers.Any(s => s.Contains("lifting L")));
-            var batch = target.Steers.Single(s => s.Contains("message_id fifo-C"));
+            var batch = observed.Single(s => s.Contains("message_id fifo-C"));
             Assert.IsTrue(batch.IndexOf("message_id fifo-B", StringComparison.Ordinal) < batch.IndexOf("message_id fifo-C", StringComparison.Ordinal));
             finish.TrySetResult();
             await LinkHarness.Until(() => observed.Any(s => s.Contains("lifting L")), "L delivered after A").WaitAsync(Wait);
@@ -1419,14 +1606,16 @@ public sealed class MailboxDeliveryTests
             await Send(client, parent, child.Id, "ordinary report collision", oldTurnCollision).WaitAsync(Wait);
             release.TrySetResult(); await busy.WaitAsync(Wait);
             await LinkHarness.Until(() => service.ReportStorage.List(child.Id).Items.Count(r => r.ProducerAck &&
-                r.Identity.MessageId is { } id && (id == "same" || id == oldPromptCollision || id == oldTurnCollision)) == 3,
-                "all three independent reports published").WaitAsync(Wait);
+                r.Identity.MessageId is { } id && (id == "same" || id == oldPromptCollision)) == 2,
+                "delegation and mailbox reports published").WaitAsync(Wait);
             var reports = service.ReportStorage.List(child.Id).Items.Where(r => r.Identity.MessageId is { } id &&
                 (id == "same" || id == oldPromptCollision || id == oldTurnCollision)).ToArray();
-            Assert.AreEqual(3, reports.Select(r => r.Identity.PromptId).Distinct().Count());
-            Assert.AreEqual(3, reports.Select(r => r.Identity.TurnKey).Distinct().Count());
+            Assert.AreEqual(2, reports.Select(r => r.Identity.PromptId).Distinct().Count());
+            Assert.AreEqual(2, reports.Select(r => r.Identity.TurnKey).Distinct().Count());
             Assert.AreEqual(ReportCause.Delegation, reports.Single(r => r.Identity.MessageId == "same").Identity.Cause);
             Assert.AreEqual(generation, reports.Single(r => r.Identity.MessageId == "same").Identity.AssignmentGeneration);
+            var mailboxReport = reports.Single(r => r.Identity.MessageId == oldPromptCollision);
+            CollectionAssert.AreEqual(new[] { oldPromptCollision, oldTurnCollision }, service.ReportStorage.Read(mailboxReport.ReportId, parent.Id).MailboxMessages!.Select(m => m.MessageId).ToArray());
             Assert.AreEqual(1, child.Prompts.Count(p => p.Contains("delegated body", StringComparison.Ordinal)));
             Assert.AreEqual(1, child.Prompts.Count(p => p.Contains("ordinary prompt collision", StringComparison.Ordinal)));
             Assert.AreEqual(1, child.Prompts.Count(p => p.Contains("ordinary report collision", StringComparison.Ordinal)));
@@ -1569,13 +1758,10 @@ public sealed class MailboxDeliveryTests
         await using var service = Create(TestDirs.New(), a, b);
         await using var client = await TestClient.ConnectAsync(service);
         await New(client, a, b);
-        var count = 0;
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        b.Prompt = (_, _, _) => { if (Interlocked.Increment(ref count) == 50) done.TrySetResult(); return Task.CompletedTask; };
         for (var i = 0; i < 50; i++) await Send(client, a, b.Id, "message " + i, "turn-race-" + i);
-        await done.Task.WaitAsync(Wait);
-        Assert.AreEqual(50, count);
-        Assert.AreEqual(50, b.Prompts.Distinct().Count());
+        await LinkHarness.Until(() => Enumerable.Range(0, 50).All(i => (bool?)service.ReplyMailbox.Find("turn-race-" + i)?["delivered"] == true), "all messages delivered").WaitAsync(Wait);
+        var prompts = b.Prompts.ToArray();
+        for (var i = 0; i < 50; i++) Assert.AreEqual(1, prompts.Count(p => p.Contains("message_id turn-race-" + i + "]", StringComparison.Ordinal)));
     }
 
     [TestMethod]

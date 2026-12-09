@@ -62,6 +62,8 @@ public sealed partial class Conductor
             };
             if (page.SteeredMessages is { } messages)
                 result["steeredMessages"] = new JsonArray(messages.Select(m => (JsonNode)new JsonObject { ["messageId"] = m.MessageId, ["sender"] = m.Sender }).ToArray());
+            if (page.MailboxMessages is { } mailboxMessages)
+                result["mailboxMessages"] = new JsonArray(mailboxMessages.Select(m => (JsonNode)new JsonObject { ["messageId"] = m.MessageId, ["sender"] = m.Sender }).ToArray());
             return result;
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or UnauthorizedAccessException or IOException or KeyNotFoundException)
@@ -141,10 +143,15 @@ public sealed partial class Conductor
         var page = reports.Read(id, peer, limit: 16384);
         var preview = reports.Preview(id, peer);
         var inserted = "";
+        if (page.MailboxMessages is { Count: > 0 } mailboxMessages)
+        {
+            var list = ReportStore.LimitPreview(string.Join(", ", mailboxMessages.Select(m => $"{m.MessageId} (from {m.Sender})")));
+            inserted = "Mailbox messages: " + list.Text + (list.Truncated ? " [truncated; see read_report]" : "") + ". ";
+        }
         if (page.SteeredMessages is { Count: > 0 } messages)
         {
             var list = ReportStore.LimitPreview(string.Join(", ", messages.Select(m => $"{m.MessageId} (from {m.Sender})")));
-            inserted = "Steered messages: " + list.Text + (list.Truncated ? " [truncated; see read_report]" : "") + ". ";
+            inserted += "Steered messages: " + list.Text + (list.Truncated ? " [truncated; see read_report]" : "") + ". ";
         }
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " +
             $"Per-turn result; not assignment completion. Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +

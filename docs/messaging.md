@@ -149,7 +149,7 @@ outside senders; an inserted prompt stays in the cancelled turn. A machine-peer 
 failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
 Parent `stop_session` and its durable hold, parent-held receipts and lifting are built.
-The session retains the stop line until the next mailbox turn or a client prompt. Stage 3 remains future work.
+The session retains the stop line until the next mailbox turn or a client prompt. Mailbox turns batch eligible queued messages across senders.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon
 as a turn ends, whatever its stop reason. Stopping a session with a full queue cancelled one
@@ -236,13 +236,18 @@ archiving.
 
 ### Batches
 
-When the mailbox starts a turn, it takes every waiting message that can share a turn into it,
-in mailbox order, each with its own envelope, up to the batch limits (count and total text
-size, set at implementation). The steered-mail batch already does this for one sender; this
-extends it to all senders. The turn's report lists each message, and each sender that would
-get a [peer-turn result](delegation-and-task-lifecycle.md#peer-turn-results) gets one from
-that turn. A message that needs a turn of its own (see
-[Delivery rules](#delivery-rules)) starts its own turn, after the batch before it.
+When the mailbox starts a turn, it takes a contiguous prefix of eligible waiting messages
+from any sender in mailbox order, with one envelope per message, up to 10 messages and
+32,000 text characters. A larger head goes alone. Special paths, including assignments,
+legacy asks, coordinator items, reminders and already-started messages, are boundaries.
+Additional messages needing their own full-access consent remain queued. The parent stop
+line precedes the envelopes once. A message eligible for a peer-turn result always goes
+alone: the existing capture and settlement bind one peer route to a turn. Parent messages,
+replies and ordinary service notices without a peer route can batch together. A second
+peer message starts a separate turn. The durable claim covers the whole batch; an interrupted
+handoff is not replayed and each affected sender receives one failure notice. The turn's
+report lists the member IDs. Capturing results for several peers in one batch is a possible
+follow-up.
 
 ### Persistence and the wire
 
@@ -266,7 +271,7 @@ without a prompt; neither is built yet. Zed's next prompt lifts the user hold.
    status, persistence.
 2. **Built:** `stop_session`, parent hold and lifting, parent-held receipts, and the service line.
    Client hold metadata and an explicit release method remain future work.
-3. **Future:** batches across senders.
+3. **Built in part:** mailbox batches across senders; per-sender peer-turn results remain future work.
 
 ## Outside agents
 
