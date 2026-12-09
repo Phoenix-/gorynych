@@ -2276,18 +2276,19 @@ public sealed partial class Conductor : IAsyncDisposable
         if (v2 && request.Cwd is not null && !Path.IsPathFullyQualified(request.Cwd))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "session/list cwd must be absolute.");
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
+        var asked = new HashSet<string>(StringComparer.Ordinal);
         foreach (var host in agents.Values)
         {
             if (agentScope is not null && host.Name != agentScope) continue;
             // Listing all sessions must not start an unoffered adapter. A running host can still
             // supply its native list; an explicit scope is the user's choice and may start it.
-            if (agentScope is null && !OfferedAgents.Contains(host.Name) && !host.IsRunning) continue;
             // A stopped adapter is not started for a list: its overlay rows are shown, no agent runs.
             if (IsStopping(host.Name)) continue;
             try
             {
                 using var operation = RegisterAgentOperation(host.Name);
-                var rpc = await host.GetAsync(ct);
+                var rpc = agentScope is null && !OfferedAgents.Contains(host.Name) ? host.Running : await host.GetAsync(ct);
+                if (rpc is null) continue;
                 if (!host.CanList) continue;
                 string? cursor = null;
                 for (var page = 0; page < 20; page++)
@@ -2311,7 +2312,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         if (record is not null && (includeArchived || !record.Archived)) found[s.SessionId] = Describe(record, s);
                     }
                     cursor = r.NextCursor;
-                    if (cursor is null) break;
+                    if (cursor is null) { asked.Add(host.Name); break; }
                 }
             }
             catch (Exception e) when (e is IOException or JsonRpcException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -2327,7 +2328,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // switches its owner. Only an agent this list asked can say it no longer has a session.
             if (agentScope is not null && !SameFamily(agentScope, r.Agent)) continue;
             if (!v2 && request.Cwd is not null && !string.Equals(Path.GetFullPath(r.Cwd), Path.GetFullPath(request.Cwd), StringComparison.OrdinalIgnoreCase)) continue;
-            if ((agentScope is null || r.Agent == agentScope) && agents.TryGetValue(r.Agent, out var host) && host.IsRunning && host.CanList) continue; // the agent no longer has it
+            if ((agentScope is null || r.Agent == agentScope) && asked.Contains(r.Agent)) continue; // the completed native list no longer has it
             found[r.SessionId] = Describe(r, null);
         }
         var ordered = found.Values

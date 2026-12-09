@@ -104,4 +104,47 @@ public sealed class OfferedAgentsTests
         Assert.IsTrue(Delivered());
         Assert.AreEqual(1, old.Adapter.Starts);
     }
+
+    [TestMethod]
+    public async Task UnofferedSessionHostDoesNotStartGeneralHostForList()
+    {
+        var old = new LifecycleAgent("codex", canDelete: false);
+        var offered = new LifecycleAgent("kimi", canDelete: false);
+        var hosts = new InProcessHosts(name => name == "codex" ? old.Adapter : offered.Adapter);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "slots", OfferedAgents = ["kimi"], Hosts = hosts, HostToken = InProcessHosts.Token, SessionHosts = new HashSet<string> { "codex" } }, [old.Adapter, offered.Adapter]);
+        hosts.Service = conductor;
+        conductor.Store.Update("old", "codex", r => r.Cwd = Path.GetTempPath());
+        await using var scoped = await TestClient.ConnectAsync(conductor, agent: "codex");
+        await scoped.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+        Assert.IsNull(conductor.Agents["codex"].Running);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var list = await client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
+        Assert.IsTrue(list.Sessions.Any(s => s.SessionId == "old"));
+        Assert.AreEqual(1, hosts.Of("codex").Length);
+        Assert.IsNull(conductor.Agents["codex"].Running);
+    }
+
+    [TestMethod]
+    public async Task ConcurrentStartDoesNotPruneSkippedOverlay()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var old = new LifecycleAgent("codex", canDelete: false);
+        var offered = new LifecycleAgent("kimi", canDelete: false) { BeforeList = () => { entered.TrySetResult(); return release.Task; } };
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "race", OfferedAgents = ["kimi"] }, [old.Adapter, offered.Adapter]);
+        conductor.Store.Update("old", "codex", r => r.Cwd = Path.GetTempPath());
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var listing = client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await using var scoped = await TestClient.ConnectAsync(conductor, agent: "codex");
+            await scoped.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+            Assert.IsTrue(conductor.Agents["codex"].IsRunning);
+            release.TrySetResult();
+            var result = await listing;
+            Assert.IsTrue(result.Sessions.Any(s => s.SessionId == "old"));
+        }
+        finally { release.TrySetResult(); }
+    }
 }
