@@ -64,6 +64,7 @@ internal sealed class CommandLine
           --pipe <name>                         the endpoint (default gorynych-acp-<user name>)
           --data <dir>                          the data folder (default %LOCALAPPDATA%\Gorynych)
           --default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp
+          --agents <list>                       comma-separated agents offered for new work
           --omp-executable <path>
           --claude-acp-executable <path>  --codex-acp-executable <path>
           --acp-v2                             offer the preview ACP v2 client face (default off)
@@ -93,7 +94,7 @@ internal sealed class CommandLine
         """;
 
     static readonly string[] ServiceValues =
-        ["--pipe", "--data", "--default-agent", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance"];
+        ["--pipe", "--data", "--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance"];
 
     /// <summary>The options an adapter host takes: those of the adapters, and where the service is.</summary>
     static readonly string[] HostValues = ["--adapter", "--slot", "--pipe", "--data", "--claude-model", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable"];
@@ -236,7 +237,7 @@ internal sealed class CommandLine
                 known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", UpstreamAcpV2Option]);
                 break;
             case "peers":
-                known = (["--pipe", "--token", "--channel-url", "--reply-url"], ["--peer-turn-replies"]);
+                known = (["--pipe", "--token", "--channel-url", "--reply-url", "--agents"], ["--peer-turn-replies"]);
                 break;
             case "ahp":
                 action = args.Length > 1 ? args[1] : null;
@@ -307,6 +308,9 @@ internal sealed class CommandLine
         }
         if (command == "acp" && line.Value("--agent") is null) throw new UsageException("acp needs --agent");
         if (command == "host" && line.Value("--adapter") is null) throw new UsageException("host needs --adapter");
+        if (line.Value("--default-agent") is { } defaultAgent && (!AdapterNames.Contains(defaultAgent) ||
+            (line.Value("--agents") is { } offered && !offered.Split(',', StringSplitOptions.TrimEntries).Contains(defaultAgent))))
+            throw new UsageException("--default-agent must name an offered agent");
         if (command is "stop" or "start")
         {
             var all = line.Flag("--all");
@@ -350,6 +354,7 @@ internal sealed class CommandLine
             "--hosts" => value is "on" or "off",
             "--ahp" => value is "on" or "off" || (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port is > 0 and < 65536),
             "--adapter" => AdapterNames.Contains(value),
+            "--agents" => value.Split(',', StringSplitOptions.TrimEntries).All(AdapterNames.Contains),
             UpstreamAcpV2Option => value.Split(',', StringSplitOptions.TrimEntries).All(IsUpstreamAdapter),
             _ => true,
         };
@@ -361,6 +366,7 @@ internal sealed class CommandLine
             "--hosts" => $"--hosts takes on or off, not '{value}'",
             "--ahp" => $"--ahp takes off, on or a port, not '{value}'",
             "--adapter" => $"--adapter takes {string.Join(", ", AdapterNames)}, not '{value}'",
+            "--agents" => $"--agents takes a non-empty comma-separated list of {string.Join(", ", AdapterNames)}, not '{value}'",
             UpstreamAcpV2Option => $"{name} takes a comma-separated list of claude-acp and codex-acp, not '{value}'",
             _ => $"{name} takes a number of minutes, 0 or more, not '{value}'",
         });

@@ -59,7 +59,7 @@ public static class PeersServer
     /// <param name="channelUrl">The TUI's development channel: declared, long-polled, and the first route for <c>reply</c>.</param>
     /// <param name="replyUrl">A headless Claude session's route for <c>reply</c> only: its live notes reach Claude on its
     /// input, so the server declares no channel and polls nothing.</param>
-    public static async Task<int> RunAsync(string? pipe, string? token, string? channelUrl, string? replyUrl = null, bool peerTurnReplies = false)
+    public static async Task<int> RunAsync(string? pipe, string? token, string? channelUrl, string? replyUrl = null, bool peerTurnReplies = false, IReadOnlyList<string>? offeredAgents = null)
     {
         var peers = pipe is not null && token is not null;
         var replyRoute = channelUrl ?? replyUrl;
@@ -74,7 +74,7 @@ public static class PeersServer
         {
             "initialize" => Initialize(req, peers, channelUrl is not null),
             "ping" => new JsonObject(),
-            "tools/list" => new JsonObject { ["tools"] = new JsonArray(Tools(peers)) },
+            "tools/list" => new JsonObject { ["tools"] = new JsonArray(Tools(peers, offeredAgents)) },
             "tools/call" when req.Params?["name"] is JsonValue name && name.TryGetValue<string>(out var requested) &&
                 requested is "read_report" or "list_reports" && req.Params?["arguments"] is not null && req.Params?["arguments"] is not JsonObject
                 => Text("Report arguments must be an object", error: true),
@@ -497,6 +497,7 @@ public static class PeersServer
                     if (args?["initiation"] is JsonValue initiation && initiation.TryGetValue<string>(out var how) && how.Length > 0) spawn["initiation"] = how;
                     var started = await RequestAsync(route!, GorynychProtocol.MethodSpawn, spawn, ct);
                     var text = new JsonObject { ["session_id"] = (string?)started?["sessionId"] };
+                    if ((string?)started?["agent"] is { } resolvedAgent) text["agent"] = resolvedAgent;
                     if ((string?)started?["assignmentId"] is { } assignmentId) text["assignment_id"] = assignmentId;
                     if (started?["config"] is JsonObject confirmed) text["config_options"] = confirmed.DeepClone();
                     if ((string?)started?["note"] is { } note) text["note"] = note;
@@ -613,7 +614,7 @@ public static class PeersServer
         ["isError"] = error,
     };
 
-    internal static JsonNode[] Tools(bool peers)
+    internal static JsonNode[] Tools(bool peers, IReadOnlyList<string>? offeredAgents = null)
     {
         var reply = new JsonObject
         {
@@ -713,7 +714,7 @@ public static class PeersServer
             ["description"] = "Start a new session of one of the user's coding agents as a child of this session, with a first prompt it works on. " +
                 "The user approves each spawn first, unless they asked for it themselves in this turn (initiation user_asked); if they " +
                 "decline, nothing starts and the call fails. " +
-                "Returns {\"session_id\": ..., \"assignment_id\": ..., \"config_options\": {...}} at once (with a note when the user was asked although you passed user_asked), " +
+                "Returns {\"session_id\": ..., \"agent\": ..., \"assignment_id\": ..., \"config_options\": {...}} at once (with a note when the user was asked although you passed user_asked), " +
                 "without waiting for the work; config_options holds the native model-related values the child actually runs with. The child then runs on its own, " +
                 "the user can open and prompt it directly. Use send_message for further already user-authorized work with this child. Each time the child finishes a turn, Gorynych " +
                 "sends this session a short report with the child's final message by itself, also when that turn failed (unless report " +
@@ -724,7 +725,7 @@ public static class PeersServer
                 ["type"] = "object",
                 ["properties"] = new JsonObject
                 {
-                    ["agent"] = new JsonObject { ["type"] = "string", ["description"] = "the agent to run: claude, codex, kimi, dsh (DeepSeek Harness) or omp (Oh My Pi)" },
+                    ["agent"] = new JsonObject { ["type"] = "string", ["description"] = "the agent to run: " + string.Join(", ", offeredAgents ?? CommandLine.AdapterNames) },
                     ["prompt"] = new JsonObject { ["type"] = "string", ["description"] = "the first prompt: the task, with the context the agent needs" },
                     ["cwd"] = new JsonObject { ["type"] = "string", ["description"] = "the folder to work in; default: this session's folder; a relative path is taken from it" },
                     ["title"] = new JsonObject { ["type"] = "string", ["description"] = "a short name for the session in the user's list" },
