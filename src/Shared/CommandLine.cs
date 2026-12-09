@@ -34,7 +34,7 @@ internal sealed class CommandLine
               one JSON object. A service that is not running is reported too, with what was stopped
           Gorynych.Service doctor [--json] [--verbose]
               checks harness executables and versions without checking authentication
-          Gorynych.Service setup [--yes] [--agents <list>] [--no-npm] [--no-task] [--no-zed] [--no-zed-entries]
+          Gorynych.Service setup [--yes] [--agents <list>] [--no-npm] [--no-task] [--no-zed] [--no-zed-entries] [--no-cleanup]
               interactively diagnoses, configures agents, the logon task and Zed; --yes accepts defaults
           Gorynych.Service stop --agent <name> [--agent <name>...] | --all [--wait] [--timeout <duration>]
               safely stops adapters: enters maintenance first, refuses if active work would be
@@ -232,7 +232,7 @@ internal sealed class CommandLine
                 known = ([], ["--json", "--verbose"]);
                 break;
             case "setup":
-                known = (["--agents"], ["--yes", "--no-npm", "--no-task", "--no-zed", "--no-zed-entries"]);
+                known = (["--agents"], ["--yes", "--no-npm", "--no-task", "--no-zed", "--no-zed-entries", "--no-cleanup"]);
                 break;
             case "stop":
                 known = (["--pipe", "--data", "--agent", "--timeout"], ["--all", "--wait"]);

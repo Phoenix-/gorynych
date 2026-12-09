@@ -14,7 +14,7 @@ internal static class DoctorEnvironment
     internal sealed record TaskInfo(bool Found, string? Executable, string? Arguments, string? LastRun, int? LastResult, bool? ExecutableExists = null, bool RegistrationTrigger = false);
     internal sealed record Snapshot(string Install, string Data, string Pipe, string? RunningBuild, string? DiskBuild,
         bool PipeReachable, string? AclError, int? OldCount, bool Windows, TaskInfo? Task,
-        int CurrentSession, IReadOnlyList<DoctorWindowsSessions.Session> Sessions, string? TaskError, string? SessionError, bool StatusTimedOut = false, bool StatusUnsupported = false);
+        int CurrentSession, IReadOnlyList<DoctorWindowsSessions.Session> Sessions, string? TaskError, string? SessionError, bool StatusTimedOut = false, bool StatusUnsupported = false, string? RunningPath = null);
 
     internal static IReadOnlyList<DoctorCommand.Check> Describe(Snapshot s)
     {
@@ -25,7 +25,7 @@ internal static class DoctorEnvironment
             new("build", s.RunningBuild is not null && s.DiskBuild is not null && s.RunningBuild == s.DiskBuild ? "ok" : "warn", s.Install,
                 $"running {s.RunningBuild ?? "unknown"}; on disk {s.DiskBuild ?? "unknown"}",
                 s.RunningBuild is not null && s.DiskBuild is not null && s.RunningBuild == s.DiskBuild ? null : "The running and installed builds could not be confirmed equal.",
-                new JsonObject { ["runningBuild"] = s.RunningBuild, ["diskBuild"] = s.DiskBuild }),
+                new JsonObject { ["runningBuild"] = s.RunningBuild, ["diskBuild"] = s.DiskBuild, ["processPath"] = s.RunningPath }),
             new("data-acl", s.AclError is null ? "ok" : "warn", s.Data, null, s.AclError),
             new("old-copies", s.OldCount is null || s.OldCount > OldCopiesWarningThreshold ? "warn" : "ok", s.Install, s.OldCount?.ToString(), s.OldCount is null ? "Could not count old copies." : s.OldCount > OldCopiesWarningThreshold ? "These rollback copies are safe to delete once the current build works; setup will offer to clean them." : null,
                 new JsonObject { ["count"] = s.OldCount }),
@@ -84,8 +84,7 @@ internal static class DoctorEnvironment
             else if (File.GetUnixFileMode(data) != (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)) acl = "The data folder is not mode 700.";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.SecurityException) { acl = "Cannot inspect data-folder ACL: " + e.Message; }
-        int? old = null; try { old = Directory.EnumerateFiles(install, "*", new EnumerationOptions
-            { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false }).Count(IsOldCopy); }
+        int? old = null; try { old = SetupCleanup.FindOldCopies(install).Length; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         TaskInfo? task = null; IReadOnlyList<DoctorWindowsSessions.Session> sessions = []; string? taskError = null; string? sessionError = null; var current = 0;
         if (OperatingSystem.IsWindows())
@@ -97,11 +96,10 @@ internal static class DoctorEnvironment
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
             { taskError = "Cannot inspect the logon task: " + e.Message; }
         }
-        return Describe(new(install, data, pipe, (string?)status?["build"], disk.Build, status is not null || probe.Unsupported, acl, old, OperatingSystem.IsWindows(), task, current, sessions, taskError, sessionError, probe.TimedOut, probe.Unsupported));
+        return Describe(new(install, data, pipe, (string?)status?["build"], disk.Build, status is not null || probe.Unsupported, acl, old, OperatingSystem.IsWindows(), task, current, sessions, taskError, sessionError, probe.TimedOut, probe.Unsupported, (string?)status?["processPath"]));
     }
 
-    internal static bool IsOldCopy(string path) => path.EndsWith(".old", StringComparison.OrdinalIgnoreCase) ||
-        Path.GetFileName(path).StartsWith("Gorynych.Service.", StringComparison.OrdinalIgnoreCase) && path.EndsWith(".old.exe", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsOldCopy(string path) => SetupCleanup.IsOldCopy(path);
 
     internal static bool? TaskExecutableExists(string? executable)
     {

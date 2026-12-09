@@ -21,6 +21,8 @@ internal interface ISetupActions
     string? WriteSettings(string? original, string updated);
     string? StartTask();
     Task<bool> WaitForServiceAsync(CancellationToken ct);
+    SetupCleanup.Plan PrepareCleanup(string install);
+    SetupCleanup.Result ApplyCleanup(SetupCleanup.Plan plan);
 }
 
 internal sealed class SystemSetupActions : ISetupActions
@@ -91,6 +93,8 @@ internal sealed class SystemSetupActions : ISetupActions
         return backup;
     }
     public string? StartTask() => LogonTask.Run(GorynychProtocol.DefaultPipeName);
+    public SetupCleanup.Plan PrepareCleanup(string install) => SetupCleanup.Prepare(install);
+    public SetupCleanup.Result ApplyCleanup(SetupCleanup.Plan plan) => SetupCleanup.Apply(plan);
     public async Task<bool> WaitForServiceAsync(CancellationToken ct)
     {
         for (var attempt = 0; attempt < 5; attempt++)

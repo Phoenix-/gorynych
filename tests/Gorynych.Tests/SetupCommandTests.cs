@@ -11,9 +11,10 @@ public sealed class SetupCommandTests
     [TestMethod]
     public void SetupFlagsAndAgentValidation()
     {
-        var line = CommandLine.Parse(["setup", "--yes", "--agents", "claude-acp,codex-acp", "--no-npm", "--no-task", "--no-zed", "--no-zed-entries"]);
+        var line = CommandLine.Parse(["setup", "--yes", "--agents", "claude-acp,codex-acp", "--no-npm", "--no-task", "--no-zed", "--no-zed-entries", "--no-cleanup"]);
         Assert.AreEqual("setup", line.Command); Assert.IsTrue(line.Flag("--yes")); Assert.IsTrue(line.Flag("--no-task"));
         Assert.IsTrue(line.Flag("--no-zed")); Assert.IsTrue(line.Flag("--no-zed-entries")); Assert.IsTrue(line.Flag("--no-npm"));
+        Assert.IsTrue(line.Flag("--no-cleanup"));
         Assert.AreEqual("claude-acp,codex-acp", line.Value("--agents"));
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["setup", "--agents", "claude"]));
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["setup", "--agents", "kimi,kimi"]));
