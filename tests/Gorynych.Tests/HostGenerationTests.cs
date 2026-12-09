@@ -1,4 +1,8 @@
 using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
 using Gorynych.Service.Hosts;
 
@@ -7,6 +11,84 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class HostGenerationTests
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FreshClaudeAndCodexHostsUseTheConductorsPeerTurnReplyGeneration(bool disabled)
+    {
+        var data = TestDirs.New();
+        var cwd = TestDirs.New();
+        var pipe = "peer-generation-" + Guid.NewGuid().ToString("N");
+        string[] args = ["serve", "--pipe", pipe, "--data", data, "--hosts", "on", "--no-channel", "--no-peers"];
+        if (disabled) args = [.. args, "--no-peer-turn-replies"];
+        var start = new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true };
+        start.Environment["PATH"] = string.Join(Path.PathSeparator,
+            InstallHarness("claude", ClaudeHeadlessTests.FakeClaude()),
+            InstallHarness("codex", ReportHostProbe.Executable()),
+            start.Environment["PATH"]);
+        using var service = Process.Start(start)!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var ct = timeout.Token;
+        try
+        {
+            foreach (var adapter in new[] { "claude", "codex" })
+            {
+                await using var stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(15), ct);
+                Assert.IsNotNull(stream);
+                await using var rpc = new JsonRpcConnection(stream, stream, "peer-generation-" + adapter);
+                rpc.RequestHandler = (req, _) =>
+                {
+                    Assert.AreEqual(AcpMethods.Client.SessionRequestPermission, req.Method);
+                    Assert.AreEqual("trust-folder", (string?)req.Params?["toolCall"]?["toolCallId"]);
+                    return Task.FromResult<JsonNode?>(new JsonObject
+                    {
+                        ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = "allow" },
+                    });
+                };
+                rpc.Start();
+                await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject
+                {
+                    ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(),
+                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = adapter },
+                }, ct);
+                var session = await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+                    new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, ct);
+                var sessionId = (string)session!["sessionId"]!;
+                var status = await rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+                var agent = status!["agents"]!.AsArray().Single(a => (string?)a!["name"] == adapter)!;
+                var host = agent["hosts"]!.AsArray().Single(h => h!["sessions"]!.AsArray().Any(s => (string?)s == sessionId))!;
+                Assert.IsTrue((bool?)host["current"] == true, host.ToJsonString());
+                Assert.AreNotEqual(service.Id, (int?)host["processId"]);
+                var flag = disabled ? "--no-peer-turn-replies" : "--peer-turn-replies";
+                string[] expected = adapter == "claude" ? [flag, "--no-channel"] : [flag];
+                CollectionAssert.AreEqual(expected, host["options"]!.AsArray().Select(v => (string)v!).ToArray());
+            }
+        }
+        finally
+        {
+            if (!service.HasExited)
+            {
+                try { await AcpBridge.ShutdownAsync(pipe, waitSeconds: 10); }
+                finally
+                {
+                    if (!service.HasExited) { service.Kill(); await service.WaitForExitAsync(); }
+                }
+            }
+        }
+    }
+
+    static string InstallHarness(string name, string source)
+    {
+        var bin = TestDirs.New();
+        foreach (var path in Directory.EnumerateFiles(Path.GetDirectoryName(source)!))
+            File.Copy(path, Path.Combine(bin, Path.GetFileName(path)));
+        var stub = Path.Combine(bin, TestDirs.Exe(name));
+        File.Copy(source, stub);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(stub, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return bin;
+    }
+
     [TestMethod]
     public void UpstreamV2ChangesOnlyTheSelectedAdaptersHostGeneration()
     {
@@ -17,6 +99,7 @@ public sealed class HostGenerationTests
         var onlyClaude = CommandLine.Parse(["--upstream-acp-v2", claude]);
         var both = CommandLine.Parse(["--upstream-acp-v2", "codex-acp,claude-acp"]);
         var legacy = CommandLine.Parse(["--upstream-acp-v2"]);
+        var noReplies = CommandLine.Parse(["--upstream-acp-v2", "--no-peer-turn-replies"]);
         static HostGeneration Generation(CommandLine line, string adapter) =>
             new("same build", [.. line.AdapterArguments(adapter), "upstream:same executable"]);
 
@@ -31,10 +114,12 @@ public sealed class HostGenerationTests
 
         CollectionAssert.AreEqual(new[] { "--peer-turn-replies", "--upstream-acp-v2" }, legacy.AdapterArguments(claude));
         CollectionAssert.AreEqual(new[] { "--upstream-acp-v2" }, legacy.AdapterArguments(codex));
+        CollectionAssert.AreEqual(new[] { "--no-peer-turn-replies", "--upstream-acp-v2" }, noReplies.AdapterArguments(claude));
+        CollectionAssert.AreEqual(legacy.AdapterArguments(codex), noReplies.AdapterArguments(codex));
         foreach (var adapter in new[] { claude, codex })
         {
             Assert.IsTrue(Generation(legacy, adapter).Same(Generation(both, adapter)));
-            foreach (var service in new[] { off, onlyCodex, onlyClaude, both })
+            foreach (var service in new[] { off, onlyCodex, onlyClaude, both, noReplies })
             {
                 var host = CommandLine.Parse(["host", "--adapter", adapter, .. service.AdapterArguments(adapter)]);
                 Assert.AreEqual(service.UpstreamAcpV2For(adapter), host.UpstreamAcpV2For(adapter));

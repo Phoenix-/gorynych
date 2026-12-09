@@ -2475,7 +2475,8 @@ most a pause while a session opens in its new host
   the executable and every Gorynych assembly next to it. Two builds of the same version differ.
 - `options`: the service options of its adapter (Claude: `--claude-model`, `--claude-transport`,
   `--claude-channels`, `--no-channel`; DSH: `--no-peers`; each upstream ACP adapter:
-  its executable override and its own ACP v2 selection).
+  its executable override and its own ACP v2 selection). Claude, Codex and Claude ACP in v2 also
+  receive the effective peer turn replies flag, `--peer-turn-replies` or `--no-peer-turn-replies`.
 - The hello carries both, and `slot`: which host of its adapter it is. The adapter-wide host of a
   generation has as slot a short fingerprint of the generation (12 hex digits of a SHA-256 of
   both); a Claude session's host has that fingerprint, a dot and a random part. Each host holds a

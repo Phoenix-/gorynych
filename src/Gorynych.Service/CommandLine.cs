@@ -127,6 +127,8 @@ internal sealed class CommandLine
 
     public bool Flag(string name) => options.Any(o => o.Name == name);
 
+    internal bool HostedPeerTurnReplies => Flag("--peer-turn-replies") && !Flag("--no-peer-turn-replies");
+
     public bool UpstreamAcpV2For(string adapter) =>
         IsUpstreamAdapter(adapter) && options.Any(o => o.Name == UpstreamAcpV2Option &&
             (o.Value is null || o.Value.Split(',', StringSplitOptions.TrimEntries).Contains(adapter)));
@@ -140,19 +142,19 @@ internal sealed class CommandLine
         var upstreamV2 = UpstreamAcpV2For(adapter);
         (string[] Values, string[] Flags) mine = adapter switch
         {
-            "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel", "--peer-turn-replies"]),
-            "codex" => ([], ["--peer-turn-replies"]),
+            "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel"]),
             "dsh" => ([], ["--no-peers"]),
             "omp" => (["--omp-executable"], ["--no-peers"]),
             "claude-acp" or "codex-acp" => ([$"--{adapter}-executable"], []),
             _ => ([], []),
         };
-        if ((adapter is "claude" or "codex" || adapter == "claude-acp" && upstreamV2) &&
-            !Flag("--no-peer-turn-replies")) args.Add("--peer-turn-replies");
+        // Send the disabled value too so the host computes the same generation from its own arguments.
+        if (adapter is "claude" or "codex" || adapter == "claude-acp" && upstreamV2)
+            args.Add(Flag("--no-peer-turn-replies") ? "--no-peer-turn-replies" : "--peer-turn-replies");
         foreach (var name in mine.Values)
             if (Value(name) is { } value) args.AddRange([name, value]);
         foreach (var flag in mine.Flags)
-            if (Flag(flag) && !args.Contains(flag) && !(flag == "--peer-turn-replies" && Flag("--no-peer-turn-replies"))) args.Add(flag);
+            if (Flag(flag)) args.Add(flag);
         // A host has one adapter. Keep the same arguments for its generation whichever form selected it.
         if (upstreamV2) args.Add(UpstreamAcpV2Option);
         return args;
@@ -234,7 +236,7 @@ internal sealed class CommandLine
                 known = (["--pipe", "--timeout"], ["--no-wait", "--force"]);
                 break;
             case "host":
-                known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", UpstreamAcpV2Option]);
+                known = (HostValues, ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", "--no-peer-turn-replies", UpstreamAcpV2Option]);
                 break;
             case "peers":
                 known = (["--pipe", "--token", "--channel-url", "--reply-url", "--agents"], ["--peer-turn-replies"]);

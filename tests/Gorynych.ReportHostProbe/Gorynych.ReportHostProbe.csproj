@@ -1,4 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><IsPackable>false</IsPackable></PropertyGroup>
-  <ItemGroup><ProjectReference Include="..\..\src\Gorynych.Service\Gorynych.Service.csproj" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Gorynych.Service\Gorynych.Service.csproj" />
+    <Compile Include="..\Gorynych.Tests\FakeAppServer.cs" Link="FakeAppServer.cs" />
+  </ItemGroup>
 </Project>
