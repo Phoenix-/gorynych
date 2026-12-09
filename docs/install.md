@@ -120,6 +120,14 @@ brackets:
    configuration does not apply, but nothing is written without a yes.
 7. **Check.** Starts the service through the task if it is not already reachable, waits briefly
    for it to answer, and runs `doctor` again. `--no-task` skips the task start.
+8. **Cleanup.** Once doctor confirms that the running service is the installed build, offer to
+   remove old rollback copies and `.gorynych-update-*` staging folders. The newest stamped
+   rollback set is retained. If no stamp can be recognized, all candidates are retained; files
+   in use on Windows or inaccessible are skipped. On Unix, unlinking an open file leaves its inode available to existing holders.
+   Incomplete staging folders are retained because an update or recovery may still be in progress;
+   an incomplete newest staging folder prevents cleanup entirely. Deleted and skipped counts count
+   each staging folder as one artifact. Setup checks the running build again after confirmation;
+   a managed `dotnet` launch does not qualify as an installed service executable.
 
 Close Zed for the edit, or setup rereads the file just before writing. A concurrent Zed save
 between that reread and the write can still overwrite a change.
@@ -129,7 +137,7 @@ lose those concurrent changes.
 Run again on an installed machine, `setup` acts as repair: it changes only what differs.
 
 **Non-interactive.** `--yes` accepts every default. `--agents claude-acp,codex-acp` chooses
-the agents. `--no-zed`, `--no-zed-entries`, `--no-npm` and `--no-task` skip steps. `irm | iex`
+the agents. `--no-zed`, `--no-zed-entries`, `--no-npm`, `--no-task` and `--no-cleanup` skip steps. `irm | iex`
 cannot pass arguments, so the script also reads `GORYNYCH_INSTALL_ARGS`, and the docs show the
 scriptblock form `& ([scriptblock]::Create((irm <url>))) --yes`. A session without a console,
 such as ssh, runs non-interactively and says so.
