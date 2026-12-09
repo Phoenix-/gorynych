@@ -68,6 +68,25 @@ public sealed class MailboxDeliveryTests
         });
 
     [TestMethod]
+    public void MailboxBatchClaimAndFailureSurviveReopenAndNotifyDistinctSenders()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json");
+        var mailbox = new MailboxStore(path);
+        mailbox.Accept("a", "sender1", "target", "one");
+        mailbox.Accept("b", "sender2", "target", "two");
+        mailbox.Accept("c", "sender1", "target", "three");
+        var batch = mailbox.ReadManagedQueue("target", 10);
+        Assert.IsTrue(mailbox.TryStartMailboxBatch(batch));
+        mailbox = new MailboxStore(path);
+        var recovered = mailbox.StartedMailboxBatch("target", "a");
+        Assert.AreEqual(3, recovered.Count);
+        mailbox.FinishMailboxBatch(recovered, "target", "uncertain", new HashSet<string> { "sender1", "sender2" });
+        Assert.AreEqual(0, mailbox.ReadManagedQueue("target", 10).Count);
+        Assert.AreEqual(1, mailbox.ReadManagedQueue("sender1", 10).Count);
+        Assert.AreEqual(1, mailbox.ReadManagedQueue("sender2", 10).Count);
+    }
+
+    [TestMethod]
     public void HoldNoticeDeduplicationSurvivesMailboxRestart()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
