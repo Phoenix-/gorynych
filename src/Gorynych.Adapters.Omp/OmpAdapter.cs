@@ -18,7 +18,7 @@ public sealed class OmpAdapterOptions
 
 public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
 {
-    public static readonly string[] CheckedVersions = ["19.3.0", "19.4.9"];
+    public static readonly string[] CheckedVersions = Gorynych.Acp.Hosting.CheckedVersions.Omp;
     internal static string? VersionWarning(string? version) =>
         version is not null && CheckedVersions.Contains(version, StringComparer.Ordinal) ? null :
         $"omp: warning: version {version ?? "unknown"} is not one Gorynych was checked against ({string.Join(", ", CheckedVersions)})";
@@ -71,7 +71,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         return value.Length > 0 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+') ? value : null;
     }
 
-    internal static async Task<string?> ReadVersionAsync(string executable, string cwd, CancellationToken ct)
+    public static async Task<string?> ReadVersionAsync(string executable, string cwd, CancellationToken ct)
     {
         try
         {

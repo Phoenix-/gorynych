@@ -32,6 +32,8 @@ internal sealed class CommandLine
               and which sessions still wait to move to a host of the current build after an update.
               --tree shows service -> adapter host -> harness -> descendants; --json prints the same as
               one JSON object. A service that is not running is reported too, with what was stopped
+          Gorynych.Service doctor [--json]
+              checks harness executables and versions without checking authentication
           Gorynych.Service stop --agent <name> [--agent <name>...] | --all [--wait] [--timeout <duration>]
               safely stops adapters: enters maintenance first, refuses if active work would be
               interrupted (or waits up to the timeout with --wait; 5m when --timeout is left out),
@@ -223,6 +225,9 @@ internal sealed class CommandLine
                 break;
             case "status":
                 known = (["--pipe", "--data"], ["--tree", "--json"]);
+                break;
+            case "doctor":
+                known = ([], ["--json"]);
                 break;
             case "stop":
                 known = (["--pipe", "--data", "--agent", "--timeout"], ["--all", "--wait"]);

@@ -1887,6 +1887,9 @@ wait before, so a session read over and over keeps a single wait.
 
 ## Management stop and start
 
+`Gorynych.Service doctor [--json]` checks harness executables and versions without connecting
+to the service or inspecting authentication. See [install.md](install.md#doctor).
+
 `Gorynych.Service stop` disables adapters safely and `start` restores them. It is not
 `shutdown`: shutdown cancels client turns, while a management stop never cancels or ends work. The
 service does the safety part; the command only waits and reports.

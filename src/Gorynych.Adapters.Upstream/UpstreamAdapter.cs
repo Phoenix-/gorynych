@@ -126,8 +126,8 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
         var path = Resolve() ?? throw new InvalidOperationException(Bin + " was not found on PATH");
         var native = ExecutableLocator.Find(name == "claude-acp" ? "claude" : "codex")
             ?? throw new InvalidOperationException((name == "claude-acp" ? "claude" : "codex") + " was not found on PATH");
-        var version = await Version(path, ct);
-        var expected = name == "claude-acp" ? "0.115.0" : "2.13.0";
+        var version = await ReadVersionAsync(path, dataDirectory, ct);
+        var expected = name == "claude-acp" ? CheckedVersions.ClaudeAcp : CheckedVersions.CodexAcp;
         log?.Invoke($"{name}: version {version ?? "unknown"}" + (version == expected ? "" : $"; warning: checked against {expected}"));
         var psi = StartInfo(path, dataDirectory);
         psi.Environment[name == "claude-acp" ? "CLAUDE_CODE_EXECUTABLE" : "CODEX_PATH"] = native;
@@ -144,11 +144,11 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
         });
     }
 
-    async Task<string?> Version(string path, CancellationToken ct)
+    public static async Task<string?> ReadVersionAsync(string path, string cwd, CancellationToken ct)
     {
         try
         {
-            var psi = StartInfo(path, dataDirectory, version: true);
+            var psi = StartInfo(path, cwd, version: true);
             using var process = Process.Start(psi);
             if (process is null) return null;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));

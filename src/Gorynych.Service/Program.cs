@@ -37,6 +37,8 @@ switch (line.Command)
     // Shows the running service, its hosts, owned harness processes and external agents; useful without a service too.
     case "status":
         return await StatusCommand.RunAsync(line);
+    case "doctor":
+        return await DoctorCommand.RunAsync(line.Flag("--json"));
     // Safely stops adapters, or everything, with a maintenance barrier and blocker enumeration.
     case "stop":
         return await ManagementCommand.StopAsync(line);
