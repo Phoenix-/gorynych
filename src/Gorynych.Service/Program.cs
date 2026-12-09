@@ -271,11 +271,11 @@ static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool
         AutoTitle = true,
         HostedPromptObservation = hosted,
         HostedCompletionGuarded = hosted,
-        HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies"),
+        HostedPeerTerminal = hosted && line.HostedPeerTurnReplies,
         Log = ServiceLog.Info,
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
-    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.Flag("--peer-turn-replies") }),
+    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.HostedPeerTurnReplies }),
     UpstreamAcpAdapter(line, dataDirectory, "claude-acp"),
     UpstreamAcpAdapter(line, dataDirectory, "codex-acp"),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = line.Value("--omp-executable"), Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
@@ -358,7 +358,7 @@ static async Task<int> HostCommand(CommandLine line)
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
         NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
-        PeerTerminal = line.Flag("--peer-turn-replies"),
+        PeerTerminal = line.HostedPeerTurnReplies,
         CompletionHostLedger = adapterName == "claude" ? new Gorynych.Service.Hosts.CompletionHostLedger(Path.Combine(data, "completion-host-ledger.json")) : null });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
         $"build {build} (read in {buildTook.TotalMilliseconds:0} ms)");

@@ -4,6 +4,13 @@ using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
 using Gorynych.Service.Hosts;
+using Gorynych.Tests;
+
+if (args is ["app-server", ..])
+{
+    await new FakeAppServer().RunStdioAsync();
+    return;
+}
 
 if (args is ["reserve-report", var reportDirectory])
 {

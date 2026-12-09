@@ -16,7 +16,7 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed partial class ClaudeHeadlessTests
 {
-    static string FakeClaude()
+    internal static string FakeClaude()
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_FAKE_CLAUDE") is { Length: > 0 } isolated && File.Exists(isolated)) return isolated;
         var config = AppContext.BaseDirectory.Contains($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}") ? "Release" : "Debug";

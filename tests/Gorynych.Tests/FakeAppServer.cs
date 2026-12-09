@@ -208,6 +208,17 @@ sealed class FakeAppServer
         return Task.FromResult(new AgentInstance(ci, co, rpc.Completion, () => rpc.DisposeAsync()));
     }
 
+    public async Task RunStdioAsync()
+    {
+        await using var rpc = new JsonRpcConnection(Console.OpenStandardInput(), Console.OpenStandardOutput(), "fake-app-server")
+        {
+            RequestHandler = HandleAsync,
+        };
+        Rpc = rpc;
+        rpc.Start();
+        await rpc.Completion;
+    }
+
     // ---------------------------------------------------------------- requests from the adapter
 
     async Task<JsonNode?> HandleAsync(JsonRpcRequest request, CancellationToken ct)
