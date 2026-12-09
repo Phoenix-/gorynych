@@ -147,5 +147,5 @@ such as ssh, runs non-interactively and says so.
 1. Done: `doctor`, with the shared table of checked versions.
 2. Done: `install.ps1`, plus `SHA256SUMS` and the script as nightly assets in CI.
 3. Done: `setup`: agents, adapters, logon task, Zed fork, Zed entries, repair.
-4. Planned: `getting-started.md` rewritten around the one command. The manual steps stay as a
+4. Done: `getting-started.md` rewritten around the one command. The manual steps stay as a
    reference.

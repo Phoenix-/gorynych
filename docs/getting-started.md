@@ -1,15 +1,39 @@
 # Getting started
 
-Gorynych is early work in progress. This guide sets it up on Windows with Zed as the GUI.
+Gorynych is a cockpit for several native AI coding agents, with a per-machine service and an
+ACP client such as Zed. It keeps sessions and lets agents work together on your machine.
 
-On Linux and macOS the service builds and Kimi Code runs. Claude Code's default, headless
-transport uses nothing Windows-only but has not been tried there; its TUI fallback needs
-Windows (ConPTY). Codex and DeepSeek Harness have not been tried there either, and nothing is
-published for those systems yet.
+## Install Gorynych
+
+On Windows 10 1809 or later, x64, run this in Windows PowerShell 5.1 or PowerShell 7:
+
+```powershell
+irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 | iex
+```
+
+The installer checks the nightly archive's checksum and installs or updates Gorynych in
+`%LOCALAPPDATA%\Programs\Gorynych`, then runs `setup`. Setup shows its diagnosis and asks which
+agents to use. It defaults to Claude ACP and Codex ACP when their harnesses are found; Kimi,
+DeepSeek Harness and Oh My Pi can also be chosen when found. It offers to install the checked
+npm adapters, register or update the logon task, download the Zed fork, and add entries to Zed's
+settings. It then offers to start the service through the task and run doctor again. Setup does
+not install Node.js or manage agent authentication.
+
+Check the result at any time:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe" doctor
+```
+
+For setup arguments, non-interactive use and downloading and reading the script first, see
+[one-command install](install.md#install-on-windows). You can also follow the
+[manual installation](#manual-installation) below.
+
+On Linux and macOS the service builds, but no one-command installer or release archive is
+published for them yet.
 
 ## What you need
 
-- Windows 10 1809 or later, x64.
 - The agents you want, installed, on your `PATH` and working with their native configuration. Any
   subset works:
   - Claude Code: `claude`.
@@ -17,6 +41,7 @@ published for those systems yet.
   - Codex CLI: `codex`.
   - DeepSeek Harness: `dsh`, from `npm install -g @deepseek-ai/dsh` (it needs Node.js on your
     `PATH`), configured through DSH's native tools.
+  - Oh My Pi: `omp`.
 - An ACP client. This guide uses Zed.
 
 Set up login or API access using each harness's own tools and verify it works there first.
@@ -26,25 +51,36 @@ Gorynych runs these agents as they are, with that configuration, and never edits
 configuration (`~/.claude`, `~/.codex`, `~/.kimi-code`, `~/.dsh`). The first time Gorynych starts
 DSH, DSH creates its own `acp` profile in `~/.dsh/profiles/acp`, as any `dsh acp` does.
 
-## Install Gorynych
+## Manual installation
 
-Every push to `main` that passes CI publishes a Windows build on the
-[nightly](https://github.com/Phoenix-/gorynych/releases/tag/nightly) prerelease. In
-PowerShell:
+Use these steps if you prefer to set things up yourself. Every push to `main` that passes CI
+publishes a Windows build on the [nightly](https://github.com/Phoenix-/gorynych/releases/tag/nightly)
+prerelease. In PowerShell, download the archive and its checksums from that release:
 
 ```powershell
 $zip = "$env:TEMP\gorynych-windows-x64.zip"
-Invoke-WebRequest https://github.com/Phoenix-/gorynych/releases/download/nightly/gorynych-windows-x64.zip -OutFile $zip
-Unblock-File $zip
-Expand-Archive $zip "$env:LOCALAPPDATA\Programs" -Force
+$sums = "$env:TEMP\Gorynych-SHA256SUMS"
+Invoke-WebRequest -UseBasicParsing https://github.com/Phoenix-/gorynych/releases/download/nightly/gorynych-windows-x64.zip -OutFile $zip
+Invoke-WebRequest -UseBasicParsing https://github.com/Phoenix-/gorynych/releases/download/nightly/SHA256SUMS -OutFile $sums
+$entry = @(Get-Content $sums | Where-Object { $_ -match '^[a-fA-F0-9]{64}  gorynych-windows-x64\.zip$' })
+if ($entry.Count -ne 1 -or (Get-FileHash $zip -Algorithm SHA256).Hash -ne $entry[0].Substring(0, 64)) {
+    throw 'The archive does not match SHA256SUMS.'
+}
+$service = "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe"
+if (Test-Path -LiteralPath $service -PathType Leaf) {
+    & $service update $zip
+    if ($LASTEXITCODE -ne 0) { throw "Gorynych update failed (exit $LASTEXITCODE)." }
+} else {
+    Expand-Archive $zip "$env:LOCALAPPDATA\Programs" -Force
+}
 ```
 
 This gives `%LOCALAPPDATA%\Programs\Gorynych`, which holds `Gorynych.Service.exe` and
 `outside\Gorynych.Outside.exe`. Any other folder works too; the paths below then change with it.
 
-**There is nothing to start by hand.** The first thread you open in Zed starts the service
-through the bridge ([Set up Zed](#set-up-zed)), and it keeps running after Zed quits. Agents
-outside Gorynych start the outside server themselves.
+For an existing installation, use [`update`](#with-update) instead of extracting over running
+files. The service keeps running after Zed quits; agents outside Gorynych start the outside
+server themselves.
 
 The binaries are not signed. A zip downloaded with a browser carries the Mark of the Web, and
 Explorer's "Extract All" copies it to every file. `Expand-Archive` and `tar` do not. Files with
@@ -68,13 +104,42 @@ dotnet publish src/Gorynych.Service -c Release -r win-x64 -p:PublishAot=true -o 
 dotnet publish src/Gorynych.Outside -c Release -r win-x64 -p:PublishAot=true -o "$env:LOCALAPPDATA\Programs\Gorynych\outside"
 ```
 
-## Set up Zed
+### Register the logon task
+
+For a new task, register it with the options needed by Codex ACP:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe" task install --upstream-acp-v2 codex-acp
+```
+
+It starts the service in your Windows session at logon and lets a bridge started over SSH
+start it there. If a task already exists, use [`setup`](#repair-and-diagnosis) to update its
+options while preserving its other settings. See [the task and its options](external-clients.md#setting-up-the-remote-machine).
+
+### Install the ACP adapters
+
+If Node.js and npm are missing, install them from [Node.js](https://nodejs.org/en/download), then
+open a fresh terminal. Run these commands for the agents you want. The checked adapter versions below come from the
+[shared version table](../src/Gorynych.Acp/Hosting/CheckedVersions.cs); `claude-acp` also needs
+Claude Code 2.1.328 or newer.
+
+```powershell
+npm.cmd install -g @agentclientprotocol/claude-agent-acp@0.115.0
+npm.cmd install -g @agentclientprotocol/codex-acp@2.13.0
+```
+
+Kimi, DeepSeek Harness and Oh My Pi use their own installed harnesses instead of these two npm
+adapters. Install and configure only the agents you use.
+
+### Set up Zed
 
 Two choices:
 
 - **The Zed fork.** Its [nightly](https://github.com/Phoenix-/zed/releases/tag/nightly)
   (`zed-gorynych-windows-x64.zip`) picks up sessions that agents start and shows child sessions
-  under their parent. Unzip it and run `zed-gorynych\zed.exe`. It is Zed's dev channel: it does
+  under their parent. Extract its contents to `%LOCALAPPDATA%\Programs\Zed Gorynych` and run the
+  `zed.exe` in that folder. If the zip has a top-level `zed-gorynych` folder, put that folder's
+  contents there. It is Zed's dev channel: it does
   not update itself, it keeps its own database beside an installed Zed, and it shares that
   Zed's settings, `%APPDATA%\Zed\settings.json`.
 - **Stock [Zed](https://zed.dev).** It works through the same bridge, but without the automatic
@@ -85,10 +150,10 @@ In Zed run `zed: open settings file` from the command palette and add the agents
 ```json
 {
   "agent_servers": {
-    "Gorynych: Claude": {
+    "Gorynych: Claude ACP": {
       "type": "custom",
       "command": "~\\AppData\\Local\\Programs\\Gorynych\\Gorynych.Service.exe",
-      "args": ["acp", "--agent", "claude"],
+      "args": ["acp", "--agent", "claude-acp"],
       "auto_import_sessions": true
     },
     "Gorynych: Kimi": {
@@ -97,16 +162,22 @@ In Zed run `zed: open settings file` from the command palette and add the agents
       "args": ["acp", "--agent", "kimi"],
       "auto_import_sessions": true
     },
-    "Gorynych: Codex": {
+    "Gorynych: Codex ACP": {
       "type": "custom",
       "command": "~\\AppData\\Local\\Programs\\Gorynych\\Gorynych.Service.exe",
-      "args": ["acp", "--agent", "codex"],
+      "args": ["acp", "--agent", "codex-acp"],
       "auto_import_sessions": true
     },
-    "Gorynych: DeepSeek": {
+    "Gorynych: DeepSeek Harness": {
       "type": "custom",
       "command": "~\\AppData\\Local\\Programs\\Gorynych\\Gorynych.Service.exe",
       "args": ["acp", "--agent", "dsh"],
+      "auto_import_sessions": true
+    },
+    "Gorynych: Oh My Pi": {
+      "type": "custom",
+      "command": "~\\AppData\\Local\\Programs\\Gorynych\\Gorynych.Service.exe",
+      "args": ["acp", "--agent", "omp"],
       "auto_import_sessions": true
     }
   }
@@ -151,29 +222,50 @@ In Zed run `zed: open settings file` from the command palette and add the agents
   ```json
   {
     "$schema": "https://raw.githubusercontent.com/Phoenix-/gorynych/main/docs/schemas/service-settings.schema.json",
-    "agents": ["claude", "kimi", "codex", "dsh"],
+    "agents": ["claude-acp", "kimi", "codex-acp", "dsh", "omp"],
     "unloadAfter": 10,
     "claudeTransport": "headless"
   }
   ```
 
-  Restart the service after editing. Flags passed by the starter override file values; options after
+  `claudeTransport` applies to the native `claude` adapter, not `claude-acp`. Restart the service
+  after editing. Flags passed by the starter override file values; options after
   `--agent` apply only when that bridge starts the service. See [service options](service-protocol.md#endpoint).
 
 `Gorynych.Service.exe acp --agent …` is a small bridge. It starts the service if it is not
 running, then passes ACP between Zed and the service. The service keeps running after Zed
 quits and serves every client.
 
+## Repair and diagnosis
+
+Run the setup command again to repair the installation, or run doctor for a read-only diagnosis:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe" setup
+& "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe" doctor
+```
+
+After an RDP disconnect, a logon task result of `0xC0000142` or another disconnected or down
+session of your user can mean the task starts in a dead session. Doctor calls this out; end the
+disconnected session or reboot, then run setup or doctor again. See
+[doctor and setup](install.md#doctor) for details.
+
 ## Your first session
 
 1. Open the folder you want to work in (File > Open Folder…).
-2. In the Agent Panel's new-thread menu, pick "Gorynych: Claude", "Gorynych: Kimi",
-   "Gorynych: Codex" or "Gorynych: DeepSeek".
+2. In the Agent Panel's new-thread menu, pick an entry you configured, such as
+   "Gorynych: Claude ACP", "Gorynych: Codex ACP", "Gorynych: Kimi", "Gorynych: DeepSeek
+   Harness" or "Gorynych: Oh My Pi".
 3. Write the first prompt.
 
 Approvals, questions and the agent's answers come into the thread as with any ACP agent.
 
-**Claude** runs headless by default: the unmodified `claude -p` with your native configuration
+The default Claude ACP and Codex ACP entries use the upstream adapters. Their current preview
+behavior is documented under [Claude ACP](adapters.md#claude-acp-preview) and
+[Codex ACP](adapters.md#codex-acp-preview). The following Claude and Codex details apply to the
+alternative native `claude` and `codex` adapters, selected explicitly with those agent names.
+
+**Native Claude** runs headless by default: the unmodified `claude -p` with your native configuration
 ([adapters.md](adapters.md#claude-code)). Its thread has three
 selectors: **mode** (`Ask`, `Accept edits`, `Plan`, `Auto` where the model has it, and `Full
 access`), **model** and **reasoning effort**. A change applies at once and stays with the session.
@@ -199,7 +291,7 @@ service keeps the answer it read. If you dismiss the question, that launch runs 
 again later ([adapters.md](adapters.md#consent-to-development-channels)). The headless transport
 needs no channel and never asks this.
 
-**Codex** has three selectors in the thread:
+**Native Codex** has three selectors in the thread:
 
 - **mode:** `read-only`, `auto`, `auto-review` ("Approve for me", Codex's automatic reviewer) or
   `full-access`.
@@ -431,7 +523,7 @@ Gorynych does not check or lock out other Claude writers for you.
 Run the separate utility from the Windows package:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Gorynych\tools\gorynych-adopt-claude.exe" <session-id> --cwd "D:\your-project"
+& "$env:LOCALAPPDATA\Programs\Gorynych\tools\gorynych-adopt-claude.exe" "your-session-id" --cwd "D:\your-project"
 ```
 
 Or from source:
