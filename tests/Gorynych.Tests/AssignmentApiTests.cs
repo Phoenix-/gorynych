@@ -12,6 +12,32 @@ public sealed class AssignmentApiTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
+    public async Task UnacknowledgedNativeReportDoesNotRetireOutcomeNotice()
+    {
+        var dir = TestDirs.New(); var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "fallback-unacked",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
+        var parent = await New(); var child = await New();
+        service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+        service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        service.Store.CommitSpawnAssignment(child, "unacked-task");
+        var generation = (string)service.Store.FindSpawnAssignment("unacked-task", child)!["generation"]!;
+        service.Store.TransitionSpawnAssignment(child, "unacked-task", child, 1, "finish", "completed", "done",
+            generation: generation, parentNotice: true);
+        var id = service.ReportStorage.Reserve(new ReportIdentity("native:unconfirmed-test", child, parent, ReportCause.Native,
+            AssignmentId: "unacked-task", AssignmentGeneration: generation, AssignmentOutcome: "completed", AssignmentSummary: "done")).ReportId;
+        using (var capture = service.ReportStorage.OpenCapture(id))
+        { capture.Append("answer"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture); }
+        service.ReconcileSpawnParentNotices(parent);
+        Assert.IsFalse(service.ReportStorage.GetReport(id).ProducerAck);
+        Assert.AreEqual("notice", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation]?["disposition"]);
+        Assert.AreEqual(1, service.ReplyMailbox.ReadManagedQueue(parent, 20).Count);
+    }
+
+    [TestMethod]
     [DataRow("completed", false)]
     [DataRow("failed", false)]
     [DataRow("blocked", false)]

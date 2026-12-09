@@ -422,8 +422,9 @@ public sealed partial class Conductor
                     // A live caller owns normal response and temporary delivery. Inventory takes
                     // over only after that admission is gone, avoiding a duplicate report race.
                     if (admittedReports.ContainsKey(item.ReportId)) continue;
+                    var localNative = identity.Cause == ReportCause.Native && identity.TurnKey.StartsWith("native:local:", StringComparison.Ordinal);
                     if ((hostId is not null && identity.HostId != hostId) ||
-                        (identity.PromptId is null && !identity.TurnKey.StartsWith("spawn-unstarted:", StringComparison.Ordinal)) ||
+                        (identity.PromptId is null && !localNative && !identity.TurnKey.StartsWith("spawn-unstarted:", StringComparison.Ordinal)) ||
                         removed.ContainsKey(identity.Child) || store.Get(identity.Child) is not { Deleted: false }) continue;
                     try
                     {
@@ -431,6 +432,12 @@ public sealed partial class Conductor
                         if (admittedReports.ContainsKey(item.ReportId)) continue;
                         if (!item.ProducerAck)
                         {
+                            if (localNative && item.Status != "reserved")
+                            {
+                                reports.AcknowledgeProducer(item.ReportId);
+                                QueueReportDelivery(item.ReportId);
+                                continue;
+                            }
                             if (item.Status == "reserved" && item.ProducerEvidence is not ("sealed" or "failed"))
                             {
                                 var exactPeerExit = identity.PeerRoute is not null && identity.HostId is { Length: > 0 } &&

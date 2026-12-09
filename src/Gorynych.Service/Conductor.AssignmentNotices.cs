@@ -35,7 +35,7 @@ public sealed partial class Conductor
         }
     }
 
-    void ReconcileSpawnParentNotices(string? parent = null)
+    internal void ReconcileSpawnParentNotices(string? parent = null)
     {
         lock (nativeParentNoticeGate)
         {
@@ -52,7 +52,7 @@ public sealed partial class Conductor
                     try
                     {
                         var latest = reports.LatestAssignmentReport(assignment, generation, target, child.SessionId, "spawn", outcome, summary);
-                        if (latest is not null && reports.GetReport(latest).Identity is { } recorded &&
+                        if (latest is not null && reports.GetReport(latest) is { ProducerAck: true } published && published.Identity is { } recorded &&
                             recorded.AssignmentOutcome == outcome && recorded.AssignmentSummary == summary)
                         {
                             store.CompleteSpawnParentNotice(child.SessionId, assignment, generation, "report");
@@ -79,7 +79,7 @@ public sealed partial class Conductor
                 try
                 {
                     var latest = reports.LatestAssignmentReport(assignment, generation, target, child, "delegation", outcome, summary);
-                    var carried = latest is not null && reports.GetReport(latest).Identity is { } recorded &&
+                    var carried = latest is not null && reports.GetReport(latest) is { ProducerAck: true } published && published.Identity is { } recorded &&
                         recorded.AssignmentOutcome == outcome && recorded.AssignmentSummary == summary;
                     if (mailbox.ResolveAssignmentParentNotice(assignment, generation, carried ? "report" : "notice") && !carried)
                         QueueMailbox(target);

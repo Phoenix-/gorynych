@@ -28,6 +28,33 @@ public sealed class ConductorReportDeliveryTests
     static int ReportPrompts(TurnAgent agent) => agent.Prompts.Count(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RestartAcknowledgesPublishedLocalNativeReport(bool storedOnly)
+    {
+        var dir = TestDirs.New(); var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        var first = hosts.Conductor(dir, agent); hosts.Service = first;
+        var client = await TestClient.ConnectAsync(first);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        first.Store.Update(parent, "turns", r => r.Archived = true);
+        var id = first.ReportStorage.Reserve(new ReportIdentity("native:local:" + Guid.NewGuid().ToString("N"), child, parent, ReportCause.Native)).ReportId;
+        using (var capture = first.ReportStorage.OpenCapture(id))
+        { capture.Append("native result"); capture.Seal("ended"); first.ReportStorage.Commit(id, capture, storedOnly); }
+        Assert.IsFalse(first.ReportStorage.GetReport(id).ProducerAck);
+        await HostTests.RestartAsync(first); hosts.Service = null;
+        await first.DisposeAsync(); await client.DisposeAsync(); hosts.BreakAll();
+        await using var next = hosts.Conductor(dir, agent); hosts.Service = next;
+        await UntilReport(next, id, item => item.ProducerAck, "local native producer acknowledged on recovery");
+        Assert.AreEqual(storedOnly ? "retained" : "pending", next.ReportStorage.GetReport(id).Status);
+        if (!storedOnly)
+        {
+            await using var restored = await TestClient.ConnectAsync(next);
+            await restored.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
+            await UntilReport(next, id, item => item.Status == "completed", "native report delivered after recovery");
+        }
+    }
+
+    [TestMethod]
     public async Task ReadOnlyStatusDoesNotStartReportDelivery()
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
