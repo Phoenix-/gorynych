@@ -2,6 +2,8 @@
 // service the same way when its pipe is missing.
 using System.Diagnostics;
 using System.Security.Principal;
+using Gorynych.Management;
+using Gorynych.Service;
 
 namespace Gorynych.Outside;
 
@@ -29,9 +31,11 @@ internal static class ServiceLaunch
         taskExists ? Way.RunTask : remoteLogon ? Way.Refuse : Way.StartProcess;
 
     /// <summary>Starts through the task or as a detached process, or refuses an unsafe launch.</summary>
+    /// <param name="validateSettings">False only when restoring a previous build after rollback.</param>
     public static Way Start(string pipe, string exe, IReadOnlyList<string> args, bool hasOptions,
         Action<string> log, Action<string> warn, Action? checkDirect = null, Way? decision = null,
-        Func<string, string?>? runTask = null, Func<string, IReadOnlyList<string>, bool>? startProcess = null)
+        Func<string, string?>? runTask = null, Func<string, IReadOnlyList<string>, bool>? startProcess = null,
+        bool validateSettings = true)
     {
         var way = decision ?? Decide(LogonTask.Exists(pipe), IsRemoteLogon());
         switch (way)
@@ -46,6 +50,12 @@ internal static class ServiceLaunch
                 break;
             case Way.StartProcess:
                 checkDirect?.Invoke();
+                if (validateSettings)
+                {
+                    var command = CommandLine.Parse([.. args]);
+                    var directory = command.Value("--data") is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
+                    ServiceSettings.Load(directory, command);
+                }
                 log($"starting the service ({exe} {string.Join(' ', args.Select(DetachedProcess.Quote))})");
                 if (!(startProcess ?? DetachedProcess.Start)(exe, args))
                     warn("the process cannot break away from its job; closing its parent may stop the service and its sessions");

@@ -16,7 +16,8 @@ that. It changes one thing: it adds
 agent. New sessions then go to that agent and `session/list` shows only its sessions, so the
 client needs no Gorynych extensions. `codex app-server proxy` follows the same idea.
 
-Service options after `--agent` (`--data`, `--claude-model`, `--default-agent`, `--agents <list>`,
+Keep per-machine service options in `<data>/settings.json` so the bridge and logon task use the same
+configuration. The service reads it at startup; explicit flags override its values. Service options after `--agent` (`--data`, `--claude-model`, `--default-agent`, `--agents <list>`,
 `--unload-after <minutes>`, `--acp-v2`, `--upstream-acp-v2 [<adapters>]`, `--claude-transport headless|tui`,
 `--claude-channels ask|accept|decline`, `--no-channel`,
 `--no-peers`) apply only when the bridge has to start the service as a process. A running
@@ -235,6 +236,9 @@ Do this once, as the person who works there.
 1. Install Gorynych there and sign in to its agents, as in [getting-started.md](getting-started.md).
    Logins never move between machines.
 2. Register the logon task, from a terminal or from an ssh login:
+
+   Keep shared service options in `<data>/settings.json`. Options already in task arguments still
+   work and override the file; reinstall the task without them when moving those options into the file.
 
    ```
    %LOCALAPPDATA%\Programs\Gorynych\Gorynych.Service.exe task install

@@ -13,6 +13,7 @@ namespace Gorynych.Service;
 
 public sealed class ConductorOptions
 {
+    internal JsonObject? ServiceSettings { get; init; }
     public required string DataDirectory { get; init; }
     public required string ServiceId { get; init; }
     internal string MachineName { get; init; } = Environment.MachineName;
@@ -7230,7 +7231,7 @@ public sealed partial class Conductor : IAsyncDisposable
         ["hosts"] = options.Hosts is not null,
         ["build"] = HostGeneration.ThisBuild,
         ["maintenance"] = MaintenanceStatus(),
-        ["_meta"] = new JsonObject { ["gorynych/reportRecovery"] = ReportRecoveryStatus(), ["gorynych/reportDelivery"] = ReportDeliveryStatus(),
+        ["_meta"] = new JsonObject { ["gorynych/serviceSettings"] = options.ServiceSettings?.DeepClone(), ["gorynych/reportRecovery"] = ReportRecoveryStatus(), ["gorynych/reportDelivery"] = ReportDeliveryStatus(),
             ["gorynych/replyWaits"] = new JsonObject { ["open"] = mailbox.OpenReplyWaitCount,
                 ["reminders"] = new JsonObject { ["policy"] = ReminderPolicyStatus(), ["counts"] = mailbox.ReminderCounts(options.Time.GetUtcNow()) } } },
         ["agents"] = new JsonArray(agents.Values.Select(a => (JsonNode)a.Describe(s => !removed.ContainsKey(s) && Feed(s).TurnRunning, WhyNotMoved)).ToArray()),

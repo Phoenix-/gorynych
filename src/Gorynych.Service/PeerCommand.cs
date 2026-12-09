@@ -79,6 +79,11 @@ internal static class PeerCommand
             stop.Cancel();
             return 0;
         }
+        catch (Exception e) when (e is InvalidDataException or UsageException)
+        {
+            Console.Error.WriteLine($"gorynych peer: {e.Message}");
+            return CommandLine.UsageExitCode;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception or AcpBridge.NotStartedException)
         {
             Console.Error.WriteLine($"gorynych peer: cannot reach service on pipe {pipe}: {e.Message}{AcpBridge.Hint(e)}");

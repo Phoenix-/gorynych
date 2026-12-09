@@ -73,10 +73,30 @@ if (DataFolder.Refusal(dataDirectory) is { } refused)
     Console.Error.WriteLine($"gorynych: {refused}");
     return CommandLine.UsageExitCode;
 }
+var originalArguments = line.PersistentServiceArguments();
+System.Text.Json.Nodes.JsonObject settingsSnapshot;
+try
+{
+    line = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
+}
+catch (InvalidDataException e)
+{
+    try
+    {
+        ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: false);
+        ServiceLog.Error($"service: {e.Message}");
+    }
+    catch (Exception logError) when (logError is IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"gorynych: could not log the startup error: {logError.Message}");
+    }
+    Console.Error.WriteLine($"gorynych: {e.Message}");
+    return CommandLine.UsageExitCode;
+}
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
 // What this start runs with, so `start --all` brings the service back the same way.
-ServiceOptions.Write(dataDirectory, line.PersistentServiceArguments());
+ServiceOptions.Write(dataDirectory, originalArguments);
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: line.Flag("--console"));
 // Every session's journal, the peer tokens and the logs are the user's alone (Codex's sandbox could read them).
 var closed = DataFolder.Protect(dataDirectory);
@@ -154,6 +174,7 @@ if (hosted)
 
 await using var conductor = new Conductor(new ConductorOptions
 {
+    ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
     ServiceId = state.ServiceId,
     DefaultAgent = line.Value("--default-agent"),

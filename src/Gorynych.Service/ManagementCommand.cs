@@ -215,7 +215,7 @@ internal static class ManagementCommand
             if (launch != StartResult.Ready)
             {
                 Console.Error.WriteLine("gorynych start: the service was not started; the stopped-all marker was left in place.");
-                return 1;
+                return launch == StartResult.InvalidOptions ? CommandLine.UsageExitCode : 1;
             }
             stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(5));
             if (stream is null)
@@ -325,12 +325,12 @@ internal static class ManagementCommand
         catch (TimeoutException) { return false; }
     }
 
-    internal enum StartResult { Ready, Refused, Failed }
+    internal enum StartResult { Ready, Refused, Failed, InvalidOptions }
 
     /// <summary>Starts according to the common launch policy and waits for the pipe.</summary>
     internal static async Task<StartResult> StartServiceAsync(string pipe, string dataDirectory, string? executable = null, TimeSpan? wait = null,
-        IReadOnlyList<string>? extraArguments = null, Func<string, string, IReadOnlyList<string>, ServiceLaunch.Way>? launch = null,
-        Func<Task<bool>>? ready = null)
+        IReadOnlyList<string>? extraArguments = null, bool validateSettings = true, ServiceLaunch.Way? decision = null,
+        Func<string, string?>? runTask = null, Func<string, IReadOnlyList<string>, bool>? startProcess = null, Func<Task<bool>>? ready = null)
     {
         var exe = executable ?? Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe)) return StartResult.Failed;
@@ -339,15 +339,21 @@ internal static class ManagementCommand
         ServiceLaunch.Way way;
         try
         {
-            way = launch is not null ? launch(pipe, exe, args) : ServiceLaunch.Start(pipe, exe, args, true,
+            way = ServiceLaunch.Start(pipe, exe, args, true,
                 message => Console.Error.WriteLine($"gorynych start: {message}"),
                 message => Console.Error.WriteLine($"gorynych start: {message}"),
-                () => { if (DataFolder.Refusal(dataDirectory) is { } refusal) throw new InvalidOperationException(refusal); });
+                () => { if (DataFolder.Refusal(dataDirectory) is { } refusal) throw new InvalidOperationException(refusal); },
+                decision, runTask, startProcess, validateSettings);
         }
         catch (ServiceLaunch.RefusedException e)
         {
             Console.Error.WriteLine($"gorynych start: {e.Message}; alternatively, let a client start it in the user's session");
             return StartResult.Refused;
+        }
+        catch (Exception e) when (e is InvalidDataException or UsageException)
+        {
+            Console.Error.WriteLine($"gorynych start: {e.Message}");
+            return StartResult.InvalidOptions;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {

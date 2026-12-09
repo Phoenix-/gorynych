@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Xml.Linq;
 using Gorynych.Acp.Hosting;
+using Gorynych.Management;
 using Gorynych.Outside;
 using Gorynych.Service;
 
@@ -23,15 +24,86 @@ public sealed class ServiceLaunchTests
             var taskRuns = 0;
             var processRuns = 0;
             var waits = 0;
-            var result = await ManagementCommand.StartServiceAsync("test", TestDirs.New(), "service", launch: (pipe, exe, args) =>
-                ServiceLaunch.Start(pipe, exe, args, true, _ => { }, _ => { }, decision: way,
-                    runTask: _ => { taskRuns++; return null; },
-                    startProcess: (_, _) => { processRuns++; return true; }),
+            var result = await ManagementCommand.StartServiceAsync("test", TestDirs.New(), "service", decision: way,
+                runTask: _ => { taskRuns++; return null; },
+                startProcess: (_, _) => { processRuns++; return true; },
                 ready: () => { waits++; return Task.FromResult(true); });
             Assert.AreEqual(way == ServiceLaunch.Way.Refuse ? ManagementCommand.StartResult.Refused : ManagementCommand.StartResult.Ready, result);
             Assert.AreEqual(way == ServiceLaunch.Way.RunTask ? 1 : 0, taskRuns);
             Assert.AreEqual(way == ServiceLaunch.Way.StartProcess ? 1 : 0, processRuns);
             Assert.AreEqual(way == ServiceLaunch.Way.Refuse ? 0 : 1, waits);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task InvalidDetachedSettingsBlockActivationButAllowRollback(bool validateSettings)
+    {
+        var data = TestDirs.New();
+        DataFolder.Claim(data);
+        File.WriteAllText(Path.Combine(data, "settings.json"), """{"defaultAgent":"codex"}""");
+        var executable = validateSettings ? "new-service" : "restored-service";
+        var launches = 0;
+        var waits = 0;
+        var result = await ManagementCommand.StartServiceAsync("test", data, executable, extraArguments: ["--agents", "kimi"],
+            validateSettings: validateSettings, decision: ServiceLaunch.Way.StartProcess,
+            startProcess: (exe, args) =>
+            {
+                launches++;
+                Assert.AreEqual(executable, exe);
+                CollectionAssert.AreEqual(new[] { "--pipe", "test", "--data", data, "--agents", "kimi" }, args.ToArray());
+                return true;
+            },
+            ready: () => { waits++; return Task.FromResult(true); });
+        Assert.AreEqual(validateSettings ? ManagementCommand.StartResult.InvalidOptions : ManagementCommand.StartResult.Ready, result);
+        Assert.AreEqual(validateSettings ? 0 : 1, launches);
+        Assert.AreEqual(validateSettings ? 0 : 1, waits);
+    }
+
+    [TestMethod]
+    public void RegisteredTaskDoesNotValidateTheCallersSettings()
+    {
+        var data = TestDirs.New();
+        File.WriteAllText(Path.Combine(data, "settings.json"), """{"typo":true}""");
+        var taskRuns = 0;
+        var way = ServiceLaunch.Start("test", "service", ["--data", data], true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.RunTask, runTask: _ => { taskRuns++; return null; });
+        Assert.AreEqual(ServiceLaunch.Way.RunTask, way);
+        Assert.AreEqual(1, taskRuns);
+    }
+
+    [TestMethod]
+    [DataRow("acp")]
+    [DataRow("peer")]
+    [DataRow("start")]
+    public async Task DetachedStarterReportsSettingsErrorAsUsageError(string command)
+    {
+        if (ServiceLaunch.IsRemoteLogon()) Assert.Inconclusive("direct service launch requires the user's session");
+        var data = TestDirs.New();
+        DataFolder.Claim(data);
+        var path = Path.Combine(data, "settings.json");
+        File.WriteAllText(path, """{"claudeTransport":"wrong"}""");
+        var pipe = "settings-rejection-" + Guid.NewGuid().ToString("N");
+        string[] commandArgs = command switch { "acp" => ["--agent", "claude"], "start" => ["--all"], _ => [] };
+        if (command == "start") ManagementState.Write(data, ManagementState.Empty.WithStopped([], all: true));
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), [command, .. commandArgs, "--pipe", pipe, "--data", data])
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
+        })!;
+        try
+        {
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var message = await stderr;
+            Assert.AreEqual(2, process.ExitCode, message);
+            StringAssert.Contains(message, $"{path} (claudeTransport)");
+            Assert.IsFalse(Directory.Exists(Path.Combine(data, "logs")), "a detached service process would have logged the error");
+            if (command == "start") Assert.IsTrue(ManagementState.Read(data).StoppedAll);
+        }
+        finally
+        {
+            if (!process.HasExited) { process.Kill(); await process.WaitForExitAsync(); }
         }
     }
 
@@ -44,6 +116,8 @@ public sealed class ServiceLaunchTests
         var ready = await UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Ready));
         Assert.IsFalse(ready.Deferred);
         await Assert.ThrowsExactlyAsync<PackageException>(() => UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.Failed)));
+        await Assert.ThrowsExactlyAsync<UpdateCommand.InvalidLaunchOptionsException>(() =>
+            UpdateCommand.StartAfterRestartAsync(() => Task.FromResult(ManagementCommand.StartResult.InvalidOptions)));
     }
 
     [TestMethod]

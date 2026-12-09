@@ -10,13 +10,14 @@ internal sealed class UsageException(string? problem) : Exception(problem ?? "us
 }
 
 /// <summary>
-/// The service executable's command line: a command (none runs the service) and its options.
+/// The service executable's command line, shared with the processes that start it.
 /// Every option must be one the command knows, and an option that takes a value must have one,
 /// so a typo or <c>--help</c> never starts the service in the foreground.
 /// </summary>
 internal sealed class CommandLine
 {
     public const int UsageExitCode = 2;
+    internal const int DefaultAhpPort = 8766;
 
     public const string Usage = """
         Usage:
@@ -93,7 +94,7 @@ internal sealed class CommandLine
 
         """;
 
-    static readonly string[] ServiceValues =
+    internal static readonly string[] ServiceValues =
         ["--pipe", "--data", "--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance"];
 
     /// <summary>The options an adapter host takes: those of the adapters, and where the service is.</summary>
@@ -102,7 +103,7 @@ internal sealed class CommandLine
     /// <summary>The adapters a host runs, as the service names them.</summary>
     public static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp", "claude-acp", "codex-acp"];
     const string UpstreamAcpV2Option = "--upstream-acp-v2";
-    static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--acp-v2", UpstreamAcpV2Option];
+    internal static readonly string[] ServiceFlags = ["--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--acp-v2", UpstreamAcpV2Option];
 
     readonly List<(string Name, string? Value)> options = [];
 
@@ -345,7 +346,7 @@ internal sealed class CommandLine
     }
 
     /// <summary>The values with a fixed set, checked here so that a wrong one never reaches a started service or a task.</summary>
-    static void Check(string name, string value)
+    internal static void Check(string name, string value)
     {
         var ok = name switch
         {
@@ -378,7 +379,7 @@ internal sealed class CommandLine
     public static int? AhpPortOf(string? value) => value switch
     {
         null or "off" => null,
-        "on" => Gorynych.Service.Ahp.AhpEndpoint.DefaultPort,
+        "on" => DefaultAhpPort,
         _ => int.Parse(value, CultureInfo.InvariantCulture),
     };
 
