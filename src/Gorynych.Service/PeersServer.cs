@@ -74,7 +74,7 @@ public static class PeersServer
         {
             "initialize" => Initialize(req, peers, channelUrl is not null),
             "ping" => new JsonObject(),
-            "tools/list" => new JsonObject { ["tools"] = new JsonArray(Tools(peers, offeredAgents)) },
+            "tools/list" => new JsonObject { ["tools"] = new JsonArray(Tools(peers, await OfferedAgentsAsync(pipe, token, offeredAgents, ct))) },
             "tools/call" when req.Params?["name"] is JsonValue name && name.TryGetValue<string>(out var requested) &&
                 requested is "read_report" or "list_reports" && req.Params?["arguments"] is not null && req.Params?["arguments"] is not JsonObject
                 => Text("Report arguments must be an object", error: true),
@@ -93,6 +93,24 @@ public static class PeersServer
         else await mcp.Completion;
         await mcp.DisposeAsync();
         return 0;
+    }
+
+    internal static async Task<IReadOnlyList<string>?> OfferedAgentsAsync(string? pipe, string? token, IReadOnlyList<string>? fallback, CancellationToken ct)
+    {
+        if (pipe is null || token is null) return fallback;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            var result = await RequestAsync(new ServiceRoute(c => ConnectAsync(pipe, c), pipe), GorynychProtocol.MethodPeers,
+                new JsonObject { ["token"] = token, ["offeredOnly"] = true }, timeout.Token);
+            return result?["offeredAgents"] is JsonArray agents ? agents.Select(a => (string)a!).ToArray() : fallback;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return fallback; }
+        catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException)
+        {
+            return fallback;
+        }
     }
 
     static JsonObject Initialize(JsonRpcRequest req, bool peers, bool channel)

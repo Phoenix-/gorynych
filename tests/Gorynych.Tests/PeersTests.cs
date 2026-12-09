@@ -261,6 +261,8 @@ public sealed class PeersTests
             Assert.IsNotNull(init!["capabilities"]!["tools"]);
             StringAssert.Contains((string?)init["instructions"], "Use send_message to continue already user-authorized work with your immediate child");
             var tools = await mcp.SendRequestAsync("tools/list", new JsonObject());
+            var spawnDescription = tools!["tools"]!.AsArray().Single(t => (string?)t!["name"] == "spawn_session")!["inputSchema"]!["properties"]!["agent"]!["description"];
+            Assert.AreEqual("the agent to run: asker, answerer", (string?)spawnDescription);
             CollectionAssert.AreEqual(new[] { "list_agents", "send_message", "spawn_session", "archive_session", "restore_session", "reply_message", "read_report", "list_reports", "list_assignments", "read_assignment", "update_assignment" },
                 tools!["tools"]!.AsArray().Select(t => (string)t!["name"]!).ToArray());
 

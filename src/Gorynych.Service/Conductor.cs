@@ -2279,6 +2279,9 @@ public sealed partial class Conductor : IAsyncDisposable
         foreach (var host in agents.Values)
         {
             if (agentScope is not null && host.Name != agentScope) continue;
+            // Listing all sessions must not start an unoffered adapter. A running host can still
+            // supply its native list; an explicit scope is the user's choice and may start it.
+            if (agentScope is null && !OfferedAgents.Contains(host.Name) && !host.IsRunning) continue;
             // A stopped adapter is not started for a list: its overlay rows are shown, no agent runs.
             if (IsStopping(host.Name)) continue;
             try
@@ -7023,6 +7026,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal Task<JsonObject> PeersAsync(JsonRpcRequest request, CancellationToken ct)
     {
+        if ((bool?)request.Params?["offeredOnly"] == true)
+            return Task.FromResult(new JsonObject { ["offeredAgents"] = new JsonArray(OfferedAgents.Select(a => (JsonNode?)JsonValue.Create(a)).ToArray()) });
         var token = (string?)request.Params?["token"];
         var self = token is not null && peerTokens.TryGetValue(token, out var sid) ? sid : null;
         var includeArchived = request.Params?["includeArchived"] is JsonValue all && all.TryGetValue<bool>(out var include) && include;

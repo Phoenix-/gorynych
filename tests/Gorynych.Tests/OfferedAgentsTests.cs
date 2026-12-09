@@ -49,4 +49,59 @@ public sealed class OfferedAgentsTests
         Assert.AreEqual("codex-acp", (string?)child!["agent"]);
         Assert.AreEqual("codex-acp", conductor.Store.Get((string)child["sessionId"]!)!.Agent);
     }
+
+    [TestMethod]
+    public async Task UnofferedSessionsRemainAccessibleWithoutEagerStart()
+    {
+        var old = new LifecycleAgent("codex", canDelete: false, existing: ["old"]) { LoadsWithoutIds = true };
+        var offered = new LifecycleAgent("kimi", canDelete: false);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "old", OfferedAgents = ["kimi"] }, [old.Adapter, offered.Adapter]);
+        conductor.Store.Update("old", "codex", r => r.Cwd = Path.GetTempPath());
+        Assert.AreEqual(0, old.Adapter.Starts);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var list = await client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
+        Assert.IsTrue(list.Sessions.Any(s => s.SessionId == "old"));
+        Assert.AreEqual(0, old.Adapter.Starts, "unscoped listing must not start an unoffered adapter");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest { SessionId = "old", Cwd = Path.GetTempPath() }));
+        await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = "old", Prompt = [new TextContent { Text = "hello" }] });
+        Assert.AreEqual(1, old.Adapter.Starts);
+        Assert.IsTrue(old.Prompts.Any(p => p.SessionId == "old" && p.Text == "hello"));
+        await using var scoped = await TestClient.ConnectAsync(conductor, agent: "codex");
+        var created = await scoped.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+        Assert.AreEqual("codex", conductor.Store.Get(created.SessionId)!.Agent);
+    }
+
+    [TestMethod]
+    public async Task PeersRefreshOfferedListFromService()
+    {
+        var pipe = "gorynych-offered-" + Guid.NewGuid().ToString("N");
+        var a = new LifecycleAgent("codex", canDelete: false);
+        var b = new LifecycleAgent("codex-acp", canDelete: false);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "refresh", OfferedAgents = ["codex-acp"] }, [a.Adapter, b.Adapter]);
+        using var stop = new CancellationTokenSource();
+        var listener = PipeListener.RunAsync(conductor, pipe, stop.Token);
+        try
+        {
+            var actual = await PeersServer.OfferedAgentsAsync(pipe, "old-token", ["codex"], CancellationToken.None);
+            CollectionAssert.AreEqual(new[] { "codex-acp" }, actual!.ToArray());
+        }
+        finally { stop.Cancel(); await listener; }
+    }
+
+    [TestMethod]
+    public async Task MessageWakesUnofferedOwner()
+    {
+        var old = new LifecycleAgent("codex", canDelete: false, existing: ["old"]);
+        var offered = new LifecycleAgent("kimi", canDelete: false);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "message", OfferedAgents = ["kimi"], PeerServerCommand = ["svc", "peers"] }, [old.Adapter, offered.Adapter]);
+        conductor.Store.Update("old", "codex", r => { r.Cwd = Path.GetTempPath(); r.Title = "Old session"; });
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var sender = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+        Assert.AreEqual(0, old.Adapter.Starts);
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject { ["sessionId"] = "old", ["text"] = "continue work", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = offered.Tokens[sender.SessionId], [GorynychProtocol.MetaMessageRequestId] = "message-1" } });
+        bool Delivered() { lock (old.Prompts) return old.Prompts.Any(p => p.Text.Contains("continue work")); }
+        for (var i = 0; i < 250 && !Delivered(); i++) await Task.Delay(20);
+        Assert.IsTrue(Delivered());
+        Assert.AreEqual(1, old.Adapter.Starts);
+    }
 }
