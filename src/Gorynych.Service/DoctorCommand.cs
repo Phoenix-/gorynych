@@ -112,7 +112,7 @@ internal static class DoctorCommand
         return $"{c.Status} {c.Name}: {value}" + (c.Hint is null ? "" : "; " + c.Hint);
     }
 
-    internal static async Task<int> RunAsync(bool json, bool verbose = false)
+    internal static async Task<IReadOnlyList<Check>> CollectAsync()
     {
         var checks = (await CheckAsync(ExecutableLocator.Find, ProbeAsync)).ToList();
         try { checks.AddRange(await DoctorEnvironment.CheckAsync()); }
@@ -121,6 +121,12 @@ internal static class DoctorCommand
         try { checks.AddRange(await DoctorClients.CheckAsync()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
         { checks.Add(new("clients", "warn", null, null, "Cannot inspect clients: " + e.Message)); }
+        return checks;
+    }
+
+    internal static async Task<int> RunAsync(bool json, bool verbose = false)
+    {
+        var checks = await CollectAsync();
         if (json) Console.WriteLine(ToJson(checks).ToJsonString());
         else foreach (var c in checks) Console.WriteLine(FormatLine(c, verbose));
         return 0;

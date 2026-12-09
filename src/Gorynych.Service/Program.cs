@@ -39,6 +39,8 @@ switch (line.Command)
         return await StatusCommand.RunAsync(line);
     case "doctor":
         return await DoctorCommand.RunAsync(line.Flag("--json"), line.Flag("--verbose"));
+    case "setup":
+        return await SetupCommand.RunAsync(line);
     // Safely stops adapters, or everything, with a maintenance barrier and blocker enumeration.
     case "stop":
         return await ManagementCommand.StopAsync(line);

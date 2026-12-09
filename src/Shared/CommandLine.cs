@@ -34,6 +34,8 @@ internal sealed class CommandLine
               one JSON object. A service that is not running is reported too, with what was stopped
           Gorynych.Service doctor [--json] [--verbose]
               checks harness executables and versions without checking authentication
+          Gorynych.Service setup [--yes] [--agents <list>] [--no-npm] [--no-task] [--no-zed] [--no-zed-entries]
+              setup is in progress: diagnoses and selects agents; installation is not built yet
           Gorynych.Service stop --agent <name> [--agent <name>...] | --all [--wait] [--timeout <duration>]
               safely stops adapters: enters maintenance first, refuses if active work would be
               interrupted (or waits up to the timeout with --wait; 5m when --timeout is left out),
@@ -229,6 +231,9 @@ internal sealed class CommandLine
             case "doctor":
                 known = ([], ["--json", "--verbose"]);
                 break;
+            case "setup":
+                known = (["--agents"], ["--yes", "--no-npm", "--no-task", "--no-zed", "--no-zed-entries"]);
+                break;
             case "stop":
                 known = (["--pipe", "--data", "--agent", "--timeout"], ["--all", "--wait"]);
                 break;
@@ -315,6 +320,12 @@ internal sealed class CommandLine
             line.options.Add((name, value));
         }
         if (command == "acp" && line.Value("--agent") is null) throw new UsageException("acp needs --agent");
+        if (command == "setup" && line.Value("--agents") is { } setupAgents)
+        {
+            var names = setupAgents.Split(',', StringSplitOptions.TrimEntries);
+            if (names.Any(name => name is not ("claude-acp" or "codex-acp" or "kimi" or "dsh" or "omp")) || names.Distinct(StringComparer.Ordinal).Count() != names.Length)
+                throw new UsageException("setup --agents takes distinct names from claude-acp,codex-acp,kimi,dsh,omp");
+        }
         if (command == "host" && line.Value("--adapter") is null) throw new UsageException("host needs --adapter");
         if (line.Value("--default-agent") is { } defaultAgent && (!AdapterNames.Contains(defaultAgent) ||
             (line.Value("--agents") is { } offered && !offered.Split(',', StringSplitOptions.TrimEntries).Contains(defaultAgent))))

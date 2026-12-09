@@ -1,6 +1,6 @@
 # One-command install
 
-**Status:** `doctor` is built; the remaining stages are listed at the end.
+**Status:** `doctor` is built. `setup` currently diagnoses and selects agents; its installation steps are not yet built.
 
 Why: since the agents moved to the upstream ACP adapters, a working setup takes several
 manual steps spread over [getting-started.md](getting-started.md). You install Gorynych from a
@@ -56,6 +56,10 @@ non-zero only when Gorynych itself cannot run.
   `0xC0000142` from a dead disconnected session, gets a direct hint.
 
 ## `setup`
+
+The current command is a preview: it returns a non-zero exit code after diagnosis and
+selection because it does not yet install or change anything. The steps below describe the
+intended completed workflow.
 
 Interactive by default. Every step shows what it will do and asks first, with the default in
 brackets:
