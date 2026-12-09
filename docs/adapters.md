@@ -1242,8 +1242,10 @@ are the model and the effort, and its `/permission` command has no ACP surface. 
   brings back its model and effort, and the answer carries both with the new mode.
   - Refused while a turn of the session is running.
   - Should the other process not start (it must answer `initialize` within 30 s), refuse the
-    resume or fail in between, the session is resumed where it was and the client hears why. A
-    second process left holding nothing is stopped, unless an answer to one of its requests is
+    resume or fail in between, the session is resumed where it was and the client hears why.
+    If the destination's output ends during resume, the router waits for the process to exit
+    and release its writer before reopening in the original mode. A second process left
+    holding nothing is stopped, unless an answer to one of its requests is
     still being sent: then it stays until the adapter stops, or a later switch or close finds it
     idle.
   - Read-only is saved before the switch: if it cannot be saved, the switch is refused and the

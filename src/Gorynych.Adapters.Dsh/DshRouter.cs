@@ -35,7 +35,7 @@ internal sealed class DshLane(DshMode mode, Stream input, Stream output, Task co
     /// <summary>Holds nothing and is being stopped: nothing new goes to it.</summary>
     public bool Stopping { get; set; }
 
-    /// <summary>Its output has ended: the process is gone.</summary>
+    /// <summary>Its output has ended. The process may still hold its sessions until it exits.</summary>
     public bool Ended { get; set; }
 
     /// <summary>Switches that need the lane until they end; a held lane is not stopped as idle.</summary>
@@ -597,15 +597,23 @@ internal sealed class DshRouter
     {
         var lane = await ReserveAsync(mode, hold);
         var answer = await RequestAsync(lane, AcpMethods.Agent.SessionResume, resume);
-        if (answer["result"] is not JsonObject result) return (answer, null, Str(answer["error"]?["message"]) ?? "no reason given");
-        if (options.BeforeResumeRegistration is { } before) await before();
-        var opened = Opened(lane, was.Cwd, was.McpServers, null, result);
+        var result = answer["result"] as JsonObject;
+        var error = Str(answer["error"]?["message"]);
+        if (result is not null && options.BeforeResumeRegistration is { } before) await before();
+        var opened = result is null ? null : Opened(lane, was.Cwd, was.McpServers, null, result);
         lock (gate)
         {
-            if (lane.Ended) return (answer, null, "The process ended after resume.");
-            live[Str(resume["sessionId"])!] = opened;
+            if (!lane.Ended)
+            {
+                if (opened is null) return (answer, null, error ?? "no reason given");
+                live[Str(resume["sessionId"])!] = opened;
+                return (answer, opened, "");
+            }
         }
-        return (answer, opened, "");
+        // EOF can precede release of the writer acquired by resume. Let the lane
+        // finish stopping before the caller tries to reopen in the original mode.
+        await lane.StopAsync();
+        return (answer, null, error ?? "The process ended after resume.");
     }
 
     bool TrySave(string sessionId, DshMode mode)

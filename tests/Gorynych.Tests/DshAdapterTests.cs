@@ -59,6 +59,10 @@ sealed class FakeDsh(FakeDshStore? shared = null)
 
     Stream? output;
     public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Keeps the process and its writers alive after stop is requested.</summary>
+    public Func<Task>? BeforeExit { get; set; }
+
     public async Task EndOutputAsync() => await output!.DisposeAsync();
 
     /// <summary>Sessions DSH does not have (any more): a prompt for one fails as DSH's does.</summary>
@@ -101,6 +105,7 @@ sealed class FakeDsh(FakeDshStore? shared = null)
         return Task.FromResult(new AgentInstance(ci, co, exited, async () =>
         {
             Stopped.TrySetResult();
+            if (BeforeExit is { } before) await before();
             await Rpc.DisposeAsync();
             await exited;
         }));

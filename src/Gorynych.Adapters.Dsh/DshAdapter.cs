@@ -147,11 +147,15 @@ public sealed class DshAdapter(DshAdapterOptions options) : IAgentAdapter
         var exited = process.WaitForExitAsync(CancellationToken.None);
         return new AgentInstance(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, exited, async () =>
         {
-            try { process.StandardInput.Close(); } catch (Exception e) when (e is IOException or ObjectDisposedException) { }
-            // DSH bounds its own shutdown at 5 s.
-            if (await Task.WhenAny(exited, Task.Delay(6000)) != exited)
-                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            process.Dispose();
+            using (process)
+            {
+                try { process.StandardInput.Close(); } catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+                // DSH bounds its own shutdown at 5 s.
+                if (await Task.WhenAny(exited, Task.Delay(6000)) != exited)
+                    try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                // Stop completes only after the process has released its session writers.
+                await exited;
+            }
         });
     }
 
