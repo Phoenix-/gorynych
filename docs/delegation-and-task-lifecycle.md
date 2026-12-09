@@ -60,3 +60,70 @@ The host durably publishes terminal evidence with the capture. A confirmed termi
 Settlement and any outbound message share a mailbox COW commit. The exact source and report remain pinned until the report is durably retained and the matching mailbox/report acknowledgement completes. Recovery uses the saved identity and mailbox incarnation, including after restart without the launch option; an interrupted or uncertain native handoff is not replayed. Disabling the option stops new peer admissions and does not discard in-flight recovery.
 
 Windows tests exercise the ordinary service executable, its separate AdapterHost, FakeClaude and the managed MCP server, including an accepted explicit reply, an automatic result, fallback and uncertain recovery. An isolated Windows smoke with Claude Code 2.1.302 also confirmed that an accepted reply suppresses the automatic result and that the versioned pre-accept refusal is preserved in native output and yields one automatic result.
+## Planned: reports for self-started turns
+
+This section is a design proposal, not implemented behavior. ACP v1 is the current
+standard; [ACP v2 preview](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+models autonomous foreground activity and complete background snapshots. Use v1's
+[extension points](https://agentclientprotocol.com/protocol/v1/extensibility) for
+Gorynych metadata. Do not equate an empty observed subset with a complete snapshot.
+
+| Host | Self-started boundary | Background evidence | Parent-message evidence |
+| --- | --- | --- | --- |
+| Claude headless | `HeadlessSession` marks `gorynych/agentTurn` start/end; `AdapterHost.CaptureNativeUpdate` and `Conductor.AgentTurn` consume it. Currently only interrupted native reports are published. | `background_tasks_changed` becomes a complete native task snapshot (`adapters.md`); coverage of Monitor and scheduled wakeups specifically needs a probe. | Service-prompt P7 is supported; native-turn correlation and complete proof for both managed message tools still need implementation and verification. |
+| Codex | Native `turn/started` and `thread/status/changed` mark activity (`session-activity.md`); native report capture is not wired. | Terminal registry polling gives `backgroundKnown`, a subset; empty is not proof of no other work. | P7 exists for controlled turns; native turn attribution and `send_message` suppression are not established. |
+| upstream claude-acp | ACP v2 can express autonomous running/idle; the current prompt-bound P7 path does not establish a native report boundary. V1 autonomous boundaries are unproven. | V2 background snapshot; v1 AIR is only a subset (`UpstreamAirTasks`). Coverage of scheduled wakeups is unproven. | V2 P7 is prompt-bound; v1 has deferred hooks and no complete barrier. Neither proves native-turn message dedup today. |
+| upstream codex-acp | V2 state updates can express autonomous foreground activity; current report capture is prompt-bound, native boundary unproven. | V2 snapshot; v1 AIR observes terminal subset. Coverage beyond observed work needs proof. | P7 off even on v2: upstream notification errors can be swallowed (`adapters.md`). |
+| Kimi | No self-started turns observed; ACP prompt boundaries only. | F10 says no own turns; no complete background inventory established. | P7 not built; MCP visibility blocked on checked 2.8.1. |
+| DSH | Autonomous turn boundaries not established; idle since last update is a fallback. | No reliable complete inventory (F10). | Tool updates contain evidence, but P7 is not built and subagent attribution remains unresolved. |
+| omp | Autonomous background boundaries not established; 19.4.9 smoke kept async bash and follow-up inside prompt. | That smoke is not a complete background inventory or scheduled-wakeup proof. | P7 off: no ordered complete terminal barrier. |
+
+Evidence: `adapter-contract.md` section 7, `session-activity.md`, `harness-support.md`
+F10/P7 and upstream preview tables, `adapters.md`, and the versioned smoke artifacts in
+`harness-probes/`. These do not prove all autonomous cases. In particular, foreground idle
+alone and `backgroundKnown: []` do not establish really idle.
+
+Implementation outline:
+
+1. Extend host and in-process native capture (`Hosts/AdapterHost.cs`,
+   `Conductor.Reports.cs`, adapter activity projections and `SessionFeed.cs`). Bind a unique
+   native turn and the exact parent, assignment ID and generation at start, excluding service
+   prompts, history and subagent output. Reserve durably once per turn and stream final-candidate
+   text through `ReportCapture`, resetting at tool boundaries. Seal terminal outcome and commit;
+   preserve incomplete/unknown on loss, and retain existing interrupted recovery. Correlate a
+   terminal assignment transition during this exact turn, including summary, without treating a
+   previously closed or reopened generation as this turn's result.
+2. Reuse P7's native tool evidence plus accepted mailbox receipt verification, extended to
+   both message methods addressed to this parent. Serialize settlement with mailbox state and
+   bind to this turn, identity and accepted message; distinguish confirmed absence from unknown,
+   exclude subagents, and do not infer absence from an incomplete stream. Existing ordinary
+   peer P7 is prompt-bound and only suppresses exact replies, so it cannot be reused unchanged.
+   Unknown evidence must not assert dedup success or dispatch a possibly duplicate wake; retain
+   an inspectable report and explicit uncertainty.
+3. Decide wake at the ordered terminal boundary under the same coordination as mailbox admission:
+   no queued child work, no foreground work and an authoritative complete empty background
+   snapshot, including pending scheduled wakeups. A nonempty or unknown inventory is not idle.
+   A failed native turn wakes regardless of background; preserve existing interruption semantics.
+   Capture the decision durably with publication. Add a stored-only disposition to `ReportStore`
+   and `Conductor.ReportDelivery.cs`; it must survive recovery and eviction bookkeeping and
+   bypass both prompt and live-note paths, while remaining visible to `read_report`. It must not
+   later wake merely because background work clears. Format native headers explicitly as
+   self-started, not a reply to the parent. Keep assignment outcome in that same report.
+4. In `Conductor.Assignments.cs` and mailbox/store transaction paths, enqueue an idempotent
+   terminal-assignment notice carrying outcome and summary when a terminal child update is
+   outside a service turn and the host cannot establish native boundaries or complete background
+   evidence. Coordinate the transition, notice and any native report with generation and operation
+   identity so races and restart cannot create two notices. Do not fabricate a native turn or
+   final text. Define uncertainty explicitly for races with a live native capture.
+5. In `Conductor.Mailbox.cs`, `PeersServer.cs`, and `docs/messaging.md`, return `started` only
+   after actual immediate start; otherwise return `queue` with the actual reason
+   (`reopensAssignment`, `notSupported`, `turnNotSteerable`, `hold`, or `busy`). Preserve ACP
+   extension placement and document managed-tool receipt fields. Add focused fake-host, mailbox,
+   store/restart and adapter tests for every branch, ordering race, dedup and no-wake behavior.
+
+Before enabling really-idle decisions, isolated live probes should run Monitor, background
+commands and ScheduleWakeup independently and together through each relevant host/version,
+record ordered foreground/background snapshots, accepted message receipts and final text, then
+verify clearing, failure and restart. These require real harnesses and possibly network; they were
+not run in this read-only investigation. Unsupported or incomplete observations use the assignment
+fallback; do not claim the specific wakeup gap is fixed until that coverage is established.
