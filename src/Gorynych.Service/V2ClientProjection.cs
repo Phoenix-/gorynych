@@ -63,7 +63,17 @@ internal static class V2ClientProjection
             return null;
         var visible = model.DeepClone().AsObject();
         visible.Remove(JournalUpdateFormat.Marker);
+        var steerPromptId = kind == "user_message_chunk" && visible["_meta"] is JsonObject originalMeta &&
+            originalMeta[GorynychProtocol.MetaSteered] is JsonValue steered && steered.TryGetValue<bool>(out var accepted) && accepted
+            ? UpdateMetadata.Text(originalMeta[GorynychProtocol.MetaPromptId])
+            : null;
         CleanMeta(visible);
+        if (steerPromptId is not null)
+        {
+            var meta = visible["_meta"] as JsonObject ?? [];
+            meta[GorynychProtocol.MetaPromptId] = steerPromptId;
+            visible["_meta"] = meta;
+        }
         if (kind == "session_info_update" && visible.Count == 1) return null;
         if (history && kind == "subagent_update")
         {
