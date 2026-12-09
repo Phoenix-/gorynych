@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using Gorynych.Service;
 
 namespace Gorynych.Tests;
@@ -46,7 +47,64 @@ public sealed class ServiceSettingsTests
     public void AbsentFileLeavesCommandUnchanged()
     {
         var line = CommandLine.Parse(["--hosts", "off"]);
-        Assert.AreSame(line, ServiceSettings.Load(TestDirs.New(), line));
+        var dir = TestDirs.New();
+        Assert.AreSame(line, ServiceSettings.Load(dir, line, out var snapshot));
+        Assert.AreEqual(false, (bool?)snapshot["found"]);
+        Assert.AreEqual(Path.Combine(dir, "settings.json"), (string?)snapshot["path"]);
+        Assert.AreEqual("off", (string?)snapshot["options"]!["hosts"]!["value"]);
+        Assert.AreEqual("flag", (string?)snapshot["options"]!["hosts"]!["source"]);
+    }
+
+    [TestMethod]
+    public void SchemaPropertiesMatchLoader()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "docs", "schemas", "service-settings.schema.json"))) root = root.Parent;
+        Assert.IsNotNull(root);
+        var schema = JsonNode.Parse(File.ReadAllText(Path.Combine(root.FullName, "docs", "schemas", "service-settings.schema.json")))!;
+        var properties = (JsonObject)schema["properties"]!;
+        CollectionAssert.AreEquivalent(ServiceSettings.Keys.Keys.Append("$schema").ToArray(), properties.Select(p => p.Key).ToArray());
+        Assert.AreEqual(false, (bool?)schema["additionalProperties"]);
+    }
+
+    [TestMethod]
+    public async Task StatusReportsStartupSnapshotInTextAndJson()
+    {
+        var dir = FileIn("""{"claudeModel":"file","noPeers":false,"unloadAfter":3}""");
+        var pipe = "settings-status-" + Guid.NewGuid().ToString("N");
+        using var service = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", pipe, "--hosts", "off", "--claude-model", "flag"]) { UseShellExecute = false, CreateNoWindow = true })!;
+        async Task<(int Exit, string Output)> Status(bool json)
+        {
+            var args = new List<string> { "status", "--data", dir, "--pipe", pipe };
+            if (json) args.Add("--json");
+            using var p = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true })!;
+            var output = p.StandardOutput.ReadToEndAsync();
+            var error = p.StandardError.ReadToEndAsync();
+            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            _ = await error;
+            return (p.ExitCode, await output);
+        }
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            (int Exit, string Output) result;
+            do { result = await Status(true); if (result.Exit != 0) await Task.Delay(100); } while (result.Exit != 0 && !service.HasExited && DateTime.UtcNow < deadline);
+            Assert.AreEqual(0, result.Exit, result.Output);
+            File.WriteAllText(Path.Combine(dir, "settings.json"), "{}");
+            var settings = JsonNode.Parse(result.Output)!["settings"]!;
+            Assert.AreEqual(Path.Combine(dir, "settings.json"), (string?)settings["path"]);
+            Assert.AreEqual(true, (bool?)settings["found"]);
+            Assert.AreEqual("flag", (string?)settings["options"]!["claudeModel"]!["value"]);
+            Assert.AreEqual("flag", (string?)settings["options"]!["claudeModel"]!["source"]);
+            Assert.AreEqual(false, (bool?)settings["options"]!["noPeers"]!["value"]);
+            Assert.AreEqual("file", (string?)settings["options"]!["noPeers"]!["source"]);
+            var text = await Status(false);
+            Assert.AreEqual(0, text.Exit);
+            StringAssert.Contains(text.Output, "claudeModel: \"flag\" (flag)");
+            StringAssert.Contains(text.Output, "noPeers: false (file)");
+            StringAssert.Contains(text.Output, "(found)");
+        }
+        finally { if (!service.HasExited) { service.Kill(); await service.WaitForExitAsync(); } }
     }
 
     [TestMethod]
@@ -95,6 +153,7 @@ public sealed class ServiceSettingsTests
     [DataRow("{\"hosts\":\"maybe\"}", "hosts")]
     [DataRow("{\"hosts\":", "hosts")]
     [DataRow("{\"agents\":[\"nobody\"]}", "agents")]
+    [DataRow("{\"agents\":[\" claude\"]}", "agents")]
     [DataRow("{\"defaultAgent\":\"nobody\"}", "defaultAgent")]
     public async Task InvalidFileFailsStartup(string json, string key)
     {

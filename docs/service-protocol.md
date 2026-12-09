@@ -54,7 +54,8 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
   installed the new files and no task is registered on an ssh login, it leaves those files
   installed and reports that readiness and the running build were not verified. Register and
   run the task, or let a client in the user's session start the service.
-- Data: `%LOCALAPPDATA%\Gorynych` (`--data` overrides): `service.json` (the persistent
+- Data: `%LOCALAPPDATA%\Gorynych` (`--data` overrides): `settings.json` (optional per-machine
+  service options, separate from `session-defaults.json`), `service.json` (the persistent
   service ID), `sessions.json` (the overlay), `journal/`, `claude/` (the Claude adapter's
   session list and `channels.json`, the person's answer about development channels),
   `host.token` (what proves an [adapter host](#adapter-hosts) to the service), `logs/`
@@ -94,6 +95,23 @@ Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--defaul
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
 [--claude-channels ask|accept|decline] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
 [--ahp off|on|<port>] [--no-channel] [--no-peers] [--console]`.
+
+Service options may be set in `<data>/settings.json`, a JSON object with camelCase keys corresponding
+to the flags. `pipe`, `data` and `console` remain command-line only. The optional `$schema` key can
+reference [the schema](https://raw.githubusercontent.com/Phoenix-/gorynych/main/docs/schemas/service-settings.schema.json).
+`agents` is an array of names; `upstreamAcpV2` is a boolean or an array of upstream adapter names;
+`unloadAfter` is a number of minutes; `ahp` is `"off"`, `"on"` or an integer port. `acpV2`,
+`noChannel`, `noPeers`, `peerTurnReplies` and `completionAuto` are booleans. Other keys are strings,
+including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `hosts`, the
+`completion*` scopes and the executable overrides. The schema lists all keys and allowed values.
+Each explicit command-line option wins over the corresponding file value, which wins over the built-in
+default. A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
+values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
+the key. The file is read on each service start, including restart/update; it is not reloaded live.
+`start --all` remembers only the original flags, so file values are read afresh.
+`status` shows the settings path, whether it was found at service start and each supplied effective
+value and source (`file` or `flag`); `--json` exposes this in `settings`. When the running service
+does not provide this snapshot, the path and current file presence are shown and options are unavailable.
 `--ahp` turns on the [AHP face](ahp-face.md) for VS Code's Agents window, on `ws://127.0.0.1:<port>/ahp`
 (`on` is port 8766): off by default while it is built. Its token is `ahp.token` in the data
 folder, made at its first start. A port another process holds leaves the face off, said in the
@@ -156,7 +174,8 @@ when no service runs on the pipe or it runs without the face), and
 `task install` registers the logon task `Gorynych.Service.<pipe>` for the current user, or
 replaces it, with `schtasks /Create /XML`. How a remote machine is set up with it is in
 [external-clients.md](external-clients.md#a-remote-machine).
-- It runs this executable with these service options at the user's logon.
+- It runs this executable with these service options at the user's logon. Task arguments still work
+  and override `settings.json`; move machine-wide options into the file to share them with other starters.
 - It runs in the user's interactive session (`InteractiveToken`) with the limited token
   (`LeastPrivilege`), from an elevated ssh login too.
 - It ignores a second start while it runs (`IgnoreNew`).

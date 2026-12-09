@@ -74,9 +74,10 @@ if (DataFolder.Refusal(dataDirectory) is { } refused)
     return CommandLine.UsageExitCode;
 }
 var originalArguments = line.PersistentServiceArguments();
+System.Text.Json.Nodes.JsonObject settingsSnapshot;
 try
 {
-    line = ServiceSettings.Load(dataDirectory, line);
+    line = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
 }
 catch (InvalidDataException e)
 {
@@ -164,6 +165,7 @@ if (hosted)
 
 await using var conductor = new Conductor(new ConductorOptions
 {
+    ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
     ServiceId = state.ServiceId,
     DefaultAgent = line.Value("--default-agent"),

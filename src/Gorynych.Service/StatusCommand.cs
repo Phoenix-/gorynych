@@ -35,6 +35,7 @@ internal static class StatusCommand
             Console.WriteLine(report["json"]!.ToJsonString(AcpJson.IndentedTextOptions));
             return status is null ? 1 : 0;
         }
+        PrintSettings((JsonObject)report["json"]!);
         if (tree)
         {
             PrintTree(report, pipe, status);
@@ -89,6 +90,12 @@ internal static class StatusCommand
             ["schemaVersion"] = 1,
             ["pipe"] = pipe,
             ["dataDirectory"] = dataDirectory,
+            ["settings"] = status?["_meta"]?["gorynych/serviceSettings"]?.DeepClone() ?? new JsonObject
+            {
+                ["path"] = Path.Combine((string?)status?["dataDirectory"] ?? dataDirectory, "settings.json"),
+                ["found"] = File.Exists(Path.Combine((string?)status?["dataDirectory"] ?? dataDirectory, "settings.json")),
+                ["options"] = null,
+            },
             ["generatedAt"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             ["service"] = service?.DeepClone(),
             ["maintenance"] = maintenance.DeepClone(),
@@ -355,6 +362,15 @@ internal static class StatusCommand
             ? parsed.UtcDateTime : null;
 
     // ---------------------------------------------------------------- text
+
+    static void PrintSettings(JsonObject report)
+    {
+        var settings = (JsonObject)report["settings"]!;
+        Console.WriteLine($"settings: {Text(settings["path"])} ({((bool?)settings["found"] == true ? "found" : "not found")})");
+        if (settings["options"] is not JsonObject options) { Console.WriteLine("  effective options: unavailable"); return; }
+        foreach (var (key, entry) in options)
+            Console.WriteLine($"  {key}: {entry?["value"]?.ToJsonString() ?? "null"} ({Text(entry?["source"])})");
+    }
 
     static void PrintDefault(JsonObject report, string pipe, JsonObject? status, string dataDirectory)
     {
