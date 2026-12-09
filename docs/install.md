@@ -1,6 +1,6 @@
 # One-command install
 
-**Status:** `doctor` and the interactive `setup` command are built. The one-command installation script is planned.
+**Status:** `doctor`, `setup` and the Windows one-command installation script are built.
 
 Why: since the agents moved to the upstream ACP adapters, a working setup takes several
 manual steps spread over [getting-started.md](getting-started.md). You install Gorynych from a
@@ -26,6 +26,36 @@ thin script and the logic in the executable:
 - **`Gorynych.Service doctor`** reports the state of the machine. **`Gorynych.Service setup`**
   is the interactive installer. Both are C# in the service executable: testable, AOT, the same on
   every OS, and usable without the script for repair and diagnosis.
+
+## Install on Windows
+
+In Windows PowerShell 5.1 or PowerShell 7, run the interactive installer:
+
+```powershell
+irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 | iex
+```
+
+To pass setup options explicitly, invoke the downloaded script as a script block:
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1))) --yes
+```
+
+For `irm | iex`, set `GORYNYCH_INSTALL_ARGS` before running the first form, for example
+`$env:GORYNYCH_INSTALL_ARGS = '--yes --agents claude-acp,codex-acp'`. Explicit script arguments
+take precedence. The environment value accepts literal arguments and quoted strings, not expressions.
+
+To read the script before running it:
+
+```powershell
+irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 -OutFile .\install.ps1
+notepad .\install.ps1
+& ([scriptblock]::Create((Get-Content .\install.ps1 -Raw)))
+```
+
+The script checks the archive against the `SHA256SUMS` from the same nightly release before
+installing or invoking `update`. It passes the setup exit code through as `$LASTEXITCODE`;
+when run as a script file, it also exits with that code.
 
 ## `doctor`
 
@@ -114,8 +144,8 @@ such as ssh, runs non-interactively and says so.
 
 ## Stages
 
-1. `doctor`, with the shared table of checked versions.
-2. `install.ps1`, plus `SHA256SUMS` and the script as nightly assets in CI.
-3. `setup`: agents, adapters, logon task, Zed fork, Zed entries, repair.
-4. `getting-started.md` rewritten around the one command. The manual steps stay as a
+1. Done: `doctor`, with the shared table of checked versions.
+2. Done: `install.ps1`, plus `SHA256SUMS` and the script as nightly assets in CI.
+3. Done: `setup`: agents, adapters, logon task, Zed fork, Zed entries, repair.
+4. Planned: `getting-started.md` rewritten around the one command. The manual steps stay as a
    reference.
