@@ -81,6 +81,7 @@ public sealed class ResumableLink
     readonly Dictionary<string, string> v2ReplayChildren = new(StringComparer.Ordinal);
     readonly Dictionary<string, JsonArray> v2ObservedBackground = new(StringComparer.Ordinal);
     bool acceptedV2;
+    bool v2SteeringEcho;
     readonly Dictionary<long, Upstream> upstream = [];
     readonly List<Upstream> again = [];
     readonly Dictionary<string, JsonObject> live = new(StringComparer.Ordinal);
@@ -193,8 +194,12 @@ public sealed class ResumableLink
             Id = Interlocked.Increment(ref nextUpstream), ClientId = id.DeepClone(), Method = method, SessionId = Text(@params?["sessionId"]),
             Steering = method == GorynychProtocol.MethodSteering,
         };
-        bool tagPrompts;
-        lock (state) tagPrompts = resumable && !acceptedV2;
+        bool tagPrompts, tagSteers;
+        lock (state)
+        {
+            tagPrompts = resumable && !acceptedV2;
+            tagSteers = resumable && (!acceptedV2 || v2SteeringEcho);
+        }
         if (method == AcpMethods.Agent.SessionPrompt && tagPrompts && @params is not null)
         {
             // Its ID tells after a reconnect whether it is still in progress, and marks its end.
@@ -204,7 +209,7 @@ public sealed class ResumableLink
             @params["_meta"] = meta;
             lock (state) promptIds.Add(request.PromptId);
         }
-        else if (method == GorynychProtocol.MethodSteering && tagPrompts && @params is not null)
+        else if (method == GorynychProtocol.MethodSteering && tagSteers && @params is not null)
         {
             // The client's ID correlates the steered message in the journal; if it gave none, the
             // link adds one, as it does for its prompts. Neither starts nor names a turn.
@@ -374,7 +379,7 @@ public sealed class ResumableLink
                 if (request is not null)
                     lock (state)
                     {
-                        if (UnsafeV2Retry(request)) return; // the failed write may have arrived
+                        if (SettleV2WriteLoss(request)) return; // the failed write may have arrived
                         request.Generation = 0;
                     }
             }
@@ -460,7 +465,7 @@ public sealed class ResumableLink
             else
             {
                 Forget(request);
-                if (request.Steering && request.PromptId is { } acceptedId
+                if (!acceptedV2 && request.Steering && request.PromptId is { } acceptedId
                     && Text(message["result"]?["outcome"]) is AcpSteering.Injected or AcpSteering.StartedNewTurn)
                     RememberAcceptedSteer(acceptedId);
                 // A v1 prompt response ends the turn. V2 answers at insertion and
@@ -490,6 +495,7 @@ public sealed class ResumableLink
             {
                 case AcpMethods.Agent.Initialize:
                     acceptedV2 = Number(result["protocolVersion"]) == V2.AcpMethods.ProtocolVersion;
+                    v2SteeringEcho = acceptedV2 && V2Capability(result, GorynychProtocol.MetaSteeringEcho);
                     resumable = acceptedV2
                         ? result["capabilities"]?["session"] is JsonObject
                         : result["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
@@ -588,6 +594,11 @@ public sealed class ResumableLink
                 v2 = acceptedV2;
                 var replayRoot = resuming.Contains(sessionId) ? sessionId : v2ReplayChildren.GetValueOrDefault(sessionId);
                 internalReplay = v2 && replayRoot is not null;
+                if (v2SteeringEcho && (kind is "user_message" or "user_message_chunk") &&
+                    update["_meta"] is JsonObject steerMeta && Text(steerMeta[GorynychProtocol.MetaPromptId]) is { } steerId)
+                    foreach (var request in upstream.Values)
+                        if (request.Steering && request.Generation != 0 && request.SessionId == sessionId && request.PromptId == steerId)
+                            request.SteerEchoSeen = true;
                 if (internalReplay && kind == "subagent_update" && Text(update["sessionId"]) is { } child)
                     v2ReplayChildren[child] = replayRoot!;
                 if (v2 && kind == "state_update")
@@ -730,11 +741,17 @@ public sealed class ResumableLink
             return;
         }
         var failed = new List<Upstream>();
+        var acceptedSteers = new List<Upstream>();
         var over = new List<Upstream>();
         lock (state)
             foreach (var request in upstream.Values.Where(r => r.Generation == connection.Generation).ToList())
                 switch (ReconnectPolicy(request))
                 {
+                    case Policy.Hold when request.SteerEchoSeen:
+                        // The client has already seen the accepted insertion.
+                        Forget(request);
+                        acceptedSteers.Add(request);
+                        break;
                     case Policy.Hold when request.Steering && request.PromptId is null:
                         // No correlation: replay absence proves nothing, and nothing may be resent.
                         Forget(request);
@@ -761,6 +778,7 @@ public sealed class ResumableLink
                 }
         foreach (var request in failed)
             await ReportUncertainAsync(request);
+        foreach (var request in acceptedSteers) await AnswerAsync(request, SteerResult(AcpSteering.Injected));
         foreach (var request in over) await AnswerAsync(request, Outcome(request.Ended!));
         Log("lost the connection to the service; connecting again");
         _ = Task.Run(ReconnectAsync);
@@ -781,6 +799,10 @@ public sealed class ResumableLink
         (request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionSetConfigOption ||
             request.Method == AcpMethods.Agent.SessionPrompt &&
             (Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 } || KeyedRetryExpired(request)));
+
+    // A write can fail after reaching the service. Keep the steer on that
+    // connection so LostAsync can resolve it from its echo.
+    bool SettleV2WriteLoss(Upstream request) => UnsafeV2Retry(request) || (acceptedV2 && request.Steering);
 
     bool KeyedRetryExpired(Upstream request) => acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt &&
         request.FirstSentAt is { } sent && options.Time.GetElapsedTime(sent) >= KeyedV2RetryWindow;
@@ -876,7 +898,13 @@ public sealed class ResumableLink
             answer["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1))
             throw new NotResumableException("the service that came back cannot resume the negotiated ACP version");
         await Task.WhenAll(sessions.Select(s => v2 ? ResumeV2Async(connection, s.Id, s.Open) : ResumeAsync(connection, s.Id, s.Open)));
-        if (v2) return sessions.Count;
+        if (v2)
+        {
+            await SettleV2SteersAsync();
+            if (V2Capability(answer, GorynychProtocol.MetaSessionsChanged))
+                await ToClientAsync(Notification(GorynychProtocol.MethodSessionsChanged, new JsonObject { ["change"] = "refresh" }));
+            return sessions.Count;
+        }
         // A prompt in flight for a session the client did not have open runs nowhere now.
         List<Upstream> orphans;
         lock (state)
@@ -886,6 +914,24 @@ public sealed class ResumableLink
         }
         foreach (var r in orphans) await AnswerAsync(r, Result(StopReason.Cancelled));
         return sessions.Count;
+    }
+
+    static bool V2Capability(JsonNode result, string name) =>
+        result["capabilities"]?["_meta"]?[name] is JsonValue value && value.TryGetValue<bool>(out var supported) && supported;
+
+    async Task SettleV2SteersAsync()
+    {
+        List<Upstream> held;
+        lock (state)
+        {
+            held = upstream.Values.Where(r => r.Steering && r.Held).ToList();
+            foreach (var request in held) Forget(request);
+        }
+        foreach (var request in held)
+        {
+            if (request.SteerEchoSeen) await AnswerAsync(request, SteerResult(AcpSteering.Injected));
+            else await ReportUncertainAsync(request);
+        }
     }
 
     async Task ResumeV2Async(Connection connection, string sessionId, JsonObject open)
@@ -1057,7 +1103,7 @@ public sealed class ResumableLink
                 if (request is not null)
                     lock (state)
                     {
-                        if (UnsafeV2Retry(request)) remaining++; // LostAsync reports uncertainty
+                        if (SettleV2WriteLoss(request)) remaining++; // LostAsync owns the outcome
                         else request.Generation = 0;
                     }
                 outbox.AddRange(waiting.Skip(remaining));
@@ -1365,6 +1411,7 @@ public sealed class ResumableLink
 
         /// <summary>A <c>_session/steering</c> request: it never starts or names a turn.</summary>
         public bool Steering { get; init; }
+        public bool SteerEchoSeen { get; set; }
         public JsonObject Message { get; set; } = [];
 
         /// <summary>The connection it went out on; 0 while it waits to go.</summary>

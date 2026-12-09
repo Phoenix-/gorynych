@@ -213,6 +213,7 @@ sealed class Wire
     readonly BrokenOnce linkIn;
     readonly BrokenOnce linkOut;
     readonly BrokenOnce serviceIn;
+    readonly BrokenOnce serviceOut;
 
     /// <param name="said">Gets what the service writes to the link.</param>
     /// <param name="sent">Gets what the link writes to the service.</param>
@@ -224,7 +225,7 @@ sealed class Wire
         linkIn = new BrokenOnce(down.Reader.AsStream(), reads: true);
         linkOut = new BrokenOnce(up.Writer.AsStream()) { Tap = sent };
         serviceIn = new BrokenOnce(up.Reader.AsStream(), reads: true);
-        var serviceOut = new BrokenOnce(down.Writer.AsStream()) { Tap = said };
+        serviceOut = new BrokenOnce(down.Writer.AsStream()) { Tap = said };
         ends = [linkIn, linkOut, serviceIn, serviceOut];
         LinkEnd = (linkIn, linkOut);
         Serving = host ? conductor.ServeHostAsync(serviceIn, serviceOut, name) : conductor.ServeClientAsync(serviceIn, serviceOut, name);
@@ -248,6 +249,11 @@ sealed class Wire
     /// when the service handles a message only after ones that came after it.
     /// </summary>
     public void HoldBackFromService(Func<string, bool> which) => linkOut.HoldBack = which;
+
+    /// <summary>Keeps selected service frames from reaching the link.</summary>
+    public void HoldBackFromLink(Func<string, bool> which) => serviceOut.HoldBack = which;
+
+    public void AfterWriteToService(Func<string, Task> action) => linkOut.AfterWrite = action;
 
     /// <summary>What <see cref="HoldBackFromService"/> held goes to the service now, and nothing more waits.</summary>
     public Task LetGoToServiceAsync() => linkOut.LetGoAsync();
@@ -319,6 +325,7 @@ sealed class Wire
 
         /// <summary>The writes it picks wait in <see cref="heldBack"/> until <see cref="LetGoAsync"/>.</summary>
         public Func<string, bool>? HoldBack { get; set; }
+        public Func<string, Task>? AfterWrite { get; set; }
 
         readonly List<byte[]> heldBack = [];
         readonly SemaphoreSlim writing = new(1, 1); // the writes that wait go in between the others, which a pipe's writer takes one at a time
@@ -355,6 +362,7 @@ sealed class Wire
                 }
                 Tap?.Invoke(text);
                 await inner.WriteAsync(buffer, ct);
+                if (AfterWrite is { } afterWrite) await afterWrite(text);
             }
             finally { writing.Release(); }
             if (broken.IsCancellationRequested) throw new IOException("the pipe is broken");

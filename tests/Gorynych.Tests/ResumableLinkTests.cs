@@ -144,6 +144,123 @@ public sealed class ResumableLinkTests
     }
 
     [TestMethod]
+    public async Task V2BridgeInvalidatesTheSessionListAfterReconnectEvenWithNoOpenSession()
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true }, [agent]);
+        await using var client = new LinkHarness(service);
+        await using var other = new LinkHarness(service);
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 list watcher","version":"1"}}"""), ct);
+        await other.InitializeAsync();
+        var refresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Zed.NotificationHandler = (method, parameters) =>
+        {
+            if (method == GorynychProtocol.MethodSessionsChanged && (string?)parameters?["change"] == "refresh")
+                refresh.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        async Task<JsonArray> SessionsAsync() => (await client.Zed.SendRequestAsync(
+            AcpMethods.Agent.SessionList, new JsonObject(), ct))!["sessions"]!.AsArray();
+
+        Assert.IsEmpty(await SessionsAsync());
+        var reconnect = client.ConnectGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Break();
+        var created = await other.NewSessionAsync();
+        await other.PromptAsync(created, "make the session visible").WaitAsync(ct);
+        agent.ListedSessions.Enqueue(new SessionInfo { SessionId = created, Cwd = Path.GetTempPath() });
+        Assert.IsFalse(refresh.Task.IsCompleted);
+        reconnect.SetResult();
+        await refresh.Task.WaitAsync(ct);
+        Assert.IsTrue((await SessionsAsync()).Any(row => (string?)row?["sessionId"] == created));
+    }
+
+    [TestMethod]
+    [DataRow(false, false, false)]
+    [DataRow(true, true, false)]
+    [DataRow(false, true, false)]
+    [DataRow(false, false, true)]
+    public async Task V2BridgeRecoversLostSteerOnlyWithItsEcho(bool liveEcho, bool trimBeforeResume, bool writeFault)
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns") { Hold = true, Steers = true };
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "test", AcpV2 = true, JournalMaxEntries = 16,
+        }, [agent]);
+        await using var client = new LinkHarness(service);
+        var initialized = await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize, JsonNode.Parse(
+            """{"protocolVersion":2,"info":{"name":"v2 client","version":"1"}}"""), ct);
+        Assert.AreEqual(true, (bool?)initialized?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringEcho]);
+
+        var session = await client.NewSessionAsync();
+        await client.PromptAsync(session, "one");
+        await LinkHarness.Until(() => client.Text() == "started:one ", "the turn is running");
+        if (liveEcho)
+            client.Current.HoldBackFromLink(line => line.StartsWith('{') &&
+                (string?)JsonNode.Parse(line)?["result"]?["outcome"] == AcpSteering.Injected);
+        else
+            client.Current.PauseLink();
+
+        const string key = "correlate-v2-steer";
+        var journal = service.Feed(session).Journal;
+        var reconnect = client.ConnectGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (writeFault)
+            client.Current.AfterWriteToService(async line =>
+            {
+                if ((string?)JsonNode.Parse(line)?["method"] != GorynychProtocol.MethodSteering) return;
+                await LinkHarness.Until(() => journal.SteeredMessageIds().Count == 1, "the ambiguous write reached the agent");
+                throw new IOException("the write failed after reaching the service");
+            });
+        var steering = client.SteerAsync(session, "deliver once", key);
+        await LinkHarness.Until(() => journal.SteeredMessageIds().Count == 1, "the accepted steer was journaled");
+
+        string[] EchoIds()
+        {
+            lock (client.Updates)
+                return client.Updates.Where(row => (string?)row["_meta"]?[GorynychProtocol.MetaPromptId] == key)
+                    .Select(row => (string)row["messageId"]!).ToArray();
+        }
+
+        if (liveEcho) await LinkHarness.Until(() => EchoIds().Length == 1, "a live steer echo despite the lost result");
+        if (trimBeforeResume)
+        {
+            for (var i = 0; i < 40; i++)
+                journal.Append(new JsonObject
+                {
+                    ["sessionUpdate"] = "agent_thought_chunk", ["messageId"] = "filler-" + i,
+                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = "filler" },
+                });
+            Assert.IsEmpty(journal.SteeredMessageIds());
+        }
+        Assert.IsFalse(steering.IsCompleted, "the RPC response has not arrived");
+        if (!writeFault) client.Break();
+        if (!liveEcho) reconnect.SetResult();
+        if (liveEcho || !trimBeforeResume)
+        {
+            Assert.AreEqual(AcpSteering.Injected, (string?)(await steering.WaitAsync(ct))?["outcome"]);
+            Assert.HasCount(1, EchoIds().Distinct());
+        }
+        else
+        {
+            var uncertain = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => steering.WaitAsync(ct));
+            StringAssert.Contains(uncertain.Message, "may or may not have been carried out");
+            Assert.IsEmpty(EchoIds());
+        }
+        Assert.AreEqual(1, agent.SteersCount);
+        if (liveEcho)
+        {
+            Assert.AreEqual(1, client.Connects, "the live echo settles the request even before the service returns");
+            reconnect.SetResult();
+        }
+        agent.Release();
+    }
+
+    [TestMethod]
     public async Task V2BridgeStopsRetryingWhenTheKeyedWindowExpiresDuringReconnect()
     {
         using var limit = new CancellationTokenSource(Wait);

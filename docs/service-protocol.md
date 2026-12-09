@@ -1713,8 +1713,11 @@ later than a list is read.
 Clients learn about changes to their session lists from the notification
 `_gorynych/sessions_changed {sessionId, change}`, advertised by
 `gorynych/sessionsChanged: true` in the `initialize` result's `agentCapabilities._meta` (and,
-deprecated, in the result's `_meta`). ACP clients ignore
-notifications they do not know, so stock clients are unaffected. It goes to every connected
+deprecated, in the result's `_meta`). For ACP v2, the flag is in `capabilities._meta`.
+After a transparent ACP v2 reconnect, the bridge sends
+`_gorynych/sessions_changed {change: "refresh"}` once if the service advertises the flag.
+This tells a client to list again, including when it has no open session to resume.
+ACP clients ignore notifications they do not know, so stock clients are unaffected. It goes to every connected
 client whose agent scope covers the session (all clients for an unscoped connection), and
 reflects what `session/list` shows:
 
