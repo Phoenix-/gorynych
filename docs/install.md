@@ -72,7 +72,7 @@ brackets:
 5. **Zed fork.** If it is not found, offer to download the fork's nightly
    (`zed-gorynych-windows-x64.zip` from
    [Phoenix-/zed](https://github.com/Phoenix-/zed/releases/tag/nightly)), check it and unpack it to
-   `%LOCALAPPDATA%\Programs\zed-gorynych`. Stock Zed is reported but not replaced.
+   `%LOCALAPPDATA%\Programs\Zed Gorynych`. Stock Zed is reported but not replaced.
 6. **Zed entries.** Offer to add the chosen agents to Zed's `settings.json` as
    `Gorynych: <Agent>` entries. The file is JSONC: comments and formatting are kept. A backup
    goes next to it first. An existing entry with the same name is left alone and reported. This
