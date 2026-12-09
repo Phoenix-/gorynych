@@ -6,6 +6,16 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class SetupActionsTests
 {
+    [TestMethod]
+    public void WindowsNpmUsesNodeWithoutShellExpansion()
+    {
+        var npm = Path.Combine("C:", "100%tools", "npm.cmd");
+        var node = Path.Combine("C:", "100%tools", "node.exe");
+        var info = SystemSetupActions.NpmStartInfo(true, node, npm, ["install", "-g", "pkg@1.2.3"], _ => true)!;
+        Assert.AreEqual(node, info.FileName); Assert.IsFalse(info.UseShellExecute);
+        Assert.AreEqual(Path.Combine(Path.GetDirectoryName(npm)!, "node_modules", "npm", "bin", "npm-cli.js"), info.ArgumentList[0]);
+        Assert.IsNull(SystemSetupActions.NpmStartInfo(true, node, npm, [], _ => false));
+    }
     static DoctorCommand.Check Found(string name, string? version = null) => new(name, "ok", "/fake/" + name, version, null);
     static DoctorCommand.Check[] Checks(bool installed = false) =>
         [Found("claude"), Found("codex"), Found("node"), Found("npm"),
@@ -22,7 +32,8 @@ public sealed class SetupActionsTests
         public string? ReadSettings() => Settings;
         public string? WriteSettings(string? original, string updated) { Calls.Add("entries"); Settings = updated; return original is null ? null : "/fake/backup"; }
         public string? StartTask() { Calls.Add("start"); return null; }
-        public System.Threading.Tasks.Task<bool> WaitForServiceAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(true);
+        public bool ServiceReady = true;
+        public System.Threading.Tasks.Task<bool> WaitForServiceAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(ServiceReady);
         public List<string> Calls = [];
         public string? Zed;
         public string? NpmError;
@@ -35,11 +46,43 @@ public sealed class SetupActionsTests
         public System.Threading.Tasks.Task<DoctorEnvironment.TaskInfo> ReadTaskAsync(CancellationToken ct)
         { reads++; return System.Threading.Tasks.Task.FromResult(Race && reads > 1 ? Task with { Arguments = "changed" } : Task); }
         public string[] ParseTaskArguments(string? arguments) => Parsed;
-        public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments)
+        public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current)
         { Calls.Add("task:" + string.Join(' ', arguments)); Task = new(true, executable, string.Join(' ', arguments), null, 0, true); return (0, ""); }
         public System.Threading.Tasks.Task<string?> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(Zed);
         public System.Threading.Tasks.Task<string?> InstallZedAsync(CancellationToken ct)
         { Calls.Add("zed"); return System.Threading.Tasks.Task.FromResult<string?>(null); }
+    }
+
+    [TestMethod]
+    public async Task FailedServiceStartReturnsFailure()
+    {
+        var fake = new Fake { ServiceReady = false }; var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), output, false,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
+        Assert.AreEqual(1, code); StringAssert.Contains(output.ToString(), "run doctor");
+    }
+
+    [TestMethod]
+    public async Task DefaultSelectionDoesNotExpandTaskAllowlist()
+    {
+        var fake = new Fake { Zed = "/fake/zed", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
+            "--agents claude", "today", 0, true), Parsed = ["--agents", "claude"] };
+        var output = new StringWriter();
+        await SetupCommand.RunCoreAsync(new(true, true, false, true, true, null), new StringReader(""), output, false,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
+        Assert.IsTrue(fake.Calls.Any(c => c.StartsWith("task:--agents claude ", StringComparison.Ordinal)));
+        StringAssert.Contains(output.ToString(), "allowlist is unchanged");
+    }
+
+    [TestMethod]
+    public async Task DecliningRepairLeavesExistingEntryUntouched()
+    {
+        var original = "{\"agent_servers\":{\"Gorynych: Kimi\":{\"command\":\"mine\"}}}";
+        var fake = new Fake { Settings = original }; var output = new StringWriter();
+        await SetupCommand.RunCoreAsync(new(false, true, true, true, false, ["kimi"]), new StringReader("n\nn\nn\n"), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]), actions: fake);
+        Assert.AreEqual(original, fake.Settings); Assert.IsFalse(fake.Calls.Contains("entries"));
+        StringAssert.Contains(output.ToString(), "Set type to custom");
     }
 
     [TestMethod]
@@ -69,7 +112,7 @@ public sealed class SetupActionsTests
     [TestMethod]
     public async Task CurrentStateIsNotChangedAgain()
     {
-        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{\"agent_servers\":{\"Gorynych: Claude ACP\":{},\"Gorynych: Codex ACP\":{}}}", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
+        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{\"agent_servers\":{\"Gorynych: Claude ACP\":{\"type\":\"custom\"},\"Gorynych: Codex ACP\":{\"type\":\"custom\"}}}", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
             "--upstream-acp-v2 codex-acp", "today", 0, true), Parsed = ["--upstream-acp-v2", "codex-acp"] };
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,

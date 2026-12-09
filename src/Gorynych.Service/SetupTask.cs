@@ -26,16 +26,17 @@ internal static class SetupTask
     }
 
     internal static Plan Build(DoctorEnvironment.TaskInfo current, string currentExecutable, IReadOnlyList<string> oldArguments,
-        IReadOnlyList<string> selected)
+        IReadOnlyList<string> selected, bool selectionExplicit = true)
     {
         if (current.Found && current.ExecutableExists is null) throw new InvalidOperationException("Cannot verify the existing task executable.");
+        if (current.Found && current.ExecutableExists == false) throw new InvalidOperationException("The existing task executable is missing; repair its command before running setup.");
         if (!Path.GetFileName(currentExecutable).Equals("Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Setup must run from Gorynych.Service.exe to register a logon task.");
         // Never overwrite an existing task whose options we cannot understand.
         CommandLine.Parse(["serve", .. oldArguments]);
         var args = oldArguments.ToList(); var changed = false;
         var agentsIndex = args.IndexOf("--agents");
-        if (agentsIndex >= 0)
+        if (agentsIndex >= 0 && selectionExplicit)
         {
             var allowed = args[agentsIndex + 1].Split(',', StringSplitOptions.TrimEntries).ToList();
             foreach (var name in selected)

@@ -113,7 +113,7 @@ internal static class DoctorEnvironment
 
     internal static async Task<TaskInfo> ReadTaskAsync(string pipe)
     {
-        const string script = "$ErrorActionPreference='Stop'; try { $t=Get-ScheduledTask -TaskName $env:GORYNYCH_DOCTOR_TASK -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { '{\"found\":false}'; exit }; throw }; $i=$t | Get-ScheduledTaskInfo; $a=$t.Actions | Select-Object -First 1; @{found=$true; executable=$a.Execute; arguments=$a.Arguments; lastRun=$i.LastRunTime.ToString('o'); lastResult=[long]$i.LastTaskResult} | ConvertTo-Json -Compress";
+        const string script = "$ErrorActionPreference='Stop'; try { $t=Get-ScheduledTask -TaskName $env:GORYNYCH_DOCTOR_TASK -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { '{\"found\":false}'; exit }; throw }; $i=$t | Get-ScheduledTaskInfo; $matches=@($t.Actions | Where-Object { $_.Execute -and [System.IO.Path]::GetFileName([Environment]::ExpandEnvironmentVariables($_.Execute).Trim('\"')) -ieq 'Gorynych.Service.exe' }); if ($matches.Count -ne 1) { throw 'Expected exactly one Gorynych.Service.exe action' }; $a=$matches[0]; @{found=$true; executable=$a.Execute; arguments=$a.Arguments; lastRun=$i.LastRunTime.ToString('o'); lastResult=[long]$i.LastTaskResult} | ConvertTo-Json -Compress";
         var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         var info = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", script }) info.ArgumentList.Add(arg);

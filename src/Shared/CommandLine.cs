@@ -35,7 +35,7 @@ internal sealed class CommandLine
           Gorynych.Service doctor [--json] [--verbose]
               checks harness executables and versions without checking authentication
           Gorynych.Service setup [--yes] [--agents <list>] [--no-npm] [--no-task] [--no-zed] [--no-zed-entries]
-              setup is in progress: diagnoses and selects agents; installation is not built yet
+              interactively diagnoses, configures agents, the logon task and Zed; --yes accepts defaults
           Gorynych.Service stop --agent <name> [--agent <name>...] | --all [--wait] [--timeout <duration>]
               safely stops adapters: enters maintenance first, refuses if active work would be
               interrupted (or waits up to the timeout with --wait; 5m when --timeout is left out),

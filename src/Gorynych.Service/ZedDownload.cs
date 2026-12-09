@@ -23,8 +23,12 @@ internal static class ZedDownload
         return await InstallAsync(http, target, ct);
     }
 
-    internal static async Task<string?> InstallAsync(HttpClient http, string target, CancellationToken ct)
+    internal static async Task<string?> InstallAsync(HttpClient http, string target, CancellationToken ct, TimeSpan? deadline = null)
     {
+        var caller = ct;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(deadline ?? TimeSpan.FromMinutes(10));
+        ct = timeout.Token;
         var absolute = Path.GetFullPath(target);
         var parent = Path.GetDirectoryName(absolute) ?? throw new ArgumentException("Target has no parent");
         var archive = Path.Combine(Path.GetTempPath(), "gorynych-zed-" + Guid.NewGuid().ToString("N") + ".zip");
@@ -107,6 +111,8 @@ internal static class ZedDownload
             Directory.Move(contents, absolute); // Fails rather than overwriting a raced destination.
             return null;
         }
+        catch (OperationCanceledException) when (!caller.IsCancellationRequested)
+        { return "Zed download timed out before it finished."; }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or FormatException or System.Text.Json.JsonException or HttpRequestException or OverflowException)
         { return "Zed download or verification failed: " + e.Message; }
         finally

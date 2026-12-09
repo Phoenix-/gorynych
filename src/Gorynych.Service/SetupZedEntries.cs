@@ -6,7 +6,7 @@ namespace Gorynych.Service;
 /// <summary>Plans a minimal JSONC insertion without rewriting existing comments or values.</summary>
 internal static class SetupZedEntries
 {
-    internal sealed record Plan(string Text, IReadOnlyList<string> Added, IReadOnlyList<string> Existing);
+    internal sealed record Plan(string Text, IReadOnlyList<string> Added, IReadOnlyList<string> Existing, IReadOnlyList<string> Fixed);
     static readonly JsonDocumentOptions Options = new() { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
 
     internal static Plan Build(string text, IReadOnlyList<string> agents, string command)
@@ -20,17 +20,34 @@ internal static class SetupZedEntries
         var roots = doc.RootElement.EnumerateObject().Where(p => p.NameEquals("agent_servers")).ToArray();
         if (roots.Length > 1) throw new JsonException("Multiple agent_servers properties are ambiguous.");
         if (roots.Length == 1 && roots[0].Value.ValueKind != JsonValueKind.Object) throw new JsonException("agent_servers must be an object.");
-        var existing = roots.Length == 0 ? new HashSet<string>(StringComparer.Ordinal) :
-            roots[0].Value.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
         static string Name(string agent) => agent switch
         {
             "claude-acp" => "Gorynych: Claude ACP", "codex-acp" => "Gorynych: Codex ACP",
             "kimi" => "Gorynych: Kimi", "dsh" => "Gorynych: DeepSeek Harness", "omp" => "Gorynych: Oh My Pi",
             _ => throw new ArgumentException("Unknown agent: " + agent),
         };
-        var already = agents.Where(a => existing.Contains(Name(a))).Select(Name).ToArray();
+        var existing = roots.Length == 0 ? new HashSet<string>(StringComparer.Ordinal) :
+            roots[0].Value.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        var needsFix = new HashSet<string>(StringComparer.Ordinal);
+        if (roots.Length != 0)
+            foreach (var name in agents.Select(Name).Where(existing.Contains))
+            {
+                var matching = roots[0].Value.EnumerateObject().Where(p => p.Name == name).ToArray();
+                if (matching.Length != 1 || matching[0].Value.ValueKind != JsonValueKind.Object)
+                    throw new JsonException($"Cannot safely repair {name}: entry is not a unique object.");
+                var types = matching[0].Value.EnumerateObject().Where(p => p.NameEquals("type")).ToArray();
+                if (types.Length > 1) throw new JsonException($"Cannot safely repair {name}: multiple type fields.");
+                if (types.Length == 0 || types[0].Value.ValueKind != JsonValueKind.String || types[0].Value.GetString() != "custom") needsFix.Add(name);
+            }
+        var fixedNames = agents.Select(Name).Where(needsFix.Contains).ToArray();
+        if (fixedNames.Length != 0)
+        {
+            text = RepairTypes(bytes, needsFix);
+            bytes = Encoding.UTF8.GetBytes(text);
+        }
+        var already = agents.Where(a => existing.Contains(Name(a)) && !needsFix.Contains(Name(a))).Select(Name).ToArray();
         var wanted = agents.Where(a => !existing.Contains(Name(a))).ToArray();
-        if (wanted.Length == 0) return new((bom ? "\uFEFF" : "") + text, [], already);
+        if (wanted.Length == 0) return new((bom ? "\uFEFF" : "") + text, [], already, fixedNames);
 
         var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
         var targetDepth = roots.Length == 0 ? 0 : 1;
@@ -57,7 +74,7 @@ internal static class SetupZedEntries
         var closingIndent = new string(beforeClose[(line + 1)..].TakeWhile(c => c is ' ' or '\t').ToArray());
         var indent = closingIndent + "  ";
         string Quote(string s) => "\"" + JsonEncodedText.Encode(s).ToString() + "\"";
-        string Item(string a, string i) => i + Quote(Name(a)) + ": {" + newline +
+        string Item(string a, string i) => i + Quote(Name(a)) + ": {" + newline + i + "  \"type\": \"custom\"," + newline +
             i + "  \"command\": " + Quote(command) + "," + newline +
             i + "  \"args\": [\"acp\", \"--agent\", " + Quote(a) + "]," + newline +
             i + "  \"auto_import_sessions\": true" + newline + i + "}";
@@ -77,7 +94,43 @@ internal static class SetupZedEntries
         }
         if (bom) output = "\uFEFF" + output;
         using var verified = JsonDocument.Parse(output.TrimStart('\uFEFF'), Options);
-        return new(output, wanted.Select(Name).ToArray(), already);
+        return new(output, wanted.Select(Name).ToArray(), already, fixedNames);
+    }
+
+    static string RepairTypes(byte[] bytes, HashSet<string> names)
+    {
+        var edits = new List<(int Start, int End, string Replacement)>();
+        var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+        var servers = false; var nextServers = false; string? entry = null; var type = false; var hasType = false; var start = 0; var hasOther = false;
+        while (reader.Read())
+        {
+            if (!servers && reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1 && reader.ValueTextEquals("agent_servers")) nextServers = true;
+            else if (!servers && nextServers && reader.TokenType == JsonTokenType.StartObject) { servers = true; nextServers = false; }
+            else if (servers && reader.TokenType == JsonTokenType.EndObject && reader.CurrentDepth == 1) break;
+            else if (servers && reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 2)
+                entry = names.Contains(reader.GetString()!) ? reader.GetString() : null;
+            else if (entry is not null && reader.TokenType == JsonTokenType.StartObject && reader.CurrentDepth == 2)
+            { start = checked((int)reader.BytesConsumed); hasType = false; hasOther = false; }
+            else if (entry is not null && reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 3)
+            { type = reader.ValueTextEquals("type"); hasType |= type; hasOther = true; }
+            else if (entry is not null && type && reader.CurrentDepth == 3)
+            {
+                var from = checked((int)reader.TokenStartIndex);
+                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray) reader.Skip();
+                edits.Add((from, checked((int)reader.BytesConsumed), "\"custom\"")); type = false;
+            }
+            else if (entry is not null && reader.TokenType == JsonTokenType.EndObject && reader.CurrentDepth == 2)
+            { if (!hasType) edits.Add((start, start, "\"type\": \"custom\"" + (hasOther ? "," : ""))); entry = null; }
+        }
+        var result = Encoding.UTF8.GetString(bytes);
+        foreach (var e in edits.OrderByDescending(e => e.Start))
+        {
+            var startChar = Encoding.UTF8.GetCharCount(bytes.AsSpan(0, e.Start));
+            var endChar = Encoding.UTF8.GetCharCount(bytes.AsSpan(0, e.End));
+            result = result[..startChar] + e.Replacement + result[endChar..];
+        }
+        if (edits.Count != names.Count) throw new JsonException("Could not locate all entry types for repair.");
+        return result;
     }
 
     static bool HasComma(ReadOnlySpan<byte> trivia)

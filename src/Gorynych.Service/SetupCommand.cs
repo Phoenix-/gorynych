@@ -32,6 +32,7 @@ internal static class SetupCommand
         var suggested = defaultPlan.Selected.ToArray();
         output.WriteLine("Available agents: " + (available.Length == 0 ? "none detected" : string.Join(", ", available)));
         IReadOnlyList<string>? selected = options.Agents;
+        var selectionExplicit = selected is not null || !defaults;
         if (selected is null && !defaults)
             selected = await ChooseAsync(input, output, suggested, ct);
         var plan = selected is { Count: 0 }
@@ -65,7 +66,9 @@ internal static class SetupCommand
                 {
                     var current = await actions.ReadTaskAsync(ct);
                     var args = current.Found ? actions.ParseTaskArguments(current.Arguments) : [];
-                    var task = SetupTask.Build(current, actions.ServiceExecutable, args, plan.Selected);
+                    var task = SetupTask.Build(current, actions.ServiceExecutable, args, plan.Selected, selectionExplicit);
+                    if (!selectionExplicit && args.Contains("--agents"))
+                        output.WriteLine("Existing --agents allowlist is unchanged; choose agents explicitly to add them.");
                     if (!task.Needed) output.WriteLine("Logon task already has the required options.");
                     else
                     {
@@ -75,14 +78,14 @@ internal static class SetupCommand
                             var latest = await actions.ReadTaskAsync(ct);
                             if (latest.Found != current.Found || latest.Executable != current.Executable || latest.Arguments != current.Arguments || latest.ExecutableExists != current.ExecutableExists)
                             { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
-                            var (code, said) = actions.InstallTask(task.Executable, task.Arguments);
+                            var (code, said) = actions.InstallTask(task.Executable, task.Arguments, current);
                             if (code != 0) { output.WriteLine("Logon task registration failed: " + said); return 1; }
                             changed = true; output.WriteLine("Logon task registered.");
                         }
                         else output.WriteLine("Logon task skipped.");
                     }
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception or UsageException)
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception or UsageException or System.Xml.XmlException)
                 { output.WriteLine("Cannot safely update logon task: " + e.Message); return 1; }
             }
 
@@ -121,11 +124,12 @@ internal static class SetupCommand
                     var original = actions.ReadSettings();
                     var entries = SetupZedEntries.Build(original ?? "{}", plan.Selected, actions.ServiceExecutable);
                     foreach (var name in entries.Existing) output.WriteLine($"{name}: existing entry left unchanged.");
-                    if (entries.Added.Count == 0) output.WriteLine("Zed entries already exist.");
+                    if (entries.Added.Count == 0 && entries.Fixed.Count == 0) output.WriteLine("Zed entries already exist.");
                     else
                     {
-                        output.WriteLine("Add to " + actions.SettingsPath + ": " + string.Join(", ", entries.Added));
-                        if (defaults || await ConfirmAsync(input, output, "Add these Zed entries", true, ct))
+                        if (entries.Added.Count > 0) output.WriteLine("Add to " + actions.SettingsPath + ": " + string.Join(", ", entries.Added));
+                        if (entries.Fixed.Count > 0) output.WriteLine("Set type to custom in " + actions.SettingsPath + ": " + string.Join(", ", entries.Fixed));
+                        if (defaults || await ConfirmAsync(input, output, "Apply these Zed entry changes", true, ct))
                         {
                             var backup = actions.WriteSettings(original, entries.Text);
                             changed = true;
@@ -151,7 +155,8 @@ internal static class SetupCommand
                         var error = actions.StartTask();
                         if (error is not null) { output.WriteLine("Cannot start the logon task: " + error); return 1; }
                         output.WriteLine("Logon task start requested.");
-                        if (!await actions.WaitForServiceAsync(ct)) output.WriteLine("Service did not become reachable before the deadline.");
+                        if (!await actions.WaitForServiceAsync(ct))
+                        { output.WriteLine("Service did not become reachable after task start; run doctor for details."); return 1; }
                     }
                     else output.WriteLine("Task start skipped.");
                 }

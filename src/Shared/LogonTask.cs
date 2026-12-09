@@ -78,12 +78,49 @@ internal static partial class LogonTask
         if (!OperatingSystem.IsWindows()) return (1, NotWindows);
         string sid;
         using (var identity = WindowsIdentity.GetCurrent()) sid = identity.User!.Value;
+        return RegisterXml(pipe, Xml(sid, exe, args));
+    }
+
+    internal static XDocument UpdateArguments(XDocument document, string expectedExecutable, string? expectedArguments, IReadOnlyList<string> args)
+    {
+        var actions = document.Root?.Element(Ns + "Actions")?.Elements(Ns + "Exec").Where(e =>
+            Path.GetFileName(Environment.ExpandEnvironmentVariables((string?)e.Element(Ns + "Command") ?? "").Trim('"'))
+                .Equals("Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase)).ToArray() ?? [];
+        if (actions.Length != 1) throw new InvalidOperationException("The task must have exactly one Gorynych.Service.exe action.");
+        var action = actions[0];
+        if (!string.Equals((string?)action.Element(Ns + "Command"), expectedExecutable, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals((string?)action.Element(Ns + "Arguments") ?? "", expectedArguments ?? "", StringComparison.Ordinal))
+            throw new InvalidOperationException("The task action changed during setup; run setup again.");
+        var arguments = string.Join(' ', args.Select(DetachedProcess.Quote));
+        var node = action.Element(Ns + "Arguments");
+        if (node is not null) node.Value = arguments;
+        else action.Element(Ns + "Command")!.AddAfterSelf(new XElement(Ns + "Arguments", arguments));
+        return document;
+    }
+
+    public static (int Code, string Output) Update(string pipe, string executable, string? oldArguments, IReadOnlyList<string> arguments)
+    {
+        if (!OperatingSystem.IsWindows()) return (1, NotWindows);
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; Export-ScheduledTask -TaskName $env:GORYNYCH_SETUP_TASK" }) info.ArgumentList.Add(arg);
+        info.Environment["GORYNYCH_SETUP_TASK"] = Name(pipe);
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("Could not export the logon task.");
+        var output = process.StandardOutput.ReadToEndAsync(); var error = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(30_000)) { try { process.Kill(true); } catch (InvalidOperationException) { } return (1, "Task export timed out."); }
+        if (process.ExitCode != 0) return (1, error.GetAwaiter().GetResult());
+        var document = XDocument.Parse(output.GetAwaiter().GetResult(), LoadOptions.PreserveWhitespace);
+        return RegisterXml(pipe, UpdateArguments(document, executable, oldArguments, arguments));
+    }
+
+    static (int Code, string Output) RegisterXml(string pipe, XDocument xml)
+    {
         var file = Path.Combine(Path.GetTempPath(), $"gorynych-task-{Guid.NewGuid():N}.xml");
         try
         {
             // UTF-16 with a byte order mark, as Task Scheduler exports a task.
             using (var writer = new StreamWriter(file, false, new UnicodeEncoding(bigEndian: false, byteOrderMark: true)))
-                Xml(sid, exe, args).Save(writer);
+                xml.Save(writer, SaveOptions.DisableFormatting);
             var (code, output) = Schtasks("/Create", "/XML", file, "/TN", Name(pipe), "/F");
             return (code == 0 ? 0 : 1, output);
         }

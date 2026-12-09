@@ -11,14 +11,37 @@ public sealed class SetupZedEntriesTests
     {
         const string input = "{\r\n  // keep this\r\n  \"agent_servers\": {\r\n    \"Gorynych: Claude ACP\": { \"command\": \"custom\" }, // keep, comma\r\n  },\r\n  \"other\": true\r\n}";
         var plan = SetupZedEntries.Build(input, ["claude-acp", "codex-acp"], @"C:\Tools\Gorynych.Service.exe");
-        CollectionAssert.AreEqual(new[] { "Gorynych: Claude ACP" }, plan.Existing.ToArray());
+        CollectionAssert.AreEqual(new[] { "Gorynych: Claude ACP" }, plan.Fixed.ToArray());
         CollectionAssert.AreEqual(new[] { "Gorynych: Codex ACP" }, plan.Added.ToArray());
         StringAssert.Contains(plan.Text, "// keep this"); StringAssert.Contains(plan.Text, "// keep, comma");
         StringAssert.Contains(plan.Text, "\"command\": \"custom\"");
+        StringAssert.Contains(plan.Text, "\"type\": \"custom\"");
         var entries = DoctorClients.ParseEntries(plan.Text);
         Assert.AreEqual("codex-acp", entries.Single(e => e.Name == "Gorynych: Codex ACP").Agent);
         var repeat = SetupZedEntries.Build(plan.Text, ["claude-acp", "codex-acp"], "ignored");
         Assert.AreEqual(plan.Text, repeat.Text); Assert.AreEqual(0, repeat.Added.Count);
+    }
+
+    [TestMethod]
+    public void RepairsWrongTypeWithoutChangingOtherFields()
+    {
+        var input = "{\"agent_servers\":{\"Gorynych: Kimi\":{ /* comment */ \"type\": \"extension\", \"command\": \"mine\" }}}";
+        var plan = SetupZedEntries.Build(input, ["kimi"], "new command");
+        Assert.AreEqual(input.Replace("\"extension\"", "\"custom\""), plan.Text);
+        CollectionAssert.AreEqual(new[] { "Gorynych: Kimi" }, plan.Fixed.ToArray());
+    }
+
+    [TestMethod]
+    public void SettingsBackupPreservesPrivateUnixMode()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(TestDirs.New(), "settings.json");
+        File.WriteAllText(path, "{}");
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        File.SetUnixFileMode(path, mode);
+        var backup = SystemSetupActions.WriteSettings(path, "{}", "{\"x\":1}");
+        Assert.AreEqual(mode, File.GetUnixFileMode(path));
+        Assert.AreEqual(mode, File.GetUnixFileMode(backup!));
     }
 
     [TestMethod]

@@ -6,6 +6,15 @@ namespace Gorynych.Service;
 
 internal static class DoctorClients
 {
+    internal static string SettingsPath(bool windows, bool macOS, string appData, string home, string? xdg)
+    {
+        var root = windows ? Path.Combine(appData, "Zed") :
+            Path.Combine(!macOS && !string.IsNullOrEmpty(xdg) && Path.IsPathFullyQualified(xdg) ? xdg : Path.Combine(home, ".config"), "zed");
+        return Path.Combine(root, "settings.json");
+    }
+    internal static string SettingsPath() => SettingsPath(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS(),
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("XDG_CONFIG_HOME"));
     internal static IReadOnlyList<(string Name, string? Agent)> ParseEntries(string text)
     {
         var root = JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
@@ -24,12 +33,11 @@ internal static class DoctorClients
 
     internal static IReadOnlyList<DoctorCommand.Check> Check(string local, string appData,
         Func<string, bool> exists, Func<string, string> read, Func<string, string?> version,
-        IEnumerable<string>? runningPaths = null, bool macOS = false, string? userHome = null)
+        IEnumerable<string>? runningPaths = null, bool macOS = false, string? userHome = null, string? settingsPath = null)
     {
         var executableNames = OperatingSystem.IsWindows() ? new[] { "zed.exe", "zed-gorynych.exe" } : new[] { "zed", "zed-gorynych" };
         var candidates = new List<string>();
         void AddFolder(string root) { foreach (var name in executableNames) candidates.Add(Path.Combine(root, name)); }
-        AddFolder(Path.Combine(local, "Programs", "zed-gorynych"));
         AddFolder(Path.Combine(local, "Programs", "Zed Gorynych"));
         AddFolder(Path.Combine(local, "Programs", "Zed"));
         if (macOS)
@@ -40,7 +48,7 @@ internal static class DoctorClients
         foreach (var found in runningPaths ?? [])
         {
             candidates.Add(found);
-            if (Path.GetDirectoryName(found) is { } dir) AddFolder(Path.Combine(dir, "zed-gorynych"));
+            if (Path.GetDirectoryName(found) is { } dir) AddFolder(Path.Combine(dir, "Zed Gorynych"));
         }
         var cache = new Dictionary<string, string?>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         string? VersionOf(string exe) { if (!cache.TryGetValue(exe, out var value)) cache[exe] = value = version(exe); return value; }
@@ -48,10 +56,8 @@ internal static class DoctorClients
         {
             var folder = Path.GetDirectoryName(exe) ?? "";
             if (folder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
-                .Any(part => part.Equals("zed-gorynych", StringComparison.OrdinalIgnoreCase) || part.Equals("Zed Gorynych", StringComparison.OrdinalIgnoreCase))) return true;
-            if (Path.GetFileNameWithoutExtension(exe).Equals("zed-gorynych", StringComparison.OrdinalIgnoreCase)) return true;
-            var v = VersionOf(exe);
-            return v is not null && (v.Contains("gorynych", StringComparison.OrdinalIgnoreCase) || v.Contains("dev", StringComparison.OrdinalIgnoreCase));
+                .Any(part => part.Equals("Zed Gorynych", StringComparison.OrdinalIgnoreCase))) return true;
+            return false;
         }
         var foundPaths = candidates.Where(exists).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray();
         var fork = foundPaths.FirstOrDefault(IsFork);
@@ -70,16 +76,21 @@ internal static class DoctorClients
             checks.Add(new(name, v is null ? "warn" : "ok", exe, v, v is null ? "Version or commit is unavailable." : null));
         }
         Client("zed-gorynych", fork); Client("zed", stock);
-        var settings = Path.Combine(appData, OperatingSystem.IsWindows() ? "Zed" : "zed", "settings.json");
+        var settings = settingsPath ?? Path.Combine(appData, OperatingSystem.IsWindows() ? "Zed" : "zed", "settings.json");
         if (!exists(settings)) checks.Add(new("zed-settings", "missing", settings, null, "Zed settings were not found."));
         else
         {
             try
             {
-                var entries = ParseEntries(read(settings));
+                var content = read(settings);
+                var entries = ParseEntries(content);
                 var unknown = entries.Any(e => e.Agent is null);
-                checks.Add(new("zed-settings", unknown ? "warn" : "ok", settings,
-                    entries.Count == 0 ? "No Gorynych entries" : string.Join(", ", entries.Select(e => e.Name + " -> " + (e.Agent ?? "unknown"))), unknown ? "Some Gorynych entries do not specify --agent." : null,
+                var root = JsonNode.Parse(content, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                var invalidType = root?["agent_servers"] is JsonObject servers && servers.Any(p => p.Key.StartsWith("Gorynych: ", StringComparison.Ordinal) &&
+                    (p.Value is not JsonObject obj || obj["type"] is not JsonValue v || !v.TryGetValue<string>(out var type) || type != "custom"));
+                checks.Add(new("zed-settings", unknown || invalidType ? "warn" : "ok", settings,
+                    entries.Count == 0 ? "No Gorynych entries" : string.Join(", ", entries.Select(e => e.Name + " -> " + (e.Agent ?? "unknown"))),
+                    invalidType ? "Gorynych entries require type: custom; run setup to repair them." : unknown ? "Some Gorynych entries do not specify --agent." : null,
                     new JsonArray(entries.Select(e => (JsonNode)new JsonObject { ["name"] = e.Name, ["agent"] = e.Agent }).ToArray())));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
@@ -130,7 +141,7 @@ internal static class DoctorClients
         {
             try { var info = FileVersionInfo.GetVersionInfo(p); return info.ProductVersion ?? info.FileVersion; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { return null; }
-        }, scan.Paths, OperatingSystem.IsMacOS(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        }, scan.Paths, OperatingSystem.IsMacOS(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), SettingsPath());
         return scan.Incomplete ? checks.Select(c => c.Name is "zed" or "zed-gorynych" && c.Status == "missing"
             ? c with { Status = "warn", Hint = "Process scan was incomplete; the client may still be running." } : c).ToArray() : checks;
     }
