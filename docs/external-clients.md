@@ -3,7 +3,7 @@
 Any ACP client that starts an agent over stdio can use Gorynych through the bridge:
 
 ```
-Gorynych.Service acp --agent claude|kimi|codex|dsh [--pipe <name>] [service options]
+Gorynych.Service acp --agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp [--pipe <name>] [service options]
 ```
 
 The bridge connects to the service's pipe and passes ACP between its stdin/stdout and the pipe.
@@ -16,13 +16,15 @@ that. It changes one thing: it adds
 agent. New sessions then go to that agent and `session/list` shows only its sessions, so the
 client needs no Gorynych extensions. `codex app-server proxy` follows the same idea.
 
-Service options after `--agent` (`--data`, `--claude-model`, `--default-agent`,
+Service options after `--agent` (`--data`, `--claude-model`, `--default-agent`, `--agents <list>`,
 `--unload-after <minutes>`, `--acp-v2`, `--upstream-acp-v2 [<adapters>]`, `--claude-transport headless|tui`,
 `--claude-channels ask|accept|decline`, `--no-channel`,
 `--no-peers`) apply only when the bridge has to start the service as a process. A running
 service keeps its own options, and the logon task has its own. The service outlives the bridge
 and the client: it is started without inherited handles, without a console and, when the
 client's job object allows it, outside that job.
+`--agents` limits agents offered for new agent-chosen work; the bridge's explicit `--agent` remains
+usable even when it is not offered. See [the service options](service-protocol.md#endpoint).
 
 The bridge passes through the protocol version negotiated by the client and service.
 The v2 preview does not use the v1 resumable-link extensions.
