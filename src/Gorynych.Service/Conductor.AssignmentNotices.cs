@@ -8,6 +8,19 @@ public sealed partial class Conductor
 {
     readonly Lock nativeParentNoticeGate = new();
 
+    // A published local-native capture was sealed before publication. Recover its producer
+    // ACK before deciding whether an assignment needs a fallback wake. The producer lease
+    // prevents stealing an active capture; on failure the obligation remains pending.
+    ReportInfo RecoverPublishedLocalNative(ReportInfo report)
+    {
+        if (report.ProducerAck || report.Status == "reserved" || report.Identity.Cause != ReportCause.Native ||
+            !report.Identity.TurnKey.StartsWith("native:local:", StringComparison.Ordinal)) return report;
+        reports.AcknowledgeProducer(report.ReportId);
+        var recovered = reports.GetReport(report.ReportId);
+        if (recovered.Status == "pending") QueueReportDelivery(recovered.ReportId);
+        return recovered;
+    }
+
     bool RetainNativeReportWhenNoticeAlreadyQueued(ReportInfo report)
     {
         var identity = report.Identity;
@@ -54,7 +67,7 @@ public sealed partial class Conductor
                     try
                     {
                         var latest = reports.LatestAssignmentReport(assignment, generation, target, child.SessionId, "spawn", outcome, summary, revision);
-                        if (latest is not null && reports.GetReport(latest) is { ProducerAck: true } published && published.Identity is { } recorded &&
+                        if (latest is not null && RecoverPublishedLocalNative(reports.GetReport(latest)) is { ProducerAck: true } published && published.Identity is { } recorded &&
                             recorded.AssignmentOutcome == outcome && recorded.AssignmentSummary == summary)
                         {
                             store.CompleteSpawnParentNotice(child.SessionId, assignment, generation, "report", revision: revision);
@@ -83,7 +96,7 @@ public sealed partial class Conductor
                 try
                 {
                     var latest = reports.LatestAssignmentReport(assignment, generation, target, child, "delegation", outcome, summary, revision);
-                    var carried = latest is not null && reports.GetReport(latest) is { ProducerAck: true } published && published.Identity is { } recorded &&
+                    var carried = latest is not null && RecoverPublishedLocalNative(reports.GetReport(latest)) is { ProducerAck: true } published && published.Identity is { } recorded &&
                         recorded.AssignmentOutcome == outcome && recorded.AssignmentSummary == summary;
                     if (mailbox.ResolveAssignmentParentNotice(assignment, generation, carried ? "report" : "notice", revision: revision) && !carried)
                         QueueMailbox(target);
