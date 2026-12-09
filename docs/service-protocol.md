@@ -90,7 +90,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
     bridge says it before starting a service, and `task install` before registering the task. If
     closing fails (no right to change the folder's DACL, say), the service says so and runs on.
 
-Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh]
+Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp] [--agents <list>]
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
 [--claude-channels ask|accept|decline] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
 [--ahp off|on|<port>] [--no-channel] [--no-peers] [--console]`.
@@ -100,6 +100,21 @@ folder, made at its first start. A port another process holds leaves the face of
 log and in `status`; the ACP side runs on.
 `--hosts` runs each adapter in an [adapter host](#adapter-hosts) of its own, which a restart leaves
 running with its agents: on by default on Windows and Linux, off on macOS, where hosts are not tried yet.
+
+**Offered agents.** `--agents codex-acp,claude-acp` limits the agents offered for new agent-chosen
+work; omit it to offer all adapters. Names must be known, the list must be non-empty, and an explicit
+`--default-agent` must be offered. An unscoped `session/new` uses that default, or the first offered
+agent. A `spawn_session` request for an unoffered name resolves to the sole offered member of its
+native family (`codex`/`codex-acp` or `claude`/`claude-acp`); otherwise it fails with the offered
+names. This is a soft choice: existing sessions remain listed, can be opened, prompted and messaged,
+and an explicitly scoped client can still create sessions on its chosen agent. Opening a session
+from another member of its family continues to switch its owner as described below. An unscoped
+session list does not start a non-offered adapter solely to query it; saved overlay entries remain
+visible, while native sessions not yet discovered appear after that adapter is started explicitly.
+Already running hosts reconnect after a restart to preserve their sessions and turns.
+The peers server refreshes the offered list from the running service for `tools/list`, falling back
+to its launch list if the service is unavailable. Older peers processes without this refresh retain
+their launch description until restarted; spawn always uses the service's current list.
 `--acp-v2` enables the preview v2 client face when a client offers v2 in `initialize`.
 It defaults to off. See [the v2 plan](acp-v2.md#plan) for the available methods.
 `--upstream-acp-v2 codex-acp` offers ACP v2 to Codex ACP only. Use `claude-acp`
@@ -325,7 +340,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `_gorynych/restarting` | notification to clients, `{restart}` | the service has begun restart number `restart`: a client on the link holds its new prompts |
 | `_gorynych/restart_aborted` | notification to clients, `{restart}` | that restart is called off and new turns start again: a client on the link sends this service what it held |
 | `_gorynych/opinion` | method, `{sessionId, text, sender?}` → `{text}` | asks the agent of `sessionId` for an opinion; for Claude it goes in on its input (headless) or through its channel (TUI), and the result is Claude's `reply`. From the peers server it carries `_meta["gorynych/peerToken"]`, and the service names the sender (`peer_kimi`) and passes `fromSessionId`. The service puts a first line naming the asking session in front of the text it forwards, and to the agent adds `_meta` with `gorynych/sender`, `gorynych/fromSessionId` and `gorynych/outside` as the journal keeps them on a request in a turn, for the user message the agent reports for it. An agent that answers method not found, or `-32600` because it is not running, is asked in a turn instead ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)) |
-| `_gorynych/peers` | method, `{token, includeArchived?}` → `{sessions}` | the sessions the session behind `token` can ask: the others that have history (not drafts, not deleted, and titled or with a turn in the journal), open ones first, then the newest; with agent, title, folder, `status` (`open` when its agent has it loaded now, `saved` when not, the words of ACP's draft session-status RFD), `parent_session_id`. Archived ones only with `includeArchived: true`, and then every entry has `archived`. With a known token, `caller` names that session as `session_id <id> (<agent>, "<title>")`, and `callerParent` the session that started it with `spawn_session`, when there is one. Without `includeArchived`, `hiddenArchived` counts the archived sessions left out (never the caller) |
+| `_gorynych/peers` | method, `{token, includeArchived?, offeredOnly?}` → `{sessions}` or `{offeredAgents}` | With `offeredOnly: true`, returns the current offered agent names without enumerating sessions. Otherwise, the sessions the session behind `token` can ask: the others that have history (not drafts, not deleted, and titled or with a turn in the journal), open ones first, then the newest; with agent, title, folder, `status` (`open` when its agent has it loaded now, `saved` when not, the words of ACP's draft session-status RFD), `parent_session_id`. Archived ones only with `includeArchived: true`, and then every entry has `archived`. With a known token, `caller` names that session as `session_id <id> (<agent>, "<title>")`, and `callerParent` the session that started it with `spawn_session`, when there is one. Without `includeArchived`, `hiddenArchived` counts the archived sessions left out (never the caller) |
 | `_gorynych/archive` | method, `{sessionId, archived}` → `{}` | sets the session's archive flag (see [Archive](#archive)); from the peers server, with its token, the result also has `text`, what the agent is told |
 | `_gorynych/reply` | method, `{messageId, text}` → `{delivered}` | the asked session answers a request it got as a turn; accepted only from that session's token |
 | `_gorynych/spawn` | method, `{agent, prompt, cwd?, title?, mode?, config_options?, report?, initiation?}` → `{sessionId, assignmentId, config?, note?}` | starts a child of the calling session after asking the person where required (see [Child sessions](#child-sessions)); `config` holds the model-related values the child's agent confirmed; accepted only with a session's peer token |
@@ -725,7 +740,7 @@ Errors from the peer tools say how to recover. The peers server returns them to 
 | `ask_agent` while answering a request as a turn (`-32600`) | `This session is answering opinion request mk7q2-3, so it cannot ask another session during this turn. Send your answer with the reply tool, passing message_id "mk7q2-3"; if another opinion would help, say so in the answer.` |
 | `ask_agent` to a session that could not be loaded or started, or whose turn failed right after the service started it (the error's own code) | `session_id <id> (<agent>, "<title>") could not be started to answer: <reason>. Ask another session from list_agents, or ask the user to open that session and check it.` A session that is merely not loaded or not running is started instead ([above](#opinions-between-agents)) |
 | `reply` with a `message_id` nothing waits for (the tool's own error) | `No open request with message_id "<x>" for this session; it may have been answered already or withdrawn. reply only answers a request you received, by the message_id in its header. To ask a session something, use ask_agent with its session_id.` |
-| `spawn_session` with an unknown agent (`-32602`) | `No agent "<x>". Pass one of: claude, kimi.` |
+| `spawn_session` with an unknown or unoffered agent without an offered family member (`-32602`) | `No agent "<x>". Pass one of: claude, kimi.` (the list contains the offered agents) |
 | `spawn_session` with a folder that does not exist (`-32602`) | `No such folder: <path>. Pass an existing folder, or leave cwd out to work in this session's folder, <folder>.` |
 | `spawn_session` with an unavailable or malformed `config_options` (`-32602`) | `No native config option "<id>" is advertised for <agent>. Available model-related options: …`, `Native config option "<id>" has no value "<v>" … Available values: …`, `Permission modes use the mode parameter, never config_options.`, or `spawn_session config_options must be a JSON object …`; the prepared child is closed and never prompted |
 | `archive_session` with an unknown or deleted `session_id` (`-32002`) | `No session "<x>". Pass an exact session_id from list_agents.` and the first five sessions it can archive, the caller's own first and marked `(this session)`, under `Sessions you can archive:`, or `There is no session to archive now.` |

@@ -26,7 +26,7 @@ switch (line.Command)
 {
     // The gorynych MCP server agents start over stdio: peer tools, reply, and Claude's channel (TUI) or reply route (headless).
     case "peers":
-        return await PeersServer.RunAsync(line.Value("--pipe"), line.Value("--token"), line.Value("--channel-url"), line.Value("--reply-url"), line.Flag("--peer-turn-replies"));
+        return await PeersServer.RunAsync(line.Value("--pipe"), line.Value("--token"), line.Value("--channel-url"), line.Value("--reply-url"), line.Flag("--peer-turn-replies"), line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries));
     case "peer":
         return line.Action is null
             ? await PeerCommand.BridgeAsync(line)
@@ -157,6 +157,7 @@ await using var conductor = new Conductor(new ConductorOptions
     DataDirectory = dataDirectory,
     ServiceId = state.ServiceId,
     DefaultAgent = line.Value("--default-agent"),
+    OfferedAgents = line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries),
     CompletionObservationConfiguration = line.Value("--completion-observe-project") is { } observeProject &&
         line.Value("--completion-observe-group") is { } observeGroup && line.Value("--completion-observe-instance") is { } observeInstance
         ? (observeProject, observeGroup, observeInstance) : null,

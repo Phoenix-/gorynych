@@ -21,6 +21,7 @@ public sealed class ConductorOptions
     internal Action<string>? MachineResultLogForTests { get; init; }
     internal Func<Task>? BeforeStoppingAgentsForTests { get; init; }
     public string? DefaultAgent { get; init; }
+    public IReadOnlyCollection<string>? OfferedAgents { get; init; }
     internal (string Project, string Group, string Instance)? CompletionConfiguration { get; init; }
     internal bool CompletionAuto { get; init; }
     internal bool TestPeerTurnRouting { get; init; }
@@ -292,7 +293,12 @@ public sealed partial class Conductor : IAsyncDisposable
         reminderPolicy = ReplyReminderPolicy.Load(Path.Combine(options.DataDirectory, "reply-reminders.json"), out reminderPolicyStatus);
         startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
         foreach (var a in adapters) agents[a.Name] = new AgentHost(a, this);
-        DefaultAgent = options.DefaultAgent ?? agents.Keys.FirstOrDefault() ?? throw new ArgumentException("no adapters");
+        OfferedAgents = options.OfferedAgents is null ? agents.Keys.ToArray() : agents.Keys.Where(options.OfferedAgents.Contains).ToArray();
+        if (OfferedAgents.Count == 0 || (options.OfferedAgents is not null && options.OfferedAgents.Any(a => !agents.ContainsKey(a))))
+            throw new ArgumentException("offered agents must name available adapters");
+        if (options.DefaultAgent is not null && !OfferedAgents.Contains(options.DefaultAgent))
+            throw new ArgumentException("default agent must be offered");
+        DefaultAgent = options.DefaultAgent ?? OfferedAgents.First();
         store.Changed = OnRecordChanged;
         store.Removed = r => { if (r.Listed) AnnounceList(r.SessionId, r.Agent, "removed"); };
         store.Active = AnnounceActivity;
@@ -317,6 +323,10 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     public string DefaultAgent { get; }
+    internal IReadOnlyList<string> OfferedAgents { get; }
+
+    internal string? OfferedAgent(string? name) => name is null ? null : OfferedAgents.Contains(name) ? name :
+        agents.ContainsKey(name) ? OfferedAgents.Where(a => SameFamily(a, name)).SingleOrDefault() : null;
 
     /// <summary>Starts the adapter hosts; null when the adapters run in this process.</summary>
     internal IHostLauncher? Hosts => options.Hosts;
@@ -2266,15 +2276,19 @@ public sealed partial class Conductor : IAsyncDisposable
         if (v2 && request.Cwd is not null && !Path.IsPathFullyQualified(request.Cwd))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "session/list cwd must be absolute.");
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
+        var asked = new HashSet<string>(StringComparer.Ordinal);
         foreach (var host in agents.Values)
         {
             if (agentScope is not null && host.Name != agentScope) continue;
+            // Listing all sessions must not start an unoffered adapter. A running host can still
+            // supply its native list; an explicit scope is the user's choice and may start it.
             // A stopped adapter is not started for a list: its overlay rows are shown, no agent runs.
             if (IsStopping(host.Name)) continue;
             try
             {
                 using var operation = RegisterAgentOperation(host.Name);
-                var rpc = await host.GetAsync(ct);
+                var rpc = agentScope is null && !OfferedAgents.Contains(host.Name) ? host.Running : await host.GetAsync(ct);
+                if (rpc is null) continue;
                 if (!host.CanList) continue;
                 string? cursor = null;
                 for (var page = 0; page < 20; page++)
@@ -2298,7 +2312,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         if (record is not null && (includeArchived || !record.Archived)) found[s.SessionId] = Describe(record, s);
                     }
                     cursor = r.NextCursor;
-                    if (cursor is null) break;
+                    if (cursor is null) { asked.Add(host.Name); break; }
                 }
             }
             catch (Exception e) when (e is IOException or JsonRpcException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -2314,7 +2328,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // switches its owner. Only an agent this list asked can say it no longer has a session.
             if (agentScope is not null && !SameFamily(agentScope, r.Agent)) continue;
             if (!v2 && request.Cwd is not null && !string.Equals(Path.GetFullPath(r.Cwd), Path.GetFullPath(request.Cwd), StringComparison.OrdinalIgnoreCase)) continue;
-            if ((agentScope is null || r.Agent == agentScope) && agents.TryGetValue(r.Agent, out var host) && host.IsRunning && host.CanList) continue; // the agent no longer has it
+            if ((agentScope is null || r.Agent == agentScope) && asked.Contains(r.Agent)) continue; // the completed native list no longer has it
             found[r.SessionId] = Describe(r, null);
         }
         var ordered = found.Values
@@ -5038,9 +5052,10 @@ public sealed partial class Conductor : IAsyncDisposable
         var prompt = (string?)request.Params?["prompt"];
         if (string.IsNullOrWhiteSpace(prompt)) throw new JsonRpcException(JsonRpcException.InvalidParams, "prompt is required");
         var agentName = (string?)request.Params?["agent"];
-        if (agentName is null || !agents.TryGetValue(agentName, out var host))
+        var resolved = OfferedAgent(agentName);
+        if (resolved is null || !agents.TryGetValue(resolved, out var host))
             throw new JsonRpcException(JsonRpcException.InvalidParams,
-                (agentName is null ? "agent is required." : $"No agent \"{agentName}\".") + $" Pass one of: {string.Join(", ", agents.Keys)}.");
+                (agentName is null ? "agent is required." : $"No agent \"{agentName}\".") + $" Pass one of: {string.Join(", ", OfferedAgents)}.");
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var title = ((string?)request.Params?["title"])?.Trim() is { Length: > 0 } named ? Shorten(named) : null;
         string? mode = null;
@@ -5140,7 +5155,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         await EndCardAsync(ToolCallStatus.Completed, $"Started {host.DisplayName} session {childId}.");
         ServiceLog.Info($"{parent.Agent} {parent.SessionId}: spawned {host.Name} session {childId} in {cwd}" + (asks ? "" : ", as the user asked"));
-        var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId };
+        var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId, ["agent"] = host.Name };
         // What the child actually runs with, as its agent confirmed it: the parent need not guess.
         if (childConfig.Count > 0) result["config"] = childConfig;
         if (askedAnyway is not null) result["note"] = AskedAnywayNote(askedAnyway).TrimStart();
@@ -7012,6 +7027,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal Task<JsonObject> PeersAsync(JsonRpcRequest request, CancellationToken ct)
     {
+        if ((bool?)request.Params?["offeredOnly"] == true)
+            return Task.FromResult(new JsonObject { ["offeredAgents"] = new JsonArray(OfferedAgents.Select(a => (JsonNode?)JsonValue.Create(a)).ToArray()) });
         var token = (string?)request.Params?["token"];
         var self = token is not null && peerTokens.TryGetValue(token, out var sid) ? sid : null;
         var includeArchived = request.Params?["includeArchived"] is JsonValue all && all.TryGetValue<bool>(out var include) && include;
@@ -7191,7 +7208,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             Name = PeersServer.ServerName,
             Command = command[0],
-            Args = [.. command.Skip(1).Where(arg => arg != "--peer-turn-replies" || peerProof), "--token", token],
+            Args = [.. command.Skip(1).Where(arg => arg != "--peer-turn-replies" || peerProof), .. (options.OfferedAgents is null ? Array.Empty<string>() : new[] { "--agents", string.Join(",", OfferedAgents) }), "--token", token],
             Env = [],
         });
         return list;
