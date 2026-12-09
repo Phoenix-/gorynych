@@ -576,6 +576,7 @@ public sealed partial class ClaudeHeadlessTests
             var page = service.ReportStorage.Read(report.ReportId, parent);
             Assert.AreEqual("interrupted", page.NativeOutcome);
             Assert.AreEqual(close ? "service" : "client", page.CancelReason);
+            StringAssert.Contains(service.ReportEnvelope(report.ReportId, parent), "The agent started this turn itself, not in reply to a parent message.");
             StringAssert.Contains(service.ReportEnvelope(report.ReportId, parent), "native outcome: interrupted; cancelReason: " + (close ? "service" : "client"));
             service.Store.Update(parent, "claude", r => r.Archived = false);
             service.QueueReportDeliveries(parent);
