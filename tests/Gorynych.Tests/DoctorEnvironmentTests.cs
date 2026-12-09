@@ -6,6 +6,14 @@ namespace Gorynych.Tests;
 public sealed class DoctorEnvironmentTests
 {
     [TestMethod]
+    public void SessionsDescribeServiceSessionAndOtherUsersSessions()
+    {
+        var check = DoctorWindowsSessions.Describe(0, [new(2, "Active"), new(3, "Disconnected")], null);
+        StringAssert.Contains(DoctorCommand.FormatLine(check), "current session 0 (services/ssh); 2 other sessions of this user: 2 active, 3 disconnected");
+        Assert.AreEqual("warn", check.Status);
+    }
+
+    [TestMethod]
     public void SettingsAcceptJsoncAndIdentifyAgents()
     {
         var text = """
@@ -32,7 +40,9 @@ public sealed class DoctorEnvironmentTests
         var files = new Dictionary<string, string> { [fork] = "", [settings] = "{ // comment\n \"agent_servers\":{\"Gorynych: Codex\":{\"args\":[\"--agent\",\"codex\"]},},}" };
         var checks = DoctorClients.Check(local, app, files.ContainsKey, p => files[p], _ => "1.2.3");
         Assert.AreEqual("ok", checks.Single(c => c.Name == "zed-gorynych").Status);
-        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed").Status);
+        Assert.AreEqual("skip zed: not installed (optional)", DoctorCommand.FormatLine(checks.Single(c => c.Name == "zed")));
+        var neither = DoctorClients.Check(local, app, _ => false, _ => "", _ => null);
+        Assert.AreEqual("missing zed: not found", DoctorCommand.FormatLine(neither.Single(c => c.Name == "zed")));
         StringAssert.Contains(checks.Single(c => c.Name == "zed-settings").Version!, "Gorynych: Codex -> codex");
         Assert.AreEqual("codex", (string?)checks.Single(c => c.Name == "zed-settings").Details?[0]?["agent"]);
         var stock = Path.Combine(local, "Programs", "Zed", OperatingSystem.IsWindows() ? "zed.exe" : "zed");
@@ -130,7 +140,7 @@ public sealed class DoctorEnvironmentTests
         files.Remove(sibling);
         checks = DoctorClients.Check(local, app, files.Contains, _ => "{}", _ => "1.0.0-dev", runningPaths: [running]);
         Assert.AreEqual(running, checks.Single(c => c.Name == "zed-gorynych").Path);
-        Assert.AreEqual("missing", checks.Single(c => c.Name == "zed").Status);
+        Assert.AreEqual("skip", checks.Single(c => c.Name == "zed").Status);
     }
 
     [TestMethod]

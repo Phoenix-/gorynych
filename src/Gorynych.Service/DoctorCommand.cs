@@ -20,7 +20,13 @@ internal static class DoctorCommand
         foreach (var name in Names)
         {
             var path = find(name);
-            if (path is null) { result.Add(new(name, "missing", null, null, $"Install {name} and add it to PATH.")); continue; }
+            if (path is null)
+            {
+                result.Add(name is "kimi" or "dsh" or "omp"
+                    ? new(name, "skip", null, "not installed (optional)", null)
+                    : new(name, "missing", null, null, $"Install {name} and add it to PATH."));
+                continue;
+            }
             string? version;
             try { version = await probe(name, path, ct); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)

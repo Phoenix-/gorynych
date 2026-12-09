@@ -6,6 +6,16 @@ namespace Gorynych.Tests;
 public sealed class DoctorCommandTests
 {
     [TestMethod]
+    public async Task MissingOptionalHarnessesAreSkipped()
+    {
+        var checks = await DoctorCommand.CheckAsync(_ => null, (_, _, _) => Task.FromResult<string?>(null));
+        foreach (var name in new[] { "kimi", "dsh", "omp" })
+            Assert.AreEqual($"skip {name}: not installed (optional)", DoctorCommand.FormatLine(checks.Single(c => c.Name == name)));
+        foreach (var name in new[] { "claude", "codex", "node", "npm", "claude-agent-acp", "codex-acp" })
+            Assert.AreEqual("missing", checks.Single(c => c.Name == name).Status);
+    }
+
+    [TestMethod]
     public async Task ReportsMissingUnknownOutdatedAndCheckedVersions()
     {
         string? Find(string name) => name == "npm" ? null : "fake/" + name;

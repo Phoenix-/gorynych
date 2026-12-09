@@ -59,7 +59,13 @@ internal static class DoctorClients
         var checks = new List<DoctorCommand.Check>();
         void Client(string name, string? exe)
         {
-            if (exe is null) { checks.Add(new(name, "missing", null, null, $"{name} was not found.")); return; }
+            if (exe is null)
+            {
+                checks.Add(name == "zed" && fork is not null
+                    ? new(name, "skip", null, "not installed (optional)", null)
+                    : new(name, "missing", null, null, null));
+                return;
+            }
             var v = VersionOf(exe); if (string.IsNullOrWhiteSpace(v)) v = null;
             checks.Add(new(name, v is null ? "warn" : "ok", exe, v, v is null ? "Version or commit is unavailable." : null));
         }
