@@ -10,6 +10,7 @@ internal interface ISetupActions
     string ServiceExecutable { get; }
     string ZedDestination { get; }
     Task<string?> InstallNpmAsync(SetupPlan.NpmAction action, CancellationToken ct);
+    bool HasNpmNode();
     Task<DoctorEnvironment.TaskInfo> ReadTaskAsync(CancellationToken ct);
     string[] ParseTaskArguments(string? arguments);
     (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current);
@@ -37,12 +38,12 @@ internal sealed class SystemSetupActions : ISetupActions
         if (ReadSettings(path) != original) throw new IOException("Zed settings changed during confirmation; run setup again.");
         var directory = Path.GetDirectoryName(path) ?? throw new IOException("Settings directory is unavailable.");
         Directory.CreateDirectory(directory);
+        if (!OperatingSystem.IsWindows()) return WriteUnixSettings(path, original, updated);
         string? backup = null;
         if (original is not null)
         {
             backup = path + ".gorynych-" + Guid.NewGuid().ToString("N") + ".bak";
             File.Copy(path, backup, overwrite: false);
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(backup, File.GetUnixFileMode(path));
         }
         var temp = Path.Combine(directory, ".gorynych-settings-" + Guid.NewGuid().ToString("N") + ".tmp");
         var created = false;
@@ -52,7 +53,6 @@ internal sealed class SystemSetupActions : ISetupActions
             {
                 File.Copy(path, temp, overwrite: false);
                 created = true;
-                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(path));
             }
             using (var stream = new FileStream(temp, original is null ? FileMode.CreateNew : FileMode.Truncate, FileAccess.Write, FileShare.None))
             {
@@ -61,11 +61,34 @@ internal sealed class SystemSetupActions : ISetupActions
                 writer.Write(updated);
             }
             if (ReadSettings(path) != original) throw new IOException("Zed settings changed while preparing the edit; run setup again.");
-            if (OperatingSystem.IsWindows() && original is not null) File.Replace(temp, path, null);
+            if (original is not null) File.Replace(temp, path, null);
             else File.Move(temp, path, overwrite: original is not null);
             return backup;
         }
         finally { if (created && File.Exists(temp)) File.Delete(temp); }
+    }
+
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    static string? WriteUnixSettings(string path, string? original, string updated)
+    {
+        var privateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        string? backup = null;
+        if (original is not null)
+        {
+            backup = path + ".gorynych-" + Guid.NewGuid().ToString("N") + ".bak";
+            using var backupStream = new FileStream(backup, new FileStreamOptions
+            { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = privateMode });
+            File.SetUnixFileMode(backup, privateMode);
+            var oldBytes = System.Text.Encoding.UTF8.GetBytes(original);
+            backupStream.Write(oldBytes); backupStream.Flush(flushToDisk: true);
+        }
+        if (ReadSettings(path) != original) throw new IOException("Zed settings changed while preparing the edit; run setup again.");
+        using var stream = new FileStream(path, new FileStreamOptions
+        { Mode = original is null ? FileMode.CreateNew : FileMode.Open, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = original is null ? privateMode : null });
+        stream.SetLength(0);
+        stream.Write(System.Text.Encoding.UTF8.GetBytes(updated));
+        stream.Flush(flushToDisk: true);
+        return backup;
     }
     public string? StartTask() => LogonTask.Run(GorynychProtocol.DefaultPipeName);
     public async Task<bool> WaitForServiceAsync(CancellationToken ct)
@@ -82,10 +105,10 @@ internal sealed class SystemSetupActions : ISetupActions
 
     public async Task<string?> InstallNpmAsync(SetupPlan.NpmAction action, CancellationToken ct)
     {
-        var node = ExecutableLocator.Find("node");
-        if (node is null) return "Node.js is no longer on PATH.";
         var executable = ExecutableLocator.Find(Windows ? "npm.cmd" : "npm");
         if (executable is null) return $"{(Windows ? "npm.cmd" : "npm")} is no longer on PATH.";
+        var node = FindNpmNode(Windows, executable, () => ExecutableLocator.Find("node"), File.Exists);
+        if (node is null) return "Node.js was not found beside npm.cmd or on PATH.";
         var info = NpmStartInfo(Windows, node, executable, action.Arguments, File.Exists);
         if (info is null) return $"npm-cli.js was not found beside npm.cmd. Run manually: npm.cmd {string.Join(' ', action.Arguments)}";
         try
@@ -97,6 +120,22 @@ internal sealed class SystemSetupActions : ISetupActions
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
         { return "Cannot start npm: " + e.Message; }
+    }
+
+    public bool HasNpmNode()
+    {
+        var npm = ExecutableLocator.Find(Windows ? "npm.cmd" : "npm");
+        return npm is not null && FindNpmNode(Windows, npm, () => ExecutableLocator.Find("node"), File.Exists) is not null;
+    }
+
+    internal static string? FindNpmNode(bool windows, string npm, Func<string?> findOnPath, Func<string, bool> exists)
+    {
+        if (windows)
+        {
+            var adjacent = Path.Combine(Path.GetDirectoryName(npm)!, "node.exe");
+            if (exists(adjacent)) return adjacent;
+        }
+        return findOnPath();
     }
 
     internal static ProcessStartInfo? NpmStartInfo(bool windows, string node, string npm, IReadOnlyList<string> arguments, Func<string, bool> exists)
@@ -112,7 +151,7 @@ internal sealed class SystemSetupActions : ISetupActions
     public Task<DoctorEnvironment.TaskInfo> ReadTaskAsync(CancellationToken ct) => DoctorEnvironment.ReadTaskAsync(GorynychProtocol.DefaultPipeName);
     public string[] ParseTaskArguments(string? arguments) => SetupTask.ParseWindowsArguments(arguments);
     public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current) => current.Found
-        ? LogonTask.Update(GorynychProtocol.DefaultPipeName, current.Executable!, current.Arguments, arguments)
+        ? LogonTask.Update(GorynychProtocol.DefaultPipeName, current.Executable!, current.Arguments, arguments, executable, current.RegistrationTrigger)
         : LogonTask.Install(GorynychProtocol.DefaultPipeName, executable, arguments);
 
     public async Task<string?> FindZedAsync(CancellationToken ct)

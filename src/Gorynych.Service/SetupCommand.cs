@@ -43,13 +43,15 @@ internal static class SetupCommand
             output.WriteLine($"warning: {agent.Harness} was not detected for {agent.Name}.");
 
         var changed = false;
+        var startedByRegistration = false;
         if (actions is not null)
         {
             foreach (var action in plan.Npm)
             {
                 if (!action.Needed) { output.WriteLine($"{action.Agent}: checked adapter version is already installed."); continue; }
                 var command = action.Executable + " " + string.Join(' ', action.Arguments);
-                if (!action.CanOffer) { output.WriteLine($"{action.Agent}: {action.Reason} Command: {command}"); continue; }
+                var siblingNode = !options.NoNpm && action.Reason == "Node.js is missing; install Node.js first." && actions.HasNpmNode();
+                if (!action.CanOffer && !siblingNode) { output.WriteLine($"{action.Agent}: {action.Reason} Command: {command}"); continue; }
                 output.WriteLine($"Install adapter: {command}");
                 if (!defaults && !await ConfirmAsync(input, output, "Run this command", true, ct)) { output.WriteLine("Adapter installation skipped."); continue; }
                 var error = await actions.InstallNpmAsync(action, ct);
@@ -59,30 +61,41 @@ internal static class SetupCommand
 
             if (options.NoTask) output.WriteLine("Logon task skipped (--no-task).");
             else if (!actions.Windows) output.WriteLine("Logon task skipped: Windows only.");
-            else if (plan.Selected.Count == 0) output.WriteLine("Logon task skipped: no agents selected.");
             else
             {
                 try
                 {
                     var current = await actions.ReadTaskAsync(ct);
-                    var args = current.Found ? actions.ParseTaskArguments(current.Arguments) : [];
-                    var task = SetupTask.Build(current, actions.ServiceExecutable, args, plan.Selected, selectionExplicit);
-                    if (!selectionExplicit && args.Contains("--agents"))
-                        output.WriteLine("Existing --agents allowlist is unchanged; choose agents explicitly to add them.");
-                    if (!task.Needed) output.WriteLine("Logon task already has the required options.");
+                    if (!current.Found && plan.Selected.Count == 0)
+                    {
+                        output.WriteLine("Logon task skipped: no agents selected.");
+                    }
                     else
                     {
-                        output.WriteLine("Register logon task: " + string.Join(' ', new[] { task.Executable }.Concat(task.Arguments).Select(Gorynych.Outside.DetachedProcess.Quote)));
-                        if (defaults || await ConfirmAsync(input, output, "Register or update this task", true, ct))
+                        var args = current.Found ? actions.ParseTaskArguments(current.Arguments) : [];
+                        var task = SetupTask.Build(current, actions.ServiceExecutable, args, plan.Selected, selectionExplicit);
+                        if (!selectionExplicit && args.Contains("--agents"))
+                            output.WriteLine("Existing --agents allowlist is unchanged; choose agents explicitly to add them.");
+                        if (!task.Needed) output.WriteLine("Logon task already has the required options.");
+                        else
                         {
-                            var latest = await actions.ReadTaskAsync(ct);
-                            if (latest.Found != current.Found || latest.Executable != current.Executable || latest.Arguments != current.Arguments || latest.ExecutableExists != current.ExecutableExists)
-                            { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
-                            var (code, said) = actions.InstallTask(task.Executable, task.Arguments, current);
-                            if (code != 0) { output.WriteLine("Logon task registration failed: " + said); return 1; }
-                            changed = true; output.WriteLine("Logon task registered.");
+                            if (current.Found && current.ExecutableExists == false)
+                                output.WriteLine($"The task executable {current.Executable} is missing; update its command to {task.Executable}.");
+                            output.WriteLine("Register logon task: " + string.Join(' ', new[] { task.Executable }.Concat(task.Arguments).Select(Gorynych.Outside.DetachedProcess.Quote)));
+                            if (current.RegistrationTrigger) output.WriteLine("This task has a RegistrationTrigger: saving will start it.");
+                            var question = current.RegistrationTrigger ? "Register or update this task (saving will start it)" : "Register or update this task";
+                            if (defaults || await ConfirmAsync(input, output, question, true, ct))
+                            {
+                                var latest = await actions.ReadTaskAsync(ct);
+                                if (latest.Found != current.Found || latest.Executable != current.Executable || latest.Arguments != current.Arguments || latest.ExecutableExists != current.ExecutableExists || latest.RegistrationTrigger != current.RegistrationTrigger)
+                                { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
+                                var (code, said) = actions.InstallTask(task.Executable, task.Arguments, current);
+                                if (code != 0) { output.WriteLine("Logon task registration failed: " + said); return 1; }
+                                changed = true; startedByRegistration = current.Found && current.RegistrationTrigger;
+                                output.WriteLine(startedByRegistration ? "Logon task registered; its registration trigger starts it." : "Logon task registered.");
+                            }
+                            else output.WriteLine("Logon task skipped.");
                         }
-                        else output.WriteLine("Logon task skipped.");
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception or UsageException or System.Xml.XmlException)
@@ -143,6 +156,12 @@ internal static class SetupCommand
             }
 
             if (options.NoTask || !actions.Windows) output.WriteLine("Start through logon task skipped.");
+            else if (startedByRegistration)
+            {
+                output.WriteLine("Service start was already requested by the registration trigger.");
+                if (!await actions.WaitForServiceAsync(ct))
+                { output.WriteLine("Service did not become reachable after task registration; run doctor for details."); return 1; }
+            }
             else if (checks.Any(c => c.Name == "pipe" && (bool?)c.Details?["reachable"] == true)) output.WriteLine("Service is already reachable; no task start needed.");
             else
             {

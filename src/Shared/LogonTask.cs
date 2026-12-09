@@ -81,7 +81,9 @@ internal static partial class LogonTask
         return RegisterXml(pipe, Xml(sid, exe, args));
     }
 
-    internal static XDocument UpdateArguments(XDocument document, string expectedExecutable, string? expectedArguments, IReadOnlyList<string> args)
+    internal static bool HasRegistrationTrigger(XDocument document) => document.Root?.Element(Ns + "Triggers")?.Element(Ns + "RegistrationTrigger") is not null;
+
+    internal static XDocument UpdateArguments(XDocument document, string expectedExecutable, string? expectedArguments, IReadOnlyList<string> args, string? replacementExecutable = null)
     {
         var actions = document.Root?.Element(Ns + "Actions")?.Elements(Ns + "Exec").Where(e =>
             Path.GetFileName(Environment.ExpandEnvironmentVariables((string?)e.Element(Ns + "Command") ?? "").Trim('"'))
@@ -91,6 +93,7 @@ internal static partial class LogonTask
         if (!string.Equals((string?)action.Element(Ns + "Command"), expectedExecutable, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals((string?)action.Element(Ns + "Arguments") ?? "", expectedArguments ?? "", StringComparison.Ordinal))
             throw new InvalidOperationException("The task action changed during setup; run setup again.");
+        if (replacementExecutable is not null) action.Element(Ns + "Command")!.Value = replacementExecutable;
         var arguments = string.Join(' ', args.Select(DetachedProcess.Quote));
         var node = action.Element(Ns + "Arguments");
         if (node is not null) node.Value = arguments;
@@ -98,7 +101,7 @@ internal static partial class LogonTask
         return document;
     }
 
-    public static (int Code, string Output) Update(string pipe, string executable, string? oldArguments, IReadOnlyList<string> arguments)
+    public static (int Code, string Output) Update(string pipe, string executable, string? oldArguments, IReadOnlyList<string> arguments, string replacementExecutable, bool registrationTrigger)
     {
         if (!OperatingSystem.IsWindows()) return (1, NotWindows);
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
@@ -110,7 +113,10 @@ internal static partial class LogonTask
         if (!process.WaitForExit(30_000)) { try { process.Kill(true); } catch (InvalidOperationException) { } return (1, "Task export timed out."); }
         if (process.ExitCode != 0) return (1, error.GetAwaiter().GetResult());
         var document = XDocument.Parse(output.GetAwaiter().GetResult(), LoadOptions.PreserveWhitespace);
-        return RegisterXml(pipe, UpdateArguments(document, executable, oldArguments, arguments));
+        if (HasRegistrationTrigger(document) != registrationTrigger)
+            return (1, "The task's registration trigger changed during setup; run setup again.");
+        return RegisterXml(pipe, UpdateArguments(document, executable, oldArguments, arguments,
+            string.Equals(executable, replacementExecutable, StringComparison.OrdinalIgnoreCase) ? null : replacementExecutable));
     }
 
     static (int Code, string Output) RegisterXml(string pipe, XDocument xml)

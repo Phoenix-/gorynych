@@ -11,7 +11,7 @@ namespace Gorynych.Service;
 internal static class DoctorEnvironment
 {
     internal const int OldCopiesWarningThreshold = 20;
-    internal sealed record TaskInfo(bool Found, string? Executable, string? Arguments, string? LastRun, int? LastResult, bool? ExecutableExists = null);
+    internal sealed record TaskInfo(bool Found, string? Executable, string? Arguments, string? LastRun, int? LastResult, bool? ExecutableExists = null, bool RegistrationTrigger = false);
     internal sealed record Snapshot(string Install, string Data, string Pipe, string? RunningBuild, string? DiskBuild,
         bool PipeReachable, string? AclError, int? OldCount, bool Windows, TaskInfo? Task,
         int CurrentSession, IReadOnlyList<DoctorWindowsSessions.Session> Sessions, string? TaskError, string? SessionError, bool StatusTimedOut = false, bool StatusUnsupported = false);
@@ -113,7 +113,7 @@ internal static class DoctorEnvironment
 
     internal static async Task<TaskInfo> ReadTaskAsync(string pipe)
     {
-        const string script = "$ErrorActionPreference='Stop'; try { $t=Get-ScheduledTask -TaskName $env:GORYNYCH_DOCTOR_TASK -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { '{\"found\":false}'; exit }; throw }; $i=$t | Get-ScheduledTaskInfo; $matches=@($t.Actions | Where-Object { $_.Execute -and [System.IO.Path]::GetFileName([Environment]::ExpandEnvironmentVariables($_.Execute).Trim('\"')) -ieq 'Gorynych.Service.exe' }); if ($matches.Count -ne 1) { throw 'Expected exactly one Gorynych.Service.exe action' }; $a=$matches[0]; @{found=$true; executable=$a.Execute; arguments=$a.Arguments; lastRun=$i.LastRunTime.ToString('o'); lastResult=[long]$i.LastTaskResult} | ConvertTo-Json -Compress";
+        const string script = "$ErrorActionPreference='Stop'; try { $t=Get-ScheduledTask -TaskName $env:GORYNYCH_DOCTOR_TASK -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { '{\"found\":false}'; exit }; throw }; $i=$t | Get-ScheduledTaskInfo; $matches=@($t.Actions | Where-Object { $_.Execute -and [System.IO.Path]::GetFileName([Environment]::ExpandEnvironmentVariables($_.Execute).Trim('\"')) -ieq 'Gorynych.Service.exe' }); if ($matches.Count -ne 1) { throw 'Expected exactly one Gorynych.Service.exe action' }; $a=$matches[0]; [xml]$xml=Export-ScheduledTask -TaskName $env:GORYNYCH_DOCTOR_TASK; $registrationTrigger=$null -ne $xml.SelectSingleNode(\"//*[local-name()='RegistrationTrigger']\"); @{found=$true; executable=$a.Execute; arguments=$a.Arguments; lastRun=$i.LastRunTime.ToString('o'); lastResult=[long]$i.LastTaskResult; registrationTrigger=$registrationTrigger} | ConvertTo-Json -Compress";
         var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         var info = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", script }) info.ArgumentList.Add(arg);
@@ -128,7 +128,7 @@ internal static class DoctorEnvironment
             var value = JsonNode.Parse(text) ?? throw new InvalidOperationException("Task query returned no result");
             var found = (bool?)value["found"] == true;
             var taskExecutable = (string?)value["executable"];
-            return new(found, taskExecutable, (string?)value["arguments"], (string?)value["lastRun"], unchecked((int?)(long?)value["lastResult"]), found ? TaskExecutableExists(taskExecutable) : null);
+            return new(found, taskExecutable, (string?)value["arguments"], (string?)value["lastRun"], unchecked((int?)(long?)value["lastResult"]), found ? TaskExecutableExists(taskExecutable) : null, (bool?)value["registrationTrigger"] == true);
         }
         catch (OperationCanceledException) { throw new InvalidOperationException("Task query timed out"); }
         finally { if (!process.HasExited) try { process.Kill(true); } catch (InvalidOperationException) { } }

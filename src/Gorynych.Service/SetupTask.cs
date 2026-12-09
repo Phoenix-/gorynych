@@ -29,7 +29,6 @@ internal static class SetupTask
         IReadOnlyList<string> selected, bool selectionExplicit = true)
     {
         if (current.Found && current.ExecutableExists is null) throw new InvalidOperationException("Cannot verify the existing task executable.");
-        if (current.Found && current.ExecutableExists == false) throw new InvalidOperationException("The existing task executable is missing; repair its command before running setup.");
         if (!Path.GetFileName(currentExecutable).Equals("Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Setup must run from Gorynych.Service.exe to register a logon task.");
         // Never overwrite an existing task whose options we cannot understand.

@@ -24,11 +24,13 @@ public sealed class SetupTaskTests
     }
 
     [TestMethod]
-    public void RefusesUnknownOptionsAndMissingExecutable()
+    public void RepairsMissingExecutableAndRefusesUnknownOptions()
     {
         var missing = new DoctorEnvironment.TaskInfo(true, "missing.exe", "", "today", 0, false);
         var exe = OperatingSystem.IsWindows() ? @"C:\Gorynych\Gorynych.Service.exe" : "/Gorynych/Gorynych.Service.exe";
-        Assert.ThrowsExactly<InvalidOperationException>(() => SetupTask.Build(missing, exe, [], ["codex-acp"]));
+        var repaired = SetupTask.Build(missing, exe, ["--agents", "claude"], ["kimi"]);
+        Assert.AreEqual(exe, repaired.Executable); Assert.IsTrue(repaired.Needed);
+        CollectionAssert.AreEqual(new[] { "--agents", "claude,kimi" }, repaired.Arguments.ToArray());
         Assert.ThrowsExactly<UsageException>(() => SetupTask.Build(missing with { ExecutableExists = true }, exe, ["--unknown"], ["codex-acp"]));
     }
 
@@ -47,6 +49,14 @@ public sealed class SetupTaskTests
         var old = (string?)action.Element(ns + "Arguments");
         LogonTask.UpdateArguments(document, exe, old, ["--agents", "claude,codex-acp"]);
         Assert.IsTrue(System.Xml.Linq.XNode.DeepEquals(expected, document));
+        var replacement = Path.Combine("C:", "new", "Gorynych.Service.exe");
+        var args = (string?)action.Element(ns + "Arguments");
+        LogonTask.UpdateArguments(document, exe, args, ["--agents", "claude,codex-acp"], replacement);
+        Assert.AreEqual(replacement, (string?)action.Element(ns + "Command"));
+        Assert.AreEqual("custom working folder", (string?)action.Element(ns + "WorkingDirectory"));
+        Assert.IsFalse(LogonTask.HasRegistrationTrigger(document));
+        root.Element(ns + "Triggers")!.Add(new System.Xml.Linq.XElement(ns + "RegistrationTrigger"));
+        Assert.IsTrue(LogonTask.HasRegistrationTrigger(document));
     }
 
     [TestMethod]

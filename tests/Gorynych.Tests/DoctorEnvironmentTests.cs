@@ -146,6 +146,19 @@ public sealed class DoctorEnvironmentTests
     }
 
     [TestMethod]
+    public void DetectsLegacyForkFolder()
+    {
+        var exe = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
+        var local = Path.Combine("root", "local");
+        var fork = Path.Combine(local, "Programs", "zed-gorynych", exe);
+        var checks = DoctorClients.Check(local, "app", p => p == fork, _ => "{}", _ => null);
+        Assert.AreEqual(fork, checks.Single(c => c.Name == "zed-gorynych").Path);
+        var running = Path.Combine("root", "download", "zed-gorynych", exe);
+        checks = DoctorClients.Check("other", "app", p => p == running, _ => "{}", _ => null, runningPaths: [running]);
+        Assert.AreEqual(running, checks.Single(c => c.Name == "zed-gorynych").Path);
+    }
+
+    [TestMethod]
     public async Task ProcessScanDeadlineAndMacApplications()
     {
         var visited = 0;

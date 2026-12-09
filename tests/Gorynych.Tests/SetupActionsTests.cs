@@ -15,6 +15,10 @@ public sealed class SetupActionsTests
         Assert.AreEqual(node, info.FileName); Assert.IsFalse(info.UseShellExecute);
         Assert.AreEqual(Path.Combine(Path.GetDirectoryName(npm)!, "node_modules", "npm", "bin", "npm-cli.js"), info.ArgumentList[0]);
         Assert.IsNull(SystemSetupActions.NpmStartInfo(true, node, npm, [], _ => false));
+        var pathLookups = 0;
+        Assert.AreEqual(node, SystemSetupActions.FindNpmNode(true, npm, () => { pathLookups++; return "other-node"; }, p => p == node));
+        Assert.AreEqual(0, pathLookups);
+        Assert.AreEqual("other-node", SystemSetupActions.FindNpmNode(true, npm, () => "other-node", _ => false));
     }
     static DoctorCommand.Check Found(string name, string? version = null) => new(name, "ok", "/fake/" + name, version, null);
     static DoctorCommand.Check[] Checks(bool installed = false) =>
@@ -33,13 +37,16 @@ public sealed class SetupActionsTests
         public string? WriteSettings(string? original, string updated) { Calls.Add("entries"); Settings = updated; return original is null ? null : "/fake/backup"; }
         public string? StartTask() { Calls.Add("start"); return null; }
         public bool ServiceReady = true;
-        public System.Threading.Tasks.Task<bool> WaitForServiceAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(ServiceReady);
+        public int WaitCalls;
+        public System.Threading.Tasks.Task<bool> WaitForServiceAsync(CancellationToken ct) { WaitCalls++; return System.Threading.Tasks.Task.FromResult(ServiceReady); }
         public List<string> Calls = [];
         public string? Zed;
         public string? NpmError;
+        public bool HasNpmNode() => true;
         public DoctorEnvironment.TaskInfo Task = new(false, null, null, null, null);
         public string[] Parsed = [];
         public bool Race;
+        public string? InstalledExecutable;
         int reads;
         public System.Threading.Tasks.Task<string?> InstallNpmAsync(SetupPlan.NpmAction action, CancellationToken ct)
         { Calls.Add("npm:" + action.Agent); return System.Threading.Tasks.Task.FromResult(NpmError); }
@@ -47,10 +54,61 @@ public sealed class SetupActionsTests
         { reads++; return System.Threading.Tasks.Task.FromResult(Race && reads > 1 ? Task with { Arguments = "changed" } : Task); }
         public string[] ParseTaskArguments(string? arguments) => Parsed;
         public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current)
-        { Calls.Add("task:" + string.Join(' ', arguments)); Task = new(true, executable, string.Join(' ', arguments), null, 0, true); return (0, ""); }
+        { Calls.Add("task:" + string.Join(' ', arguments)); InstalledExecutable = executable; Task = new(true, executable, string.Join(' ', arguments), null, 0, true); return (0, ""); }
         public System.Threading.Tasks.Task<string?> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(Zed);
         public System.Threading.Tasks.Task<string?> InstallZedAsync(CancellationToken ct)
         { Calls.Add("zed"); return System.Threading.Tasks.Task.FromResult<string?>(null); }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RegistrationTriggerIsExplainedAndNotStartedTwice(bool yes)
+    {
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "", null, 0, true, true) };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(yes, true, false, true, true, ["codex-acp"]), new StringReader("n\ny\nn\n"), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
+        Assert.AreEqual(0, code); Assert.AreEqual(1, fake.WaitCalls);
+        Assert.IsTrue(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
+        Assert.IsFalse(fake.Calls.Contains("start"));
+        StringAssert.Contains(output.ToString(), "saving will start it");
+        if (!yes) StringAssert.Contains(output.ToString(), "Register or update this task (saving will start it)? [Y/n]");
+        Assert.IsFalse(output.ToString().Contains("Start service through the logon task?", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task MissingTaskExecutableIsRepairedWithConsent()
+    {
+        var old = Path.Combine(Path.GetTempPath(), "old", "Gorynych.Service.exe");
+        var fake = new Fake { Task = new(true, old, "--agents claude", null, 0, false), Parsed = ["--agents", "claude"] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["kimi"]), new StringReader(""), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
+        Assert.AreEqual(0, code); Assert.AreEqual(fake.ServiceExecutable, fake.InstalledExecutable);
+        StringAssert.Contains(output.ToString(), fake.ServiceExecutable);
+        Assert.IsTrue(fake.Calls.Contains("task:--agents claude,kimi"));
+    }
+
+    [TestMethod]
+    public async Task MissingTaskExecutableIsNotRepairedWhenDeclined()
+    {
+        var old = Path.Combine(Path.GetTempPath(), "old", "Gorynych.Service.exe");
+        var fake = new Fake { Task = new(true, old, "--agents claude", null, 0, false), Parsed = ["--agents", "claude"] };
+        var output = new StringWriter();
+        await SetupCommand.RunCoreAsync(new(false, true, false, true, true, ["kimi"]), new StringReader("n\nn\nn\nn\n"), output, true,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
+        Assert.IsNull(fake.InstalledExecutable); Assert.IsFalse(fake.Calls.Contains("start"));
+        StringAssert.Contains(output.ToString(), fake.ServiceExecutable);
+    }
+
+    [TestMethod]
+    public async Task AdjacentNodeAllowsNpmWithoutNodeOnPath()
+    {
+        var fake = new Fake(); var checks = Checks().Where(c => c.Name != "node").ToArray();
+        await SetupCommand.RunCoreAsync(new(true, false, true, true, true, ["codex-acp"]), new StringReader(""), new StringWriter(), false,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(checks), actions: fake);
+        CollectionAssert.AreEqual(new[] { "npm:codex-acp" }, fake.Calls);
     }
 
     [TestMethod]

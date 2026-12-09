@@ -39,6 +39,7 @@ internal static class DoctorClients
         var candidates = new List<string>();
         void AddFolder(string root) { foreach (var name in executableNames) candidates.Add(Path.Combine(root, name)); }
         AddFolder(Path.Combine(local, "Programs", "Zed Gorynych"));
+        AddFolder(Path.Combine(local, "Programs", "zed-gorynych"));
         AddFolder(Path.Combine(local, "Programs", "Zed"));
         if (macOS)
         {
@@ -48,7 +49,7 @@ internal static class DoctorClients
         foreach (var found in runningPaths ?? [])
         {
             candidates.Add(found);
-            if (Path.GetDirectoryName(found) is { } dir) AddFolder(Path.Combine(dir, "Zed Gorynych"));
+            if (Path.GetDirectoryName(found) is { } dir) { AddFolder(Path.Combine(dir, "Zed Gorynych")); AddFolder(Path.Combine(dir, "zed-gorynych")); }
         }
         var cache = new Dictionary<string, string?>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         string? VersionOf(string exe) { if (!cache.TryGetValue(exe, out var value)) cache[exe] = value = version(exe); return value; }
@@ -56,7 +57,7 @@ internal static class DoctorClients
         {
             var folder = Path.GetDirectoryName(exe) ?? "";
             if (folder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
-                .Any(part => part.Equals("Zed Gorynych", StringComparison.OrdinalIgnoreCase))) return true;
+                .Any(part => part.Equals("Zed Gorynych", StringComparison.OrdinalIgnoreCase) || part.Equals("zed-gorynych", StringComparison.OrdinalIgnoreCase))) return true;
             return false;
         }
         var foundPaths = candidates.Where(exists).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray();

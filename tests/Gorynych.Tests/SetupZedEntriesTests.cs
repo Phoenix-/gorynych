@@ -6,6 +6,8 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class SetupZedEntriesTests
 {
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    static extern int Link(string oldPath, string newPath);
     [TestMethod]
     public void AddsEntriesWithoutChangingCommentsOrExistingEntry()
     {
@@ -32,16 +34,19 @@ public sealed class SetupZedEntriesTests
     }
 
     [TestMethod]
-    public void SettingsBackupPreservesPrivateUnixMode()
+    public void SettingsBackupIsPrivateAndExistingInodeIsPreserved()
     {
         if (OperatingSystem.IsWindows()) return;
         var path = Path.Combine(TestDirs.New(), "settings.json");
         File.WriteAllText(path, "{}");
-        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
         File.SetUnixFileMode(path, mode);
+        var hardLink = path + ".link";
+        Assert.AreEqual(0, Link(path, hardLink));
         var backup = SystemSetupActions.WriteSettings(path, "{}", "{\"x\":1}");
         Assert.AreEqual(mode, File.GetUnixFileMode(path));
-        Assert.AreEqual(mode, File.GetUnixFileMode(backup!));
+        Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(backup!));
+        Assert.AreEqual("{\"x\":1}", File.ReadAllText(hardLink));
     }
 
     [TestMethod]
