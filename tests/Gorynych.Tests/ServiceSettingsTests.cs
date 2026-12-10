@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Service;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Tests;
 
@@ -285,6 +286,42 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public async Task ServiceProcessGuardRejectsDefaultOrMissingIsolation()
+    {
+        var data = TestDirs.New();
+        var pipe = "isolation-" + Guid.NewGuid().ToString("N");
+        string[][] invalid =
+        [
+            ["serve", "--data", data],
+            ["serve", "--pipe", GorynychProtocol.DefaultPipeName, "--data", data],
+            ["serve", "--pipe", OperatingSystem.IsWindows() ? GorynychProtocol.DefaultPipeName.ToUpperInvariant() : GorynychProtocol.DefaultPipeName, "--data", data],
+            ["serve", "--pipe", pipe],
+            ["serve", "--pipe", pipe, "--data", DataFolder.DefaultPath()],
+            ["start", "--all", "--data", data],
+            ["status", "--pipe", pipe],
+            ["shutdown"],
+        ];
+        foreach (var args in invalid)
+        {
+            using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), args)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+            })!;
+            try
+            {
+                var error = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.AreEqual(2, process.ExitCode);
+                StringAssert.Contains(await error, "Gorynych test isolation requires");
+            }
+            finally
+            {
+                if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+            }
+        }
+    }
+
+    [TestMethod]
     [DataRow("{\"typo\":true}", "typo")]
     [DataRow("{\"agents\":\"claude\"}", "agents")]
     [DataRow("{\"hosts\":\"maybe\"}", "hosts")]
@@ -295,12 +332,17 @@ public sealed class ServiceSettingsTests
     public async Task InvalidFileFailsStartup(string json, string key)
     {
         var dir = FileIn(json);
-        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", dir]) { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true })!;
-        var stderr = await process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.AreEqual(2, process.ExitCode, stderr);
-        StringAssert.Contains(stderr, Path.Combine(dir, "settings.json"));
-        StringAssert.Contains(stderr, key);
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", "settings-invalid-" + Guid.NewGuid().ToString("N")]) { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true })!;
+        try
+        {
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            var stderr = await stderrTask.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.AreEqual(2, process.ExitCode, stderr);
+            StringAssert.Contains(stderr, Path.Combine(dir, "settings.json"));
+            StringAssert.Contains(stderr, key);
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
         var log = File.ReadAllText(Directory.GetFiles(Path.Combine(dir, "logs"), "service-*.log").Single());
         StringAssert.Contains(log, Path.Combine(dir, "settings.json"));
         StringAssert.Contains(log, key);
