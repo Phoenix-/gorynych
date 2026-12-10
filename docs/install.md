@@ -84,6 +84,8 @@ non-zero only when Gorynych itself cannot run.
 - **Windows session:** the current Windows session, other sessions of the same user, and
   whether the logon task's last result points at a session problem. The case seen on R-PC-167,
   `0xC0000142` from a dead disconnected session, gets a direct hint.
+  Task Scheduler results show the hexadecimal code and a plain-language label when recognized.
+  A running task is healthy. Disabled tasks and trigger problems get warnings.
 
 ## `setup`
 

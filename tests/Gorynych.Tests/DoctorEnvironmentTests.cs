@@ -113,6 +113,31 @@ public sealed class DoctorEnvironmentTests
     }
 
     [TestMethod]
+    [DataRow(0x00041300, "ok", "ready")]
+    [DataRow(0x00041301, "ok", "running")]
+    [DataRow(0x00041302, "warn", "disabled")]
+    [DataRow(0x00041303, "ok", "has not yet run")]
+    [DataRow(0x00041304, "warn", "no further runs scheduled")]
+    [DataRow(0x00041305, "warn", "not scheduled")]
+    [DataRow(0x00041306, "warn", "last run was terminated")]
+    [DataRow(0x00041307, "warn", "no valid triggers")]
+    [DataRow(0x00041308, "ok", "event trigger has no fixed run time")]
+    [DataRow(0x0004131B, "warn", "some triggers failed")]
+    [DataRow(0x0004131C, "warn", "batch logon privilege missing")]
+    [DataRow(0x00041325, "ok", "queued")]
+    public void TaskSchedulerSuccessCodesDescribeTaskHealth(int code, string status, string label)
+    {
+        var task = new DoctorEnvironment.TaskInfo(true, "service", null, "2026-01-01", code, true);
+        var snapshot = new DoctorEnvironment.Snapshot("install", "data", "pipe", "build", "build", true, null, 0,
+            true, task, 1, [new(1, "Active")], null, null);
+        var check = DoctorEnvironment.Describe(snapshot).Single(c => c.Name == "logon-task");
+        Assert.AreEqual(status, check.Status);
+        Assert.AreEqual(status == "warn", check.Hint is not null);
+        StringAssert.Contains(DoctorCommand.FormatLine(check), $"last result: 0x{code:X8} ({label})");
+        Assert.AreEqual($"0x{code:X8}", (string?)check.Details?["lastResult"]);
+    }
+
+    [TestMethod]
     public void ForkFoundInKnownFolderOrRunningProcessAndStockStaysDistinct()
     {
         var local = Path.Combine("root", "local"); var app = Path.Combine("root", "app");
