@@ -2684,7 +2684,8 @@ object, null removes a key, objects merge recursively, and scalars and arrays re
 it is persisted before the answer and is not sent to the adapter. Attributes are service
 metadata, survive archive and restart, and can be edited without loading a native session.
 
-The service advertises `agentCapabilities._meta["gorynych/serviceGroups"] = true`. Clients
+The service advertises `agentCapabilities._meta["gorynych/serviceGroups"] = true` on ACP v1
+and `capabilities._meta["gorynych/serviceGroups"] = true` on ACP v2. Clients
 opt in with `clientCapabilities._meta["gorynych/serviceGroups"] = true` on ACP v1, or
 `capabilities._meta["gorynych/serviceGroups"] = true` on ACP v2. The opt-in is per connection. The following
 contract applies to opted-in clients; the catalog belongs to the service identity and is
@@ -2990,7 +2991,12 @@ accepting clients, the service atomically binds each unbound legacy wait to the 
 recorded for that pair at metadata migration, or records it as unresolved if no such alias
 existed. An unresolved wait never attaches to a subsequently created group. A v2 metadata
 file written by an older build without migration-provenance markers cannot safely establish
-this origin, so its still-unbound waits are recorded unresolved. New waits record the instance; for a service-wide group
+this origin, so its still-unbound waits are recorded unresolved. An atomic
+`mailbox.json.reminder-migration-v1` sidecar records the mailbox sequence cutoff before
+binding; unbound waits admitted after that cutoff, including by a downgraded service, are
+unresolved on re-upgrade. If the boundary is missing when v2 metadata already exists,
+unbound waits fail closed. Keep the sidecar with the mailbox when moving or restoring
+service data. New waits record the instance; for a service-wide group
 without an alias, set `instanceId` in `reply-reminders.json` alongside the existing
 `projectKey` and `groupId`. The instance selects the group and must still exist. Reminder
 claims and reciprocal wait status compare the resolved instance; deletion and recreation cannot

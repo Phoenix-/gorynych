@@ -7,6 +7,20 @@ namespace Gorynych.Tests;
 public sealed class ReplyReminderStoreTests
 {
     [TestMethod]
+    public void MissingBoundaryOnExistingV2LeavesUnboundWaitUnresolved()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json");
+        File.WriteAllText(path, """{"projects":{"p":{"g":"Group"}},"sessions":{}}""");
+        _ = new UiMetadataStore(path); // Simulate exit after v2 publication, before the boundary.
+        var metadata = new UiMetadataStore(path); Assert.IsFalse(metadata.MigratedLegacyOnOpen);
+        var clock = new ManualTime(); var now = clock.GetUtcNow(); var mailbox = new MailboxStore(Path.Combine(dir, "mailbox.json"), clock: clock);
+        mailbox.Accept("q", "a", "b", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(1)));
+        mailbox.BindLegacyReminderWaits(metadata.MigrationInstance, metadata.MigratedLegacyOnOpen);
+        var result = mailbox.ListReplyWaits("a", 0, 10)["items"]![0]!["reminders"]!;
+        Assert.AreEqual("unresolved", (string?)result["groupResolution"]); Assert.IsNull(result["groupInstance"]);
+    }
+
+    [TestMethod]
     public void BindingLegacyWaitsIsAtomicAndRestartSafe()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json");
@@ -15,7 +29,7 @@ public sealed class ReplyReminderStoreTests
         var clock = new ManualTime(); var now = clock.GetUtcNow(); var mailbox = new MailboxStore(mailboxPath, clock: clock);
         mailbox.Accept("q", "a", "b", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(1)));
         mailbox.WriteFile = (_, _) => throw new IOException("injected");
-        Assert.ThrowsExactly<IOException>(() => mailbox.BindLegacyReminderWaits(metadata.MigrationInstance));
+        Assert.ThrowsExactly<IOException>(() => mailbox.BindLegacyReminderWaits(metadata.MigrationInstance, metadata.MigratedLegacyOnOpen));
         mailbox = new MailboxStore(mailboxPath, clock: clock);
         Assert.IsNull(mailbox.ListReplyWaits("a", 0, 10)["items"]![0]!["reminders"]!["groupResolution"]);
         mailbox.BindLegacyReminderWaits(new UiMetadataStore(path).MigrationInstance);
@@ -35,7 +49,7 @@ public sealed class ReplyReminderStoreTests
         mailbox.Accept("old", "a", "b", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(1)));
         mailbox.Accept("new", "b", "a", "question", expectReply: true, schedule: new("modern", "different", now, now.AddMinutes(1), TimeSpan.FromSeconds(1), instance));
         mailbox.MarkDelivered("old", "b"); mailbox.MarkDelivered("new", "a");
-        mailbox.BindLegacyReminderWaits(metadata.MigrationInstance);
+        mailbox.BindLegacyReminderWaits(metadata.MigrationInstance, metadata.MigratedLegacyOnOpen);
         string? Identity(JsonNode? status) => (string?)status?["groupInstance"];
         mailbox.ReminderIdentity = Identity;
         var view = mailbox.ListReplyWaits("a", 0, 10)["items"]!.AsArray();

@@ -36,7 +36,7 @@ public sealed partial class Conductor
     void InitializeMailbox()
     {
         mailbox = new MailboxStore(Path.Combine(options.DataDirectory, "mailbox.json"), clock: options.Time);
-        if (uiMetadata.MigrationError is null) mailbox.BindLegacyReminderWaits(uiMetadata.MigrationInstance);
+        if (uiMetadata.MigrationError is null) mailbox.BindLegacyReminderWaits(uiMetadata.MigrationInstance, uiMetadata.MigratedLegacyOnOpen);
         mailbox.ReminderIdentity = ReminderWaitInstance;
         foreach (var group in mailbox.PendingSteerReadChecks().GroupBy(e => (Recipient: (string)e["recipient"]!, Batch: (string)e["steerBatch"]!)))
         {

@@ -11,6 +11,7 @@ internal sealed class UiMetadataStore
     JsonObject state;
     string? migrationError;
     internal string? MigrationError => migrationError;
+    internal bool MigratedLegacyOnOpen { get; private set; }
     internal Action<string, string> WriteFile { get; set; } = static (path, text) => AtomicFile.WriteAllText(path, text);
     const int MaxDocument = 16 * 1024 * 1024;
     const int MaxAttributes = 64 * 1024;
@@ -39,7 +40,7 @@ internal sealed class UiMetadataStore
                     if (value is JsonObject attrs && attrs.ToJsonString().Length > MaxAttributes)
                         throw new MigrationLimitException("migrated session attributes exceed 64 KiB");
                 if (next.ToJsonString().Length > MaxDocument) throw new MigrationLimitException("migrated document exceeds 16 MiB");
-                if (File.Exists(source)) Commit(next); else state = next;
+                if (File.Exists(source)) { Commit(next); MigratedLegacyOnOpen = true; } else state = next;
             }
             catch (MigrationLimitException e)
             {

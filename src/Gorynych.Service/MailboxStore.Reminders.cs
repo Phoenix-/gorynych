@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
@@ -14,17 +15,44 @@ internal sealed partial class MailboxStore
 
     // Called before any clients or timers can create new aliases. A missing migration
     // alias is recorded explicitly so it can never bind to a later-created group.
-    internal void BindLegacyReminderWaits(Func<string, string, string?> migrationInstance)
+    internal void BindLegacyReminderWaits(Func<string, string, string?> migrationInstance, bool migratedLegacyOnOpen = false)
     {
         lock (gate)
         {
+            // Older services reconstruct mailbox.json and discard unknown root fields.
+            // Keep the cutoff in a separate atomic file they do not rewrite. Publish it
+            // before binding waits so a crash cannot move the boundary forward.
+            var boundaryPath = path + ".reminder-migration-v1";
+            long cutoff;
+            if (File.Exists(boundaryPath))
+            {
+                var boundary = JsonNode.Parse(File.ReadAllText(boundaryPath)) as JsonObject;
+                if ((int?)boundary?["version"] != 1 || (long?)boundary?["cutoff"] is not { } value || value < 0)
+                    throw new InvalidDataException("Invalid reminder migration boundary");
+                cutoff = value;
+                if (cutoff > next)
+                {
+                    // A rolled-back mailbox must not later grow into an old cutoff.
+                    cutoff = 0;
+                    AtomicFile.WriteAllText(boundaryPath, new JsonObject { ["version"] = 1, ["cutoff"] = cutoff }.ToJsonString());
+                }
+            }
+            else
+            {
+                // If v2 already existed, a downgrade may already have admitted waits.
+                // With no trustworthy boundary, those unbound waits must fail closed.
+                cutoff = migratedLegacyOnOpen ? next : 0;
+                AtomicFile.WriteAllText(boundaryPath, new JsonObject { ["version"] = 1, ["cutoff"] = cutoff }.ToJsonString());
+            }
             JsonObject? copy = null;
             foreach (var (id, value) in replyWaits)
             {
                 if (value?["reminders"] is not JsonObject status || status["groupResolution"] is not null ||
                     status["groupInstance"] is not null) continue;
                 var project = (string?)status["projectKey"]; var group = (string?)status["groupId"];
-                var instance = project is null || group is null ? null : migrationInstance(project, group);
+                var sequence = (long?)value?["sequence"];
+                var instance = project is null || group is null || sequence is null || sequence <= 0 || sequence > cutoff
+                    ? null : migrationInstance(project, group);
                 copy ??= replyWaits.DeepClone().AsObject();
                 copy[id]!["reminders"]!["groupResolution"] = instance is null ? "unresolved" : "bound";
                 copy[id]!["reminders"]!["groupInstance"] = instance;
