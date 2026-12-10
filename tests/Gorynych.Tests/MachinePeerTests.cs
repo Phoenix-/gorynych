@@ -101,7 +101,7 @@ public sealed class MachinePeerTests
         var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
         var dir = TestDirs.New();
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var local = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "local", MachineName = "home" }, [adapter]);
         try
         {
@@ -151,7 +151,7 @@ public sealed class MachinePeerTests
         var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(conductor, pipe, stop.Token);
         using var process = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")))
-        { ArgumentList = { "peer", "--pipe", pipe }, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true })!;
+        { ArgumentList = { "peer", "--pipe", pipe, "--data", TestDirs.New() }, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true })!;
         try
         {
             await using var rpc = new JsonRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, "plain-acp-test"); rpc.Start();
@@ -216,7 +216,7 @@ public sealed class MachinePeerTests
         using var stop = new CancellationTokenSource();
         var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
         var dir = TestDirs.New();
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("wrong", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("wrong", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         try
         {
             await using var local = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "local", MachineName = "home" }, [adapter]);
@@ -242,7 +242,7 @@ public sealed class MachinePeerTests
         using var stop = new CancellationTokenSource();
         var listener = PipeListener.RunAsync(remote, pipe, stop.Token);
         var dir = TestDirs.New();
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var local = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "local", MachineName = "home", ListPageSize = 1 }, [adapter]);
         try
         {
@@ -318,7 +318,7 @@ public sealed class MachinePeerTests
         using var stop = new CancellationTokenSource();
         var listener = PipeListener.RunAsync(conductor, pipe, stop.Token);
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        using var process = Process.Start(new ProcessStartInfo(executable) { ArgumentList = { "peer", "--pipe", pipe },
+        using var process = Process.Start(new ProcessStartInfo(executable) { ArgumentList = { "peer", "--pipe", pipe, "--data", TestDirs.New() },
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true })!;
         try
         {

@@ -50,11 +50,45 @@ static class DataFolder
 
     static StringComparison Case => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
-    /// <summary>The data folder when no <c>--data</c> names one.</summary>
-    internal static bool IsDefaultPath(string path) => string.Equals(
-        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(DefaultPath())),
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    /// <summary>Compare paths after removing Windows device prefixes and resolving existing links.</summary>
+    internal static bool IsDefaultPath(string path)
+    {
+        try { return Same(CanonicalPath(path), CanonicalPath(DefaultPath())); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            // An unresolvable path must not bypass the test isolation guard.
+            return true;
+        }
+    }
 
+    internal static string NormalPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows())
+        {
+            if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) full = @"\\" + full[8..];
+            else if (full.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) full = full[4..];
+            full = Path.GetFullPath(full);
+        }
+        return Trim(full);
+    }
+
+    internal static string CanonicalPath(string path)
+    {
+        var full = NormalPath(path);
+        var root = Path.GetPathRoot(full) ?? throw new ArgumentException("Path has no root", nameof(path));
+        var resolved = root;
+        var relative = Path.GetRelativePath(root, full);
+        foreach (var part in relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+        {
+            if (part is "" or ".") continue;
+            resolved = Path.Combine(resolved, part);
+            if (LinkTarget(resolved) is { } target) resolved = NormalPath(target);
+        }
+        return NormalPath(resolved);
+    }
+
+    /// <summary>The data folder when no <c>--data</c> names one.</summary>
     public static string DefaultPath() =>
         Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Gorynych"));
 

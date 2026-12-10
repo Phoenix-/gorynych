@@ -37,7 +37,7 @@ public sealed partial class ClaudeHeadlessTests
             }
             throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
         });
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", serviceExe, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", serviceExe, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         await using var home = new Conductor(new ConductorOptions { DataDirectory = homeDir, ServiceId = "home", MachineName = "home" }, [homeAdapter]);
         home.Store.Update("home-id", "fake", r => { r.Title = "Home"; r.Cwd = dir; });
         await using var client = await TestClient.ConnectAsync(work);

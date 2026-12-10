@@ -352,6 +352,70 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void EveryCommandRejectsOptionsMatchedOnAnAncestor()
+    {
+        string[][] commands =
+        [
+            ["serve"], ["acp", "--agent", "kimi"], ["peer"], ["peer", "add", "machine", "--", "ssh"],
+            ["peer", "remove", "machine"], ["peer", "list"], ["shutdown"], ["status"], ["doctor"], ["setup"],
+            ["stop", "--all"], ["start", "--all"], ["update", "package.zip"], ["restart"],
+            ["host", "--adapter", "kimi"], ["peers"], ["ahp", "address"], ["task", "install"], ["task", "uninstall"],
+        ];
+        foreach (var command in commands)
+        {
+            Assert.IsNotNull(CommandLine.Parse(command), "valid command: " + string.Join(" ", command));
+            string[] input = ["--pipe", "isolated-pipe", .. command];
+            Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(input), string.Join(" ", input));
+        }
+        foreach (var action in new[] { "add", "remove", "list" })
+        {
+            string[] suffix = action == "add" ? ["machine", "--", "ssh"] : action == "remove" ? ["machine"] : [];
+            string[] input = ["peer", "--data", "scratch", action, .. suffix];
+            Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(input), string.Join(" ", input));
+        }
+    }
+
+    [TestMethod]
+    public void DashPrefixedTokensCannotBePositionalArguments()
+    {
+        foreach (var args in new[]
+        {
+            new[] { "update", "--unknown" }, new[] { "update", "-x" },
+            new[] { "peer", "remove", "--unknown" }, new[] { "peer", "remove", "-x" },
+            new[] { "peer", "add", "-x", "--", "ssh" },
+        }) Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(args), string.Join(" ", args));
+        CollectionAssert.AreEqual(new[] { "machine", "ssh", "-T", "--unknown" },
+            CommandLine.Parse(["peer", "add", "machine", "--", "ssh", "-T", "--unknown"]).Arguments);
+    }
+
+    [TestMethod]
+    public void IsolationGuardRequiresSeparatePeerDataAndBridgePipe()
+    {
+        var dir = TestDirs.New();
+        Assert.IsFalse(TestIsolation.Allows(CommandLine.Parse(["peer", "list"])));
+        Assert.IsTrue(TestIsolation.Allows(CommandLine.Parse(["peer", "list", "--data", dir])));
+        Assert.IsFalse(TestIsolation.Allows(CommandLine.Parse(["peer", "--data", dir])));
+        Assert.IsTrue(TestIsolation.Allows(CommandLine.Parse(["peer", "--data", dir, "--pipe", "test-peer-pipe"])));
+    }
+
+    [TestMethod]
+    public void IsolationGuardCanonicalizesDevicePathsAndLinks()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsTrue(DataFolder.IsDefaultPath(@"\\?\" + DataFolder.DefaultPath() + @"\"));
+            Assert.AreEqual(@"\\server\share\folder", DataFolder.NormalPath(@"\\?\UNC\server\share\folder\"));
+        }
+        else
+        {
+            var dir = TestDirs.New(); var target = Path.Combine(dir, "target"); var link = Path.Combine(dir, "link");
+            Directory.CreateDirectory(Path.Combine(target, "child"));
+            Directory.CreateSymbolicLink(link, target);
+            Assert.AreEqual(DataFolder.CanonicalPath(Path.Combine(target, "child")), DataFolder.CanonicalPath(Path.Combine(link, "child")));
+        }
+    }
+
+    [TestMethod]
     public async Task DirectiveCannotStartAnIsolatedService()
     {
         var dir = FileIn("{}"); var pipe = "directive-test-" + Guid.NewGuid().ToString("N");

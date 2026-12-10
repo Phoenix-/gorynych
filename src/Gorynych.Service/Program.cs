@@ -27,21 +27,12 @@ catch (UsageException e)
     Console.Error.Write(e.Help ?? CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
-if (testIsolation &&
-    line.Command is null or "start" or "stop" or "update" or "restart" or "shutdown" or "status" or "acp" or "host" or "task")
+if (testIsolation && !TestIsolation.Allows(line))
 {
-    var isolated = ServiceSettings.FromCommandLine(line);
-    var needsData = line.Command is null or "start" or "stop" or "update" or "status" or "acp" or "host" ||
-        line.Command == "task" && line.Action == "install";
-    if (!line.Flag("--pipe") || string.IsNullOrEmpty(isolated.Pipe) || string.Equals(isolated.Pipe, GorynychProtocol.DefaultPipeName,
-            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
-        needsData && (!line.Flag("--data") || string.IsNullOrEmpty(isolated.Data) ||
-            DataFolder.IsDefaultPath(isolated.Data)))
-    {
-        Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
-        return 2;
-    }
+    Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
+    return 2;
 }
+
 switch (line.Command)
 {
     // The gorynych MCP server agents start over stdio: peer tools, reply, and Claude's channel (TUI) or reply route (headless).

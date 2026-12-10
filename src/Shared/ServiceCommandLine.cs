@@ -144,6 +144,7 @@ internal sealed class CommandLine
         void Declare(Command command, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
             command.SetAction(_ => 0);
+            command.TreatUnmatchedTokensAsErrors = true;
             var symbols = new Dictionary<string, Option>(StringComparer.Ordinal);
             foreach (var name in values)
             {
@@ -171,7 +172,10 @@ internal sealed class CommandLine
                 if (agent is not null && agents is not null && !agents.Contains(agent)) result.AddError("--default-agent must name an offered agent");
                 if (command.Name == "setup" && agents is not null && (agents.Any(n => n is not ("claude-acp" or "codex-acp" or "kimi" or "dsh" or "omp")) || agents.Distinct(StringComparer.Ordinal).Count() != agents.Length))
                     result.AddError("setup --agents requires distinct supported adapter names");
-                var count = positional ? result.GetValue<string[]>("arguments")?.Length ?? 0 : 0;
+                var positionalValues = positional ? result.GetValue<string[]>("arguments") ?? [] : [];
+                if (positionalValues.Any(value => value.StartsWith("-", StringComparison.Ordinal)))
+                    result.AddError("Positional arguments cannot start with '-'");
+                var count = positionalValues.Length;
                 if (command.Name == "update" && count != 1) result.AddError("update requires one local archive or URL");
                 if (command.Name == "add" && (!hasSeparator || count != 1 || trailingCount < 1)) result.AddError("peer add requires <machine> -- <command>");
                 if (command.Name == "remove" && count != 1) result.AddError("peer remove requires <machine>");
@@ -238,8 +242,11 @@ internal sealed class CommandLine
         var path = new List<string>();
         for (SymbolResult? current = result.CommandResult; current is CommandResult command; current = current.Parent)
             if (command.Command != root) path.Insert(0, command.Command.Name);
-        if (path.Count > 0 && result.Tokens.TakeWhile(t => t.Type != TokenType.Command).Any(t => t.Type == TokenType.Option))
-            throw new UsageException("Options must follow their command", helpText);
+        // Only the finally selected command owns its options. System.CommandLine can
+        // otherwise bind an option on any ancestor and silently drop it downstream.
+        for (var ancestor = result.CommandResult.Parent; ancestor is CommandResult parent; ancestor = parent.Parent)
+            if (parent.Children.OfType<OptionResult>().Any(option => option.IdentifierTokenCount > 0))
+                throw new UsageException("Options must follow their command", helpText);
         var commandName = path.Count == 0 || path[0] == "serve" ? null : path[0];
         var action = path.Count > 1 ? path[1] : null;
         var line = new CommandLine(commandName, action);

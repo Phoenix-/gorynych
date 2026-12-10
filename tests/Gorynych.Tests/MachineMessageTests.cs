@@ -45,7 +45,7 @@ public sealed class MachineMessageTests
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();
         var pipe = "gorynych-peer-notice-" + Guid.NewGuid().ToString("N");
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
         await using var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
         Add(work, "work-id", "Work");
@@ -92,7 +92,7 @@ public sealed class MachineMessageTests
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();
         var pipe = "gorynych-peer-hold-" + Guid.NewGuid().ToString("N");
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
         await using var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
         Add(work, "work-id", "Work");
@@ -138,7 +138,7 @@ public sealed class MachineMessageTests
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();
         var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
         var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
         Add(work, "work-id", "Work"); Add(work, "shared", "Work shared");
@@ -356,7 +356,7 @@ public sealed class MachineMessageTests
         Add(work, "work-id", "Work");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
         var dir = TestDirs.New();
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         await using var home = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "home", MachineName = "home",
             MachineRetryWindow = expires ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(10) }, [Adapter(homePrompts)]);
         Add(home, "home-id", "Home");
@@ -399,7 +399,7 @@ public sealed class MachineMessageTests
         Add(work, "work-id", "Work");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
         var dir = TestDirs.New();
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var home = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "home", MachineName = "home" }, [Adapter(messages)]);
         Add(home, "home-id", "Home");
         try
