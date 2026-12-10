@@ -2492,8 +2492,6 @@ own, and one more host for what no session has open (the list, deleting a sessio
 open); a session's host starts as the session opens and stops as it closes (idle unload, delete).
 Numbers and cursors are per host.
 
-On Linux, named mutexes require a writable XDG_RUNTIME_DIR or a user entry with a writable home directory. The executable ignores an inherited runtime directory that is missing or inaccessible.
-
 **Platforms.** Hosts build everywhere, and are on by default on Windows and Linux. On Linux they
 were tried on 11 November 2026 in WSL (Ubuntu 24.04) with real host processes and a stand-in Kimi
 whose turn is slow, as no agent is installed there: a restart in the middle of the turn left the

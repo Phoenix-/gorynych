@@ -9,14 +9,6 @@ using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
 
-// Normalize the inherited environment before any named mutex is created.
-try { MutexEnvironment.Prepare(); }
-catch (Exception e) when (MutexEnvironment.IsFailure(e))
-{
-    Console.Error.WriteLine("gorynych: " + MutexEnvironment.Describe(e));
-    return 2;
-}
-
 // Consume the test runner guard at this process boundary. Hosts, bridges and agents
 // started by the service inherit its normal environment.
 var testIsolation = Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") == "1";
@@ -150,15 +142,8 @@ if (!options.Console && Gorynych.Outside.DetachedProcess.ReleaseOwnConsole())
     ServiceLog.Info("service: let go of its own console window");
 
 // One service per user and endpoint, across logon sessions (RDP included).
-Mutex serviceMutex;
-try { serviceMutex = new Mutex(initiallyOwned: false, "Gorynych.Service." + pipeName,
-    new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false }); }
-catch (Exception e) when (MutexEnvironment.IsFailure(e))
-{
-    var message = MutexEnvironment.Describe(e);
-    ServiceLog.Error(message); Console.Error.WriteLine("gorynych: " + message); return 2;
-}
-using var instance = serviceMutex;
+using var instance = new Mutex(initiallyOwned: false, "Gorynych.Service." + pipeName,
+    new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
 bool owned;
 try
 {
@@ -353,14 +338,7 @@ static async Task<int> HostCommand(CommandLine line)
     var adapter = adapters.Single(a => a.Name == adapterName);
     if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
     var generation = Generation(options, adapterName, build, adapters);
-    Mutex hostMutex;
-    try { hostMutex = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions); }
-    catch (Exception e) when (MutexEnvironment.IsFailure(e))
-    {
-        var message = MutexEnvironment.Describe(e);
-        ServiceLog.Error(message); Console.Error.WriteLine("gorynych: " + message); return 2;
-    }
-    using var instance = hostMutex;
+    using var instance = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions);
     try
     {
         if (!instance.WaitOne(0))

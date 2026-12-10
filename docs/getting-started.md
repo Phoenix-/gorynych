@@ -29,8 +29,6 @@ For setup arguments, non-interactive use and downloading and reading the script 
 [one-command install](install.md#install-on-windows). You can also follow the
 [manual installation](#manual-installation) below.
 
-On Linux, named mutexes need a writable XDG_RUNTIME_DIR or a user entry with a writable home directory. Gorynych ignores an inherited XDG_RUNTIME_DIR that is missing or inaccessible.
-
 On Linux and macOS the service builds, but no one-command installer or release archive is
 published for them yet.
 
