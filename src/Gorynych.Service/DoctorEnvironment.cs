@@ -43,13 +43,18 @@ internal static class DoctorEnvironment
             else if (!task.Found) result.Add(new("logon-task", "missing", null, null, "The logon task is not registered."));
             else
             {
-                var code = task.LastResult is { } last ? $"0x{unchecked((uint)last):X8}" : "unknown";
-                var alreadyRunning = task.LastResult is { } resultCode && unchecked((uint)resultCode) == 0x800710E0 && s.PipeReachable;
-                var taskOk = task.LastResult is 0 or 267011 || alreadyRunning;
-                result.Add(new("logon-task", task.ExecutableExists == false ? "fail" : task.ExecutableExists is null ? "warn" : taskOk ? "ok" : "warn", task.Executable,
-                    $"last run: {task.LastRun ?? "unknown"}; last result: {code}" + (alreadyRunning ? " (an instance was already running)" : ""),
-                    task.ExecutableExists == false ? "The task executable does not exist; repair the logon task." : task.ExecutableExists is null ? "Could not verify the task executable." : taskOk ? null : task.LastResult is { } lastCode && unchecked((uint)lastCode) == 0xC0000142
-                        ? "The task may start in a dead session. End the disconnected session or reboot." : "Inspect the task's last result.",
+                uint? lastResult = task.LastResult is { } last ? unchecked((uint)last) : null;
+                var code = lastResult is { } value ? $"0x{value:X8}" : "unknown";
+                var (label, resultHint) = DescribeTaskResult(lastResult, s.PipeReachable);
+                var hint = task.ExecutableExists switch
+                {
+                    false => "The task executable does not exist; repair the logon task.",
+                    null => "Could not verify the task executable.",
+                    true => resultHint,
+                };
+                result.Add(new("logon-task", task.ExecutableExists == false ? "fail" : hint is null ? "ok" : "warn", task.Executable,
+                    $"last run: {task.LastRun ?? "unknown"}; last result: {code}" + (label is null ? "" : $" ({label})"),
+                    hint,
                     new JsonObject { ["registered"] = true, ["executable"] = task.Executable, ["executableExists"] = task.ExecutableExists, ["arguments"] = task.Arguments,
                         ["lastRun"] = task.LastRun, ["lastResult"] = code }));
             }
@@ -58,6 +63,28 @@ internal static class DoctorEnvironment
         }
         return result;
     }
+
+    // WinError.h defines SCHED_S_* as success HRESULTs, including some conditions that
+    // prevent the Gorynych logon task from starting on schedule.
+    static (string? Label, string? Hint) DescribeTaskResult(uint? code, bool pipeReachable) => code switch
+    {
+        0 => (null, null),
+        0x00041300 => ("ready", null),
+        0x00041301 => ("running", null),
+        0x00041302 => ("disabled", "Enable the logon task in Task Scheduler."),
+        0x00041303 => ("has not yet run", null),
+        0x00041304 => ("no further runs scheduled", "Check the task's logon trigger in Task Scheduler."),
+        0x00041305 => ("not scheduled", "Check the task's logon trigger in Task Scheduler."),
+        0x00041306 => ("last run was terminated", "Check why the task was stopped in Task Scheduler."),
+        0x00041307 => ("no valid triggers", "Check the task's logon trigger in Task Scheduler."),
+        0x00041308 => ("event trigger has no fixed run time", null),
+        0x0004131B => ("some triggers failed", "Check the Task Scheduler event log."),
+        0x0004131C => ("batch logon privilege missing", "Check the task account's logon rights."),
+        0x00041325 => ("queued", null),
+        0x800710E0 when pipeReachable => ("an instance was already running", null),
+        0xC0000142 => (null, "The task may start in a dead session. End the disconnected session or reboot."),
+        _ => (null, "Inspect the task's last result."),
+    };
 
     internal static async Task<IReadOnlyList<DoctorCommand.Check>> CheckAsync()
     {
