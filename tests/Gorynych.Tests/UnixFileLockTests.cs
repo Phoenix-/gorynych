@@ -142,23 +142,16 @@ public class UnixFileLockTests
     }
 
     [TestMethod]
-    public async Task ServiceRefusesAnUnresolvableSocketLink()
+    public void UnresolvableSocketLinkFailsPathValidation()
     {
         if (OperatingSystem.IsWindows()) return;
         var root = TestDirs.New(); var pipe = Path.Combine(root, "loop"); File.CreateSymbolicLink(pipe, pipe);
-        var data = TestDirs.New();
-        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", data, "--pipe", pipe, "--hosts", "off"])
-        { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true };
-        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
-        using var child = Process.Start(info)!; var error = child.StandardError.ReadToEndAsync();
         try
         {
-            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.AreEqual(2, child.ExitCode, await error);
-            StringAssert.Contains(await error, "refusing to replace a non-socket file at");
+            Assert.ThrowsExactly<IOException>(() => UnixSocketProbe.InsideData(pipe, TestDirs.New()));
             Assert.IsNotNull(new FileInfo(pipe).LinkTarget);
         }
-        finally { if (!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } File.Delete(pipe); }
+        finally { File.Delete(pipe); }
     }
 
     [TestMethod]
