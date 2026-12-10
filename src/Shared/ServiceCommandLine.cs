@@ -232,8 +232,8 @@ internal sealed class CommandLine
         var result = root.Parse(input, new ParserConfiguration { EnablePosixBundling = false, ResponseFileTokenReplacer = null });
         var helpText = result.Errors.Count > 0 || result.Action is HelpAction ? HelpText(result) : null;
         // The parser consumes an explicit root name without retaining it in Tokens.
-        if (input.Length > 0 && (string.Equals(input[0], root.Name, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(Path.GetFileNameWithoutExtension(input[0]), root.Name, StringComparison.OrdinalIgnoreCase)))
+        if (input.Length > 0 && (string.Equals(Path.GetFileName(input[0]), root.Name, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Path.GetFileName(input[0]), root.Name + ".exe", StringComparison.OrdinalIgnoreCase)))
             throw new UsageException("The program name is not a command", helpText);
         // System.CommandLine still tokenizes unknown directives even with an empty registry.
         if (result.Tokens.Any(t => t.Type == TokenType.Directive) ||

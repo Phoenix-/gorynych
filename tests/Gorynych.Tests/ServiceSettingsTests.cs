@@ -473,7 +473,8 @@ public sealed class ServiceSettingsTests
     {
         var dir = FileIn("{}"); var pipe = "root-name-test-" + Guid.NewGuid().ToString("N");
         var executable = BridgeTests.ServiceExe();
-        var token = fullPath ? executable : Path.GetFileNameWithoutExtension(executable);
+        var fileName = Path.GetFileName(executable);
+        var token = fullPath ? executable : OperatingSystem.IsWindows() ? Path.GetFileNameWithoutExtension(fileName) : fileName;
         var info = new ProcessStartInfo(executable, [token, "--data", dir, "--pipe", pipe, "--hosts", "off"])
             { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
         info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
