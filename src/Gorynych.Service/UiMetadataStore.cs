@@ -10,19 +10,30 @@ internal sealed class UiMetadataStore
     readonly Lock gate = new();
     JsonObject state;
     internal Action<string, string> WriteFile { get; set; } = static (path, text) => AtomicFile.WriteAllText(path, text);
-    const int MaxDocument = 4 * 1024 * 1024;
+    const int MaxDocument = 16 * 1024 * 1024;
     const int MaxAttributes = 64 * 1024;
     const int MaxField = 1024;
     const string Group = GorynychProtocol.MetaGroup;
 
-    internal UiMetadataStore(string path)
+    internal UiMetadataStore(string path, Action<string, string>? writeFile = null)
     {
-        this.path = path;
-        state = File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path))?.AsObject() ?? throw new FormatException("Empty UI metadata") : new JsonObject();
+        this.path = path + ".v2";
+        if (writeFile is not null) WriteFile = writeFile;
+        var source = File.Exists(this.path) ? this.path : path;
+        state = File.Exists(source) ? JsonNode.Parse(File.ReadAllText(source))?.AsObject() ?? throw new FormatException("Empty UI metadata") : new JsonObject();
         state["sessions"] ??= new JsonObject();
-        state["projects"] ??= new JsonObject();
         _ = state["sessions"]!.AsObject();
-        _ = state["projects"]!.AsObject();
+        if (source == this.path)
+        {
+            if ((int?)state["version"] != 2) throw new InvalidDataException("Invalid UI metadata version");
+        }
+        else
+        {
+            var next = state.DeepClone().AsObject();
+            Migrate(next);
+            if (File.Exists(source)) Commit(next); else state = next;
+        }
+        _ = Groups(state);
     }
 
     static string Field(JsonNode? value, string name)
@@ -33,7 +44,44 @@ internal sealed class UiMetadataStore
     }
 
     static JsonObject Sessions(JsonObject doc) => doc["sessions"]!.AsObject();
-    static JsonObject Projects(JsonObject doc) => doc["projects"]!.AsObject();
+    static JsonObject Groups(JsonObject doc) => doc["groups"]!.AsObject();
+    static string? LegacyId(JsonObject doc, string project, string id)
+    {
+        var alias = doc["legacyGroups"]?[project]?[id];
+        var mapped = (string?)alias?["groupId"];
+        return mapped is not null && (string?)Groups(doc)[mapped]?["instanceId"] == (string?)alias?["instanceId"] ? mapped : null;
+    }
+    internal string? ResolveLegacyGroup(string project, string id) { lock (gate) return LegacyId(state, project, id); }
+
+    static void Migrate(JsonObject doc)
+    {
+        var old = doc["projects"] as JsonObject ?? new JsonObject();
+        var rows = new List<(string Project, string Id, string Name)>();
+        foreach (var (project, value) in old)
+            foreach (var (id, name) in value!.AsObject())
+                rows.Add((project, id, Field(name, "name")));
+        rows.Sort((a, b) => { var c = StringComparer.Ordinal.Compare(a.Name, b.Name); if (c != 0) return c; c = StringComparer.Ordinal.Compare(a.Project, b.Project); return c != 0 ? c : StringComparer.Ordinal.Compare(a.Id, b.Id); });
+        var reserved = rows.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        var groups = new JsonObject(); var aliases = new JsonObject();
+        foreach (var row in rows)
+        {
+            var id = row.Id;
+            if (groups.ContainsKey(id)) do { id = Guid.NewGuid().ToString("N"); } while (reserved.Contains(id) || groups.ContainsKey(id));
+            var instance = (string?)doc["groupInstances"]?[row.Project]?[row.Id] ?? Guid.NewGuid().ToString("N");
+            if (!Guid.TryParseExact(instance, "N", out _) || instance != instance.ToLowerInvariant()) throw new InvalidDataException("Invalid group instance");
+            groups[id] = new JsonObject { ["name"] = row.Name, ["instanceId"] = instance, ["order"] = groups.Count };
+            aliases[row.Project] ??= new JsonObject(); aliases[row.Project]![row.Id] = new JsonObject { ["groupId"] = id, ["instanceId"] = instance };
+        }
+        doc["groups"] = groups; doc["legacyGroups"] = aliases;
+        foreach (var (_, value) in Sessions(doc))
+            if (value is JsonObject attrs && attrs[Group] is JsonObject group)
+            {
+                var project = Field(group["projectKey"], "projectKey"); var id = Field(group["groupId"], "groupId");
+                var mapped = LegacyId(doc, project, id) ?? throw new InvalidDataException("Unknown legacy group reference");
+                attrs[Group] = new JsonObject { ["groupId"] = mapped };
+            }
+        doc.Remove("projects"); doc.Remove("groupInstances"); doc["version"] = 2;
+    }
     static JsonObject Attributes(JsonObject doc, string id) => Sessions(doc)[id] is JsonObject a ? a.DeepClone().AsObject() : new();
     internal JsonObject Get(string id) { lock (gate) return Attributes(state, id); }
 
@@ -67,10 +115,15 @@ internal sealed class UiMetadataStore
     static void ValidateGroup(JsonObject doc, JsonObject attrs)
     {
         if (!attrs.TryGetPropertyValue(Group, out var value)) return;
-        if (value is not JsonObject group || group.Count != 2) throw new ArgumentException("Invalid group reference");
-        var project = Field(group["projectKey"], "projectKey");
+        if (value is not JsonObject group || group.Count is < 1 or > 2 || (group.Count == 2 && !group.ContainsKey("projectKey"))) throw new ArgumentException("Invalid group reference");
         var id = Field(group["groupId"], "groupId");
-        if (Projects(doc)[project] is not JsonObject groups || !groups.ContainsKey(id)) throw new ArgumentException("Group does not exist");
+        if (group["projectKey"] is not null)
+        {
+            var project = Field(group["projectKey"], "projectKey");
+            if (doc["legacyGroups"]?[project]?[id] is not null) id = LegacyId(doc, project, id) ?? throw new ArgumentException("Legacy group no longer exists");
+        }
+        if (!Groups(doc).ContainsKey(id)) throw new ArgumentException("Group does not exist");
+        attrs[Group] = new JsonObject { ["groupId"] = id };
     }
 
     void Commit(JsonObject next)
@@ -113,46 +166,24 @@ internal sealed class UiMetadataStore
 
     internal JsonArray List(string project)
     {
-        Field(JsonValue.Create(project), "projectKey");
         lock (gate)
         {
             var result = new JsonArray();
-            if (Projects(state)[project] is JsonObject groups)
-                foreach (var (id, name) in groups)
-                {
-                    var item = new JsonObject { ["groupId"] = id, ["name"] = name!.DeepClone() };
-                    if (state["groupInstances"] is JsonObject allInstances && allInstances[project] is JsonObject projectInstances &&
-                        projectInstances[id] is JsonValue instance && instance.TryGetValue<string>(out var token) &&
-                        Guid.TryParseExact(token, "N", out _) && token == token.ToLowerInvariant()) item["instanceId"] = token;
-                    result.Add((JsonNode)item);
-                }
+            foreach (var (id, value) in Groups(state).OrderBy(g => (int)g.Value!["order"]!))
+            { var item = value!.DeepClone().AsObject(); item["groupId"] = id; result.Add((JsonNode)item); }
             return result;
         }
     }
 
     internal bool Set(string project, string id, string name)
     {
-        Field(JsonValue.Create(project), "projectKey"); Field(JsonValue.Create(id), "groupId"); Field(JsonValue.Create(name), "name");
+        Field(JsonValue.Create(id), "groupId"); Field(JsonValue.Create(name), "name");
         lock (gate)
         {
             var next = state.DeepClone().AsObject();
-            var projects = Projects(next);
-            if (projects[project] is not JsonObject) projects[project] = new JsonObject();
-            var groups = projects[project]!.AsObject();
-            var sameName = (string?)groups[id] == name;
-            next["groupInstances"] ??= new JsonObject();
-            if (next["groupInstances"] is JsonObject projectsWithInstances)
-            {
-                projectsWithInstances[project] ??= new JsonObject();
-                if (projectsWithInstances[project] is JsonObject instances)
-                {
-                    if (sameName && instances[id] is not null) return false;
-                    if (instances[id] is null) instances[id] = Guid.NewGuid().ToString("N");
-                }
-                else if (sameName) return false;
-            }
-            else if (sameName) return false;
-            groups[id] = name;
+            var groups = Groups(next);
+            if (groups[id] is JsonObject existing) { if ((string?)existing["name"] == name) return false; existing["name"] = name; }
+            else groups[id] = new JsonObject { ["name"] = name, ["instanceId"] = Guid.NewGuid().ToString("N"), ["order"] = groups.Count };
             Commit(next);
             return true;
         }
@@ -162,55 +193,47 @@ internal sealed class UiMetadataStore
     // Creating the token and deleting the group use the same COW document.
     internal string? EnsureGroupInstance(string project, string id)
     {
-        Field(JsonValue.Create(project), "projectKey"); Field(JsonValue.Create(id), "groupId");
-        lock (gate)
-        {
-            if (Projects(state)[project] is not JsonObject groups || !groups.ContainsKey(id)) return null;
-            var existing = state["groupInstances"]?[project]?[id];
-            if (existing is not null)
-            {
-                if (existing is not JsonValue value || !value.TryGetValue<string>(out var instance) ||
-                    !Guid.TryParseExact(instance, "N", out _) || instance != instance.ToLowerInvariant())
-                    throw new InvalidDataException("Invalid group instance");
-                return instance;
-            }
-            var next = state.DeepClone().AsObject();
-            next["groupInstances"] ??= new JsonObject();
-            var projects = next["groupInstances"]!.AsObject();
-            projects[project] ??= new JsonObject();
-            var token = Guid.NewGuid().ToString("N");
-            projects[project]![id] = token;
-            Commit(next);
-            return token;
-        }
+        Field(JsonValue.Create(id), "groupId");
+        lock (gate) return (string?)Groups(state)[LegacyId(state, project, id) ?? id]?["instanceId"];
     }
 
     internal bool IsCurrentGroupInstance(string project, string id, string instance)
     {
-        lock (gate) return Projects(state)[project] is JsonObject groups && groups.ContainsKey(id) &&
-            state["groupInstances"] is JsonObject all && all[project] is JsonObject instances &&
-            instances[id] is JsonValue v && v.TryGetValue<string>(out var token) && token == instance;
+        lock (gate) return (string?)Groups(state)[LegacyId(state, project, id) ?? id]?["instanceId"] == instance;
     }
 
     internal List<string> Delete(string project, string id, out bool changed)
     {
-        Field(JsonValue.Create(project), "projectKey"); Field(JsonValue.Create(id), "groupId");
+        Field(JsonValue.Create(id), "groupId");
         lock (gate)
         {
             var next = state.DeepClone().AsObject();
-            changed = Projects(next)[project] is JsonObject groups && groups.Remove(id);
+            var groups = Groups(next);
+            changed = groups.Remove(id);
             var affected = new List<string>();
             if (!changed) return affected;
-            if (next["groupInstances"] is JsonObject allInstances && allInstances[project] is JsonObject instances)
-            {
-                instances.Remove(id);
-                if (instances.Count == 0) allInstances.Remove(project);
-            }
+            var ordered = groups.OrderBy(g => (int)g.Value!["order"]!).ToArray();
+            for (int i = 0; i < ordered.Length; i++) ordered[i].Value!["order"] = i;
             foreach (var (sid, value) in Sessions(next))
-                if (value is JsonObject attrs && attrs[Group] is JsonObject group && (string?)group["projectKey"] == project && (string?)group["groupId"] == id)
+                if (value is JsonObject attrs && attrs[Group] is JsonObject group && (string?)group["groupId"] == id)
                 { attrs.Remove(Group); affected.Add(sid); }
             Commit(next);
             return affected;
+        }
+    }
+
+    internal bool Move(string id, string direction)
+    {
+        Field(JsonValue.Create(id), "groupId");
+        if (direction is not ("up" or "down")) throw new ArgumentException("Invalid direction");
+        lock (gate)
+        {
+            var next = state.DeepClone().AsObject(); var groups = Groups(next);
+            if (groups[id] is not JsonObject item) throw new ArgumentException("Group does not exist");
+            var order = (int)item["order"]!; var target = order + (direction == "up" ? -1 : 1);
+            if (target < 0 || target >= groups.Count) return false;
+            var other = groups.Single(g => (int)g.Value!["order"]! == target).Value!;
+            other["order"] = order; item["order"] = target; Commit(next); return true;
         }
     }
 }

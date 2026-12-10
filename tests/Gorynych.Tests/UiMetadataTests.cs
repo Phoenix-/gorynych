@@ -15,25 +15,82 @@ public sealed class UiMetadataTests
         var path = Path.Combine(TestDirs.New(), "ui.json");
         var s = new UiMetadataStore(path);
         s.Set("a", "same", "One");
-        s.Set("b", "same", "Two");
+        s.Set("b", "other", "Two");
         s.SetInitial("draft", JsonNode.Parse("""{"gorynych/group":{"projectKey":"a","groupId":"same"},"nested":{"a":1,"b":2}}""")!.AsObject());
         s.Patch("draft", JsonNode.Parse("""{"nested":{"a":null,"c":[1,2]},"other":true}""")!.AsObject());
-        s.SetInitial("archived", JsonNode.Parse("""{"gorynych/group":{"projectKey":"b","groupId":"same"}}""")!.AsObject());
+        s.SetInitial("archived", JsonNode.Parse("""{"gorynych/group":{"projectKey":"b","groupId":"other"}}""")!.AsObject());
         var broken = new UiMetadataStore(path) { WriteFile = (_, _) => throw new IOException("failed") };
         Assert.ThrowsExactly<IOException>(() => broken.Delete("a", "same", out _));
         Assert.IsNotNull(broken.Get("draft")["gorynych/group"]);
-        Assert.AreEqual(1, broken.List("a").Count);
+        Assert.AreEqual(2, broken.List("a").Count);
         var affected = s.Delete("a", "same", out var changed);
         Assert.IsTrue(changed);
         CollectionAssert.AreEqual(new[] { "draft" }, affected);
         var reopened = new UiMetadataStore(path);
-        Assert.AreEqual(0, reopened.List("a").Count);
+        Assert.AreEqual(1, reopened.List("a").Count);
         Assert.AreEqual(1, reopened.List("b").Count);
         Assert.IsNull(reopened.Get("draft")["gorynych/group"]);
         Assert.IsNotNull(reopened.Get("archived")["gorynych/group"]);
         Assert.IsNull(reopened.Get("draft")["nested"]!["a"]);
         Assert.AreEqual(2, (int)reopened.Get("draft")["nested"]!["b"]!);
         Assert.AreEqual(2, reopened.Get("draft")["nested"]!["c"]!.AsArray().Count);
+    }
+
+    [TestMethod]
+    public void Migration_PreservesLegacyFileAndInstancesAndIsIdempotent()
+    {
+        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var first = Guid.NewGuid().ToString("N"); var second = Guid.NewGuid().ToString("N");
+        var old = new JsonObject {
+            ["projects"] = JsonNode.Parse("""{"a":{"same":"Alpha","unique":"Zulu"},"b":{"same":"Beta"}}"""),
+            ["groupInstances"] = new JsonObject { ["a"] = new JsonObject { ["same"] = first }, ["b"] = new JsonObject { ["same"] = second } },
+            ["sessions"] = JsonNode.Parse("""{"draft":{"gorynych/group":{"projectKey":"a","groupId":"same"}},"archived":{"gorynych/group":{"projectKey":"b","groupId":"same"}}}""")
+        }.ToJsonString();
+        File.WriteAllText(path, old);
+        var store = new UiMetadataStore(path);
+        var a = store.ResolveLegacyGroup("a", "same")!; var b = store.ResolveLegacyGroup("b", "same")!;
+        Assert.AreEqual("same", a); Assert.AreNotEqual(a, b);
+        Assert.AreEqual(first, store.EnsureGroupInstance("a", "same")); Assert.AreEqual(second, store.EnsureGroupInstance("b", "same"));
+        Assert.AreEqual(a, (string?)store.Get("draft")["gorynych/group"]!["groupId"]);
+        Assert.AreEqual(b, (string?)store.Get("archived")["gorynych/group"]!["groupId"]);
+        Assert.AreEqual(1, store.Get("archived")["gorynych/group"]!.AsObject().Count);
+        Assert.AreEqual(old, File.ReadAllText(path));
+        var persisted = File.ReadAllText(path + ".v2");
+        var reopened = new UiMetadataStore(path); Assert.AreEqual(persisted, File.ReadAllText(path + ".v2"));
+        Assert.AreEqual(b, reopened.ResolveLegacyGroup("b", "same"));
+        CollectionAssert.AreEqual(new[] { "Alpha", "Beta", "Zulu" }, reopened.List("").Select(x => (string)x!["name"]!).ToArray());
+        var beforeMove = File.ReadAllText(path + ".v2");
+        var broken = new UiMetadataStore(path) { WriteFile = (_, _) => throw new IOException("injected") };
+        Assert.ThrowsExactly<IOException>(() => broken.Move(b, "up"));
+        Assert.AreEqual(beforeMove, File.ReadAllText(path + ".v2"));
+        Assert.AreEqual("Alpha", (string?)broken.List("")[0]!["name"]);
+        Assert.IsTrue(reopened.Move(b, "up")); Assert.IsFalse(reopened.Move(b, "up"));
+        Assert.AreEqual(b, (string?)new UiMetadataStore(path).List("")[0]!["groupId"]);
+        reopened.Delete("", b, out _); reopened.Set("", b, "New");
+        Assert.IsNull(reopened.ResolveLegacyGroup("b", "same"));
+    }
+
+    [TestMethod]
+    public void Migration_FailedWritePreservesLegacyAndCanRetry()
+    {
+        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var old = """{"projects":{"p":{"g":"Group"}},"sessions":{}}""";
+        File.WriteAllText(path, old);
+        Assert.ThrowsExactly<IOException>(() => new UiMetadataStore(path, (_, _) => throw new IOException("injected")));
+        Assert.AreEqual(old, File.ReadAllText(path)); Assert.IsFalse(File.Exists(path + ".v2"));
+        Assert.AreEqual("g", new UiMetadataStore(path).ResolveLegacyGroup("p", "g"));
+    }
+
+    [TestMethod]
+    public void Migration_NearLegacySizeLimit()
+    {
+        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var old = new JsonObject { ["projects"] = JsonNode.Parse("""{"p":{"g":"Group"}}"""), ["sessions"] = new JsonObject { ["s"] = new JsonObject { ["data"] = new string('x', 4 * 1024 * 1024 - 512) } } }.ToJsonString();
+        File.WriteAllText(path, old);
+        var store = new UiMetadataStore(path);
+        Assert.AreEqual("g", store.ResolveLegacyGroup("p", "g"));
+        Assert.AreEqual(old, File.ReadAllText(path));
+        Assert.IsTrue(File.Exists(path + ".v2"));
     }
 
     [TestMethod]
