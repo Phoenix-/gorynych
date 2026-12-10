@@ -267,7 +267,7 @@ public sealed class ServiceSettingsTests
         foreach (var name in CommandLine.ServiceFlags.Append("--console"))
             Assert.IsTrue(CommandLine.Parse([name]).Flag(name), name);
 
-        var gettingStarted = File.ReadAllText(Path.Combine(root.FullName, "docs", "getting-started.md"));
+        var gettingStarted = File.ReadAllText(Path.Combine(root.FullName, "docs", "getting-started.md")).Replace("\r\n", "\n");
         var examples = System.Text.RegularExpressions.Regex.Matches(gettingStarted,
             "(?m)^& \"[^\"\\r\\n]*Gorynych\\.Service\\.exe\" (?<args>[^\\r\\n]+)$");
         Assert.IsTrue(examples.Count >= 5, "expected the documented PowerShell service examples");
