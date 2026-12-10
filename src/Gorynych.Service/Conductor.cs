@@ -177,7 +177,7 @@ public sealed partial class Conductor : IAsyncDisposable
         get
         {
             if (completionScope is not { } scope) return false;
-            try { return uiMetadata.IsCurrentGroupInstance(scope.Project, scope.Group, scope.Instance); }
+            try { return uiMetadata.GroupForInstance(scope.Instance) is not null; }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or System.Text.Json.JsonException) { return false; }
         }
     }
@@ -2509,6 +2509,24 @@ public sealed partial class Conductor : IAsyncDisposable
         await uiMetadataGate.WaitAsync(ct); held = true;
         try
         {
+            if (!client.ServiceGroups && method == GorynychProtocol.MethodGroupsDelete)
+            {
+                var legacyProject = Required(parameters, "projectKey"); var legacyId = Required(parameters, "groupId");
+                var mapped = uiMetadata.ResolveLegacyGroup(legacyProject, legacyId);
+                if (mapped is null) return new JsonObject();
+                parameters = parameters!.DeepClone(); parameters["groupId"] = mapped;
+            }
+            if (!client.ServiceGroups && method == GorynychProtocol.MethodAttributesPatch && parameters?["patch"] is JsonObject legacyPatch)
+            {
+                parameters = parameters.DeepClone();
+                ResolveLegacyAttributes(parameters["patch"]!.AsObject());
+            }
+            if (client.ServiceGroups && method == GorynychProtocol.MethodAttributesPatch &&
+                parameters?["patch"]?[GorynychProtocol.MetaGroup] is JsonObject modernGroup && modernGroup.ContainsKey("projectKey"))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "Service group reference must contain only groupId");
+            var targetGroup = method == GorynychProtocol.MethodGroupsDelete ? (string?)parameters?["groupId"] :
+                method == GorynychProtocol.MethodAttributesPatch ? (string?)parameters?["patch"]?[GorynychProtocol.MetaGroup]?["groupId"] : null;
+            var targetInstance = targetGroup is null ? null : uiMetadata.InstanceForGroup(targetGroup);
             var pending = BeginCompletionMembershipMutation(method, parameters, out fenced);
             string? verdict = null;
             if (fenced && pending is not null)
@@ -2520,6 +2538,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 await uiMetadataGate.WaitAsync(ct); held = true;
             }
             if (fenced) ConfirmCompletionMembershipMutation(pending, verdict);
+            if (targetGroup is not null && uiMetadata.InstanceForGroup(targetGroup) != targetInstance)
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Group changed during mutation; retry");
             switch (method)
             {
                 case GorynychProtocol.MethodAttributesGet:
@@ -2531,7 +2551,6 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (method == GorynychProtocol.MethodAttributesGet) return new JsonObject { ["attributes"] = AttributesFor(client, uiMetadata.Get(id)) };
                     var patch = parameters?["patch"] as JsonObject ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "patch must be an object");
                     patch = patch.DeepClone().AsObject();
-                    if (!client.ServiceGroups) ResolveLegacyAttributes(patch);
                     var attributes = uiMetadata.Patch(id, patch);
                     await PublishAttributesAsync(record, attributes);
                     applied = true; return new JsonObject { ["attributes"] = AttributesFor(client, attributes) };
@@ -2550,7 +2569,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 {
                     var project = client.ServiceGroups ? "" : Required(parameters, "projectKey");
                     var requested = Required(parameters, "groupId");
-                    var idToDelete = client.ServiceGroups ? requested : uiMetadata.ResolveLegacyGroup(project, requested);
+                    var idToDelete = requested;
                     if (idToDelete is null) { applied = true; return new JsonObject(); }
                     var affected = uiMetadata.Delete(project, idToDelete, out var changed);
                     foreach (var id in affected)

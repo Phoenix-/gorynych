@@ -71,6 +71,19 @@ internal sealed class UiMetadataStore
         return mapped is not null && (string?)Groups(doc)[mapped]?["instanceId"] == (string?)alias?["instanceId"] ? mapped : null;
     }
     internal string? ResolveLegacyGroup(string project, string id) { lock (gate) return LegacyId(state, project, id); }
+    internal string? GroupForInstance(string instance)
+    {
+        lock (gate)
+        {
+            var matches = Groups(state).Where(x => (string?)x.Value?["instanceId"] == instance).Take(2).ToArray();
+            return matches.Length == 1 ? matches[0].Key : null;
+        }
+    }
+    internal string? InstanceForGroup(string id) { lock (gate) return (string?)Groups(state)[id]?["instanceId"]; }
+    internal bool MemberOfInstance(string session, string instance)
+    {
+        lock (gate) return GroupForInstance(instance) is { } id && (string?)Sessions(state)[session]?[Group]?["groupId"] == id;
+    }
 
     internal JsonObject LegacyAttributes(JsonObject attrs)
     {
@@ -116,6 +129,8 @@ internal sealed class UiMetadataStore
             }
             else
             {
+                if (next["legacyGroups"]?[project]?[oldId] is not null)
+                    throw new ArgumentException("Deleted legacy group identity cannot be reused");
                 id = oldId;
                 if (groups.ContainsKey(id)) do { id = Guid.NewGuid().ToString("N"); } while (groups.ContainsKey(id));
                 var instance = Guid.NewGuid().ToString("N");

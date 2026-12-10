@@ -2705,6 +2705,8 @@ if the ID is already in use. Legacy clients receive no `groups_changed` notifica
 they must refresh the catalog themselves. Attributes are projected back to a deterministic
 legacy alias where one exists; a service group with no legacy alias is omitted from the
 legacy attribute view. A stale alias cannot attach to a deleted and recreated group.
+An alias for a deleted legacy group is retained as a tombstone; a legacy `set` cannot
+reuse that project/ID pair. Choose a new ID, or use the service-wide interface.
 
 Removing a group atomically clears memberships from all sessions, including drafts and
 archived sessions, without changing unrelated attributes. The service migrates the old
@@ -2982,6 +2984,12 @@ longer identifies its live native process and never launches a new process for o
 a substitute. Service-generated reminder prompts carry `gorynych/replyReminder` under `_meta`, naming
 the original message and kind. The policy and retention guarantees are described in
 [messaging.md](messaging.md#targeted-reply-reminders).
+Legacy policies and durable waits resolve their project/group pair through the
+instance-bound migration alias. New waits record the instance; for a service-wide group
+without an alias, set `instanceId` in `reply-reminders.json` alongside the existing
+`projectKey` and `groupId`. The instance selects the group and must still exist. Reminder
+claims and reciprocal waits compare the resolved instance; deletion and recreation cannot
+transfer an old wait to the new group.
 
 
 ### Assignment outcomes (managed sessions)
@@ -3065,6 +3073,11 @@ and copy it into the launch options. The ID is not a credential. Omitted, incomp
 invalid, deleted or stale scope leaves reminder dispatch disabled. Deleting and recreating
 a group changes the instance and does not transfer consent. The service persists the
 explicit launch arguments for the existing restart/start mechanism.
+The project and group options remain required for compatibility, but the current group
+is resolved by immutable `instanceId`, including when migration remapped its old group ID.
+Existing durable claims retain their original serialized binding for host status, abort,
+ACK and reconciliation. Membership and delete fences compare the current instance,
+not the old project/ID pair.
 
 For a hosted service on the same machine, first obtain the exact `instanceId` using the
 existing groups list, then request a graceful `Gorynych.Service.exe restart --pipe <pipe>`.
@@ -3120,8 +3133,9 @@ This does not alter the public process-start timestamp or authorize a retry.
 A separate, default-off observation scope may be selected at service launch with
 `--completion-observe-project <key> --completion-observe-group <id>
 --completion-observe-instance <uuid>`. Obtain the existing immutable `instanceId`
-from `_gorynych/groups/list`. All three options must identify the current group
-instance. They do not enable the manual reminder or any scheduler. A deleted and
+from `_gorynych/groups/list`. All three options are required; the instance selects the
+current service-wide group, even after its old group ID was remapped. They do not enable
+the manual reminder or any scheduler. A deleted and
 recreated group has a different instance and requires an explicit new launch scope.
 
 The managed observation tool was removed; the legacy ACP endpoint remains pending separate review.

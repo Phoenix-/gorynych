@@ -7,6 +7,31 @@ namespace Gorynych.Tests;
 public sealed class ReplyReminderStoreTests
 {
     [TestMethod]
+    public void PreUpgradeWaitClaimsOnceAfterCollisionMigration()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui-metadata.json");
+        File.WriteAllText(path, """{"projects":{"a":{"g":"A"},"b":{"g":"B"}},"sessions":{}}""");
+        var clock = new ManualTime(); var now = clock.GetUtcNow(); var mailboxPath = Path.Combine(dir, "mailbox.json");
+        var old = new MailboxStore(mailboxPath, clock: clock);
+        old.Accept("q", "parent", "child", "question", expectReply: true, schedule: new("b", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(1)));
+        old.MarkDelivered("q", "child"); clock.Advance(TimeSpan.FromSeconds(2));
+        var metadata = new UiMetadataStore(path); var id = metadata.ResolveLegacyGroup("b", "g")!;
+        Assert.AreNotEqual("g", id); var instance = metadata.InstanceForGroup(id)!;
+        string? Identity(JsonNode? status)
+        {
+            if ((string?)status?["groupInstance"] is { } saved) return saved;
+            var group = metadata.ResolveLegacyGroup((string)status!["projectKey"]!, (string)status["groupId"]!);
+            return group is null ? null : metadata.InstanceForGroup(group);
+        }
+        var reopened = new MailboxStore(mailboxPath, clock: clock);
+        Assert.IsNotNull(reopened.ClaimReminder("q", false, clock.GetUtcNow(), "b", "g", identity: Identity, expectedInstance: instance));
+        Assert.IsNull(new MailboxStore(mailboxPath, clock: clock).ClaimReminder("q", false, clock.GetUtcNow(), "b", "g", identity: Identity, expectedInstance: instance));
+        metadata.Delete("", id, out _); metadata.Set("", id, "Replacement");
+        Assert.IsNull(Identity(reopened.ReminderCandidates()[0]["reminders"]));
+        Assert.ThrowsExactly<ArgumentException>(() => metadata.LegacySet("b", "g", "Replacement"));
+    }
+
+    [TestMethod]
     public void ScheduleUsesConfirmedDeliveryTimeAndRetainsDeadlineAcrossRestart()
     {
         var clock = new ManualTime(); var now = clock.GetUtcNow();

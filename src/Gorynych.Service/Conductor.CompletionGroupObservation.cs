@@ -13,7 +13,7 @@ public sealed partial class Conductor
         get
         {
             if (completionObservationScope is not { } scope) return false;
-            try { return uiMetadata.IsCurrentGroupInstance(scope.Project, scope.Group, scope.Instance); }
+            try { return uiMetadata.GroupForInstance(scope.Instance) is not null; }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or JsonException) { return false; }
         }
     }
@@ -35,8 +35,7 @@ public sealed partial class Conductor
             return new JsonObject { ["state"] = "disabled", ["items"] = new JsonArray(), ["nextCursor"] = null };
         bool Member(string id)
         {
-            var group = uiMetadata.Get(id)[GorynychProtocol.MetaGroup];
-            return (string?)group?["projectKey"] == scope.Project && (string?)group?["groupId"] == scope.Group;
+            return uiMetadata.MemberOfInstance(id, scope.Instance);
         }
         if (store.Get(actor) is not { Deleted: false, Archived: false } || !Member(actor))
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "Observation unavailable");

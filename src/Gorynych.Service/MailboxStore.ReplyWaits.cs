@@ -49,7 +49,7 @@ internal sealed partial class MailboxStore
             if (schedule is not null)
                 copy[id]!["reminders"] = new JsonObject
                 {
-                    ["projectKey"] = schedule.ProjectKey, ["groupId"] = schedule.GroupId,
+                    ["projectKey"] = schedule.ProjectKey, ["groupId"] = schedule.GroupId, ["groupInstance"] = schedule.InstanceId,
                     ["admittedAt"] = schedule.AdmittedAt.ToString("O"),
                     ["overdueAt"] = schedule.OverdueAt.ToString("O"),
                     ["delayTicks"] = schedule.Delay.Ticks,

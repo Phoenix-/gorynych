@@ -10,6 +10,30 @@ namespace Gorynych.Tests;
 public sealed class UiMetadataTests
 {
     [TestMethod]
+    public async Task GlobalDeleteFencesPreUpgradeClaimForRemappedGroup()
+    {
+        var dir = TestDirs.New(); var instance = Guid.NewGuid().ToString("N");
+        var legacy = new JsonObject { ["projects"] = JsonNode.Parse("""{"a":{"same":"A"},"b":{"same":"B"}}"""),
+            ["groupInstances"] = new JsonObject { ["b"] = new JsonObject { ["same"] = instance } }, ["sessions"] = new JsonObject() };
+        File.WriteAllText(Path.Combine(dir, "ui-metadata.json"), legacy.ToJsonString());
+        var mailbox = new MailboxStore(Path.Combine(dir, "mailbox.json"));
+        mailbox.Accept("task", "parent", "child", "work", delegation: true);
+        mailbox.MarkStarted("task", "child"); mailbox.MarkDelivered("task", "child");
+        var generation = (string)mailbox.FindAssignment("task", "parent")!["generation"]!;
+        var attempt = Guid.NewGuid().ToString("N");
+        var binding = new CompletionReminderBinding("b", "same", instance, "prompt", Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", 123, "2026-01-01T00:00:00.0000000Z");
+        Assert.IsTrue(mailbox.ClaimCompletionReminder("delegation", "task", "parent", "child", generation, 1, attempt, binding).Acquired);
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "t", CompletionConfiguration = ("b", "same", instance) }, [agent.Adapter]);
+        var id = service.UiMetadata.ResolveLegacyGroup("b", "same")!; Assert.AreNotEqual("same", id);
+        Assert.IsTrue(service.CompletionScopeIsCurrent);
+        await using var client = await TestClient.ConnectAsync(service, agent: "kimi", serviceGroups: true);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsDelete, new JsonObject { ["groupId"] = id }));
+        Assert.AreEqual(id, service.UiMetadata.GroupForInstance(instance));
+        Assert.AreEqual(binding, service.ReplyMailbox.ReadCompletionRecovery("task", "parent", "child", generation, attempt)!.Binding);
+    }
+
+    [TestMethod]
     public async Task Protocol_ServiceAndLegacyGroupsAreIsolatedByAliases()
     {
         var directory = TestDirs.New();

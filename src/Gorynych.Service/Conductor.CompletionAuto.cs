@@ -40,8 +40,7 @@ public sealed partial class Conductor
             if (pending.Items.Count != 0)
             {
                 CompletionAutoDiagnosticForTests?.Invoke($"recovery: {pending.Items.Count}");
-                if (pending.Items is [var saved] && saved.Binding.ProjectKey == scope.Project &&
-                    saved.Binding.GroupId == scope.Group && saved.Binding.GroupInstance == scope.Instance)
+                if (pending.Items is [var saved] && saved.Binding.GroupInstance == scope.Instance)
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(3));
@@ -59,8 +58,7 @@ public sealed partial class Conductor
             if (candidates.Length == 0) { CompletionAutoDiagnosticForTests?.Invoke("no candidates"); return; }
             bool Member(string sid)
             {
-                var group = uiMetadata.Get(sid)[GorynychProtocol.MetaGroup];
-                return (string?)group?["projectKey"] == scope.Project && (string?)group?["groupId"] == scope.Group;
+                return uiMetadata.MemberOfInstance(sid, scope.Instance);
             }
             foreach (var row in candidates)
             {

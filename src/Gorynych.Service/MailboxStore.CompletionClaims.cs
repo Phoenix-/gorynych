@@ -189,7 +189,7 @@ internal sealed partial class MailboxStore
         }
     }
 
-    internal (IReadOnlyList<CompletionReminderRecovery> Items, bool Unknown) CompletionReminderPending(string? project, string? group, string? participant)
+    internal (IReadOnlyList<CompletionReminderRecovery> Items, bool Unknown) CompletionReminderPending(string? project, string? group, string? participant, string? instance = null)
     {
         lock (gate)
         {
@@ -204,6 +204,7 @@ internal sealed partial class MailboxStore
                 var binding = CompletionReminderBinding.Parse(claim["binding"] as JsonObject);
                 if (binding is null) { unknown = true; continue; }
                 if (project is not null && binding.ProjectKey != project || group is not null && binding.GroupId != group) continue;
+                if (instance is not null && binding.GroupInstance != instance) continue;
                 if (owner is null || child is null || (string?)item["generation"] is not { } generation ||
                     (string?)claim["attemptId"] is not { } attempt || ReadCompletionRecovery(id, owner, child, generation, attempt) is not { } recovery)
                 { unknown = true; continue; }

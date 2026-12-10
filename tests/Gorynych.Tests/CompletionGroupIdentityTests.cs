@@ -67,8 +67,8 @@ public sealed class CompletionGroupIdentityTests
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui-metadata.json"); var seed = new UiMetadataStore(path);
         seed.Set("p", "g", "group");
-        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!; root["groupInstances"] = "invalid";
-        File.WriteAllText(path, root.ToJsonString());
+        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path + ".v2"))!; root["groups"]!["g"]!["instanceId"] = "invalid";
+        File.WriteAllText(path + ".v2", root.ToJsonString());
         await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "scope",
             CompletionConfiguration = ("p", "g", Guid.NewGuid().ToString("N")) }, [new LifecycleAgent("kimi", true).Adapter]);
         Assert.IsFalse(service.CompletionScopeIsCurrent);

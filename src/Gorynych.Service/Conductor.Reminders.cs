@@ -14,18 +14,29 @@ public sealed partial class Conductor
         if (reminderPolicy is not { } policy || !ReminderGroupExists(policy) ||
             !ReminderGroupMember(sender, policy) || !ReminderGroupMember(recipient, policy)) return null;
         var now = options.Time.GetUtcNow();
-        return new(policy.ProjectKey, policy.GroupId, now, now + policy.Overdue, policy.Delay);
+        return new(policy.ProjectKey, policy.GroupId, now, now + policy.Overdue, policy.Delay, ReminderInstance(policy));
     }
 
     string ReminderPolicyStatus() => reminderPolicy is { } policy && !ReminderGroupExists(policy)
         ? "disabled: configured group does not exist" : reminderPolicyStatus;
 
-    bool ReminderGroupExists(ReplyReminderPolicy policy) => uiMetadata.List(policy.ProjectKey)
-        .Any(g => (string?)g?["groupId"] == policy.GroupId);
+    string? ReminderInstance(ReplyReminderPolicy policy)
+    {
+        var id = uiMetadata.ResolveLegacyGroup(policy.ProjectKey, policy.GroupId);
+        var instance = policy.InstanceId ?? (id is null ? null : uiMetadata.InstanceForGroup(id));
+        return instance is not null && uiMetadata.GroupForInstance(instance) is not null ? instance : null;
+    }
+    string? ReminderWaitInstance(JsonNode? status)
+    {
+        if ((string?)status?["groupInstance"] is { } instance) return instance;
+        if ((string?)status?["projectKey"] is not { } project || (string?)status?["groupId"] is not { } oldId) return null;
+        var id = uiMetadata.ResolveLegacyGroup(project, oldId);
+        return id is null ? null : uiMetadata.InstanceForGroup(id);
+    }
+    bool ReminderGroupExists(ReplyReminderPolicy policy) => ReminderInstance(policy) is not null;
 
     bool ReminderGroupMember(string session, ReplyReminderPolicy policy) =>
-        uiMetadata.Get(session)[GorynychProtocol.MetaGroup] is JsonObject group &&
-        (string?)group["projectKey"] == policy.ProjectKey && (string?)group["groupId"] == policy.GroupId;
+        ReminderInstance(policy) is { } instance && uiMetadata.MemberOfInstance(session, instance);
     ITimer? reminderTimer;
     int reminderSweepRunning;
     internal Func<string, Task>? BeforeReminderClaim { get; set; }
@@ -49,7 +60,7 @@ public sealed partial class Conductor
     internal async Task SweepReplyRemindersAsync(CancellationToken ct = default)
     {
         if (reminderPolicy is not { } policy || Draining) return;
-        foreach (var wait in mailbox.ReminderCandidates())
+        foreach (var wait in mailbox.ReminderCandidates(ReminderWaitInstance))
         {
             ct.ThrowIfCancellationRequested();
             var id = (string)wait["messageId"]!;
@@ -61,7 +72,7 @@ public sealed partial class Conductor
             if (overdue)
             {
                 mailbox.ReminderReason(id, OriginalRecipientObstacle(wait));
-                mailbox.RecordOverdue(id, now);
+                mailbox.RecordOverdue(id, now, ReminderWaitInstance);
             }
             var reciprocal = review && (string?)wait["reciprocalMessageId"] is not null;
             var escalation = (overdue || reciprocal) && (string?)status["escalation"] == "pending";
@@ -176,7 +187,7 @@ public sealed partial class Conductor
                 if (mailboxWorkers.ContainsKey(target) || mailbox.Read(target, 0, 1, true).Count != 0) return;
                 var stream = feed.ReminderBackgroundStream(route.Rpc);
                 if (stream is null) return;
-                item = mailbox.ClaimReminder(id, escalation, options.Time.GetUtcNow(), policy.ProjectKey, policy.GroupId, stream);
+                item = mailbox.ClaimReminder(id, escalation, options.Time.GetUtcNow(), policy.ProjectKey, policy.GroupId, stream, ReminderWaitInstance, ReminderInstance(policy));
                 if (item is null) return;
                 worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 mailboxWorkers[target] = worker.Task;
