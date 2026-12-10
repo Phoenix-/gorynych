@@ -1960,6 +1960,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update, JsonObject? model = null, bool history = false)
     {
+        if (!client.ServiceGroups && update is JsonObject rowWithAttributes && rowWithAttributes["_meta"]?[GorynychProtocol.MetaAttributes] is JsonObject)
+        {
+            update = update.DeepClone();
+            client.ProjectAttributes(update["_meta"]);
+            model = null;
+        }
         if (client.IsV2)
         {
             if (update is not JsonObject row) return true;

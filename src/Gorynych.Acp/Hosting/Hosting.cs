@@ -257,11 +257,13 @@ public static class GorynychProtocol
     public const string MethodGroupsList = "_gorynych/groups/list";
     public const string MethodGroupsSet = "_gorynych/groups/set";
     public const string MethodGroupsDelete = "_gorynych/groups/delete";
+    public const string MethodGroupsMove = "_gorynych/groups/move";
     public const string MethodGroupsChanged = "_gorynych/groups_changed";
     public const string MetaAttributes = "gorynych/attributes";
     public const string MetaGroup = "gorynych/group";
     public const string CapSessionAttributes = "gorynych/sessionAttributes";
     public const string CapGroups = "gorynych/groups";
+    public const string CapServiceGroups = "gorynych/serviceGroups";
 
     /// <summary>
     /// In <c>agentCapabilities._meta</c> of the <c>initialize</c> result: the service sends

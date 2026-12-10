@@ -176,6 +176,16 @@ internal sealed class ClientConnection
     public bool TakesNotices => IsV2 || Init?.ClientCapabilities?.Session?.Notices is not null;
     public bool TakesSubagents => IsV2 || Init?.ClientCapabilities?.Subagents is not null;
     public bool TakesTerminalOutput => Init?.ClientCapabilities?.Meta?["terminal_output"] is JsonValue v && v.TryGetValue<bool>(out var enabled) && enabled;
+    internal bool ServiceGroups => Init?.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups] is JsonValue v && v.TryGetValue<bool>(out var enabled) && enabled;
+    internal void ProjectAttributes(JsonNode? metadata)
+    {
+        if (!ServiceGroups && metadata?[GorynychProtocol.MetaAttributes] is JsonObject attrs)
+            metadata[GorynychProtocol.MetaAttributes] = conductor.AttributesFor(this, attrs);
+    }
+    void ProjectAttributes(ListSessionsResponse response)
+    {
+        foreach (var session in response.Sessions) ProjectAttributes(session.Meta);
+    }
     internal SubagentRouting Subagents { get; } = new();
 
     // What this client was told of each session's interactivity (null: full): on this connection, or
@@ -275,7 +285,9 @@ internal sealed class ClientConnection
             case AcpMethods.Agent.Logout:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
             case AcpMethods.Agent.SessionList:
-                return AcpJson.ToNode(await conductor.ListAsync(request.ParamsAs<ListSessionsRequest>(), ct, AgentScope));
+                var listed = await conductor.ListAsync(request.ParamsAs<ListSessionsRequest>(), ct, AgentScope);
+                ProjectAttributes(listed);
+                return AcpJson.ToNode(listed);
             case AcpMethods.Agent.SessionNew:
                 return AcpJson.ToNode(await conductor.NewSessionAsync(this, request.ParamsAs<NewSessionRequest>(), request.AfterResult, ct));
             case AcpMethods.Agent.SessionLoad:
@@ -303,7 +315,8 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodGroupsList:
             case GorynychProtocol.MethodGroupsSet:
             case GorynychProtocol.MethodGroupsDelete:
-                return await conductor.UiMetadataAsync(request.Method, request.Params, ct);
+            case GorynychProtocol.MethodGroupsMove:
+                return await conductor.UiMetadataAsync(this, request.Method, request.Params, ct);
             case GorynychProtocol.MethodStop:
                 ServiceLog.Info($"{Rpc.Name}: asked for a management stop");
                 var affectsClaude = (bool?)request.Params?["all"] == true ||
@@ -446,6 +459,7 @@ internal sealed class ClientConnection
             case AcpMethods.Agent.SessionList:
                 var list = request with { Params = V2ClientProjection.SessionRequest(request.Params ?? new JsonObject()) };
                 var sessions = await conductor.ListAsync(list.ParamsAs<ListSessionsRequest>(), ct, AgentScope, v2: true);
+                ProjectAttributes(sessions);
                 return V2ClientProjection.SessionList(AcpJson.ToNode(sessions)!.AsObject());
             case AcpMethods.Agent.SessionPrompt:
                 var sessionId = RequireSession(request);
@@ -592,6 +606,7 @@ internal sealed class ClientConnection
         var flags = DeprecatedFlags();
         flags[GorynychProtocol.CapSessionAttributes] = true;
         flags[GorynychProtocol.CapGroups] = true;
+        flags[GorynychProtocol.CapServiceGroups] = true;
         flags[GorynychProtocol.CapDelegateTask] = true;
         flags[GorynychProtocol.CapReportRetrieval] = true;
         flags[GorynychProtocol.CapReplyWaits] = true;

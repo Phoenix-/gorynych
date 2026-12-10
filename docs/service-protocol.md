@@ -2684,18 +2684,39 @@ object, null removes a key, objects merge recursively, and scalars and arrays re
 it is persisted before the answer and is not sent to the adapter. Attributes are service
 metadata, survive archive and restart, and can be edited without loading a native session.
 
-`_gorynych/groups/list {projectKey}` returns `{groups: [{groupId, name, instanceId}]}` for provisioned instances;
-`_gorynych/groups/set {projectKey, groupId, name}` creates or renames and returns
-`{group: {groupId, name}}`; `_gorynych/groups/delete {projectKey, groupId}` returns `{}`.
-IDs are client-chosen, scoped to the opaque project key, and can be reused in other projects.
-The catalog is shared across agent scopes. A change sends `_gorynych/groups_changed
-{projectKey}` to every initialized client. The optional attribute `gorynych/group` contains
-`{projectKey, groupId}` and must refer to an existing group. Removing a group atomically
-clears that matching attribute from all sessions, including drafts and archived sessions,
-without deleting conversations or changing unrelated attributes. Project detection, nesting,
-and ordering are client concerns. The catalog and attributes use one atomic file; write
-failure leaves the prior in-memory state and emits no change notice. Individual attribute
-objects are limited to 64 KiB, fields to 1024 characters, and the document to 4 MiB.
+The service advertises `agentCapabilities._meta["gorynych/serviceGroups"] = true`. Clients
+opt in with `clientCapabilities._meta["gorynych/serviceGroups"] = true`. The following
+contract applies to opted-in clients; the catalog belongs to the service identity and is
+shared across agent scopes and projects. `_gorynych/groups/list {}` returns
+`{groups: [{groupId, name, instanceId, order}]}` in ascending order. `instanceId` is an
+immutable instance token; `groupId` is client-chosen and unique within this service.
+`_gorynych/groups/set {groupId, name}` creates or renames, and returns `{group: {groupId, name}}`;
+`_gorynych/groups/delete {groupId}` returns `{}`. A supplied `projectKey` is ignored.
+`_gorynych/groups/move {groupId, direction}` moves one position `up` or `down` under the
+service's catalog lock and returns `{}`. Moving at a boundary is a no-op; retries are not
+idempotent and can move a group twice. A change sends `_gorynych/groups_changed {}` to
+opted-in initialized clients. The optional attribute `gorynych/group` is `{groupId}` and
+must reference an existing group.
+
+Clients without the opt-in use the legacy `{projectKey, groupId}` form and a project-keyed
+catalog view. Their list, set, delete and membership writes resolve through instance-bound
+legacy aliases, never by the bare ID. A new legacy set creates an alias and a separate group
+if the ID is already in use. Legacy clients receive no `groups_changed` notification;
+they must refresh the catalog themselves. Attributes are projected back to a deterministic
+legacy alias where one exists; a service group with no legacy alias is omitted from the
+legacy attribute view. A stale alias cannot attach to a deleted and recreated group.
+
+Removing a group atomically clears memberships from all sessions, including drafts and
+archived sessions, without changing unrelated attributes. The service migrates the old
+`ui-metadata.json` into `ui-metadata.json.v2` in one atomic replacement, leaving the old
+file untouched. Colliding IDs are remapped, memberships and legacy aliases follow the
+remapping, instance IDs are retained, and initial order is deterministic by name, project,
+and ID. The v2 catalog, aliases and attributes share one document. Rollback to an older
+service reads the untouched legacy file and therefore does not include subsequent v2
+changes; stop the service before any rollback and preserve both files. Write failure leaves
+the prior in-memory state and emits no change notice. Individual attribute objects are
+limited to 64 KiB, fields to 1024 characters, and the v2 document to 16 MiB; an oversized
+migration fails without replacing the legacy file.
 
 
 ### Host report capture (iteration 2, B1)

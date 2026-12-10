@@ -53,6 +53,60 @@ internal sealed class UiMetadataStore
     }
     internal string? ResolveLegacyGroup(string project, string id) { lock (gate) return LegacyId(state, project, id); }
 
+    internal JsonObject LegacyAttributes(JsonObject attrs)
+    {
+        lock (gate)
+        {
+            var result = attrs.DeepClone().AsObject();
+            if (result[Group] is not JsonObject group || (string?)group["groupId"] is not { } id) return result;
+            if (state["legacyGroups"] is JsonObject projects)
+                foreach (var (project, entries) in projects.OrderBy(x => x.Key, StringComparer.Ordinal))
+                    foreach (var (oldId, _) in entries!.AsObject().OrderBy(x => x.Key, StringComparer.Ordinal))
+                        if (LegacyId(state, project, oldId) == id)
+                        { result[Group] = new JsonObject { ["projectKey"] = project, ["groupId"] = oldId }; return result; }
+            result.Remove(Group);
+            return result;
+        }
+    }
+
+    internal JsonArray LegacyList(string project)
+    {
+        lock (gate)
+        {
+            var result = new JsonArray();
+            if (state["legacyGroups"]?[project] is not JsonObject entries) return result;
+            foreach (var (oldId, _) in entries)
+                if (LegacyId(state, project, oldId) is { } id && Groups(state)[id] is JsonObject group)
+                { var item = group.DeepClone().AsObject(); item["groupId"] = oldId; result.Add((JsonNode)item); }
+            return result;
+        }
+    }
+
+    internal bool LegacySet(string project, string oldId, string name)
+    {
+        Field(JsonValue.Create(project), "projectKey"); Field(JsonValue.Create(oldId), "groupId"); Field(JsonValue.Create(name), "name");
+        lock (gate)
+        {
+            var next = state.DeepClone().AsObject(); var groups = Groups(next);
+            var id = LegacyId(next, project, oldId);
+            if (id is not null)
+            {
+                if ((string?)groups[id]!["name"] == name) return false;
+                groups[id]!["name"] = name;
+            }
+            else
+            {
+                id = oldId;
+                if (groups.ContainsKey(id)) do { id = Guid.NewGuid().ToString("N"); } while (groups.ContainsKey(id));
+                var instance = Guid.NewGuid().ToString("N");
+                groups[id] = new JsonObject { ["name"] = name, ["instanceId"] = instance, ["order"] = groups.Count };
+                next["legacyGroups"] ??= new JsonObject(); next["legacyGroups"]![project] ??= new JsonObject();
+                next["legacyGroups"]![project]![oldId] = new JsonObject { ["groupId"] = id, ["instanceId"] = instance };
+            }
+            Commit(next); return true;
+        }
+    }
+
     static void Migrate(JsonObject doc)
     {
         var old = doc["projects"] as JsonObject ?? new JsonObject();

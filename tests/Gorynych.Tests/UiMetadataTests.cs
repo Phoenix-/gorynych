@@ -10,6 +10,40 @@ namespace Gorynych.Tests;
 public sealed class UiMetadataTests
 {
     [TestMethod]
+    public async Task Protocol_ServiceAndLegacyGroupsAreIsolatedByAliases()
+    {
+        var directory = TestDirs.New();
+        File.WriteAllText(Path.Combine(directory, "ui-metadata.json"), """{"projects":{"a":{"same":"Alpha"},"b":{"same":"Beta"}},"sessions":{}}""");
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "t", PeerServerCommand = ["svc", "peers"] }, [agent.Adapter]);
+        await using var modern = await TestClient.ConnectAsync(conductor, agent: "kimi", serviceGroups: true);
+        await using var legacy = await TestClient.ConnectAsync(conductor, agent: "kimi");
+        Assert.AreEqual(true, (bool?)modern.Initialized!.AgentCapabilities!.Meta![GorynychProtocol.CapServiceGroups]);
+        var all = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject());
+        Assert.AreEqual(2, all!["groups"]!.AsArray().Count);
+        var bId = conductor.UiMetadata.ResolveLegacyGroup("b", "same")!;
+        Assert.AreNotEqual("same", bId);
+        await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsSet, new JsonObject { ["projectKey"] = "b", ["groupId"] = "same", ["name"] = "Renamed" });
+        all = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject());
+        Assert.AreEqual("Alpha", (string?)all!["groups"]!.AsArray().Single(x => (string?)x!["groupId"] == "same")!["name"]);
+        Assert.AreEqual("Renamed", (string?)all["groups"]!.AsArray().Single(x => (string?)x!["groupId"] == bId)!["name"]);
+        var created = await legacy.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAttributes] = JsonNode.Parse("""{"gorynych/group":{"projectKey":"b","groupId":"same"}}""") } });
+        var attrs = await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesGet, new JsonObject { ["sessionId"] = created.SessionId });
+        Assert.AreEqual("b", (string?)attrs!["attributes"]![GorynychProtocol.MetaGroup]!["projectKey"]);
+        attrs = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesGet, new JsonObject { ["sessionId"] = created.SessionId });
+        Assert.AreEqual(bId, (string?)attrs!["attributes"]![GorynychProtocol.MetaGroup]!["groupId"]);
+        await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsMove, new JsonObject { ["groupId"] = bId, ["direction"] = "up" });
+        all = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject());
+        Assert.AreEqual(bId, (string?)all!["groups"]![0]!["groupId"]);
+        for (int i = 0; i < 100 && !modern.Notices.Contains(GorynychProtocol.MethodGroupsChanged); i++) await Task.Delay(20);
+        CollectionAssert.Contains(modern.Notices, GorynychProtocol.MethodGroupsChanged);
+        Assert.IsFalse(legacy.Notices.Contains(GorynychProtocol.MethodGroupsChanged));
+        await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsDelete, new JsonObject { ["projectKey"] = "b", ["groupId"] = "same" });
+        all = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject());
+        Assert.AreEqual("same", (string?)all!["groups"]![0]!["groupId"]);
+    }
+
+    [TestMethod]
     public void Store_MergesDeletesAndPersistsAtomically()
     {
         var path = Path.Combine(TestDirs.New(), "ui.json");
@@ -126,8 +160,8 @@ public sealed class UiMetadataTests
         var kimi = new LifecycleAgent("kimi", canDelete: true);
         var claude = new LifecycleAgent("claude", canDelete: false);
         await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "t", PeerServerCommand = ["svc", "peers"] }, [kimi.Adapter, claude.Adapter]);
-        await using var a = await TestClient.ConnectAsync(conductor, agent: "kimi");
-        await using var b = await TestClient.ConnectAsync(conductor, agent: "claude");
+        await using var a = await TestClient.ConnectAsync(conductor, agent: "kimi", serviceGroups: true);
+        await using var b = await TestClient.ConnectAsync(conductor, agent: "claude", serviceGroups: true);
         await a.Rpc.SendRequestAsync("_gorynych/groups/set", new JsonObject { ["projectKey"] = "p", ["groupId"] = "g", ["name"] = "Group" });
         var shared = await b.Rpc.SendRequestAsync("_gorynych/groups/list", new JsonObject { ["projectKey"] = "p" });
         Assert.AreEqual(1, shared!["groups"]!.AsArray().Count);
