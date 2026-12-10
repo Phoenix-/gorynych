@@ -14,7 +14,13 @@ internal static class PeerCommand
         if (DataFolder.Refusal(directory) is { } refusal) { Console.Error.WriteLine(refusal); return 2; }
         var path = PeerConfiguration.PathIn(directory);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
-        using var gate = new Mutex(false, "Gorynych.PeerConfiguration." + hash);
+        Mutex peerMutex;
+        try { peerMutex = new Mutex(false, "Gorynych.PeerConfiguration." + hash); }
+        catch (Exception e) when (MutexEnvironment.IsFailure(e))
+        {
+            Console.Error.WriteLine("gorynych peer: " + MutexEnvironment.Describe(e)); return 1;
+        }
+        using var gate = peerMutex;
         var held = false;
         try
         {

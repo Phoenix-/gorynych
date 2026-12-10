@@ -127,9 +127,17 @@ public static class HostNames
     /// <summary>Whether a host of the adapter holds its mutex: it runs.</summary>
     public static bool IsHeld(string servicePipe, string adapter, string slot = "")
     {
-        if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var mutex)) return false;
-        mutex.Dispose();
-        return true;
+        try
+        {
+            if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var mutex)) return false;
+            mutex.Dispose();
+            return true;
+        }
+        catch (Exception e) when (MutexEnvironment.IsFailure(e))
+        {
+            MutexEnvironment.Unknown(e);
+            return false;
+        }
     }
 
     /// <summary>The token file in the service's data folder, which only the user can read.</summary>
