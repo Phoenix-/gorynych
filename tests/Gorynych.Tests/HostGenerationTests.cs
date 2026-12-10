@@ -98,15 +98,16 @@ public sealed class HostGenerationTests
     [TestMethod]
     public void UpstreamV2ChangesOnlyTheSelectedAdaptersHostGeneration()
     {
+        static ServiceOptions ReadOptions(string[] args) => ServiceSettings.FromCommandLine(CommandLine.Parse(args));
         const string claude = "claude-acp";
         const string codex = "codex-acp";
-        var off = CommandLine.Parse([]);
-        var onlyCodex = CommandLine.Parse(["--upstream-acp-v2", codex]);
-        var onlyClaude = CommandLine.Parse(["--upstream-acp-v2", claude]);
-        var both = CommandLine.Parse(["--upstream-acp-v2", "codex-acp,claude-acp"]);
-        var legacy = CommandLine.Parse(["--upstream-acp-v2"]);
-        var noReplies = CommandLine.Parse(["--upstream-acp-v2", "--no-peer-turn-replies"]);
-        static HostGeneration Generation(CommandLine line, string adapter) =>
+        var off = ReadOptions([]);
+        var onlyCodex = ReadOptions(["--upstream-acp-v2", codex]);
+        var onlyClaude = ReadOptions(["--upstream-acp-v2", claude]);
+        var both = ReadOptions(["--upstream-acp-v2", "codex-acp,claude-acp"]);
+        var legacy = ReadOptions(["--upstream-acp-v2"]);
+        var noReplies = ReadOptions(["--upstream-acp-v2", "--no-peer-turn-replies"]);
+        static HostGeneration Generation(ServiceOptions line, string adapter) =>
             new("same build", [.. line.AdapterArguments(adapter), "upstream:same executable"]);
 
         CollectionAssert.AreEqual(Array.Empty<string>(), off.AdapterArguments(claude));
@@ -127,8 +128,8 @@ public sealed class HostGenerationTests
             Assert.IsTrue(Generation(legacy, adapter).Same(Generation(both, adapter)));
             foreach (var service in new[] { off, onlyCodex, onlyClaude, both, noReplies })
             {
-                var host = CommandLine.Parse(["host", "--adapter", adapter, .. service.AdapterArguments(adapter)]);
-                Assert.AreEqual(service.UpstreamAcpV2For(adapter), host.UpstreamAcpV2For(adapter));
+                var host = ReadOptions(["host", "--adapter", adapter, .. service.AdapterArguments(adapter)]);
+                Assert.AreEqual(service.UpstreamAcpV2.Contains(adapter), host.UpstreamAcpV2.Contains(adapter));
                 Assert.IsTrue(Generation(host, adapter).Same(Generation(service, adapter)));
             }
         }

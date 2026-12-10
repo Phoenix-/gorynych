@@ -233,12 +233,12 @@ public sealed class ServiceLaunchTests
         var acp = CommandLine.Parse(["acp", "--agent", "kimi", "--pipe", "p", "--data", "d", "--no-channel", "--claude-transport", "tui"]);
         Assert.AreEqual("acp", acp.Command);
         Assert.AreEqual("kimi", acp.Value("--agent"));
-        CollectionAssert.AreEqual(new[] { "--data", "d", "--no-channel", "--claude-transport", "tui" }, acp.ServiceArguments("--pipe"),
+        CollectionAssert.AreEqual(new[] { "--data", "d", "--no-channel", "--claude-transport", "tui" }, ServiceSettings.FromCommandLine(acp).Arguments("--pipe"),
             "what the bridge passes on to a service it starts, in order");
 
         var install = CommandLine.Parse(["task", "install", "--pipe", "p", "--data", "d", "--no-peers"]);
         Assert.AreEqual(("task", "install"), (install.Command, install.Action));
-        CollectionAssert.AreEqual(new[] { "--pipe", "p", "--data", "d", "--no-peers" }, install.ServiceArguments());
+        CollectionAssert.AreEqual(new[] { "--pipe", "p", "--data", "d", "--no-peers" }, ServiceSettings.FromCommandLine(install).Arguments());
         Assert.AreEqual("uninstall", CommandLine.Parse(["task", "uninstall", "--pipe", "p"]).Action);
         Assert.AreEqual("t", CommandLine.Parse(["peers", "--pipe", "p", "--token", "t", "--reply-url", "u"]).Value("--token"));
         Assert.AreEqual("p", CommandLine.Parse(["shutdown", "--pipe", "p"]).Value("--pipe"));
@@ -291,19 +291,19 @@ public sealed class ServiceLaunchTests
     {
         string[] selection = !given ? [] : names is null ? ["--upstream-acp-v2"] : ["--upstream-acp-v2", names];
         var bridge = CommandLine.Parse(["acp", "--agent", "codex-acp", "--pipe", "p", .. selection, "--hosts", "on"]);
-        var startupArgs = bridge.ServiceArguments("--pipe");
+        var startupArgs = ServiceSettings.FromCommandLine(bridge).Arguments("--pipe");
         string[] expected = [.. selection, "--hosts", "on"];
         CollectionAssert.AreEqual(expected, startupArgs);
         var install = CommandLine.Parse(["task", "install", .. selection]);
-        CollectionAssert.AreEqual(selection, install.ServiceArguments());
-        var service = CommandLine.Parse([.. startupArgs]);
-        var restored = CommandLine.Parse([.. service.PersistentServiceArguments()]);
+        CollectionAssert.AreEqual(selection, ServiceSettings.FromCommandLine(install).Arguments());
+        var service = ServiceSettings.FromCommandLine(CommandLine.Parse([.. startupArgs]));
+        var restored = ServiceSettings.FromCommandLine(CommandLine.Parse([.. service.PersistentServiceArguments()]));
         foreach (var line in new[] { service, restored })
         {
-            Assert.AreEqual(claude, line.UpstreamAcpV2For("claude-acp"));
-            Assert.AreEqual(codex, line.UpstreamAcpV2For("codex-acp"));
-            Assert.IsFalse(line.UpstreamAcpV2For("claude"));
-            Assert.IsFalse(line.UpstreamAcpV2For("codex"));
+            Assert.AreEqual(claude, line.UpstreamAcpV2.Contains("claude-acp"));
+            Assert.AreEqual(codex, line.UpstreamAcpV2.Contains("codex-acp"));
+            Assert.IsFalse(line.UpstreamAcpV2.Contains("claude"));
+            Assert.IsFalse(line.UpstreamAcpV2.Contains("codex"));
         }
     }
 

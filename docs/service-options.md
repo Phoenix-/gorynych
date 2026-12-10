@@ -1,22 +1,21 @@
 # Typed service options
 
-**Status:** proposed; stage 1 is next.
+**Status:** stage 1 implemented. Stage 2 is pending.
 
-Why: a service option exists today as a string in three places, and each is handled by hand.
+Before stage 1, each service option existed as a string in three places.
 
 - **The command line.** `src/Shared/CommandLine.cs` is our own parser. It knows each command's
-  options and checks fixed values. `Program.cs` and the starters read options in place with
+  options and checks fixed values. Before stage 1, `Program.cs` and the starters read options directly with
   `line.Value("--x")` and `line.Flag("--x")`.
 - **`<data>/settings.json`.** These are the per-machine options, with
-  [a schema](schemas/service-settings.schema.json). `ServiceSettings.Load` turns the file back
-  into arguments, adds them after the explicit ones and parses the result again, so the file is
-  an argv in disguise.
+  [a schema](schemas/service-settings.schema.json). Before stage 1, `ServiceSettings.Load` turned the file back
+  into arguments and parsed them alongside the explicit ones.
 - **`<data>/service-options.json`.** These are the explicit flags of the last start, kept as an
   argv. `start --all`, `update` and `status` replay them.
 
-The precedence rules (explicit flag over file over default) and the conversions are spread over
+The precedence rules (explicit flag over file over default) and the conversions were spread over
 `Program.cs`, `ServiceSettings`, `ServiceLaunch`, `ManagementCommand`, `UpdateCommand`,
-`StatusCommand` and `SetupTask`. Adding an option means touching most of them.
+`StatusCommand` and `SetupTask`. Stage 1 centralizes binding and precedence in the shared typed model.
 
 ## Standards
 

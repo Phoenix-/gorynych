@@ -569,7 +569,8 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
   - `maintenance.json`: adapters a management `stop` disabled, and whether everything was stopped
     (`stop --all`). `start` clears it; a bridge will not start a stopped-all service.
   - `service-options.json`: the explicit service flags of the last start, for `start --all`;
-    settings from `settings.json` are read again rather than copied here. It holds no secrets.
+    `settings.json` is read on each start. The saved flags override the corresponding file values.
+    This file holds no secrets.
   - `logs\`: `service-<date>.log`, `host-<adapter>-<date>.log` for each adapter host, and
     `outside-<date>.log`.
 - **The agents' own state** stays in their folders (`~/.claude`, `~/.codex`, `~/.kimi-code`,

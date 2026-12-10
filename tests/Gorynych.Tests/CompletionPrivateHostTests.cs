@@ -1123,7 +1123,7 @@ public sealed partial class ClaudeHeadlessTests
         var initialized = await rpc.SendRequestAsync(AcpMethods.Agent.Initialize,
             new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject() });
         Assert.AreEqual(configuration == "enabled", (bool?)initialized?["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapCompletionOwnerTrigger]);
-        var persisted = ServiceOptions.Read(data).ToArray();
+        var persisted = RememberedServiceOptions.Read(data).ToArray();
         Assert.AreEqual(configuration != "disabled", persisted.Contains("--completion-project"));
         Assert.AreEqual(configuration is "enabled" or "wrong-instance", persisted.Contains("--completion-instance"));
         if (configuration == "enabled") CollectionAssert.IsSubsetOf(new[] { "--completion-project", "project", "--completion-group", "group", "--completion-instance", instance }, persisted);

@@ -24,8 +24,9 @@ internal static class ManagementCommand
 
     public static async Task<int> StopAsync(CommandLine line)
     {
-        var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
-        var directory = DataDirectory(line);
+        var options = ServiceSettings.FromCommandLine(line);
+        var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
+        var directory = DataDirectory(options);
         var all = line.Flag("--all");
         var wait = line.Flag("--wait");
         var timeout = line.Value("--timeout") is { } text
@@ -171,8 +172,9 @@ internal static class ManagementCommand
 
     public static async Task<int> StartAsync(CommandLine line)
     {
-        var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
-        var directory = DataDirectory(line);
+        var options = ServiceSettings.FromCommandLine(line);
+        var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
+        var directory = DataDirectory(options);
         var all = line.Flag("--all");
         var agents = line.Values("--agent").Distinct(StringComparer.Ordinal).ToArray();
 
@@ -211,7 +213,7 @@ internal static class ManagementCommand
                 return 0;
             }
             Console.WriteLine($"gorynych start: no service is running on pipe {pipe}; starting it.");
-            var launch = await StartServiceAsync(pipe, directory, extraArguments: ServiceOptions.Read(directory));
+            var launch = await StartServiceAsync(pipe, directory, extraArguments: RememberedServiceOptions.Read(directory));
             if (launch != StartResult.Ready)
             {
                 Console.Error.WriteLine("gorynych start: the service was not started; the stopped-all marker was left in place.");
@@ -262,8 +264,8 @@ internal static class ManagementCommand
             ["clientInfo"] = new JsonObject { ["name"] = name, ["version"] = AgentHost.Version },
         }, ct);
 
-    internal static string DataDirectory(CommandLine line) =>
-        line.Value("--data") is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
+    internal static string DataDirectory(ServiceOptions options) =>
+        options.Data is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
 
     static void PrintBlocker(JsonObject blocker)
     {

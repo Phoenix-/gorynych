@@ -39,11 +39,11 @@ public sealed class CompletionGroupIdentityTests
     public void LaunchScopePersistsOnlyExplicitOptions()
     {
         var id = Guid.NewGuid().ToString("N");
-        var line = CommandLine.Parse(["serve", "--completion-project", "p", "--completion-group", "g", "--completion-instance", id]);
-        CollectionAssert.AreEqual(new[] { "--completion-project", "p", "--completion-group", "g", "--completion-instance", id }, line.PersistentServiceArguments());
-        var dir = TestDirs.New(); ServiceOptions.Write(dir, line.PersistentServiceArguments());
-        CollectionAssert.AreEqual(line.PersistentServiceArguments(), ServiceOptions.Read(dir).ToList());
-        Assert.AreEqual(0, CommandLine.Parse(["serve"]).PersistentServiceArguments().Count);
+        var options = ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", "--completion-project", "p", "--completion-group", "g", "--completion-instance", id]));
+        CollectionAssert.AreEqual(new[] { "--completion-project", "p", "--completion-group", "g", "--completion-instance", id }, options.PersistentServiceArguments());
+        var dir = TestDirs.New(); RememberedServiceOptions.Write(dir, options.PersistentServiceArguments());
+        CollectionAssert.AreEqual(options.PersistentServiceArguments(), RememberedServiceOptions.Read(dir).ToList());
+        Assert.AreEqual(0, ServiceSettings.FromCommandLine(CommandLine.Parse(["serve"])).PersistentServiceArguments().Count);
         Assert.IsNotNull(CommandLine.Parse(["serve", "--completion-project", "p"]));
     }
 

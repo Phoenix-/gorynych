@@ -53,7 +53,7 @@ internal static class ServiceLaunch
                 if (validateSettings)
                 {
                     var command = CommandLine.Parse([.. args]);
-                    var directory = command.Value("--data") is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
+                    var directory = ServiceSettings.FromCommandLine(command).Data is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
                     ServiceSettings.Load(directory, command);
                 }
                 log($"starting the service ({exe} {string.Join(' ', args.Select(DetachedProcess.Quote))})");

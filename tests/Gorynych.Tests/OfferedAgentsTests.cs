@@ -16,7 +16,7 @@ public sealed class OfferedAgentsTests
             Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["--agents", value]));
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["--agents", "codex-acp", "--default-agent", "codex"]));
         var line = CommandLine.Parse(["acp", "--agent", "codex", "--agents", "codex-acp,kimi", "--default-agent", "kimi"]);
-        CollectionAssert.Contains(line.PersistentServiceArguments(), "--agents");
+        CollectionAssert.Contains(ServiceSettings.FromCommandLine(line).PersistentServiceArguments(), "--agents");
         Assert.AreEqual("codex-acp,kimi", line.Value("--agents"));
         Assert.AreEqual("codex-acp", CommandLine.Parse(["peers", "--agents", "codex-acp"]).Value("--agents"));
     }

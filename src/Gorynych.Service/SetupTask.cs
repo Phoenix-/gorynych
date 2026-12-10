@@ -32,12 +32,12 @@ internal static class SetupTask
         if (!Path.GetFileName(currentExecutable).Equals("Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Setup must run from Gorynych.Service.exe to register a logon task.");
         // Never overwrite an existing task whose options we cannot understand.
-        CommandLine.Parse(["serve", .. oldArguments]);
-        var args = oldArguments.ToList(); var changed = false;
+        var options = ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", .. oldArguments]));
+        var args = options.Arguments(); var changed = false;
         var agentsIndex = args.IndexOf("--agents");
         if (agentsIndex >= 0 && selectionExplicit)
         {
-            var allowed = args[agentsIndex + 1].Split(',', StringSplitOptions.TrimEntries).ToList();
+            var allowed = options.Agents!.ToList();
             foreach (var name in selected)
                 if (!allowed.Contains(name, StringComparer.Ordinal)) { allowed.Add(name); changed = true; }
             if (changed) args[agentsIndex + 1] = string.Join(',', allowed);
@@ -46,10 +46,10 @@ internal static class SetupTask
         {
             var index = args.IndexOf("--upstream-acp-v2");
             if (index < 0) { args.Add("--upstream-acp-v2"); args.Add("codex-acp"); changed = true; }
-            else if (index + 1 < args.Count && !args[index + 1].StartsWith('-'))
+            else if (!options.UpstreamAcpV2.Contains("codex-acp"))
             {
-                var existing = args[index + 1].Split(',', StringSplitOptions.TrimEntries);
-                if (!existing.Contains("codex-acp", StringComparer.Ordinal)) { args[index + 1] += ",codex-acp"; changed = true; }
+                args[index + 1] += ",codex-acp";
+                changed = true;
             }
         }
         var exe = current.Found && current.ExecutableExists == true && current.Executable is { Length: > 0 } ? current.Executable : currentExecutable;

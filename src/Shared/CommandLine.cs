@@ -17,7 +17,6 @@ internal sealed class UsageException(string? problem) : Exception(problem ?? "us
 internal sealed class CommandLine
 {
     public const int UsageExitCode = 2;
-    internal const int DefaultAhpPort = 8766;
 
     public const string Usage = """
         Usage:
@@ -132,68 +131,10 @@ internal sealed class CommandLine
 
     public bool Flag(string name) => options.Any(o => o.Name == name);
 
-    internal bool HostedPeerTurnReplies => Flag("--peer-turn-replies") && !Flag("--no-peer-turn-replies");
-
-    public bool UpstreamAcpV2For(string adapter) =>
-        IsUpstreamAdapter(adapter) && options.Any(o => o.Name == UpstreamAcpV2Option &&
-            (o.Value is null || o.Value.Split(',', StringSplitOptions.TrimEntries).Contains(adapter)));
+    internal IReadOnlyList<(string Name, string? Value)> ServiceOptionTokens() =>
+        options.Where(o => ServiceValues.Contains(o.Name) || ServiceFlags.Contains(o.Name) || o.Name == "--console").ToArray();
 
     static bool IsUpstreamAdapter(string name) => name is "claude-acp" or "codex-acp";
-
-    /// <summary>The adapter's own launch options, also used in its host generation.</summary>
-    public List<string> AdapterArguments(string adapter)
-    {
-        var args = new List<string>();
-        var upstreamV2 = UpstreamAcpV2For(adapter);
-        (string[] Values, string[] Flags) mine = adapter switch
-        {
-            "claude" => (["--claude-model", "--claude-transport", "--claude-channels"], ["--no-channel"]),
-            "dsh" => ([], ["--no-peers"]),
-            "omp" => (["--omp-executable"], ["--no-peers"]),
-            "claude-acp" or "codex-acp" => ([$"--{adapter}-executable"], []),
-            _ => ([], []),
-        };
-        // Send the disabled value too so the host computes the same generation from its own arguments.
-        if (adapter is "claude" or "codex" || adapter == "claude-acp" && upstreamV2)
-            args.Add(Flag("--no-peer-turn-replies") ? "--no-peer-turn-replies" : "--peer-turn-replies");
-        foreach (var name in mine.Values)
-            if (Value(name) is { } value) args.AddRange([name, value]);
-        foreach (var flag in mine.Flags)
-            if (Flag(flag)) args.Add(flag);
-        // A host has one adapter. Keep the same arguments for its generation whichever form selected it.
-        if (upstreamV2) args.Add(UpstreamAcpV2Option);
-        return args;
-    }
-
-    /// <summary>
-    /// The service options worth remembering for <c>start --all</c>: those that change behaviour,
-    /// without the endpoint, data folder or console, which a later start supplies itself.
-    /// </summary>
-    public List<string> PersistentServiceArguments()
-    {
-        var list = new List<string>();
-        foreach (var (name, value) in options)
-        {
-            if (name is "--pipe" or "--data" or "--console") continue;
-            if (!(ServiceValues.Contains(name) || ServiceFlags.Contains(name))) continue;
-            list.Add(name);
-            if (value is not null) list.Add(value);
-        }
-        return list;
-    }
-
-    /// <summary>The service options given, in order, as arguments for a service this command starts.</summary>
-    public List<string> ServiceArguments(params string[] except)
-    {
-        var list = new List<string>();
-        foreach (var (name, value) in options)
-        {
-            if (except.Contains(name) || !(ServiceValues.Contains(name) || ServiceFlags.Contains(name) || name == "--console")) continue;
-            list.Add(name);
-            if (value is not null) list.Add(value);
-        }
-        return list;
-    }
 
     /// <exception cref="UsageException">The command line is wrong, or asks for help.</exception>
     public static CommandLine Parse(string[] args)
@@ -327,9 +268,8 @@ internal sealed class CommandLine
                 throw new UsageException("setup --agents takes distinct names from claude-acp,codex-acp,kimi,dsh,omp");
         }
         if (command == "host" && line.Value("--adapter") is null) throw new UsageException("host needs --adapter");
-        if (line.Value("--default-agent") is { } defaultAgent && (!AdapterNames.Contains(defaultAgent) ||
-            (line.Value("--agents") is { } offered && !offered.Split(',', StringSplitOptions.TrimEntries).Contains(defaultAgent))))
-            throw new UsageException("--default-agent must name an offered agent");
+        ServiceOptions.ValidateOfferedAgent(line.Value("--default-agent"),
+            line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries));
         if (command is "stop" or "start")
         {
             var all = line.Flag("--all");
@@ -390,14 +330,6 @@ internal sealed class CommandLine
             _ => $"{name} takes a number of minutes, 0 or more, not '{value}'",
         });
     }
-
-    /// <summary>The AHP face's port <c>--ahp</c> asks for; null for off (the default).</summary>
-    public static int? AhpPortOf(string? value) => value switch
-    {
-        null or "off" => null,
-        "on" => DefaultAhpPort,
-        _ => int.Parse(value, CultureInfo.InvariantCulture),
-    };
 
     /// <summary>A number of minutes, 0 or more, that makes a time span; null for anything else.</summary>
     public static TimeSpan? MinutesOf(string? value) =>
