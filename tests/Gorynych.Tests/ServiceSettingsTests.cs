@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Service;
+using Gorynych.Outside;
 using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Tests;
@@ -146,6 +147,250 @@ public sealed class ServiceSettingsTests
         var command = CommandLine.Parse(["--no-peers", "--default-agent", "claude"]);
         var error = Assert.ThrowsExactly<InvalidDataException>(() => ServiceSettings.Load(dir, command));
         Assert.AreEqual($"{Path.Combine(dir, "settings.json")} ({key}): {reason}", error.Message);
+    }
+
+    [TestMethod]
+    public void LegacyRememberedOptionsMigrateAndRemainTheirOwnLayer()
+    {
+        var dir = FileIn("""{"agents":["claude","codex","omp"],"claudeModel":"file","noPeers":false,"peerTurnReplies":true}""");
+        var path = RememberedServiceOptions.PathIn(dir);
+        File.WriteAllText(path, """
+            {"schemaVersion":1,"arguments":["--agents","claude,kimi","--claude-model","remembered",
+            "--no-peers","--no-peer-turn-replies","--upstream-acp-v2","codex-acp"]}
+            """);
+        var remembered = RememberedServiceOptions.ReadValues(dir);
+        var migrated = JsonNode.Parse(File.ReadAllText(path))!;
+        Assert.AreEqual(2, (int?)migrated["schemaVersion"]);
+        Assert.IsNull(migrated["arguments"]);
+        CollectionAssert.AreEqual(new[] { "claude", "kimi" },
+            migrated["options"]!["agents"]!.AsArray().Select(n => (string)n!).ToArray());
+        Assert.AreEqual(false, (bool?)migrated["options"]!["peerTurnReplies"]);
+
+        var command = CommandLine.Parse(["--claude-model", "flag", "--agents", "claude", "--peer-turn-replies"]);
+        var effective = ServiceSettings.Load(dir, command, out var snapshot, remembered);
+        Assert.AreEqual("flag", effective.ClaudeModel);
+        CollectionAssert.AreEqual(new[] { "claude" }, effective.Agents);
+        Assert.IsTrue(effective.NoPeers);
+        Assert.IsTrue(effective.PeerTurnReplies);
+        Assert.IsTrue(effective.UpstreamAcpV2.SetEquals(["codex-acp"]));
+        Assert.AreEqual("flag", (string?)snapshot["options"]!["noPeers"]!["source"]);
+        Assert.AreEqual("flag", (string?)snapshot["options"]!["claudeModel"]!["source"]);
+        CollectionAssert.DoesNotContain(RememberedServiceOptions.Read(dir).ToArray(), "--pipe");
+    }
+
+    [TestMethod]
+    public void RememberedOptionsRejectInvalidSchemaWithoutTouchingIt()
+    {
+        var dir = TestDirs.New();
+        var path = RememberedServiceOptions.PathIn(dir);
+        var invalidSchema = """{"schemaVersion":"bad","options":{}}""";
+        File.WriteAllText(path, invalidSchema);
+        Assert.AreEqual(0, RememberedServiceOptions.ReadValues(dir).Count);
+        Assert.AreEqual(invalidSchema, File.ReadAllText(path));
+
+        foreach (var (json, key) in new[]
+        {
+            ("""{"schemaVersion":2,"options":{"noPeers":"true"}}""", "noPeers"),
+            ("""{"schemaVersion":2,"options":{"pipe":"unsafe"}}""", "pipe"),
+        })
+        {
+            File.WriteAllText(path, json);
+            var error = Assert.ThrowsExactly<InvalidDataException>(() => RememberedServiceOptions.ReadValues(dir));
+            StringAssert.Contains(error.Message, $"{path} ({key})");
+            Assert.AreEqual(json, File.ReadAllText(path));
+        }
+
+        var legacy = """{"schemaVersion":1,"arguments":["--hosts","bad"]}""";
+        File.WriteAllText(path, legacy);
+        Assert.ThrowsExactly<UsageException>(() => RememberedServiceOptions.ReadValues(dir));
+        Assert.AreEqual(legacy, File.ReadAllText(path));
+    }
+
+    [TestMethod]
+    public void MultiplePeerEnvironmentOptionsRetainTheirOrder()
+    {
+        var line = CommandLine.Parse(["peer", "add", "--env", "A=one", "--env", "B=two", "machine", "--", "ssh", "-T"]);
+        CollectionAssert.AreEqual(new[] { "A=one", "B=two" }, line.Values("--env").ToArray());
+        CollectionAssert.AreEqual(new[] { "machine", "ssh", "-T" }, line.Arguments);
+    }
+
+    [TestMethod]
+    public void DetachedStarterUsesRememberedLayerAndPreservesExplicitArguments()
+    {
+        var dir = FileIn("""{"claudeModel":"file","agents":["claude","codex"]}""");
+        File.WriteAllText(RememberedServiceOptions.PathIn(dir),
+            """{"schemaVersion":1,"arguments":["--claude-model","remembered","--agents","claude,kimi"]}""");
+        var supplied = new[] { "--pipe", "test-pipe", "--data", dir, "--claude-model", "flag" };
+        IReadOnlyList<string>? started = null;
+        ServiceLaunch.Start("test-pipe", "service", supplied, true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.StartProcess, startProcess: (_, args) => { started = args.ToArray(); return true; });
+        Assert.IsNotNull(started);
+        CollectionAssert.AreEqual(new[] { "--pipe", "test-pipe", "--data", dir, "--claude-model", "flag", "--remembered-options" }, started.ToArray());
+        var line = CommandLine.Parse(started.ToArray());
+        var remembered = RememberedServiceOptions.ReadValues(dir);
+        var effective = ServiceSettings.Load(dir, line, out var snapshot, remembered);
+        Assert.AreEqual("flag", effective.ClaudeModel);
+        CollectionAssert.AreEqual(new[] { "claude", "kimi" }, effective.Agents);
+        Assert.AreEqual("flag", (string?)snapshot["options"]!["agents"]!["source"]);
+        Assert.AreEqual(2, (int?)JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!["schemaVersion"]);
+    }
+
+    [TestMethod]
+    public void DocumentedServiceOptionsAndExamplesMatchCommandDeclarations()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "docs", "service-protocol.md"))) root = root.Parent;
+        Assert.IsNotNull(root);
+        var protocol = File.ReadAllText(Path.Combine(root.FullName, "docs", "service-protocol.md"));
+        var start = protocol.IndexOf("Command line: " + (char)96, StringComparison.Ordinal);
+        Assert.IsTrue(start >= 0);
+        var end = protocol.IndexOf((char)96, start + "Command line: ".Length + 1);
+        Assert.IsTrue(end > start);
+        var usage = protocol[start..end];
+        var documented = System.Text.RegularExpressions.Regex.Matches(usage, @"--[a-z][a-z0-9-]*")
+            .Select(m => m.Value).Distinct(StringComparer.Ordinal).ToArray();
+        CollectionAssert.AreEquivalent(CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).Append("--console").ToArray(), documented);
+
+        foreach (var name in CommandLine.ServiceValues)
+        {
+            var value = name switch
+            {
+                "--default-agent" or "--agents" => "claude",
+                "--unload-after" => "2",
+                "--claude-transport" => "headless",
+                "--claude-channels" => "ask",
+                "--hosts" or "--ahp" => "on",
+                _ => "sample",
+            };
+            Assert.AreEqual(value, CommandLine.Parse([name, value]).Value(name), name);
+        }
+        foreach (var name in CommandLine.ServiceFlags.Append("--console"))
+            Assert.IsTrue(CommandLine.Parse([name]).Flag(name), name);
+
+        var gettingStarted = File.ReadAllText(Path.Combine(root.FullName, "docs", "getting-started.md"));
+        var examples = System.Text.RegularExpressions.Regex.Matches(gettingStarted,
+            "(?m)^& \"[^\"\\r\\n]*Gorynych\\.Service\\.exe\" (?<args>[^\\r\\n]+)$");
+        Assert.IsTrue(examples.Count >= 5, "expected the documented PowerShell service examples");
+        foreach (System.Text.RegularExpressions.Match example in examples)
+        {
+            var args = example.Groups["args"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            Assert.IsNotNull(CommandLine.Parse(args), example.Value);
+        }
+    }
+
+    [TestMethod]
+    public async Task ResumedServiceKeepsTheMigratedOptionsAndExplicitOverrides()
+    {
+        var dir = FileIn("""{"claudeModel":"file","agents":["claude","codex"],"noPeers":false}""");
+        var path = RememberedServiceOptions.PathIn(dir);
+        File.WriteAllText(path, """
+            {"schemaVersion":1,"arguments":["--claude-model","remembered","--agents","claude,kimi","--no-peers","--hosts","off"]}
+            """);
+        var pipe = "settings-resume-" + Guid.NewGuid().ToString("N");
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(),
+            ["serve", "--data", dir, "--pipe", pipe, "--remembered-options", "--claude-model", "flag"])
+            { UseShellExecute = false, CreateNoWindow = true })!;
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            JsonObject? status = null;
+            while (status is null && !process.HasExited && DateTime.UtcNow < deadline)
+            {
+                status = (await StatusCommand.ProbeAsync(pipe, readOnly: false, deadline: TimeSpan.FromSeconds(1))).Status;
+                if (status is null) await Task.Delay(50);
+            }
+            Assert.IsNotNull(status, "the isolated service did not start");
+            var snapshot = status["_meta"]!["gorynych/serviceSettings"]!["options"]!;
+            Assert.AreEqual("flag", (string?)snapshot["claudeModel"]!["value"]);
+            Assert.AreEqual("flag", (string?)snapshot["claudeModel"]!["source"]);
+            Assert.AreEqual(true, (bool?)snapshot["noPeers"]!["value"]);
+            CollectionAssert.AreEqual(new[] { "claude", "kimi" },
+                snapshot["agents"]!["value"]!.AsArray().Select(n => (string)n!).ToArray());
+            var stored = JsonNode.Parse(File.ReadAllText(path))!;
+            Assert.AreEqual(2, (int?)stored["schemaVersion"]);
+            Assert.AreEqual("flag", (string?)stored["options"]!["claudeModel"]);
+            Assert.AreEqual(true, (bool?)stored["options"]!["noPeers"]);
+        }
+        finally
+        {
+            if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public void CommandLineRejectsLegacyInvalidFormsAndPreservesLiteralValues()
+    {
+        foreach (var args in new[]
+        {
+            new[] { "--no-peers", "true" },
+            new[] { "--", "serve" },
+            new[] { "--hosts=on" },
+            new[] { "--pipe", "--data", "x" },
+            new[] { "--pipe", "--help" },
+            new[] { "peer", "add", "--data", "d", "--help", "--", "host", "ssh" },
+        })
+        {
+            var oldError = Assert.ThrowsExactly<UsageException>(() => LegacyCommandLine.Parse(args));
+            var newError = Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(args));
+            Assert.AreEqual(oldError.Problem, newError.Problem, string.Join(" ", args));
+        }
+        Assert.AreEqual("@literal", CommandLine.Parse(["--claude-model", "@literal"]).Value("--claude-model"));
+        Assert.AreEqual("-h", CommandLine.Parse(["--claude-model", "-h"]).Value("--claude-model"));
+        var forwarded = CommandLine.Parse(["peer", "add", "host", "--", "ssh", "--help"]);
+        CollectionAssert.AreEqual(new[] { "host", "ssh", "--help" }, forwarded.Arguments);
+    }
+
+    [TestMethod]
+    public void OfflineStatusReadsLegacyOptionsWithoutMigratingThem()
+    {
+        var dir = FileIn("{}");
+        var path = RememberedServiceOptions.PathIn(dir);
+        var original = """{"schemaVersion":1,"arguments":["--hosts","off"]}""";
+        File.WriteAllText(path, original);
+        var settings = StatusCommand.Report("unused", dir, null, [])["json"]!["settings"]!;
+        Assert.IsNull(settings["error"]);
+        Assert.AreEqual(original, File.ReadAllText(path));
+        Assert.IsFalse(File.Exists(path + ".lock"));
+    }
+
+    [TestMethod]
+    public void ConcurrentLegacyReadersMigrateOnceWithoutLosingValues()
+    {
+        var dir = TestDirs.New();
+        var path = RememberedServiceOptions.PathIn(dir);
+        File.WriteAllText(path, """{"schemaVersion":1,"arguments":["--hosts","off","--no-peers"]}""");
+        Parallel.For(0, 8, _ =>
+        {
+            var values = RememberedServiceOptions.ReadValues(dir);
+            Assert.AreEqual("off", values["hosts"].GetValue<string>());
+            Assert.IsTrue(values["noPeers"].GetValue<bool>());
+        });
+        var result = JsonNode.Parse(File.ReadAllText(path))!;
+        Assert.AreEqual(2, (int?)result["schemaVersion"]);
+        Assert.AreEqual("off", (string?)result["options"]!["hosts"]);
+        Assert.AreEqual(true, (bool?)result["options"]!["noPeers"]);
+    }
+
+    [TestMethod]
+    public void TaskStartUsesTaskArgumentsWithoutRememberedLayer()
+    {
+        var dir = FileIn("""{"claudeModel":"file"}""");
+        RememberedServiceOptions.Write(dir, ["--claude-model", "remembered"]);
+        var starts = 0;
+        var way = ServiceLaunch.Start("test-pipe", "service", ["--data", dir], true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.RunTask, runTask: _ => { starts++; return null; });
+        Assert.AreEqual(ServiceLaunch.Way.RunTask, way);
+        Assert.AreEqual(1, starts);
+        var taskOptions = ServiceSettings.Load(dir, CommandLine.Parse(["--hosts", "off"]));
+        Assert.AreEqual("file", taskOptions.ClaudeModel);
+    }
+
+    [TestMethod]
+    public void RollbackArgumentsAcceptNumericPortInExponentNotation()
+    {
+        var dir = TestDirs.New();
+        File.WriteAllText(RememberedServiceOptions.PathIn(dir), """{"schemaVersion":2,"options":{"ahp":9e3}}""");
+        CollectionAssert.AreEqual(new[] { "--ahp", "9000" }, RememberedServiceOptions.Read(dir).ToArray());
     }
 
     [TestMethod]

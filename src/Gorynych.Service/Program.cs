@@ -102,11 +102,13 @@ if (DataFolder.Refusal(dataDirectory) is { } refused)
 }
 ServiceOptions options;
 System.Text.Json.Nodes.JsonObject settingsSnapshot;
+Dictionary<string, System.Text.Json.Nodes.JsonNode> rememberedValues = [];
 try
 {
-    options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
+    if (line.Flag("--remembered-options")) rememberedValues = RememberedServiceOptions.ReadValues(dataDirectory);
+    options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot, rememberedValues);
 }
-catch (InvalidDataException e)
+catch (Exception e) when (e is InvalidDataException or UsageException)
 {
     try
     {
@@ -123,7 +125,8 @@ catch (InvalidDataException e)
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
 // What this start runs with, so `start --all` brings the service back the same way.
-RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
+foreach (var (key, value) in RememberedServiceOptions.PersistentValues(line)) rememberedValues[key] = value;
+RememberedServiceOptions.WriteValues(dataDirectory, rememberedValues);
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);
 // Every session's journal, the peer tokens and the logs are the user's alone (Codex's sandbox could read them).
 var closed = DataFolder.Protect(dataDirectory);

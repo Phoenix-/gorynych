@@ -14,7 +14,7 @@ internal sealed class UsageException(string? problem) : Exception(problem ?? "us
 /// Every option must be one the command knows, and an option that takes a value must have one,
 /// so a typo or <c>--help</c> never starts the service in the foreground.
 /// </summary>
-internal sealed class CommandLine
+internal sealed class LegacyCommandLine
 {
     public const int UsageExitCode = 2;
 
@@ -110,7 +110,7 @@ internal sealed class CommandLine
 
     readonly List<(string Name, string? Value)> options = [];
 
-    CommandLine(string? command, string? action)
+    LegacyCommandLine(string? command, string? action)
     {
         Command = command;
         Action = action;
@@ -137,7 +137,7 @@ internal sealed class CommandLine
     static bool IsUpstreamAdapter(string name) => name is "claude-acp" or "codex-acp";
 
     /// <exception cref="UsageException">The command line is wrong, or asks for help.</exception>
-    public static CommandLine Parse(string[] args)
+    public static LegacyCommandLine Parse(string[] args)
     {
         var command = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
         var rest = command is null ? 0 : 1;
@@ -220,7 +220,7 @@ internal sealed class CommandLine
                 throw new UsageException($"unknown command '{command}'");
         }
 
-        var line = new CommandLine(command, action);
+        var line = new LegacyCommandLine(command, action);
         for (var i = rest; i < args.Length; i++)
         {
             var name = args[i];

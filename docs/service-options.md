@@ -1,21 +1,22 @@
 # Typed service options
 
-**Status:** stage 1 implemented. Stage 2 is pending.
+**Status:** stages 1 and 2 implemented.
 
 Before stage 1, each service option existed as a string in three places.
 
-- **The command line.** `src/Shared/CommandLine.cs` is our own parser. It knows each command's
-  options and checks fixed values. Before stage 1, `Program.cs` and the starters read options directly with
+- **The command line.** The former parser knew each command's options and checked fixed values.
+  Before stage 1, `Program.cs` and the starters read options directly with
   `line.Value("--x")` and `line.Flag("--x")`.
 - **`<data>/settings.json`.** These are the per-machine options, with
   [a schema](schemas/service-settings.schema.json). Before stage 1, `ServiceSettings.Load` turned the file back
   into arguments and parsed them alongside the explicit ones.
-- **`<data>/service-options.json`.** These are the explicit flags of the last start, kept as an
-  argv. `start --all`, `update` and `status` replay them.
+- **`<data>/service-options.json`.** Before stage 2, this kept the explicit flags of the last
+  start as argv. Starters now read a typed options object and migrate version 1 once.
 
 The precedence rules (explicit flag over file over default) and the conversions were spread over
 `Program.cs`, `ServiceSettings`, `ServiceLaunch`, `ManagementCommand`, `UpdateCommand`,
 `StatusCommand` and `SetupTask`. Stage 1 centralizes binding and precedence in the shared typed model.
+Stage 2 declares commands with System.CommandLine and retains the version 1 parser for migration and diagnostics.
 
 ## Standards
 
@@ -66,11 +67,13 @@ that the build adds no trim or AOT warnings.
 - **The layers, lowest first:**
   1. built-in defaults;
   2. `settings.json`;
-  3. the remembered options of the last start, only when a starter brings the service back
+  3. the remembered options of the last start, only when a starter launches a detached service
      (`start --all`, `update`, a bridge's start);
   4. the explicit options of this command line.
 
-  This is today's precedence. The remembered options keep their present meaning: a `restart`
+  A logon-task start uses the task's registered arguments and `settings.json`, including when
+  a starter runs that task. It records those explicit arguments as the new remembered options.
+  The remembered options keep their present meaning: a `restart`
   after a manual `--hosts off` still runs with hosts off. `pipe`, `data` and `console` stay
   command-line only and are never remembered.
 - **Errors stay as strict as today.** An unknown key, a malformed file or an invalid value

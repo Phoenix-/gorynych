@@ -22,14 +22,17 @@ internal static class ServiceSettings
             .Where(n => !Excluded.Contains(n) && n != "--no-peer-turn-replies")
             .ToDictionary(Key, n => n, StringComparer.Ordinal);
 
-    internal static ServiceOptions FromCommandLine(CommandLine command) => Bind(null, command, FlagValues(command));
+    internal static ServiceOptions FromCommandLine(CommandLine command) => Bind(null, command, [], FlagValues(command));
 
-    internal static ServiceOptions Load(string directory, CommandLine command, out JsonObject snapshot)
+    internal static ServiceOptions Load(string directory, CommandLine command, out JsonObject snapshot, Dictionary<string, JsonNode>? rememberedValues = null)
     {
         var path = Path.Combine(directory, "settings.json");
         var flags = FlagValues(command);
+        var remembered = rememberedValues ?? new Dictionary<string, JsonNode>(StringComparer.Ordinal);
         var entries = new JsonObject();
         snapshot = new JsonObject { ["path"] = path, ["found"] = false, ["options"] = entries };
+        foreach (var (keyName, value) in remembered)
+            entries[keyName] = Entry(value.DeepClone(), "flag");
         foreach (var (keyName, value) in flags)
             entries[keyName] = Entry(value.DeepClone(), "flag");
 
@@ -38,8 +41,15 @@ internal static class ServiceSettings
         try
         {
             try { content = File.ReadAllText(path); }
-            catch (FileNotFoundException) { return Bind(null, command, flags); }
-            catch (DirectoryNotFoundException) { return Bind(null, command, flags); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            if (content is null)
+            {
+                key = "defaultAgent/agents";
+                var absent = Bind(null, command, remembered, flags);
+                ServiceOptions.ValidateOfferedAgent(absent.DefaultAgent, absent.Agents);
+                return absent;
+            }
             snapshot["found"] = true;
             using var json = JsonDocument.Parse(content);
             if (json.RootElement.ValueKind != JsonValueKind.Object)
@@ -59,7 +69,7 @@ internal static class ServiceSettings
                 ValidateValue(option, property.Value);
             }
             key = "defaultAgent/agents";
-            var options = Bind(content, command, flags);
+            var options = Bind(content, command, remembered, flags);
             ServiceOptions.ValidateOfferedAgent(options.DefaultAgent, options.Agents);
             return options;
         }
@@ -74,7 +84,7 @@ internal static class ServiceSettings
 
     static JsonObject Entry(JsonNode? value, string source) => new() { ["value"] = value, ["source"] = source };
 
-    static Dictionary<string, JsonNode> FlagValues(CommandLine command)
+    internal static Dictionary<string, JsonNode> FlagValues(CommandLine command)
     {
         var flags = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
         // Keep the snapshot's existing order and let a negative reply flag win in either CLI order.
@@ -97,22 +107,25 @@ internal static class ServiceSettings
         return flags;
     }
 
-    static ServiceOptions Bind(string? content, CommandLine command, Dictionary<string, JsonNode> flags)
+    static ServiceOptions Bind(string? content, CommandLine command, Dictionary<string, JsonNode> remembered, Dictionary<string, JsonNode> flags)
     {
         using var stream = content is null ? null : new MemoryStream(Encoding.UTF8.GetBytes(content));
         var builder = new ConfigurationBuilder();
         if (stream is not null) builder.AddJsonStream(stream);
-        var root = builder.AddInMemoryCollection(ConfigurationValues(flags)).Build();
+        var root = builder.AddInMemoryCollection(ConfigurationValues(remembered))
+            .AddInMemoryCollection(ConfigurationValues(flags)).Build();
+        var supplied = new Dictionary<string, JsonNode>(remembered, StringComparer.Ordinal);
+        foreach (var (key, value) in flags) supplied[key] = value;
         var options = root.Get<ServiceOptions>(o => o.ErrorOnUnknownConfiguration = true) ?? new();
-        var upstream = flags.TryGetValue("upstreamAcpV2", out var flag)
-            ? flag is JsonArray explicitNames ? ReadNames(explicitNames) : ["claude-acp", "codex-acp"]
+        var upstream = supplied.TryGetValue("upstreamAcpV2", out var flag)
+            ? flag is JsonArray explicitNames ? ReadNames(explicitNames) : flag.GetValue<bool>() ? ["claude-acp", "codex-acp"] : []
             : bool.TryParse(options.UpstreamAcpV2Value, out var enabled)
                 ? enabled ? ["claude-acp", "codex-acp"] : []
                 : root.GetSection("upstreamAcpV2").Get<string[]>() ?? [];
         // By default Configuration merges array indexes. An explicit list replaces the whole file value.
         return options with
         {
-            Agents = flags.TryGetValue("agents", out var names) ? ReadNames((JsonArray)names) : options.Agents,
+            Agents = supplied.TryGetValue("agents", out var names) ? ReadNames((JsonArray)names) : options.Agents,
             UpstreamAcpV2 = new HashSet<string>(upstream, StringComparer.Ordinal),
             ExplicitOptions = command.ServiceOptionTokens(),
         };
@@ -135,7 +148,7 @@ internal static class ServiceSettings
 
     // The configuration providers flatten scalars to strings. Validate JSON kinds and value
     // spelling first, even for a file option that a flag will override.
-    static void ValidateValue(string option, JsonElement value)
+    internal static void ValidateValue(string option, JsonElement value)
     {
         string? argument;
         if (option is "--agents" or "--upstream-acp-v2" && value.ValueKind == JsonValueKind.Array)
