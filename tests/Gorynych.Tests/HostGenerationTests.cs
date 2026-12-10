@@ -28,6 +28,8 @@ public sealed class HostGenerationTests
         }
         else if (disabled) args = [.. args, "--no-peer-turn-replies"];
         var start = new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true };
+        var environmentReport = Path.Combine(cwd, "guard-environment.txt");
+        start.Environment["GORYNYCH_TEST_ENV_REPORT"] = environmentReport;
         start.Environment["PATH"] = string.Join(Path.PathSeparator,
             InstallHarness("claude", ClaudeHeadlessTests.FakeClaude()),
             InstallHarness("codex", ReportHostProbe.Executable()),
@@ -60,6 +62,7 @@ public sealed class HostGenerationTests
                 var session = await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
                     new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, ct);
                 var sessionId = (string)session!["sessionId"]!;
+                if (adapter == "claude") Assert.AreEqual("absent", File.ReadAllText(environmentReport));
                 var status = await rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
                 var agent = status!["agents"]!.AsArray().Single(a => (string?)a!["name"] == adapter)!;
                 var host = agent["hosts"]!.AsArray().Single(h => h!["sessions"]!.AsArray().Any(s => (string?)s == sessionId))!;

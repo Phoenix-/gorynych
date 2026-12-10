@@ -9,6 +9,11 @@ using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
 
+// Consume the test runner guard at this process boundary. Hosts, bridges and agents
+// started by the service inherit its normal environment.
+var testIsolation = Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") == "1";
+if (testIsolation) Environment.SetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION", null);
+
 // The commands and their options: CommandLine.Usage. A wrong command line, or --help, prints the
 // usage and exits with 2; it never runs the service.
 CommandLine line;
@@ -22,7 +27,7 @@ catch (UsageException e)
     Console.Error.Write(CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
-if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") == "1" &&
+if (testIsolation &&
     line.Command is null or "start" or "stop" or "update" or "restart" or "shutdown" or "status" or "acp" or "host" or "task")
 {
     var isolated = ServiceSettings.FromCommandLine(line);
