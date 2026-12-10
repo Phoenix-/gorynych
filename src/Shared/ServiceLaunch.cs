@@ -54,9 +54,8 @@ internal static class ServiceLaunch
                 {
                     var command = CommandLine.Parse([.. args]);
                     var directory = ServiceSettings.FromCommandLine(command).Data is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
-                    ServiceSettings.Load(directory, command, out _, RememberedServiceOptions.ReadValues(directory));
+                    ServiceSettings.Load(directory, command);
                 }
-                if (validateSettings) args = [.. args, "--remembered-options"];
                 log($"starting the service ({exe} {string.Join(' ', args.Select(DetachedProcess.Quote))})");
                 if (!(startProcess ?? DetachedProcess.Start)(exe, args))
                     warn("the process cannot break away from its job; closing its parent may stop the service and its sessions");

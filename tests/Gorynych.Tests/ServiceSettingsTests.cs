@@ -150,60 +150,40 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
-    public void LegacyRememberedOptionsMigrateAndRemainTheirOwnLayer()
+    public void RememberedOptionsRemainCompatibleWithVersionOne()
     {
-        var dir = FileIn("""{"agents":["claude","codex","omp"],"claudeModel":"file","noPeers":false,"peerTurnReplies":true}""");
-        var path = RememberedServiceOptions.PathIn(dir);
-        File.WriteAllText(path, """
-            {"schemaVersion":1,"arguments":["--agents","claude,kimi","--claude-model","remembered",
-            "--no-peers","--no-peer-turn-replies","--upstream-acp-v2","codex-acp"]}
-            """);
-        var remembered = RememberedServiceOptions.ReadValues(dir);
-        var migrated = JsonNode.Parse(File.ReadAllText(path))!;
-        Assert.AreEqual(2, (int?)migrated["schemaVersion"]);
-        Assert.IsNull(migrated["arguments"]);
-        CollectionAssert.AreEqual(new[] { "claude", "kimi" },
-            migrated["options"]!["agents"]!.AsArray().Select(n => (string)n!).ToArray());
-        Assert.AreEqual(false, (bool?)migrated["options"]!["peerTurnReplies"]);
-
-        var command = CommandLine.Parse(["--claude-model", "flag", "--agents", "claude", "--peer-turn-replies"]);
-        var effective = ServiceSettings.Load(dir, command, out var snapshot, remembered);
-        Assert.AreEqual("flag", effective.ClaudeModel);
-        CollectionAssert.AreEqual(new[] { "claude" }, effective.Agents);
-        Assert.IsTrue(effective.NoPeers);
-        Assert.IsTrue(effective.PeerTurnReplies);
-        Assert.IsTrue(effective.UpstreamAcpV2.SetEquals(["codex-acp"]));
-        Assert.AreEqual("flag", (string?)snapshot["options"]!["noPeers"]!["source"]);
-        Assert.AreEqual("flag", (string?)snapshot["options"]!["claudeModel"]!["source"]);
-        CollectionAssert.DoesNotContain(RememberedServiceOptions.Read(dir).ToArray(), "--pipe");
+        var dir = FileIn("{}");
+        string[] args = ["--hosts", "off", "--no-peers", "--agents", "claude,kimi"];
+        RememberedServiceOptions.Write(dir, args);
+        var json = JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!;
+        Assert.AreEqual(1, (int?)json["schemaVersion"]);
+        CollectionAssert.AreEqual(args, json["arguments"]!.AsArray().Select(n => (string)n!).ToArray());
+        CollectionAssert.AreEqual(args, RememberedServiceOptions.Read(dir).ToArray());
+        Assert.IsNull(json["options"]);
     }
 
     [TestMethod]
-    public void RememberedOptionsRejectInvalidSchemaWithoutTouchingIt()
+    public void InvalidRememberedArgumentsAreIgnoredAndUnchanged()
     {
-        var dir = TestDirs.New();
-        var path = RememberedServiceOptions.PathIn(dir);
-        var invalidSchema = """{"schemaVersion":"bad","options":{}}""";
-        File.WriteAllText(path, invalidSchema);
-        Assert.AreEqual(0, RememberedServiceOptions.ReadValues(dir).Count);
-        Assert.AreEqual(invalidSchema, File.ReadAllText(path));
-
-        foreach (var (json, key) in new[]
-        {
-            ("""{"schemaVersion":2,"options":{"noPeers":"true"}}""", "noPeers"),
-            ("""{"schemaVersion":2,"options":{"pipe":"unsafe"}}""", "pipe"),
-        })
+        var dir = TestDirs.New(); var path = RememberedServiceOptions.PathIn(dir);
+        foreach (var json in new[] { "not json", "{\"schemaVersion\":2,\"options\":{}}", "{\"schemaVersion\":1,\"arguments\":[\"--hosts\",\"bad\"]}", "{\"schemaVersion\":1,\"arguments\":[true]}" })
         {
             File.WriteAllText(path, json);
-            var error = Assert.ThrowsExactly<InvalidDataException>(() => RememberedServiceOptions.ReadValues(dir));
-            StringAssert.Contains(error.Message, $"{path} ({key})");
+            Assert.AreEqual(0, RememberedServiceOptions.Read(dir).Count);
             Assert.AreEqual(json, File.ReadAllText(path));
         }
+    }
 
-        var legacy = """{"schemaVersion":1,"arguments":["--hosts","bad"]}""";
-        File.WriteAllText(path, legacy);
-        Assert.AreEqual(0, RememberedServiceOptions.ReadValues(dir).Count);
-        Assert.AreEqual(legacy, File.ReadAllText(path));
+    [TestMethod]
+    public async Task RollbackLaunchesWithDefaultsWhenRememberedArgumentsAreCorrupt()
+    {
+        var dir = TestDirs.New(); DataFolder.Claim(dir); File.WriteAllText(RememberedServiceOptions.PathIn(dir), "{broken");
+        IReadOnlyList<string>? started = null;
+        var result = await ManagementCommand.StartServiceAsync("test-pipe", dir, "old-service", TimeSpan.FromSeconds(1),
+            RememberedServiceOptions.Read(dir), validateSettings: false, decision: ServiceLaunch.Way.StartProcess,
+            startProcess: (_, args) => { started = args.ToArray(); return true; }, ready: () => Task.FromResult(true));
+        Assert.AreEqual(ManagementCommand.StartResult.Ready, result);
+        CollectionAssert.AreEqual(new[] { "--pipe", "test-pipe", "--data", dir }, started!.ToArray());
     }
 
     [TestMethod]
@@ -215,24 +195,16 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
-    public void DetachedStarterUsesRememberedLayerAndPreservesExplicitArguments()
+    public void DetachedStarterReplaysVersionOneArguments()
     {
-        var dir = FileIn("""{"claudeModel":"file","agents":["claude","codex"]}""");
-        File.WriteAllText(RememberedServiceOptions.PathIn(dir),
-            """{"schemaVersion":1,"arguments":["--claude-model","remembered","--agents","claude,kimi"]}""");
-        var supplied = new[] { "--pipe", "test-pipe", "--data", dir, "--claude-model", "flag" };
+        var dir = FileIn("{}");
+        RememberedServiceOptions.Write(dir, ["--hosts", "off", "--no-peers"]);
+        var args = new[] { "--pipe", "test-pipe", "--data", dir }.Concat(RememberedServiceOptions.Read(dir)).ToArray();
         IReadOnlyList<string>? started = null;
-        ServiceLaunch.Start("test-pipe", "service", supplied, true, _ => { }, _ => { },
-            decision: ServiceLaunch.Way.StartProcess, startProcess: (_, args) => { started = args.ToArray(); return true; });
-        Assert.IsNotNull(started);
-        CollectionAssert.AreEqual(new[] { "--pipe", "test-pipe", "--data", dir, "--claude-model", "flag", "--remembered-options" }, started.ToArray());
-        var line = CommandLine.Parse(started.ToArray());
-        var remembered = RememberedServiceOptions.ReadValues(dir);
-        var effective = ServiceSettings.Load(dir, line, out var snapshot, remembered);
-        Assert.AreEqual("flag", effective.ClaudeModel);
-        CollectionAssert.AreEqual(new[] { "claude", "kimi" }, effective.Agents);
-        Assert.AreEqual("flag", (string?)snapshot["options"]!["agents"]!["source"]);
-        Assert.AreEqual(2, (int?)JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!["schemaVersion"]);
+        ServiceLaunch.Start("test-pipe", "service", args, true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.StartProcess, startProcess: (_, values) => { started = values.ToArray(); return true; });
+        CollectionAssert.AreEqual(args, started!.ToArray());
+        Assert.IsFalse(started!.Contains("--remembered-options"));
     }
 
     [TestMethod]
@@ -279,21 +251,15 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
-    public async Task ResumedServiceKeepsTheMigratedOptionsAndExplicitOverrides()
+    public async Task ResumedServiceRunsRememberedArguments()
     {
-        var dir = FileIn("""{"claudeModel":"file","agents":["claude","codex"],"noPeers":false}""");
-        var path = RememberedServiceOptions.PathIn(dir);
-        File.WriteAllText(path, """
-            {"schemaVersion":1,"arguments":["--claude-model","remembered","--agents","claude,kimi","--no-peers","--hosts","off"]}
-            """);
-        var pipe = "settings-resume-" + Guid.NewGuid().ToString("N");
-        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(),
-            ["serve", "--data", dir, "--pipe", pipe, "--remembered-options", "--claude-model", "flag"])
-            { UseShellExecute = false, CreateNoWindow = true })!;
+        var dir = FileIn("{}"); var pipe = "settings-resume-" + Guid.NewGuid().ToString("N");
+        RememberedServiceOptions.Write(dir, ["--hosts", "off", "--no-peers"]);
+        var args = new[] { "serve", "--data", dir, "--pipe", pipe }.Concat(RememberedServiceOptions.Read(dir)).ToArray();
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true })!;
         try
         {
-            var deadline = DateTime.UtcNow.AddSeconds(15);
-            JsonObject? status = null;
+            var deadline = DateTime.UtcNow.AddSeconds(15); JsonObject? status = null;
             while (status is null && !process.HasExited && DateTime.UtcNow < deadline)
             {
                 status = (await StatusCommand.ProbeAsync(pipe, readOnly: false, deadline: TimeSpan.FromSeconds(1))).Status;
@@ -301,20 +267,10 @@ public sealed class ServiceSettingsTests
             }
             Assert.IsNotNull(status, "the isolated service did not start");
             var snapshot = status["_meta"]!["gorynych/serviceSettings"]!["options"]!;
-            Assert.AreEqual("flag", (string?)snapshot["claudeModel"]!["value"]);
-            Assert.AreEqual("flag", (string?)snapshot["claudeModel"]!["source"]);
             Assert.AreEqual(true, (bool?)snapshot["noPeers"]!["value"]);
-            CollectionAssert.AreEqual(new[] { "claude", "kimi" },
-                snapshot["agents"]!["value"]!.AsArray().Select(n => (string)n!).ToArray());
-            var stored = JsonNode.Parse(File.ReadAllText(path))!;
-            Assert.AreEqual(2, (int?)stored["schemaVersion"]);
-            Assert.AreEqual("flag", (string?)stored["options"]!["claudeModel"]);
-            Assert.AreEqual(true, (bool?)stored["options"]!["noPeers"]);
+            CollectionAssert.AreEqual(new[] { "--hosts", "off", "--no-peers" }, RememberedServiceOptions.Read(dir).ToArray());
         }
-        finally
-        {
-            if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
-        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
     }
 
     [TestMethod]
@@ -356,21 +312,12 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
-    public void ConcurrentLegacyReadersMigrateOnceWithoutLosingValues()
+    public void ConcurrentReadersKeepVersionOneArguments()
     {
         var dir = TestDirs.New();
-        var path = RememberedServiceOptions.PathIn(dir);
-        File.WriteAllText(path, """{"schemaVersion":1,"arguments":["--hosts","off","--no-peers"]}""");
-        Parallel.For(0, 8, _ =>
-        {
-            var values = RememberedServiceOptions.ReadValues(dir);
-            Assert.AreEqual("off", values["hosts"].GetValue<string>());
-            Assert.IsTrue(values["noPeers"].GetValue<bool>());
-        });
-        var result = JsonNode.Parse(File.ReadAllText(path))!;
-        Assert.AreEqual(2, (int?)result["schemaVersion"]);
-        Assert.AreEqual("off", (string?)result["options"]!["hosts"]);
-        Assert.AreEqual(true, (bool?)result["options"]!["noPeers"]);
+        RememberedServiceOptions.Write(dir, ["--hosts", "off", "--no-peers"]);
+        Parallel.For(0, 8, _ => CollectionAssert.AreEqual(new[] { "--hosts", "off", "--no-peers" }, RememberedServiceOptions.Read(dir).ToArray()));
+        Assert.AreEqual(1, (int?)JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!["schemaVersion"]);
     }
 
     [TestMethod]
@@ -388,11 +335,75 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
-    public void RollbackArgumentsAcceptNumericPortInExponentNotation()
+    public void CommandSelectionRejectsDirectivesAndMisplacedOptions()
     {
-        var dir = TestDirs.New();
-        File.WriteAllText(RememberedServiceOptions.PathIn(dir), """{"schemaVersion":2,"options":{"ahp":9e3}}""");
-        CollectionAssert.AreEqual(new[] { "--ahp", "9000" }, RememberedServiceOptions.Read(dir).ToArray());
+        foreach (var args in new[]
+        {
+            new[] { "[suggest]" }, new[] { "[diagram]" }, new[] { "[other]" },
+            new[] { "--pipe", "example", "shutdown" }, new[] { "--hosts:on" },
+            new[] { "--upstream-acp-v2:" }, new[] { "peer", "add", "--", "machine", "ssh" },
+        }) Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(args), string.Join(" ", args));
+        Assert.AreEqual("/?", CommandLine.Parse(["--claude-model", "/?"]).Value("--claude-model"));
+        Assert.IsNull(Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["/?"])).Problem);
+        Assert.AreEqual("shutdown", CommandLine.Parse(["shutdown", "--pipe", "example"]).Command);
+        var peer = CommandLine.Parse(["peer", "add", "machine", "--", "ssh"]);
+        Assert.AreEqual("peer", peer.Command); Assert.AreEqual("add", peer.Action);
+    }
+
+    [TestMethod]
+    public async Task DirectiveCannotStartAnIsolatedService()
+    {
+        var dir = FileIn("{}"); var pipe = "directive-test-" + Guid.NewGuid().ToString("N");
+        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["[suggest]", "--data", dir, "--pipe", pipe, "--hosts", "off"])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var process = Process.Start(info)!; var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(2, process.ExitCode); Assert.IsFalse(string.IsNullOrEmpty(await stderr));
+            Assert.IsFalse(File.Exists(RememberedServiceOptions.PathIn(dir)));
+            Assert.IsNull(await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(250)));
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
+    public async Task LosingServiceDoesNotOverwriteOwnersRememberedOptions()
+    {
+        var dir = FileIn("{}"); var pipe = "ownership-test-" + Guid.NewGuid().ToString("N");
+        Process Start(params string[] extra) => Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(),
+            new[] { "serve", "--data", dir, "--pipe", pipe, "--hosts", "off" }.Concat(extra))
+            { UseShellExecute = false, CreateNoWindow = true })!;
+        using var owner = Start(); Process? competitor = null;
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            while (DateTime.UtcNow < deadline && !owner.HasExited)
+            {
+                await using var connection = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(300));
+                if (connection is not null) break;
+                await Task.Delay(50);
+            }
+            Assert.IsFalse(owner.HasExited, "owner exited before starting");
+            CollectionAssert.AreEqual(new[] { "--hosts", "off" }, RememberedServiceOptions.Read(dir).ToArray());
+            competitor = Start("--no-peers");
+            await competitor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));
+            Assert.AreEqual(3, competitor.ExitCode);
+            CollectionAssert.AreEqual(new[] { "--hosts", "off" }, RememberedServiceOptions.Read(dir).ToArray());
+        }
+        finally
+        {
+            if (competitor is not null) { if (!competitor.HasExited) { competitor.Kill(entireProcessTree: true); await competitor.WaitForExitAsync(); } competitor.Dispose(); }
+            if (!owner.HasExited) { owner.Kill(entireProcessTree: true); await owner.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public void IsolationGuardRecognizesDefaultDirectoryWithTrailingSeparator()
+    {
+        Assert.IsTrue(DataFolder.IsDefaultPath(DataFolder.DefaultPath() + Path.DirectorySeparatorChar));
+        Assert.IsFalse(DataFolder.IsDefaultPath(TestDirs.New()));
     }
 
     [TestMethod]

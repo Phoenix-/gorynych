@@ -22,13 +22,13 @@ public sealed class MachinePeerTests
     public void CliAddsListsAndRemovesACommand()
     {
         var dir = TestDirs.New();
-        Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "--env", "K=", "--", "work", "ssh", "-T", "work", "Gorynych.Service.exe peer"])));
+        Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "--env", "K=", "work", "--", "ssh", "-T", "work", "Gorynych.Service.exe peer"])));
         var entry = PeerConfiguration.Read(PeerConfiguration.PathIn(dir)).Single();
         Assert.AreEqual("work", entry.Name);
         CollectionAssert.AreEqual(new[] { "-T", "work", "Gorynych.Service.exe peer" }, entry.Args.ToArray());
         Assert.AreEqual("", entry.Env.Single().Value);
         Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "list", "--data", dir])));
-        Assert.AreEqual(1, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "--", "WORK", "ssh"])));
+        Assert.AreEqual(1, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "WORK", "--", "ssh"])));
         Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "remove", "--data", dir, "work"])));
         Assert.AreEqual(0, PeerConfiguration.Read(PeerConfiguration.PathIn(dir)).Count);
         Assert.AreEqual(0, PeerCommand.Manage(CommandLine.Parse(["peer", "add", "--data", dir, "work", "--", "ssh", "-T", "work", "Gorynych.Service.exe peer"])));

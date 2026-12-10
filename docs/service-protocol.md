@@ -108,8 +108,9 @@ reference [the schema](https://raw.githubusercontent.com/Phoenix-/gorynych/main/
 `noChannel`, `noPeers`, `peerTurnReplies` and `completionAuto` are booleans. Other keys are strings,
 including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `hosts`, the
 `completion*` scopes and the executable overrides. The schema lists all keys and allowed values.
-Explicit command-line options win over remembered options on a starter, then file values, then built-in
-defaults. The service binds these layers to its shared [typed options](service-options.md).
+Explicit command-line options override file values and built-in defaults. Detached management
+starters replay remembered arguments as explicit options. The service binds these values to its
+shared [typed options](service-options.md).
 A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
 values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
 the key. Before a detached launch, the starter checks the file against the service arguments and
@@ -117,10 +118,10 @@ reports errors without waiting for the pipe. After an update rollback, the resto
 own configuration. A service that starts directly or via the logon task
 also records startup settings errors in its service log. The file is read on each service start,
 including restart/update, and changes take effect at the next start.
-The service writes explicitly supplied behavioral options as a typed object in `service-options.json`.
-A bridge, update or `start --all` launching a detached service reads those options as a separate layer.
-A logon-task start uses its registered arguments and `settings.json` and records those arguments.
-A version 1 arguments file is migrated when a starter reads it.
+After acquiring the service mutex, the service records explicitly supplied behavioral options as a
+version 1 `arguments` array in `service-options.json`. Detached `update` and `start --all` starts
+replay those arguments. A logon-task start uses its registered arguments and `settings.json` and
+records those arguments. Invalid remembered arguments are ignored with a diagnostic.
 `status` shows the settings path, whether it was found at service start and each supplied effective
 value and source (`file` or `flag`); `--json` exposes this in `settings`. When the running service
 does not provide this snapshot, the path and current file presence are shown and options are unavailable.

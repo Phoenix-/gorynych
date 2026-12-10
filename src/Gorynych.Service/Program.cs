@@ -36,8 +36,7 @@ if (testIsolation &&
     if (!line.Flag("--pipe") || string.IsNullOrEmpty(isolated.Pipe) || string.Equals(isolated.Pipe, GorynychProtocol.DefaultPipeName,
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
         needsData && (!line.Flag("--data") || string.IsNullOrEmpty(isolated.Data) ||
-            string.Equals(Path.GetFullPath(isolated.Data), DataFolder.DefaultPath(),
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+            DataFolder.IsDefaultPath(isolated.Data)))
     {
         Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
         return 2;
@@ -102,11 +101,9 @@ if (DataFolder.Refusal(dataDirectory) is { } refused)
 }
 ServiceOptions options;
 System.Text.Json.Nodes.JsonObject settingsSnapshot;
-Dictionary<string, System.Text.Json.Nodes.JsonNode> rememberedValues = [];
 try
 {
-    if (line.Flag("--remembered-options")) rememberedValues = RememberedServiceOptions.ReadValues(dataDirectory);
-    options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot, rememberedValues);
+    options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
 }
 catch (Exception e) when (e is InvalidDataException or UsageException)
 {
@@ -124,9 +121,6 @@ catch (Exception e) when (e is InvalidDataException or UsageException)
 }
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
-// What this start runs with, so `start --all` brings the service back the same way.
-foreach (var (key, value) in RememberedServiceOptions.PersistentValues(line)) rememberedValues[key] = value;
-RememberedServiceOptions.WriteValues(dataDirectory, rememberedValues);
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);
 // Every session's journal, the peer tokens and the logs are the user's alone (Codex's sandbox could read them).
 var closed = DataFolder.Protect(dataDirectory);
@@ -177,6 +171,9 @@ if (!owned)
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
     return 3;
 }
+
+// Only the owner may record its arguments; a losing competing start must not replace them.
+RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
 
 var state = LoadState(Path.Combine(dataDirectory, "service.json"));
 ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId}, pipe {pipeName}, data {dataDirectory}, build {serviceBuild} (read in {buildTook.TotalMilliseconds:0} ms)");

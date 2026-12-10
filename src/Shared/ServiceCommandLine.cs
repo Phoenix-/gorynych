@@ -126,7 +126,6 @@ internal sealed class CommandLine
                 break;
         }
         option.Description = description;
-        if (name == "--remembered-options") option.Hidden = true;
         option.Validators.Add(r =>
         {
             if (name != "--env" && r.IdentifierTokenCount > 1) r.AddError($"{name} may be specified once");
@@ -138,6 +137,7 @@ internal sealed class CommandLine
     static RootCommand Build(out Dictionary<Command, Dictionary<string, Option>> declarations, bool hasSeparator, int trailingCount = 0, string[]? rawArgs = null)
     {
         var root = new RootCommand("Run the Gorynych service or a management command.");
+        root.Directives.Clear();
         root.Options.Remove(root.Options.First(o => o.Name == "--version"));
         root.SetAction(_ => 0);
         var registry = new Dictionary<Command, Dictionary<string, Option>>();
@@ -160,7 +160,7 @@ internal sealed class CommandLine
             if (positional) command.Add(new Argument<string[]>("arguments") { Arity = ArgumentArity.ZeroOrMore });
             command.Validators.Add(result =>
             {
-                if (rawArgs?.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal) && a.Contains('=')) is { } joined)
+                if (rawArgs?.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal) && (a.Contains('=') || a.Contains(':'))) is { } joined)
                     result.AddError($"Options require separate values: '{joined}'");
                 bool Has(string name) => symbols.TryGetValue(name, out var option) && result.GetResult(option) is { IdentifierTokenCount: > 0 };
                 string? Text(string name) => symbols.TryGetValue(name, out var option) ? result.GetResult(option)?.Tokens.FirstOrDefault()?.Value : null;
@@ -173,14 +173,14 @@ internal sealed class CommandLine
                     result.AddError("setup --agents requires distinct supported adapter names");
                 var count = positional ? result.GetValue<string[]>("arguments")?.Length ?? 0 : 0;
                 if (command.Name == "update" && count != 1) result.AddError("update requires one local archive or URL");
-                if (command.Name == "add" && (!hasSeparator || count > 1 || trailingCount < (count == 0 ? 2 : 1))) result.AddError("peer add requires <machine> -- <command>");
+                if (command.Name == "add" && (!hasSeparator || count != 1 || trailingCount < 1)) result.AddError("peer add requires <machine> -- <command>");
                 if (command.Name == "remove" && count != 1) result.AddError("peer remove requires <machine>");
                 if (command.Name == "list" && count != 0) result.AddError("peer list takes no arguments");
                 if (command.Name is "task" or "ahp") result.AddError($"{command.Name} requires a subcommand");
             });
             registry.Add(command, symbols);
         }
-        var serviceFlags = ServiceFlags.Concat(["--console", "--remembered-options"]).ToArray();
+        var serviceFlags = ServiceFlags.Concat(["--console"]).ToArray();
         Declare(root, ServiceValues, serviceFlags);
         Command Add(Command parent, string name, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
@@ -221,17 +221,27 @@ internal sealed class CommandLine
         var peerAdd = args.Length >= 2 && args[0] == "peer" && args[1] == "add";
         var root = Build(out var declarations, peerAdd && separator >= 0, peerAdd && separator >= 0 ? args.Length - separator - 1 : 0, peerAdd && separator >= 0 ? args[..separator] : args);
         var parsedArgs = peerAdd && separator >= 0 ? args[..separator] : args;
-        var input = parsedArgs.Select((a, i) => a == "/?" || i == 0 && a == "help" ? "--help" : a).ToArray();
+        var valueOptions = declarations.Values.SelectMany(d => d.Values)
+            .Where(o => o.Arity.MaximumNumberOfValues > 0).Select(o => o.Name).ToHashSet(StringComparer.Ordinal);
+        var input = parsedArgs.Select((a, i) =>
+            (a == "/?" && (i == 0 || !valueOptions.Contains(parsedArgs[i - 1]))) || i == 0 && a == "help" ? "--help" : a).ToArray();
         var result = root.Parse(input, new ParserConfiguration { EnablePosixBundling = false, ResponseFileTokenReplacer = null });
         var helpText = result.Errors.Count > 0 || result.Action is HelpAction ? HelpText(result) : null;
+        // System.CommandLine still tokenizes unknown directives even with an empty registry.
+        if (result.Tokens.Any(t => t.Type == TokenType.Directive) ||
+            input.Length > 0 && input[0].StartsWith('[') && input[0].EndsWith(']'))
+            throw new UsageException("Directives are not supported", helpText);
         if (result.Action is HelpAction) throw new UsageException(null, helpText);
         if (!peerAdd && separator >= 0) throw new UsageException("Unexpected --", helpText);
         if (result.Errors.Count > 0) throw new UsageException(string.Join(Environment.NewLine, result.Errors.Select(e => e.Message)), helpText);
         var selected = result.CommandResult.Command;
-        var commandName = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
-        if (commandName == "serve") commandName = null;
-        var action = commandName is "peer" or "task" or "ahp" && args.Length > 1 &&
-            args[1] is "add" or "remove" or "list" or "install" or "uninstall" or "address" ? args[1] : null;
+        var path = new List<string>();
+        for (SymbolResult? current = result.CommandResult; current is CommandResult command; current = current.Parent)
+            if (command.Command != root) path.Insert(0, command.Command.Name);
+        if (path.Count > 0 && result.Tokens.TakeWhile(t => t.Type != TokenType.Command).Any(t => t.Type == TokenType.Option))
+            throw new UsageException("Options must follow their command", helpText);
+        var commandName = path.Count == 0 || path[0] == "serve" ? null : path[0];
+        var action = path.Count > 1 ? path[1] : null;
         var line = new CommandLine(commandName, action);
         var symbols = declarations[selected];
         var valuesByName = new Dictionary<string, Queue<string?>>(StringComparer.Ordinal);

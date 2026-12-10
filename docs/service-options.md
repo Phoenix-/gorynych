@@ -10,13 +10,13 @@ Before stage 1, each service option existed as a string in three places.
 - **`<data>/settings.json`.** These are the per-machine options, with
   [a schema](schemas/service-settings.schema.json). Before stage 1, `ServiceSettings.Load` turned the file back
   into arguments and parsed them alongside the explicit ones.
-- **`<data>/service-options.json`.** Before stage 2, this kept the explicit flags of the last
-  start as argv. Starters now read a typed options object and migrate version 1 once.
+- **`<data>/service-options.json`.** Version 1 stores the explicit behavioral arguments of the
+  last start that acquired the service mutex. Detached management starters replay those arguments; it is not a configuration layer.
 
 The precedence rules (explicit flag over file over default) and the conversions were spread over
 `Program.cs`, `ServiceSettings`, `ServiceLaunch`, `ManagementCommand`, `UpdateCommand`,
 `StatusCommand` and `SetupTask`. Stage 1 centralizes binding and precedence in the shared typed model.
-Stage 2 declares commands, validation and help with System.CommandLine. The same declarations parse version 1 options for migration.
+Stage 2 declares commands, validation and help with System.CommandLine. Remembered arguments remain in version 1 for rollback compatibility.
 
 ## Standards
 
@@ -67,9 +67,8 @@ that the build adds no trim or AOT warnings.
 - **The layers, lowest first:**
   1. built-in defaults;
   2. `settings.json`;
-  3. the remembered options of the last start, only when a starter launches a detached service
-     (`start --all`, `update`, a bridge's start);
-  4. the explicit options of this command line.
+  3. the explicit options of this command line, including remembered arguments replayed by a
+     detached management starter (`start --all` or `update`).
 
   A logon-task start uses the task's registered arguments and `settings.json`, including when
   a starter runs that task. It records those explicit arguments as the new remembered options.
@@ -105,7 +104,7 @@ that the build adds no trim or AOT warnings.
      - the source in the snapshot;
      - that an existing `settings.json` and existing task arguments give the same effective
        options as before.
-2. **System.CommandLine and remembered options as a layer.**
+2. **System.CommandLine and compatible remembered arguments.**
    - Every command is declared in System.CommandLine:
      - the service (no command, or `serve`);
      - `acp`, `peers`, `host`, `status`, `doctor`, `setup`, `stop`, `start`, `update`, `restart`,
@@ -118,9 +117,9 @@ that the build adds no trim or AOT warnings.
      - the optional value of `--upstream-acp-v2`;
      - the duration syntax of `--timeout`.
    - `CommandLine.cs` is removed.
-   - `service-options.json` becomes `schemaVersion: 2`, with an `options` object in the
-     `settings.json` key format instead of an argv. A starter reads it as layer 3. A version 1
-     file is read once through the parser and rewritten.
+   - `service-options.json` remains `schemaVersion: 1` with an `arguments` array. Detached
+     management starters replay it as explicit arguments; invalid files are ignored with a diagnostic.
+     A task start uses the task's registered arguments.
    - The usage text in `service-protocol.md` and `getting-started.md` is regenerated from the
      declarations.
 

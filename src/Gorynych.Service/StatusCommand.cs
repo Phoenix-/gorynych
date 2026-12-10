@@ -380,14 +380,9 @@ internal static class StatusCommand
         }
 
         CommandLine command;
-        try { command = CommandLine.Parse([.. RememberedServiceOptions.Read(dataDirectory, migrate: false)]); }
+        try { command = CommandLine.Parse([.. RememberedServiceOptions.Read(dataDirectory)]); }
         catch (UsageException) { command = CommandLine.Parse([]); }
-        catch (InvalidDataException e)
-        {
-            settings["found"] = File.Exists(path);
-            settings["error"] = e.Message;
-            return settings;
-        }
+
 
         try
         {

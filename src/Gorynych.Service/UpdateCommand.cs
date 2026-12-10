@@ -427,7 +427,7 @@ internal static class UpdateCommand
             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
             Console.Error.WriteLine("gorynych update: no bridge started the service; trying to start it");
             var launch = await StartAfterRestartAsync(() => ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe,
-                TimeSpan.FromSeconds(30)));
+                TimeSpan.FromSeconds(30), RememberedServiceOptions.Read(dataDirectory)));
             if (launch.Deferred) return launch;
             service = await WaitForStatusAsync(pipe, TimeSpan.FromSeconds(15), ct)
                 ?? throw new PackageException("the new service did not answer on its pipe");

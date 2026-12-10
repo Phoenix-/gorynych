@@ -213,7 +213,7 @@ internal static class ManagementCommand
                 return 0;
             }
             Console.WriteLine($"gorynych start: no service is running on pipe {pipe}; starting it.");
-            var launch = await StartServiceAsync(pipe, directory);
+            var launch = await StartServiceAsync(pipe, directory, extraArguments: RememberedServiceOptions.Read(directory));
             if (launch != StartResult.Ready)
             {
                 Console.Error.WriteLine("gorynych start: the service was not started; the stopped-all marker was left in place.");
