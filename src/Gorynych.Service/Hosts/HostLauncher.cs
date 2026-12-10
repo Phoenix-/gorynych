@@ -39,7 +39,7 @@ public sealed class ProcessHostLauncher(string exe, string pipe, string dataDire
     /// </summary>
     public bool IsAlive(string adapter, string slot)
     {
-        if (HostNames.IsHeld(pipe, adapter, slot)) return true;
+        if (HostNames.IsHeld(pipe, adapter, slot, dataDirectory)) return true;
         lock (gate) return started.TryGetValue(Key(adapter, slot), out var host) && host.Process is { } process && !process.HasExited;
     }
 
@@ -125,11 +125,16 @@ public static class HostNames
     public static NamedWaitHandleOptions MutexOptions => new() { CurrentUserOnly = true, CurrentSessionOnly = false };
 
     /// <summary>Whether a host of the adapter holds its mutex: it runs.</summary>
-    public static bool IsHeld(string servicePipe, string adapter, string slot = "")
+    public static bool IsHeld(string servicePipe, string adapter, string slot, string dataDirectory)
     {
-        if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var mutex)) return false;
-        mutex.Dispose();
-        return true;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var mutex)) return false;
+            mutex.Dispose();
+            return true;
+        }
+        using var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(servicePipe, adapter, slot), TimeSpan.Zero);
+        return candidate is null;
     }
 
     /// <summary>The token file in the service's data folder, which only the user can read.</summary>

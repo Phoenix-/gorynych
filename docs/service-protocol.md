@@ -2492,6 +2492,8 @@ own, and one more host for what no session has open (the list, deleting a sessio
 open); a session's host starts as the session opens and stops as it closes (idle unload, delete).
 Numbers and cursors are per host.
 
+On Unix, the service and its hosts use persistent exclusive locks in the protected data folder. Before binding, the service checks whether the socket already has a server. Two simultaneous first starts using different data folders can still race between that check and binding.
+
 **Platforms.** Hosts build everywhere, and are on by default on Windows and Linux. On Linux they
 were tried on 11 November 2026 in WSL (Ubuntu 24.04) with real host processes and a stand-in Kimi
 whose turn is slow, as no agent is installed there: a restart in the middle of the turn left the

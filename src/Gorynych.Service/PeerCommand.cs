@@ -13,12 +13,28 @@ internal static class PeerCommand
         var directory = ManagementCommand.DataDirectory(ServiceSettings.FromCommandLine(line));
         if (DataFolder.Refusal(directory) is { } refusal) { Console.Error.WriteLine(refusal); return 2; }
         var path = PeerConfiguration.PathIn(directory);
+        if (!OperatingSystem.IsWindows() && line.Action == "list" && !File.Exists(path)) return 0;
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
-        using var gate = new Mutex(false, "Gorynych.PeerConfiguration." + hash);
+        using var gate = OperatingSystem.IsWindows() ? new Mutex(false, "Gorynych.PeerConfiguration." + hash) : null;
+        FileStream? fileGate = null;
         var held = false;
         try
         {
-            try { held = gate.WaitOne(TimeSpan.FromSeconds(10)); } catch (AbandonedMutexException) { held = true; }
+            if (gate is not null)
+            {
+                try { held = gate.WaitOne(TimeSpan.FromSeconds(10)); } catch (AbandonedMutexException) { held = true; }
+            }
+            else
+            {
+                if (line.Action != "list")
+                {
+                    Directory.CreateDirectory(directory);
+                    DataFolder.Claim(directory);
+                    if (DataFolder.Protect(directory) is { Failed: true } initialProtection) throw new IOException(initialProtection.Said);
+                }
+                fileGate = UnixFileLock.Acquire(directory, UnixFileLock.PeerKey, TimeSpan.FromSeconds(10));
+                held = fileGate is not null;
+            }
             if (!held) throw new IOException("Timed out waiting for another peer configuration command");
             var entries = PeerConfiguration.Read(path);
             if (line.Action == "list")
@@ -63,7 +79,7 @@ internal static class PeerCommand
             Console.Error.WriteLine($"gorynych peer: {e.Message}");
             return 1;
         }
-        finally { if (held) gate.ReleaseMutex(); }
+        finally { fileGate?.Dispose(); if (held && gate is not null) gate.ReleaseMutex(); }
     }
 
     internal static async Task<int> BridgeAsync(CommandLine line)
