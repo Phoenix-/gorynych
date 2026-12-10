@@ -2509,6 +2509,7 @@ public sealed partial class Conductor : IAsyncDisposable
         await uiMetadataGate.WaitAsync(ct); held = true;
         try
         {
+            JsonNode? legacyMembershipBefore = null; string? legacySession = null;
             if (!client.ServiceGroups && method == GorynychProtocol.MethodGroupsDelete)
             {
                 var legacyProject = Required(parameters, "projectKey"); var legacyId = Required(parameters, "groupId");
@@ -2519,7 +2520,19 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!client.ServiceGroups && method == GorynychProtocol.MethodAttributesPatch && parameters?["patch"] is JsonObject legacyPatch)
             {
                 parameters = parameters.DeepClone();
-                ResolveLegacyAttributes(parameters["patch"]!.AsObject());
+                var patch = parameters["patch"]!.AsObject();
+                if (legacyPatch[GorynychProtocol.MetaGroup] is JsonObject groupPatch)
+                {
+                    var sessionId = Required(parameters, "sessionId");
+                    var current = uiMetadata.Get(sessionId);
+                    legacySession = sessionId;
+                    legacyMembershipBefore = current[GorynychProtocol.MetaGroup]?.DeepClone();
+                    var existing = uiMetadata.LegacyAttributes(current);
+                    var merged = existing[GorynychProtocol.MetaGroup] as JsonObject ?? new JsonObject();
+                    UiMetadataStore.Merge(merged, groupPatch);
+                    patch[GorynychProtocol.MetaGroup] = merged.DeepClone();
+                    ResolveLegacyAttributes(patch);
+                }
             }
             if (client.ServiceGroups && method == GorynychProtocol.MethodAttributesPatch &&
                 parameters?["patch"]?[GorynychProtocol.MetaGroup] is JsonObject modernGroup && modernGroup.ContainsKey("projectKey"))
@@ -2538,6 +2551,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 await uiMetadataGate.WaitAsync(ct); held = true;
             }
             if (fenced) ConfirmCompletionMembershipMutation(pending, verdict);
+            if (legacySession is not null && !JsonNode.DeepEquals(legacyMembershipBefore, uiMetadata.Get(legacySession)[GorynychProtocol.MetaGroup]))
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Membership changed during mutation; retry");
             if (targetGroup is not null && uiMetadata.InstanceForGroup(targetGroup) != targetInstance)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "Group changed during mutation; retry");
             switch (method)
@@ -2562,7 +2577,11 @@ public sealed partial class Conductor : IAsyncDisposable
                     var project = client.ServiceGroups ? "" : Required(parameters, "projectKey");
                     var id = Required(parameters, "groupId");
                     var name = Required(parameters, "name");
-                    if (client.ServiceGroups ? uiMetadata.Set(project, id, name) : uiMetadata.LegacySet(project, id, name)) NotifyGroups();
+                    if (client.ServiceGroups ? uiMetadata.Set(project, id, name) : uiMetadata.LegacySet(project, id, name))
+                    {
+                        var globalId = client.ServiceGroups ? id : uiMetadata.ResolveLegacyGroup(project, id)!;
+                        NotifyGroups(uiMetadata.LegacyProjectsFor(globalId));
+                    }
                     return new JsonObject { ["group"] = new JsonObject { ["groupId"] = id, ["name"] = name } };
                 }
                 case GorynychProtocol.MethodGroupsDelete:
@@ -2571,16 +2590,26 @@ public sealed partial class Conductor : IAsyncDisposable
                     var requested = Required(parameters, "groupId");
                     var idToDelete = requested;
                     if (idToDelete is null) { applied = true; return new JsonObject(); }
+                    var projects = uiMetadata.LegacyProjectsFor(idToDelete);
                     var affected = uiMetadata.Delete(project, idToDelete, out var changed);
                     foreach (var id in affected)
                         if (store.Get(id) is { Deleted: false } record) await PublishAttributesAsync(record, uiMetadata.Get(id));
-                    if (changed) NotifyGroups();
+                    if (changed) NotifyGroups(projects);
                     applied = true; return new JsonObject();
                 }
                 case GorynychProtocol.MethodGroupsMove:
+                {
                     if (!client.ServiceGroups) throw new JsonRpcException(JsonRpcException.MethodNotFound, method);
-                    if (uiMetadata.Move(Required(parameters, "groupId"), Required(parameters, "direction"))) NotifyGroups();
+                    var before = uiMetadata.List("");
+                    if (uiMetadata.Move(Required(parameters, "groupId"), Required(parameters, "direction")))
+                    {
+                        var after = uiMetadata.List("");
+                        var changedIds = before.Where((item, index) => !JsonNode.DeepEquals(item, after[index]))
+                            .Select(item => (string)item!["groupId"]!);
+                        NotifyGroups(changedIds.SelectMany(uiMetadata.LegacyProjectsFor).Distinct(StringComparer.Ordinal));
+                    }
                     return new JsonObject();
+                }
                 default: throw new JsonRpcException(JsonRpcException.MethodNotFound, method);
             }
         }
@@ -2588,10 +2617,15 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { if (held) uiMetadataGate.Release(); if (fenced) EndCompletionMembershipMutation(applied); }
     }
 
-    void NotifyGroups()
+    void NotifyGroups(IEnumerable<string> projects)
     {
+        var affected = projects.ToArray();
         foreach (var client in clients.Keys)
-            if (client.Init is not null && client.ServiceGroups) client.Notify(GorynychProtocol.MethodGroupsChanged, new JsonObject());
+            if (client.Init is not null)
+            {
+                if (client.ServiceGroups) client.Notify(GorynychProtocol.MethodGroupsChanged, new JsonObject());
+                else foreach (var project in affected) client.Notify(GorynychProtocol.MethodGroupsChanged, new JsonObject { ["projectKey"] = project });
+            }
     }
 
     async Task PublishAttributesAsync(SessionRecord record, JsonObject attributes)

@@ -2685,7 +2685,8 @@ it is persisted before the answer and is not sent to the adapter. Attributes are
 metadata, survive archive and restart, and can be edited without loading a native session.
 
 The service advertises `agentCapabilities._meta["gorynych/serviceGroups"] = true`. Clients
-opt in with `clientCapabilities._meta["gorynych/serviceGroups"] = true`. The following
+opt in with `clientCapabilities._meta["gorynych/serviceGroups"] = true` on ACP v1, or
+`capabilities._meta["gorynych/serviceGroups"] = true` on ACP v2. The opt-in is per connection. The following
 contract applies to opted-in clients; the catalog belongs to the service identity and is
 shared across agent scopes and projects. `_gorynych/groups/list {}` returns
 `{groups: [{groupId, name, instanceId, order}]}` in ascending order. `instanceId` is an
@@ -2701,8 +2702,8 @@ must reference an existing group.
 Clients without the opt-in use the legacy `{projectKey, groupId}` form and a project-keyed
 catalog view. Their list, set, delete and membership writes resolve through instance-bound
 legacy aliases, never by the bare ID. A new legacy set creates an alias and a separate group
-if the ID is already in use. Legacy clients receive no `groups_changed` notification;
-they must refresh the catalog themselves. Attributes are projected back to a deterministic
+if the ID is already in use. Legacy clients receive `_gorynych/groups_changed {projectKey}`
+for each affected alias project. Attributes are projected back to a deterministic
 legacy alias where one exists; a service group with no legacy alias is omitted from the
 legacy attribute view. A stale alias cannot attach to a deleted and recreated group.
 An alias for a deleted legacy group is retained as a tombstone; a legacy `set` cannot

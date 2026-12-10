@@ -176,7 +176,7 @@ internal sealed class ClientConnection
     public bool TakesNotices => IsV2 || Init?.ClientCapabilities?.Session?.Notices is not null;
     public bool TakesSubagents => IsV2 || Init?.ClientCapabilities?.Subagents is not null;
     public bool TakesTerminalOutput => Init?.ClientCapabilities?.Meta?["terminal_output"] is JsonValue v && v.TryGetValue<bool>(out var enabled) && enabled;
-    internal bool ServiceGroups => Init?.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups] is JsonValue v && v.TryGetValue<bool>(out var enabled) && enabled;
+    internal bool ServiceGroups { get; private set; }
     internal void ProjectAttributes(JsonNode? metadata)
     {
         if (!ServiceGroups && metadata?[GorynychProtocol.MetaAttributes] is JsonObject attrs)
@@ -255,6 +255,8 @@ internal sealed class ClientConnection
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent '{scope}'. Known: {string.Join(", ", conductor.Agents.Keys)}");
                 }
                 IsV2 = chooseV2;
+                var groupCapability = IsV2 ? request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.CapServiceGroups] : Init.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups];
+                ServiceGroups = groupCapability is JsonValue flag && flag.TryGetValue<bool>(out var serviceGroups) && serviceGroups;
                 if (IsV2 && request.Params?["capabilities"]?["elicitation"]?["form"] is JsonObject)
                 {
                     Init.ClientCapabilities ??= new ClientCapabilities();

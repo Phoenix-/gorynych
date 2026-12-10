@@ -123,6 +123,7 @@ sealed class TestClient : IAsyncDisposable
 
     /// <summary>The methods of the other notifications received, in order.</summary>
     public List<string> Notices { get; } = [];
+    public List<(string Method, JsonNode? Params)> NoticePayloads { get; } = [];
 
     public InitializeResponse? Initialized { get; private set; }
     public List<ElicitationFormMode> Forms { get; } = [];
@@ -173,7 +174,7 @@ sealed class TestClient : IAsyncDisposable
             else if (method == GorynychProtocol.MethodSessionsChanged && p is JsonObject change)
                 lock (client.Changes) client.Changes.Add(change);
             else
-                lock (client.Notices) client.Notices.Add(method);
+                lock (client.Notices) { client.Notices.Add(method); client.NoticePayloads.Add((method, p?.DeepClone())); }
             return Task.CompletedTask;
         };
         client.Rpc.RequestHandler = async (req, ct) =>

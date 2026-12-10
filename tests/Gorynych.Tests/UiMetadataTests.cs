@@ -10,6 +10,35 @@ namespace Gorynych.Tests;
 public sealed class UiMetadataTests
 {
     [TestMethod]
+    public async Task LegacyMergePatchPreservesProjectAndHiddenModernGroup()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "t", PeerServerCommand = ["svc", "peers"] }, [agent.Adapter]);
+        await using var legacy = await TestClient.ConnectAsync(service, agent: "kimi");
+        await using var modern = await TestClient.ConnectAsync(service, agent: "kimi", serviceGroups: true);
+        foreach (var id in new[] { "a", "b" }) await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsSet, new JsonObject { ["projectKey"] = "p", ["groupId"] = id, ["name"] = id });
+        var session = await legacy.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAttributes] = JsonNode.Parse("""{"gorynych/group":{"projectKey":"p","groupId":"a"}}""") } });
+        await modern.Rpc.RequestAsync<LoadSessionRequest, LoadSessionResponse>(AcpMethods.Agent.SessionLoad, new LoadSessionRequest { SessionId = session.SessionId, Cwd = Path.GetTempPath(), McpServers = [] });
+        await legacy.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = session.SessionId, Prompt = [new TextContent { Text = "hello" }] });
+        var result = await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch, new JsonObject { ["sessionId"] = session.SessionId, ["patch"] = JsonNode.Parse("""{"gorynych/group":{"groupId":"b"}}""") });
+        Assert.IsTrue(JsonNode.DeepEquals(result!["attributes"]![GorynychProtocol.MetaGroup], JsonNode.Parse("""{"projectKey":"p","groupId":"b"}""")));
+        for (int i = 0; i < 100 && !modern.Snapshot().Any(x => (string?)x["_meta"]?[GorynychProtocol.MetaAttributes]?[GorynychProtocol.MetaGroup]?["groupId"] == "b"); i++) await Task.Delay(20);
+        Assert.IsTrue(modern.Snapshot().Any(x => JsonNode.DeepEquals(x["_meta"]?[GorynychProtocol.MetaAttributes]?[GorynychProtocol.MetaGroup], JsonNode.Parse("""{"groupId":"b"}"""))));
+        Assert.IsTrue(legacy.Snapshot().Any(x => JsonNode.DeepEquals(x["_meta"]?[GorynychProtocol.MetaAttributes]?[GorynychProtocol.MetaGroup], JsonNode.Parse("""{"projectKey":"p","groupId":"b"}"""))));
+        var oldList = await legacy.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new ListSessionsRequest());
+        var newList = await modern.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new ListSessionsRequest());
+        Assert.IsTrue(JsonNode.DeepEquals(oldList.Sessions.Single().Meta![GorynychProtocol.MetaAttributes]![GorynychProtocol.MetaGroup], JsonNode.Parse("""{"projectKey":"p","groupId":"b"}""")));
+        Assert.IsTrue(JsonNode.DeepEquals(newList.Sessions.Single().Meta![GorynychProtocol.MetaAttributes]![GorynychProtocol.MetaGroup], JsonNode.Parse("""{"groupId":"b"}""")));
+        await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsSet, new JsonObject { ["groupId"] = "private", ["name"] = "Private" });
+        await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch, new JsonObject { ["sessionId"] = session.SessionId, ["patch"] = JsonNode.Parse("""{"gorynych/group":{"groupId":"private"}}""") });
+        result = await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesPatch, new JsonObject { ["sessionId"] = session.SessionId, ["patch"] = new JsonObject { ["label"] = "kept" } });
+        Assert.IsNull(result!["attributes"]![GorynychProtocol.MetaGroup]);
+        result = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodAttributesGet, new JsonObject { ["sessionId"] = session.SessionId });
+        Assert.AreEqual("private", (string?)result!["attributes"]![GorynychProtocol.MetaGroup]!["groupId"]);
+        Assert.AreEqual("kept", (string?)result["attributes"]!["label"]);
+    }
+
+    [TestMethod]
     public async Task GlobalDeleteFencesPreUpgradeClaimForRemappedGroup()
     {
         var dir = TestDirs.New(); var instance = Guid.NewGuid().ToString("N");
@@ -47,6 +76,14 @@ public sealed class UiMetadataTests
         Assert.AreEqual(2, all!["groups"]!.AsArray().Count);
         var bId = conductor.UiMetadata.ResolveLegacyGroup("b", "same")!;
         Assert.AreNotEqual("same", bId);
+        await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsSet, new JsonObject { ["groupId"] = bId, ["name"] = "From modern" });
+        for (int i = 0; i < 100; i++)
+        {
+            bool received; lock (legacy.Notices) received = legacy.NoticePayloads.Any(n => n.Method == GorynychProtocol.MethodGroupsChanged && JsonNode.DeepEquals(n.Params, new JsonObject { ["projectKey"] = "b" }));
+            if (received) break;
+            await Task.Delay(20);
+        }
+        lock (legacy.Notices) Assert.IsTrue(legacy.NoticePayloads.Any(n => n.Method == GorynychProtocol.MethodGroupsChanged && JsonNode.DeepEquals(n.Params, new JsonObject { ["projectKey"] = "b" })));
         await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsSet, new JsonObject { ["projectKey"] = "b", ["groupId"] = "same", ["name"] = "Renamed" });
         all = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject());
         Assert.AreEqual("Alpha", (string?)all!["groups"]!.AsArray().Single(x => (string?)x!["groupId"] == "same")!["name"]);
@@ -61,7 +98,9 @@ public sealed class UiMetadataTests
         Assert.AreEqual(bId, (string?)all!["groups"]![0]!["groupId"]);
         for (int i = 0; i < 100 && !modern.Notices.Contains(GorynychProtocol.MethodGroupsChanged); i++) await Task.Delay(20);
         CollectionAssert.Contains(modern.Notices, GorynychProtocol.MethodGroupsChanged);
-        Assert.IsFalse(legacy.Notices.Contains(GorynychProtocol.MethodGroupsChanged));
+        for (int i = 0; i < 100 && !legacy.Notices.Contains(GorynychProtocol.MethodGroupsChanged); i++) await Task.Delay(20);
+        lock (legacy.Notices) Assert.IsTrue(legacy.NoticePayloads.Any(n => n.Method == GorynychProtocol.MethodGroupsChanged && JsonNode.DeepEquals(n.Params, new JsonObject { ["projectKey"] = "b" })));
+        lock (modern.Notices) Assert.IsTrue(modern.NoticePayloads.Any(n => n.Method == GorynychProtocol.MethodGroupsChanged && JsonNode.DeepEquals(n.Params, new JsonObject())));
         await legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsDelete, new JsonObject { ["projectKey"] = "b", ["groupId"] = "same" });
         all = await modern.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject());
         Assert.AreEqual("same", (string?)all!["groups"]![0]!["groupId"]);

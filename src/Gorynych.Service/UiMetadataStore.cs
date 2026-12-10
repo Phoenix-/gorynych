@@ -71,6 +71,14 @@ internal sealed class UiMetadataStore
         return mapped is not null && (string?)Groups(doc)[mapped]?["instanceId"] == (string?)alias?["instanceId"] ? mapped : null;
     }
     internal string? ResolveLegacyGroup(string project, string id) { lock (gate) return LegacyId(state, project, id); }
+    internal string[] LegacyProjectsFor(string id)
+    {
+        lock (gate)
+            return state["legacyGroups"] is JsonObject projects
+                ? projects.Where(p => p.Value is JsonObject entries && entries.Any(e => LegacyId(state, p.Key, e.Key) == id))
+                    .Select(p => p.Key).Order(StringComparer.Ordinal).ToArray()
+                : [];
+    }
     internal string? GroupForInstance(string instance)
     {
         lock (gate)
@@ -107,7 +115,7 @@ internal sealed class UiMetadataStore
         {
             var result = new JsonArray();
             if (state["legacyGroups"]?[project] is not JsonObject entries) return result;
-            foreach (var (oldId, _) in entries)
+            foreach (var (oldId, _) in entries.OrderBy(e => LegacyId(state, project, e.Key) is { } id ? (int?)Groups(state)[id]?["order"] ?? int.MaxValue : int.MaxValue))
                 if (LegacyId(state, project, oldId) is { } id && Groups(state)[id] is JsonObject group)
                 { var item = group.DeepClone().AsObject(); item["groupId"] = oldId; result.Add((JsonNode)item); }
             return result;
@@ -195,7 +203,7 @@ internal sealed class UiMetadataStore
         }
     }
 
-    static void Merge(JsonObject target, JsonObject patch)
+    internal static void Merge(JsonObject target, JsonObject patch)
     {
         foreach (var (key, value) in patch)
         {

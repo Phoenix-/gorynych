@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
 using Gorynych.Adapters.Claude;
 using Gorynych.Adapters.Codex;
 using Gorynych.Adapters.Dsh;
@@ -13,6 +14,22 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    [TestMethod]
+    public async Task ServiceGroupsOptInUsesV2CapabilitiesPerConnection()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "t", AcpV2 = true }, [agent.Adapter]);
+        await using (var opted = await ConnectAsync(service, 2, serviceGroups: true))
+        {
+            Assert.AreEqual(true, (bool?)opted.Init!["capabilities"]!["_meta"]![GorynychProtocol.CapServiceGroups]);
+            await opted.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsSet, new JsonObject { ["groupId"] = "g", ["name"] = "Group" });
+            Assert.AreEqual(1, (await opted.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject()))!["groups"]!.AsArray().Count);
+        }
+        await using (var legacy = await ConnectAsync(service, 2))
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => legacy.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject()));
+        await using (var again = await ConnectAsync(service, 2, serviceGroups: true))
+            Assert.AreEqual(1, (await again.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject()))!["groups"]!.AsArray().Count);
+    }
     [TestMethod]
     public async Task InitializeV2KeepsCapabilitiesOfEachAgentScope()
     {
