@@ -166,7 +166,7 @@ public sealed partial class ClaudeHeadlessTests
         try
         {
             await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject() });
-            Assert.AreEqual(enabled, ServiceOptions.Read(data).Contains("--peer-turn-replies"));
+            Assert.AreEqual(enabled, RememberedServiceOptions.Read(data).Contains("--peer-turn-replies"));
         }
         finally { await rpc.SendRequestAsync(GorynychProtocol.MethodShutdown, new JsonObject()); await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
         Assert.AreEqual(0, process.ExitCode);

@@ -22,8 +22,9 @@ internal static class StatusCommand
 {
     public static async Task<int> RunAsync(CommandLine line)
     {
-        var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
-        var dataDirectory = ManagementCommand.DataDirectory(line);
+        var options = ServiceSettings.FromCommandLine(line);
+        var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
+        var dataDirectory = ManagementCommand.DataDirectory(options);
         var tree = line.Flag("--tree");
         var json = line.Flag("--json");
         var status = await TryStatusAsync(pipe);
@@ -379,7 +380,7 @@ internal static class StatusCommand
         }
 
         CommandLine command;
-        try { command = CommandLine.Parse([.. ServiceOptions.Read(dataDirectory)]); }
+        try { command = CommandLine.Parse([.. RememberedServiceOptions.Read(dataDirectory)]); }
         catch (UsageException) { command = CommandLine.Parse([]); }
 
         try

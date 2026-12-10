@@ -105,7 +105,8 @@ reference [the schema](https://raw.githubusercontent.com/Phoenix-/gorynych/main/
 including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `hosts`, the
 `completion*` scopes and the executable overrides. The schema lists all keys and allowed values.
 Each explicit command-line option wins over the corresponding file value, which wins over the built-in
-default. A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
+default. The service binds these layers to its shared [typed options](service-options.md).
+A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
 values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
 the key. Before a detached launch, the starter checks the file against the service arguments and
 reports errors without waiting for the pipe. After an update rollback, the restored build checks its

@@ -7,7 +7,7 @@ namespace Gorynych.Service;
 /// service back the way it ran (for example with <c>--hosts off</c> or <c>--no-peers</c>) rather
 /// than with defaults. It holds no secret: only the options already visible in the command line.
 /// </summary>
-internal static class ServiceOptions
+internal static class RememberedServiceOptions
 {
     const string FileName = "service-options.json";
 

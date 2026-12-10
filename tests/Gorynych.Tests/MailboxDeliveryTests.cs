@@ -1703,6 +1703,7 @@ public sealed class MailboxDeliveryTests
         var aid = await Make("dsh"); var bid = await Make("kimi");
         await Mode(aid, "full"); await Mode(bid, "ask");
         await Message(a.Tokens[aid], bid, "permission-original", false);
+        await LinkHarness.Until(() => { lock (b.Prompts) return b.Prompts.Count >= 1; }, "original message delivered");
         Assert.AreEqual(0, client.Approvals.Count);
         client.Approve = _ => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "decline" });
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Message(b.Tokens[bid], "permission-original", "denied-reply", true));

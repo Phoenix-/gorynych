@@ -29,7 +29,7 @@ public sealed class AssignmentApiTests
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
             parent = await New(); child = await New();
             first.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
-            first.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            first.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; r.Draft = false; });
             if (source == "spawn") first.Store.CommitSpawnAssignment(child, "revision-task");
             else { first.ReplyMailbox.Accept("revision-task", parent, child, "work", delegation: true, coordinatorLifecycle: coordinator); first.ReplyMailbox.MarkStarted("revision-task", child); first.ReplyMailbox.MarkDelivered("revision-task", child); }
             generation = (string)(source == "spawn" ? first.Store.FindSpawnAssignment("revision-task", child) : first.ReplyMailbox.FindAssignment("revision-task", child))!["generation"]!;

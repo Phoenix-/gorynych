@@ -28,6 +28,8 @@ public sealed class HostGenerationTests
         }
         else if (disabled) args = [.. args, "--no-peer-turn-replies"];
         var start = new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true };
+        var environmentReport = Path.Combine(cwd, "guard-environment.txt");
+        start.Environment["GORYNYCH_TEST_ENV_REPORT"] = environmentReport;
         start.Environment["PATH"] = string.Join(Path.PathSeparator,
             InstallHarness("claude", ClaudeHeadlessTests.FakeClaude()),
             InstallHarness("codex", ReportHostProbe.Executable()),
@@ -60,6 +62,7 @@ public sealed class HostGenerationTests
                 var session = await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
                     new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, ct);
                 var sessionId = (string)session!["sessionId"]!;
+                if (adapter == "claude") Assert.AreEqual("absent", File.ReadAllText(environmentReport));
                 var status = await rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
                 var agent = status!["agents"]!.AsArray().Single(a => (string?)a!["name"] == adapter)!;
                 var host = agent["hosts"]!.AsArray().Single(h => h!["sessions"]!.AsArray().Any(s => (string?)s == sessionId))!;
@@ -98,15 +101,16 @@ public sealed class HostGenerationTests
     [TestMethod]
     public void UpstreamV2ChangesOnlyTheSelectedAdaptersHostGeneration()
     {
+        static ServiceOptions ReadOptions(string[] args) => ServiceSettings.FromCommandLine(CommandLine.Parse(args));
         const string claude = "claude-acp";
         const string codex = "codex-acp";
-        var off = CommandLine.Parse([]);
-        var onlyCodex = CommandLine.Parse(["--upstream-acp-v2", codex]);
-        var onlyClaude = CommandLine.Parse(["--upstream-acp-v2", claude]);
-        var both = CommandLine.Parse(["--upstream-acp-v2", "codex-acp,claude-acp"]);
-        var legacy = CommandLine.Parse(["--upstream-acp-v2"]);
-        var noReplies = CommandLine.Parse(["--upstream-acp-v2", "--no-peer-turn-replies"]);
-        static HostGeneration Generation(CommandLine line, string adapter) =>
+        var off = ReadOptions([]);
+        var onlyCodex = ReadOptions(["--upstream-acp-v2", codex]);
+        var onlyClaude = ReadOptions(["--upstream-acp-v2", claude]);
+        var both = ReadOptions(["--upstream-acp-v2", "codex-acp,claude-acp"]);
+        var legacy = ReadOptions(["--upstream-acp-v2"]);
+        var noReplies = ReadOptions(["--upstream-acp-v2", "--no-peer-turn-replies"]);
+        static HostGeneration Generation(ServiceOptions line, string adapter) =>
             new("same build", [.. line.AdapterArguments(adapter), "upstream:same executable"]);
 
         CollectionAssert.AreEqual(Array.Empty<string>(), off.AdapterArguments(claude));
@@ -127,8 +131,8 @@ public sealed class HostGenerationTests
             Assert.IsTrue(Generation(legacy, adapter).Same(Generation(both, adapter)));
             foreach (var service in new[] { off, onlyCodex, onlyClaude, both, noReplies })
             {
-                var host = CommandLine.Parse(["host", "--adapter", adapter, .. service.AdapterArguments(adapter)]);
-                Assert.AreEqual(service.UpstreamAcpV2For(adapter), host.UpstreamAcpV2For(adapter));
+                var host = ReadOptions(["host", "--adapter", adapter, .. service.AdapterArguments(adapter)]);
+                Assert.AreEqual(service.UpstreamAcpV2.Contains(adapter), host.UpstreamAcpV2.Contains(adapter));
                 Assert.IsTrue(Generation(host, adapter).Same(Generation(service, adapter)));
             }
         }

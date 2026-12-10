@@ -400,6 +400,6 @@ public sealed partial class ClaudeHeadlessTests
         Assert.IsFalse(defaults.Flag("--completion-auto"));
         var enabled = CommandLine.Parse(["serve", "--completion-auto"]);
         Assert.IsTrue(enabled.Flag("--completion-auto"));
-        CollectionAssert.Contains(enabled.PersistentServiceArguments(), "--completion-auto");
+        CollectionAssert.Contains(ServiceSettings.FromCommandLine(enabled).PersistentServiceArguments(), "--completion-auto");
     }
 }

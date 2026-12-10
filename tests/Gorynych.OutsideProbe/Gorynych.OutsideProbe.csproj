@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\src\Shared\ServiceConfiguration.props" />
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <RootNamespace>Gorynych.Outside</RootNamespace>

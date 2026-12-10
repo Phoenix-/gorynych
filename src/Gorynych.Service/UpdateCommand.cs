@@ -56,8 +56,9 @@ internal static class UpdateCommand
     {
         var source = line.Arguments[0];
         var install = line.Value("--install");
-        var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
-        var data = ManagementCommand.DataDirectory(line);
+        var options = ServiceSettings.FromCommandLine(line);
+        var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
+        var data = ManagementCommand.DataDirectory(options);
         return await RunAsync(source, line.Flag("--dry-run"), install, pipe, data, hooks: null, CancellationToken.None);
     }
 
@@ -353,7 +354,7 @@ internal static class UpdateCommand
                             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
                             // The restored build may not understand settings.json. Let it validate its own inputs.
                             var start = await ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe, TimeSpan.FromSeconds(30),
-                                ServiceOptions.Read(dataDirectory), validateSettings: false);
+                                RememberedServiceOptions.Read(dataDirectory), validateSettings: false);
                             if (start != ManagementCommand.StartResult.Ready)
                                 throw new PackageException("the previous service did not open its pipe after rollback");
                         }
@@ -426,7 +427,7 @@ internal static class UpdateCommand
             var exe = Path.Combine(plan.InstallDirectory, plan.ServiceEntry);
             Console.Error.WriteLine("gorynych update: no bridge started the service; trying to start it");
             var launch = await StartAfterRestartAsync(() => ManagementCommand.StartServiceAsync(pipe, dataDirectory, exe,
-                TimeSpan.FromSeconds(30), ServiceOptions.Read(dataDirectory)));
+                TimeSpan.FromSeconds(30), RememberedServiceOptions.Read(dataDirectory)));
             if (launch.Deferred) return launch;
             service = await WaitForStatusAsync(pipe, TimeSpan.FromSeconds(15), ct)
                 ?? throw new PackageException("the new service did not answer on its pipe");

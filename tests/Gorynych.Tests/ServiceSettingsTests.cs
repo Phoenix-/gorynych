@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Service;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Tests;
 
@@ -29,30 +30,122 @@ public sealed class ServiceSettingsTests
         var dir = FileIn("""{"agents":["claude","codex"],"defaultAgent":"claude","claudeModel":"file","claudeTransport":"tui","unloadAfter":2.5,"upstreamAcpV2":["codex-acp"],"peerTurnReplies":false,"acpV2":true,"noPeers":true,"ahp":9000}""");
         var original = CommandLine.Parse(["--claude-model", "flag", "--peer-turn-replies"]);
         var effective = ServiceSettings.Load(dir, original);
-        Assert.AreEqual("flag", effective.Value("--claude-model"));
-        Assert.AreEqual("claude,codex", effective.Value("--agents"));
-        Assert.AreEqual("2.5", effective.Value("--unload-after"));
-        Assert.AreEqual("9000", effective.Value("--ahp"));
-        Assert.IsTrue(effective.Flag("--acp-v2"));
-        Assert.IsTrue(effective.UpstreamAcpV2For("codex-acp"));
+        Assert.AreEqual("flag", effective.ClaudeModel);
+        CollectionAssert.AreEqual(new[] { "claude", "codex" }, effective.Agents);
+        Assert.AreEqual(TimeSpan.FromMinutes(2.5), effective.UnloadAfter);
+        Assert.AreEqual(9000, effective.Ahp.Port);
+        Assert.IsTrue(effective.AcpV2);
+        Assert.IsTrue(effective.NoPeers);
+        Assert.AreEqual("claude", effective.DefaultAgent);
+        Assert.AreEqual(ClaudeTransportSetting.Tui, effective.ClaudeTransport);
+        Assert.IsFalse(effective.UpstreamAcpV2.Contains("claude-acp"));
+        Assert.IsTrue(effective.UpstreamAcpV2.Contains("codex-acp"));
         CollectionAssert.Contains(effective.AdapterArguments("claude"), "tui");
         CollectionAssert.Contains(effective.AdapterArguments("claude"), "--peer-turn-replies");
         CollectionAssert.Contains(effective.AdapterArguments("dsh"), "--no-peers");
-        ServiceOptions.Write(dir, original.PersistentServiceArguments());
-        CollectionAssert.AreEqual(original.PersistentServiceArguments(), ServiceOptions.Read(dir).ToList());
-        CollectionAssert.DoesNotContain(ServiceOptions.Read(dir).ToList(), "--claude-transport");
+        RememberedServiceOptions.Write(dir, effective.PersistentServiceArguments());
+        CollectionAssert.AreEqual(effective.PersistentServiceArguments(), RememberedServiceOptions.Read(dir).ToList());
+        CollectionAssert.DoesNotContain(RememberedServiceOptions.Read(dir).ToList(), "--claude-transport");
     }
 
     [TestMethod]
-    public void AbsentFileLeavesCommandUnchanged()
+    public void AbsentFileBindsExplicitOptions()
     {
         var line = CommandLine.Parse(["--hosts", "off"]);
         var dir = TestDirs.New();
-        Assert.AreSame(line, ServiceSettings.Load(dir, line, out var snapshot));
+        Assert.AreEqual(HostsSetting.Off, ServiceSettings.Load(dir, line, out var snapshot).Hosts);
         Assert.AreEqual(false, (bool?)snapshot["found"]);
         Assert.AreEqual(Path.Combine(dir, "settings.json"), (string?)snapshot["path"]);
         Assert.AreEqual("off", (string?)snapshot["options"]!["hosts"]!["value"]);
         Assert.AreEqual("flag", (string?)snapshot["options"]!["hosts"]!["source"]);
+    }
+
+    [TestMethod]
+    public void TaskArgumentsReplaceWholeListsAndKeepTheirOriginalTokens()
+    {
+        var dir = FileIn("""
+            {
+              "agents": ["claude", "codex", "omp"],
+              "defaultAgent": "claude",
+              "upstreamAcpV2": ["claude-acp", "codex-acp"],
+              "claudeTransport": "headless",
+              "claudeChannels": "ask",
+              "unloadAfter": 2.5e0,
+              "ahp": 9e3,
+              "peerTurnReplies": true
+            }
+            """);
+        string[] taskArgs = ["--pipe", "my-pipe", "--data", dir, "--agents", "claude, kimi",
+            "--upstream-acp-v2", "codex-acp", "--peer-turn-replies", "--no-peer-turn-replies"];
+        var options = ServiceSettings.Load(dir, CommandLine.Parse(["serve", .. taskArgs]), out var snapshot);
+
+        Assert.AreEqual("my-pipe", options.Pipe);
+        Assert.AreEqual(dir, options.Data);
+        Assert.AreEqual("claude", options.DefaultAgent);
+        CollectionAssert.AreEqual(new[] { "claude", "kimi" }, options.Agents);
+        Assert.IsTrue(options.UpstreamAcpV2.SetEquals(["codex-acp"]));
+        Assert.AreEqual(TimeSpan.FromMinutes(2.5), options.UnloadAfter);
+        Assert.AreEqual(9000, options.Ahp.Port);
+        Assert.IsFalse(options.PeerTurnReplies);
+        CollectionAssert.AreEqual(new[] { "--no-peer-turn-replies", "--claude-transport", "headless", "--claude-channels", "ask" },
+            options.AdapterArguments("claude"));
+        CollectionAssert.AreEqual(new[] { "--upstream-acp-v2" }, options.AdapterArguments("codex-acp"));
+        CollectionAssert.AreEqual(taskArgs, options.Arguments());
+        CollectionAssert.AreEqual(taskArgs[4..], options.PersistentServiceArguments());
+
+        var selected = snapshot["options"]!;
+        Assert.AreEqual("flag", (string?)selected["agents"]!["source"]);
+        Assert.AreEqual("flag", (string?)selected["upstreamAcpV2"]!["source"]);
+        Assert.AreEqual(false, (bool?)selected["peerTurnReplies"]!["value"]);
+        Assert.AreEqual("flag", (string?)selected["peerTurnReplies"]!["source"]);
+        Assert.AreEqual("file", (string?)selected["ahp"]!["source"]);
+        Assert.AreEqual(9000d, (double?)selected["ahp"]!["value"]);
+    }
+
+    [TestMethod]
+    public void DefaultsAndFlagOnlyOptionsKeepTheirPriorMeaning()
+    {
+        var defaults = ServiceSettings.FromCommandLine(CommandLine.Parse([]));
+        Assert.IsNull(defaults.Agents);
+        Assert.IsNull(defaults.UnloadAfter);
+        Assert.IsNull(defaults.Ahp.Port);
+        Assert.IsNull(defaults.CompletionScope);
+        Assert.IsNull(defaults.CompletionObservationScope);
+        Assert.AreEqual(OperatingSystem.IsWindows() || OperatingSystem.IsLinux(), defaults.RunHosts);
+        Assert.IsTrue(defaults.PeerTurnReplies);
+        Assert.IsFalse(defaults.HostedPeerTurnReplies);
+        Assert.IsEmpty(defaults.UpstreamAcpV2);
+        Assert.IsEmpty(defaults.PersistentServiceArguments());
+
+        var flags = ServiceSettings.FromCommandLine(CommandLine.Parse(["--console", "--ahp", "on", "--upstream-acp-v2"]));
+        Assert.IsTrue(flags.Console);
+        Assert.AreEqual(AhpSetting.DefaultPort, flags.Ahp.Port);
+        Assert.IsTrue(flags.UpstreamAcpV2.SetEquals(["claude-acp", "codex-acp"]));
+        CollectionAssert.AreEqual(new[] { "--ahp", "on", "--upstream-acp-v2" }, flags.PersistentServiceArguments());
+    }
+
+    [TestMethod]
+    [DataRow("{\"noPeers\":\"true\"}", "noPeers", "expected a boolean")]
+    [DataRow("{\"upstreamAcpV2\":\"false\"}", "upstreamAcpV2", "expected a boolean")]
+    [DataRow("{\"upstreamAcpV2\":[]}", "upstreamAcpV2", "expected a non-empty array of adapter names")]
+    [DataRow("{\"agents\":[true]}", "agents", "expected an array of strings")]
+    [DataRow("{\"agents\":[\"codex\"]}", "defaultAgent/agents", "--default-agent must name an offered agent")]
+    [DataRow("{\"ahp\":\"9000\"}", "ahp", "--ahp takes off, on or a port")]
+    [DataRow("{\"ahp\":3.5}", "ahp", "--ahp takes off, on or a port, not '3.5'")]
+    [DataRow("{\"unloadAfter\":\"5\"}", "unloadAfter", "expected a number")]
+    [DataRow("{\"unloadAfter\":-1}", "unloadAfter", "--unload-after takes a number of minutes, 0 or more, not '-1'")]
+    [DataRow("{\"claudeTransport\":null}", "claudeTransport", "expected a string")]
+    [DataRow("{\"claudeModel\":\"--not-a-model\"}", "claudeModel", "--claude-model needs a value")]
+    [DataRow("{\"noPeers\":false,\"noPeers\":true}", "noPeers", "duplicate key")]
+    [DataRow("{\"NoPeers\":true}", "NoPeers", "unknown key")]
+    [DataRow("{\"console\":true}", "console", "unknown key")]
+    [DataRow("{\"$schema\":0}", "$schema", "expected a string")]
+    public void InvalidJsonRetainsExactDiagnosticEvenWithExplicitFlags(string json, string key, string reason)
+    {
+        var dir = FileIn(json);
+        var command = CommandLine.Parse(["--no-peers", "--default-agent", "claude"]);
+        var error = Assert.ThrowsExactly<InvalidDataException>(() => ServiceSettings.Load(dir, command));
+        Assert.AreEqual($"{Path.Combine(dir, "settings.json")} ({key}): {reason}", error.Message);
     }
 
     [TestMethod]
@@ -152,19 +245,24 @@ public sealed class ServiceSettingsTests
     {
         var dir = FileIn("""{"$schema":"https://example.test/schema","claudeChannels":"accept","ompExecutable":"omp-path","claudeAcpExecutable":"claude-path","codexAcpExecutable":"codex-path","completionProject":"p","completionGroup":"g","completionInstance":"i","completionObserveProject":"op","completionObserveGroup":"og","completionObserveInstance":"oi","completionAuto":true,"noChannel":true,"peerTurnReplies":false,"upstreamAcpV2":true,"hosts":"off"}""");
         var line = ServiceSettings.Load(dir, CommandLine.Parse([]));
-        Assert.AreEqual("accept", line.Value("--claude-channels"));
-        Assert.AreEqual("omp-path", line.Value("--omp-executable"));
-        Assert.AreEqual("claude-path", line.Value("--claude-acp-executable"));
-        Assert.AreEqual("codex-path", line.Value("--codex-acp-executable"));
-        Assert.AreEqual("p", line.Value("--completion-project"));
-        Assert.AreEqual("g", line.Value("--completion-group"));
-        Assert.AreEqual("i", line.Value("--completion-instance"));
-        Assert.AreEqual("op", line.Value("--completion-observe-project"));
-        Assert.AreEqual("og", line.Value("--completion-observe-group"));
-        Assert.AreEqual("oi", line.Value("--completion-observe-instance"));
-        Assert.IsTrue(line.Flag("--completion-auto"));
-        Assert.IsTrue(line.Flag("--no-channel"));
-        Assert.IsTrue(line.UpstreamAcpV2For("claude-acp"));
+        Assert.AreEqual(ClaudeChannelsSetting.Accept, line.ClaudeChannels);
+        Assert.AreEqual("omp-path", line.OmpExecutable);
+        Assert.AreEqual("claude-path", line.ClaudeAcpExecutable);
+        Assert.AreEqual("codex-path", line.CodexAcpExecutable);
+        Assert.AreEqual("p", line.CompletionProject);
+        Assert.AreEqual("g", line.CompletionGroup);
+        Assert.AreEqual("i", line.CompletionInstance);
+        Assert.AreEqual("op", line.CompletionObserveProject);
+        Assert.AreEqual("og", line.CompletionObserveGroup);
+        Assert.AreEqual("oi", line.CompletionObserveInstance);
+        Assert.AreEqual(("p", "g", "i"), line.CompletionScope);
+        Assert.AreEqual(("op", "og", "oi"), line.CompletionObservationScope);
+        Assert.AreEqual(HostsSetting.Off, line.Hosts);
+        Assert.IsFalse(line.RunHosts);
+        Assert.IsFalse(line.PeerTurnReplies);
+        Assert.IsTrue(line.CompletionAuto);
+        Assert.IsTrue(line.NoChannel);
+        Assert.IsTrue(line.UpstreamAcpV2.Contains("claude-acp"));
         CollectionAssert.DoesNotContain(line.AdapterArguments("claude"), "--peer-turn-replies");
     }
 
@@ -176,14 +274,50 @@ public sealed class ServiceSettingsTests
         try
         {
             var deadline = DateTime.UtcNow.AddSeconds(15);
-            while (!File.Exists(ServiceOptions.PathIn(dir)) && !process.HasExited && DateTime.UtcNow < deadline)
+            while (!File.Exists(RememberedServiceOptions.PathIn(dir)) && !process.HasExited && DateTime.UtcNow < deadline)
                 await Task.Delay(50);
-            Assert.IsTrue(File.Exists(ServiceOptions.PathIn(dir)), "service did not persist its options");
-            CollectionAssert.AreEqual(new[] { "--hosts", "off" }, ServiceOptions.Read(dir).ToArray());
+            Assert.IsTrue(File.Exists(RememberedServiceOptions.PathIn(dir)), "service did not persist its options");
+            CollectionAssert.AreEqual(new[] { "--hosts", "off" }, RememberedServiceOptions.Read(dir).ToArray());
         }
         finally
         {
             if (!process.HasExited) { process.Kill(); await process.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public async Task ServiceProcessGuardRejectsDefaultOrMissingIsolation()
+    {
+        var data = TestDirs.New();
+        var pipe = "isolation-" + Guid.NewGuid().ToString("N");
+        string[][] invalid =
+        [
+            ["serve", "--data", data],
+            ["serve", "--pipe", GorynychProtocol.DefaultPipeName, "--data", data],
+            ["serve", "--pipe", OperatingSystem.IsWindows() ? GorynychProtocol.DefaultPipeName.ToUpperInvariant() : GorynychProtocol.DefaultPipeName, "--data", data],
+            ["serve", "--pipe", pipe],
+            ["serve", "--pipe", pipe, "--data", DataFolder.DefaultPath()],
+            ["start", "--all", "--data", data],
+            ["status", "--pipe", pipe],
+            ["shutdown"],
+        ];
+        foreach (var args in invalid)
+        {
+            using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), args)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+            })!;
+            try
+            {
+                var error = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.AreEqual(2, process.ExitCode);
+                StringAssert.Contains(await error, "Gorynych test isolation requires");
+            }
+            finally
+            {
+                if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+            }
         }
     }
 
@@ -198,12 +332,17 @@ public sealed class ServiceSettingsTests
     public async Task InvalidFileFailsStartup(string json, string key)
     {
         var dir = FileIn(json);
-        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", dir]) { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true })!;
-        var stderr = await process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.AreEqual(2, process.ExitCode, stderr);
-        StringAssert.Contains(stderr, Path.Combine(dir, "settings.json"));
-        StringAssert.Contains(stderr, key);
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", "settings-invalid-" + Guid.NewGuid().ToString("N")]) { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true })!;
+        try
+        {
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            var stderr = await stderrTask.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.AreEqual(2, process.ExitCode, stderr);
+            StringAssert.Contains(stderr, Path.Combine(dir, "settings.json"));
+            StringAssert.Contains(stderr, key);
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
         var log = File.ReadAllText(Directory.GetFiles(Path.Combine(dir, "logs"), "service-*.log").Single());
         StringAssert.Contains(log, Path.Combine(dir, "settings.json"));
         StringAssert.Contains(log, key);

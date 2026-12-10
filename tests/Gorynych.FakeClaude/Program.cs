@@ -10,6 +10,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
+if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_ENV_REPORT") is { } environmentReport)
+    File.WriteAllText(environmentReport,
+        Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") ?? "absent");
+
 // `claude -p --json-schema ...`: the isolated title request (Title.cs).
 if (args.Contains("--json-schema")) return await FakeTitle.RunAsync(args);
 // `claude -p` in stream-json mode: the headless transport (Headless.cs).

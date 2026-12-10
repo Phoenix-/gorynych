@@ -10,7 +10,7 @@ internal static class PeerCommand
 {
     internal static int Manage(CommandLine line)
     {
-        var directory = ManagementCommand.DataDirectory(line);
+        var directory = ManagementCommand.DataDirectory(ServiceSettings.FromCommandLine(line));
         if (DataFolder.Refusal(directory) is { } refusal) { Console.Error.WriteLine(refusal); return 2; }
         var path = PeerConfiguration.PathIn(directory);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
@@ -68,10 +68,11 @@ internal static class PeerCommand
 
     internal static async Task<int> BridgeAsync(CommandLine line)
     {
-        var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
+        var options = ServiceSettings.FromCommandLine(line);
+        var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
         try
         {
-            await using var service = await AcpBridge.ConnectOrStartAsync(pipe, line.ServiceArguments("--pipe"));
+            await using var service = await AcpBridge.ConnectOrStartAsync(pipe, options.Arguments("--pipe"));
             using var stop = new CancellationTokenSource();
             var input = RelayPeerInputAsync(Console.OpenStandardInput(), service, stop.Token);
             var output = service.CopyToAsync(Console.OpenStandardOutput(), stop.Token);

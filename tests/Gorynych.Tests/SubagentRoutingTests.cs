@@ -329,6 +329,7 @@ public sealed class SubagentRoutingTests
         Assert.AreEqual(Grandchild, modern.Approvals.Single().SessionId);
         Assert.AreEqual(0, legacy.Approvals.Count);
         AssertPreviewOrder(modern);
+        await LinkHarness.Until(() => legacy.Snapshot().Any(update => (string?)update["sessionUpdate"] == "tool_call"), "legacy tool update");
         AssertLegacy(legacy);
         await Assert.ThrowsAsync<JsonRpcException>(() => modern.Rpc.SendRequestAsync("session/load", Session(Child)));
 

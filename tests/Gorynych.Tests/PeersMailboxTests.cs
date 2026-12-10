@@ -24,9 +24,9 @@ public sealed class PeersMailboxTests
         Assert.IsFalse(called);
         var parsed = CommandLine.Parse(["serve", "--peer-turn-replies"]);
         Assert.IsTrue(parsed.Flag("--peer-turn-replies"));
-        CollectionAssert.Contains(parsed.PersistentServiceArguments(), "--peer-turn-replies");
+        CollectionAssert.Contains(ServiceSettings.FromCommandLine(parsed).PersistentServiceArguments(), "--peer-turn-replies");
         Assert.IsFalse(CommandLine.Parse(["serve"]).Flag("--peer-turn-replies"));
-        CollectionAssert.Contains(CommandLine.Parse(["serve", "--no-peer-turn-replies"]).PersistentServiceArguments(), "--no-peer-turn-replies");
+        CollectionAssert.Contains(ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", "--no-peer-turn-replies"])).PersistentServiceArguments(), "--no-peer-turn-replies");
         Assert.IsTrue(CommandLine.Parse(["host", "--adapter", "claude", "--peer-turn-replies"]).Flag("--peer-turn-replies"));
         Assert.IsTrue(CommandLine.Parse(["peers", "--peer-turn-replies"]).Flag("--peer-turn-replies"));
     }

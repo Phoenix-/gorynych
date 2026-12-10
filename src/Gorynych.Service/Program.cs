@@ -9,6 +9,11 @@ using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
 
+// Consume the test runner guard at this process boundary. Hosts, bridges and agents
+// started by the service inherit its normal environment.
+var testIsolation = Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") == "1";
+if (testIsolation) Environment.SetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION", null);
+
 // The commands and their options: CommandLine.Usage. A wrong command line, or --help, prints the
 // usage and exits with 2; it never runs the service.
 CommandLine line;
@@ -21,6 +26,22 @@ catch (UsageException e)
     if (e.Problem is { } problem) Console.Error.WriteLine($"Gorynych.Service: {problem}");
     Console.Error.Write(CommandLine.Usage);
     return CommandLine.UsageExitCode;
+}
+if (testIsolation &&
+    line.Command is null or "start" or "stop" or "update" or "restart" or "shutdown" or "status" or "acp" or "host" or "task")
+{
+    var isolated = ServiceSettings.FromCommandLine(line);
+    var needsData = line.Command is null or "start" or "stop" or "update" or "status" or "acp" or "host" ||
+        line.Command == "task" && line.Action == "install";
+    if (!line.Flag("--pipe") || string.IsNullOrEmpty(isolated.Pipe) || string.Equals(isolated.Pipe, GorynychProtocol.DefaultPipeName,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
+        needsData && (!line.Flag("--data") || string.IsNullOrEmpty(isolated.Data) ||
+            string.Equals(Path.GetFullPath(isolated.Data), DataFolder.DefaultPath(),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+    {
+        Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
+        return 2;
+    }
 }
 switch (line.Command)
 {
@@ -57,7 +78,8 @@ switch (line.Command)
             line.Flag("--force"));
     // The stdio entry point for external ACP clients (Zed); starts the service when needed.
     case "acp":
-        return await AcpBridge.RunAsync(line.Value("--agent")!, line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName, line.ServiceArguments("--pipe"));
+        var bridgeOptions = ServiceSettings.FromCommandLine(line);
+        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName, bridgeOptions.Arguments("--pipe"));
     // The Windows logon task that starts the service in this user's session (docs/external-clients.md).
     case "task":
         return TaskCommand(line);
@@ -69,19 +91,20 @@ switch (line.Command)
         return await HostCommand(line);
 }
 
-var pipeName = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
-var dataDirectory = DataDirectory(line);
+var explicitOptions = ServiceSettings.FromCommandLine(line);
+var pipeName = explicitOptions.Pipe ?? GorynychProtocol.DefaultPipeName;
+var dataDirectory = DataDirectory(explicitOptions);
 // The service closes its data folder to every other account: never a drive, the profile, or a folder of someone else's files.
 if (DataFolder.Refusal(dataDirectory) is { } refused)
 {
     Console.Error.WriteLine($"gorynych: {refused}");
     return CommandLine.UsageExitCode;
 }
-var originalArguments = line.PersistentServiceArguments();
+ServiceOptions options;
 System.Text.Json.Nodes.JsonObject settingsSnapshot;
 try
 {
-    line = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
+    options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
 }
 catch (InvalidDataException e)
 {
@@ -100,8 +123,8 @@ catch (InvalidDataException e)
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
 // What this start runs with, so `start --all` brings the service back the same way.
-ServiceOptions.Write(dataDirectory, originalArguments);
-ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: line.Flag("--console"));
+RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
+ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);
 // Every session's journal, the peer tokens and the logs are the user's alone (Codex's sandbox could read them).
 var closed = DataFolder.Protect(dataDirectory);
 if (closed is { } said)
@@ -127,7 +150,7 @@ catch (Exception e) when (e is InvalidDataException or FormatException or IOExce
 // What it runs is read now, before an update can rename its executable aside and copy another in its place.
 var (serviceBuild, buildTook) = Gorynych.Service.Hosts.HostGeneration.ReadAtStart(m => ServiceLog.Warn($"service: {m}"));
 // Started by the logon task, it has a console window of its own: let it go, so that closing it cannot stop the service.
-if (!line.Flag("--console") && Gorynych.Outside.DetachedProcess.ReleaseOwnConsole())
+if (!options.Console && Gorynych.Outside.DetachedProcess.ReleaseOwnConsole())
     ServiceLog.Info("service: let go of its own console window");
 
 // One service per user and endpoint, across logon sessions (RDP included).
@@ -157,7 +180,7 @@ ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId
 // Started without breaking away from a host's job (the stdio bridge, the outside server): say so.
 if (Gorynych.Outside.DetachedProcess.KillOnCloseJob() is { } job) ServiceLog.Warn($"service: {job}");
 
-var adapters = Adapters(line, dataDirectory);
+var adapters = Adapters(options, dataDirectory);
 foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
 // What a management command stopped before this start stays stopped: a service restart or an
 // update must not bring a disabled adapter back on its own (see `Gorynych.Service start`).
@@ -166,13 +189,13 @@ IReadOnlySet<string> stoppedAgents = managed.StoppedAll
     ? new HashSet<string>(CommandLine.AdapterNames, StringComparer.Ordinal)
     : managed.Agents;
 // Adapter hosts: on by default on Windows and Linux, where they are tried; on macOS only when asked for.
-var hosted = line.Value("--hosts") switch { "on" => true, "off" => false, _ => OperatingSystem.IsWindows() || OperatingSystem.IsLinux() };
+var hosted = options.RunHosts;
 Gorynych.Service.Hosts.IHostLauncher? hosts = null;
 string? hostToken = null;
 if (hosted)
 {
     hostToken = Gorynych.Service.Hosts.HostNames.EnsureToken(dataDirectory);
-    hosts = new Gorynych.Service.Hosts.ProcessHostLauncher(Environment.ProcessPath!, pipeName, dataDirectory, line.AdapterArguments);
+    hosts = new Gorynych.Service.Hosts.ProcessHostLauncher(Environment.ProcessPath!, pipeName, dataDirectory, options.AdapterArguments);
     ServiceLog.Info($"service: the adapters run in hosts, which a restart leaves running (pipe {Gorynych.Service.Hosts.HostNames.Pipe(pipeName)})");
 }
 
@@ -181,32 +204,28 @@ await using var conductor = new Conductor(new ConductorOptions
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
     ServiceId = state.ServiceId,
-    DefaultAgent = line.Value("--default-agent"),
-    OfferedAgents = line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries),
-    CompletionObservationConfiguration = line.Value("--completion-observe-project") is { } observeProject &&
-        line.Value("--completion-observe-group") is { } observeGroup && line.Value("--completion-observe-instance") is { } observeInstance
-        ? (observeProject, observeGroup, observeInstance) : null,
-    CompletionAuto = line.Flag("--completion-auto"),
-    PeerTurnReplies = !line.Flag("--no-peer-turn-replies"),
-    AcpV2 = line.Flag("--acp-v2"),
-    CompletionConfiguration = line.Value("--completion-project") is { } completionProject &&
-        line.Value("--completion-group") is { } completionGroup && line.Value("--completion-instance") is { } completionInstance
-        ? (completionProject, completionGroup, completionInstance) : null,
+    DefaultAgent = options.DefaultAgent,
+    OfferedAgents = options.Agents,
+    CompletionObservationConfiguration = options.CompletionObservationScope,
+    CompletionAuto = options.CompletionAuto,
+    PeerTurnReplies = options.PeerTurnReplies,
+    AcpV2 = options.AcpV2,
+    CompletionConfiguration = options.CompletionScope,
     SessionDefaults = sessionDefaults,
-    UnloadAfter = UnloadAfter(line.Value("--unload-after")),
-    PeerServerCommand = line.Flag("--no-peers") ? null : !line.Flag("--no-peer-turn-replies")
+    UnloadAfter = options.UnloadAfter ?? ConductorOptions.DefaultUnloadAfter,
+    PeerServerCommand = options.NoPeers ? null : options.PeerTurnReplies
         ? [Environment.ProcessPath!, "peers", "--pipe", pipeName, "--peer-turn-replies"] : [Environment.ProcessPath!, "peers", "--pipe", pipeName],
     Hosts = hosts,
     HostToken = hostToken,
     // A host of another build, or with other options for its adapter, is stale: its sessions move once idle.
-    HostGeneration = hosted ? a => Generation(line, a, serviceBuild, adapters) : null,
+    HostGeneration = hosted ? a => Generation(options, a, serviceBuild, adapters) : null,
     SessionHosts = new HashSet<string>(["claude"], StringComparer.Ordinal),
     DataFolderOpen = closed is { Failed: true } ? closed.Value.Said : null,
     StoppedAgents = stoppedAgents,
 }, adapters);
 
 // The AHP face (docs/ahp-face.md), for VS Code's Agents window: off unless --ahp on or a port.
-await using var ahp = await AhpFaceStart(line, dataDirectory, conductor);
+await using var ahp = await AhpFaceStart(options, dataDirectory, conductor);
 
 // Drafts a client left behind in an earlier run (Zed quits without closing them), once the bridges
 // that come back after a restart had the time to resume theirs.
@@ -237,9 +256,9 @@ return hostPipeFailed ? 1 : 0;
 
 // --ahp off|on|<port>: the face on that port, its token in the data folder. A port another process holds
 // leaves the face off, said in the log and in status; the ACP side runs on.
-static async Task<AhpFaceRun?> AhpFaceStart(CommandLine line, string dataDirectory, Conductor conductor)
+static async Task<AhpFaceRun?> AhpFaceStart(ServiceOptions options, string dataDirectory, Conductor conductor)
 {
-    if (CommandLine.AhpPortOf(line.Value("--ahp")) is not { } port) return null;
+    if (options.Ahp.Port is not { } port) return null;
     var face = new Gorynych.Service.Ahp.AhpFace(conductor, new Gorynych.Service.Ahp.AhpFaceOptions { StateFile = Path.Combine(dataDirectory, "ahp-face.json") });
     conductor.AhpStatus = face.Status;
     try
@@ -260,47 +279,47 @@ static async Task<AhpFaceRun?> AhpFaceStart(CommandLine line, string dataDirecto
     }
 }
 
-static string DataDirectory(CommandLine line) => line.Value("--data") is { } data ? Path.GetFullPath(data) : DataFolder.DefaultPath();
+static string DataDirectory(ServiceOptions options) => options.Data is { } data ? Path.GetFullPath(data) : DataFolder.DefaultPath();
 
 // The adapters, as the service runs them in its process or a host runs one of them.
-static List<IAgentAdapter> Adapters(CommandLine line, string dataDirectory, bool hosted = false) =>
+static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory, bool hosted = false) =>
 [
     new ClaudeAdapter(new ClaudeAdapterOptions
     {
         DataDirectory = Path.Combine(dataDirectory, "claude"),
-        Transport = Transport(line.Value("--claude-transport")),
-        Model = line.Value("--claude-model"),
-        ChannelServerCommand = line.Flag("--no-channel") ? null : [Environment.ProcessPath!, "peers"],
-        Channels = Channels(line.Value("--claude-channels")),
+        Transport = options.ClaudeTransport == ClaudeTransportSetting.Tui ? ClaudeTransport.Tui : ClaudeTransport.Headless,
+        Model = options.ClaudeModel,
+        ChannelServerCommand = options.NoChannel ? null : [Environment.ProcessPath!, "peers"],
+        Channels = options.ClaudeChannels switch { ClaudeChannelsSetting.Accept => ChannelConsent.Accept, ClaudeChannelsSetting.Decline => ChannelConsent.Decline, _ => ChannelConsent.Ask },
         AutoTitle = true,
         HostedPromptObservation = hosted,
         HostedCompletionGuarded = hosted,
-        HostedPeerTerminal = hosted && line.HostedPeerTurnReplies,
+        HostedPeerTerminal = hosted && options.HostedPeerTurnReplies,
         Log = ServiceLog.Info,
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
-    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && line.HostedPeerTurnReplies }),
-    UpstreamAcpAdapter(line, dataDirectory, "claude-acp"),
-    UpstreamAcpAdapter(line, dataDirectory, "codex-acp"),
-    new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = line.Value("--omp-executable"), Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
+    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && options.HostedPeerTurnReplies }),
+    UpstreamAcpAdapter(options, dataDirectory, "claude-acp"),
+    UpstreamAcpAdapter(options, dataDirectory, "codex-acp"),
+    new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = options.OmpExecutable, Instructions = options.NoPeers ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
     {
         DataDirectory = Path.Combine(dataDirectory, "dsh"),
-        Instructions = line.Flag("--no-peers") ? null : PeersServer.SystemPrompt,
+        Instructions = options.NoPeers ? null : PeersServer.SystemPrompt,
         Log = ServiceLog.Info,
     }),
 ];
 
-static IAgentAdapter UpstreamAcpAdapter(CommandLine line, string dataDirectory, string name)
+static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirectory, string name)
 {
-    var adapter = new UpstreamAdapter(name, line.Value($"--{name}-executable"),
+    var adapter = new UpstreamAdapter(name, options.UpstreamExecutable(name),
         Path.Combine(dataDirectory, name), ServiceLog.Info);
-    return line.UpstreamAcpV2For(name) ? new UpstreamV2Adapter(adapter) : adapter;
+    return options.UpstreamAcpV2.Contains(name) ? new UpstreamV2Adapter(adapter) : adapter;
 }
 
-static Gorynych.Service.Hosts.HostGeneration? Generation(CommandLine line, string adapter, string build, IEnumerable<IAgentAdapter> adapters)
+static Gorynych.Service.Hosts.HostGeneration? Generation(ServiceOptions options, string adapter, string build, IEnumerable<IAgentAdapter> adapters)
 {
-    var args = line.AdapterArguments(adapter);
+    var args = options.AdapterArguments(adapter);
     if (adapters.FirstOrDefault(a => a.Name == adapter) is IGenerationIdentity identity)
     {
         if (identity.GenerationIdentity is not { } value) return null;
@@ -313,20 +332,21 @@ static Gorynych.Service.Hosts.HostGeneration? Generation(CommandLine line, strin
 // dialling its host pipe; the service starts it (docs/service-protocol.md, "Adapter hosts").
 static async Task<int> HostCommand(CommandLine line)
 {
+    var options = ServiceSettings.FromCommandLine(line);
     var adapterName = line.Value("--adapter")!;
-    var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
-    var data = DataDirectory(line);
-    ServiceLog.Init(Path.Combine(data, "logs"), console: line.Flag("--console"), name: "host-" + adapterName);
-    if (!line.Flag("--console")) Gorynych.Outside.DetachedProcess.ReleaseOwnConsole();
+    var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
+    var data = DataDirectory(options);
+    ServiceLog.Init(Path.Combine(data, "logs"), console: options.Console, name: "host-" + adapterName);
+    if (!options.Console) Gorynych.Outside.DetachedProcess.ReleaseOwnConsole();
     var slot = line.Value("--slot") ?? "";
     // What it runs is read now, before an update can rename its executable aside. It reads its own
     // files rather than take the build from the service: a service on its way out of an update starts
     // the executable now in place, which is the new one (about 25 ms for the 27 MB Native AOT build).
     var (build, buildTook) = Gorynych.Service.Hosts.HostGeneration.ReadAtStart(m => ServiceLog.Warn($"host {adapterName}: {m}"));
-    var adapters = Adapters(line, data, hosted: true);
+    var adapters = Adapters(options, data, hosted: true);
     var adapter = adapters.Single(a => a.Name == adapterName);
     if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
-    var generation = Generation(line, adapterName, build, adapters);
+    var generation = Generation(options, adapterName, build, adapters);
     using var instance = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions);
     try
     {
@@ -362,7 +382,7 @@ static async Task<int> HostCommand(CommandLine line)
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
         NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
-        PeerTerminal = line.HostedPeerTurnReplies,
+        PeerTerminal = options.HostedPeerTurnReplies,
         CompletionHostLedger = adapterName == "claude" ? new Gorynych.Service.Hosts.CompletionHostLedger(Path.Combine(data, "completion-host-ledger.json")) : null });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
         $"build {build} (read in {buildTook.TotalMilliseconds:0} ms)");
@@ -395,7 +415,8 @@ static void Stop(CancellationTokenSource cts)
 // ssh login too, and the bridge and the outside server run it when the pipe is missing.
 static int TaskCommand(CommandLine line)
 {
-    var pipe = line.Value("--pipe") ?? GorynychProtocol.DefaultPipeName;
+    var options = ServiceSettings.FromCommandLine(line);
+    var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
     var name = Gorynych.Outside.LogonTask.Name(pipe);
     if (line.Action == "uninstall")
     {
@@ -410,7 +431,7 @@ static int TaskCommand(CommandLine line)
         return 0;
     }
     var exe = Environment.ProcessPath!;
-    var serviceArgs = line.ServiceArguments();
+    var serviceArgs = options.Arguments();
     // The task starts in the executable's folder, so a relative data folder is made absolute here.
     var data = serviceArgs.IndexOf("--data");
     if (data >= 0) serviceArgs[data + 1] = Path.GetFullPath(serviceArgs[data + 1]);
@@ -430,35 +451,6 @@ static int TaskCommand(CommandLine line)
         "in their session with a limited token. The bridge and the outside server run it whenever the service's pipe is " +
         $"missing; to start it now: schtasks /Run /TN {name}");
     return 0;
-}
-
-// --claude-channels ask|accept|decline: whether Claude may be started with development channels, a Claude Code
-// research preview whose notice the adapter then confirms on each launch. ask (the default) asks the person once
-// and keeps the answer in <data>\claude\channels.json; accept and decline answer up front, for headless use.
-static ChannelConsent Channels(string? value) => value switch
-{
-    null or "ask" => ChannelConsent.Ask,
-    "accept" => ChannelConsent.Accept,
-    "decline" => ChannelConsent.Decline,
-    _ => throw new ArgumentException($"--claude-channels takes ask, accept or decline; got '{value}'"),
-};
-
-// --claude-transport headless|tui: how the Claude adapter drives Claude Code. headless (the default) runs
-// `claude -p` with stream-json; tui runs the interactive TUI in a pseudo console, the fallback (Windows only).
-static ClaudeTransport Transport(string? value) => value switch
-{
-    null or "headless" => ClaudeTransport.Headless,
-    "tui" => ClaudeTransport.Tui,
-    _ => throw new ArgumentException($"--claude-transport takes headless or tui; got '{value}'"),
-};
-
-// --unload-after <minutes>: how long an idle session with no client stays loaded in its agent; 0 unloads at once.
-static TimeSpan UnloadAfter(string? minutes)
-{
-    if (minutes is null) return ConductorOptions.DefaultUnloadAfter;
-    if (double.TryParse(minutes, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var m) && m >= 0)
-        return TimeSpan.FromMinutes(m);
-    throw new ArgumentException($"--unload-after takes a number of minutes, 0 or more; got '{minutes}'");
 }
 
 /// <summary>
