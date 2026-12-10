@@ -19,10 +19,11 @@ internal static partial class DirectoryIdentity
         throw new IOException($"Cannot identify directory '{path}' (errno {error})");
     }
 
-    internal static uint Owner(string path)
+    internal static (uint Owner, int Mode, Id Identity) OpenFileInfo(SafeFileHandle handle)
     {
-        if (Stat(path, out var status) != 0) throw new IOException($"Cannot inspect '{path}' (errno {Marshal.GetLastPInvokeError()})");
-        return status.Uid;
+        if (FStat(handle.DangerousGetHandle(), out var status) != 0)
+            throw new IOException($"Cannot inspect lock file (errno {Marshal.GetLastPInvokeError()})");
+        return (status.Uid, status.Mode, new Id((ulong)status.Device, (ulong)status.Inode));
     }
 
     [SupportedOSPlatform("windows")]
@@ -59,6 +60,8 @@ internal static partial class DirectoryIdentity
         public long Device; public long RDevice; public long Inode; public uint UserFlags;
     }
 
+    [LibraryImport("System.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
+    private static partial int FStat(IntPtr handle, out UnixStatus status);
     [LibraryImport("System.Native", EntryPoint = "SystemNative_Stat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int Stat(string path, out UnixStatus status);
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]

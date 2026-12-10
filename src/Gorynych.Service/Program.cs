@@ -142,7 +142,7 @@ if (!options.Console && Gorynych.Outside.DetachedProcess.ReleaseOwnConsole())
     ServiceLog.Info("service: let go of its own console window");
 
 // One service per user and endpoint, across logon sessions (RDP included).
-using var instance = InstanceLock.Create("Gorynych.Service." + pipeName);
+using var instance = InstanceLock.Service(pipeName);
 var owned = instance.TryAcquire(TimeSpan.Zero);
 if (!owned)
 {
@@ -330,8 +330,8 @@ static async Task<int> HostCommand(CommandLine line)
     var adapter = adapters.Single(a => a.Name == adapterName);
     if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
     var generation = Generation(options, adapterName, build, adapters);
-    using var instance = InstanceLock.Create(Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot));
-    if (!instance.TryAcquire(TimeSpan.Zero))
+    using var instance = InstanceLock.Host(pipe, adapterName, slot);
+    if (!instance.TryAcquire(TimeSpan.FromSeconds(2)))
     {
         ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
         return 3;

@@ -622,4 +622,4 @@ writes `%LOCALAPPDATA%\Gorynych\logs\service-<date>.log`.
 - **The update cannot overwrite a file.** A client or an agent outside Gorynych still runs it.
   See [Update](#update).
 
-On Unix, service and host instance locks use a private runtime or `~/.cache/gorynych/locks` directory; leave `DOTNET_SYSTEM_IO_DISABLEFILELOCKING` unset.
+On Unix, service and host instance locks live next to their socket; the peer configuration lock lives in the data directory.

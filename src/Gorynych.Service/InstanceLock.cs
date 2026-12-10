@@ -1,95 +1,142 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Gorynych.Service;
 
-/// <summary>One process at a time for a per-user instance name.</summary>
+/// <summary>Excludes other instances at the endpoint and, where possible, older builds.</summary>
 internal sealed partial class InstanceLock : IDisposable
 {
     readonly Mutex? mutex;
-    FileStream? stream;
     readonly string? path;
-    bool held;
-    InstanceLock(Mutex mutex) => this.mutex = mutex;
-    InstanceLock(string path) => this.path = path;
+    SafeFileHandle? file;
+    bool heldMutex;
+    static int warned;
+    InstanceLock(Mutex? mutex, string? path) { this.mutex = mutex; this.path = path; }
 
-    internal static InstanceLock Create(string name, bool scoped = true, string? directory = null)
+    // TMPDIR is expected to be local, like the Unix-domain socket itself.
+    internal static string SocketPath(string pipe) => Path.IsPathRooted(pipe) ? pipe : Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + pipe);
+    internal static string HostPath(string pipe, string adapter, string slot)
     {
-        if (OperatingSystem.IsWindows())
-            return new InstanceLock(scoped ? new Mutex(false, name, new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false }) : new Mutex(false, name));
-        var disabled = Environment.GetEnvironmentVariable("DOTNET_SYSTEM_IO_DISABLEFILELOCKING");
-        if (FileLockingDisabled(disabled))
-            throw new InvalidOperationException("DOTNET_SYSTEM_IO_DISABLEFILELOCKING disables instance locks; unset it before starting Gorynych");
-        var dir = directory ?? LockDirectory(Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR"), Environment.GetEnvironmentVariable("HOME"));
-        var file = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(name))) + ".lock";
-        return new InstanceLock(Path.Combine(dir, file));
+        if (adapter.IndexOfAny(['/', '\0']) >= 0 || slot.IndexOfAny(['/', '\0']) >= 0)
+            throw new ArgumentException("Invalid host lock name");
+        return SocketPath(pipe) + ".host." + adapter + (slot.Length == 0 ? "" : "." + slot) + ".lock";
+    }
+    internal static InstanceLock Service(string pipe, Func<Mutex>? legacyFactory = null) =>
+        Create("Gorynych.Service." + pipe, SocketPath(pipe) + ".lock", true, legacyFactory);
+    internal static InstanceLock Host(string pipe, string adapter, string slot = "", Func<Mutex>? legacyFactory = null) =>
+        Create(Hosts.HostNames.Mutex(pipe, adapter, slot), HostPath(pipe, adapter, slot), true, legacyFactory);
+    internal static InstanceLock Peer(string dataDirectory, string legacyName, Func<Mutex>? legacyFactory = null) =>
+        Create(legacyName, Path.Combine(dataDirectory, ".peer-configuration.lock"), false, legacyFactory);
+
+    internal static InstanceLock Create(string name, string unixPath, bool scoped = true, Func<Mutex>? legacyFactory = null)
+    {
+        Mutex? legacy;
+        try { legacy = legacyFactory?.Invoke() ?? (scoped ? new Mutex(false, name, new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false }) : new Mutex(false, name)); }
+        catch (Exception e) when (!OperatingSystem.IsWindows())
+        {
+            WarnLegacy(e);
+            legacy = null;
+        }
+        return new InstanceLock(legacy, OperatingSystem.IsWindows() ? null : unixPath);
     }
 
     internal bool TryAcquire(TimeSpan timeout)
     {
-        if (mutex is not null)
-        {
-            try { return held = mutex.WaitOne(timeout); }
-            catch (AbandonedMutexException) { return held = true; }
-        }
-        var until = System.Diagnostics.Stopwatch.StartNew();
+        var timer = Stopwatch.StartNew();
         do
         {
-            try { stream = new FileStream(path!, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); return held = true; }
-            catch (IOException) when (until.Elapsed < timeout) { Thread.Sleep(20); }
-            catch (IOException) { return false; }
+            if (mutex is not null)
+            {
+                try { heldMutex = mutex.WaitOne(TimeSpan.Zero); }
+                catch (AbandonedMutexException) { heldMutex = true; }
+                if (!heldMutex) { if (timer.Elapsed >= timeout) return false; Thread.Sleep(20); continue; }
+            }
+            if (path is null) return true;
+            try
+            {
+                file = OpenSecure(path);
+                var result = Flock(file, 2 | 4); // LOCK_EX | LOCK_NB
+                if (result != 0)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    file.Dispose(); file = null; ReleaseMutex();
+                    if (error is not (11 or 35)) throw new IOException($"Cannot lock '{path}' (errno {error})");
+                    if (timer.Elapsed >= timeout) return false;
+                    Thread.Sleep(20); continue;
+                }
+                VerifyEnforced(path);
+                return true;
+            }
+            catch { file?.Dispose(); file = null; ReleaseMutex(); throw; }
         } while (true);
     }
 
-    internal static bool IsHeld(string name, bool scoped = true, string? directory = null)
+    internal static void VerifyEnforced(string path)
     {
-        using var candidate = Create(name, scoped, directory);
-        if (!candidate.TryAcquire(TimeSpan.Zero)) return true;
-        candidate.Release();
-        return false;
-    }
-
-    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
-    internal static string LockDirectory(string? runtime, string? home)
-    {
-        const UnixFileMode own = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
         try
         {
-            if (runtime is { Length: > 0 } && Directory.Exists(runtime) && DirectoryIdentity.Owner(runtime) == GetEuid() && File.GetUnixFileMode(runtime) == own)
-                return EnsureDirectory(Path.Combine(runtime, "gorynych"), own);
+            using var second = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        if (string.IsNullOrEmpty(home)) home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrEmpty(home)) throw new IOException("No home directory is available for Gorynych instance locks");
-        return EnsureDirectory(Path.Combine(home, ".cache", "gorynych", "locks"), own);
+        catch (IOException) { return; }
+        throw new IOException($"File locking is not enforced for '{path}'; refusing to start");
     }
 
-    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
-    static string EnsureDirectory(string path, UnixFileMode own)
+    static SafeFileHandle OpenSecure(string path)
     {
-        Directory.CreateDirectory(path, own);
-        if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) throw new UnauthorizedAccessException($"Instance lock directory is a link: {path}");
-        if (DirectoryIdentity.Owner(path) != GetEuid()) throw new UnauthorizedAccessException($"Instance lock directory is not owned by this user: {path}");
-        if (File.GetUnixFileMode(path) != own) File.SetUnixFileMode(path, own);
-        if (File.GetUnixFileMode(path) != own) throw new UnauthorizedAccessException($"Cannot secure instance lock directory: {path}");
-        return path;
+        // open(2) constants differ on Darwin; O_NOFOLLOW rejects a pre-created symlink.
+        var flags = OperatingSystem.IsMacOS() ? 2 | 0x200 | 0x100 | 0x1000000 : 2 | 0x40 | 0x20000 | 0x80000;
+        var fd = Open(path, flags, 0x180); // O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600
+        if (fd < 0) throw new IOException($"Cannot safely open instance lock '{path}' (errno {Marshal.GetLastPInvokeError()})");
+        var handle = new SafeFileHandle((IntPtr)fd, ownsHandle: true);
+        try
+        {
+            var info = DirectoryIdentity.OpenFileInfo(handle);
+            if ((info.Mode & 0xF000) != 0x8000 || info.Owner != GetEuid())
+                throw new IOException($"Instance lock '{path}' is not a regular file owned by this user");
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
     }
 
-    internal static bool FileLockingDisabled(string? value) => value is not null;
+    internal static bool IsHeld(string name, string unixPath, bool scoped = true, Func<Mutex>? legacyFactory = null)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var exists = scoped ? Mutex.TryOpenExisting(name, new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false }, out var win) : Mutex.TryOpenExisting(name, out win);
+            win?.Dispose(); return exists;
+        }
+        // A live legacy named mutex counts even if its owner has not acquired our file lock.
+        try
+        {
+            var found = scoped ? Mutex.TryOpenExisting(name, new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false }, out var legacy) : Mutex.TryOpenExisting(name, out legacy);
+            if (found) { legacy!.Dispose(); return true; }
+        }
+        catch (Exception e)
+        { WarnLegacy(e); }
+        using var candidate = Create(name, unixPath, scoped, legacyFactory);
+        if (!candidate.TryAcquire(TimeSpan.Zero)) return true;
+        candidate.Release(); return false;
+    }
 
-    [LibraryImport("libc", EntryPoint = "geteuid")]
-    private static partial uint GetEuid();
-    internal void Release()
+    static void WarnLegacy(Exception error)
     {
-        if (!held) return;
-        if (mutex is not null) mutex.ReleaseMutex();
-        stream?.Dispose(); stream = null; held = false;
+        if (Interlocked.Exchange(ref warned, 1) != 0) return;
+        var message = "Legacy instance mutex unavailable; using the endpoint lock: " + error.Message;
+        try { ServiceLog.Warn(message); } catch (Exception) { }
+        if (!ServiceLog.Console) try { Console.Error.WriteLine("gorynych: " + message); } catch (Exception) { }
     }
-    public void Dispose()
+
+    void ReleaseMutex()
     {
-        if (held && mutex is not null)
-            try { mutex.ReleaseMutex(); } catch (ApplicationException) { } // An async owner may have resumed on another thread.
-        stream?.Dispose(); mutex?.Dispose(); held = false;
+        if (!heldMutex) return;
+        try { mutex!.ReleaseMutex(); } catch (ApplicationException) { }
+        heldMutex = false;
     }
+    internal void Release() { file?.Dispose(); file = null; ReleaseMutex(); }
+    public void Dispose() { Release(); mutex?.Dispose(); }
+
+    [LibraryImport("libc", EntryPoint = "geteuid")] private static partial uint GetEuid();
+    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)] private static partial int Open(string path, int flags, int mode);
+    [LibraryImport("libc", EntryPoint = "flock", SetLastError = true)] private static partial int Flock(SafeFileHandle fd, int operation);
 }

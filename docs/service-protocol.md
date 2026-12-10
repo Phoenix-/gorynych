@@ -3151,4 +3151,4 @@ unconfirmed receipt or a pending handoff from a different group keeps dispatch
 deferred. The owner-only `recover_completion_reminder` operation remains
 available when automatic mode is disabled and for confirmed producer loss.
 
-On Unix, instance locks use `$XDG_RUNTIME_DIR/gorynych` when the runtime directory belongs to the user and has mode 0700; otherwise they use `~/.cache/gorynych/locks` (0700). Do not set `DOTNET_SYSTEM_IO_DISABLEFILELOCKING`: the service refuses to run instance locks when file locking is disabled.
+On Unix, service and host locks live next to their socket; the peer configuration lock lives in the data directory. Gorynych refuses unsafe lock files and verifies that exclusive file locking is enforced. A legacy named mutex is also held when available for compatibility with older builds.

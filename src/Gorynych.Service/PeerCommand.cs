@@ -14,7 +14,13 @@ internal static class PeerCommand
         if (DataFolder.Refusal(directory) is { } refusal) { Console.Error.WriteLine(refusal); return 2; }
         var path = PeerConfiguration.PathIn(directory);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
-        using var gate = InstanceLock.Create("Gorynych.PeerConfiguration." + hash, scoped: false);
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            DataFolder.Claim(directory);
+            if (DataFolder.Protect(directory) is { Failed: true } initialProtection) throw new IOException(initialProtection.Said);
+        }
+        using var gate = InstanceLock.Peer(directory, "Gorynych.PeerConfiguration." + hash);
         var held = false;
         try
         {
