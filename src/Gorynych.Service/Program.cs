@@ -86,18 +86,21 @@ var pipeName = explicitOptions.Pipe ?? GorynychProtocol.DefaultPipeName;
 var dataDirectory = DataDirectory(explicitOptions);
 if (!OperatingSystem.IsWindows())
 {
-    try
+    foreach (var candidate in new[] { pipeName, Gorynych.Service.Hosts.HostNames.Pipe(pipeName) })
     {
-        if (UnixSocketProbe.InsideData(pipeName, dataDirectory) || UnixSocketProbe.InsideData(Gorynych.Service.Hosts.HostNames.Pipe(pipeName), dataDirectory))
+        try
         {
-            Console.Error.WriteLine("gorynych: the socket path must be outside the data folder");
+            if (UnixSocketProbe.InsideData(candidate, dataDirectory))
+            {
+                Console.Error.WriteLine("gorynych: the socket path must be outside the data folder");
+                return CommandLine.UsageExitCode;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"refusing to replace a non-socket file at {UnixFileLock.SocketPath(candidate)}: {e.Message}");
             return CommandLine.UsageExitCode;
         }
-    }
-    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-    {
-        Console.Error.WriteLine($"refusing to replace a non-socket file at {UnixFileLock.SocketPath(pipeName)}: {e.Message}");
-        return CommandLine.UsageExitCode;
     }
 }
 // The service closes its data folder to every other account: never a drive, the profile, or a folder of someone else's files.
