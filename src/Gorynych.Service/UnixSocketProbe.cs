@@ -36,7 +36,10 @@ internal static class UnixSocketProbe
             if (part == ".") continue;
             if (part == "..") { current = Path.GetDirectoryName(current) ?? current; continue; }
             var next = Path.Combine(current, part);
-            var link = new FileInfo(next).ResolveLinkTarget(true);
+            FileSystemInfo? link;
+            try { link = new FileInfo(next).ResolveLinkTarget(true); }
+            catch (FileNotFoundException) { link = null; }
+            catch (DirectoryNotFoundException) { link = null; }
             current = link?.FullName ?? next;
         }
         var root = DataFolder.CanonicalPath(data).TrimEnd('/');
