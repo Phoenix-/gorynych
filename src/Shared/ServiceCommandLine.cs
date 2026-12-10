@@ -1,16 +1,55 @@
 using System.CommandLine;
 using System.CommandLine.Parsing;
+using System.CommandLine.Help;
+using System.Globalization;
 
 namespace Gorynych.Service;
 
 /// <summary>The parsed command and its explicit options.</summary>
 internal sealed class CommandLine
 {
-    internal const int UsageExitCode = LegacyCommandLine.UsageExitCode;
-    internal const string Usage = LegacyCommandLine.Usage;
-    internal static readonly string[] ServiceValues = LegacyCommandLine.ServiceValues;
-    internal static readonly string[] ServiceFlags = LegacyCommandLine.ServiceFlags;
-    internal static readonly string[] AdapterNames = LegacyCommandLine.AdapterNames;
+    internal const int UsageExitCode = 2;
+    internal static readonly string[] AdapterNames = ["claude", "kimi", "codex", "dsh", "omp", "claude-acp", "codex-acp"];
+    static readonly string[] UpstreamNames = ["claude-acp", "codex-acp"];
+    enum OptionKind { Value, Flag, OptionalList }
+    sealed record Definition(string Name, OptionKind Kind, bool Service, bool Host, string Description);
+    // This table owns service/host membership, help and the settings key inventory.
+    static readonly Definition[] Definitions =
+    [
+        new("--pipe", OptionKind.Value, true, true, "Service endpoint name"),
+        new("--data", OptionKind.Value, true, true, "Service data directory"),
+        new("--default-agent", OptionKind.Value, true, false, "Default offered agent"),
+        new("--agents", OptionKind.Value, true, false, "Comma-separated offered agents"),
+        new("--claude-model", OptionKind.Value, true, true, "Claude model"),
+        new("--unload-after", OptionKind.Value, true, false, "Idle unload delay in minutes"),
+        new("--claude-transport", OptionKind.Value, true, true, "Claude transport"),
+        new("--claude-channels", OptionKind.Value, true, true, "Claude channels policy"),
+        new("--omp-executable", OptionKind.Value, true, true, "Oh My Pi executable"),
+        new("--claude-acp-executable", OptionKind.Value, true, true, "Claude ACP executable"),
+        new("--codex-acp-executable", OptionKind.Value, true, true, "Codex ACP executable"),
+        new("--hosts", OptionKind.Value, true, false, "Enable adapter hosts"),
+        new("--ahp", OptionKind.Value, true, false, "AHP off, on or port"),
+        new("--completion-project", OptionKind.Value, true, false, "Completion project"),
+        new("--completion-group", OptionKind.Value, true, false, "Completion group"),
+        new("--completion-instance", OptionKind.Value, true, false, "Completion instance"),
+        new("--completion-observe-project", OptionKind.Value, true, false, "Observation project"),
+        new("--completion-observe-group", OptionKind.Value, true, false, "Observation group"),
+        new("--completion-observe-instance", OptionKind.Value, true, false, "Observation instance"),
+        new("--no-channel", OptionKind.Flag, true, true, "Disable Claude channels"),
+        new("--no-peers", OptionKind.Flag, true, true, "Disable peer tools"),
+        new("--completion-auto", OptionKind.Flag, true, false, "Enable automatic completion"),
+        new("--peer-turn-replies", OptionKind.Flag, true, true, "Enable peer turn results"),
+        new("--no-peer-turn-replies", OptionKind.Flag, true, true, "Disable peer turn results"),
+        new("--acp-v2", OptionKind.Flag, true, false, "Enable ACP v2"),
+        new("--upstream-acp-v2", OptionKind.OptionalList, true, true, "Enable ACP v2 for upstream adapters"),
+        new("--console", OptionKind.Flag, false, true, "Also log to console"),
+        new("--adapter", OptionKind.Value, false, true, "Adapter to host"),
+        new("--slot", OptionKind.Value, false, true, "Adapter host slot"),
+    ];
+    internal static readonly string[] ServiceValues = Definitions.Where(d => d.Service && d.Kind == OptionKind.Value).Select(d => d.Name).ToArray();
+    internal static readonly string[] ServiceFlags = Definitions.Where(d => d.Service && d.Kind != OptionKind.Value).Select(d => d.Name).ToArray();
+    internal static string Usage { get { var root = Build(out _, false); var result = root.Parse([]); return HelpText(result); } }
+    static string HelpText(ParseResult result) { using var writer = new StringWriter(); result.InvocationConfiguration.Output = writer; new HelpAction().Invoke(result); return writer.ToString(); }
 
     readonly List<(string Name, string? Value)> options = [];
     CommandLine(string? command, string? action) { Command = command; Action = action; }
@@ -22,52 +61,130 @@ internal sealed class CommandLine
     internal bool Flag(string name) => options.Any(o => o.Name == name);
     internal IReadOnlyList<(string Name, string? Value)> ServiceOptionTokens() =>
         options.Where(o => ServiceValues.Contains(o.Name) || ServiceFlags.Contains(o.Name) || o.Name == "--console").ToArray();
-    internal static void Check(string name, string value) => LegacyCommandLine.Check(name, value);
-    internal static TimeSpan? MinutesOf(string? value) => LegacyCommandLine.MinutesOf(value);
-    internal static TimeSpan? DurationOf(string? value) => LegacyCommandLine.DurationOf(value);
-
-    /// <summary>Declare all commands and their supported options for System.CommandLine.</summary>
-    internal static CommandLine Parse(string[] args)
+    internal static TimeSpan? MinutesOf(string? value)
     {
-        var helpArguments = args.Length >= 2 && args[0] == "peer" && args[1] == "add" ? args.TakeWhile(a => a != "--") : args;
-        if (helpArguments.Any(a => a is "--help" or "-h" or "-?" or "/?"))
-            LegacyCommandLine.Parse(args);
+        if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) || !double.IsFinite(n) || n < 0) return null;
+        try { return TimeSpan.FromMinutes(n); } catch (OverflowException) { return null; }
+    }
+    internal static TimeSpan? DurationOf(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var text = value.Trim(); var unit = text[^1];
+        if (unit is not ('s' or 'm' or 'h' or 'd')) return MinutesOf(text);
+        if (!double.TryParse(text[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var n) || !double.IsFinite(n) || n < 0) return null;
+        try
+        {
+            var span = unit switch { 's' => TimeSpan.FromSeconds(n), 'm' => TimeSpan.FromMinutes(n), 'h' => TimeSpan.FromHours(n), _ => TimeSpan.FromDays(n) };
+            return span <= TimeSpan.FromDays(1) ? span : null;
+        }
+        catch (OverflowException) { return null; }
+    }
 
-        foreach (var token in args.TakeWhile(a => a != "--"))
-            if (token.StartsWith("--", StringComparison.Ordinal) && token.Contains('='))
-                return LegacyError(args, $"unknown option '{token}'");
+    // Settings validation uses the same typed declaration and parser as the command line.
+    internal static void Check(string name, string value)
+    {
+        var cmd = new RootCommand(); cmd.Add(CreateOption(name, false));
+        var parsed = cmd.Parse([name, value], new ParserConfiguration { EnablePosixBundling = false, ResponseFileTokenReplacer = null });
+        if (parsed.Errors.Count > 0) throw new UsageException(parsed.Errors[0].Message);
+    }
 
-        var root = new RootCommand();
+    static Option CreateOption(string name, bool flag)
+    {
+        var description = Definitions.FirstOrDefault(d => d.Name == name)?.Description ?? name[2..].Replace('-', ' ');
+        Option option;
+        string? Input(ArgumentResult result) => result.Tokens.Count == 0 ? null : result.Tokens[0].Value;
+        string Required(ArgumentResult result)
+        {
+            var value = Input(result);
+            if (string.IsNullOrEmpty(value) || value.StartsWith("--", StringComparison.Ordinal)) { result.AddError($"{name} requires a value"); return ""; }
+            return value;
+        }
+        switch (name)
+        {
+            case "--unload-after":
+            case "--timeout":
+                option = new Option<TimeSpan>(name) { CustomParser = r => { var value = Required(r); var duration = name == "--timeout" ? DurationOf(value) : MinutesOf(value); if (duration is null) r.AddError($"Invalid duration for {name}: '{value}'"); return duration ?? default; } };
+                break;
+            case "--ahp":
+                option = new Option<AhpSetting>(name) { CustomParser = r => { var value = Required(r); if (value is not ("on" or "off") && !(int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port is > 0 and < 65536)) { r.AddError($"Invalid AHP setting: '{value}'"); return default; } return AhpSetting.Parse(value); } };
+                break;
+            case "--agents":
+            case "--upstream-acp-v2":
+                option = new Option<string[]>(name) { Arity = name == "--upstream-acp-v2" ? ArgumentArity.ZeroOrOne : ArgumentArity.ExactlyOne,
+                    CustomParser = r => { if (name == "--upstream-acp-v2" && r.Tokens.Count == 0) return UpstreamNames; var value = Required(r); var names = value.Split(',', StringSplitOptions.TrimEntries); var allowed = name == "--agents" ? AdapterNames : UpstreamNames; if (names.Any(n => !allowed.Contains(n))) r.AddError($"Invalid {name}: '{value}'"); return names; } };
+                break;
+            case "--claude-transport": case "--claude-channels": case "--hosts": case "--adapter": case "--default-agent":
+                var accepted = name switch { "--claude-transport" => new[] { "headless", "tui" }, "--claude-channels" => new[] { "ask", "accept", "decline" }, "--hosts" => new[] { "on", "off" }, _ => AdapterNames };
+                var choice = new Option<string>(name) { CustomParser = r => { var value = Required(r); if (!accepted.Contains(value)) r.AddError($"Invalid {name}: '{value}' (choose {string.Join(", ", accepted)})"); return value; } };
+                choice.AcceptOnlyFromAmong(accepted); option = choice;
+                break;
+            case "--env":
+                option = new Option<string[]>(name) { Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false, CustomParser = r => r.Tokens.Select(t => t.Value).ToArray() };
+                break;
+            default:
+                option = flag ? new Option<bool>(name) { Arity = ArgumentArity.Zero } : new Option<string>(name) { CustomParser = Required };
+                break;
+        }
+        option.Description = description;
+        if (name == "--remembered-options") option.Hidden = true;
+        option.Validators.Add(r =>
+        {
+            if (name != "--env" && r.IdentifierTokenCount > 1) r.AddError($"{name} may be specified once");
+            if (r.Tokens.Any(t => t.Value.Length == 0 || t.Value.StartsWith("--", StringComparison.Ordinal))) r.AddError($"{name} requires a value");
+        });
+        return option;
+    }
+
+    static RootCommand Build(out Dictionary<Command, Dictionary<string, Option>> declarations, bool hasSeparator, int trailingCount = 0, string[]? rawArgs = null)
+    {
+        var root = new RootCommand("Run the Gorynych service or a management command.");
+        root.Options.Remove(root.Options.First(o => o.Name == "--version"));
         root.SetAction(_ => 0);
-        var declarations = new Dictionary<Command, Dictionary<string, Option>>();
+        var registry = new Dictionary<Command, Dictionary<string, Option>>();
         void Declare(Command command, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
             command.SetAction(_ => 0);
             var symbols = new Dictionary<string, Option>(StringComparer.Ordinal);
             foreach (var name in values)
             {
-                Option option = name == "--env"
-                    ? new Option<string[]>(name) { Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false, CustomParser = result => result.Tokens.Select(t => t.Value).ToArray() }
-                    : new Option<string>(name) { Arity = ArgumentArity.ExactlyOne };
+                Option option = CreateOption(name, false);
                 command.Add(option);
                 symbols.Add(name, option);
             }
             foreach (var name in flags)
             {
-                Option option = name == "--upstream-acp-v2"
-                    ? new Option<string>(name) { Arity = ArgumentArity.ZeroOrOne }
-                    : new Option<bool>(name);
+                Option option = CreateOption(name, true);
                 command.Add(option);
                 symbols.Add(name, option);
             }
             if (positional) command.Add(new Argument<string[]>("arguments") { Arity = ArgumentArity.ZeroOrMore });
-            declarations.Add(command, symbols);
+            command.Validators.Add(result =>
+            {
+                if (rawArgs?.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal) && a.Contains('=')) is { } joined)
+                    result.AddError($"Options require separate values: '{joined}'");
+                bool Has(string name) => symbols.TryGetValue(name, out var option) && result.GetResult(option) is { IdentifierTokenCount: > 0 };
+                string? Text(string name) => symbols.TryGetValue(name, out var option) ? result.GetResult(option)?.Tokens.FirstOrDefault()?.Value : null;
+                if (command.Name == "acp" && !Has("--agent")) result.AddError("acp requires --agent");
+                if (command.Name == "host" && !Has("--adapter")) result.AddError("host requires --adapter");
+                if (command.Name is "start" or "stop" && Has("--all") == Has("--agent")) result.AddError($"{command.Name} requires --all or --agent");
+                var agent = Text("--default-agent"); var agents = Text("--agents")?.Split(',', StringSplitOptions.TrimEntries);
+                if (agent is not null && agents is not null && !agents.Contains(agent)) result.AddError("--default-agent must name an offered agent");
+                if (command.Name == "setup" && agents is not null && (agents.Any(n => n is not ("claude-acp" or "codex-acp" or "kimi" or "dsh" or "omp")) || agents.Distinct(StringComparer.Ordinal).Count() != agents.Length))
+                    result.AddError("setup --agents requires distinct supported adapter names");
+                var count = positional ? result.GetValue<string[]>("arguments")?.Length ?? 0 : 0;
+                if (command.Name == "update" && count != 1) result.AddError("update requires one local archive or URL");
+                if (command.Name == "add" && (!hasSeparator || count > 1 || trailingCount < (count == 0 ? 2 : 1))) result.AddError("peer add requires <machine> -- <command>");
+                if (command.Name == "remove" && count != 1) result.AddError("peer remove requires <machine>");
+                if (command.Name == "list" && count != 0) result.AddError("peer list takes no arguments");
+                if (command.Name is "task" or "ahp") result.AddError($"{command.Name} requires a subcommand");
+            });
+            registry.Add(command, symbols);
         }
         var serviceFlags = ServiceFlags.Concat(["--console", "--remembered-options"]).ToArray();
         Declare(root, ServiceValues, serviceFlags);
         Command Add(Command parent, string name, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
-            var command = new Command(name);
+            var command = new Command(name) { Description = name switch { "serve" => "Run the service", "acp" => "Run the ACP bridge", "peer" => "Connect or manage machine peers", "status" => "Show service status", "doctor" => "Diagnose the installation", "setup" => "Configure the installation", "host" => "Run an adapter host", _ => name + " service resources" } };
             parent.Add(command);
             Declare(command, values, flags, positional);
             return command;
@@ -86,7 +203,7 @@ internal sealed class CommandLine
         Add(root, "start", ["--pipe", "--data", "--agent"], ["--all"]);
         Add(root, "update", ["--pipe", "--data", "--install"], ["--dry-run"], true);
         Add(root, "restart", ["--pipe", "--timeout"], ["--no-wait", "--force"]);
-        Add(root, "host", ["--adapter", "--slot", "--pipe", "--data", "--claude-model", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable"], ["--no-channel", "--no-peers", "--console", "--peer-turn-replies", "--no-peer-turn-replies", "--upstream-acp-v2"]);
+        Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name));
         Add(root, "peers", ["--pipe", "--token", "--channel-url", "--reply-url", "--agents"], ["--peer-turn-replies"]);
         var ahp = Add(root, "ahp", [], []);
         Add(ahp, "address", ["--pipe"], []);
@@ -94,14 +211,22 @@ internal sealed class CommandLine
         Add(task, "install", ServiceValues, ServiceFlags);
         Add(task, "uninstall", ["--pipe"], []);
 
-        // The old peer add permits the machine name on either side of -- and passes the
-        // remaining words unchanged to the machine command.
+        declarations = registry;
+        return root;
+    }
+
+    internal static CommandLine Parse(string[] args)
+    {
         var separator = Array.IndexOf(args, "--");
         var peerAdd = args.Length >= 2 && args[0] == "peer" && args[1] == "add";
-        if (!peerAdd && separator >= 0) return LegacyError(args, "unexpected --");
+        var root = Build(out var declarations, peerAdd && separator >= 0, peerAdd && separator >= 0 ? args.Length - separator - 1 : 0, peerAdd && separator >= 0 ? args[..separator] : args);
         var parsedArgs = peerAdd && separator >= 0 ? args[..separator] : args;
-        var result = root.Parse(parsedArgs, new ParserConfiguration { EnablePosixBundling = false, ResponseFileTokenReplacer = null });
-        if (result.Errors.Count > 0) return LegacyError(args, result.Errors[0].Message);
+        var input = parsedArgs.Select((a, i) => a == "/?" || i == 0 && a == "help" ? "--help" : a).ToArray();
+        var result = root.Parse(input, new ParserConfiguration { EnablePosixBundling = false, ResponseFileTokenReplacer = null });
+        var helpText = result.Errors.Count > 0 || result.Action is HelpAction ? HelpText(result) : null;
+        if (result.Action is HelpAction) throw new UsageException(null, helpText);
+        if (!peerAdd && separator >= 0) throw new UsageException("Unexpected --", helpText);
+        if (result.Errors.Count > 0) throw new UsageException(string.Join(Environment.NewLine, result.Errors.Select(e => e.Message)), helpText);
         var selected = result.CommandResult.Command;
         var commandName = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
         if (commandName == "serve") commandName = null;
@@ -114,17 +239,9 @@ internal sealed class CommandLine
         {
             var match = result.GetResult(symbol);
             if (match is null || match.IdentifierTokenCount == 0) continue;
-            if (name != "--env" && match.IdentifierTokenCount != 1) return LegacyError(args, $"{name} is given twice");
             var values = match.Tokens.Select(t => (string?)t.Value).ToArray();
-            if (symbol is Option<bool> && values.Length > 0) return LegacyError(args, $"unexpected argument '{values[0]}'");
             if (symbol is Option<bool>) values = [null];
             else if (values.Length == 0 && name == "--upstream-acp-v2") values = [null];
-            foreach (var value in values)
-            {
-                if (value is not null && (value.Length == 0 || value.StartsWith("--", StringComparison.Ordinal)))
-                    return LegacyError(args, $"{name} needs a value");
-                if (value is not null) Check(name, value);
-            }
             valuesByName[name] = new Queue<string?>(values);
         }
         foreach (var token in result.Tokens)
@@ -134,30 +251,7 @@ internal sealed class CommandLine
         }
         if (result.CommandResult.GetValue<string[]>("arguments") is { } positional) line.Arguments.AddRange(positional);
         if (peerAdd && separator >= 0) line.Arguments.AddRange(args[(separator + 1)..]);
-        if (commandName == "acp" && line.Value("--agent") is null) throw new UsageException("acp needs --agent");
-        if (commandName == "host" && line.Value("--adapter") is null) throw new UsageException("host needs --adapter");
-        if (commandName == "setup" && line.Value("--agents") is { } setupAgents)
-        {
-            var names = setupAgents.Split(',', StringSplitOptions.TrimEntries);
-            if (names.Any(name => name is not ("claude-acp" or "codex-acp" or "kimi" or "dsh" or "omp")) || names.Distinct(StringComparer.Ordinal).Count() != names.Length)
-                throw new UsageException("setup --agents takes distinct names from claude-acp,codex-acp,kimi,dsh,omp");
-        }
-        ServiceOptions.ValidateOfferedAgent(line.Value("--default-agent"), line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries));
-        if (commandName is "stop" or "start" && line.Flag("--all") == line.Values("--agent").Any())
-            throw new UsageException($"{commandName} needs --all or --agent <name>");
-        if (commandName == "update" && line.Arguments.Count != 1) throw new UsageException("update needs one local archive or URL");
-        if (commandName == "peer" && ((action == "add" && line.Arguments.Count < 2) ||
-            (action == "remove" && line.Arguments.Count != 1) || (action == "list" && line.Arguments.Count != 0)))
-            throw new UsageException("peer add needs <machine> -- <command> [args...]; remove needs <machine>; list takes no arguments");
-        if (commandName == "task" && action is null) throw new UsageException("task takes install or uninstall");
-        if (commandName == "ahp" && action is null) throw new UsageException("ahp takes address");
         return line;
     }
 
-    static CommandLine LegacyError(string[] args, string fallback)
-    {
-        try { LegacyCommandLine.Parse(args); }
-        catch (UsageException) { throw; }
-        throw new UsageException(fallback);
-    }
 }

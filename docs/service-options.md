@@ -16,7 +16,7 @@ Before stage 1, each service option existed as a string in three places.
 The precedence rules (explicit flag over file over default) and the conversions were spread over
 `Program.cs`, `ServiceSettings`, `ServiceLaunch`, `ManagementCommand`, `UpdateCommand`,
 `StatusCommand` and `SetupTask`. Stage 1 centralizes binding and precedence in the shared typed model.
-Stage 2 declares commands with System.CommandLine and retains the version 1 parser for migration and diagnostics.
+Stage 2 declares commands, validation and help with System.CommandLine. The same declarations parse version 1 options for migration.
 
 ## Standards
 

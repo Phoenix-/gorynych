@@ -24,7 +24,7 @@ try
 catch (UsageException e)
 {
     if (e.Problem is { } problem) Console.Error.WriteLine($"Gorynych.Service: {problem}");
-    Console.Error.Write(CommandLine.Usage);
+    Console.Error.Write(e.Help ?? CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
 if (testIsolation &&

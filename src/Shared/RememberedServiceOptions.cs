@@ -73,9 +73,13 @@ internal static class RememberedServiceOptions
                 if (!root.TryGetProperty("arguments", out var arguments) || arguments.ValueKind != JsonValueKind.Array) return [];
                 var list = new List<string>();
                 foreach (var item in arguments.EnumerateArray())
-                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } text) list.Add(text);
-                LegacyCommandLine.Parse([.. list]);
-                var values = PersistentValues(CommandLine.Parse([.. list]));
+                {
+                    if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } text) return [];
+                    list.Add(text);
+                }
+                Dictionary<string, JsonNode> values;
+                try { values = PersistentValues(CommandLine.Parse(["serve", .. list])); }
+                catch (UsageException) { return []; }
                 stream.Dispose();
                 if (migrate)
                     try { WriteLocked(path, values); }

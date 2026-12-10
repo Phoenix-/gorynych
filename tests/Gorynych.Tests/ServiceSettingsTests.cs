@@ -132,9 +132,9 @@ public sealed class ServiceSettingsTests
     [DataRow("{\"agents\":[true]}", "agents", "expected an array of strings")]
     [DataRow("{\"agents\":[\"codex\"]}", "defaultAgent/agents", "--default-agent must name an offered agent")]
     [DataRow("{\"ahp\":\"9000\"}", "ahp", "--ahp takes off, on or a port")]
-    [DataRow("{\"ahp\":3.5}", "ahp", "--ahp takes off, on or a port, not '3.5'")]
+    [DataRow("{\"ahp\":3.5}", "ahp", "Invalid AHP setting: '3.5'")]
     [DataRow("{\"unloadAfter\":\"5\"}", "unloadAfter", "expected a number")]
-    [DataRow("{\"unloadAfter\":-1}", "unloadAfter", "--unload-after takes a number of minutes, 0 or more, not '-1'")]
+    [DataRow("{\"unloadAfter\":-1}", "unloadAfter", "Invalid duration for --unload-after: '-1'")]
     [DataRow("{\"claudeTransport\":null}", "claudeTransport", "expected a string")]
     [DataRow("{\"claudeModel\":\"--not-a-model\"}", "claudeModel", "--claude-model needs a value")]
     [DataRow("{\"noPeers\":false,\"noPeers\":true}", "noPeers", "duplicate key")]
@@ -202,7 +202,7 @@ public sealed class ServiceSettingsTests
 
         var legacy = """{"schemaVersion":1,"arguments":["--hosts","bad"]}""";
         File.WriteAllText(path, legacy);
-        Assert.ThrowsExactly<UsageException>(() => RememberedServiceOptions.ReadValues(dir));
+        Assert.AreEqual(0, RememberedServiceOptions.ReadValues(dir).Count);
         Assert.AreEqual(legacy, File.ReadAllText(path));
     }
 
@@ -323,6 +323,9 @@ public sealed class ServiceSettingsTests
         foreach (var args in new[]
         {
             new[] { "--no-peers", "true" },
+            new[] { "--version" },
+            new[] { "peer", "add", "one", "two", "--", "ssh" },
+            new[] { "peer", "add", "machine", "ssh" },
             new[] { "--", "serve" },
             new[] { "--hosts=on" },
             new[] { "--pipe", "--data", "x" },
@@ -330,9 +333,8 @@ public sealed class ServiceSettingsTests
             new[] { "peer", "add", "--data", "d", "--help", "--", "host", "ssh" },
         })
         {
-            var oldError = Assert.ThrowsExactly<UsageException>(() => LegacyCommandLine.Parse(args));
-            var newError = Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(args));
-            Assert.AreEqual(oldError.Problem, newError.Problem, string.Join(" ", args));
+            try { CommandLine.Parse(args); Assert.Fail("Accepted: " + string.Join(" ", args)); }
+            catch (UsageException) { }
         }
         Assert.AreEqual("@literal", CommandLine.Parse(["--claude-model", "@literal"]).Value("--claude-model"));
         Assert.AreEqual("-h", CommandLine.Parse(["--claude-model", "-h"]).Value("--claude-model"));
