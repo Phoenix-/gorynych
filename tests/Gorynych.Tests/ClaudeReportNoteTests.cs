@@ -1269,14 +1269,24 @@ public sealed partial class ClaudeHeadlessTests
             (string Id, ReportDeliveryClaim Claim, JsonObject Request) Prepare(int index)
             {
                 var id = store.Reserve(new ReportIdentity("ack-evict-" + index, "child", parent, ReportCause.User, "prompt-" + index)).ReportId;
-                using (var capture = store.OpenCapture(id)) { capture.Append("immutable " + index); capture.Seal("ended"); store.Commit(id, capture); }
-                var text = "ack eviction note " + index;
-                var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
-                var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest); store.StartDelivery(id, claim.AttemptId);
-                // Publish only after the manual claim, so the background delivery worker cannot claim it first.
-                store.AcknowledgeProducer(id);
-                return (id, claim, new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
-                    { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } });
+                Assert.IsTrue(first.HoldReportDeliveryForTests(id));
+                try
+                {
+                    using (var capture = store.OpenCapture(id)) { capture.Append("immutable " + index); capture.Seal("ended"); store.Commit(id, capture); }
+                    var text = "ack eviction note " + index;
+                    var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+                    var claim = store.ClaimDelivery(id, parent, route.HostId!, route.Generation!.Key, "note", digest); store.StartDelivery(id, claim.AttemptId);
+                    // Publish after the manual claim, while the delivery worker slot is held.
+                    store.AcknowledgeProducer(id);
+                    return (id, claim, new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
+                        { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } });
+                }
+                catch { first.ReleaseReportDeliveryForTests(id); throw; }
+            }
+            async Task<JsonNode> SendPrepared((string Id, ReportDeliveryClaim Claim, JsonObject Request) item)
+            {
+                try { return Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, item.Request)); }
+                finally { first.ReleaseReportDeliveryForTests(item.Id); }
             }
             var original = Prepare(0); var faultHits = 0;
             store.WriteManifest = (path, json) =>
@@ -1287,14 +1297,14 @@ public sealed partial class ClaudeHeadlessTests
                 { Interlocked.Increment(ref faultHits); throw new IOException("original ACK publication fault"); }
                 AtomicFile.WriteAllText(path, json);
             };
-            var one = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, original.Request));
+            var one = await SendPrepared(original);
             var uuid = (string)one["nativeMessageId"]!;
             await LinkHarness.Until(() => Volatile.Read(ref faultHits) > 0 && store.GetReport(original.Id).Status == "completed" &&
                 store.NoteNeedsAck(original.Id, parent, route.HostId!, route.Generation!.Key, original.Claim.AttemptId), "first native ACK publication failed").WaitAsync(TimeSpan.FromSeconds(15));
             var uuids = new List<string> { uuid };
             for (var i = 1; i <= 2; i++)
             {
-                var later = Prepare(i); var result = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, later.Request));
+                var later = Prepare(i); var result = await SendPrepared(later);
                 uuids.Add((string)result["nativeMessageId"]!);
                 await LinkHarness.Until(() => store.GetReport(later.Id).Status == "completed" &&
                     !store.NoteNeedsAck(later.Id, parent, route.HostId!, route.Generation!.Key, later.Claim.AttemptId), "later ACK completed").WaitAsync(TimeSpan.FromSeconds(15));

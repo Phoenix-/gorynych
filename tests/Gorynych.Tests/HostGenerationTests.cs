@@ -62,7 +62,14 @@ public sealed class HostGenerationTests
                 var session = await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
                     new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }, ct);
                 var sessionId = (string)session!["sessionId"]!;
-                if (adapter == "claude") Assert.AreEqual("absent", File.ReadAllText(environmentReport));
+                if (adapter == "claude")
+                {
+                    await LinkHarness.Until(() =>
+                    {
+                        try { return File.ReadAllText(environmentReport) == "absent"; }
+                        catch (IOException) { return false; }
+                    }, "the fake adapter reports its environment");
+                }
                 var status = await rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
                 var agent = status!["agents"]!.AsArray().Single(a => (string?)a!["name"] == adapter)!;
                 var host = agent["hosts"]!.AsArray().Single(h => h!["sessions"]!.AsArray().Any(s => (string?)s == sessionId))!;

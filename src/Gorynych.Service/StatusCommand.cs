@@ -383,6 +383,7 @@ internal static class StatusCommand
         try { command = CommandLine.Parse([.. RememberedServiceOptions.Read(dataDirectory)]); }
         catch (UsageException) { command = CommandLine.Parse([]); }
 
+
         try
         {
             ServiceSettings.Load(dataDirectory, command, out var snapshot);

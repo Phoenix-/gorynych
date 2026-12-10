@@ -45,7 +45,7 @@ public sealed class MachineMessageTests
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();
         var pipe = "gorynych-peer-notice-" + Guid.NewGuid().ToString("N");
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
         await using var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
         Add(work, "work-id", "Work");
@@ -92,7 +92,7 @@ public sealed class MachineMessageTests
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();
         var pipe = "gorynych-peer-hold-" + Guid.NewGuid().ToString("N");
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
         await using var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
         Add(work, "work-id", "Work");
@@ -138,11 +138,12 @@ public sealed class MachineMessageTests
         var workDir = TestDirs.New(); var homeDir = TestDirs.New();
         var pipe = "gorynych-peer-test-" + Guid.NewGuid().ToString("N");
         var executable = Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service"));
-        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(homeDir), [new PeerEntry("work", executable, ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var workPrompts = new ConcurrentQueue<string>(); var homePrompts = new ConcurrentQueue<string>();
         var work = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
         Add(work, "work-id", "Work"); Add(work, "shared", "Work shared");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
+        using var reconnectStop = new CancellationTokenSource(); Task? reconnectListener = null;
         var home = new Conductor(new ConductorOptions { DataDirectory = homeDir, ServiceId = "home", MachineName = "home" }, [Adapter(homePrompts)]);
         Add(home, "home-id", "Home"); Add(home, "shared", "Home shared");
         try
@@ -208,19 +209,22 @@ public sealed class MachineMessageTests
             StringAssert.Contains(archived.Message, "archived or no longer exists");
             work.Store.Update("work-id", "fake", row => row.Archived = false);
 
+            // Prevent the dialer from reconnecting between observing the disconnect and sending.
+            stop.Cancel(); await listener;
             var state = ((JsonArray)home.Status()["machinePeers"]!).OfType<JsonObject>().Single(p => (string?)p["name"] == "work");
             using (var child = System.Diagnostics.Process.GetProcessById((int)state["processId"]!)) child.Kill();
             await Wait(() => home.MachineConnection("work") is null);
             var down = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => home.SendMachineMessageAsync("home-id", "work-id", "offline", Guid.NewGuid().ToString("N"), null, CancellationToken.None));
             StringAssert.Contains(down.Message, "has been unreachable since");
             StringAssert.Contains(down.Message, "user can relay it by hand");
+            reconnectListener = PipeListener.RunAsync(work, pipe, reconnectStop.Token);
             await Wait(() => home.MachineConnection("work") is not null);
 
             await home.DisposeAsync();
             await Wait(() => work.MachineConnection("home") is null);
             var replyDown = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => work.SendMachineReplyAsync("work-id", originalId, "offline reply", Guid.NewGuid().ToString("N"), CancellationToken.None));
             StringAssert.Contains(replyDown.Message, "has been unreachable since");
-            stop.Cancel(); await listener; await work.DisposeAsync();
+            reconnectStop.Cancel(); await reconnectListener; await work.DisposeAsync();
             using var restartedStop = new CancellationTokenSource();
             await using var restarted = new Conductor(new ConductorOptions { DataDirectory = workDir, ServiceId = "work", MachineName = "work" }, [Adapter(workPrompts)]);
             var restartedListener = PipeListener.RunAsync(restarted, pipe, restartedStop.Token);
@@ -243,7 +247,12 @@ public sealed class MachineMessageTests
             }
             finally { restartedStop.Cancel(); await restartedListener; }
         }
-        finally { await home.DisposeAsync(); stop.Cancel(); await listener; await work.DisposeAsync(); }
+        finally
+        {
+            await home.DisposeAsync(); stop.Cancel(); await listener;
+            reconnectStop.Cancel(); if (reconnectListener is not null) await reconnectListener;
+            await work.DisposeAsync();
+        }
     }
 
     [TestMethod]
@@ -347,7 +356,7 @@ public sealed class MachineMessageTests
         Add(work, "work-id", "Work");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
         var dir = TestDirs.New();
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         await using var home = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "home", MachineName = "home",
             MachineRetryWindow = expires ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(10) }, [Adapter(homePrompts)]);
         Add(home, "home-id", "Home");
@@ -390,7 +399,7 @@ public sealed class MachineMessageTests
         Add(work, "work-id", "Work");
         using var stop = new CancellationTokenSource(); var listener = PipeListener.RunAsync(work, pipe, stop.Token);
         var dir = TestDirs.New();
-        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe], [])]);
+        PeerConfiguration.Write(PeerConfiguration.PathIn(dir), [new PeerEntry("work", Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Service")), ["peer", "--pipe", pipe, "--data", TestDirs.New()], [])]);
         var home = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "home", MachineName = "home" }, [Adapter(messages)]);
         Add(home, "home-id", "Home");
         try

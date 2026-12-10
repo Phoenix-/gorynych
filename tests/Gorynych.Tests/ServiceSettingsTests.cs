@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Service;
+using Gorynych.Outside;
 using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Tests;
@@ -131,9 +132,9 @@ public sealed class ServiceSettingsTests
     [DataRow("{\"agents\":[true]}", "agents", "expected an array of strings")]
     [DataRow("{\"agents\":[\"codex\"]}", "defaultAgent/agents", "--default-agent must name an offered agent")]
     [DataRow("{\"ahp\":\"9000\"}", "ahp", "--ahp takes off, on or a port")]
-    [DataRow("{\"ahp\":3.5}", "ahp", "--ahp takes off, on or a port, not '3.5'")]
+    [DataRow("{\"ahp\":3.5}", "ahp", "Invalid AHP setting: '3.5'")]
     [DataRow("{\"unloadAfter\":\"5\"}", "unloadAfter", "expected a number")]
-    [DataRow("{\"unloadAfter\":-1}", "unloadAfter", "--unload-after takes a number of minutes, 0 or more, not '-1'")]
+    [DataRow("{\"unloadAfter\":-1}", "unloadAfter", "Invalid duration for --unload-after: '-1'")]
     [DataRow("{\"claudeTransport\":null}", "claudeTransport", "expected a string")]
     [DataRow("{\"claudeModel\":\"--not-a-model\"}", "claudeModel", "--claude-model needs a value")]
     [DataRow("{\"noPeers\":false,\"noPeers\":true}", "noPeers", "duplicate key")]
@@ -146,6 +147,436 @@ public sealed class ServiceSettingsTests
         var command = CommandLine.Parse(["--no-peers", "--default-agent", "claude"]);
         var error = Assert.ThrowsExactly<InvalidDataException>(() => ServiceSettings.Load(dir, command));
         Assert.AreEqual($"{Path.Combine(dir, "settings.json")} ({key}): {reason}", error.Message);
+    }
+
+    [TestMethod]
+    public void RememberedOptionsRemainCompatibleWithVersionOne()
+    {
+        var dir = FileIn("{}");
+        string[] args = ["--hosts", "off", "--no-peers", "--agents", "claude,kimi"];
+        RememberedServiceOptions.Write(dir, args);
+        var json = JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!;
+        Assert.AreEqual(1, (int?)json["schemaVersion"]);
+        CollectionAssert.AreEqual(args, json["arguments"]!.AsArray().Select(n => (string)n!).ToArray());
+        CollectionAssert.AreEqual(args, RememberedServiceOptions.Read(dir).ToArray());
+        Assert.IsNull(json["options"]);
+    }
+
+    [TestMethod]
+    public void InvalidRememberedArgumentsAreIgnoredAndUnchanged()
+    {
+        var dir = TestDirs.New(); var path = RememberedServiceOptions.PathIn(dir);
+        Assert.AreEqual(0, RememberedServiceOptions.Read(null!).Count);
+        foreach (var json in new[] { "not json", "{\"schemaVersion\":2,\"options\":{}}", "{\"schemaVersion\":1,\"arguments\":[\"--hosts\",\"bad\"]}", "{\"schemaVersion\":1,\"arguments\":[true]}" })
+        {
+            File.WriteAllText(path, json);
+            Assert.AreEqual(0, RememberedServiceOptions.Read(dir).Count);
+            Assert.AreEqual(json, File.ReadAllText(path));
+        }
+    }
+
+    [TestMethod]
+    public async Task RollbackLaunchesWithDefaultsWhenRememberedArgumentsAreCorrupt()
+    {
+        var dir = TestDirs.New(); DataFolder.Claim(dir); File.WriteAllText(RememberedServiceOptions.PathIn(dir), "{broken");
+        IReadOnlyList<string>? started = null;
+        var result = await ManagementCommand.StartServiceAsync("test-pipe", dir, "old-service", TimeSpan.FromSeconds(1),
+            RememberedServiceOptions.Read(dir), validateSettings: false, decision: ServiceLaunch.Way.StartProcess,
+            startProcess: (_, args) => { started = args.ToArray(); return true; }, ready: () => Task.FromResult(true));
+        Assert.AreEqual(ManagementCommand.StartResult.Ready, result);
+        CollectionAssert.AreEqual(new[] { "--pipe", "test-pipe", "--data", dir }, started!.ToArray());
+    }
+
+    [TestMethod]
+    public void MultiplePeerEnvironmentOptionsRetainTheirOrder()
+    {
+        var line = CommandLine.Parse(["peer", "add", "--env", "A=one", "--env", "B=two", "machine", "--", "ssh", "-T"]);
+        CollectionAssert.AreEqual(new[] { "A=one", "B=two" }, line.Values("--env").ToArray());
+        CollectionAssert.AreEqual(new[] { "machine", "ssh", "-T" }, line.Arguments);
+    }
+
+    [TestMethod]
+    public void DetachedStarterReplaysVersionOneArguments()
+    {
+        var dir = FileIn("{}");
+        RememberedServiceOptions.Write(dir, ["--hosts", "off", "--no-peers"]);
+        var args = new[] { "--pipe", "test-pipe", "--data", dir }.Concat(RememberedServiceOptions.Read(dir)).ToArray();
+        IReadOnlyList<string>? started = null;
+        ServiceLaunch.Start("test-pipe", "service", args, true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.StartProcess, startProcess: (_, values) => { started = values.ToArray(); return true; });
+        CollectionAssert.AreEqual(args, started!.ToArray());
+        Assert.IsFalse(started!.Contains("--remembered-options"));
+    }
+
+    [TestMethod]
+    public void DocumentedServiceOptionsAndExamplesMatchCommandDeclarations()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "docs", "service-protocol.md"))) root = root.Parent;
+        Assert.IsNotNull(root);
+        var protocol = File.ReadAllText(Path.Combine(root.FullName, "docs", "service-protocol.md"));
+        var start = protocol.IndexOf("Command line: " + (char)96, StringComparison.Ordinal);
+        Assert.IsTrue(start >= 0);
+        var end = protocol.IndexOf((char)96, start + "Command line: ".Length + 1);
+        Assert.IsTrue(end > start);
+        var usage = protocol[start..end];
+        var documented = System.Text.RegularExpressions.Regex.Matches(usage, @"--[a-z][a-z0-9-]*")
+            .Select(m => m.Value).Distinct(StringComparer.Ordinal).ToArray();
+        CollectionAssert.AreEquivalent(CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).Append("--console").ToArray(), documented);
+
+        foreach (var name in CommandLine.ServiceValues)
+        {
+            var value = name switch
+            {
+                "--default-agent" or "--agents" => "claude",
+                "--unload-after" => "2",
+                "--claude-transport" => "headless",
+                "--claude-channels" => "ask",
+                "--hosts" or "--ahp" => "on",
+                _ => "sample",
+            };
+            Assert.AreEqual(value, CommandLine.Parse([name, value]).Value(name), name);
+        }
+        foreach (var name in CommandLine.ServiceFlags.Append("--console"))
+            Assert.IsTrue(CommandLine.Parse([name]).Flag(name), name);
+
+        var gettingStarted = File.ReadAllText(Path.Combine(root.FullName, "docs", "getting-started.md")).Replace("\r\n", "\n");
+        var examples = System.Text.RegularExpressions.Regex.Matches(gettingStarted,
+            "(?m)^& \"[^\"\\r\\n]*Gorynych\\.Service\\.exe\" (?<args>[^\\r\\n]+)$");
+        Assert.IsTrue(examples.Count >= 5, "expected the documented PowerShell service examples");
+        foreach (System.Text.RegularExpressions.Match example in examples)
+        {
+            var args = example.Groups["args"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            Assert.IsNotNull(CommandLine.Parse(args), example.Value);
+        }
+    }
+
+    [TestMethod]
+    public async Task ResumedServiceRunsRememberedArguments()
+    {
+        var dir = FileIn("{}"); var pipe = "settings-resume-" + Guid.NewGuid().ToString("N");
+        RememberedServiceOptions.Write(dir, ["--hosts", "off", "--no-peers"]);
+        var args = new[] { "serve", "--data", dir, "--pipe", pipe }.Concat(RememberedServiceOptions.Read(dir)).ToArray();
+        using var process = Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true })!;
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(15); JsonObject? status = null;
+            while (status is null && !process.HasExited && DateTime.UtcNow < deadline)
+            {
+                status = (await StatusCommand.ProbeAsync(pipe, readOnly: false, deadline: TimeSpan.FromSeconds(1))).Status;
+                if (status is null) await Task.Delay(50);
+            }
+            Assert.IsNotNull(status, "the isolated service did not start");
+            var snapshot = status["_meta"]!["gorynych/serviceSettings"]!["options"]!;
+            Assert.AreEqual(true, (bool?)snapshot["noPeers"]!["value"]);
+            CollectionAssert.AreEqual(new[] { "--hosts", "off", "--no-peers" }, RememberedServiceOptions.Read(dir).ToArray());
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
+    public void CommandLineRejectsLegacyInvalidFormsAndPreservesLiteralValues()
+    {
+        foreach (var args in new[]
+        {
+            new[] { "--no-peers", "true" },
+            new[] { "--version" },
+            new[] { "peer", "add", "one", "two", "--", "ssh" },
+            new[] { "peer", "add", "machine", "ssh" },
+            new[] { "--", "serve" },
+            new[] { "--hosts=on" },
+            new[] { "--pipe", "--data", "x" },
+            new[] { "--pipe", "--help" },
+            new[] { "peer", "add", "--data", "d", "--help", "--", "host", "ssh" },
+        })
+        {
+            try { CommandLine.Parse(args); Assert.Fail("Accepted: " + string.Join(" ", args)); }
+            catch (UsageException) { }
+        }
+        Assert.AreEqual("@literal", CommandLine.Parse(["--claude-model", "@literal"]).Value("--claude-model"));
+        Assert.AreEqual("-h", CommandLine.Parse(["--claude-model", "-h"]).Value("--claude-model"));
+        var forwarded = CommandLine.Parse(["peer", "add", "host", "--", "ssh", "--help"]);
+        CollectionAssert.AreEqual(new[] { "host", "ssh", "--help" }, forwarded.Arguments);
+    }
+
+    [TestMethod]
+    public void OfflineStatusReadsLegacyOptionsWithoutMigratingThem()
+    {
+        var dir = FileIn("{}");
+        var path = RememberedServiceOptions.PathIn(dir);
+        var original = """{"schemaVersion":1,"arguments":["--hosts","off"]}""";
+        File.WriteAllText(path, original);
+        var settings = StatusCommand.Report("unused", dir, null, [])["json"]!["settings"]!;
+        Assert.IsNull(settings["error"]);
+        Assert.AreEqual(original, File.ReadAllText(path));
+        Assert.IsFalse(File.Exists(path + ".lock"));
+    }
+
+    [TestMethod]
+    public void ConcurrentReadersKeepVersionOneArguments()
+    {
+        var dir = TestDirs.New();
+        RememberedServiceOptions.Write(dir, ["--hosts", "off", "--no-peers"]);
+        Parallel.For(0, 8, _ => CollectionAssert.AreEqual(new[] { "--hosts", "off", "--no-peers" }, RememberedServiceOptions.Read(dir).ToArray()));
+        Assert.AreEqual(1, (int?)JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!["schemaVersion"]);
+    }
+
+    [TestMethod]
+    public void TaskStartUsesTaskArgumentsWithoutRememberedLayer()
+    {
+        var dir = FileIn("""{"claudeModel":"file"}""");
+        RememberedServiceOptions.Write(dir, ["--claude-model", "remembered"]);
+        var starts = 0;
+        var way = ServiceLaunch.Start("test-pipe", "service", ["--data", dir], true, _ => { }, _ => { },
+            decision: ServiceLaunch.Way.RunTask, runTask: _ => { starts++; return null; });
+        Assert.AreEqual(ServiceLaunch.Way.RunTask, way);
+        Assert.AreEqual(1, starts);
+        var taskOptions = ServiceSettings.Load(dir, CommandLine.Parse(["--hosts", "off"]));
+        Assert.AreEqual("file", taskOptions.ClaudeModel);
+    }
+
+    [TestMethod]
+    public void CommandSelectionRejectsDirectivesAndMisplacedOptions()
+    {
+        foreach (var args in new[]
+        {
+            new[] { "[suggest]" }, new[] { "[diagram]" }, new[] { "[other]" },
+            new[] { "--pipe", "example", "shutdown" }, new[] { "--hosts:on" },
+            new[] { "--upstream-acp-v2:" }, new[] { "peer", "add", "--", "machine", "ssh" },
+        }) Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(args), string.Join(" ", args));
+        Assert.AreEqual("/?", CommandLine.Parse(["--claude-model", "/?"]).Value("--claude-model"));
+        Assert.IsNull(Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["/?"])).Problem);
+        Assert.AreEqual("shutdown", CommandLine.Parse(["shutdown", "--pipe", "example"]).Command);
+        var peer = CommandLine.Parse(["peer", "add", "machine", "--", "ssh"]);
+        Assert.AreEqual("peer", peer.Command); Assert.AreEqual("add", peer.Action);
+    }
+
+    [TestMethod]
+    public void EveryCommandRejectsOptionsMatchedOnAnAncestor()
+    {
+        string[][] commands =
+        [
+            ["serve"], ["acp", "--agent", "kimi"], ["peer"], ["peer", "add", "machine", "--", "ssh"],
+            ["peer", "remove", "machine"], ["peer", "list"], ["shutdown"], ["status"], ["doctor"], ["setup"],
+            ["stop", "--all"], ["start", "--all"], ["update", "package.zip"], ["restart"],
+            ["host", "--adapter", "kimi"], ["peers"], ["ahp", "address"], ["task", "install"], ["task", "uninstall"],
+        ];
+        foreach (var command in commands)
+        {
+            Assert.IsNotNull(CommandLine.Parse(command), "valid command: " + string.Join(" ", command));
+            string[] input = ["--pipe", "isolated-pipe", .. command];
+            Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(input), string.Join(" ", input));
+        }
+        foreach (var action in new[] { "add", "remove", "list" })
+        {
+            string[] suffix = action == "add" ? ["machine", "--", "ssh"] : action == "remove" ? ["machine"] : [];
+            string[] input = ["peer", "--data", "scratch", action, .. suffix];
+            Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(input), string.Join(" ", input));
+        }
+    }
+
+    [TestMethod]
+    public void DashPrefixedTokensCannotBePositionalArguments()
+    {
+        foreach (var args in new[]
+        {
+            new[] { "update", "--unknown" }, new[] { "update", "-x" },
+            new[] { "peer", "remove", "--unknown" }, new[] { "peer", "remove", "-x" },
+            new[] { "peer", "add", "-x", "--", "ssh" },
+        }) Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(args), string.Join(" ", args));
+        CollectionAssert.AreEqual(new[] { "machine", "ssh", "-T", "--unknown" },
+            CommandLine.Parse(["peer", "add", "machine", "--", "ssh", "-T", "--unknown"]).Arguments);
+    }
+
+    [TestMethod]
+    public void IsolationGuardRequiresSeparatePeerDataAndBridgePipe()
+    {
+        var dir = TestDirs.New();
+        Assert.IsFalse(TestIsolation.Allows(CommandLine.Parse(["peer", "list"])));
+        Assert.IsTrue(TestIsolation.Allows(CommandLine.Parse(["peer", "list", "--data", dir])));
+        Assert.IsFalse(TestIsolation.Allows(CommandLine.Parse(["peer", "--data", dir])));
+        Assert.IsTrue(TestIsolation.Allows(CommandLine.Parse(["peer", "--data", dir, "--pipe", "test-peer-pipe"])));
+    }
+
+    [TestMethod]
+    public void IsolationGuardCanonicalizesDevicePathsAndLinks()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsTrue(DataFolder.IsDefaultPath(@"\\?\" + DataFolder.DefaultPath() + @"\"));
+            Assert.AreEqual(@"\\server\share\folder", DataFolder.NormalPath(@"\\?\UNC\server\share\folder\"));
+        }
+        else
+        {
+            var dir = TestDirs.New(); var target = Path.Combine(dir, "target"); var link = Path.Combine(dir, "link");
+            Directory.CreateDirectory(Path.Combine(target, "child"));
+            Directory.CreateSymbolicLink(link, target);
+            Assert.AreEqual(DataFolder.CanonicalPath(Path.Combine(target, "child")), DataFolder.CanonicalPath(Path.Combine(link, "child")));
+        }
+    }
+
+    [TestMethod]
+    public void DirectoryIdentityComparesAliasesAndDistinctFolders()
+    {
+        var root = TestDirs.New(); var first = Path.Combine(root, "first"); var second = Path.Combine(root, "second");
+        Directory.CreateDirectory(first); Directory.CreateDirectory(second);
+        Assert.IsNotNull(DirectoryIdentity.Read(first));
+        Assert.IsTrue(DataFolder.SameDirectory(first, first + Path.DirectorySeparatorChar));
+        Assert.IsFalse(DataFolder.SameDirectory(first, second));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsTrue(DataFolder.SameDirectory(first, @"\\.\" + first));
+            Assert.IsTrue(DataFolder.IsDefaultPath(@"\\.\" + DataFolder.DefaultPath()));
+            Assert.AreEqual(@"\\server\share\folder", DataFolder.NormalPath(@"\\.\UNC\server\share\folder\"));
+        }
+        else
+        {
+            var alias = Path.Combine(root, "alias"); Directory.CreateSymbolicLink(alias, first);
+            Assert.IsTrue(DataFolder.SameDirectory(first, alias));
+        }
+        var missing = Path.Combine(root, "not-created");
+        Assert.IsTrue(DataFolder.SameDirectory(missing, missing + Path.DirectorySeparatorChar));
+    }
+
+    [TestMethod]
+    public void DataGuardUsesTheSameLexicalResolutionAsCommands()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var first = Path.Combine(root, "first"); var other = Path.Combine(root, "other");
+        Directory.CreateDirectory(Path.Combine(first, "Gorynych"));
+        Directory.CreateDirectory(Path.Combine(other, "Gorynych"));
+        Directory.CreateDirectory(Path.Combine(other, "inside"));
+        var link = Path.Combine(first, "link"); Directory.CreateSymbolicLink(link, Path.Combine(other, "inside"));
+        var raw = Path.Combine(link, "..", "Gorynych");
+        Assert.IsTrue(DataFolder.SameDirectory(raw, Path.Combine(other, "Gorynych")), "raw stat follows the link before ..");
+        Assert.IsTrue(DataFolder.SameResolvedDirectory(raw, Path.Combine(first, "Gorynych")), "command uses lexical full path");
+        Assert.IsFalse(DataFolder.SameResolvedDirectory(raw, Path.Combine(other, "Gorynych")));
+        Assert.AreEqual(Path.GetFullPath(raw), ManagementCommand.DataDirectory(new ServiceOptions { Data = raw }));
+    }
+
+    [TestMethod]
+    public async Task UnixPipeClientPreservesSymlinkDotDotAndGuardComparesSocketIdentity()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var inside = Path.Combine(root, "other", "inside");
+        Directory.CreateDirectory(inside);
+        var link = Path.Combine(root, "link"); Directory.CreateSymbolicLink(link, inside);
+        var raw = Path.Combine(link, "..", "socket"); var actual = Path.Combine(root, "other", "socket");
+        Assert.AreNotEqual(Path.GetFullPath(raw), actual);
+        await using var server = new System.IO.Pipes.NamedPipeServerStream(raw, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        Assert.IsTrue(TestIsolation.SamePipe(raw, actual), "guard compares the socket the kernel opens");
+        var accept = server.WaitForConnectionAsync();
+        await using var client = await ServicePipe.ConnectAsync(raw, TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(client);
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public void PipeIsolationUsesTheEndpointActuallyOpened()
+    {
+        var standard = GorynychProtocol.DefaultPipeName;
+        Assert.IsTrue(TestIsolation.IsDefaultPipe(standard));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsTrue(TestIsolation.IsDefaultPipe(@".\" + standard));
+            Assert.IsTrue(TestIsolation.IsDefaultPipe(standard + "."));
+            Assert.AreEqual(TestIsolation.PipePath(standard), TestIsolation.PipePath(@".\" + standard + "."));
+        }
+        else Assert.IsTrue(TestIsolation.IsDefaultPipe(Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + standard)));
+        Assert.IsFalse(TestIsolation.IsDefaultPipe("isolated-" + Guid.NewGuid().ToString("N")));
+    }
+
+    [TestMethod]
+    public async Task NormalizedPipeAliasConnectsToTheSameIsolatedEndpoint()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var name = "gorynych-normalized-pipe-" + Guid.NewGuid().ToString("N");
+        await using var server = new System.IO.Pipes.NamedPipeServerStream(name, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        var accept = server.WaitForConnectionAsync();
+        await using var client = await ServicePipe.ConnectAsync(@".\" + name + ".", TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(client);
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ProgramNameCannotBeUsedAsACommand(bool fullPath)
+    {
+        var dir = FileIn("{}"); var pipe = "root-name-test-" + Guid.NewGuid().ToString("N");
+        var executable = BridgeTests.ServiceExe();
+        var fileName = Path.GetFileName(executable);
+        var token = fullPath ? executable : OperatingSystem.IsWindows() ? Path.GetFileNameWithoutExtension(fileName) : fileName;
+        var info = new ProcessStartInfo(executable, [token, "--data", dir, "--pipe", pipe, "--hosts", "off"])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var process = Process.Start(info)!; var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(2, process.ExitCode); StringAssert.Contains(await stderr, "program name");
+            Assert.IsFalse(File.Exists(RememberedServiceOptions.PathIn(dir)));
+            Assert.IsNull(await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(250)));
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
+    public async Task DirectiveCannotStartAnIsolatedService()
+    {
+        var dir = FileIn("{}"); var pipe = "directive-test-" + Guid.NewGuid().ToString("N");
+        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["[suggest]", "--data", dir, "--pipe", pipe, "--hosts", "off"])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var process = Process.Start(info)!; var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(2, process.ExitCode); Assert.IsFalse(string.IsNullOrEmpty(await stderr));
+            Assert.IsFalse(File.Exists(RememberedServiceOptions.PathIn(dir)));
+            Assert.IsNull(await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(250)));
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
+    public async Task LosingServiceDoesNotOverwriteOwnersRememberedOptions()
+    {
+        var dir = FileIn("{}"); var pipe = "ownership-test-" + Guid.NewGuid().ToString("N");
+        Process Start(params string[] extra) => Process.Start(new ProcessStartInfo(BridgeTests.ServiceExe(),
+            new[] { "serve", "--data", dir, "--pipe", pipe, "--hosts", "off" }.Concat(extra))
+            { UseShellExecute = false, CreateNoWindow = true })!;
+        using var owner = Start(); Process? competitor = null;
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            while (DateTime.UtcNow < deadline && !owner.HasExited)
+            {
+                await using var connection = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(300));
+                if (connection is not null) break;
+                await Task.Delay(50);
+            }
+            Assert.IsFalse(owner.HasExited, "owner exited before starting");
+            CollectionAssert.AreEqual(new[] { "--hosts", "off" }, RememberedServiceOptions.Read(dir).ToArray());
+            competitor = Start("--no-peers");
+            await competitor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));
+            Assert.AreEqual(3, competitor.ExitCode);
+            CollectionAssert.AreEqual(new[] { "--hosts", "off" }, RememberedServiceOptions.Read(dir).ToArray());
+        }
+        finally
+        {
+            if (competitor is not null) { if (!competitor.HasExited) { competitor.Kill(entireProcessTree: true); await competitor.WaitForExitAsync(); } competitor.Dispose(); }
+            if (!owner.HasExited) { owner.Kill(entireProcessTree: true); await owner.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public void IsolationGuardRecognizesDefaultDirectoryWithTrailingSeparator()
+    {
+        Assert.IsTrue(DataFolder.IsDefaultPath(DataFolder.DefaultPath() + Path.DirectorySeparatorChar));
+        Assert.IsFalse(DataFolder.IsDefaultPath(TestDirs.New()));
     }
 
     [TestMethod]

@@ -24,25 +24,15 @@ try
 catch (UsageException e)
 {
     if (e.Problem is { } problem) Console.Error.WriteLine($"Gorynych.Service: {problem}");
-    Console.Error.Write(CommandLine.Usage);
+    Console.Error.Write(e.Help ?? CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
-if (testIsolation &&
-    line.Command is null or "start" or "stop" or "update" or "restart" or "shutdown" or "status" or "acp" or "host" or "task")
+if (testIsolation && !TestIsolation.Allows(line))
 {
-    var isolated = ServiceSettings.FromCommandLine(line);
-    var needsData = line.Command is null or "start" or "stop" or "update" or "status" or "acp" or "host" ||
-        line.Command == "task" && line.Action == "install";
-    if (!line.Flag("--pipe") || string.IsNullOrEmpty(isolated.Pipe) || string.Equals(isolated.Pipe, GorynychProtocol.DefaultPipeName,
-            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
-        needsData && (!line.Flag("--data") || string.IsNullOrEmpty(isolated.Data) ||
-            string.Equals(Path.GetFullPath(isolated.Data), DataFolder.DefaultPath(),
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
-    {
-        Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
-        return 2;
-    }
+    Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
+    return 2;
 }
+
 switch (line.Command)
 {
     // The gorynych MCP server agents start over stdio: peer tools, reply, and Claude's channel (TUI) or reply route (headless).
@@ -106,7 +96,7 @@ try
 {
     options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
 }
-catch (InvalidDataException e)
+catch (Exception e) when (e is InvalidDataException or UsageException)
 {
     try
     {
@@ -122,8 +112,6 @@ catch (InvalidDataException e)
 }
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
-// What this start runs with, so `start --all` brings the service back the same way.
-RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);
 // Every session's journal, the peer tokens and the logs are the user's alone (Codex's sandbox could read them).
 var closed = DataFolder.Protect(dataDirectory);
@@ -174,6 +162,9 @@ if (!owned)
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
     return 3;
 }
+
+// Only the owner may record its arguments; a losing competing start must not replace them.
+RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
 
 var state = LoadState(Path.Combine(dataDirectory, "service.json"));
 ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId}, pipe {pipeName}, data {dataDirectory}, build {serviceBuild} (read in {buildTook.TotalMilliseconds:0} ms)");
@@ -279,7 +270,7 @@ static async Task<AhpFaceRun?> AhpFaceStart(ServiceOptions options, string dataD
     }
 }
 
-static string DataDirectory(ServiceOptions options) => options.Data is { } data ? Path.GetFullPath(data) : DataFolder.DefaultPath();
+static string DataDirectory(ServiceOptions options) => DataFolder.Resolve(options.Data);
 
 // The adapters, as the service runs them in its process or a host runs one of them.
 static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory, bool hosted = false) =>

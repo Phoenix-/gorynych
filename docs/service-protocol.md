@@ -93,8 +93,12 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 
 Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp] [--agents <list>]
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
-[--claude-channels ask|accept|decline] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
-[--ahp off|on|<port>] [--no-channel] [--no-peers] [--console]`.
+[--claude-channels ask|accept|decline] [--omp-executable <path>] [--claude-acp-executable <path>]
+[--codex-acp-executable <path>] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
+[--ahp off|on|<port>] [--no-channel] [--no-peers] [--peer-turn-replies] [--no-peer-turn-replies]
+[--completion-project <key>] [--completion-group <id>] [--completion-instance <uuid>]
+[--completion-observe-project <key>] [--completion-observe-group <id>]
+[--completion-observe-instance <uuid>] [--completion-auto] [--console]`.
 
 Service options may be set in `<data>/settings.json`, a JSON object with camelCase keys corresponding
 to the flags. `pipe`, `data` and `console` remain command-line only. The optional `$schema` key can
@@ -104,8 +108,9 @@ reference [the schema](https://raw.githubusercontent.com/Phoenix-/gorynych/main/
 `noChannel`, `noPeers`, `peerTurnReplies` and `completionAuto` are booleans. Other keys are strings,
 including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `hosts`, the
 `completion*` scopes and the executable overrides. The schema lists all keys and allowed values.
-Each explicit command-line option wins over the corresponding file value, which wins over the built-in
-default. The service binds these layers to its shared [typed options](service-options.md).
+Explicit command-line options override file values and built-in defaults. Detached management
+starters replay remembered arguments as explicit options. The service binds these values to its
+shared [typed options](service-options.md).
 A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
 values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
 the key. Before a detached launch, the starter checks the file against the service arguments and
@@ -113,7 +118,10 @@ reports errors without waiting for the pipe. After an update rollback, the resto
 own configuration. A service that starts directly or via the logon task
 also records startup settings errors in its service log. The file is read on each service start,
 including restart/update, and changes take effect at the next start.
-`start --all` remembers only the original flags, so file values are read afresh.
+After acquiring the service mutex, the service records explicitly supplied behavioral options as a
+version 1 `arguments` array in `service-options.json`. Detached `update` and `start --all` starts
+replay those arguments. A logon-task start uses its registered arguments and `settings.json` and
+records those arguments. Invalid remembered arguments are ignored with a diagnostic.
 `status` shows the settings path, whether it was found at service start and each supplied effective
 value and source (`file` or `flag`); `--json` exposes this in `settings`. When the running service
 does not provide this snapshot, the path and current file presence are shown and options are unavailable.

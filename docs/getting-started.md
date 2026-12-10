@@ -568,9 +568,9 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
   - `host.token`: what proves an adapter host to the service; the service writes it.
   - `maintenance.json`: adapters a management `stop` disabled, and whether everything was stopped
     (`stop --all`). `start` clears it; a bridge will not start a stopped-all service.
-  - `service-options.json`: the explicit service flags of the last start, for `start --all`;
-    `settings.json` is read on each start. The saved flags override the corresponding file values.
-    This file holds no secrets.
+  - `service-options.json`: explicit behavioral arguments of the last start that acquired the service mutex, stored in
+    a version 1 JSON array. Detached `update` and `start --all` starts replay them as explicit
+    arguments. A logon-task start uses its registered arguments. This file holds no secrets.
   - `logs\`: `service-<date>.log`, `host-<adapter>-<date>.log` for each adapter host, and
     `outside-<date>.log`.
 - **The agents' own state** stays in their folders (`~/.claude`, `~/.codex`, `~/.kimi-code`,
