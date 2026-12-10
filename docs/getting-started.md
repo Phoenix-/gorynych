@@ -29,6 +29,8 @@ For setup arguments, non-interactive use and downloading and reading the script 
 [one-command install](install.md#install-on-windows). You can also follow the
 [manual installation](#manual-installation) below.
 
+On Unix, instance locks live in the protected data folder. A service checks for an existing socket before binding; simultaneous first starts with different data folders can still race.
+
 On Linux and macOS the service builds, but no one-command installer or release archive is
 published for them yet.
 

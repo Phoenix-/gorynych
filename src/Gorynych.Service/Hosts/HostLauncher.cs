@@ -39,7 +39,7 @@ public sealed class ProcessHostLauncher(string exe, string pipe, string dataDire
     /// </summary>
     public bool IsAlive(string adapter, string slot)
     {
-        if (HostNames.IsHeld(pipe, adapter, slot)) return true;
+        if (HostNames.IsHeld(pipe, adapter, slot, dataDirectory)) return true;
         lock (gate) return started.TryGetValue(Key(adapter, slot), out var host) && host.Process is { } process && !process.HasExited;
     }
 
@@ -125,11 +125,27 @@ public static class HostNames
     public static NamedWaitHandleOptions MutexOptions => new() { CurrentUserOnly = true, CurrentSessionOnly = false };
 
     /// <summary>Whether a host of the adapter holds its mutex: it runs.</summary>
-    public static bool IsHeld(string servicePipe, string adapter, string slot = "")
+    public static bool IsHeld(string servicePipe, string adapter, string slot, string dataDirectory)
     {
-        if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var mutex)) return false;
-        mutex.Dispose();
-        return true;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var mutex)) return false;
+            mutex.Dispose();
+            return true;
+        }
+        return IsHeldUnix(servicePipe, adapter, slot, dataDirectory, () =>
+        {
+            if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var legacy)) return false;
+            legacy.Dispose(); return true;
+        });
+    }
+
+    internal static bool IsHeldUnix(string servicePipe, string adapter, string slot, string dataDirectory, Func<bool> legacyProbe)
+    {
+        using (var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(adapter, slot), TimeSpan.Zero))
+            if (candidate is null) return true;
+        try { return legacyProbe(); }
+        catch (Exception) { return false; } // An unavailable legacy namespace is treated as not found.
     }
 
     /// <summary>The token file in the service's data folder, which only the user can read.</summary>

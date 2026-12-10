@@ -84,6 +84,25 @@ switch (line.Command)
 var explicitOptions = ServiceSettings.FromCommandLine(line);
 var pipeName = explicitOptions.Pipe ?? GorynychProtocol.DefaultPipeName;
 var dataDirectory = DataDirectory(explicitOptions);
+if (!OperatingSystem.IsWindows())
+{
+    foreach (var candidate in new[] { pipeName, Gorynych.Service.Hosts.HostNames.Pipe(pipeName) })
+    {
+        try
+        {
+            if (UnixSocketProbe.InsideData(candidate, dataDirectory))
+            {
+                Console.Error.WriteLine("gorynych: the socket path must be outside the data folder");
+                return CommandLine.UsageExitCode;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"refusing to replace a non-socket file at {UnixFileLock.SocketPath(candidate)}: {e.Message}");
+            return CommandLine.UsageExitCode;
+        }
+    }
+}
 // The service closes its data folder to every other account: never a drive, the profile, or a folder of someone else's files.
 if (DataFolder.Refusal(dataDirectory) is { } refused)
 {
@@ -141,26 +160,66 @@ var (serviceBuild, buildTook) = Gorynych.Service.Hosts.HostGeneration.ReadAtStar
 if (!options.Console && Gorynych.Outside.DetachedProcess.ReleaseOwnConsole())
     ServiceLog.Info("service: let go of its own console window");
 
-// One service per user and endpoint, across logon sessions (RDP included).
-using var instance = new Mutex(initiallyOwned: false, "Gorynych.Service." + pipeName,
-    new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+// Windows keeps the existing cross-session mutex. Unix uses an exclusive file in the protected data folder.
+Mutex? instance = null;
+FileStream? fileInstance = null;
 bool owned;
-try
+if (OperatingSystem.IsWindows())
 {
-    owned = instance.WaitOne(0);
-    if (!owned)
+    instance = new Mutex(initiallyOwned: false, "Gorynych.Service." + pipeName,
+        new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+    try
     {
-        // A bridge starts a service when the pipe is missing: the one that holds the mutex may be
-        // on its way out (a restart), so this one waits a while for it rather than leave nobody.
-        ServiceLog.Info($"another service holds {pipeName}; waiting up to 15 s for it to exit");
-        owned = instance.WaitOne(TimeSpan.FromSeconds(15));
+        owned = instance.WaitOne(0);
+        if (!owned)
+        {
+            ServiceLog.Info($"another service holds {pipeName}; waiting up to 15 s for it to exit");
+            owned = instance.WaitOne(TimeSpan.FromSeconds(15));
+        }
+    }
+    catch (AbandonedMutexException) { owned = true; }
+}
+else
+{
+    try
+    {
+        fileInstance = UnixFileLock.Acquire(dataDirectory, UnixFileLock.ServiceKey, TimeSpan.FromSeconds(15),
+            () => ServiceLog.Info($"another service holds {pipeName}; waiting up to 15 s for it to exit"));
+        owned = fileInstance is not null;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+    {
+        ServiceLog.Error($"service: cannot acquire instance lock: {e.Message}");
+        Console.Error.WriteLine($"gorynych: cannot acquire instance lock: {e.Message}"); return 2;
     }
 }
-catch (AbandonedMutexException) { owned = true; }
+using var serviceMutex = instance;
+using var serviceFileLock = fileInstance;
 if (!owned)
 {
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
     return 3;
+}
+if (!OperatingSystem.IsWindows())
+{
+    // Do not unlink a live service or host socket, even when it uses a different data folder.
+    var paths = options.RunHosts ? new[] { pipeName, Gorynych.Service.Hosts.HostNames.Pipe(pipeName) } : new[] { pipeName };
+    foreach (var candidate in paths)
+    {
+        var inspection = await UnixSocketProbe.InspectAsync(candidate, TimeSpan.FromMilliseconds(500));
+        if (inspection.Refuse)
+        {
+            var message = $"refusing to replace a non-socket file at {inspection.Path}";
+            ServiceLog.Error(message); Console.Error.WriteLine(message); return 2;
+        }
+        var result = await UnixSocketProbe.CheckAsync(candidate, TimeSpan.FromMilliseconds(500));
+        if (result != UnixSocketProbe.Result.Vacant)
+        {
+            var why = result == UnixSocketProbe.Result.TimedOut ? "socket probe timed out; treating it as occupied" : "socket is occupied";
+            var message = $"another service already serves {candidate}: {why}";
+            ServiceLog.Info(message); Console.Error.WriteLine(message); return 3;
+        }
+    }
 }
 
 // Only the owner may record its arguments; a losing competing start must not replace them.
@@ -327,9 +386,13 @@ static async Task<int> HostCommand(CommandLine line)
     var adapterName = line.Value("--adapter")!;
     var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
     var data = DataDirectory(options);
+    var slot = line.Value("--slot") ?? "";
+    if (!OperatingSystem.IsWindows() && (!CommandLine.AdapterNames.Contains(adapterName, StringComparer.Ordinal) || !UnixFileLock.ValidSlot(slot)))
+    {
+        Console.Error.WriteLine("gorynych: invalid host adapter or slot"); return 2;
+    }
     ServiceLog.Init(Path.Combine(data, "logs"), console: options.Console, name: "host-" + adapterName);
     if (!options.Console) Gorynych.Outside.DetachedProcess.ReleaseOwnConsole();
-    var slot = line.Value("--slot") ?? "";
     // What it runs is read now, before an update can rename its executable aside. It reads its own
     // files rather than take the build from the service: a service on its way out of an update starts
     // the executable now in place, which is the new one (about 25 ms for the 27 MB Native AOT build).
@@ -338,16 +401,31 @@ static async Task<int> HostCommand(CommandLine line)
     var adapter = adapters.Single(a => a.Name == adapterName);
     if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
     var generation = Generation(options, adapterName, build, adapters);
-    using var instance = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions);
-    try
+    Mutex? hostMutex = null;
+    FileStream? hostFileLock = null;
+    var hostOwned = false;
+    if (OperatingSystem.IsWindows())
     {
-        if (!instance.WaitOne(0))
+        hostMutex = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions);
+        try { hostOwned = hostMutex.WaitOne(0); }
+        catch (AbandonedMutexException) { hostOwned = true; }
+    }
+    else
+    {
+        try { hostFileLock = UnixFileLock.Acquire(data, UnixFileLock.HostKey(adapterName, slot), TimeSpan.FromSeconds(2)); hostOwned = hostFileLock is not null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
-            return 3;
+            ServiceLog.Error($"host {adapterName}: cannot acquire instance lock: {e.Message}");
+            Console.Error.WriteLine($"gorynych: cannot acquire host lock: {e.Message}"); return 2;
         }
     }
-    catch (AbandonedMutexException) { }
+    using var instance = hostMutex;
+    using var fileLock = hostFileLock;
+    if (!hostOwned)
+    {
+        ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
+        return 3;
+    }
     string? token = null;
     for (var i = 0; i < 100 && (token = Gorynych.Service.Hosts.HostNames.ReadToken(data)) is null; i++) await Task.Delay(100);
     if (token is null)

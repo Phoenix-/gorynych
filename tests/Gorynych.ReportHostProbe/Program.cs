@@ -6,6 +6,17 @@ using Gorynych.Service;
 using Gorynych.Service.Hosts;
 using Gorynych.Tests;
 
+if (args is ["legacy-mutex-hold", var legacyPipe, var legacyAdapter, var legacySlot])
+{
+    using var mutex = new Mutex(false, HostNames.Mutex(legacyPipe, legacyAdapter, legacySlot), HostNames.MutexOptions);
+    mutex.WaitOne(); Console.WriteLine("ready"); Console.Out.Flush();
+    Console.ReadLine(); mutex.ReleaseMutex(); return;
+}
+if (args is ["legacy-mutex-check", var checkPipe, var checkAdapter, var checkSlot, var checkData])
+{
+    Console.WriteLine(HostNames.IsHeld(checkPipe, checkAdapter, checkSlot, checkData) ? "held" : "free"); return;
+}
+
 if (args is ["app-server", ..])
 {
     await new FakeAppServer().RunStdioAsync();
