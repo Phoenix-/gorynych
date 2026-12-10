@@ -728,7 +728,9 @@ public sealed class OutsideTests
         var pipe = Pipe();
         var envelopes = new List<JsonObject>();
         using var stop = new CancellationTokenSource();
-        var serving = Task.Run(async () =>
+        // Begin listening before the shim can spend its connection attempts.
+        var serving = ServeAsync();
+        async Task ServeAsync()
         {
             for (var n = 1; !stop.IsCancellationRequested; n++)
             {
@@ -743,17 +745,17 @@ public sealed class OutsideTests
                     lock (envelopes) envelopes.Add(((JsonObject)req.Params!).DeepClone().AsObject());
                     if (!first) return new JsonObject { ["result"] = OutsideTools.ToolResult("SQLite, for one user.", isError: false, modern: true) };
                     _ = Task.Run(() => rpc.DisposeAsync().AsTask());
-                    await Task.Delay(Timeout.Infinite, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+                    await Task.Delay(Timeout.Infinite, ct);
                     return null;
                 };
                 rpc.Start();
             }
-        });
+        }
         try
         {
             await using var shim = new Shim(pipe);
             var answer = await shim.Host.SendRequestAsync("tools/call", ModernCall("ask_agent", new JsonObject { ["session_id"] = "s-42", ["question"] = "SQLite?" }));
-            Assert.AreEqual(false, (bool?)answer!["isError"]);
+            Assert.AreEqual(false, (bool?)answer!["isError"], (string?)answer["content"]![0]!["text"]);
             Assert.AreEqual("SQLite, for one user.", (string?)answer["content"]![0]!["text"]);
             JsonObject[] seen;
             lock (envelopes) seen = [.. envelopes];
@@ -778,7 +780,9 @@ public sealed class OutsideTests
         // A service that goes as it is asked, as one that restarts while the asked session answers.
         var pipe = Pipe();
         using var stop = new CancellationTokenSource();
-        var serving = Task.Run(async () =>
+        // Begin listening before the shim can spend its connection attempts.
+        var serving = ServeAsync();
+        async Task ServeAsync()
         {
             while (!stop.IsCancellationRequested)
             {
@@ -790,12 +794,12 @@ public sealed class OutsideTests
                 {
                     if (req.Method == AcpMethods.Agent.Initialize) return new JsonObject { ["protocolVersion"] = 1, ["agentCapabilities"] = new JsonObject() };
                     _ = Task.Run(() => rpc.DisposeAsync().AsTask());
-                    await Task.Delay(Timeout.Infinite, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+                    await Task.Delay(Timeout.Infinite, ct);
                     return null;
                 };
                 rpc.Start();
             }
-        });
+        }
         try
         {
             await using var shim = new Shim(pipe);
