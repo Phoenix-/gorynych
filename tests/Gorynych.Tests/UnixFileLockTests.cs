@@ -114,7 +114,7 @@ public class UnixFileLockTests
         var root = TestDirs.New(); var data = Path.Combine(root, "data");
         var temp = Path.Combine(root, "temp"); Directory.CreateDirectory(temp);
         var alias = Path.Combine(root, "alias"); Directory.CreateSymbolicLink(alias, temp);
-        var pipe = "tmp-alias-" + Guid.NewGuid().ToString("N");
+        var pipe = "ta-" + Guid.NewGuid().ToString("N")[..8];
         Process Start(string tmp)
         {
             var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", data, "--pipe", pipe, "--hosts", "off"])
