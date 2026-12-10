@@ -455,6 +455,7 @@ public sealed class CodexAdapterTests
             await gate.WaitAsync();
             gateHeld = true;
             var closing = first.Zed.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id });
+            await LinkHarness.Until(() => conductor.Feed(id).DiscardAfterCloseVersion != 0, "the first close reached the conductor");
 
             await again.InitializeAsync().WaitAsync(Wait);
             await again.Zed.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject
