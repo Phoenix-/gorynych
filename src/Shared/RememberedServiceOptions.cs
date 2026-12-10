@@ -39,9 +39,10 @@ internal static class RememberedServiceOptions
     /// <summary>Returns valid v1 options, or an empty list for any damaged or unsupported file.</summary>
     public static IReadOnlyList<string> Read(string dataDirectory)
     {
-        var path = PathIn(dataDirectory);
+        var path = dataDirectory;
         try
         {
+            path = PathIn(dataDirectory);
             if (!File.Exists(path)) return [];
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var document = JsonDocument.Parse(stream, new JsonDocumentOptions { MaxDepth = 8 });
@@ -60,9 +61,11 @@ internal static class RememberedServiceOptions
                 throw new FormatException("expected only service options");
             return list;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or FormatException or InvalidOperationException or UsageException)
+        catch (Exception e)
         {
-            Console.Error.WriteLine($"gorynych: ignoring remembered service options {path}: {e.Message}");
+            // Reading remembered convenience flags must never prevent an update rollback.
+            try { Console.Error.WriteLine($"gorynych: ignoring remembered service options {path}: {e.Message}"); }
+            catch (Exception) { }
             return [];
         }
     }

@@ -166,6 +166,7 @@ public sealed class ServiceSettingsTests
     public void InvalidRememberedArgumentsAreIgnoredAndUnchanged()
     {
         var dir = TestDirs.New(); var path = RememberedServiceOptions.PathIn(dir);
+        Assert.AreEqual(0, RememberedServiceOptions.Read(null!).Count);
         foreach (var json in new[] { "not json", "{\"schemaVersion\":2,\"options\":{}}", "{\"schemaVersion\":1,\"arguments\":[\"--hosts\",\"bad\"]}", "{\"schemaVersion\":1,\"arguments\":[true]}" })
         {
             File.WriteAllText(path, json);
