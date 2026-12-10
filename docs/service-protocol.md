@@ -16,7 +16,8 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
   Before binding, Unix probes both service and host sockets with a bounded raw connection;
   an occupied or timed-out socket is refused. Two simultaneous first starts with different
   data folders can still race between the probe and binding. Socket paths must be outside the
-  data folder; the service refuses to replace non-socket files. Older Unix NativeAOT builds used
+  data folder; the service refuses to replace non-socket files. A concurrent endpoint change
+  between inspection and binding can still race. Older Unix NativeAOT builds used
   process-local named mutexes and did not exclude other processes. An AOT conductor cannot detect
   an old CoreCLR host's named mutex across those runtime implementations.
 - Transport: a named pipe, default `gorynych-acp-<user name>`, carrying the ACP stdio
