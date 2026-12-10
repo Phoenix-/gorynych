@@ -53,13 +53,18 @@ static class DataFolder
     /// <summary>Compare existing directories by identity and missing paths by their canonical names.</summary>
     internal static bool IsDefaultPath(string path)
     {
-        try { return SameDirectory(path, DefaultPath()); }
+        try { return SameResolvedDirectory(path, DefaultPath()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.ComponentModel.Win32Exception or DllNotFoundException or EntryPointNotFoundException)
         {
             // An unresolvable path must not bypass the test isolation guard.
             return true;
         }
     }
+
+    // Commands resolve --data lexically before any filesystem access; the guard must do the same.
+    internal static string Resolve(string? path) => path is null ? DefaultPath() : Path.GetFullPath(path);
+
+    internal static bool SameResolvedDirectory(string first, string second) => SameDirectory(Resolve(first), Resolve(second));
 
     internal static bool SameDirectory(string first, string second)
     {

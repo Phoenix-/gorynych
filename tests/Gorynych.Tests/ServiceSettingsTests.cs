@@ -439,6 +439,40 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void DataGuardUsesTheSameLexicalResolutionAsCommands()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var first = Path.Combine(root, "first"); var other = Path.Combine(root, "other");
+        Directory.CreateDirectory(Path.Combine(first, "Gorynych"));
+        Directory.CreateDirectory(Path.Combine(other, "Gorynych"));
+        Directory.CreateDirectory(Path.Combine(other, "inside"));
+        var link = Path.Combine(first, "link"); Directory.CreateSymbolicLink(link, Path.Combine(other, "inside"));
+        var raw = Path.Combine(link, "..", "Gorynych");
+        Assert.IsTrue(DataFolder.SameDirectory(raw, Path.Combine(other, "Gorynych")), "raw stat follows the link before ..");
+        Assert.IsTrue(DataFolder.SameResolvedDirectory(raw, Path.Combine(first, "Gorynych")), "command uses lexical full path");
+        Assert.IsFalse(DataFolder.SameResolvedDirectory(raw, Path.Combine(other, "Gorynych")));
+        Assert.AreEqual(Path.GetFullPath(raw), ManagementCommand.DataDirectory(new ServiceOptions { Data = raw }));
+    }
+
+    [TestMethod]
+    public async Task UnixPipeClientPreservesSymlinkDotDotAndGuardComparesSocketIdentity()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var inside = Path.Combine(root, "other", "inside");
+        Directory.CreateDirectory(inside);
+        var link = Path.Combine(root, "link"); Directory.CreateSymbolicLink(link, inside);
+        var raw = Path.Combine(link, "..", "socket"); var actual = Path.Combine(root, "other", "socket");
+        Assert.AreNotEqual(Path.GetFullPath(raw), actual);
+        await using var server = new System.IO.Pipes.NamedPipeServerStream(raw, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        Assert.IsTrue(TestIsolation.SamePipe(raw, actual), "guard compares the socket the kernel opens");
+        var accept = server.WaitForConnectionAsync();
+        await using var client = await ServicePipe.ConnectAsync(raw, TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(client);
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
     public void PipeIsolationUsesTheEndpointActuallyOpened()
     {
         var standard = GorynychProtocol.DefaultPipeName;
@@ -447,7 +481,7 @@ public sealed class ServiceSettingsTests
         {
             Assert.IsTrue(TestIsolation.IsDefaultPipe(@".\" + standard));
             Assert.IsTrue(TestIsolation.IsDefaultPipe(standard + "."));
-            Assert.AreEqual(ServicePipe.NormalizeName(standard), ServicePipe.NormalizeName(@".\" + standard + "."));
+            Assert.AreEqual(TestIsolation.PipePath(standard), TestIsolation.PipePath(@".\" + standard + "."));
         }
         else Assert.IsTrue(TestIsolation.IsDefaultPipe(Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + standard)));
         Assert.IsFalse(TestIsolation.IsDefaultPipe("isolated-" + Guid.NewGuid().ToString("N")));

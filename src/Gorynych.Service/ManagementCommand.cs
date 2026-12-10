@@ -264,8 +264,7 @@ internal static class ManagementCommand
             ["clientInfo"] = new JsonObject { ["name"] = name, ["version"] = AgentHost.Version },
         }, ct);
 
-    internal static string DataDirectory(ServiceOptions options) =>
-        options.Data is { } data ? Path.GetFullPath(data) : ManagementState.DefaultDirectory();
+    internal static string DataDirectory(ServiceOptions options) => DataFolder.Resolve(options.Data);
 
     static void PrintBlocker(JsonObject blocker)
     {

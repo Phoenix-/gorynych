@@ -270,7 +270,7 @@ static async Task<AhpFaceRun?> AhpFaceStart(ServiceOptions options, string dataD
     }
 }
 
-static string DataDirectory(ServiceOptions options) => options.Data is { } data ? Path.GetFullPath(data) : DataFolder.DefaultPath();
+static string DataDirectory(ServiceOptions options) => DataFolder.Resolve(options.Data);
 
 // The adapters, as the service runs them in its process or a host runs one of them.
 static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory, bool hosted = false) =>
