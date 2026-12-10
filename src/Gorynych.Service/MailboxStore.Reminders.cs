@@ -10,6 +10,29 @@ internal sealed record ReplyReminderSchedule(string ProjectKey, string GroupId,
 
 internal sealed partial class MailboxStore
 {
+    internal Func<JsonNode?, string?>? ReminderIdentity { get; set; }
+
+    // Called before any clients or timers can create new aliases. A missing migration
+    // alias is recorded explicitly so it can never bind to a later-created group.
+    internal void BindLegacyReminderWaits(Func<string, string, string?> migrationInstance)
+    {
+        lock (gate)
+        {
+            JsonObject? copy = null;
+            foreach (var (id, value) in replyWaits)
+            {
+                if (value?["reminders"] is not JsonObject status || status["groupResolution"] is not null ||
+                    status["groupInstance"] is not null) continue;
+                var project = (string?)status["projectKey"]; var group = (string?)status["groupId"];
+                var instance = project is null || group is null ? null : migrationInstance(project, group);
+                copy ??= replyWaits.DeepClone().AsObject();
+                copy[id]!["reminders"]!["groupResolution"] = instance is null ? "unresolved" : "bound";
+                copy[id]!["reminders"]!["groupInstance"] = instance;
+            }
+            if (copy is not null) Save(entries.DeepClone().AsArray(), next, waits: copy);
+        }
+    }
+
     internal IReadOnlyList<JsonObject> ReminderCandidates(Func<JsonNode?, string?>? identity = null)
     {
         lock (gate) return replyWaits.Where(p => p.Value is JsonObject w && (string?)w["state"] == "waiting" && w["reminders"] is JsonObject)

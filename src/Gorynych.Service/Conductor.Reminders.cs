@@ -29,9 +29,7 @@ public sealed partial class Conductor
     string? ReminderWaitInstance(JsonNode? status)
     {
         if ((string?)status?["groupInstance"] is { } instance) return instance;
-        if ((string?)status?["projectKey"] is not { } project || (string?)status?["groupId"] is not { } oldId) return null;
-        var id = uiMetadata.ResolveLegacyGroup(project, oldId);
-        return id is null ? null : uiMetadata.InstanceForGroup(id);
+        return null;
     }
     bool ReminderGroupExists(ReplyReminderPolicy policy) => ReminderInstance(policy) is not null;
 

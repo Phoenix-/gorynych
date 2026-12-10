@@ -7,6 +7,46 @@ namespace Gorynych.Tests;
 public sealed class ReplyReminderStoreTests
 {
     [TestMethod]
+    public void BindingLegacyWaitsIsAtomicAndRestartSafe()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json");
+        File.WriteAllText(path, """{"projects":{"p":{"g":"Group"}},"sessions":{}}""");
+        var metadata = new UiMetadataStore(path); var mailboxPath = Path.Combine(dir, "mailbox.json");
+        var clock = new ManualTime(); var now = clock.GetUtcNow(); var mailbox = new MailboxStore(mailboxPath, clock: clock);
+        mailbox.Accept("q", "a", "b", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(1)));
+        mailbox.WriteFile = (_, _) => throw new IOException("injected");
+        Assert.ThrowsExactly<IOException>(() => mailbox.BindLegacyReminderWaits(metadata.MigrationInstance));
+        mailbox = new MailboxStore(mailboxPath, clock: clock);
+        Assert.IsNull(mailbox.ListReplyWaits("a", 0, 10)["items"]![0]!["reminders"]!["groupResolution"]);
+        mailbox.BindLegacyReminderWaits(new UiMetadataStore(path).MigrationInstance);
+        var bound = new MailboxStore(mailboxPath, clock: clock).ListReplyWaits("a", 0, 10)["items"]![0]!["reminders"]!;
+        Assert.AreEqual("bound", (string?)bound["groupResolution"]);
+        Assert.AreEqual(metadata.InstanceForGroup("g"), (string?)bound["groupInstance"]);
+    }
+
+    [TestMethod]
+    public void MixedLegacyAndNewWaitsReportTheSameReciprocalGroup()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json");
+        File.WriteAllText(path, """{"projects":{"p":{"g":"Group"}},"sessions":{}}""");
+        var metadata = new UiMetadataStore(path); var id = metadata.ResolveLegacyGroup("p", "g")!;
+        var instance = metadata.InstanceForGroup(id)!; var clock = new ManualTime(); var now = clock.GetUtcNow();
+        var mailbox = new MailboxStore(Path.Combine(dir, "mailbox.json"), clock: clock);
+        mailbox.Accept("old", "a", "b", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(1)));
+        mailbox.Accept("new", "b", "a", "question", expectReply: true, schedule: new("modern", "different", now, now.AddMinutes(1), TimeSpan.FromSeconds(1), instance));
+        mailbox.MarkDelivered("old", "b"); mailbox.MarkDelivered("new", "a");
+        mailbox.BindLegacyReminderWaits(metadata.MigrationInstance);
+        string? Identity(JsonNode? status) => (string?)status?["groupInstance"];
+        mailbox.ReminderIdentity = Identity;
+        var view = mailbox.ListReplyWaits("a", 0, 10)["items"]!.AsArray();
+        Assert.AreEqual("new", (string?)view.Single(x => (string?)x!["messageId"] == "old")!["reminders"]!["reciprocalMessageId"]);
+        Assert.AreEqual("old", (string?)view.Single(x => (string?)x!["messageId"] == "new")!["reminders"]!["reciprocalMessageId"]);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.IsNull(mailbox.ClaimReminder("old", false, clock.GetUtcNow(), "p", "g", identity: Identity, expectedInstance: instance));
+        Assert.IsNotNull(mailbox.ClaimReminder("old", true, clock.GetUtcNow(), "p", "g", identity: Identity, expectedInstance: instance));
+    }
+
+    [TestMethod]
     public void PreUpgradeWaitClaimsOnceAfterCollisionMigration()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui-metadata.json");

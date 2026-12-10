@@ -2985,11 +2985,15 @@ longer identifies its live native process and never launches a new process for o
 a substitute. Service-generated reminder prompts carry `gorynych/replyReminder` under `_meta`, naming
 the original message and kind. The policy and retention guarantees are described in
 [messaging.md](messaging.md#targeted-reply-reminders).
-Legacy policies and durable waits resolve their project/group pair through the
-instance-bound migration alias. New waits record the instance; for a service-wide group
+Legacy policies resolve their project/group pair through the instance-bound alias. Before
+accepting clients, the service atomically binds each unbound legacy wait to the instance
+recorded for that pair at metadata migration, or records it as unresolved if no such alias
+existed. An unresolved wait never attaches to a subsequently created group. A v2 metadata
+file written by an older build without migration-provenance markers cannot safely establish
+this origin, so its still-unbound waits are recorded unresolved. New waits record the instance; for a service-wide group
 without an alias, set `instanceId` in `reply-reminders.json` alongside the existing
 `projectKey` and `groupId`. The instance selects the group and must still exist. Reminder
-claims and reciprocal waits compare the resolved instance; deletion and recreation cannot
+claims and reciprocal wait status compare the resolved instance; deletion and recreation cannot
 transfer an old wait to the new group.
 
 

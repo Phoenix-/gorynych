@@ -71,6 +71,17 @@ internal sealed class UiMetadataStore
         return mapped is not null && (string?)Groups(doc)[mapped]?["instanceId"] == (string?)alias?["instanceId"] ? mapped : null;
     }
     internal string? ResolveLegacyGroup(string project, string id) { lock (gate) return LegacyId(state, project, id); }
+    // Only aliases recorded at the v1-to-v2 migration boundary may bind an old wait.
+    // Old v2 documents without this marker have unknown provenance and fail closed.
+    internal string? MigrationInstance(string project, string id)
+    {
+        lock (gate)
+        {
+            if ((bool?)state["migrationAliasesCaptured"] != true) return null;
+            var alias = state["legacyGroups"]?[project]?[id];
+            return (bool?)alias?["migration"] == true ? (string?)alias?["instanceId"] : null;
+        }
+    }
     internal string[] LegacyProjectsFor(string id)
     {
         lock (gate)
@@ -169,7 +180,7 @@ internal sealed class UiMetadataStore
             var instance = (string?)doc["groupInstances"]?[row.Project]?[row.Id] ?? Guid.NewGuid().ToString("N");
             if (!Guid.TryParseExact(instance, "N", out _) || instance != instance.ToLowerInvariant()) throw new InvalidDataException("Invalid group instance");
             groups[id] = new JsonObject { ["name"] = row.Name, ["instanceId"] = instance, ["order"] = groups.Count };
-            aliases[row.Project] ??= new JsonObject(); aliases[row.Project]![row.Id] = new JsonObject { ["groupId"] = id, ["instanceId"] = instance };
+            aliases[row.Project] ??= new JsonObject(); aliases[row.Project]![row.Id] = new JsonObject { ["groupId"] = id, ["instanceId"] = instance, ["migration"] = true };
         }
         doc["groups"] = groups; doc["legacyGroups"] = aliases;
         foreach (var (_, value) in Sessions(doc))
@@ -179,7 +190,7 @@ internal sealed class UiMetadataStore
                 var mapped = LegacyId(doc, project, id) ?? throw new InvalidDataException("Unknown legacy group reference");
                 attrs[Group] = new JsonObject { ["groupId"] = mapped };
             }
-        doc.Remove("projects"); doc.Remove("groupInstances"); doc["version"] = 2;
+        doc.Remove("projects"); doc.Remove("groupInstances"); doc["version"] = 2; doc["migrationAliasesCaptured"] = true;
     }
     static string ShortId(int number)
     {
