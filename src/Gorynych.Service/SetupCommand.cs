@@ -44,7 +44,6 @@ internal static class SetupCommand
 
         var changed = false;
         var startedByRegistration = false;
-        IReadOnlyList<DoctorCommand.Check>? finalChecks = null;
         if (actions is not null)
         {
             foreach (var action in plan.Npm)
@@ -183,70 +182,63 @@ internal static class SetupCommand
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
                 { output.WriteLine("Cannot start the logon task: " + e.Message); return 1; }
             }
+            if (options.NoCleanup) output.WriteLine("Rollback cleanup skipped (--no-cleanup).");
+            else changed |= await CleanRollbackAsync(actions, input, output, defaults, ct);
+
             if (defaults || await ConfirmAsync(input, output, "Run doctor again", true, ct))
             {
                 output.WriteLine("Final diagnosis:");
-                finalChecks = await diagnose(ct);
+                var finalChecks = await diagnose(ct);
                 foreach (var check in finalChecks) output.WriteLine(DoctorCommand.FormatLine(check));
                 if (finalChecks.Any(c => c.Status == "fail")) return 1;
             }
             else output.WriteLine("Final diagnosis skipped.");
-
-            if (options.NoCleanup) output.WriteLine("Rollback cleanup skipped (--no-cleanup).");
-            else if (!TryCleanupTarget(finalChecks, actions.ServiceExecutable, out var install, out var build))
-                output.WriteLine("Rollback cleanup skipped: the running service and installed build could not be confirmed equal.");
-            else
-            {
-                try
-                {
-                    var cleanup = actions.PrepareCleanup(install!);
-                    var candidates = cleanup.Files.Count + cleanup.Directories.Count;
-                    if (candidates == 0) output.WriteLine($"Rollback cleanup: 0 deleted, 0 skipped; {cleanup.Kept} retained." +
-                        (cleanup.NewestStamp is null && cleanup.Kept > 0 ? " No rollback stamp could be recognized." : ""));
-                    else
-                    {
-                        output.WriteLine($"Clean {candidates} old rollback files and update folders in {install}; keep the newest set ({cleanup.NewestStamp}).");
-                        if (defaults || await ConfirmAsync(input, output, "Remove these old rollback artifacts", true, ct))
-                        {
-                            var latest = await diagnose(ct);
-                            if (!TryCleanupTarget(latest, actions.ServiceExecutable, out var latestInstall, out var latestBuild) || latestInstall != install || latestBuild != build)
-                                output.WriteLine("Rollback cleanup skipped: the running service or installed build changed.");
-                            else
-                            {
-                                var result = actions.ApplyCleanup(cleanup);
-                                changed |= result.Deleted != 0;
-                                output.WriteLine($"Rollback cleanup: {result.Deleted} deleted, {result.Skipped} skipped; {cleanup.Kept} retained.");
-                            }
-                        }
-                        else output.WriteLine("Rollback cleanup skipped.");
-                    }
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
-                { output.WriteLine("Rollback cleanup skipped: " + e.Message); }
-            }
         }
         output.WriteLine(changed ? "Setup steps completed." : "No changes were made.");
         return 0;
     }
 
-    static bool TryCleanupTarget(IReadOnlyList<DoctorCommand.Check>? checks, string serviceExecutable, out string? install, out string? build)
+    static async Task<bool> CleanRollbackAsync(ISetupActions actions, TextReader input, TextWriter output, bool defaults, CancellationToken ct)
     {
-        install = null; build = null;
-        var executableName = Path.GetFileName(serviceExecutable);
-        if (!executableName.Equals("Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase) &&
-            !executableName.Equals("Gorynych.Service", StringComparison.Ordinal)) return false;
-        if (checks is null || !checks.Any(c => c.Name == "pipe" && c.Status == "ok" && (bool?)c.Details?["reachable"] == true)) return false;
-        var current = checks.FirstOrDefault(c => c.Name == "build" && c.Status == "ok");
-        if (current?.Path is null || (string?)current.Details?["runningBuild"] is not { Length: > 0 } running ||
-            (string?)current.Details?["diskBuild"] != running || (string?)current.Details?["processPath"] is not { Length: > 0 } process) return false;
         try
         {
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (!string.Equals(Path.GetFullPath(process), Path.GetFullPath(serviceExecutable), comparison) ||
-                !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.Path)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetDirectoryName(serviceExecutable)!)), comparison)) return false;
-            install = Path.GetFullPath(current.Path); build = running; return true;
+            var target = await actions.CheckCleanupTargetAsync(ct);
+            if (target is null)
+            {
+                output.WriteLine("Rollback cleanup skipped: the running service and installed build could not be confirmed equal.");
+                return false;
+            }
+
+            var cleanup = actions.PrepareCleanup(target.Install);
+            var candidates = cleanup.Files.Count + cleanup.Directories.Count;
+            if (candidates == 0)
+            {
+                output.WriteLine($"Rollback cleanup: 0 deleted, 0 skipped; {cleanup.Kept} retained." +
+                    (cleanup.NewestStamp is null && cleanup.Kept > 0 ? " No rollback stamp could be recognized." : ""));
+                return false;
+            }
+
+            output.WriteLine($"Clean {candidates} old rollback files and update folders in {target.Install}; keep the newest set ({cleanup.NewestStamp}).");
+            if (!defaults && !await ConfirmAsync(input, output, "Remove these old rollback artifacts", true, ct))
+            {
+                output.WriteLine("Rollback cleanup skipped.");
+                return false;
+            }
+            if (await actions.CheckCleanupTargetAsync(ct) != target)
+            {
+                output.WriteLine("Rollback cleanup skipped: the running service or installed build changed.");
+                return false;
+            }
+
+            var result = actions.ApplyCleanup(cleanup);
+            output.WriteLine($"Rollback cleanup: {result.Deleted} deleted, {result.Skipped} skipped; {cleanup.Kept} retained.");
+            return result.Deleted != 0;
         }
-        catch (Exception e) when (e is IOException or ArgumentException or NotSupportedException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
+        {
+            output.WriteLine("Rollback cleanup skipped: " + e.Message);
+            return false;
+        }
     }
 
     static async Task<bool> ConfirmAsync(TextReader input, TextWriter output, string text, bool defaultYes, CancellationToken ct)

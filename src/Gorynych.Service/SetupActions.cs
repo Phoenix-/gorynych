@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Gorynych.Acp.Hosting;
 using Gorynych.Outside;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
@@ -21,6 +22,7 @@ internal interface ISetupActions
     string? WriteSettings(string? original, string updated);
     string? StartTask();
     Task<bool> WaitForServiceAsync(CancellationToken ct);
+    Task<SetupCleanup.Target?> CheckCleanupTargetAsync(CancellationToken ct);
     SetupCleanup.Plan PrepareCleanup(string install);
     SetupCleanup.Result ApplyCleanup(SetupCleanup.Plan plan);
 }
@@ -93,6 +95,16 @@ internal sealed class SystemSetupActions : ISetupActions
         return backup;
     }
     public string? StartTask() => LogonTask.Run(GorynychProtocol.DefaultPipeName);
+
+    public async Task<SetupCleanup.Target?> CheckCleanupTargetAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var probe = await StatusCommand.ProbeAsync(GorynychProtocol.DefaultPipeName, readOnly: true);
+        ct.ThrowIfCancellationRequested();
+        return SetupCleanup.VerifyTarget(ServiceExecutable, (string?)probe.Status?["processPath"],
+            (string?)probe.Status?["build"], path => HostGeneration.OnDisk(path).Build);
+    }
+
     public SetupCleanup.Plan PrepareCleanup(string install) => SetupCleanup.Prepare(install);
     public SetupCleanup.Result ApplyCleanup(SetupCleanup.Plan plan) => SetupCleanup.Apply(plan);
     public async Task<bool> WaitForServiceAsync(CancellationToken ct)

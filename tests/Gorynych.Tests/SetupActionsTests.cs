@@ -21,65 +21,81 @@ public sealed class SetupActionsTests
         Assert.AreEqual("other-node", SystemSetupActions.FindNpmNode(true, npm, () => "other-node", _ => false));
     }
 
-    static DoctorCommand.Check[] Verified(Fake fake, string build = "build-1") =>
-        [new("pipe", "ok", "pipe", null, null, new System.Text.Json.Nodes.JsonObject { ["reachable"] = true }),
-         new("build", "ok", Path.GetDirectoryName(fake.ServiceExecutable), null, null,
-             new System.Text.Json.Nodes.JsonObject { ["runningBuild"] = build, ["diskBuild"] = build, ["processPath"] = fake.ServiceExecutable })];
+    static Task<IReadOnlyList<DoctorCommand.Check>> EmptyDiagnosis(CancellationToken _) =>
+        System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]);
+
+    static Fake VerifiedFake()
+    {
+        var fake = new Fake();
+        fake.CleanupTarget = () => SetupCleanup.VerifyTarget(fake.ServiceExecutable, fake.ServiceExecutable, "build-1", _ => "build-1");
+        return fake;
+    }
 
     [TestMethod]
     public async Task CleanupRequiresVerifiedCurrentBuildAndHonorsSkipFlag()
     {
-        var fake = new Fake(); var root = Path.GetDirectoryName(fake.ServiceExecutable)!;
+        var fake = VerifiedFake(); var root = Path.GetDirectoryName(fake.ServiceExecutable)!;
         fake.Cleanup = new(root, "20261210000000", ["older.old"], ["older-dir"], 2);
         var output = new StringWriter(); var calls = 0;
         var code = await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), output, false,
-            _ => { calls++; return System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake)); }, actions: fake);
-        Assert.AreEqual(0, code); Assert.AreEqual(1, fake.CleanupCalls); Assert.AreEqual(3, calls);
+            _ =>
+            {
+                calls++;
+                var count = fake.CleanupCalls == 0 ? "4" : "2";
+                return System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([new("old-copies", "ok", null, count, null)]);
+            }, actions: fake);
+        Assert.AreEqual(0, code); Assert.AreEqual(1, fake.CleanupCalls); Assert.AreEqual(2, calls);
         StringAssert.Contains(output.ToString(), "2 deleted, 1 skipped; 2 retained");
+        StringAssert.Contains(output.ToString(), "Final diagnosis:" + Environment.NewLine + "ok old-copies: 2");
+        Assert.AreEqual(2, fake.CleanupChecks);
         fake.CleanupCalls = 0;
         await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"], true), new StringReader(""), output, false,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake)), actions: fake);
+            EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "--no-cleanup");
-        calls = 0;
+        Assert.AreEqual(2, fake.CleanupChecks);
+        fake.CleanupTarget = () => new(root, fake.CleanupChecks == 3 ? "build-1" : "build-2");
         await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), output, false,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake, ++calls < 3 ? "build-1" : "build-2")), actions: fake);
+            EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "build changed");
+        fake.CleanupTarget = () => SetupCleanup.VerifyTarget(fake.ServiceExecutable, Path.Combine(root, "Gorynych.Service.other.old.exe"), "build-1", _ => "build-1");
         await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), output, false,
-            _ => { var checks = Verified(fake); checks[1].Details!["processPath"] = Path.Combine(root, "Gorynych.Service.other.old.exe"); return System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(checks); }, actions: fake);
+            EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls);
     }
 
     [TestMethod]
-    public async Task CleanupIsNeverOfferedWithoutFinalCheckOrWhenDeclined()
+    public async Task CleanupIsNeverAppliedWithoutBuildVerificationOrWhenDeclined()
     {
         var fake = new Fake(); fake.Cleanup = new(Path.GetDirectoryName(fake.ServiceExecutable)!, "20261210000000", ["old.old"], [], 1);
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(false, true, true, true, true, ["kimi"]), new StringReader("n\nn\n"), output, true,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake)), actions: fake);
+            EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "could not be confirmed");
         output = new StringWriter();
-        await SetupCommand.RunCoreAsync(new(false, true, true, true, true, ["kimi"]), new StringReader("\n\nn\n"), output, true,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake)), actions: fake);
+        fake.CleanupTarget = () => new(Path.GetDirectoryName(fake.ServiceExecutable)!, "build-1");
+        await SetupCommand.RunCoreAsync(new(false, true, true, true, true, ["kimi"]), new StringReader("\nn\n\n"), output, true,
+            EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "Remove these old rollback artifacts? [Y/n]");
     }
 
     [TestMethod]
     public async Task EmptyCleanupReportsZeroCounts()
     {
-        var fake = new Fake(); var output = new StringWriter();
+        var fake = VerifiedFake(); var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), output, false,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake)), actions: fake);
+            EmptyDiagnosis, actions: fake);
         StringAssert.Contains(output.ToString(), "0 deleted, 0 skipped; 0 retained"); Assert.AreEqual(0, fake.CleanupCalls);
     }
 
     [TestMethod]
     public async Task CleanupDoesNotUseDotnetRuntimeDirectoryAsInstall()
     {
-        var fake = new Fake { ServiceExecutable = Path.Combine(Path.GetTempPath(), "dotnet.exe") };
+        var fake = VerifiedFake();
+        fake.ServiceExecutable = Path.Combine(Path.GetTempPath(), "dotnet.exe");
         fake.Cleanup = new(Path.GetDirectoryName(fake.ServiceExecutable)!, "20261210000000", ["old.old"], [], 1);
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), output, false,
-            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Verified(fake)), actions: fake);
+            EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "could not be confirmed");
     }
     static DoctorCommand.Check Found(string name, string? version = null) => new(name, "ok", "/fake/" + name, version, null);
@@ -102,6 +118,13 @@ public sealed class SetupActionsTests
         public int WaitCalls;
         public SetupCleanup.Plan? Cleanup;
         public int CleanupCalls;
+        public int CleanupChecks;
+        public Func<SetupCleanup.Target?>? CleanupTarget;
+        public Task<SetupCleanup.Target?> CheckCleanupTargetAsync(CancellationToken ct)
+        {
+            CleanupChecks++;
+            return System.Threading.Tasks.Task.FromResult(CleanupTarget?.Invoke());
+        }
         public SetupCleanup.Plan PrepareCleanup(string install) => Cleanup ?? new(install, null, [], [], 0);
         public SetupCleanup.Result ApplyCleanup(SetupCleanup.Plan plan) { CleanupCalls++; return new(2, 1); }
         public System.Threading.Tasks.Task<bool> WaitForServiceAsync(CancellationToken ct) { WaitCalls++; return System.Threading.Tasks.Task.FromResult(ServiceReady); }

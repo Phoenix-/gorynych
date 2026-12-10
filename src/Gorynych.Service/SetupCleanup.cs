@@ -6,10 +6,23 @@ namespace Gorynych.Service;
 /// <summary>Finds rollback artifacts without traversing links and preserves the newest stamped set.</summary>
 internal static class SetupCleanup
 {
+    internal sealed record Target(string Install, string Build);
     internal sealed record Plan(string Root, string? NewestStamp, IReadOnlyList<string> Files, IReadOnlyList<string> Directories, int Kept);
     internal sealed record Result(int Deleted, int Skipped);
     static readonly EnumerationOptions Recursive = new() { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
     const string StagePrefix = ".gorynych-update-";
+
+    internal static Target? VerifyTarget(string executable, string? runningPath, string? runningBuild, Func<string, string?> diskBuild)
+    {
+        if (string.IsNullOrEmpty(runningPath) || string.IsNullOrEmpty(runningBuild)) return null;
+        var name = Path.GetFileName(executable);
+        if (!string.Equals(name, "Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(name, "Gorynych.Service", StringComparison.Ordinal)) return null;
+        var path = Path.GetFullPath(executable);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!string.Equals(path, Path.GetFullPath(runningPath), comparison) || diskBuild(path) != runningBuild) return null;
+        return new(Path.GetDirectoryName(path)!, runningBuild);
+    }
 
     internal static bool IsOldCopy(string path) => path.EndsWith(".old", StringComparison.OrdinalIgnoreCase) ||
         Path.GetFileName(path).StartsWith("Gorynych.Service.", StringComparison.OrdinalIgnoreCase) && path.EndsWith(".old.exe", StringComparison.OrdinalIgnoreCase);
