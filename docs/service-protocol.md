@@ -2709,14 +2709,20 @@ legacy attribute view. A stale alias cannot attach to a deleted and recreated gr
 Removing a group atomically clears memberships from all sessions, including drafts and
 archived sessions, without changing unrelated attributes. The service migrates the old
 `ui-metadata.json` into `ui-metadata.json.v2` in one atomic replacement, leaving the old
-file untouched. Colliding IDs are remapped, memberships and legacy aliases follow the
+file untouched. Colliding IDs are remapped to short available IDs, memberships and legacy aliases follow the
 remapping, instance IDs are retained, and initial order is deterministic by name, project,
 and ID. The v2 catalog, aliases and attributes share one document. Rollback to an older
 service reads the untouched legacy file and therefore does not include subsequent v2
-changes; stop the service before any rollback and preserve both files. Write failure leaves
+changes. When `.v2` exists it always wins, regardless of timestamps; legacy edits made
+after a downgrade are not merged on upgrade. Stop the service and preserve both files
+before rollback; removing `.v2` permits a fresh migration from the legacy file, discarding
+the v2-only changes. Write failure leaves
 the prior in-memory state and emits no change notice. Individual attribute objects are
 limited to 64 KiB, fields to 1024 characters, and the v2 document to 16 MiB; an oversized
-migration fails without replacing the legacy file.
+migration fails without replacing the legacy file. On migration size failure the service
+logs the error and keeps serving sessions; group methods and attribute mutations return
+the error, while reads omit unavailable group memberships. Fix the data or limits and
+restart to retry migration.
 
 
 ### Host report capture (iteration 2, B1)

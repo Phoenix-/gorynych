@@ -9,6 +9,8 @@ internal sealed class UiMetadataStore
     readonly string path;
     readonly Lock gate = new();
     JsonObject state;
+    string? migrationError;
+    internal string? MigrationError => migrationError;
     internal Action<string, string> WriteFile { get; set; } = static (path, text) => AtomicFile.WriteAllText(path, text);
     const int MaxDocument = 16 * 1024 * 1024;
     const int MaxAttributes = 64 * 1024;
@@ -29,12 +31,29 @@ internal sealed class UiMetadataStore
         }
         else
         {
-            var next = state.DeepClone().AsObject();
-            Migrate(next);
-            if (File.Exists(source)) Commit(next); else state = next;
+            try
+            {
+                var next = state.DeepClone().AsObject();
+                Migrate(next);
+                foreach (var (_, value) in Sessions(next))
+                    if (value is JsonObject attrs && attrs.ToJsonString().Length > MaxAttributes)
+                        throw new MigrationLimitException("migrated session attributes exceed 64 KiB");
+                if (next.ToJsonString().Length > MaxDocument) throw new MigrationLimitException("migrated document exceeds 16 MiB");
+                if (File.Exists(source)) Commit(next); else state = next;
+            }
+            catch (MigrationLimitException e)
+            {
+                migrationError = "UI metadata migration failed: " + e.Message + "; legacy file was preserved";
+                ServiceLog.Warn(migrationError);
+                state["groups"] = new JsonObject();
+                state["legacyGroups"] = new JsonObject();
+            }
         }
         _ = Groups(state);
     }
+
+    sealed class MigrationLimitException(string message) : Exception(message);
+    void RequireWritable() { if (migrationError is not null) throw new InvalidOperationException(migrationError); }
 
     static string Field(JsonNode? value, string name)
     {
@@ -84,6 +103,7 @@ internal sealed class UiMetadataStore
 
     internal bool LegacySet(string project, string oldId, string name)
     {
+        RequireWritable();
         Field(JsonValue.Create(project), "projectKey"); Field(JsonValue.Create(oldId), "groupId"); Field(JsonValue.Create(name), "name");
         lock (gate)
         {
@@ -117,10 +137,12 @@ internal sealed class UiMetadataStore
         rows.Sort((a, b) => { var c = StringComparer.Ordinal.Compare(a.Name, b.Name); if (c != 0) return c; c = StringComparer.Ordinal.Compare(a.Project, b.Project); return c != 0 ? c : StringComparer.Ordinal.Compare(a.Id, b.Id); });
         var reserved = rows.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
         var groups = new JsonObject(); var aliases = new JsonObject();
+        int serial = 0;
         foreach (var row in rows)
         {
             var id = row.Id;
-            if (groups.ContainsKey(id)) do { id = Guid.NewGuid().ToString("N"); } while (reserved.Contains(id) || groups.ContainsKey(id));
+            if (groups.ContainsKey(id))
+                do { id = ShortId(serial++); } while (reserved.Contains(id) || groups.ContainsKey(id));
             var instance = (string?)doc["groupInstances"]?[row.Project]?[row.Id] ?? Guid.NewGuid().ToString("N");
             if (!Guid.TryParseExact(instance, "N", out _) || instance != instance.ToLowerInvariant()) throw new InvalidDataException("Invalid group instance");
             groups[id] = new JsonObject { ["name"] = row.Name, ["instanceId"] = instance, ["order"] = groups.Count };
@@ -136,11 +158,19 @@ internal sealed class UiMetadataStore
             }
         doc.Remove("projects"); doc.Remove("groupInstances"); doc["version"] = 2;
     }
+    static string ShortId(int number)
+    {
+        const string alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+        var result = "";
+        do { result = alphabet[number % alphabet.Length] + result; number /= alphabet.Length; } while (number > 0);
+        return result;
+    }
     static JsonObject Attributes(JsonObject doc, string id) => Sessions(doc)[id] is JsonObject a ? a.DeepClone().AsObject() : new();
-    internal JsonObject Get(string id) { lock (gate) return Attributes(state, id); }
+    internal JsonObject Get(string id) { lock (gate) { var attrs = Attributes(state, id); if (migrationError is not null) attrs.Remove(Group); return attrs; } }
 
     internal void Remove(string id)
     {
+        if (migrationError is not null) return;
         lock (gate)
         {
             if (!Sessions(state).ContainsKey(id)) return;
@@ -190,6 +220,7 @@ internal sealed class UiMetadataStore
 
     internal JsonObject Patch(string id, JsonObject patch)
     {
+        RequireWritable();
         Field(JsonValue.Create(id), "sessionId");
         lock (gate)
         {
@@ -206,6 +237,7 @@ internal sealed class UiMetadataStore
 
     internal void SetInitial(string id, JsonObject attributes)
     {
+        RequireWritable();
         Field(JsonValue.Create(id), "sessionId");
         lock (gate)
         {
@@ -231,6 +263,7 @@ internal sealed class UiMetadataStore
 
     internal bool Set(string project, string id, string name)
     {
+        RequireWritable();
         Field(JsonValue.Create(id), "groupId"); Field(JsonValue.Create(name), "name");
         lock (gate)
         {
@@ -258,6 +291,7 @@ internal sealed class UiMetadataStore
 
     internal List<string> Delete(string project, string id, out bool changed)
     {
+        RequireWritable();
         Field(JsonValue.Create(id), "groupId");
         lock (gate)
         {
@@ -278,6 +312,7 @@ internal sealed class UiMetadataStore
 
     internal bool Move(string id, string direction)
     {
+        RequireWritable();
         Field(JsonValue.Create(id), "groupId");
         if (direction is not ("up" or "down")) throw new ArgumentException("Invalid direction");
         lock (gate)

@@ -2501,6 +2501,8 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal async Task<JsonNode> UiMetadataAsync(ClientConnection client, string method, JsonNode? parameters, CancellationToken ct)
     {
+        if (uiMetadata.MigrationError is { } migrationError && method is GorynychProtocol.MethodGroupsList or GorynychProtocol.MethodGroupsSet or GorynychProtocol.MethodGroupsDelete or GorynychProtocol.MethodGroupsMove or GorynychProtocol.MethodAttributesPatch)
+            throw new JsonRpcException(JsonRpcException.InternalError, migrationError);
         static string Required(JsonNode? p, string key) => p?[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrEmpty(s)
             ? s : throw new JsonRpcException(JsonRpcException.InvalidParams, $"{key} is required");
         var held = false; var fenced = false; var applied = false;

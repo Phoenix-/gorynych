@@ -90,7 +90,9 @@ public sealed class UiMetadataTests
         Assert.AreEqual(1, store.Get("archived")["gorynych/group"]!.AsObject().Count);
         Assert.AreEqual(old, File.ReadAllText(path));
         var persisted = File.ReadAllText(path + ".v2");
+        File.WriteAllText(path, """{"projects":{"later":{"x":"Changed after downgrade"}},"sessions":{}}""");
         var reopened = new UiMetadataStore(path); Assert.AreEqual(persisted, File.ReadAllText(path + ".v2"));
+        Assert.IsNull(reopened.ResolveLegacyGroup("later", "x"));
         Assert.AreEqual(b, reopened.ResolveLegacyGroup("b", "same"));
         CollectionAssert.AreEqual(new[] { "Alpha", "Beta", "Zulu" }, reopened.List("").Select(x => (string)x!["name"]!).ToArray());
         var beforeMove = File.ReadAllText(path + ".v2");
@@ -119,12 +121,51 @@ public sealed class UiMetadataTests
     public void Migration_NearLegacySizeLimit()
     {
         var path = Path.Combine(TestDirs.New(), "ui.json");
-        var old = new JsonObject { ["projects"] = JsonNode.Parse("""{"p":{"g":"Group"}}"""), ["sessions"] = new JsonObject { ["s"] = new JsonObject { ["data"] = new string('x', 4 * 1024 * 1024 - 512) } } }.ToJsonString();
+        var sessions = new JsonObject();
+        for (int i = 0; i < 64; i++) sessions[i.ToString()] = new JsonObject { ["data"] = new string('x', 65000) };
+        var old = new JsonObject { ["projects"] = JsonNode.Parse("""{"p":{"g":"Group"}}"""), ["sessions"] = sessions }.ToJsonString();
+        Assert.IsTrue(old.Length < 4 * 1024 * 1024);
         File.WriteAllText(path, old);
         var store = new UiMetadataStore(path);
         Assert.AreEqual("g", store.ResolveLegacyGroup("p", "g"));
         Assert.AreEqual(old, File.ReadAllText(path));
         Assert.IsTrue(File.Exists(path + ".v2"));
+    }
+
+    [TestMethod]
+    public void Migration_CollisionKeepsNearLimitAttributesEditable()
+    {
+        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var attrs = new JsonObject { ["gorynych/group"] = new JsonObject { ["projectKey"] = "b", ["groupId"] = "x" }, ["data"] = "" };
+        attrs["data"] = new string('x', 64 * 1024 - attrs.ToJsonString().Length);
+        Assert.AreEqual(64 * 1024, attrs.ToJsonString().Length);
+        File.WriteAllText(path, new JsonObject { ["projects"] = JsonNode.Parse("""{"a":{"x":"A"},"b":{"x":"B"}}"""), ["sessions"] = new JsonObject { ["s"] = attrs } }.ToJsonString());
+        var store = new UiMetadataStore(path);
+        Assert.IsNull(store.MigrationError);
+        var mapped = store.ResolveLegacyGroup("b", "x")!;
+        Assert.AreNotEqual("x", mapped); Assert.IsTrue(mapped.Length <= 2);
+        Assert.IsTrue(store.Get("s").ToJsonString().Length <= 64 * 1024);
+        store.Patch("s", new JsonObject());
+    }
+
+    [TestMethod]
+    public async Task Migration_OversizedCatalogKeepsServiceAvailable()
+    {
+        var directory = TestDirs.New(); var path = Path.Combine(directory, "ui-metadata.json");
+        var groups = new JsonObject();
+        for (int i = 0; i < 150000; i++) groups[i.ToString("x")] = "x";
+        var old = new JsonObject { ["projects"] = new JsonObject { ["p"] = groups }, ["sessions"] = new JsonObject() }.ToJsonString();
+        Assert.IsTrue(old.Length < 4 * 1024 * 1024);
+        File.WriteAllText(path, old);
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "t", PeerServerCommand = ["svc", "peers"] }, [agent.Adapter]);
+        Assert.IsNotNull(conductor.UiMetadata.MigrationError);
+        Assert.AreEqual(old, File.ReadAllText(path)); Assert.IsFalse(File.Exists(path + ".v2"));
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "kimi", serviceGroups: true);
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject()));
+        StringAssert.Contains(error.Message, "migration failed");
+        var created = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+        Assert.IsFalse(string.IsNullOrEmpty(created.SessionId));
     }
 
     [TestMethod]
