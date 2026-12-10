@@ -78,6 +78,10 @@ public class UnixFileLockTests
         Assert.IsFalse(UnixSocketProbe.RefusesNonSocket(root, out _));
         var link = Path.Combine(root, "link"); File.CreateSymbolicLink(link, regular);
         Assert.IsTrue(UnixSocketProbe.RefusesNonSocket(link, out _));
+        var dirLink = Path.Combine(root, "dir-link"); Directory.CreateSymbolicLink(dirLink, root);
+        Assert.IsTrue(UnixSocketProbe.RefusesNonSocket(dirLink, out _));
+        var dangling = Path.Combine(root, "dangling"); File.CreateSymbolicLink(dangling, Path.Combine(root, "absent"));
+        Assert.IsTrue(UnixSocketProbe.RefusesNonSocket(dangling, out _));
         var socketPath = Path.Combine(Path.GetTempPath(), "gs-" + Guid.NewGuid().ToString("N")[..8]);
         using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
         try

@@ -78,10 +78,10 @@ internal static class UnixSocketProbe
     internal static bool RefusesNonSocket(string pipe, out string path)
     {
         path = ResolvePath(pipe, followFinalLink: false);
-        if (Directory.Exists(path)) return false; // Preserve the listener's existing directory handling.
         try
         {
             if (new FileInfo(path).LinkTarget is not null) return true;
+            if (Directory.Exists(path)) return false; // Preserve the listener's existing directory handling.
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             return true;
         }
