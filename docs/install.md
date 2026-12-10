@@ -120,9 +120,9 @@ brackets:
    that setup offers to repair its required `type: custom` field. This
    is the client's configuration, not an agent's, so the rule against editing agent
    configuration does not apply, but nothing is written without a yes.
-7. **Check.** Starts the service through the task if it is not already reachable, waits briefly
-   for it to answer, and runs `doctor` again. `--no-task` skips the task start.
-8. **Cleanup.** Once doctor confirms that the running service is the installed build, offer to
+7. **Start.** Starts the service through the task if it is not already reachable and waits briefly
+   for it to answer. `--no-task` skips the task start.
+8. **Cleanup.** Once a read-only status check confirms that the running service is the installed build, offer to
    remove old rollback copies and `.gorynych-update-*` staging folders. The newest stamped
    rollback set is retained. If no stamp can be recognized, all candidates are retained; files
    in use on Windows or inaccessible are skipped. On Unix, unlinking an open file leaves its inode available to existing holders.
@@ -130,6 +130,7 @@ brackets:
    an incomplete newest staging folder prevents cleanup entirely. Deleted and skipped counts count
    each staging folder as one artifact. Setup checks the running build again after confirmation;
    a managed `dotnet` launch does not qualify as an installed service executable.
+9. **Final diagnosis.** Runs `doctor` again to show the state after setup and the remaining rollback copies.
 
 Close Zed for the edit, or setup rereads the file just before writing. A concurrent Zed save
 between that reread and the write can still overwrite a change.
