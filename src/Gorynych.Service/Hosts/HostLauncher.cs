@@ -133,16 +133,19 @@ public static class HostNames
             mutex.Dispose();
             return true;
         }
-        try
+        return IsHeldUnix(servicePipe, adapter, slot, dataDirectory, () =>
         {
-            if (System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var legacy))
-            {
-                legacy.Dispose(); return true;
-            }
-        }
-        catch (Exception) { } // An unavailable legacy namespace means only that it could not be found.
-        using var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(adapter, slot), TimeSpan.Zero);
-        return candidate is null;
+            if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var legacy)) return false;
+            legacy.Dispose(); return true;
+        });
+    }
+
+    internal static bool IsHeldUnix(string servicePipe, string adapter, string slot, string dataDirectory, Func<bool> legacyProbe)
+    {
+        using (var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(adapter, slot), TimeSpan.Zero))
+            if (candidate is null) return true;
+        try { return legacyProbe(); }
+        catch (Exception) { return false; } // An unavailable legacy namespace is treated as not found.
     }
 
     /// <summary>The token file in the service's data folder, which only the user can read.</summary>

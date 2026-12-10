@@ -15,8 +15,10 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
   per-adapter and slot locks there. A contender waits up to 15 seconds, then exits with code 3.
   Before binding, Unix probes both service and host sockets with a bounded raw connection;
   an occupied or timed-out socket is refused. Two simultaneous first starts with different
-  data folders can still race between the probe and binding. Older Unix NativeAOT builds used
-  process-local named mutexes and did not exclude other processes.
+  data folders can still race between the probe and binding. Socket paths must be outside the
+  data folder; the service refuses to replace non-socket files. Older Unix NativeAOT builds used
+  process-local named mutexes and did not exclude other processes. An AOT conductor cannot detect
+  an old CoreCLR host's named mutex across those runtime implementations.
 - Transport: a named pipe, default `gorynych-acp-<user name>`, carrying the ACP stdio
   framing (JSON-RPC 2.0, one message per line). Elsewhere than Windows the pipe is a Unix
   socket, open only to the user, and clients connect with `PipeOptions.CurrentUserOnly`.

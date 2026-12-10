@@ -193,6 +193,12 @@ if (!OperatingSystem.IsWindows())
     var paths = options.RunHosts ? new[] { pipeName, Gorynych.Service.Hosts.HostNames.Pipe(pipeName) } : new[] { pipeName };
     foreach (var candidate in paths)
     {
+        var inspection = await UnixSocketProbe.InspectAsync(candidate, TimeSpan.FromMilliseconds(500));
+        if (inspection.Refuse)
+        {
+            var message = $"refusing to replace a non-socket file at {inspection.Path}";
+            ServiceLog.Error(message); Console.Error.WriteLine(message); return 2;
+        }
         var result = await UnixSocketProbe.CheckAsync(candidate, TimeSpan.FromMilliseconds(500));
         if (result != UnixSocketProbe.Result.Vacant)
         {

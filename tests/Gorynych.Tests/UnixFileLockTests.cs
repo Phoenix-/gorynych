@@ -55,6 +55,110 @@ public class UnixFileLockTests
     }
 
     [TestMethod]
+    public void HeldHostFileSkipsLegacyMutexProbe()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var data = TestDirs.New(); var key = UnixFileLock.HostKey("kimi", "a1");
+        using var holder = UnixFileLock.Acquire(data, key, TimeSpan.Zero);
+        Assert.IsNotNull(holder);
+        Assert.IsTrue(HostNames.IsHeldUnix("pipe", "kimi", "a1", data, () => throw new InvalidOperationException("must not probe")));
+        holder.Dispose();
+        var called = false;
+        Assert.IsTrue(HostNames.IsHeldUnix("pipe", "kimi", "a1", data, () => { called = true; return true; }));
+        Assert.IsTrue(called);
+    }
+
+    [TestMethod]
+    public void ExistingSocketIsDistinguishedFromFilesAndDirectories()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var regular = Path.Combine(root, "file"); File.WriteAllText(regular, "kept");
+        Assert.IsTrue(UnixSocketProbe.RefusesNonSocket(regular, out _));
+        Assert.IsFalse(UnixSocketProbe.RefusesNonSocket(Path.Combine(root, "missing"), out _));
+        Assert.IsFalse(UnixSocketProbe.RefusesNonSocket(root, out _));
+        var link = Path.Combine(root, "link"); File.CreateSymbolicLink(link, regular);
+        Assert.IsTrue(UnixSocketProbe.RefusesNonSocket(link, out _));
+        var socketPath = Path.Combine(Path.GetTempPath(), "gs-" + Guid.NewGuid().ToString("N")[..8]);
+        using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+        try
+        {
+            socket.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(socketPath)); socket.Listen(1);
+            Assert.IsFalse(UnixSocketProbe.RefusesNonSocket(socketPath, out _));
+        }
+        finally { socket.Dispose(); File.Delete(socketPath); }
+    }
+
+    [TestMethod]
+    public async Task ServiceWillNotReplaceAnotherFoldersHeldLockFile()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var other = Path.Combine(root, "other"); Directory.CreateDirectory(other);
+        var protectedFile = Path.Combine(other, "service.lock"); File.WriteAllText(protectedFile, "keep this");
+        using var holder = new FileStream(protectedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var data = TestDirs.New();
+        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", data, "--pipe", protectedFile, "--hosts", "off"])
+        { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var child = Process.Start(info)!; var error = child.StandardError.ReadToEndAsync();
+        try
+        {
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.AreEqual(2, child.ExitCode, await error);
+            StringAssert.Contains(await error, "refusing to replace a non-socket file at");
+            Assert.IsTrue(File.Exists(protectedFile));
+            holder.Position = 0;
+            using var reader = new StreamReader(holder, leaveOpen: true);
+            Assert.AreEqual("keep this", await reader.ReadToEndAsync());
+        }
+        finally { if (!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
+    public async Task ServiceRefusesFifoWithoutWaitingForAWriter()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var fifo = Path.Combine(root, "fifo");
+        using var maker = Process.Start(new ProcessStartInfo("mkfifo", [fifo]) { UseShellExecute = false, RedirectStandardError = true })!;
+        var makerError = maker.StandardError.ReadToEndAsync();
+        await maker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(0, maker.ExitCode, await makerError);
+        var data = TestDirs.New();
+        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", data, "--pipe", fifo, "--hosts", "off"])
+        { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var child = Process.Start(info)!; var error = child.StandardError.ReadToEndAsync();
+        try
+        {
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(2, child.ExitCode, await error);
+            StringAssert.Contains(await error, "refusing to replace a non-socket file at");
+            Assert.IsTrue(File.Exists(fifo));
+        }
+        finally { if (!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } File.Delete(fifo); }
+    }
+
+    [TestMethod]
+    public async Task ServiceWillNotReplaceARegularHostSocketPath()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = TestDirs.New(); var pipe = Path.Combine(root, "pipe"); var hostFile = pipe + ".hosts";
+        File.WriteAllText(hostFile, "keep host");
+        var data = TestDirs.New();
+        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["serve", "--data", data, "--pipe", pipe, "--hosts", "on"])
+        { UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var child = Process.Start(info)!; var error = child.StandardError.ReadToEndAsync();
+        try
+        {
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.AreEqual(2, child.ExitCode, await error);
+            StringAssert.Contains(await error, "refusing to replace a non-socket file at");
+            Assert.AreEqual("keep host", File.ReadAllText(hostFile));
+        }
+        finally { if (!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
     public async Task HostRetriesWhenProbeBrieflyHoldsLock()
     {
         if (OperatingSystem.IsWindows()) return;
@@ -152,7 +256,7 @@ public class UnixFileLockTests
     public async Task ServiceRefusesAnOccupiedHostSocket()
     {
         if (OperatingSystem.IsWindows()) return;
-        var data = TestDirs.New(); var pipe = "occupied-hosts-" + Guid.NewGuid().ToString("N");
+        var data = TestDirs.New(); var pipe = "oh-" + Guid.NewGuid().ToString("N")[..8];
         var hostPath = UnixFileLock.SocketPath(HostNames.Pipe(pipe));
         using var listener = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
         listener.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(hostPath)); listener.Listen(1);
