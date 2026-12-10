@@ -133,7 +133,15 @@ public static class HostNames
             mutex.Dispose();
             return true;
         }
-        using var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(servicePipe, adapter, slot), TimeSpan.Zero);
+        try
+        {
+            if (System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var legacy))
+            {
+                legacy.Dispose(); return true;
+            }
+        }
+        catch (Exception) { } // An unavailable legacy namespace means only that it could not be found.
+        using var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(adapter, slot), TimeSpan.Zero);
         return candidate is null;
     }
 

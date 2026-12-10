@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace Gorynych.Service;
 
@@ -8,17 +6,26 @@ namespace Gorynych.Service;
 internal static class UnixFileLock
 {
     internal static string SocketPath(string pipe) => Path.IsPathRooted(pipe) ? pipe : Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + pipe);
-    // Lengths are UTF-8 byte lengths, so arbitrary field contents cannot collide.
-    static string Key(params string[] fields) => string.Concat(fields.Select(field => Encoding.UTF8.GetByteCount(field) + ":" + field));
-    internal static string ServiceKey(string pipe) => Key("service", SocketPath(pipe));
-    internal static string HostKey(string pipe, string adapter, string slot) => Key("host", SocketPath(pipe), adapter, slot);
-    internal static string PeerKey => Key("peer-configuration");
+    internal const string ServiceKey = "service";
+    internal const string PeerKey = "peer-configuration";
 
-    internal static string LockPath(string data, string key)
+    internal static string HostKey(string adapter, string slot)
     {
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
-        return Path.Combine(data, "locks", hash + ".lock");
+        if (!CommandLine.AdapterNames.Contains(adapter, StringComparer.Ordinal) || !ValidSlot(slot))
+            throw new ArgumentException("Invalid host adapter or slot");
+        return "host-" + adapter + (slot.Length == 0 ? "" : "-" + slot);
     }
+
+    internal static bool ValidSlot(string slot)
+    {
+        if (slot.Length == 0) return true;
+        var pieces = slot.Split('.');
+        return pieces.Length <= 2 && pieces[^1].Length > 0 &&
+            (pieces.Length == 1 || pieces[0].Length == 0 || pieces[0].All(Uri.IsHexDigit)) &&
+            pieces[^1].All(Uri.IsHexDigit) && slot.Length <= 128;
+    }
+
+    internal static string LockPath(string data, string key) => Path.Combine(data, "locks", key + ".lock");
 
     // Never unlink a lock file: another process may still hold its inode.
     internal static FileStream? Acquire(string data, string key, TimeSpan timeout, Action? waiting = null)

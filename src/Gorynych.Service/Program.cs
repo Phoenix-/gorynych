@@ -84,6 +84,12 @@ switch (line.Command)
 var explicitOptions = ServiceSettings.FromCommandLine(line);
 var pipeName = explicitOptions.Pipe ?? GorynychProtocol.DefaultPipeName;
 var dataDirectory = DataDirectory(explicitOptions);
+if (!OperatingSystem.IsWindows() &&
+    (UnixSocketProbe.InsideData(pipeName, dataDirectory) || UnixSocketProbe.InsideData(Gorynych.Service.Hosts.HostNames.Pipe(pipeName), dataDirectory)))
+{
+    Console.Error.WriteLine("gorynych: the socket path must be outside the data folder");
+    return CommandLine.UsageExitCode;
+}
 // The service closes its data folder to every other account: never a drive, the profile, or a folder of someone else's files.
 if (DataFolder.Refusal(dataDirectory) is { } refused)
 {
@@ -164,7 +170,7 @@ else
 {
     try
     {
-        fileInstance = UnixFileLock.Acquire(dataDirectory, UnixFileLock.ServiceKey(pipeName), TimeSpan.FromSeconds(15),
+        fileInstance = UnixFileLock.Acquire(dataDirectory, UnixFileLock.ServiceKey, TimeSpan.FromSeconds(15),
             () => ServiceLog.Info($"another service holds {pipeName}; waiting up to 15 s for it to exit"));
         owned = fileInstance is not null;
     }
@@ -183,12 +189,17 @@ if (!owned)
 }
 if (!OperatingSystem.IsWindows())
 {
-    // A different data folder has a different lock; a live endpoint must not be unlinked by our listener.
-    await using var existing = await ServicePipe.ConnectAsync(pipeName, TimeSpan.FromMilliseconds(500));
-    if (existing is not null)
+    // Do not unlink a live service or host socket, even when it uses a different data folder.
+    var paths = options.RunHosts ? new[] { pipeName, Gorynych.Service.Hosts.HostNames.Pipe(pipeName) } : new[] { pipeName };
+    foreach (var candidate in paths)
     {
-        ServiceLog.Info($"another service already serves {pipeName}; exiting");
-        Console.Error.WriteLine($"another service already serves {pipeName}"); return 3;
+        var result = await UnixSocketProbe.CheckAsync(candidate, TimeSpan.FromMilliseconds(500));
+        if (result != UnixSocketProbe.Result.Vacant)
+        {
+            var why = result == UnixSocketProbe.Result.TimedOut ? "socket probe timed out; treating it as occupied" : "socket is occupied";
+            var message = $"another service already serves {candidate}: {why}";
+            ServiceLog.Info(message); Console.Error.WriteLine(message); return 3;
+        }
     }
 }
 
@@ -356,9 +367,13 @@ static async Task<int> HostCommand(CommandLine line)
     var adapterName = line.Value("--adapter")!;
     var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
     var data = DataDirectory(options);
+    var slot = line.Value("--slot") ?? "";
+    if (!OperatingSystem.IsWindows() && (!CommandLine.AdapterNames.Contains(adapterName, StringComparer.Ordinal) || !UnixFileLock.ValidSlot(slot)))
+    {
+        Console.Error.WriteLine("gorynych: invalid host adapter or slot"); return 2;
+    }
     ServiceLog.Init(Path.Combine(data, "logs"), console: options.Console, name: "host-" + adapterName);
     if (!options.Console) Gorynych.Outside.DetachedProcess.ReleaseOwnConsole();
-    var slot = line.Value("--slot") ?? "";
     // What it runs is read now, before an update can rename its executable aside. It reads its own
     // files rather than take the build from the service: a service on its way out of an update starts
     // the executable now in place, which is the new one (about 25 ms for the 27 MB Native AOT build).
@@ -378,7 +393,7 @@ static async Task<int> HostCommand(CommandLine line)
     }
     else
     {
-        try { hostFileLock = UnixFileLock.Acquire(data, UnixFileLock.HostKey(pipe, adapterName, slot), TimeSpan.FromSeconds(2)); hostOwned = hostFileLock is not null; }
+        try { hostFileLock = UnixFileLock.Acquire(data, UnixFileLock.HostKey(adapterName, slot), TimeSpan.FromSeconds(2)); hostOwned = hostFileLock is not null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             ServiceLog.Error($"host {adapterName}: cannot acquire instance lock: {e.Message}");

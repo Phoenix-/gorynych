@@ -9,10 +9,14 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 
 ## Endpoint
 
-- One service per user and endpoint, enforced by a named mutex
-  (`Gorynych.Service.<pipe>`, current user, all logon sessions). A service started while
-  another holds it waits up to 15 seconds for it, then exits (code 3): one that a bridge starts
-  while the old one is still on its way out of a restart takes over once that one is gone.
+- On Windows, one service per user and endpoint is enforced by the named mutex
+  (`Gorynych.Service.<pipe>`, current user, all logon sessions). On Unix, `locks/service.lock`
+  in the protected data folder excludes another writer, regardless of its pipe; hosts use
+  per-adapter and slot locks there. A contender waits up to 15 seconds, then exits with code 3.
+  Before binding, Unix probes both service and host sockets with a bounded raw connection;
+  an occupied or timed-out socket is refused. Two simultaneous first starts with different
+  data folders can still race between the probe and binding. Older Unix NativeAOT builds used
+  process-local named mutexes and did not exclude other processes.
 - Transport: a named pipe, default `gorynych-acp-<user name>`, carrying the ACP stdio
   framing (JSON-RPC 2.0, one message per line). Elsewhere than Windows the pipe is a Unix
   socket, open only to the user, and clients connect with `PipeOptions.CurrentUserOnly`.
@@ -2492,7 +2496,7 @@ own, and one more host for what no session has open (the list, deleting a sessio
 open); a session's host starts as the session opens and stops as it closes (idle unload, delete).
 Numbers and cursors are per host.
 
-On Unix, the service and its hosts use persistent exclusive locks in the protected data folder. Before binding, the service checks whether the socket already has a server. Two simultaneous first starts using different data folders can still race between that check and binding.
+On Unix, service and host locks persist inside the protected data folder. See [Endpoint](#endpoint) for the socket probe and its race limit.
 
 **Platforms.** Hosts build everywhere, and are on by default on Windows and Linux. On Linux they
 were tried on 11 November 2026 in WSL (Ubuntu 24.04) with real host processes and a stand-in Kimi
