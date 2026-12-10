@@ -8,9 +8,11 @@ namespace Gorynych.Service;
 internal static class UnixFileLock
 {
     internal static string SocketPath(string pipe) => Path.IsPathRooted(pipe) ? pipe : Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + pipe);
-    internal static string ServiceKey(string pipe) => SocketPath(pipe);
-    internal static string HostKey(string pipe, string adapter, string slot) => SocketPath(pipe) + "|host|" + adapter + "|" + slot;
-    internal const string PeerKey = "peer-configuration";
+    // Lengths are UTF-8 byte lengths, so arbitrary field contents cannot collide.
+    static string Key(params string[] fields) => string.Concat(fields.Select(field => Encoding.UTF8.GetByteCount(field) + ":" + field));
+    internal static string ServiceKey(string pipe) => Key("service", SocketPath(pipe));
+    internal static string HostKey(string pipe, string adapter, string slot) => Key("host", SocketPath(pipe), adapter, slot);
+    internal static string PeerKey => Key("peer-configuration");
 
     internal static string LockPath(string data, string key)
     {

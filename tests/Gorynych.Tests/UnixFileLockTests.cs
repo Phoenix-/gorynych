@@ -9,6 +9,17 @@ namespace Gorynych.Tests;
 public class UnixFileLockTests
 {
     [TestMethod]
+    public void ServiceAndHostKeysCannotCollide()
+    {
+        var data = TestDirs.New();
+        const string pipe = "named-pipe";
+        var service = UnixFileLock.LockPath(data, UnixFileLock.ServiceKey(pipe + "|host|kimi|slot"));
+        var host = UnixFileLock.LockPath(data, UnixFileLock.HostKey(pipe, "kimi", "slot"));
+        Assert.AreNotEqual(service, host);
+        Assert.AreNotEqual(UnixFileLock.HostKey(pipe, "a|b", "c"), UnixFileLock.HostKey(pipe, "a", "b|c"));
+    }
+
+    [TestMethod]
     public void SelfTestRejectsUnenforcedLock()
     {
         if (OperatingSystem.IsWindows()) return;
