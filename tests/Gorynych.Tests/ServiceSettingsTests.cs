@@ -416,6 +416,79 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void DirectoryIdentityComparesAliasesAndDistinctFolders()
+    {
+        var root = TestDirs.New(); var first = Path.Combine(root, "first"); var second = Path.Combine(root, "second");
+        Directory.CreateDirectory(first); Directory.CreateDirectory(second);
+        Assert.IsNotNull(DirectoryIdentity.Read(first));
+        Assert.IsTrue(DataFolder.SameDirectory(first, first + Path.DirectorySeparatorChar));
+        Assert.IsFalse(DataFolder.SameDirectory(first, second));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsTrue(DataFolder.SameDirectory(first, @"\\.\" + first));
+            Assert.IsTrue(DataFolder.IsDefaultPath(@"\\.\" + DataFolder.DefaultPath()));
+            Assert.AreEqual(@"\\server\share\folder", DataFolder.NormalPath(@"\\.\UNC\server\share\folder\"));
+        }
+        else
+        {
+            var alias = Path.Combine(root, "alias"); Directory.CreateSymbolicLink(alias, first);
+            Assert.IsTrue(DataFolder.SameDirectory(first, alias));
+        }
+        var missing = Path.Combine(root, "not-created");
+        Assert.IsTrue(DataFolder.SameDirectory(missing, missing + Path.DirectorySeparatorChar));
+    }
+
+    [TestMethod]
+    public void PipeIsolationUsesTheEndpointActuallyOpened()
+    {
+        var standard = GorynychProtocol.DefaultPipeName;
+        Assert.IsTrue(TestIsolation.IsDefaultPipe(standard));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.IsTrue(TestIsolation.IsDefaultPipe(@".\" + standard));
+            Assert.IsTrue(TestIsolation.IsDefaultPipe(standard + "."));
+            Assert.AreEqual(ServicePipe.NormalizeName(standard), ServicePipe.NormalizeName(@".\" + standard + "."));
+        }
+        else Assert.IsTrue(TestIsolation.IsDefaultPipe(Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + standard)));
+        Assert.IsFalse(TestIsolation.IsDefaultPipe("isolated-" + Guid.NewGuid().ToString("N")));
+    }
+
+    [TestMethod]
+    public async Task NormalizedPipeAliasConnectsToTheSameIsolatedEndpoint()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var name = "gorynych-normalized-pipe-" + Guid.NewGuid().ToString("N");
+        await using var server = new System.IO.Pipes.NamedPipeServerStream(name, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        var accept = server.WaitForConnectionAsync();
+        await using var client = await ServicePipe.ConnectAsync(@".\" + name + ".", TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(client);
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ProgramNameCannotBeUsedAsACommand(bool fullPath)
+    {
+        var dir = FileIn("{}"); var pipe = "root-name-test-" + Guid.NewGuid().ToString("N");
+        var executable = BridgeTests.ServiceExe();
+        var token = fullPath ? executable : Path.GetFileNameWithoutExtension(executable);
+        var info = new ProcessStartInfo(executable, [token, "--data", dir, "--pipe", pipe, "--hosts", "off"])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var process = Process.Start(info)!; var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(2, process.ExitCode); StringAssert.Contains(await stderr, "program name");
+            Assert.IsFalse(File.Exists(RememberedServiceOptions.PathIn(dir)));
+            Assert.IsNull(await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(250)));
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
     public async Task DirectiveCannotStartAnIsolatedService()
     {
         var dir = FileIn("{}"); var pipe = "directive-test-" + Guid.NewGuid().ToString("N");

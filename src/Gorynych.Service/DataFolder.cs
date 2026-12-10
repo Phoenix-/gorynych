@@ -50,15 +50,22 @@ static class DataFolder
 
     static StringComparison Case => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
-    /// <summary>Compare paths after removing Windows device prefixes and resolving existing links.</summary>
+    /// <summary>Compare existing directories by identity and missing paths by their canonical names.</summary>
     internal static bool IsDefaultPath(string path)
     {
-        try { return Same(CanonicalPath(path), CanonicalPath(DefaultPath())); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        try { return SameDirectory(path, DefaultPath()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.ComponentModel.Win32Exception or DllNotFoundException or EntryPointNotFoundException)
         {
             // An unresolvable path must not bypass the test isolation guard.
             return true;
         }
+    }
+
+    internal static bool SameDirectory(string first, string second)
+    {
+        var left = DirectoryIdentity.Read(first);
+        var right = DirectoryIdentity.Read(second);
+        return left is not null && right is not null ? left == right : Same(CanonicalPath(first), CanonicalPath(second));
     }
 
     internal static string NormalPath(string path)
@@ -66,8 +73,8 @@ static class DataFolder
         var full = Path.GetFullPath(path);
         if (OperatingSystem.IsWindows())
         {
-            if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) full = @"\\" + full[8..];
-            else if (full.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) full = full[4..];
+            if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) || full.StartsWith(@"\\.\UNC\", StringComparison.OrdinalIgnoreCase)) full = @"\\" + full[8..];
+            else if (full.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) || full.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase)) full = full[4..];
             full = Path.GetFullPath(full);
         }
         return Trim(full);

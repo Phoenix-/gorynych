@@ -54,17 +54,28 @@ public static class ServicePipe
         }
     }
 
-    /// <summary>
-    /// On Windows without <see cref="PipeOptions.CurrentUserOnly"/>, whose check takes only the
-    /// token's default owner as the pipe's owner: an elevated client, whose default owner is
-    /// BUILTIN\Administrators, could then never open a plain service, and an ssh login of an
-    /// administrator is always elevated. The owner is checked here instead, before anything is
-    /// sent. The server may only identify the client, never act as it. Elsewhere the pipe is a
-    /// Unix socket and <see cref="PipeOptions.CurrentUserOnly"/> checks its peer's user.
-    /// </summary>
-    static NamedPipeClientStream Open(string pipe) => OperatingSystem.IsWindows()
-        ? new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification)
-        : new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    /// <summary>The local endpoint path, following .NET's named-pipe normalization rules.</summary>
+    public static string NormalizeName(string pipe)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(pipe);
+        if (OperatingSystem.IsWindows()) return Path.GetFullPath(@"\\.\pipe\" + pipe);
+        return Path.GetFullPath(Path.IsPathRooted(pipe) ? pipe : Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + pipe));
+    }
+
+    // On Windows, check the owner separately so plain and elevated clients can reach
+    // a trusted service without granting the server impersonation rights.
+    static NamedPipeClientStream Open(string pipe)
+    {
+        var normalized = NormalizeName(pipe);
+        if (OperatingSystem.IsWindows())
+        {
+            const string prefix = @"\\.\pipe\";
+            if (!normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Invalid pipe name", nameof(pipe));
+            return new NamedPipeClientStream(".", normalized[prefix.Length..], PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        }
+        // Preserve the framework's validation of relative names; absolute paths can use the normalized value.
+        return new NamedPipeClientStream(".", Path.IsPathRooted(pipe) ? normalized : pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    }
 
     [SupportedOSPlatform("windows")]
     static void CheckOwner(NamedPipeClientStream stream, string pipe, Identity identity)
