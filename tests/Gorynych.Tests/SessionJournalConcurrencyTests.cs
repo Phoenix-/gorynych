@@ -419,6 +419,30 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
+    public async Task WindowsSnapshotRetriesSharingWithoutWaitingForJournalLock()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100);
+        writer.Append(new JsonObject { ["sessionUpdate"] = "plan" });
+        var field = typeof(SessionJournal).GetField("lockPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        using var stripe = Gorynych.Acp.Hosting.SharedFileLock.Acquire((string)field.GetValue(writer)!);
+        var reader = new SessionJournal(path, 100);
+        var contention = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        reader.SharingContentionForTests = () => contention.TrySetResult();
+
+        Task<List<JsonNode>> reading;
+        using (var replacement = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            reading = Task.Run(reader.ReadAll);
+            await contention.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        // The replacement released its file handle, but a writer still owns the stripe.
+        Assert.AreEqual(1, (await reading.WaitAsync(TimeSpan.FromSeconds(10))).Count);
+    }
+
+    [TestMethod]
     public async Task OrdinaryReplayDoesNotWaitForJournalLock()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");

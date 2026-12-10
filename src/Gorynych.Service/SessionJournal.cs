@@ -324,13 +324,15 @@ public sealed partial class SessionJournal
             string text;
             try
             {
-                using var input = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var input = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, snapshot: true);
                 using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
                 text = reader.ReadToEnd();
             }
             catch (FileNotFoundException) { return []; }
             catch (DirectoryNotFoundException) { return []; }
-            catch (IOException) { return null; } // replacement in progress: wait on the rare-path lock
+            // A sharing violation has already had its retry budget. Taking the stripe now
+            // would wait on the writers without addressing the sharing conflict.
+            catch (IOException e) when (!IsWindowsSharingViolation(e)) { return null; }
             AfterReadForTests?.Invoke();
             if (text.Length > 0 && text[^1] != '\n')
             {
@@ -693,18 +695,21 @@ public sealed partial class SessionJournal
         catch { stripe.Dispose(); throw; }
     }
 
-    // On Unix, .NET implements every FileShare mode with a non-blocking advisory flock.
-    // A snapshot's shared lock can briefly collide with compaction's exclusive guard, in
-    // either direction. Keep the guard (including protection against an old writer), and
-    // retry only EWOULDBLOCK; Windows sharing and other I/O errors retain their semantics.
-    FileStream OpenJournal(FileAccess access, FileShare share)
+    static bool IsWindowsSharingViolation(IOException e) =>
+        OperatingSystem.IsWindows() && e.HResult == unchecked((int)0x80070020); // ERROR_SHARING_VIOLATION
+
+    // On Unix .NET's advisory flock can collide with compaction's exclusive guard.
+    // On Windows a snapshot can briefly collide with ReplaceFile's handle on the incoming file.
+    // Retry that read directly so ordinary replay never queues behind a burst of compactions.
+    FileStream OpenJournal(FileAccess access, FileShare share, bool snapshot = false)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         while (true)
         {
             try { return new FileStream(path, FileMode.Open, access, share); }
-            catch (IOException e) when (!OperatingSystem.IsWindows() &&
-                (e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11)) &&
+            catch (IOException e) when ((OperatingSystem.IsWindows()
+                ? snapshot && IsWindowsSharingViolation(e)
+                : e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11)) &&
                 System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5))
             {
                 SharingContentionForTests?.Invoke();
