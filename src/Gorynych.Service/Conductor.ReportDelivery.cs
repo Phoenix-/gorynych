@@ -33,6 +33,13 @@ public sealed partial class Conductor
     internal Action? BeforePeerRetentionAckForTests { get; set; }
     internal bool ReportDeliveryRunning(string id) => reportDeliveryWorkers.ContainsKey(id);
 
+    // Tests that construct a native handoff manually must own the same worker slot.
+    internal bool HoldReportDeliveryForTests(string id) => reportDeliveryWorkers.TryAdd(id, 0);
+    internal void ReleaseReportDeliveryForTests(string id)
+    {
+        if (reportDeliveryWorkers.TryRemove(id, out var rescan) && rescan == 1) QueueReportDelivery(id);
+    }
+
     readonly ConcurrentDictionary<string, byte> noteHostExitObservers = new(StringComparer.Ordinal);
     void ObserveNoteHostExit(HostLink link)
     {
