@@ -184,7 +184,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task ManagedOwnerCompletionUsesSeparateHostedClaude(bool oldGroupPending)
     {
         var dir = TestDirs.New(); var data = TestDirs.New(); File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!;
         var ledgerPath = Path.Combine(dir, "owner-ledger.json"); var clock = new ManualTime();
         var pipe = "completion-mcp-" + Guid.NewGuid().ToString("N");
@@ -352,7 +352,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task LiveRouteEpochInvalidationTriggersFallbackWithoutAutomaticReminder(bool reportEnabled)
     {
         var dir = TestDirs.New(); var data = TestDirs.New(); File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!;
         var ledger = Path.Combine(dir, "ledger.json"); var clock = new ManualTime();
         var adapter = new ClaudeAdapter(Options(dir, fetchCatalog: false, liveNotes: true, completionGuard: true));
@@ -400,7 +400,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task SameOriginalHostReattachesOnNewRouteAndRecoversFallback()
     {
         var dir = TestDirs.New(); var data = TestDirs.New(); File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!; var ledger = Path.Combine(dir, "ledger.json"); var clock = new ManualTime();
         await using var launcher = new CompletionProcessHost(dir, ledger, FakeClaude());
         var adapter = new ClaudeAdapter(Options(dir, fetchCatalog: false, liveNotes: true));
@@ -445,7 +445,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task ReportAckBeforeTerminalBoundaryDoesNotInventRouteEpoch()
     {
         var dir = TestDirs.New(); var data = TestDirs.New(); File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!; var ledger = Path.Combine(dir, "ledger.json");
         var adapter = new ClaudeAdapter(Options(dir, fetchCatalog: false, liveNotes: true, completionGuard: true));
         var hosts = new InProcessHosts(_ => adapter) { HostCompletionLedger = new CompletionHostLedger(ledger) };
@@ -571,7 +571,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task ManagedOwnerMembershipChangeAbortsBeforeForward(string mutation)
     {
         var dir = TestDirs.New(); var data = TestDirs.New(); File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!;
         var ledgerPath = Path.Combine(dir, "owner-ledger.json"); var clock = new ManualTime();
         var pipe = "completion-mcp-" + Guid.NewGuid().ToString("N");
@@ -1102,7 +1102,7 @@ public sealed partial class ClaudeHeadlessTests
     {
         var data = TestDirs.New(); DataFolder.Claim(data);
         var meta = new UiMetadataStore(Path.Combine(data, "ui-metadata.json"));
-        meta.Set("project", "group", "Group"); var instance = meta.EnsureGroupInstance("project", "group")!;
+        meta.LegacySet("project", "group", "Group"); var instance = meta.EnsureGroupInstance("project", "group")!;
         var repo = new DirectoryInfo(AppContext.BaseDirectory);
         while (repo is not null && !File.Exists(Path.Combine(repo.FullName, "Gorynych.slnx"))) repo = repo.Parent;
         var executable = Directory.EnumerateFiles(Path.Combine(repo!.FullName, "src", "Gorynych.Service", "bin"),
@@ -1139,7 +1139,7 @@ public sealed partial class ClaudeHeadlessTests
     public async Task OwnerReconcilesLateLiveTerminalAfterReopenWithoutOptIn(bool staleBuild)
     {
         var dir = TestDirs.New(); var data = TestDirs.New(); File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!; var ledgerPath = Path.Combine(dir, "live-recovery-ledger.json");
         var clock = new ManualTime(); var pipe = "completion-live-recovery-" + Guid.NewGuid().ToString("N");
         var repository = new DirectoryInfo(AppContext.BaseDirectory);

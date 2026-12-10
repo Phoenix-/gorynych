@@ -123,6 +123,7 @@ sealed class TestClient : IAsyncDisposable
 
     /// <summary>The methods of the other notifications received, in order.</summary>
     public List<string> Notices { get; } = [];
+    public List<(string Method, JsonNode? Params)> NoticePayloads { get; } = [];
 
     public InitializeResponse? Initialized { get; private set; }
     public List<ElicitationFormMode> Forms { get; } = [];
@@ -155,7 +156,7 @@ sealed class TestClient : IAsyncDisposable
 
     /// <param name="agent">Scopes the connection to one agent, as the stdio bridge does.</param>
     /// <param name="notices">It shows ACP's <c>notice</c> session updates (<c>clientCapabilities.session.notices</c>).</param>
-    public static async Task<TestClient> ConnectAsync(Conductor conductor, string name = "test-client", bool forms = true, string? agent = null, bool notices = false, bool subagents = false, bool terminalOutput = false)
+    public static async Task<TestClient> ConnectAsync(Conductor conductor, string name = "test-client", bool forms = true, string? agent = null, bool notices = false, bool subagents = false, bool terminalOutput = false, bool serviceGroups = false)
     {
         var link = new DuplexLink();
         var (si, so) = link.AgentEnd;
@@ -173,7 +174,7 @@ sealed class TestClient : IAsyncDisposable
             else if (method == GorynychProtocol.MethodSessionsChanged && p is JsonObject change)
                 lock (client.Changes) client.Changes.Add(change);
             else
-                lock (client.Notices) client.Notices.Add(method);
+                lock (client.Notices) { client.Notices.Add(method); client.NoticePayloads.Add((method, p?.DeepClone())); }
             return Task.CompletedTask;
         };
         client.Rpc.RequestHandler = async (req, ct) =>
@@ -193,13 +194,13 @@ sealed class TestClient : IAsyncDisposable
         client.Initialized = await client.Rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, new InitializeRequest
         {
             ProtocolVersion = 1,
-            ClientCapabilities = forms || notices || subagents || terminalOutput
+            ClientCapabilities = forms || notices || subagents || terminalOutput || serviceGroups
                 ? new ClientCapabilities
                 {
                     Elicitation = forms ? new ElicitationCapabilities { Form = new ElicitationFormCapabilities() } : null,
                     Session = notices ? new ClientSessionCapabilities { Notices = new NoticeCapabilities() } : null,
                     Subagents = subagents ? new SubagentCapabilities() : null,
-                    Meta = terminalOutput ? new JsonObject { ["terminal_output"] = true } : null,
+                    Meta = terminalOutput || serviceGroups ? new JsonObject { ["terminal_output"] = terminalOutput, [GorynychProtocol.CapServiceGroups] = serviceGroups } : null,
                 }
                 : null,
             Meta = agent is null ? null : new JsonObject { [GorynychProtocol.MetaAgent] = agent },

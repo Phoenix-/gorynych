@@ -1,31 +1,86 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
 // Internal scheduling data comes from service-owned group policy, never client metadata.
 internal sealed record ReplyReminderSchedule(string ProjectKey, string GroupId,
-    DateTimeOffset AdmittedAt, DateTimeOffset OverdueAt, TimeSpan Delay);
+    DateTimeOffset AdmittedAt, DateTimeOffset OverdueAt, TimeSpan Delay, string? InstanceId = null);
 
 internal sealed partial class MailboxStore
 {
-    internal IReadOnlyList<JsonObject> ReminderCandidates()
+    internal Func<JsonNode?, string?>? ReminderIdentity { get; set; }
+
+    // Called before any clients or timers can create new aliases. A missing migration
+    // alias is recorded explicitly so it can never bind to a later-created group.
+    internal void BindLegacyReminderWaits(Func<string, string, string?> migrationInstance, bool migratedLegacyOnOpen = false)
+    {
+        lock (gate)
+        {
+            // Older services reconstruct mailbox.json and discard unknown root fields.
+            // Keep the cutoff in a separate atomic file they do not rewrite. Publish it
+            // before binding waits so a crash cannot move the boundary forward.
+            var boundaryPath = path + ".reminder-migration-v1";
+            long cutoff;
+            if (File.Exists(boundaryPath))
+            {
+                var boundary = JsonNode.Parse(File.ReadAllText(boundaryPath)) as JsonObject;
+                if ((int?)boundary?["version"] != 1 || (long?)boundary?["cutoff"] is not { } value || value < 0)
+                    throw new InvalidDataException("Invalid reminder migration boundary");
+                cutoff = value;
+                if (cutoff > next)
+                {
+                    // A rolled-back mailbox must not later grow into an old cutoff.
+                    cutoff = 0;
+                    AtomicFile.WriteAllText(boundaryPath, new JsonObject { ["version"] = 1, ["cutoff"] = cutoff }.ToJsonString());
+                }
+            }
+            else
+            {
+                // If v2 already existed, a downgrade may already have admitted waits.
+                // With no trustworthy boundary, those unbound waits must fail closed.
+                cutoff = migratedLegacyOnOpen ? next : 0;
+                AtomicFile.WriteAllText(boundaryPath, new JsonObject { ["version"] = 1, ["cutoff"] = cutoff }.ToJsonString());
+            }
+            JsonObject? copy = null;
+            foreach (var (id, value) in replyWaits)
+            {
+                if (value?["reminders"] is not JsonObject status || status["groupResolution"] is not null ||
+                    status["groupInstance"] is not null) continue;
+                var project = (string?)status["projectKey"]; var group = (string?)status["groupId"];
+                var sequence = (long?)value?["sequence"];
+                var instance = project is null || group is null || sequence is null || sequence <= 0 || sequence > cutoff
+                    ? null : migrationInstance(project, group);
+                copy ??= replyWaits.DeepClone().AsObject();
+                copy[id]!["reminders"]!["groupResolution"] = instance is null ? "unresolved" : "bound";
+                copy[id]!["reminders"]!["groupInstance"] = instance;
+            }
+            if (copy is not null) Save(entries.DeepClone().AsArray(), next, waits: copy);
+        }
+    }
+
+    internal IReadOnlyList<JsonObject> ReminderCandidates(Func<JsonNode?, string?>? identity = null)
     {
         lock (gate) return replyWaits.Where(p => p.Value is JsonObject w && (string?)w["state"] == "waiting" && w["reminders"] is JsonObject)
             .Select(p =>
             {
                 var w = p.Value!.DeepClone().AsObject(); w["messageId"] = p.Key;
-                w["reciprocalMessageId"] = ReciprocalWait(p.Key, w);
+                w["reciprocalMessageId"] = ReciprocalWait(p.Key, w, identity);
                 return w;
             }).ToArray();
     }
 
-    string? ReciprocalWait(string id, JsonNode wait) => replyWaits.FirstOrDefault(p => p.Key != id && p.Value is JsonObject other &&
+    static bool SameReminderGroup(JsonNode? a, JsonNode? b, Func<JsonNode?, string?>? identity)
+    {
+        if (identity is not null) return identity(a) is { } value && value == identity(b);
+        return (string?)a?["projectKey"] == (string?)b?["projectKey"] && (string?)a?["groupId"] == (string?)b?["groupId"];
+    }
+    string? ReciprocalWait(string id, JsonNode wait, Func<JsonNode?, string?>? identity = null) => replyWaits.FirstOrDefault(p => p.Key != id && p.Value is JsonObject other &&
         (string?)other["state"] == "waiting" && (string?)other["sender"] == (string?)wait["recipient"] &&
         (string?)other["recipient"] == (string?)wait["sender"] &&
-        (string?)other["reminders"]?["projectKey"] == (string?)wait["reminders"]?["projectKey"] &&
-        (string?)other["reminders"]?["groupId"] == (string?)wait["reminders"]?["groupId"]).Key;
+        SameReminderGroup(other["reminders"], wait["reminders"], identity)).Key;
 
     internal JsonObject ReminderCounts(DateTimeOffset now)
     {
@@ -44,7 +99,7 @@ internal sealed partial class MailboxStore
         }
     }
 
-    internal void RecordOverdue(string id, DateTimeOffset now)
+    internal void RecordOverdue(string id, DateTimeOffset now, Func<JsonNode?, string?>? identity = null)
     {
         lock (gate)
         {
@@ -54,8 +109,7 @@ internal sealed partial class MailboxStore
             var sender = (string?)wait["sender"]; var recipient = (string?)wait["recipient"];
             var reciprocal = replyWaits.FirstOrDefault(p => p.Key != id && p.Value is JsonObject other &&
                 (string?)other["state"] == "waiting" && (string?)other["sender"] == recipient && (string?)other["recipient"] == sender &&
-                (string?)other["reminders"]?["projectKey"] == (string?)status["projectKey"] &&
-                (string?)other["reminders"]?["groupId"] == (string?)status["groupId"]).Key;
+                SameReminderGroup(other["reminders"], status, identity)).Key;
             var copy = replyWaits.DeepClone().AsObject();
             copy[id]!["reminders"]!["overdueNotice"] = new JsonObject
             { ["messageId"] = id, ["requestDelivery"] = (string?)wait["requestDelivery"],
@@ -78,15 +132,15 @@ internal sealed partial class MailboxStore
 
     // One atomic publication creates both the intent and the durable handoff claim. The
     // same gate linearizes this with reply and cancel; a lost response is never replayed.
-    internal JsonObject? ClaimReminder(string id, bool escalation, DateTimeOffset now, string project, string group, string? stream = null)
+    internal JsonObject? ClaimReminder(string id, bool escalation, DateTimeOffset now, string project, string group, string? stream = null, Func<JsonNode?, string?>? identity = null, string? expectedInstance = null)
     {
         lock (gate)
         {
             if (replyWaits[id] is not JsonObject wait || (string?)wait["state"] != "waiting" ||
-                wait["reminders"] is not JsonObject status || (string?)status["projectKey"] != project || (string?)status["groupId"] != group) return null;
+                wait["reminders"] is not JsonObject status || (identity is null ? (string?)status["projectKey"] != project || (string?)status["groupId"] != group : expectedInstance is null || identity(status) != expectedInstance)) return null;
             var field = escalation ? "escalation" : "reminder";
             var sender = (string)wait["sender"]!; var recipient = (string)wait["recipient"]!;
-            var reciprocal = ReciprocalWait(id, wait);
+            var reciprocal = ReciprocalWait(id, wait, identity);
             var overdue = DateTimeOffset.TryParse((string?)status["overdueAt"], out var overdueAt) && now >= overdueAt;
             var review = DateTimeOffset.TryParse((string?)status["reviewAt"], out var reviewAt) && now >= reviewAt;
             if ((string?)status[field] != "pending" ||

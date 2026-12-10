@@ -2684,18 +2684,49 @@ object, null removes a key, objects merge recursively, and scalars and arrays re
 it is persisted before the answer and is not sent to the adapter. Attributes are service
 metadata, survive archive and restart, and can be edited without loading a native session.
 
-`_gorynych/groups/list {projectKey}` returns `{groups: [{groupId, name, instanceId}]}` for provisioned instances;
-`_gorynych/groups/set {projectKey, groupId, name}` creates or renames and returns
-`{group: {groupId, name}}`; `_gorynych/groups/delete {projectKey, groupId}` returns `{}`.
-IDs are client-chosen, scoped to the opaque project key, and can be reused in other projects.
-The catalog is shared across agent scopes. A change sends `_gorynych/groups_changed
-{projectKey}` to every initialized client. The optional attribute `gorynych/group` contains
-`{projectKey, groupId}` and must refer to an existing group. Removing a group atomically
-clears that matching attribute from all sessions, including drafts and archived sessions,
-without deleting conversations or changing unrelated attributes. Project detection, nesting,
-and ordering are client concerns. The catalog and attributes use one atomic file; write
-failure leaves the prior in-memory state and emits no change notice. Individual attribute
-objects are limited to 64 KiB, fields to 1024 characters, and the document to 4 MiB.
+The service advertises `agentCapabilities._meta["gorynych/serviceGroups"] = true` on ACP v1
+and `capabilities._meta["gorynych/serviceGroups"] = true` on ACP v2. Clients
+opt in with `clientCapabilities._meta["gorynych/serviceGroups"] = true` on ACP v1, or
+`capabilities._meta["gorynych/serviceGroups"] = true` on ACP v2. The opt-in is per connection. The following
+contract applies to opted-in clients; the catalog belongs to the service identity and is
+shared across agent scopes and projects. `_gorynych/groups/list {}` returns
+`{groups: [{groupId, name, instanceId, order}]}` in ascending order. `instanceId` is an
+immutable instance token; `groupId` is client-chosen and unique within this service.
+`_gorynych/groups/set {groupId, name}` creates or renames, and returns `{group: {groupId, name}}`;
+`_gorynych/groups/delete {groupId}` returns `{}`. A supplied `projectKey` is ignored.
+`_gorynych/groups/move {groupId, direction}` moves one position `up` or `down` under the
+service's catalog lock and returns `{}`. Moving at a boundary is a no-op; retries are not
+idempotent and can move a group twice. A change sends `_gorynych/groups_changed {}` to
+opted-in initialized clients. The optional attribute `gorynych/group` is `{groupId}` and
+must reference an existing group.
+
+Clients without the opt-in use the legacy `{projectKey, groupId}` form and a project-keyed
+catalog view. Their list, set, delete and membership writes resolve through instance-bound
+legacy aliases, never by the bare ID. A new legacy set creates an alias and a separate group
+if the ID is already in use. Legacy clients receive `_gorynych/groups_changed {projectKey}`
+for each affected alias project. Attributes are projected back to a deterministic
+legacy alias where one exists; a service group with no legacy alias is omitted from the
+legacy attribute view. A stale alias cannot attach to a deleted and recreated group.
+An alias for a deleted legacy group is retained as a tombstone; a legacy `set` cannot
+reuse that project/ID pair. Choose a new ID, or use the service-wide interface.
+
+Removing a group atomically clears memberships from all sessions, including drafts and
+archived sessions, without changing unrelated attributes. The service migrates the old
+`ui-metadata.json` into `ui-metadata.json.v2` in one atomic replacement, leaving the old
+file untouched. Colliding IDs are remapped to short available IDs, memberships and legacy aliases follow the
+remapping, instance IDs are retained, and initial order is deterministic by name, project,
+and ID. The v2 catalog, aliases and attributes share one document. Rollback to an older
+service reads the untouched legacy file and therefore does not include subsequent v2
+changes. When `.v2` exists it always wins, regardless of timestamps; legacy edits made
+after a downgrade are not merged on upgrade. Stop the service and preserve both files
+before rollback; removing `.v2` permits a fresh migration from the legacy file, discarding
+the v2-only changes. Write failure leaves
+the prior in-memory state and emits no change notice. Individual attribute objects are
+limited to 64 KiB, fields to 1024 characters, and the v2 document to 16 MiB; an oversized
+migration fails without replacing the legacy file. On migration size failure the service
+logs the error and keeps serving sessions; group methods and attribute mutations return
+the error, while reads omit unavailable group memberships. Fix the data or limits and
+restart to retry migration.
 
 
 ### Host report capture (iteration 2, B1)
@@ -2955,6 +2986,21 @@ longer identifies its live native process and never launches a new process for o
 a substitute. Service-generated reminder prompts carry `gorynych/replyReminder` under `_meta`, naming
 the original message and kind. The policy and retention guarantees are described in
 [messaging.md](messaging.md#targeted-reply-reminders).
+Legacy policies resolve their project/group pair through the instance-bound alias. Before
+accepting clients, the service atomically binds each unbound legacy wait to the instance
+recorded for that pair at metadata migration, or records it as unresolved if no such alias
+existed. An unresolved wait never attaches to a subsequently created group. A v2 metadata
+file written by an older build without migration-provenance markers cannot safely establish
+this origin, so its still-unbound waits are recorded unresolved. An atomic
+`mailbox.json.reminder-migration-v1` sidecar records the mailbox sequence cutoff before
+binding; unbound waits admitted after that cutoff, including by a downgraded service, are
+unresolved on re-upgrade. If the boundary is missing when v2 metadata already exists,
+unbound waits fail closed. Keep the sidecar with the mailbox when moving or restoring
+service data. New waits record the instance; for a service-wide group
+without an alias, set `instanceId` in `reply-reminders.json` alongside the existing
+`projectKey` and `groupId`. The instance selects the group and must still exist. Reminder
+claims and reciprocal wait status compare the resolved instance; deletion and recreation cannot
+transfer an old wait to the new group.
 
 
 ### Assignment outcomes (managed sessions)
@@ -3038,6 +3084,11 @@ and copy it into the launch options. The ID is not a credential. Omitted, incomp
 invalid, deleted or stale scope leaves reminder dispatch disabled. Deleting and recreating
 a group changes the instance and does not transfer consent. The service persists the
 explicit launch arguments for the existing restart/start mechanism.
+The project and group options remain required for compatibility, but the current group
+is resolved by immutable `instanceId`, including when migration remapped its old group ID.
+Existing durable claims retain their original serialized binding for host status, abort,
+ACK and reconciliation. Membership and delete fences compare the current instance,
+not the old project/ID pair.
 
 For a hosted service on the same machine, first obtain the exact `instanceId` using the
 existing groups list, then request a graceful `Gorynych.Service.exe restart --pipe <pipe>`.
@@ -3093,8 +3144,9 @@ This does not alter the public process-start timestamp or authorize a retry.
 A separate, default-off observation scope may be selected at service launch with
 `--completion-observe-project <key> --completion-observe-group <id>
 --completion-observe-instance <uuid>`. Obtain the existing immutable `instanceId`
-from `_gorynych/groups/list`. All three options must identify the current group
-instance. They do not enable the manual reminder or any scheduler. A deleted and
+from `_gorynych/groups/list`. All three options are required; the instance selects the
+current service-wide group, even after its old group ID was remapped. They do not enable
+the manual reminder or any scheduler. A deleted and
 recreated group has a different instance and requires an explicit new launch scope.
 
 The managed observation tool was removed; the legacy ACP endpoint remains pending separate review.

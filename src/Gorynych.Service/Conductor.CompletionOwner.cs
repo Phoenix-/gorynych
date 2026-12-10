@@ -39,18 +39,18 @@ public sealed partial class Conductor
             if (method == GorynychProtocol.MethodAttributesPatch &&
                 (parameters?["patch"] is not JsonObject patch || !patch.ContainsKey(GorynychProtocol.MetaGroup))) return null;
             try { RefreshCompletionIntent(); } catch (InvalidOperationException e) { CompletionPolicyDiagnosticForTests?.Invoke($"refresh failed: {e.Message}"); throw CompletionPilotBusy(); }
-            string? project = null, group = null, participant = null;
+            string? group = null, participant = null, instance = null;
             if (method == GorynychProtocol.MethodGroupsDelete)
             {
-                project = (string?)parameters?["projectKey"]; group = (string?)parameters?["groupId"];
-                if (project is null || group is null) return null;
+                group = (string?)parameters?["groupId"];
+                if (group is null || (instance = uiMetadata.InstanceForGroup(group)) is null) return null;
             }
             else if (method != "internal/service-policy")
             {
                 participant = (string?)parameters?["sessionId"];
                 if (participant is null) return null;
             }
-            var pending = mailbox.CompletionReminderPending(project, group, participant);
+            var pending = mailbox.CompletionReminderPending(null, null, participant, instance);
             if (pending.Unknown || pending.Items.Count > 1)
             { CompletionPolicyDiagnosticForTests?.Invoke($"pending: unknown={pending.Unknown}, count={pending.Items.Count}"); throw CompletionPilotBusy(); }
             var selected = pending.Items.SingleOrDefault();
@@ -58,11 +58,11 @@ public sealed partial class Conductor
             var inScope = false;
             if (completionScope is { } scope)
             {
-                if (method == GorynychProtocol.MethodGroupsDelete) inScope = project == scope.Project && group == scope.Group;
+                if (method == GorynychProtocol.MethodGroupsDelete) inScope = instance == scope.Instance;
                 else if (method == "internal/service-policy") inScope = true;
                 else
                 {
-                    bool Matches(JsonNode? node) => (string?)node?["projectKey"] == scope.Project && (string?)node?["groupId"] == scope.Group;
+                    bool Matches(JsonNode? node) => (string?)node?["groupId"] == uiMetadata.GroupForInstance(scope.Instance) && uiMetadata.GroupForInstance(scope.Instance) is not null;
                     inScope = Matches(uiMetadata.Get(participant!)[GorynychProtocol.MetaGroup]) ||
                         (method == GorynychProtocol.MethodAttributesPatch && Matches(parameters?["patch"]?[GorynychProtocol.MetaGroup]));
                 }
@@ -462,7 +462,7 @@ public sealed partial class Conductor
             metadata = await uiMetadataGate.WaitAsync(0, ct); if (!metadata) return Defer("metadata_busy");
             forward = await feed.ForwardGate.WaitAsync(0, ct); if (!forward) return Defer("forward_busy");
             if (store.Get(child)?.Hold is not null) return Defer("held");
-            bool Member(string sid) { var g = uiMetadata.Get(sid)[GorynychProtocol.MetaGroup]; return (string?)g?["projectKey"] == scope.Project && (string?)g?["groupId"] == scope.Group; }
+            bool Member(string sid) => uiMetadata.MemberOfInstance(sid, scope.Instance);
             var latest = AssignmentFor("delegation", id, owner);
             var activity = feed.Activity.Snapshot();
             if (!CompletionScopeIsCurrent || !Member(owner) || !Member(child) ||

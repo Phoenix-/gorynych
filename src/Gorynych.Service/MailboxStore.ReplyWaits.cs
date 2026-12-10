@@ -49,7 +49,7 @@ internal sealed partial class MailboxStore
             if (schedule is not null)
                 copy[id]!["reminders"] = new JsonObject
                 {
-                    ["projectKey"] = schedule.ProjectKey, ["groupId"] = schedule.GroupId,
+                    ["projectKey"] = schedule.ProjectKey, ["groupId"] = schedule.GroupId, ["groupInstance"] = schedule.InstanceId,
                     ["admittedAt"] = schedule.AdmittedAt.ToString("O"),
                     ["overdueAt"] = schedule.OverdueAt.ToString("O"),
                     ["delayTicks"] = schedule.Delay.Ticks,
@@ -143,11 +143,7 @@ internal sealed partial class MailboxStore
         {
             reminder["overdue"] = (string?)wait["state"] == "waiting" && clock.GetUtcNow() >= at;
             if ((string?)wait["state"] == "waiting")
-                reminder["reciprocalMessageId"] = replyWaits.FirstOrDefault(p => p.Key != id && p.Value is JsonObject other &&
-                    (string?)other["state"] == "waiting" && (string?)other["sender"] == (string?)wait["recipient"] &&
-                    (string?)other["recipient"] == (string?)wait["sender"] &&
-                    (string?)other["reminders"]?["projectKey"] == (string?)reminder["projectKey"] &&
-                    (string?)other["reminders"]?["groupId"] == (string?)reminder["groupId"]).Key;
+                reminder["reciprocalMessageId"] = ReciprocalWait(id, wait, ReminderIdentity);
         }
         return result;
     }

@@ -19,7 +19,7 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var data = TestDirs.New();
         File.WriteAllText(Path.Combine(dir, "background-supported"), "");
         var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json"));
-        metadata.Set("project", "group", "Group"); var instance = metadata.EnsureGroupInstance("project", "group")!;
+        metadata.LegacySet("project", "group", "Group"); var instance = metadata.EnsureGroupInstance("project", "group")!;
         var ledger = Path.Combine(dir, "ledger.json"); var clock = new ManualTime();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -97,7 +97,7 @@ public sealed partial class ClaudeHeadlessTests
         File.WriteAllText(Path.Combine(dir, "background-supported"), "");
         if (scenario == "background") File.WriteAllText(Path.Combine(dir, "observation-background-probe"), "");
         var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json"));
-        metadata.Set("project", "group", "Group"); metadata.Set("project", "other", "Other");
+        metadata.LegacySet("project", "group", "Group"); metadata.LegacySet("project", "other", "Other");
         var instance = metadata.EnsureGroupInstance("project", "group")!;
         var otherInstance = metadata.EnsureGroupInstance("project", "other")!;
         var ledger = Path.Combine(dir, "auto-ledger.json"); var clock = new ManualTime();

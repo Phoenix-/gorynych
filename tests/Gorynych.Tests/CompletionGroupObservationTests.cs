@@ -18,9 +18,11 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New(); var data = TestDirs.New();
         File.WriteAllText(Path.Combine(dir, "background-supported"), "");
         File.WriteAllText(Path.Combine(dir, "observation-background-probe"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json"));
-        metadata.Set("project", "group", "Group");
+        var metadataPath = Path.Combine(data, "ui-metadata.json");
+        File.WriteAllText(metadataPath, """{"projects":{"other":{"group":"First"},"project":{"group":"Group"}},"sessions":{}}""");
+        var metadata = new UiMetadataStore(metadataPath);
         var instance = metadata.EnsureGroupInstance("project", "group")!;
+        Assert.AreNotEqual("group", metadata.ResolveLegacyGroup("project", "group"));
         var ledgerPath = Path.Combine(dir, "observation-ledger.json"); var clock = new ManualTime();
         var pipe = "group-observation-" + Guid.NewGuid().ToString("N");
         var repository = new DirectoryInfo(AppContext.BaseDirectory);
@@ -189,7 +191,7 @@ public sealed partial class ClaudeHeadlessTests
     {
         var dir = TestDirs.New(); var data = TestDirs.New();
         File.WriteAllText(Path.Combine(dir, "background-supported"), "");
-        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.Set("project", "group", "Group");
+        var metadata = new UiMetadataStore(Path.Combine(data, "ui-metadata.json")); metadata.LegacySet("project", "group", "Group");
         var instance = metadata.EnsureGroupInstance("project", "group")!;
         var ledger = Path.Combine(dir, "restart-ledger.json"); var clock = new ManualTime();
         await using var launcher = new CompletionProcessHost(dir, ledger, FakeClaude());

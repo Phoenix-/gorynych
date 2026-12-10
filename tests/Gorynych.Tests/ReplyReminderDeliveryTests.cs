@@ -70,6 +70,110 @@ public sealed class ReplyReminderDeliveryTests
     }
 
     [TestMethod]
+    public async Task LegacyWaitFiresOnceAfterCollisionMigration()
+    {
+        var dir = TestDirs.New(); var clock = new ManualTime(); var now = clock.GetUtcNow();
+        File.WriteAllText(Path.Combine(dir, "reply-reminders.json"), """{"projectKey":"p","groupId":"g","delaySeconds":2,"overdueSeconds":30,"sweepSeconds":3600}""");
+        File.WriteAllText(Path.Combine(dir, "ui-metadata.json"), """{"projects":{"other":{"g":"A"},"p":{"g":"B"}},"sessions":{}}""");
+        var old = new MailboxStore(Path.Combine(dir, "mailbox.json"), clock: clock);
+        old.Accept("old-q", "a-session", "b-session", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(2)));
+        old.MarkDelivered("old-q", "b-session");
+        var a = new Peer("a"); var b = new Peer("b");
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "upgrade", Time = clock,
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [a.Adapter(), b.Adapter()]);
+        await using var client = await TestClient.ConnectAsync(service);
+        foreach (var peer in new[] { a, b })
+        {
+            await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
+            service.UiMetadata.SetInitial(peer.Id, new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
+            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = peer.Id, Prompt = [new TextContent { Text = "ready" }] });
+        }
+        Assert.AreNotEqual("g", service.UiMetadata.ResolveLegacyGroup("p", "g"));
+        var feed = service.Feed(b.Id);
+        await LinkHarness.Until(() => !feed.TurnRunning && feed.Users == 0, "turn released").WaitAsync(Wait);
+        await ObserveEmptyBackground(b.Live!, b.Id, feed, service);
+        clock.Advance(TimeSpan.FromSeconds(2)); await service.SweepReplyRemindersAsync().WaitAsync(Wait);
+        await LinkHarness.Until(() => b.Prompts.Any(p => p.Text.Contains("original_message_id old-q", StringComparison.Ordinal)), "legacy reminder delivered").WaitAsync(Wait);
+        await service.SweepReplyRemindersAsync().WaitAsync(Wait);
+        Assert.AreEqual(1, b.Prompts.Count(p => p.Text.Contains("original_message_id old-q", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task OrphanedLegacyWaitCannotBindToRecreatedGroup()
+    {
+        var dir = TestDirs.New(); var clock = new ManualTime(); var now = clock.GetUtcNow();
+        File.WriteAllText(Path.Combine(dir, "reply-reminders.json"), """{"projectKey":"p","groupId":"g","delaySeconds":2,"overdueSeconds":30,"sweepSeconds":3600}""");
+        File.WriteAllText(Path.Combine(dir, "ui-metadata.json"), """{"projects":{},"sessions":{}}""");
+        var old = new MailboxStore(Path.Combine(dir, "mailbox.json"), clock: clock);
+        old.Accept("old-q", "a-session", "b-session", "question", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(2)));
+        old.MarkDelivered("old-q", "b-session");
+        var a = new Peer("a"); var b = new Peer("b");
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "upgrade", Time = clock,
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [a.Adapter(), b.Adapter()]);
+        var persisted = new MailboxStore(Path.Combine(dir, "mailbox.json"), clock: clock).ListReplyWaits(a.Id, 0, 10)["items"]![0]!["reminders"]!;
+        Assert.AreEqual("unresolved", (string?)persisted["groupResolution"]); Assert.IsNull(persisted["groupInstance"]);
+        service.UiMetadata.LegacySet("p", "g", "Recreated");
+        await using var client = await TestClient.ConnectAsync(service);
+        foreach (var peer in new[] { a, b })
+        {
+            await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
+            service.UiMetadata.SetInitial(peer.Id, new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
+            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = peer.Id, Prompt = [new TextContent { Text = "ready" }] });
+        }
+        var feed = service.Feed(b.Id);
+        await LinkHarness.Until(() => !feed.TurnRunning && feed.Users == 0, "turn released").WaitAsync(Wait);
+        await ObserveEmptyBackground(b.Live!, b.Id, feed, service);
+        clock.Advance(TimeSpan.FromSeconds(2)); await service.SweepReplyRemindersAsync().WaitAsync(Wait);
+        Assert.AreEqual(0, b.Prompts.Count(p => p.Text.Contains("original_message_id old-q", StringComparison.Ordinal)));
+        Assert.AreEqual("unresolved", (string?)new MailboxStore(Path.Combine(dir, "mailbox.json"), clock: clock).ListReplyWaits(a.Id, 0, 10)["items"]![0]!["reminders"]!["groupResolution"]);
+    }
+
+    [TestMethod]
+    public async Task DowngradeWaitCannotBindToOriginalMigrationInstance()
+    {
+        var dir = TestDirs.New(); var clock = new ManualTime(); var now = clock.GetUtcNow();
+        var uiPath = Path.Combine(dir, "ui-metadata.json"); var mailboxPath = Path.Combine(dir, "mailbox.json");
+        File.WriteAllText(Path.Combine(dir, "reply-reminders.json"), """{"projectKey":"p","groupId":"g","delaySeconds":2,"overdueSeconds":30,"sweepSeconds":3600}""");
+        File.WriteAllText(uiPath, """{"projects":{"p":{"g":"Original"}},"sessions":{}}""");
+        var old = new MailboxStore(mailboxPath, clock: clock);
+        old.Accept("original", "a-session", "b-session", "first", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(2)));
+        var fixture = new LifecycleAgent("kimi", canDelete: true);
+        await using (var first = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "upgrade", Time = clock }, [fixture.Adapter]))
+        {
+            var bound = first.ReplyMailbox.ListReplyWaits("a-session", 0, 10)["items"]![0]!["reminders"]!;
+            Assert.AreEqual("bound", (string?)bound["groupResolution"]);
+        }
+        // The old service sees the legacy file, deletes/recreates the pair and saves a
+        // new unbound wait in the shared mailbox, without knowing the sidecar boundary.
+        File.WriteAllText(uiPath, """{"projects":{"p":{"g":"Recreated"}},"sessions":{}}""");
+        old = new MailboxStore(mailboxPath, clock: clock);
+        old.CancelReplyWait("original", "a-session");
+        old.Accept("later", "a-session", "b-session", "later", expectReply: true, schedule: new("p", "g", now, now.AddMinutes(1), TimeSpan.FromSeconds(2)));
+        old.MarkDelivered("later", "b-session");
+        var a = new Peer("a"); var b = new Peer("b");
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "upgrade", Time = clock,
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [a.Adapter(), b.Adapter()]);
+        var wait = service.ReplyMailbox.ListReplyWaits(a.Id, 0, 10)["items"]!.AsArray().Single(x => (string?)x!["messageId"] == "later")!;
+        Assert.AreEqual("unresolved", (string?)wait["reminders"]!["groupResolution"]);
+        Assert.IsNull(wait["reminders"]!["groupInstance"]);
+        await using var client = await TestClient.ConnectAsync(service);
+        foreach (var peer in new[] { a, b })
+        {
+            await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
+            service.UiMetadata.SetInitial(peer.Id, new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
+            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = peer.Id, Prompt = [new TextContent { Text = "ready" }] });
+        }
+        var feed = service.Feed(b.Id);
+        await LinkHarness.Until(() => !feed.TurnRunning && feed.Users == 0, "turn released").WaitAsync(Wait);
+        await ObserveEmptyBackground(b.Live!, b.Id, feed, service);
+        clock.Advance(TimeSpan.FromSeconds(2)); await service.SweepReplyRemindersAsync().WaitAsync(Wait);
+        Assert.AreEqual(0, b.Prompts.Count(p => p.Text.Contains("original_message_id later", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task MissingConfigLeavesNewWaitPassive()
     {
         var dir = TestDirs.New(); var clock = new ManualTime(); var a = new Peer("a"); var b = new Peer("b");
@@ -79,7 +183,7 @@ public sealed class ReplyReminderDeliveryTests
         foreach (var peer in new[] { a, b })
             await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
-        service.UiMetadata.Set("p", "g", "Group");
+        service.UiMetadata.LegacySet("p", "g", "Group");
         foreach (var peer in new[] { a, b }) service.UiMetadata.SetInitial(peer.Id,
             new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
         await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRequestReply, new JsonObject
@@ -105,10 +209,10 @@ public sealed class ReplyReminderDeliveryTests
         foreach (var peer in new[] { a, b, c })
             await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
-        service.UiMetadata.Set("p", "g", "Group");
+        service.UiMetadata.LegacySet("p", "g", "Group");
         foreach (var peer in new[] { a, b }) service.UiMetadata.SetInitial(peer.Id,
             new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
-        service.UiMetadata.Set("other-project", "g", "Same group ID");
+        service.UiMetadata.LegacySet("other-project", "g", "Same group ID");
         service.UiMetadata.SetInitial(c.Id, new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject
             { ["projectKey"] = "other-project", ["groupId"] = "g" } });
         async Task Send(Peer target, string id) => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRequestReply, new JsonObject
@@ -270,7 +374,7 @@ public sealed class ReplyReminderDeliveryTests
         foreach (var peer in new[] { a, b })
             await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
-        service.UiMetadata.Set("p", "g", "Group");
+        service.UiMetadata.LegacySet("p", "g", "Group");
         foreach (var peer in new[] { a, b }) service.UiMetadata.SetInitial(peer.Id,
             new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
         async Task Send(string id) => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRequestReply, new JsonObject
@@ -407,7 +511,7 @@ public sealed class ReplyReminderDeliveryTests
         foreach (var peer in new[] { a, b })
             await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
-        service.UiMetadata.Set("p", "g", "Group");
+        service.UiMetadata.LegacySet("p", "g", "Group");
         foreach (var peer in new[] { a, b }) service.UiMetadata.SetInitial(peer.Id,
             new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
         JsonObject Modes() => new() { ["modes"] = new JsonObject { ["currentModeId"] = "full", ["availableModes"] = new JsonArray(
@@ -462,7 +566,7 @@ public sealed class ReplyReminderDeliveryTests
         foreach (var peer in new[] { a, b })
             await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = peer.Id.Replace("-session", "") } });
-        service.UiMetadata.Set("p", "g", "Group");
+        service.UiMetadata.LegacySet("p", "g", "Group");
         foreach (var peer in new[] { a, b }) service.UiMetadata.SetInitial(peer.Id,
             new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
         await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
@@ -502,7 +606,7 @@ public sealed class ReplyReminderDeliveryTests
         try
         {
             var a = await HostTests.NewSession(client); var b = await HostTests.NewSession(client);
-            service.UiMetadata.Set("p", "g", "Group");
+            service.UiMetadata.LegacySet("p", "g", "Group");
             foreach (var id in new[] { a, b }) service.UiMetadata.SetInitial(id,
                 new JsonObject { [GorynychProtocol.MetaGroup] = new JsonObject { ["projectKey"] = "p", ["groupId"] = "g" } });
             var feed = service.Feed(b); feed.CaptureState(new JsonObject { ["modes"] = SafeMode() });

@@ -301,10 +301,8 @@ public sealed partial class Conductor
     bool CanAutoSuperviseCoordinator(string parent, string child, string? originalHost = null, string? originalGeneration = null)
     {
         return options.CompletionAuto && CompletionScopeIsCurrent && completionScope is { } scope &&
-            (string?)uiMetadata.Get(parent)[GorynychProtocol.MetaGroup]?["projectKey"] == scope.Project &&
-            (string?)uiMetadata.Get(parent)[GorynychProtocol.MetaGroup]?["groupId"] == scope.Group &&
-            (string?)uiMetadata.Get(child)[GorynychProtocol.MetaGroup]?["projectKey"] == scope.Project &&
-            (string?)uiMetadata.Get(child)[GorynychProtocol.MetaGroup]?["groupId"] == scope.Group &&
+            uiMetadata.MemberOfInstance(parent, scope.Instance) &&
+            uiMetadata.MemberOfInstance(child, scope.Instance) &&
             store.Get(child) is { Deleted: false, Archived: false, Agent: "claude" } &&
             agents.TryGetValue("claude", out var host) && host.RouteOf(child) is { Current: true, HostId: not null, Generation.Key: not null } route && !route.Rpc.IsClosed &&
             (originalHost is null || route.HostId == originalHost && route.Generation.Key == originalGeneration) &&
