@@ -32,6 +32,27 @@ public sealed class InstanceLockTests
     }
 
     [TestMethod]
+    public async Task DisabledFileLockingStopsThePeerCommand()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var runtime = TestDirs.New(); var data = TestDirs.New();
+        File.SetUnixFileMode(runtime, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var info = new ProcessStartInfo(BridgeTests.ServiceExe(), ["peer", "list", "--data", data])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        info.Environment["XDG_RUNTIME_DIR"] = runtime;
+        info.Environment["DOTNET_SYSTEM_IO_DISABLEFILELOCKING"] = "1";
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var process = Process.Start(info)!; var error = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreNotEqual(0, process.ExitCode);
+            StringAssert.Contains(await error, "DOTNET_SYSTEM_IO_DISABLEFILELOCKING");
+        }
+        finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+    }
+
+    [TestMethod]
     public void UnixLockDirectoryUsesOnlyValidRuntimeDirectory()
     {
         if (OperatingSystem.IsWindows()) return;
