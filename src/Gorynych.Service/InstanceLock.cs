@@ -76,7 +76,7 @@ internal sealed partial class InstanceLock : IDisposable
         return path;
     }
 
-    internal static bool FileLockingDisabled(string? value) => value is not null && value != "0" && !value.Equals("false", StringComparison.OrdinalIgnoreCase);
+    internal static bool FileLockingDisabled(string? value) => value is not null;
 
     [LibraryImport("libc", EntryPoint = "geteuid")]
     private static partial uint GetEuid();

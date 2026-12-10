@@ -28,7 +28,7 @@ public sealed class InstanceLockTests
     {
         Assert.IsTrue(InstanceLock.FileLockingDisabled("1"));
         Assert.IsFalse(InstanceLock.FileLockingDisabled(null));
-        Assert.IsFalse(InstanceLock.FileLockingDisabled("0"));
+        Assert.IsTrue(InstanceLock.FileLockingDisabled("0"));
     }
 
     [TestMethod]
