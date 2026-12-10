@@ -331,7 +331,7 @@ static async Task<int> HostCommand(CommandLine line)
     if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
     var generation = Generation(options, adapterName, build, adapters);
     using var instance = InstanceLock.Host(pipe, adapterName, slot);
-    if (!instance.TryAcquire(TimeSpan.FromSeconds(2)))
+    if (!instance.TryAcquire(OperatingSystem.IsWindows() ? TimeSpan.Zero : TimeSpan.FromSeconds(2)))
     {
         ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
         return 3;

@@ -127,7 +127,7 @@ public static class HostNames
     /// <summary>Whether a host of the adapter holds its mutex: it runs.</summary>
     public static bool IsHeld(string servicePipe, string adapter, string slot = "")
     {
-        return InstanceLock.IsHeld(Mutex(servicePipe, adapter, slot), InstanceLock.HostPath(servicePipe, adapter, slot));
+        return InstanceLock.IsHeld(Mutex(servicePipe, adapter, slot), OperatingSystem.IsWindows() ? "" : InstanceLock.HostPath(servicePipe, adapter, slot));
     }
 
     /// <summary>The token file in the service's data folder, which only the user can read.</summary>

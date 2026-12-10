@@ -25,7 +25,7 @@ internal sealed partial class InstanceLock : IDisposable
     internal static InstanceLock Service(string pipe, Func<Mutex>? legacyFactory = null) =>
         Create("Gorynych.Service." + pipe, SocketPath(pipe) + ".lock", true, legacyFactory);
     internal static InstanceLock Host(string pipe, string adapter, string slot = "", Func<Mutex>? legacyFactory = null) =>
-        Create(Hosts.HostNames.Mutex(pipe, adapter, slot), HostPath(pipe, adapter, slot), true, legacyFactory);
+        Create(Hosts.HostNames.Mutex(pipe, adapter, slot), OperatingSystem.IsWindows() ? "" : HostPath(pipe, adapter, slot), true, legacyFactory);
     internal static InstanceLock Peer(string dataDirectory, string legacyName, Func<Mutex>? legacyFactory = null) =>
         Create(legacyName, Path.Combine(dataDirectory, ".peer-configuration.lock"), false, legacyFactory);
 
