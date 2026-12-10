@@ -142,21 +142,13 @@ if (!options.Console && Gorynych.Outside.DetachedProcess.ReleaseOwnConsole())
     ServiceLog.Info("service: let go of its own console window");
 
 // One service per user and endpoint, across logon sessions (RDP included).
-using var instance = new Mutex(initiallyOwned: false, "Gorynych.Service." + pipeName,
-    new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
-bool owned;
-try
+using var instance = InstanceLock.Create("Gorynych.Service." + pipeName);
+var owned = instance.TryAcquire(TimeSpan.Zero);
+if (!owned)
 {
-    owned = instance.WaitOne(0);
-    if (!owned)
-    {
-        // A bridge starts a service when the pipe is missing: the one that holds the mutex may be
-        // on its way out (a restart), so this one waits a while for it rather than leave nobody.
-        ServiceLog.Info($"another service holds {pipeName}; waiting up to 15 s for it to exit");
-        owned = instance.WaitOne(TimeSpan.FromSeconds(15));
-    }
+    ServiceLog.Info($"another service holds {pipeName}; waiting up to 15 s for it to exit");
+    owned = instance.TryAcquire(TimeSpan.FromSeconds(15));
 }
-catch (AbandonedMutexException) { owned = true; }
 if (!owned)
 {
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
@@ -338,16 +330,12 @@ static async Task<int> HostCommand(CommandLine line)
     var adapter = adapters.Single(a => a.Name == adapterName);
     if (adapter is IGenerationIdentity identity) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
     var generation = Generation(options, adapterName, build, adapters);
-    using var instance = new Mutex(initiallyOwned: false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot), Gorynych.Service.Hosts.HostNames.MutexOptions);
-    try
+    using var instance = InstanceLock.Create(Gorynych.Service.Hosts.HostNames.Mutex(pipe, adapterName, slot));
+    if (!instance.TryAcquire(TimeSpan.Zero))
     {
-        if (!instance.WaitOne(0))
-        {
-            ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
-            return 3;
-        }
+        ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
+        return 3;
     }
-    catch (AbandonedMutexException) { }
     string? token = null;
     for (var i = 0; i < 100 && (token = Gorynych.Service.Hosts.HostNames.ReadToken(data)) is null; i++) await Task.Delay(100);
     if (token is null)

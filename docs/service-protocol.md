@@ -9,7 +9,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 
 ## Endpoint
 
-- One service per user and endpoint, enforced by a named mutex
+- One service per user and endpoint, enforced by a named mutex on Windows and an exclusive file lock on Unix
   (`Gorynych.Service.<pipe>`, current user, all logon sessions). A service started while
   another holds it waits up to 15 seconds for it, then exits (code 3): one that a bridge starts
   while the old one is still on its way out of a restart takes over once that one is gone.
@@ -3150,3 +3150,5 @@ attempts are considered on later ticks. A missing route, a different producer, a
 unconfirmed receipt or a pending handoff from a different group keeps dispatch
 deferred. The owner-only `recover_completion_reminder` operation remains
 available when automatic mode is disabled and for confirmed producer loss.
+
+On Unix, instance locks use `$XDG_RUNTIME_DIR/gorynych` when the runtime directory belongs to the user and has mode 0700; otherwise they use `~/.cache/gorynych/locks` (0700). Do not set `DOTNET_SYSTEM_IO_DISABLEFILELOCKING`: the service refuses to run instance locks when file locking is disabled.

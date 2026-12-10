@@ -14,11 +14,11 @@ internal static class PeerCommand
         if (DataFolder.Refusal(directory) is { } refusal) { Console.Error.WriteLine(refusal); return 2; }
         var path = PeerConfiguration.PathIn(directory);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
-        using var gate = new Mutex(false, "Gorynych.PeerConfiguration." + hash);
+        using var gate = InstanceLock.Create("Gorynych.PeerConfiguration." + hash, scoped: false);
         var held = false;
         try
         {
-            try { held = gate.WaitOne(TimeSpan.FromSeconds(10)); } catch (AbandonedMutexException) { held = true; }
+            held = gate.TryAcquire(TimeSpan.FromSeconds(10));
             if (!held) throw new IOException("Timed out waiting for another peer configuration command");
             var entries = PeerConfiguration.Read(path);
             if (line.Action == "list")
@@ -63,7 +63,7 @@ internal static class PeerCommand
             Console.Error.WriteLine($"gorynych peer: {e.Message}");
             return 1;
         }
-        finally { if (held) gate.ReleaseMutex(); }
+        finally { if (held) gate.Release(); }
     }
 
     internal static async Task<int> BridgeAsync(CommandLine line)

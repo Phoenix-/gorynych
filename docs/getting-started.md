@@ -621,3 +621,5 @@ writes `%LOCALAPPDATA%\Gorynych\logs\service-<date>.log`.
   holds that session. Close it there, then open it again in Gorynych.
 - **The update cannot overwrite a file.** A client or an agent outside Gorynych still runs it.
   See [Update](#update).
+
+On Unix, service and host instance locks use a private runtime or `~/.cache/gorynych/locks` directory; leave `DOTNET_SYSTEM_IO_DISABLEFILELOCKING` unset.

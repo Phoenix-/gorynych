@@ -19,6 +19,12 @@ internal static partial class DirectoryIdentity
         throw new IOException($"Cannot identify directory '{path}' (errno {error})");
     }
 
+    internal static uint Owner(string path)
+    {
+        if (Stat(path, out var status) != 0) throw new IOException($"Cannot inspect '{path}' (errno {Marshal.GetLastPInvokeError()})");
+        return status.Uid;
+    }
+
     [SupportedOSPlatform("windows")]
     static Id? Windows(string path)
     {
