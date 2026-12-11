@@ -13,6 +13,50 @@ public sealed class UpstreamPromptConfigTests
     static JsonObject Parse(string text) => JsonNode.Parse(text)!.AsObject();
 
     [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task NewerNotificationWinsOverSettingAnswerOnDisk()
+    {
+        var data = TestDirs.New();
+        JsonObject State(string model) => Parse("""{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"VALUE","options":[{"value":"initial","name":"Initial"},{"value":"first","name":"First"},{"value":"second","name":"Second"}]}]}""".Replace("VALUE", model));
+        var adapter = new ScriptedAdapter("codex-acp", (_, request, _) => Task.FromResult<JsonNode?>(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "fake", ["configOptions"] = State("initial")["configOptions"]!.DeepClone() },
+            AcpMethods.Agent.SessionSetConfigOption => State("first"),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method)
+        }));
+        await using var conductor = TestDirs.Conductor(data, adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "codex-acp");
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }).WaitAsync(Wait);
+        var applied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        conductor.AfterUpstreamSettingAppliedForTests = async () => { applied.TrySetResult(); await release.Task; };
+        try
+        {
+            var setting = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+                new JsonObject { ["sessionId"] = "fake", ["configId"] = "model", ["value"] = "first" });
+            await applied.Task.WaitAsync(Wait);
+            await adapter.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+            {
+                ["sessionId"] = "fake",
+                ["update"] = new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = State("second")["configOptions"]!.DeepClone() }
+            });
+            bool Persisted()
+            {
+                try { return new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")?.UpstreamConfigChoices?.GetValueOrDefault("model") == "second"; }
+                catch (IOException) { return false; }
+            }
+            await LinkHarness.Until(Persisted, "newer notification persisted");
+            release.TrySetResult();
+            await setting.WaitAsync(Wait);
+            Assert.AreEqual("second", (string?)conductor.Feed("fake").State()["configOptions"]![0]!["currentValue"]);
+            Assert.AreEqual("second", new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")!.UpstreamConfigChoices!["model"]);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task FailedOpenDoesNotPromoteResetNotification(bool cancelled)
