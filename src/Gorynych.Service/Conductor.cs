@@ -514,6 +514,12 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal void HostTaken(AgentHost host, HostLink link)
     {
+        // The host's final snapshot follows replay but precedes route publication. Only
+        // now can its state be persisted, and only for routes this host actually acquired.
+        if (hostConfigSnapshots.TryGetValue(link.Rpc, out var snapshots))
+            foreach (var id in snapshots.Keys)
+                if (host.RouteOf(id)?.Rpc == link.Rpc)
+                    SaveCurrentUpstreamConfig(host.Name, id, Feed(id), source: link.Rpc);
         if (link.HostId is not { } hostId) return;
         foreach (var record in store.All())
             if (record.Agent == host.Name && record.HostOf == hostId && record.HostPrompts is null && !removed.ContainsKey(record.SessionId))
@@ -1774,7 +1780,14 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (!removed.ContainsKey(id) && store.Get(id) is { } record && record.Agent == host.Name)
                     {
                         UpstreamAcp.MarkFullAccess(host.Name, configuration);
-                        Feed(id).CaptureState(configuration);
+                        var snapshotFeed = Feed(id);
+                        var persist = source is not null && configuration?["configOptions"] is JsonArray && host.RouteOf(id)?.Rpc == source;
+                        ObserveUpstreamConfiguration(host.Name, id, source, () => snapshotFeed.CaptureState(configuration),
+                            persistFeed: persist ? snapshotFeed : null);
+                        if (source is not null && configuration?["configOptions"] is JsonArray)
+                        {
+                            hostConfigSnapshots.GetOrCreateValue(source).TryAdd(id, 0);
+                        }
                     }
             if (@params?["sessionActivities"] is JsonObject activities)
                 foreach (var (id, activity) in activities)
@@ -1952,7 +1965,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 else await SetInteractivityAsync(feed, state);
                 return;
             }
-            feed.ApplyStateUpdate(update);
+            if (TextOf(update["sessionUpdate"]) is "config_option_update" or "current_mode_update")
+                ObserveUpstreamConfiguration(host.Name, sessionId, source, () => feed.ApplyStateUpdate(update),
+                    persistFeed: TextOf(update["sessionUpdate"]) == "config_option_update" && source is not null &&
+                        host.RouteOf(sessionId)?.Rpc == source ? feed : null);
+            else feed.ApplyStateUpdate(update);
             ObserveNativeParentMessage(feed.SessionId, update);
             feed.Active(options.Time.GetUtcNow()); // an agent that sends something is not idle (UnloadIfIdleAsync)
             if (!activityTurnHandled) AgentTurn(feed, update);
@@ -2474,6 +2491,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (managedPeer) managedPeerRoutes[response.SessionId] = rpc;
         var feed = Feed(response.SessionId);
         feed.CaptureState(AcpJson.ToNode(response));
+        SaveCurrentUpstreamConfig(host.Name, response.SessionId, feed);
         // Attached now, for the agent's requests; its list of commands only once it has the answer.
         feed.AttachUnanswered(client);
         afterAnswer(() => feed.AnsweredAsync(client));
@@ -2804,6 +2822,86 @@ public sealed partial class Conductor : IAsyncDisposable
             ? AcpJson.FromNode<SetSessionConfigOptionResponse>(new JsonObject { ["configOptions"] = options.DeepClone() })?.ConfigOptions
             : null;
 
+    readonly Lock upstreamConfigGate = new();
+    sealed class UpstreamConfigOpen(JsonRpcConnection rpc)
+    {
+        public JsonRpcConnection Rpc { get; } = rpc;
+        public long OtherWrites;
+    }
+    readonly Dictionary<string, UpstreamConfigOpen> upstreamConfigOpening = new(StringComparer.Ordinal);
+    readonly ConditionalWeakTable<JsonRpcConnection, ConcurrentDictionary<string, byte>> hostConfigSnapshots = new();
+
+    void ObserveUpstreamConfiguration(string agent, string sessionId, JsonRpcConnection? source, Action apply,
+        bool explicitChange = false, SessionFeed? persistFeed = null)
+    {
+        if (agent is not ("claude-acp" or "codex-acp")) { apply(); return; }
+        lock (upstreamConfigGate)
+        {
+            // Once another writer has supplied state, a late update from the
+            // opening route must not replace it before that old open settles.
+            if (!explicitChange && upstreamConfigOpening.TryGetValue(sessionId, out var current) &&
+                source == current.Rpc && current.OtherWrites != 0) return;
+            apply();
+            if (upstreamConfigOpening.TryGetValue(sessionId, out var opening) &&
+                (explicitChange || source != opening.Rpc))
+                opening.OtherWrites++;
+            if (persistFeed is not null) SaveUpstreamConfig(agent, sessionId, persistFeed.State(), source: source);
+        }
+    }
+
+    void SaveCurrentUpstreamConfig(string agent, string sessionId, SessionFeed feed, JsonRpcConnection? source = null)
+    {
+        lock (upstreamConfigGate)
+            SaveUpstreamConfig(agent, sessionId, feed.State(), source: source);
+    }
+
+    void SaveUpstreamConfig(string agent, string sessionId, JsonNode? state, bool duringOpen = false, JsonRpcConnection? source = null)
+    {
+        if (agent is not ("claude-acp" or "codex-acp") || state is not JsonObject obj || obj["configOptions"] is not JsonArray) return;
+        var choices = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var option in ConfigOptions(obj))
+            if (TextOf(option["type"]) == "select" && SessionConfigOptions.AllowedCategories.Contains(TextOf(option["category"]) ?? "") &&
+                TextOf(option["id"]) is { Length: > 0 } id && TextOf(option["currentValue"]) is { } value)
+                choices[id] = value;
+        lock (upstreamConfigGate)
+        {
+            if (!duringOpen && upstreamConfigOpening.TryGetValue(sessionId, out var opening) &&
+                (source is null || source == opening.Rpc)) return;
+            store.SaveUpstreamConfig(sessionId, agent, choices);
+        }
+    }
+
+    async Task<JsonObject?> RestorePersistedUpstreamConfigAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
+        Dictionary<string, string> choices, JsonObject? opened, CancellationToken ct)
+    {
+        var state = opened?.DeepClone().AsObject() ?? new JsonObject();
+        foreach (var (id, value) in choices.OrderBy(pair => TextOf(ConfigOption(state, pair.Key)?["category"]) == "model" ? 0 : 1))
+        {
+            void Skip(string reason) => ServiceLog.Warn($"{host.Name} {sessionId}: could not restore {id} = {value}: {reason}");
+            var option = ConfigOption(state, id);
+            if (ReadOnlyOf(state["_meta"]) is not null) { Skip("the session opened read-only"); continue; }
+            if (option is null || TextOf(option["type"]) != "select" ||
+                !SessionConfigOptions.AllowedCategories.Contains(TextOf(option["category"]) ?? "") ||
+                !ConfigValues(option).Contains(value, StringComparer.Ordinal)) { Skip("the option or value is no longer offered"); continue; }
+            if (TextOf(option["currentValue"]) == value) continue;
+            if (!host.ApplyOpenState(sessionId, rpc, () => true)) { Skip("the host route changed"); return state; }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                var pending = await rpc.StartRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+                    new JsonObject { ["sessionId"] = sessionId, ["configId"] = id, ["value"] = value }, CancellationToken.None);
+                var answer = await pending;
+                if (answer is not JsonObject change || change["configOptions"] is not JsonArray next) { Skip("the adapter did not return configOptions"); continue; }
+                UpstreamAcp.MarkFullAccess(host.Name, change);
+                state["configOptions"] = next.DeepClone();
+                if (TextOf(ConfigOption(state, id)?["currentValue"]) != value) Skip("the adapter did not confirm the value");
+            }
+            catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException or InvalidOperationException ||
+                e is OperationCanceledException && !ct.IsCancellationRequested) { Skip(e.Message); }
+        }
+        return state;
+    }
+
     static Dictionary<string, string[]> CaptureSwitchedModelChoices(JsonObject state) =>
         ConfigOptions(state)
             .Where(o => TextOf(o["type"]) == "select" && SessionConfigOptions.AllowedCategories.Contains(TextOf(o["category"]) ?? ""))
@@ -2912,12 +3010,11 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonObject?> RestoreUpstreamConfigOrCloseAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
-        SessionFeed feed, JsonObject saved, JsonObject? opened, CancellationToken ct)
+        JsonObject saved, JsonObject? opened, CancellationToken ct)
     {
         try { return await RestoreUpstreamConfigAsync(host, rpc, sessionId, saved, opened, ct); }
         catch
         {
-            feed.CaptureState(saved);
             if (host.CanClose)
                 try { using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10)); await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = sessionId }, stop.Token); }
                 catch (Exception e) when (e is IOException or OperationCanceledException or JsonRpcException) { ServiceLog.Warn($"{host.Name} {sessionId}: close after config restore failed: {e.Message}"); }
@@ -3019,6 +3116,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal Func<Task>? BeforeUpstreamConfigRestoreForTests { get; set; }
     internal Func<Task>? BeforeUpstreamSettingForTests { get; set; }
+    internal Func<Task>? AfterUpstreamSettingAppliedForTests { get; set; }
     internal Action<bool>? UpstreamSettingGateWaitForTests { get; set; }
 
     async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct, List<McpServer>? resumeServers = null)
@@ -3037,6 +3135,45 @@ public sealed partial class Conductor : IAsyncDisposable
 
     async Task<JsonObject?> OpenCoreAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig, CancellationToken ct,
         List<McpServer>? resumeServers = null)
+    {
+        Dictionary<string, string>? persisted;
+        var feed = Feed(record.SessionId);
+        var upstream = host.Name is "claude-acp" or "codex-acp";
+        JsonObject? previousState;
+        bool previousModeUncertain;
+        var opening = new UpstreamConfigOpen(rpc);
+        lock (upstreamConfigGate)
+        {
+            previousState = upstream ? feed.State() : null;
+            previousModeUncertain = feed.ReminderModeUncertain;
+            upstreamConfigOpening.Add(record.SessionId, opening);
+            persisted = store.Get(record.SessionId)?.UpstreamConfigChoices;
+        }
+        try
+        {
+            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers);
+            lock (upstreamConfigGate)
+            {
+                if (host.RouteOf(record.SessionId)?.Rpc == rpc)
+                    SaveUpstreamConfig(host.Name, record.SessionId, Feed(record.SessionId).State(), duringOpen: true);
+                upstreamConfigOpening.Remove(record.SessionId);
+            }
+            return result;
+        }
+        catch
+        {
+            // A reset notification during an unsuccessful load is not confirmed state.
+            // Replace, rather than merge: the original snapshot may have had no options.
+            lock (upstreamConfigGate)
+                if (previousState is not null && opening.OtherWrites == 0)
+                    feed.RestoreConfiguration(previousState, previousModeUncertain);
+            throw;
+        }
+        finally { lock (upstreamConfigGate) upstreamConfigOpening.Remove(record.SessionId); }
+    }
+
+    async Task<JsonObject?> OpenCoreGuardedAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig,
+        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers)
     {
         var feed = Feed(record.SessionId);
         JsonNode? opened;
@@ -3126,8 +3263,10 @@ public sealed partial class Conductor : IAsyncDisposable
             await beforeRestore();
         if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
             opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened as JsonObject, ct);
-        else if (savedConfig is not null && host.RouteOf(record.SessionId) is null)
-            opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, feed, savedConfig, opened as JsonObject, ct);
+        else if (savedConfig?["configOptions"] is JsonArray { Count: > 0 } && host.RouteOf(record.SessionId) is null)
+            opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, savedConfig, opened as JsonObject, ct);
+        else if (upstream && persisted is { Count: > 0 } && host.RouteOf(record.SessionId) is null)
+            opened = await RestorePersistedUpstreamConfigAsync(host, rpc, record.SessionId, persisted, opened as JsonObject, ct);
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
         var taken = false;
         if (!host.ApplyOpenState(record.SessionId, rpc, () => feed.ApplyNativeOpen(rpc, readOnly is not null, () =>
@@ -4407,7 +4546,11 @@ public sealed partial class Conductor : IAsyncDisposable
             switch (request.Method)
             {
                 case AcpMethods.Agent.SessionSetConfigOption:
-                    use.Feed.CaptureState(response); // the full list with the new values
+                    ObserveUpstreamConfiguration(use.Record.Agent, use.Record.SessionId, rpc,
+                        () => use.Feed.CaptureState(response), explicitChange: true,
+                        persistFeed: HostOf(use.Record).RouteOf(use.Record.SessionId)?.Rpc == rpc ? use.Feed : null);
+                    if (use.Record.Agent is ("claude-acp" or "codex-acp") && AfterUpstreamSettingAppliedForTests is { } afterSetting)
+                        await afterSetting();
                     if (response?["configOptions"] is JsonArray configOptions)
                         await use.Feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = configOptions.DeepClone() },
                             except: null, () => { }, journal: false);
@@ -4709,6 +4852,7 @@ public sealed partial class Conductor : IAsyncDisposable
             var switched = store.Update(record.SessionId, record.Agent, r =>
             {
                 r.Agent = requested;
+                r.UpstreamConfigChoices = null;
                 r.SwitchedOpenPending = true;
                 r.SwitchedModelChoices = modelChoices.Count > 0 ? modelChoices : null;
                 r.HostOf = null;
@@ -4725,6 +4869,7 @@ public sealed partial class Conductor : IAsyncDisposable
             store.Update(record.SessionId, record.Agent, r =>
             {
                 r.Agent = record.Agent;
+                r.UpstreamConfigChoices = record.UpstreamConfigChoices;
                 r.SwitchedOpenPending = record.SwitchedOpenPending;
                 r.SwitchedModelChoices = record.SwitchedModelChoices;
                 r.HostOf = record.HostOf;
@@ -5542,6 +5687,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 rec.Title = title;
                 rec.TitleSource = SpawnTitle;
             });
+            SaveCurrentUpstreamConfig(host.Name, id, feed);
             if (mode is not null)
             {
                 await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);

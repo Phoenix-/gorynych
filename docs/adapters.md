@@ -1510,9 +1510,11 @@ one-time reject is cancelled rather than shown or pre-approved.
 When either preview reopens a session, the service compares the last config options it has in
 memory with the agent's answer, reapplies differences model first, and checks each answer before
 the session takes work. If restoration fails it closes the reopened session and reports the error.
-The configuration is not persisted by the service across a complete stop with no surviving host;
-when no previous state is available, the native values are used. Those lose the Claude effort and
-the Codex model and effort, upstream bugs listed in
+The service also persists confirmed model, model configuration and thought level selections for
+these previews. After a complete restart it restores those selections model first, checking each
+against the current advertised options. Unavailable values are skipped with a warning and the
+resulting native values are saved. Permission modes are never restored from disk. A pending
+driver switch takes precedence. This works around upstream bugs listed in
 [harness-support.md](harness-support.md#model-and-effort-across-a-reopen-12-december-2026). `--no-peers` omits the peer
 instructions. Peer-result parsing remains to be built, and neither adapter
 has been run through the live service matrix.

@@ -522,9 +522,10 @@ without flags.
 
 Our `claude` adapter keeps the headless session's model, effort and mode in its own state
 (`ClaudeState`) and passes them on every launch. For `claude-acp` and `codex-acp` the service
-reapplies the last values it observed on a reopen ([adapters.md](adapters.md)), but keeps them
-only in memory, so a complete service restart loses the Claude effort and the Codex model and
-effort. The service's own copy is a workaround for the two upstream bugs above:
+reapplies the last values it observed on a reopen ([adapters.md](adapters.md)). It persists
+confirmed model-related selections across a complete restart, checks them against the current
+options and skips unavailable values; permission modes are not restored from disk. The service's
+own copy is a workaround for the two upstream bugs above:
 **revisit when [anthropics/claude-code#66005](https://github.com/anthropics/claude-code/issues/66005)
 or [codex-acp#343](https://github.com/agentclientprotocol/codex-acp/issues/343) is fixed**, and
 drop it for that adapter once the native value survives a reopen.
