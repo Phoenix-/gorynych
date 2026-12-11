@@ -652,6 +652,84 @@ public sealed class HostTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task ReattachedHostConfigurationSurvivesOlderOpenFailure()
+    {
+        var data = TestDirs.New();
+        var adapter = new TurnAgent("codex-acp");
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(data, adapter);
+        var cwd = Path.GetTempPath();
+        service.Store.Update("s1", "codex-acp", r =>
+        {
+            r.Cwd = cwd;
+            r.UpstreamConfigChoices = new() { ["model"] = "old" };
+        });
+        JsonObject State(string model, string mode) => JsonNode.Parse(
+            """{"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"MODEL","options":[{"value":"old","name":"Old"},{"value":"new","name":"New"}]},{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"MODE","options":[{"value":"manual","name":"Manual"},{"value":"full","name":"Full"}]}]}"""
+            .Replace("MODEL", model).Replace("MODE", mode))!.AsObject();
+        JsonObject Init(bool back)
+        {
+            var init = ScriptedAgent.Init(resume: true, load: true, close: true)!.AsObject();
+            init["_meta"] = new JsonObject { [GorynychProtocol.MetaHost] = new JsonObject { ["reattached"] = back } };
+            return init;
+        }
+        await using var oldHost = new RawHost(service, Hello(adapter: "codex-acp", hostId: "old-host"), req => req.Method switch
+        {
+            AcpMethods.Agent.Initialize => Init(false),
+            AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume => State("old", "manual"),
+            _ => new JsonObject()
+        });
+        await LinkHarness.Until(() => service.Agents["codex-acp"].HostId == "old-host", "old host attached");
+        var feed = service.Feed("s1");
+        feed.CaptureState(State("old", "manual"));
+        feed.InvalidateReminderMode();
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.BeforeUpstreamConfigRestoreForTests = async () => { paused.TrySetResult(); await release.Task; };
+        await using var client = await TestClient.ConnectAsync(service, agent: "codex-acp");
+        var opening = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+            new JsonObject { ["sessionId"] = "s1", ["cwd"] = cwd, ["mcpServers"] = new JsonArray() });
+        await paused.Task.WaitAsync(Wait);
+        RawHost? replacement = null;
+        try
+        {
+            var hello = Hello(adapter: "codex-acp", hostId: "new-host");
+            hello["slot"] = "replacement";
+            replacement = new RawHost(service, hello, req =>
+            {
+                if (req.Method == AcpMethods.Agent.Initialize) return Init(true);
+                if (req.Method == GorynychProtocol.MethodHostState) return new JsonObject { ["sessions"] = new JsonArray("s1") };
+                if (req.Method == GorynychProtocol.MethodHostReplay)
+                {
+                    replacement!.Rpc.SendNotificationAsync(GorynychProtocol.MethodHostState,
+                        new JsonObject { ["sessionStates"] = new JsonObject { ["s1"] = State("new", "full") } }).GetAwaiter().GetResult();
+                    return new JsonObject();
+                }
+                return new JsonObject();
+            });
+            await LinkHarness.Until(() => service.Agents["codex-acp"].RouteOf("s1")?.HostId == "new-host", "replacement route");
+            bool Persisted()
+            {
+                try { return new SessionStore(Path.Combine(data, "sessions.json")).Get("s1")?.UpstreamConfigChoices?.GetValueOrDefault("model") == "new"; }
+                catch (IOException) { return false; }
+            }
+            await LinkHarness.Until(Persisted, "replacement snapshot persisted");
+            release.TrySetResult();
+            await Assert.ThrowsAsync<JsonRpcException>(() => opening.WaitAsync(Wait));
+            Assert.AreEqual("new", (string?)feed.State()["configOptions"]![0]!["currentValue"]);
+            Assert.AreEqual("full", (string?)feed.State()["configOptions"]![1]!["currentValue"]);
+            Assert.IsFalse(feed.ReminderModeUncertain);
+            Assert.AreEqual("new", new SessionStore(Path.Combine(data, "sessions.json")).Get("s1")!.UpstreamConfigChoices!["model"]);
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (replacement is not null) await replacement.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     [DataRow("token", DisplayName = "a token that is not the service's")]
     [DataRow("newer", DisplayName = "a newer host link")]
     [DataRow("older", DisplayName = "a host link older than any it takes")]
