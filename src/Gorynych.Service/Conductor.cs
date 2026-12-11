@@ -514,6 +514,12 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal void HostTaken(AgentHost host, HostLink link)
     {
+        // The host's final snapshot follows replay but precedes route publication. Only
+        // now can its state be persisted, and only for routes this host actually acquired.
+        if (hostConfigSnapshots.TryGetValue(link.Rpc, out var snapshots))
+            foreach (var id in snapshots.Keys)
+                if (host.RouteOf(id)?.Rpc == link.Rpc)
+                    SaveUpstreamConfig(host.Name, id, Feed(id).State());
         if (link.HostId is not { } hostId) return;
         foreach (var record in store.All())
             if (record.Agent == host.Name && record.HostOf == hostId && record.HostPrompts is null && !removed.ContainsKey(record.SessionId))
@@ -1775,6 +1781,12 @@ public sealed partial class Conductor : IAsyncDisposable
                     {
                         UpstreamAcp.MarkFullAccess(host.Name, configuration);
                         Feed(id).CaptureState(configuration);
+                        if (source is not null && configuration?["configOptions"] is JsonArray)
+                        {
+                            hostConfigSnapshots.GetOrCreateValue(source).TryAdd(id, 0);
+                            if (host.RouteOf(id)?.Rpc == source)
+                                SaveUpstreamConfig(host.Name, id, Feed(id).State());
+                        }
                     }
             if (@params?["sessionActivities"] is JsonObject activities)
                 foreach (var (id, activity) in activities)
@@ -2809,6 +2821,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     readonly Lock upstreamConfigGate = new();
     readonly HashSet<string> upstreamConfigOpening = new(StringComparer.Ordinal);
+    readonly ConditionalWeakTable<JsonRpcConnection, ConcurrentDictionary<string, byte>> hostConfigSnapshots = new();
 
     void SaveUpstreamConfig(string agent, string sessionId, JsonNode? state, bool duringOpen = false)
     {
@@ -3091,6 +3104,10 @@ public sealed partial class Conductor : IAsyncDisposable
         List<McpServer>? resumeServers = null)
     {
         Dictionary<string, string>? persisted;
+        var feed = Feed(record.SessionId);
+        var upstream = host.Name is "claude-acp" or "codex-acp";
+        var previousState = upstream ? feed.State() : null;
+        var previousModeUncertain = feed.ReminderModeUncertain;
         lock (upstreamConfigGate)
         {
             upstreamConfigOpening.Add(record.SessionId);
@@ -3106,6 +3123,13 @@ public sealed partial class Conductor : IAsyncDisposable
                 upstreamConfigOpening.Remove(record.SessionId);
             }
             return result;
+        }
+        catch
+        {
+            // A reset notification during an unsuccessful load is not confirmed state.
+            // Replace, rather than merge: the original snapshot may have had no options.
+            if (previousState is not null) feed.RestoreConfiguration(previousState, previousModeUncertain);
+            throw;
         }
         finally { lock (upstreamConfigGate) upstreamConfigOpening.Remove(record.SessionId); }
     }

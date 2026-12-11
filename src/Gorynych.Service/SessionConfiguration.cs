@@ -11,6 +11,16 @@ internal sealed class SessionConfiguration
 
     public void Clear() { lock (gate) state.Clear(); }
 
+    public void Replace(JsonObject snapshot)
+    {
+        lock (gate)
+        {
+            state.Clear();
+            foreach (var key in Keys)
+                if (snapshot[key] is { } value) state[key] = value.DeepClone();
+        }
+    }
+
     public void Capture(JsonNode? response)
     {
         if (response is not JsonObject o) return;

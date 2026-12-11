@@ -13,6 +13,58 @@ public sealed class UpstreamPromptConfigTests
     static JsonObject Parse(string text) => JsonNode.Parse(text)!.AsObject();
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FailedOpenDoesNotPromoteResetNotification(bool cancelled)
+    {
+        var data = TestDirs.New();
+        var cwd = Path.GetTempPath();
+        new SessionStore(Path.Combine(data, "sessions.json")).Update("fake", "codex-acp", r =>
+        {
+            r.Cwd = cwd;
+            r.UpstreamConfigChoices = new() { ["model"] = "chosen" };
+        });
+        JsonObject State(string value) => Parse("""{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"VALUE","options":[{"value":"default","name":"Default"},{"value":"chosen","name":"Chosen"}]}]}""".Replace("VALUE", value));
+        Conductor? service = null;
+        var opens = 0;
+        var model = "default";
+        var adapter = new ScriptedAdapter("codex-acp", async (agent, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init(load: true, resume: true, close: true);
+                case AcpMethods.Agent.SessionLoad:
+                case AcpMethods.Agent.SessionResume:
+                    if (++opens == 1)
+                    {
+                        await agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+                        {
+                            ["sessionId"] = "fake", ["update"] = new JsonObject
+                            { ["sessionUpdate"] = "config_option_update", ["configOptions"] = State("default")["configOptions"]!.DeepClone() }
+                        });
+                        await LinkHarness.Until(() => service!.Feed("fake").State()["configOptions"] is JsonArray, "reset during failed open");
+                        if (cancelled) throw new OperationCanceledException("open cancelled");
+                        throw new JsonRpcException(JsonRpcException.InvalidRequest, "open failed");
+                    }
+                    return State(model);
+                case AcpMethods.Agent.SessionSetConfigOption:
+                    model = (string)request.Params!["value"]!;
+                    return State(model);
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+        });
+        await using var conductor = TestDirs.Conductor(data, adapter);
+        service = conductor;
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "codex-acp");
+        JsonObject Request() => new() { ["sessionId"] = "fake", ["cwd"] = cwd, ["mcpServers"] = new JsonArray() };
+        await Assert.ThrowsAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, Request()).WaitAsync(Wait));
+        Assert.IsNull(conductor.Feed("fake").State()["configOptions"], "the failed open's notification was rolled back");
+        var opened = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, Request()).WaitAsync(Wait);
+        Assert.AreEqual("chosen", (string?)opened!["configOptions"]![0]!["currentValue"]);
+        Assert.AreEqual("chosen", new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")!.UpstreamConfigChoices!["model"]);
+    }
+
+    [TestMethod]
     [DataRow("claude-acp", false, false)]
     [DataRow("codex-acp", false, false)]
     [DataRow("codex-acp", true, false)]

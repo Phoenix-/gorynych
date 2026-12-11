@@ -58,6 +58,66 @@ public sealed class HostConfigurationTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task ReattachedUpstreamHostPersistsItsOfflineSnapshot()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new ScriptedAdapter("codex-acp", async (_, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init(load: true, resume: true);
+                case AcpMethods.Agent.SessionNew:
+                    var state = Configuration("k2"); state["sessionId"] = "s1"; return state;
+                case AcpMethods.Agent.SessionPrompt:
+                    started.TrySetResult(); await release.Task.WaitAsync(ct);
+                    return new JsonObject { ["stopReason"] = "end_turn" };
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+        });
+        var data = TestDirs.New();
+        var hosts = new InProcessHosts(_ => adapter);
+        var first = hosts.Conductor(data, adapter);
+        hosts.Service = first;
+        await using var client = await TestClient.ConnectAsync(first, agent: "codex-acp");
+        var sid = await HostTests.NewSession(client);
+        var prompt = HostTests.Prompt(client, sid, "hello");
+        await started.Task.WaitAsync(Wait);
+        var host = hosts["codex-acp"].Host;
+        await HostTests.RestartAsync(first);
+        await HostTests.GoneAsync(first, null, hosts);
+        await client.DisposeAsync();
+        await IgnoreConnectionLoss(prompt);
+        await adapter.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+        {
+            ["sessionId"] = sid,
+            ["update"] = new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = Options("k4") }
+        });
+        await LinkHarness.Until(() => (string?)host.Report()["sessionStates"]?[sid]?["configOptions"]?[0]?["currentValue"] == "k4", "offline snapshot");
+        Assert.AreEqual("k2", new SessionStore(Path.Combine(data, "sessions.json")).Get(sid)!.UpstreamConfigChoices!["model"]);
+        await using var next = HostTests.Next(data, hosts, null, adapter);
+        try
+        {
+            await using var again = await TestClient.ConnectAsync(next, agent: "codex-acp");
+            await LinkHarness.Until(() => next.Agents["codex-acp"].RouteOf(sid) is not null, "surviving host accepted");
+            await LinkHarness.Until(() => new SessionStore(Path.Combine(data, "sessions.json")).Get(sid)?.UpstreamConfigChoices?.GetValueOrDefault("model") == "k4", "snapshot persisted");
+            var saved = new SessionStore(Path.Combine(data, "sessions.json")).Get(sid)!.UpstreamConfigChoices!;
+            Assert.IsFalse(saved.ContainsKey("mode"));
+            lock (adapter.Methods)
+            {
+                CollectionAssert.DoesNotContain(adapter.Methods, AcpMethods.Agent.SessionLoad);
+                CollectionAssert.DoesNotContain(adapter.Methods, AcpMethods.Agent.SessionResume);
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await hosts["codex-acp"].Agent.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     [DataRow("initial")]
     [DataRow("chosen")]
     [DataRow("offline")]

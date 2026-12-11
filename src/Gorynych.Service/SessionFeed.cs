@@ -912,6 +912,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// </summary>
     internal void ClearConfiguration() { configuration.Clear(); InvalidateReminderMode(); }
 
+    internal void RestoreConfiguration(JsonObject snapshot, bool modeUncertain)
+    {
+        configuration.Replace(snapshot);
+        Volatile.Write(ref reminderModeUncertain, modeUncertain ? 1 : 0);
+    }
+
     public void CaptureState(JsonNode? response)
     {
         configuration.Capture(response);
