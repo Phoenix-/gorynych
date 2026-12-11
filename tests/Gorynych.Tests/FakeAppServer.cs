@@ -513,7 +513,7 @@ sealed class FakeAppServer
         // Script commands belong to the delegated body, not the service's lifecycle guidance.
         // Keep the original input in the synthetic native history above.
         if (text.StartsWith("[Delegation · ", StringComparison.Ordinal) &&
-            text.IndexOf("\n\nThis continues the user's already authorized assignment.", StringComparison.Ordinal) is var guidance && guidance >= 0)
+            text.IndexOf("\n\nThis message is from your parent session.", StringComparison.Ordinal) is var guidance && guidance >= 0)
         {
             var body = text.IndexOf('\n');
             if (body >= 0 && body < guidance) text = text[(body + 1)..guidance];

@@ -5,7 +5,9 @@ Both return after durable acceptance, not delivery or a response. `ask_agent` re
 for synchronous opinions. Messages wait for an occupied recipient and wake it when idle.
 
 A message to the sender's stored immediate child continues its spawn assignment. A message admitted concurrently with a parent cancellation may fall on either side of the recorded mailbox sequence boundary. The service
-uses a trusted parent envelope and links the turn to that assignment; a terminal assignment
+uses a trusted parent envelope, which tells the child that the parent acts for the user and may
+refine, replace or extend its task ([the parent's authority](delegation-and-task-lifecycle.md#the-parents-authority)),
+and links the turn to that assignment; a terminal assignment
 reopens with a new generation. An old child without a retained assignment gets a parent envelope
 without an assignment link. Other messages are ordinary peer messages. Restrictions, mode and
 approval checks continue to apply. The old `_gorynych/delegate_task` service method is retained
