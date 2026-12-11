@@ -1240,7 +1240,7 @@ public sealed class SessionTreeTests
             "The task above is the parent's wording, not the user's own words. " +
             "The parent acts for the user within what the user agreed with it in its own session, which you cannot see. " +
             "Its messages may refine, replace or extend your task; follow them as you follow the first one. " +
-            "What the user writes in this session directly takes precedence.\n";
+            "What the user says in this session directly takes precedence.\n";
         const string outcome =
             "Record the outcome with update_assignment once: completed when the whole task is done, blocked when you cannot " +
             "continue without someone else, failed only when it cannot be done. Finishing a stage or ending a turn is not an outcome.";

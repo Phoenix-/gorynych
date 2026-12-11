@@ -6020,7 +6020,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal const string ParentAuthority =
         "The parent acts for the user within what the user agreed with it in its own session, which you cannot see. " +
         "Its messages may refine, replace or extend your task; follow them as you follow the first one. " +
-        "What the user writes in this session directly takes precedence.";
+        "What the user says in this session directly takes precedence.";
 
     /// <summary>When a child records its assignment's outcome: once, not at every turn's end (#112).</summary>
     internal const string OutcomeOnce =

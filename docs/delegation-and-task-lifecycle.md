@@ -42,7 +42,7 @@ and every parent message:
 
 > The parent acts for the user within what the user agreed with it in its own session, which
 > you cannot see. Its messages may refine, replace or extend your task; follow them as you
-> follow the first one. What the user writes in this session directly takes precedence.
+> follow the first one. What the user says in this session directly takes precedence.
 
 Without it, literal models (Codex Terra in three cases) read the spawn prompt as the user's own
 instruction and refused the parent's later stages or design changes as widening the user's

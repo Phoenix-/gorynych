@@ -1033,7 +1033,7 @@ The provisional title is the task alone, without the header. What follows the ta
 The task above is the parent's wording, not the user's own words. The parent acts for the user
 within what the user agreed with it in its own session, which you cannot see. Its messages may
 refine, replace or extend your task; follow them as you follow the first one. What the user
-writes in this session directly takes precedence.
+says in this session directly takes precedence.
 Answer in your final message: when your turn ends, Gorynych sends that message to session_id
 <parent> as a report by itself. You do not need to send that report with a tool. It includes a
 bounded preview of your final text and a report ID so the parent can use read_report for the

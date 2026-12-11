@@ -510,6 +510,9 @@ sealed class FakeAppServer
     {
         var shown = string.Join("\n\n", (p["input"] as JsonArray ?? []).Select(i => (string?)i?["text"]));
         var text = (string?)(p["input"] as JsonArray)?[0]?["text"] ?? ""; // the script is in the first input only: a spawn's second one says where it came from
+        // The spawn task's header ("[Task ...") is the service's, not the script's: it would read as "ask".
+        if (text.StartsWith("[Task from parent ", StringComparison.Ordinal) && text.IndexOf('\n') is var headerEnd && headerEnd >= 0)
+            text = text[(headerEnd + 1)..];
         // Script commands belong to the delegated body, not the service's lifecycle guidance.
         // Keep the original input in the synthetic native history above.
         if (text.StartsWith("[Delegation · ", StringComparison.Ordinal) &&
