@@ -1023,25 +1023,31 @@ with a prompt from the user`, `another session's text (a question or a report) c
 this turn, or the turn did not start with a prompt from the user`, and for an explicit full-access
 mode `the child would have full access and this session does not`.
 
-What follows the task in the child's first prompt:
+The task itself is the first block, under the header `[Task from parent session_id <parent> ·
+assignment_id <id>]`, so the parent's wording is never mistaken for the user's own (issue #112;
+see [delegation-and-task-lifecycle.md](delegation-and-task-lifecycle.md#the-parents-authority)).
+The provisional title is the task alone, without the header. What follows the task:
 
 ```
 [About this session · started by session_id <parent> (<agent>, "<title>") with spawn_session, approved by the user]
+The task above is the parent's wording, not the user's own words. The parent acts for the user
+within what the user agreed with it in its own session, which you cannot see. Its messages may
+refine, replace or extend your task; follow them as you follow the first one. What the user
+says in this session directly takes precedence.
 Answer in your final message: when your turn ends, Gorynych sends that message to session_id
-<parent> as a report by itself. You do not need to send that report with a tool. The report carries only
-that last message, your text after your last tool call, and is cut at 2000 characters, so put
-anything longer into a file and name the file in that message. To contact it, use
-send_message with session_id "<parent>". The user can also prompt you here directly.
+<parent> as a report by itself. You do not need to send that report with a tool. It includes a
+bounded preview of your final text and a report ID so the parent can use read_report for the
+retained result. To contact it, use send_message with session_id "<parent>". Record the outcome
+with update_assignment once: completed when the whole task is done, blocked when you cannot
+continue without someone else, failed only when it cannot be done. Finishing a stage or ending a
+turn is not an outcome.
 ```
 
 A spawn that was not asked reads `at the user's request` instead of `approved by the user`.
 With `report: false` the sentences about the answer read `Your turns are not reported to that
-session; use send_message to keep it informed when needed.` The header says where
-the task came from, so no sentence repeats it. How to answer comes first, because an agent
-otherwise wonders whether to send a message or end its turn.
-The text follows the task rather than preceding it because Kimi titles a session with its first
-prompt (cut at 200 characters): the task stays the title. The provisional title is the task
-alone.
+session; use send_message to keep it informed when needed.` Kimi titles a session with its first
+prompt, so its own title starts with the header; a title passed to spawn_session wins in
+Gorynych.
 
 The spawn fails with
 

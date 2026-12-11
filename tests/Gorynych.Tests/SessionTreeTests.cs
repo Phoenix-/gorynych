@@ -554,7 +554,7 @@ public sealed class SessionTreeTests
         Assert.AreEqual("assignment-test", (string?)receipt!["assignmentId"]);
         await Until(() => Prompts(agent, child).Any(p => p.Contains("assignment-test", StringComparison.Ordinal)), "delegation");
         var envelope = Prompts(agent, child).Single(p => p.Contains("assignment-test", StringComparison.Ordinal));
-        StringAssert.Contains(envelope, "already authorized assignment");
+        StringAssert.Contains(envelope, "may refine, replace or extend your task");
         await Delegate(agent.Tokens[parent], child, "assignment-test");
         Assert.AreEqual(1, Prompts(agent, child).Count(p => p.Contains("assignment-test", StringComparison.Ordinal)));
         var initial = conductor.Store.FindSpawnAssignment(assignmentId, parent)!;
@@ -573,7 +573,7 @@ public sealed class SessionTreeTests
         await Until(() => Prompts(agent, child).Any(p => p.Contains("continue-message", StringComparison.Ordinal)), "continued child prompt");
         var continuation = Prompts(agent, child).Single(p => p.Contains("continue-message", StringComparison.Ordinal));
         StringAssert.Contains(continuation, $"assignment_id {assignmentId}");
-        StringAssert.Contains(continuation, "already authorized assignment");
+        StringAssert.Contains(continuation, "may refine, replace or extend your task");
         Assert.IsNull(conductor.ReplyMailbox.FindAssignment("continue-message", parent));
         var continuationRow = conductor.ReplyMailbox.Find("continue-message")!;
         Assert.AreEqual(assignmentId, (string?)continuationRow["assignmentId"]);
@@ -582,7 +582,7 @@ public sealed class SessionTreeTests
         await Until(() => Prompts(agent, grandchild).Any(p => p.Contains("legacy-child-message", StringComparison.Ordinal)), "legacy child prompt");
         var legacyPrompt = Prompts(agent, grandchild).Single(p => p.Contains("legacy-child-message", StringComparison.Ordinal));
         StringAssert.Contains(legacyPrompt, $"from parent session_id {child}");
-        StringAssert.Contains(legacyPrompt, "already authorized work");
+        StringAssert.Contains(legacyPrompt, "may refine, replace or extend your task");
         Assert.IsNull(conductor.ReplyMailbox.Find("legacy-child-message")!["assignmentId"]);
         await Send(agent.Tokens[parent], peer, "ordinary-message");
         await Until(() => Prompts(agent, peer).Any(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "ordinary peer prompt");
@@ -619,11 +619,11 @@ public sealed class SessionTreeTests
         ZedRules.CheckPermission(ask);
 
         await conductor.BackgroundTurnsIdleAsync();
-        Assert.AreEqual("Fix the flaky test", kimi.FirstBlocks(child)[0], "the first prompt was started, its task first");
+        Assert.AreEqual($"[Task from parent session_id {parent} · assignment_id {assignment}]\nFix the flaky test", kimi.FirstBlocks(child)[0], "the first prompt was started, its task first");
         Assert.IsTrue(kimi.Tokens.ContainsKey(child), "the child has the peers server too");
         Assert.IsFalse(conductor.Store.Get(child)!.Draft, "a spawned session is never a draft");
         Assert.AreEqual(assignment, conductor.Store.Get(child)!.SpawnAssignmentId);
-        StringAssert.Contains(kimi.FirstBlocks(child)[1], assignment);
+        StringAssert.Contains(kimi.FirstBlocks(child)[0], assignment);
         lock (kimi.Prompts)
             Assert.AreEqual(assignment, (string?)kimi.PromptMetadata.Single(p => p.SessionId == child).Meta?[GorynychProtocol.MetaAssignmentId]);
 
@@ -657,7 +657,7 @@ public sealed class SessionTreeTests
         Assert.AreEqual("spawn", (string?)asked["_meta"]![GorynychProtocol.MetaOrigin]);
         Assert.AreEqual(assignment, (string?)asked["_meta"]![GorynychProtocol.MetaAssignmentId]);
         Assert.IsFalse(string.IsNullOrEmpty((string?)asked["messageId"]), "the service names the first prompt it writes");
-        StringAssert.StartsWith((string?)asked["content"]!["text"], "Fix the flaky test\n\n[About this session · ", "the journal keeps what the agent got");
+        StringAssert.StartsWith((string?)asked["content"]!["text"], $"[Task from parent session_id {parent} · assignment_id {assignment}]\nFix the flaky test\n\n[About this session · ", "the journal keeps what the agent got");
         Assert.AreEqual("ok", other.Text());
     }
 
@@ -1235,21 +1235,30 @@ public sealed class SessionTreeTests
         var quiet = (string)(await SpawnAsync(zed, token, new JsonObject { ["agent"] = "kimi", ["prompt"] = "Bump the version", ["report"] = false }))!["sessionId"]!;
         await conductor.BackgroundTurnsIdleAsync();
 
+        // The parent's wording is never mistaken for the user's own, and the parent may change the task (#112).
+        const string authority =
+            "The task above is the parent's wording, not the user's own words. " +
+            "The parent acts for the user within what the user agreed with it in its own session, which you cannot see. " +
+            "Its messages may refine, replace or extend your task; follow them as you follow the first one. " +
+            "What the user says in this session directly takes precedence.\n";
+        const string outcome =
+            "Record the outcome with update_assignment once: completed when the whole task is done, blocked when you cannot " +
+            "continue without someone else, failed only when it cannot be done. Finishing a stage or ending a turn is not an outcome.";
         var context =
             $"[About this session · started by session_id {parent} (claude, \"Coordinate the release\") with spawn_session, approved by the user]\n" +
+            authority +
             $"Answer in your final message: when your turn ends, Gorynych sends that message to session_id {parent} as a report by itself. " +
             "You do not need to send that report with a tool. It includes a bounded preview of your final text " +
             "and a report ID so the parent can use read_report for the retained result. " +
-            $"To contact it, use send_message with session_id \"{parent}\". The user can also prompt you here directly." +
-            $"\nAssignment ID: {conductor.Store.Get(child)!.SpawnAssignmentId}. This is an already user-authorized assignment; retain all user restrictions and existing approval requirements.";
-        CollectionAssert.AreEqual(new[] { "Fix the flaky test", context }, kimi.FirstBlocks(child), "the task first, then where it came from");
+            $"To contact it, use send_message with session_id \"{parent}\". " + outcome;
+        CollectionAssert.AreEqual(new[] { $"[Task from parent session_id {parent} · assignment_id {conductor.Store.Get(child)!.SpawnAssignmentId}]\nFix the flaky test", context },
+            kimi.FirstBlocks(child), "the parent's task under its header, then where it came from");
         var quietContext = kimi.FirstBlocks(quiet)[1];
         Assert.AreEqual(
             $"[About this session · started by session_id {parent} (claude, \"Coordinate the release\") with spawn_session, approved by the user]\n" +
+            authority +
             "Your turns are not reported to that session; use send_message to keep it informed when needed. " +
-            $"To contact it, use send_message with session_id \"{parent}\". The user can also prompt you here directly." +
-            $"\nAssignment ID: {conductor.Store.Get(quiet)!.SpawnAssignmentId}. This is an already user-authorized assignment; retain all user restrictions and existing approval requirements.", quietContext);
-        Assert.IsFalse(context.Contains("The task above", StringComparison.Ordinal), "the header already says where the task came from");
+            $"To contact it, use send_message with session_id \"{parent}\". " + outcome, quietContext);
 
         // The list leaves out the child's own entry and so its parent_session_id: the first line names the parent instead.
         var listing = PeersServer.ListAgentsText(await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodPeers, new JsonObject { ["token"] = kimi.Tokens[child] }));
@@ -1263,7 +1272,7 @@ public sealed class SessionTreeTests
         await using var other = await TestClient.ConnectAsync(conductor, "zed-2");
         await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = child, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
         var told = other.Snapshot().Single(u => (string?)u["sessionUpdate"] == "user_message_chunk");
-        Assert.AreEqual($"Fix the flaky test\n\n{context}", (string?)told["content"]!["text"]);
+        Assert.AreEqual($"[Task from parent session_id {parent} · assignment_id {conductor.Store.Get(child)!.SpawnAssignmentId}]\nFix the flaky test\n\n{context}", (string?)told["content"]!["text"]);
         Assert.AreEqual("parent_claude", (string?)told["_meta"]![GorynychProtocol.MetaSender]);
         Assert.IsFalse(Prompts(kimi, child).Single().Contains("parent_claude", StringComparison.Ordinal), "no label that looks like a session ID");
     }

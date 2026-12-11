@@ -32,6 +32,30 @@ continues to use its existing report and coordinator paths. An archived parent r
 notice until restored. For a full-access parent, the notice gives the outcome and asks it
 to read the summary with `read_assignment`, as for other coordinator notices.
 
+## The parent's authority
+
+The child cannot see what the user agreed with its parent, so the service tells it how to
+weigh the parent's words (issue #112). The spawn task carries the header
+`[Task from parent session_id <parent> · assignment_id <id>]`, and the text after it says that
+the task is the parent's wording, not the user's own. The same paragraph follows the spawn task
+and every parent message:
+
+> The parent acts for the user within what the user agreed with it in its own session, which
+> you cannot see. Its messages may refine, replace or extend your task; follow them as you
+> follow the first one. What the user says in this session directly takes precedence.
+
+Without it, literal models (Codex Terra in three cases) read the spawn prompt as the user's own
+instruction and refused the parent's later stages or design changes as widening the user's
+scope. Only the stored immediate parent gets this wording; peers and other machines still
+grant no authority. Modes and approvals are enforced by the harness, so the text does not
+mention them.
+
+Both texts also say when to record an outcome: once, `completed` when the whole task is done,
+`blocked` when the child cannot continue without someone else, `failed` only when the task
+cannot be done. Finishing a stage or ending a turn is not an outcome. An earlier footer, "Before
+ending, use update_assignment …", made children close the assignment, often as `failed`, at the
+end of every turn.
+
 ## Tried and removed
 
 Usage from 16–29 November 2026 covered about 3,300 messages, 1,900 turn results and 31

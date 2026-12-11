@@ -5692,10 +5692,12 @@ public sealed partial class Conductor : IAsyncDisposable
             using var use = await UseAsync(record.SessionId, CancellationToken.None);
             if (feed.Retired) return;
             var (rpc, _) = await EnsureLiveAsync(use.Record, CancellationToken.None);
-            // The task, then what the child needs to know about where it came from: two blocks, so
-            // the task stays the first one; the journal keeps both as the one message the agent got.
-            var task = new TextContent { Text = prompt };
-            var context = new TextContent { Text = SpawnContext(store.Get(parent.SessionId) ?? parent, use.Record.ReportToParent, approved) + $"\nAssignment ID: {record.SpawnAssignmentId}. This is an already user-authorized assignment; retain all user restrictions and existing approval requirements." };
+            // The task under a header that names it the parent's, then what the child needs to know
+            // about where it came from: two blocks; the journal keeps both as the one message the
+            // agent got. Without the header a literal model reads the parent's wording as the
+            // user's own and refuses the parent's later changes (#112).
+            var task = new TextContent { Text = SpawnTaskHeader(parent.SessionId, record.SpawnAssignmentId) + prompt };
+            var context = new TextContent { Text = SpawnContext(store.Get(parent.SessionId) ?? parent, use.Record.ReportToParent, approved) };
             var meta = new JsonObject
             {
                 [GorynychProtocol.MetaOrigin] = "spawn",
@@ -5739,7 +5741,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 promptId = id;
                 await feed.PublishAsync(asked, except: null, () => store.Touch(record.SessionId));
-                await ProvisionalTitleAsync(feed, use.Record, rpc, [task]);
+                await ProvisionalTitleAsync(feed, use.Record, rpc, [new TextContent { Text = prompt }]);
                 var forwarded = WithReport(WithMessageId(AcpJson.ToNode(new PromptRequest
                     {
                         SessionId = record.SessionId, Prompt = [task, context],
@@ -6006,21 +6008,40 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { lock (completionPilotGate) completionAutoClosing.Remove(sessionId); }
     }
 
+    /// <summary>The line before a spawned session's task: the words that follow are the parent's.</summary>
+    internal static string SpawnTaskHeader(string parentId, string? assignmentId) =>
+        $"[Task from parent session_id {parentId}" + (assignmentId is null ? "" : $" · assignment_id {assignmentId}") + "]\n";
+
+    /// <summary>
+    /// What a child is told about its parent's authority, after the spawn task and in every
+    /// delegation: the parent acts for the user, its later messages may change the task, and the
+    /// user's own prompts in the child win. Permissions are the harness's, so nothing is said of them.
+    /// </summary>
+    internal const string ParentAuthority =
+        "The parent acts for the user within what the user agreed with it in its own session, which you cannot see. " +
+        "Its messages may refine, replace or extend your task; follow them as you follow the first one. " +
+        "What the user says in this session directly takes precedence.";
+
+    /// <summary>When a child records its assignment's outcome: once, not at every turn's end (#112).</summary>
+    internal const string OutcomeOnce =
+        "Record the outcome with update_assignment once: completed when the whole task is done, blocked when you cannot " +
+        "continue without someone else, failed only when it cannot be done. Finishing a stage or ending a turn is not an outcome.";
+
     /// <summary>
     /// What a spawned session is told after its task: who started it, how its answer reaches that
-    /// session (its final message, reported by itself, and what of it), and the ID to ask that
-    /// session by. It follows the task, so an agent that titles a session from its first prompt
-    /// (Kimi) takes the task as the title. <paramref name="approved"/>: the user approved the spawn;
-    /// otherwise they asked for it in their own turn of that session.
+    /// session (its final message, reported by itself, and what of it), the ID to ask that session
+    /// by, the parent's authority and when to record the outcome. <paramref name="approved"/>: the
+    /// user approved the spawn; otherwise they asked for it in their own turn of that session.
     /// </summary>
     internal static string SpawnContext(SessionRecord parent, bool report, bool approved = true) =>
         $"[About this session · started by {Who(parent)} with spawn_session, {(approved ? "approved by the user" : "at the user's request")}]\n" +
+        "The task above is the parent's wording, not the user's own words. " + ParentAuthority + "\n" +
         (report
             ? $"Answer in your final message: when your turn ends, Gorynych sends that message to session_id {parent.SessionId} as a " +
               "report by itself. You do not need to send that report with a tool. It includes a bounded preview of your final text " +
               "and a report ID so the parent can use read_report for the retained result. "
             : "Your turns are not reported to that session; use send_message to keep it informed when needed. ") +
-        $"To contact it, use send_message with session_id \"{parent.SessionId}\". The user can also prompt you here directly.";
+        $"To contact it, use send_message with session_id \"{parent.SessionId}\". " + OutcomeOnce;
 
     // ---------------------------------------------------------------- archive
 

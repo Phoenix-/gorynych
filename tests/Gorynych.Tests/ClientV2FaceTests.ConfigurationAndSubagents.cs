@@ -241,7 +241,8 @@ public sealed partial class ClientV2FaceTests
         var history = childClient.RoutedRows.ToArray();
         var task = Array.FindIndex(history, row => row.SessionId == childId &&
             (string?)row.Update["sessionUpdate"] == "user_message_chunk" &&
-            ((string?)row.Update["content"]?["text"])?.StartsWith("child task\n\n", StringComparison.Ordinal) == true);
+            ((string?)row.Update["content"]?["text"])?.StartsWith("[Task from parent ", StringComparison.Ordinal) == true &&
+            ((string?)row.Update["content"]?["text"])!.Contains("]\nchild task\n\n", StringComparison.Ordinal));
         var done = Array.FindIndex(history, row => row.SessionId == childId && (string?)row.Update["sessionUpdate"] == "replay_complete");
         Assert.IsTrue(task >= 0 && done > task);
         if (nativeApproval)
