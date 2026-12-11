@@ -24,6 +24,8 @@ public sealed class SessionRecord
     /// <summary>Selected model values from the previous driver, grouped by ACP category.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string[]>? SwitchedModelChoices { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string>? UpstreamConfigChoices { get; set; }
     public string Cwd { get; set; } = "";
     public string? Title { get; set; }
 
@@ -259,6 +261,22 @@ public sealed partial class SessionStore
         return result;
     }
 
+    internal void SaveUpstreamConfig(string sessionId, string agent, Dictionary<string, string> choices)
+    {
+        (string Json, long Version) snapshot;
+        lock (gate)
+        {
+            if (!records.TryGetValue(sessionId, out var r) || r.Deleted || r.Agent != agent) return;
+            if (r.UpstreamConfigChoices is { } old && old.Count == choices.Count &&
+                choices.All(p => old.TryGetValue(p.Key, out var value) && value == p.Value)) return;
+            var before = Clone(r);
+            r.UpstreamConfigChoices = new(choices, StringComparer.Ordinal);
+            snapshot = Snapshot();
+            Changed?.Invoke(before, Clone(r));
+        }
+        Write(snapshot, durable: false);
+    }
+
     // Commit the spawn assignment before it is visible or dispatched. Unlike Update, failed
     // persistence must not expose the candidate in memory or through Changed.
     internal SessionRecord CommitSpawnAssignment(string sessionId, string assignmentId, string? initialPrompt = null, bool initialApproved = false)
@@ -415,6 +433,7 @@ public sealed partial class SessionStore
         Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Parent = r.Hold.Parent, Reason = r.Hold.Reason, Since = r.Hold.Since, Sequence = r.Hold.Sequence, NoticesCaptured = r.Hold.NoticesCaptured },
         PendingStopLine = r.PendingStopLine,
         HoldNoticeBacklog = r.HoldNoticeBacklog?.DeepClone().AsArray(),
+        UpstreamConfigChoices = r.UpstreamConfigChoices is null ? null : new(r.UpstreamConfigChoices, StringComparer.Ordinal),
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,
