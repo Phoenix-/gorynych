@@ -1511,7 +1511,9 @@ When either preview reopens a session, the service compares the last config opti
 memory with the agent's answer, reapplies differences model first, and checks each answer before
 the session takes work. If restoration fails it closes the reopened session and reports the error.
 The configuration is not persisted by the service across a complete stop with no surviving host;
-when no previous state is available, the native values are used. `--no-peers` omits the peer
+when no previous state is available, the native values are used. Those lose the Claude effort and
+the Codex model and effort, upstream bugs listed in
+[harness-support.md](harness-support.md#model-and-effort-across-a-reopen-12-december-2026). `--no-peers` omits the peer
 instructions. Peer-result parsing remains to be built, and neither adapter
 has been run through the live service matrix.
 

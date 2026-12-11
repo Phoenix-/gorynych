@@ -502,3 +502,29 @@ Each adapter selected by `--upstream-acp-v2` that negotiates v2 reports the comp
 session references come from the snapshot. Null or omission reports unknown while keeping
 any existing hold. A concrete empty snapshot releases it. Confirmed live with background
 Bash on Claude ACP 0.115.0 and with a background terminal on Codex ACP 2.13.0.
+
+### Model and effort across a reopen, 12 December 2026
+
+ACP does not say whether config option values survive `session/load` or `session/resume`:
+[session setup](https://agentclientprotocol.com/protocol/session-setup) lets the answer
+include them, and [session config options](https://agentclientprotocol.com/protocol/session-config-options)
+says nothing about persistence. Each harness decides. Probed directly, without the service, on
+`claude` 2.1.332, `claude-agent-acp` 0.115.0, `codex-cli` 0.173.0, `codex-acp` 2.13.0 and `omp`
+19.4.9: a session was made on a model and effort other than the configured default, then reopened
+without flags.
+
+| Harness | Model kept | Effort kept | Where it is lost | Upstream issue |
+| --- | --- | --- | --- | --- |
+| Claude (CLI `--resume`, `claude-agent-acp` `session/load`) | ✅ from the transcript | ❌ settings or the default; the transcript records `perTurnEffort` but resume does not read it | Claude Code | [anthropics/claude-code#66005](https://github.com/anthropics/claude-code/issues/66005) |
+| Codex app-server `thread/resume` (our `codex` adapter) | ✅ | ✅ | — | — |
+| `codex-acp` `session/load` | ❌ `config.toml` | ❌ `config.toml` | `codex-acp` always sends `modelProvider` to `thread/resume`; that override alone makes app-server take `config.toml` values **and write them into the thread** (`state_5.sqlite`), so Codex itself then reports the default too | [codex-acp#343](https://github.com/agentclientprotocol/codex-acp/issues/343) |
+| `omp` (`--resume`, ACP `session/load`) | ✅ | ✅ also a `session/set_config_option` without a later turn | — | — |
+
+Our `claude` adapter keeps the headless session's model, effort and mode in its own state
+(`ClaudeState`) and passes them on every launch. For `claude-acp` and `codex-acp` the service
+reapplies the last values it observed on a reopen ([adapters.md](adapters.md)), but keeps them
+only in memory, so a complete service restart loses the Claude effort and the Codex model and
+effort. The service's own copy is a workaround for the two upstream bugs above:
+**revisit when [anthropics/claude-code#66005](https://github.com/anthropics/claude-code/issues/66005)
+or [codex-acp#343](https://github.com/agentclientprotocol/codex-acp/issues/343) is fixed**, and
+drop it for that adapter once the native value survives a reopen.
