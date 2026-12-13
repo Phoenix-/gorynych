@@ -62,13 +62,13 @@ internal sealed class OmpRouter
     readonly Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>> lease;
     readonly OmpLane main;
     readonly OmpModeStore modes;
-    readonly Func<string?, bool> permissionPolicy;
+    readonly Func<string?, JsonObject, string?> permissionPolicy;
     readonly Stream fromService, toService;
     readonly SemaphoreSlim serviceGate = new(1, 1);
     readonly Lock gate = new();
     readonly Dictionary<string, Pending> pending = [];
     /// <summary>omp's requests to the service, by the router's ID.</summary>
-    readonly Dictionary<string, (OmpLane Lane, JsonNode Id, string? Session, string Method)> laneRequests = [];
+    readonly Dictionary<string, (OmpLane Lane, JsonNode Id, string? Session, string Method, JsonObject? Params)> laneRequests = [];
     readonly Dictionary<(OmpLane Lane, string Id), string> routerIds = [];
     readonly Dictionary<string, Live> live = [];
     /// <summary>Per session, the work on its last message: the next one waits for it, so a session's messages keep their order.</summary>
@@ -79,14 +79,14 @@ internal sealed class OmpRouter
     public OmpRouter(OmpAdapterOptions options, (Stream Input, Stream Output) service, OmpLane main,
         OmpModeStore modes,
         Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>> lease,
-        Func<string?, bool>? permissionPolicy = null)
+        Func<string?, JsonObject, string?>? permissionPolicy = null)
     {
         this.options = options;
         this.lease = lease;
         (fromService, toService) = service;
         this.main = main;
         this.modes = modes;
-        this.permissionPolicy = permissionPolicy ?? AllowOnce;
+        this.permissionPolicy = permissionPolicy ?? DecidePermission;
     }
 
     /// <summary>Completes when omp's output ends and everything from it has reached the service.</summary>
@@ -301,7 +301,7 @@ internal sealed class OmpRouter
     /// <summary>The service's answer to one of omp's requests goes back to its process, with omp's ID.</summary>
     async Task AnswerToLaneAsync(JsonObject message, JsonNode id)
     {
-        (OmpLane Lane, JsonNode Id, string? Session, string Method) request;
+        (OmpLane Lane, JsonNode Id, string? Session, string Method, JsonObject? Params) request;
         lock (gate)
         {
             var key = Str(id) ?? Key(id);
@@ -316,11 +316,11 @@ internal sealed class OmpRouter
     // ---------------------------------------------------------------- switching
 
     // Policy seam for future service-wide permission decisions; called under gate.
-    bool AllowOnce(string? sessionId) => sessionId is not null
-        && live.GetValueOrDefault(sessionId)?.Mode == OmpModes.FullAccess;
+    string? DecidePermission(string? sessionId, JsonObject request) => sessionId is not null
+        && live.GetValueOrDefault(sessionId)?.Mode == OmpModes.FullAccess ? "allow_once" : null;
 
-    static JsonObject Allow(JsonNode id) => Result(id, new JsonObject
-    { ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = "allow_once" } });
+    static JsonObject Allow(JsonNode id, string optionId = "allow_once") => Result(id, new JsonObject
+    { ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = optionId } });
 
     async Task SwitchAsync(JsonObject message, JsonNode id, string sessionId)
     {
@@ -328,7 +328,7 @@ internal sealed class OmpRouter
         var target = OmpModes.ById(value) ?? throw new JsonRpcException(JsonRpcException.InvalidParams,
             $"No mode {value}: Oh My Pi sessions use default or full-access.");
         Live open;
-        List<(string RouterId, OmpLane Lane, JsonNode Id)> withdrawn = [];
+        List<(string RouterId, OmpLane Lane, JsonNode Id, string Option)> withdrawn = [];
         await serviceGate.WaitAsync();
         try
         {
@@ -342,18 +342,20 @@ internal sealed class OmpRouter
                     foreach (var (routerId, request) in laneRequests.Where(kv => kv.Value.Session == sessionId
                         && kv.Value.Method == AcpMethods.Client.SessionRequestPermission).ToList())
                     {
+                        if (request.Params is not { } requestParams || permissionPolicy(sessionId, requestParams) is not { } option)
+                            continue;
                         laneRequests.Remove(routerId);
                         routerIds.Remove((request.Lane, Key(request.Id)));
-                        withdrawn.Add((routerId, request.Lane, request.Id));
+                        withdrawn.Add((routerId, request.Lane, request.Id, option));
                     }
             }
-            foreach (var (routerId, _, _) in withdrawn)
+            foreach (var (routerId, _, _, _) in withdrawn)
                 await WriteServiceUnlockedAsync(new JsonObject { ["jsonrpc"] = "2.0",
                     ["method"] = AcpMethods.Protocol.CancelRequest,
                     ["params"] = new JsonObject { ["requestId"] = routerId } }.ToJsonString(Wire));
         }
         finally { serviceGate.Release(); }
-        foreach (var (_, lane, nativeId) in withdrawn) await ToLaneAsync(lane, Allow(nativeId));
+        foreach (var (_, lane, nativeId, option) in withdrawn) await ToLaneAsync(lane, Allow(nativeId, option));
         var result = Options(open, target);
         await ToServiceAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = AcpMethods.Client.SessionUpdate,
             ["params"] = new JsonObject { ["sessionId"] = sessionId, ["update"] = new JsonObject
@@ -451,25 +453,27 @@ internal sealed class OmpRouter
         if (id is not null && method is not null)
         {
             await serviceGate.WaitAsync();
-            bool allow;
+            string? option;
             try
             {
                 lock (gate)
                 {
                     var session = Str(message["params"]?["sessionId"]);
-                    allow = method == AcpMethods.Client.SessionRequestPermission && permissionPolicy(session);
-                    if (!allow)
+                    option = method == AcpMethods.Client.SessionRequestPermission && message["params"] is JsonObject requestParams
+                        ? permissionPolicy(session, requestParams) : null;
+                    if (option is null)
                     {
                         var routerId = $"omp-{Interlocked.Increment(ref next)}";
-                        laneRequests[routerId] = (lane, id.DeepClone(), session, method);
+                        laneRequests[routerId] = (lane, id.DeepClone(), session, method,
+                            method == AcpMethods.Client.SessionRequestPermission ? message["params"]?.DeepClone() as JsonObject : null);
                         routerIds[(lane, Key(id))] = routerId;
                         message["id"] = routerId;
                     }
                 }
-                if (!allow) await WriteServiceUnlockedAsync(message.ToJsonString(Wire));
+                if (option is null) await WriteServiceUnlockedAsync(message.ToJsonString(Wire));
             }
             finally { serviceGate.Release(); }
-            if (allow) await ToLaneAsync(lane, Allow(id));
+            if (option is not null) await ToLaneAsync(lane, Allow(id, option));
             return;
         }
         else if (method == AcpMethods.Protocol.CancelRequest && message["params"] is JsonObject cancel && cancel["requestId"] is { } requestId)

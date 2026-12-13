@@ -11,8 +11,8 @@ public sealed class OmpAdapterOptions
     public string? Instructions { get; init; }
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Action<string>? Log { get; init; }
-    internal Func<Task>? BeforeResumeRegistration { get; init; }
     internal Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease { get; init; }
+    internal Func<string?, System.Text.Json.Nodes.JsonObject, string?>? PermissionPolicy { get; init; }
     public Func<bool, string, CancellationToken, Task<AgentInstance>>? Launch { get; init; }
 }
 
@@ -42,7 +42,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         var modes = new OmpModeStore(Path.Combine(options.DataDirectory, "modes.json"), options.Log);
         var router = new OmpRouter(options, link.AgentEnd, main, modes,
             options.Lease ?? (executable is null ? ((_, _) => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>())) :
-                (ids, token) => OmpLease.FindAsync(executable, options.DataDirectory, ids, token)));
+                (ids, token) => OmpLease.FindAsync(executable, options.DataDirectory, ids, token)), options.PermissionPolicy);
         router.Start();
         var (input, output) = link.ClientEnd;
         return new AgentInstance(input, output, router.Completion, async () =>
@@ -107,7 +107,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = options.DataDirectory,
         };
-        foreach (var arg in OmpLaunch.Arguments(overlay, mode == OmpModes.FullAccess, options.Instructions)) psi.ArgumentList.Add(arg);
+        foreach (var arg in OmpLaunch.Arguments(overlay, options.Instructions)) psi.ArgumentList.Add(arg);
         var process = Process.Start(psi) ?? throw new InvalidOperationException("omp --mode acp did not start");
         options.Log?.Invoke($"omp: started {executable} ({mode.Id}), pid {process.Id}");
         _ = Task.Run(async () =>
