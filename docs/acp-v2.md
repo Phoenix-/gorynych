@@ -250,6 +250,10 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      publishes the turn's outcome live on v2. Live foreground observations use `state_update`. If report
      persistence fails after acknowledgement, an error update ends the turn. Tool approvals and the plain-client form fallback use v2 permission
      requests. Legacy before/after diffs are rendered as Git patches on the v2 face.
+     The v1 terminal extension is projected to standard `terminal_update` and
+     `terminal_output_chunk` events on live delivery, replay and catch-up. Terminal
+     references stay in tool content; native v2 snapshots use their retained incremental
+     projection so output is not appended twice.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
      to exercise the preview. The v2 initialize response advertises the same
