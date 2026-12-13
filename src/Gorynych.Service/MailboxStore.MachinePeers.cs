@@ -34,7 +34,7 @@ internal sealed partial class MailboxStore
 
     string? FindMachineReceiptLocked(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null, bool holdNotice = false)
     {
-        if (publicationUncertain && !ReconcileCompletionPublicationLocked()) throw new InvalidOperationException("Mailbox publication is uncertain");
+        if (publicationUncertain && !ReconcilePublicationLocked()) throw new InvalidOperationException("Mailbox publication is uncertain");
         if (machineReceipts[ReceiptKey(peer, key)] is not JsonObject receipt) return null;
         if ((bool?)receipt["holdNotice"] != true && DateTimeOffset.TryParse((string?)receipt["acceptedAt"], out var accepted) && clock.GetUtcNow() - accepted >= TimeSpan.FromHours(24)) return null;
         if ((string?)receipt["fingerprint"] != MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice) &&

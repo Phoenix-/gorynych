@@ -344,7 +344,7 @@ public sealed class PeerTurnStoreTests
         box.WriteFile = (file, json) => { if (afterReplace) AtomicFile.WriteAllText(file, json); throw new IOException("injected"); };
         Assert.ThrowsExactly<IOException>(() => Settle(box, turn, "ended", "answer"));
         box.WriteFile = writer;
-        Assert.IsTrue(box.ReconcileCompletionPublication());
+        Assert.IsTrue(box.ReconcilePublication());
         var result = Settle(box, turn, "ended", "answer");
         Assert.AreEqual("automatic_reply_accepted", (string?)result["state"]);
         box = new MailboxStore(path);
@@ -358,7 +358,7 @@ public sealed class PeerTurnStoreTests
         var writer = box.WriteFile;
         box.WriteFile = (file, json) => { AtomicFile.WriteAllText(file, json); throw new IOException("lost acknowledgement"); };
         Assert.ThrowsExactly<IOException>(() => Settle(box, turn, "ended", "final", "explicit"));
-        box.WriteFile = writer; Assert.IsTrue(box.ReconcileCompletionPublication());
+        box.WriteFile = writer; Assert.IsTrue(box.ReconcilePublication());
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "final", "explicit")["state"]);
         box = new MailboxStore(path);
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(x => (bool?)x["peerAutoReply"] == true));

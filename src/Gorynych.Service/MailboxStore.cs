@@ -19,28 +19,22 @@ internal sealed partial class MailboxStore
     readonly Lock gate = new();
     bool publicationUncertain;
     byte[]? committedDigest, recoveryBefore, recoveryAfter;
-    string? recoveryWriteId;
-    bool recoveryClaimStarted;
     JsonArray entries;
     JsonObject machineReceipts = new();
     JsonObject machineOutbounds = new();
     JsonObject holdNoticeLedger = new();
     long next;
     long trimmedThrough;
-    string? completionStream;
-    long completionNext;
     string? peerMailboxIncarnation;
     internal Action<string, string> WriteFile { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
 
-    internal MailboxStore(string path, int capacity = 5000, int waitCapacity = 1000, TimeProvider? clock = null, int assignmentCapacity = 1000, int completionClaimCapacity = 64, int completionReceiptCapacity = 64)
+    internal MailboxStore(string path, int capacity = 5000, int waitCapacity = 1000, TimeProvider? clock = null, int assignmentCapacity = 1000)
     {
         this.path = path;
         this.clock = clock ?? TimeProvider.System;
         this.capacity = capacity > 0 ? capacity : throw new ArgumentOutOfRangeException(nameof(capacity));
         this.waitCapacity = waitCapacity > 0 ? waitCapacity : throw new ArgumentOutOfRangeException(nameof(waitCapacity));
         this.assignmentCapacity = assignmentCapacity > 0 ? assignmentCapacity : throw new ArgumentOutOfRangeException(nameof(assignmentCapacity));
-        this.completionClaimCapacity = completionClaimCapacity > 0 ? completionClaimCapacity : throw new ArgumentOutOfRangeException(nameof(completionClaimCapacity));
-        this.completionReceiptCapacity = completionReceiptCapacity > 0 ? completionReceiptCapacity : throw new ArgumentOutOfRangeException(nameof(completionReceiptCapacity));
         if (File.Exists(path))
         {
             var bytes = File.ReadAllBytes(path);
@@ -55,21 +49,19 @@ internal sealed partial class MailboxStore
             holdNoticeLedger = root["holdNoticeLedger"]?.AsObject() ?? new JsonObject();
             if (peerMailboxIncarnation is not null && (!Guid.TryParseExact(peerMailboxIncarnation, "N", out _) || peerMailboxIncarnation != peerMailboxIncarnation.ToLowerInvariant()))
                 throw new InvalidDataException("Invalid peer mailbox incarnation");
-            if (root["replyWaits"] is { } retained) replyWaits = retained.AsObject();
             if (root["assignments"] is { } existingAssignments) assignments = existingAssignments.AsObject();
-            if (root["completionReceipts"] is { } receipts) completionReceipts = receipts.AsObject();
-            if (root["completionStream"] is { } streamNode)
-            {
-                completionStream = (string?)streamNode;
-                completionNext = (long?)root["completionNext"] ?? throw new InvalidDataException("Missing completion sequence");
-                if (!Guid.TryParseExact(completionStream, "N", out _) || completionStream != completionStream.ToLowerInvariant() || completionNext < 0)
-                    throw new InvalidDataException("Invalid completion stream");
-            }
-            else if (root["completionNext"] is not null) throw new InvalidDataException("Missing completion stream");
-            // A prior process may have handed input off after recording started. Never replay it.
+            // Legacy experiment records cannot trigger new work after an upgrade.
+            for (var i = entries.Count - 1; i >= 0; i--)
+                if (entries[i] is JsonObject entry && entry.ContainsKey("reminderFor")) entries.RemoveAt(i);
             foreach (var assignment in assignments.Select(p => p.Value).OfType<JsonObject>())
-                if ((string?)assignment["completionReminder"]?["disposition"] == "handoff_started")
-                    assignment["completionReminder"]!["disposition"] = "uncertain";
+            {
+                assignment.Remove("completionReminder");
+                assignment.Remove("continuation");
+                foreach (var field in new[] { "coordinatorNotice", "coordinatorPreviousNotice" })
+                    if (assignment[field] is JsonObject notice && notice["kind"] is JsonValue kind &&
+                        kind.TryGetValue<string>(out var name) && name is "reminder_ended" or "reminder_unavailable")
+                        assignment.Remove(field);
+            }
         }
         else entries = [];
     }
@@ -595,22 +587,18 @@ internal sealed partial class MailboxStore
     }
 
     void Save(JsonArray replacement, long sequence, long? trimmed = null, JsonObject? waits = null, JsonObject? assigned = null,
-        string? recoveryWriteId = null, bool completionClaimStarted = false, JsonObject? receipts = null,
-        string? newCompletionStream = null, long? newCompletionNext = null, string? newPeerMailboxIncarnation = null,
+        string? recoveryWriteId = null, string? newPeerMailboxIncarnation = null,
         JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
         if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain; reconcile before writing");
         var root = new JsonObject { ["next"] = sequence, ["entries"] = replacement, ["trimmedThrough"] = trimmed ?? trimmedThrough };
         if (waits is not null || replyWaits.Count > 0) root["replyWaits"] = waits ?? replyWaits.DeepClone();
         if (assigned is not null || assignments.Count > 0) root["assignments"] = assigned ?? assignments.DeepClone();
-        if (receipts is not null || completionReceipts.Count > 0) root["completionReceipts"] = receipts ?? completionReceipts.DeepClone();
         if (newMachineReceipts is not null || machineReceipts.Count > 0) root["machineReceipts"] = newMachineReceipts ?? machineReceipts.DeepClone();
         if (newMachineOutbounds is not null || machineOutbounds.Count > 0) root["machineOutbounds"] = newMachineOutbounds ?? machineOutbounds.DeepClone();
         if (newHoldNoticeLedger is not null || holdNoticeLedger.Count > 0) root["holdNoticeLedger"] = newHoldNoticeLedger ?? holdNoticeLedger.DeepClone();
         var peerIncarnation = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
         if (peerIncarnation is not null) root["peerMailboxIncarnation"] = peerIncarnation;
-        var stream = newCompletionStream ?? completionStream;
-        if (stream is not null) { root["completionStream"] = stream; root["completionNext"] = newCompletionNext ?? completionNext; }
         // AtomicFile.WriteAllText uses UTF-8 without a BOM. Hash the exact encoded bytes
         // incrementally to avoid another mailbox-sized byte array or a persistent DOM clone.
         var json = root.ToJsonString(); var candidateDigest = Utf8Digest(json);
@@ -619,19 +607,16 @@ internal sealed partial class MailboxStore
         {
             publicationUncertain = true;
             recoveryBefore = committedDigest; recoveryAfter = candidateDigest;
-            this.recoveryWriteId = recoveryWriteId; recoveryClaimStarted = completionClaimStarted;
-            ReconcileCompletionPublicationLocked();
+            ReconcilePublicationLocked();
             throw;
         }
         committedDigest = candidateDigest;
         entries = root["entries"]!.AsArray();
         if (waits is not null) replyWaits = waits;
         if (assigned is not null) assignments = assigned;
-        if (receipts is not null) completionReceipts = receipts;
         if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
         if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
         if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
-        completionStream = stream; completionNext = newCompletionNext ?? completionNext;
         peerMailboxIncarnation = peerIncarnation;
         next = sequence;
         trimmedThrough = trimmed ?? trimmedThrough;
@@ -665,12 +650,12 @@ internal sealed partial class MailboxStore
     }
 
     // Explicit retry is available when the canonical file was temporarily unreadable.
-    internal bool ReconcileCompletionPublication()
+    internal bool ReconcilePublication()
     {
-        lock (gate) return ReconcileCompletionPublicationLocked();
+        lock (gate) return ReconcilePublicationLocked();
     }
 
-    bool ReconcileCompletionPublicationLocked()
+    bool ReconcilePublicationLocked()
     {
         if (!publicationUncertain) return true;
         try
@@ -694,23 +679,15 @@ internal sealed partial class MailboxStore
                 trimmedThrough = (long?)disk["trimmedThrough"] ?? 0;
                 replyWaits = disk["replyWaits"]?.AsObject() ?? new JsonObject();
                 assignments = disk["assignments"]?.AsObject() ?? new JsonObject();
-                completionReceipts = disk["completionReceipts"]?.AsObject() ?? new JsonObject();
                 machineReceipts = disk["machineReceipts"]?.AsObject() ?? new JsonObject();
                 machineOutbounds = disk["machineOutbounds"]?.AsObject() ?? new JsonObject();
                 holdNoticeLedger = disk["holdNoticeLedger"]?.AsObject() ?? new JsonObject();
                 peerMailboxIncarnation = (string?)disk["peerMailboxIncarnation"];
                 if (peerMailboxIncarnation is not null && (!Guid.TryParseExact(peerMailboxIncarnation, "N", out _) || peerMailboxIncarnation != peerMailboxIncarnation.ToLowerInvariant()))
                     throw new InvalidDataException("Invalid peer mailbox incarnation");
-                completionStream = (string?)disk["completionStream"];
-                completionNext = (long?)disk["completionNext"] ?? 0;
-                if (completionStream is not null && (!Guid.TryParseExact(completionStream, "N", out _) || completionNext < 0))
-                    throw new InvalidDataException("Invalid completion stream");
-                // An error after the claim write cannot grant a dispatch, and its delivery is unknown.
-                if (recoveryClaimStarted && assignments[recoveryWriteId!]?["completionReminder"] is JsonObject claim &&
-                    (string?)claim["disposition"] == "handoff_started") claim["disposition"] = "uncertain";
             }
             else return false;
-            publicationUncertain = false; recoveryBefore = null; recoveryAfter = null; recoveryWriteId = null;
+            publicationUncertain = false; recoveryBefore = null; recoveryAfter = null;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)

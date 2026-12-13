@@ -283,32 +283,6 @@ public sealed class CoordinatorInboxTests
     }
 
     [TestMethod]
-    public void ReminderSettlementAndNoticeAreAtomicAndIdempotent()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64),
-            "host", "generation", null, null);
-        var attempt = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, binding).Acquired);
-        Assert.IsTrue(box.RecordCoordinatorReport("task", generation, "child", "owner", "report-id"));
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        var first = box.ReadManagedQueue("owner", 8).Single();
-        Assert.AreEqual("reminder_ended", (string?)first["kind"]);
-        Assert.AreEqual("report-id", (string?)first["reportId"]);
-        box = new MailboxStore(path);
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        Assert.AreEqual((long)first["sequence"]!, (long)box.ReadManagedQueue("owner", 8).Single()["sequence"]!);
-        Assert.AreEqual("open", (string?)box.FindAssignment("task", "owner")!["status"]);
-        Assert.AreEqual(1L, (long)box.FindAssignment("task", "owner")!["revision"]!);
-        box.TransitionAssignment("task", "owner", 1, "cancel", "cancelled", "cancel", generation: generation);
-        Assert.AreEqual(0, box.ReadManagedQueue("owner", 8).Count, "an unstarted escalation is superseded");
-    }
-
-    [TestMethod]
     public void ReverseReportAcknowledgementsKeepLatestAllocatedReportAndNotice()
     {
         var directory = TestDirs.New(); var path = Path.Combine(directory, "mailbox.json");
@@ -395,35 +369,7 @@ public sealed class CoordinatorInboxTests
         box = new MailboxStore(path);
         if (!terminalNotEnded) Assert.IsTrue(box.RecoverCoordinatorReportWithoutBoundary("task", gen, "child", "owner"));
         Assert.AreEqual("report_only", (string?)box.ReadManagedQueue("owner", 8).Single()["kind"]);
-        Assert.AreEqual(0, box.CompletionAutoCandidates(null, 16).Length);
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        Assert.IsFalse(box.ClaimCompletionReminder("delegation", "task", "owner", "child", gen, 1,
-            Guid.NewGuid().ToString("N"), binding, automatic: true).Acquired);
-        var manual = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", gen, 1,
-            manual, binding).Acquired, "explicit manual path remains available");
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", gen, 1, manual, CompletionReminderSettlement.NativeEnded));
-        Assert.AreEqual(1, box.ReadManagedQueue("owner", 8).Count, "manual settlement must not duplicate the earlier factual fallback");
-    }
 
-    [TestMethod]
-    public async Task FallbackAndAutomaticClaimAreMutuallyExclusiveAtMailboxCommit()
-    {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var gen = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        box.RecordCoordinatorInitialTurn("task", gen, "child", "owner", true, "host", "build", 4);
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var fallback = Task.Run(async () => { await start.Task; return box.RecordCoordinatorInitialTurn("task", gen, "child", "owner", false); });
-        var claim = Task.Run(async () => { await start.Task; return box.ClaimCompletionReminder("delegation", "task", "owner", "child", gen, 1,
-            Guid.NewGuid().ToString("N"), binding, automatic: true).Acquired; });
-        start.TrySetResult(); await Task.WhenAll(fallback, claim);
-        Assert.AreNotEqual(fallback.Result, claim.Result, "exactly one mailbox publication wins");
-        Assert.AreEqual(fallback.Result ? 1 : 0, box.ReadManagedQueue("owner", 8).Count);
     }
 
     [TestMethod]
@@ -476,55 +422,6 @@ public sealed class CoordinatorInboxTests
         await LinkHarness.Until(() => reopened.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "fallback after restore").WaitAsync(Wait);
         lock (agent.Prompts) Assert.AreEqual(1, agent.Prompts.Count(p => p.SessionId == parent));
         Assert.AreEqual("open", (string?)reopened.ReplyMailbox.FindAssignment("restart-task", parent)!["status"]);
-    }
-
-    [TestMethod]
-    public void UnknownClosureAndLateTerminalProduceOnlyOneNotice()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        var attempt = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, binding).Acquired);
-        Assert.IsTrue(box.CloseCompletionReminderUnknown("delegation", "task", "owner", "child", generation, 1, attempt));
-        var notice = box.ReadManagedQueue("owner", 8).Single();
-        Assert.AreEqual("reminder_unavailable", (string?)notice["kind"]);
-        Assert.IsTrue(box.TryStartCoordinatorBatch([notice])); box.CompleteCoordinatorBatch([notice]);
-        box = new MailboxStore(path);
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        Assert.AreEqual(0, box.ReadManagedQueue("owner", 8).Count);
-        Assert.AreEqual("open", (string?)box.FindAssignment("task", "owner")!["status"]);
-    }
-
-    [TestMethod]
-    [DataRow("continuation")]
-    [DataRow("completed")]
-    [DataRow("cancelled")]
-    public void ChangedAssignmentSuppressesLateReminderEscalation(string change)
-    {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        var attempt = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, binding).Acquired);
-        if (change == "continuation")
-        {
-            box.Accept("wait", "child", "peer", "question", expectReply: true);
-            var target = box.ContinuationWait("wait", "child")!; target["kind"] = "reply_wait";
-            target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-            box.UpdateContinuation("task", "child", generation, 1, "register", "register", target);
-        }
-        else box.TransitionAssignment("task", change == "cancelled" ? "owner" : "child", 1, "end", change, "result", generation: generation);
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        var notices = box.ReadManagedQueue("owner", 8);
-        Assert.IsFalse(notices.Any(n => (string?)n["kind"] == "reminder_ended"));
-        Assert.AreEqual(change == "completed" ? 1 : 0, notices.Count);
     }
 
     [TestMethod]

@@ -340,7 +340,6 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
         Channels = options.ClaudeChannels switch { ClaudeChannelsSetting.Accept => ChannelConsent.Accept, ClaudeChannelsSetting.Decline => ChannelConsent.Decline, _ => ChannelConsent.Ask },
         AutoTitle = true,
         HostedPromptObservation = hosted,
-        HostedCompletionGuarded = hosted,
         HostedPeerTerminal = hosted && options.HostedPeerTurnReplies,
         Log = ServiceLog.Info,
     }),
@@ -449,7 +448,7 @@ static async Task<int> HostCommand(CommandLine line)
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
         NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
         PeerTerminal = options.HostedPeerTurnReplies,
-        CompletionHostLedger = adapterName == "claude" ? new Gorynych.Service.Hosts.CompletionHostLedger(Path.Combine(data, "completion-host-ledger.json")) : null });
+        });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
         $"build {build} (read in {buildTook.TotalMilliseconds:0} ms)");
     var code = await host.RunAsync();

@@ -444,7 +444,7 @@ public sealed partial class Conductor
                             {
                                 var exactPeerExit = identity.PeerRoute is not null && identity.HostId is { Length: > 0 } &&
                                     identity.HostGeneration is { Length: > 0 } && identity.HostProcessId is > 0 &&
-                                    identity.HostProcessStart is { } start && CompletionReminderBinding.CanonicalProducerStart(start) &&
+                                    identity.HostProcessStart is { } start && ProcessIncarnation.CanonicalStart(start) &&
                                     (!OperatingSystem.IsLinux() || ProcessIncarnation.ValidLinux(start)) &&
                                     ProcessIncarnation.DefinitelyExited(identity.HostProcessId.Value, start);
                                 if (identity.PeerRoute is not null ? !exactPeerExit : !ProducerDefinitelyExited(identity)) continue;

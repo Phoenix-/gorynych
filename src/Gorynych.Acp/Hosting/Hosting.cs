@@ -273,19 +273,6 @@ public static class GorynychProtocol
     public const string MethodCodexProvisionalIdle = "_gorynych/codex_provisional_idle";
     public const string MethodHostCodexProvisionalIdle = "_gorynych/host_codex_provisional_idle";
     public const string CapHostCodexProvisionalIdle = "gorynych/hostCodexProvisionalIdle";
-    public const string MethodCompletionGuardedSubmit = "_gorynych/completion_guarded_submit";
-    public const string MethodCompletionGuardedStatus = "_gorynych/completion_guarded_status";
-    public const string MethodCompletionGuardedAck = "_gorynych/completion_guarded_ack";
-    public const string MethodCompletionGuardedRetire = "_gorynych/completion_guarded_retire";
-    public const string MethodCompletionGuardedAbort = "_gorynych/completion_guarded_abort";
-    public const string MethodHostCompletionGuardedSubmit = "_gorynych/host_completion_guarded_submit";
-    public const string MethodHostCompletionGuardedStatus = "_gorynych/host_completion_guarded_status";
-    public const string MethodHostCompletionGuardedAck = "_gorynych/host_completion_guarded_ack";
-    public const string MethodHostCompletionGuardedRetire = "_gorynych/host_completion_guarded_retire";
-    public const string MethodHostCompletionGuardedAbort = "_gorynych/host_completion_guarded_abort";
-    public const string CapCompletionGuardedReceiver = "gorynych/completionGuardedReceiver";
-    public const string CapCompletionGuardedAdapter = "gorynych/completionGuardedAdapter";
-    public const string CapHostCompletionGuarded = "gorynych/hostCompletionGuarded";
     public const string MethodClaudePromptObservation = "_gorynych/claude_prompt_observation";
     public const string MethodHostClaudePromptObservation = "_gorynych/host_claude_prompt_observation";
     // Private hosted test negotiation; never a public caller authority.

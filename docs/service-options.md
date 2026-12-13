@@ -64,6 +64,9 @@ that the build adds no trim or AOT warnings.
   `ConductorOptions` and the adapters from it alone.
 - **File keys.** `settings.json` uses flat camelCase keys with values described by its schema.
   Removed legacy file keys are ignored on load; removed command-line options are no longer accepted.
+  The ignored keys are `peerTurnReplies`, `completionAuto`, `completionProject`, `completionGroup`,
+  `completionInstance`, `completionObserveProject`, `completionObserveGroup` and
+  `completionObserveInstance`.
 - **The layers, lowest first:**
   1. built-in defaults;
   2. `settings.json`;

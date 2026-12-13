@@ -179,7 +179,11 @@ public sealed partial class SessionStore
         try
         {
             var list = JsonSerializer.Deserialize(File.ReadAllText(path), ServiceJsonContext.Default.ListSessionRecord) ?? [];
-            foreach (var r in list) records[r.SessionId] = r;
+            foreach (var r in list)
+            {
+                r.SpawnAssignment?.Remove("continuation");
+                records[r.SessionId] = r;
+            }
         }
         catch (JsonException e)
         {

@@ -76,8 +76,8 @@ public sealed class AssignmentTeamDiagnosticsTests
             async Task Verify(bool fresh)
             {
                 var page = await List(); var items = page!["items"]!.AsArray(); Assert.AreEqual(6, items.Count);
-                var expected = new Dictionary<string, string> { ["review1"] = "waiting_reply", ["review2"] = "waiting_reply",
-                    ["worker1"] = "explicit_blocked", ["worker2"] = "waiting_child", ["worker3"] = "no_correlated_execution",
+                var expected = new Dictionary<string, string> { ["review1"] = fresh ? "no_correlated_execution" : "waiting_reply", ["review2"] = fresh ? "no_correlated_execution" : "waiting_reply",
+                    ["worker1"] = "explicit_blocked", ["worker2"] = fresh ? "no_correlated_execution" : "waiting_child", ["worker3"] = "no_correlated_execution",
                     ["worker4"] = fresh ? "no_correlated_execution" : "open_without_recorded_continuation" };
                 foreach (var pair in expected)
                 {
@@ -88,8 +88,8 @@ public sealed class AssignmentTeamDiagnosticsTests
                 Assert.IsFalse(items.Any(x => (string?)x?["assignmentId"] == "private-w2-w3"));
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Read("private-w2-w3"));
                 Assert.AreEqual("blocked", (string?)(await Read("worker1"))!["status"]);
-                Assert.AreEqual("r1-to-r2", (string?)(await Read("review1"))!["continuation"]!["messageId"]);
-                Assert.AreEqual("r2-to-r1", (string?)(await Read("review2"))!["continuation"]!["messageId"]);
+                Assert.AreEqual(fresh ? null : "r1-to-r2", (string?)(await Read("review1"))!["continuation"]?["messageId"]);
+                Assert.AreEqual(fresh ? null : "r2-to-r1", (string?)(await Read("review2"))!["continuation"]?["messageId"]);
                 var inputs = fake.All("turn/start");
                 Assert.AreEqual(1, inputs.Length, "diagnostic reads and fixture setup do not dispatch native prompts");
                 Assert.AreEqual(worker4, (string?)inputs[0]["threadId"]);

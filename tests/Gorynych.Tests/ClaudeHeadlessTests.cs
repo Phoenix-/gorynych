@@ -31,7 +31,7 @@ public sealed partial class ClaudeHeadlessTests
         bool fetchCatalog = true, string permissionMode = "default", int stallMs = 1500,
         Func<Task>? beforeStartup = null, bool autoTitle = false, int reportNoteLimit = 256, Func<Task>? afterReportNoteWrite = null, int reportNoteGlobalLimit = 4096, bool completionGuard = false) => new()
     {
-        HostedPromptObservation = completionGuard, HostedCompletionGuarded = completionGuard,
+        HostedPromptObservation = completionGuard,
         DisableForceKillForTests = completionGuard,
         ReportNoteLedgerLimit = reportNoteLimit,
         ReportNoteGlobalLimit = reportNoteGlobalLimit,

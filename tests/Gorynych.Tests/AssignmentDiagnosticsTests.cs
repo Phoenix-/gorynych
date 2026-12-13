@@ -139,7 +139,8 @@ public sealed class AssignmentDiagnosticsTests
             Assert.AreEqual("terminal_cancelled", await Code("b"));
             await client.DisposeAsync(); await service.DisposeAsync(); service = Next(); client = await TestClient.ConnectAsync(service);
             var recovered = await Call(GorynychProtocol.MethodReadAssignment, Read(parent, "a"));
-            Assert.AreEqual("reply_delivery_unconfirmed", (string?)recovered!["diagnostic"]!["reasonCode"]);
+            Assert.AreEqual("no_correlated_execution", (string?)recovered!["diagnostic"]!["reasonCode"]);
+            Assert.IsNull(recovered["continuation"]);
             Assert.AreEqual("unavailable", (string?)recovered["diagnostic"]!["sessionActivity"]!["route"]);
             Assert.AreEqual(1, agent.Prompts.Count, "only the explicitly requested unrelated user turn was dispatched");
             service.ReplyMailbox.TransitionAssignment("a", child, 2, "block", "blocked", "waiting for a person", generation: generation);

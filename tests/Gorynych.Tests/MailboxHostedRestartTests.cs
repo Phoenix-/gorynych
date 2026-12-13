@@ -16,8 +16,6 @@ public sealed class MailboxHostedRestartTests
     [DataRow(true, false, false, DisplayName = "mailbox turn already handed to a surviving host")]
     [DataRow(false, true, false, DisplayName = "delegation retry across restart behind a surviving native turn")]
     [DataRow(true, true, false, DisplayName = "cancelled delegation after claim across hosted restart")]
-    [DataRow(false, false, true, DisplayName = "reply wait queued across a surviving native turn")]
-    [DataRow(true, false, true, DisplayName = "reply wait retains uncertain handoff across restart")]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task HostedRestart_PreservesTheQueue_AndNeverSilentlyReplaysAnUncertainHandoff(bool inFlight, bool delegation, bool expectReply)
     {

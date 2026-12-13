@@ -17,7 +17,6 @@ internal sealed partial class MailboxStore
         {
             var victim = copy.Where(p => (string?)p.Value?["status"] is "completed" or "cancelled" or "failed" &&
                     (string?)p.Value?["delivery"] is "delivered" or "failed" or "suppressed" &&
-                    CompletionAllowsAssignmentEviction(p.Key, p.Value!.AsObject()) &&
                     (p.Value["coordinatorNotice"] is not JsonObject notice || !IsPending(notice)) &&
                     (p.Value["coordinatorPreviousNotice"] is not JsonObject previous || !IsPending(previous)))
                 .OrderBy(p => (long)p.Value!["sequence"]!).ThenBy(p => p.Key, StringComparer.Ordinal)
@@ -168,22 +167,6 @@ internal sealed partial class MailboxStore
             }
             return result;
         }
-    }
-
-    // A bounded service-owned scan, ordered by the public assignment ID. No text
-    // or peer credentials leave the store. Claimed generations never re-enter it.
-    internal JsonObject[] CompletionAutoCandidates(string? after, int limit)
-    {
-        lock (gate)
-            return assignments.Where(p => (after is null || string.CompareOrdinal(p.Key, after) > 0) &&
-                    p.Value is JsonObject a && (string?)a["source"] == "delegation" &&
-                    (string?)a["status"] == "open" && (string?)a["delivery"] == "delivered" &&
-                    a["continuation"] is null && a["completionReminder"] is null &&
-                    (bool?)a["coordinatorFallbackIssued"] != true)
-                .OrderBy(p => p.Key, StringComparer.Ordinal).Take(limit)
-                .Select(p => new JsonObject { ["assignmentId"] = p.Key, ["parent"] = p.Value!["parent"]!.DeepClone(),
-                    ["child"] = p.Value!["child"]!.DeepClone(), ["generation"] = p.Value!["generation"]!.DeepClone(),
-                    ["revision"] = p.Value!["revision"]!.DeepClone() }).ToArray();
     }
 
     internal JsonObject[] AssignmentViews(string participant)

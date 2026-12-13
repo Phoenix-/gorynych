@@ -67,7 +67,7 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            if (publicationUncertain && !ReconcileCompletionPublicationLocked()) return false;
+            if (publicationUncertain && !ReconcilePublicationLocked()) return false;
             if (peerMailboxIncarnation != incarnation || !Guid.TryParseExact(incarnation, "N", out _) ||
                 committedDigest is null || !File.Exists(path)) return false;
             try

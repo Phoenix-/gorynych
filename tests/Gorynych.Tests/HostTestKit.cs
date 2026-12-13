@@ -58,10 +58,8 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     // Host protocol tests can drive the receipt store without the conductor scheduling delivery.
     public ReportStore? HostReportStore { get; set; }
     public Func<string, SessionRecord?>? NativeReportSession { get; set; }
-    public CompletionHostLedger? HostCompletionLedger { get; set; }
     public Action<ReportCapture>? CaptureOpened { get; set; }
     public Action? BeforeProducerEvidence { get; set; }
-    public Func<Task>? GuardedWriterTakenForTests { get; set; }
     public Action? OrderedWriteWaitingForTests { get; set; }
     public Func<Task>? OrphanBeforeDecisionForTests { get; set; }
     public bool PeerTerminalForTests { get; set; }
@@ -112,9 +110,9 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
             Adapter = adapter, Token = Token, RetryDelays = [TimeSpan.FromMilliseconds(50)], Slot = slot,
             Generation = new HostGeneration(Build, Options(adapter)),
             OrphanIdle = OrphanIdle, OrphanQuietPeriod = OrphanQuietPeriod, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
-            ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CompletionHostLedger = HostCompletionLedger, CaptureOpened = CaptureOpened,
+            ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CaptureOpened = CaptureOpened,
             NativeReportSession = id => NativeReportSession is { } lookup ? lookup(id) : Service?.Store.Get(id),
-            GuardedWriterTakenForTests = GuardedWriterTakenForTests, OrderedWriteWaitingForTests = OrderedWriteWaitingForTests,
+            OrderedWriteWaitingForTests = OrderedWriteWaitingForTests,
             OrphanBeforeDecisionForTests = OrphanBeforeDecisionForTests,
             BeforeProducerEvidence = BeforeProducerEvidence, PeerTerminal = PeerTerminalForTests,
             FilterCodexIdleForTests = FilterCodexIdleForTests, IdleFrameProcessedForTests = IdleFrameProcessedForTests,

@@ -337,16 +337,6 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodHostReportNoteReceipt:
             case GorynychProtocol.MethodCodexProvisionalIdle:
             case GorynychProtocol.MethodHostCodexProvisionalIdle:
-            case GorynychProtocol.MethodCompletionGuardedSubmit:
-            case GorynychProtocol.MethodCompletionGuardedStatus:
-            case GorynychProtocol.MethodCompletionGuardedAck:
-            case GorynychProtocol.MethodCompletionGuardedRetire:
-            case GorynychProtocol.MethodCompletionGuardedAbort:
-            case GorynychProtocol.MethodHostCompletionGuardedSubmit:
-            case GorynychProtocol.MethodHostCompletionGuardedStatus:
-            case GorynychProtocol.MethodHostCompletionGuardedAck:
-            case GorynychProtocol.MethodHostCompletionGuardedRetire:
-            case GorynychProtocol.MethodHostCompletionGuardedAbort:
             case GorynychProtocol.MethodClaudePromptObservation:
             case GorynychProtocol.MethodHostClaudePromptObservation:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
@@ -416,9 +406,7 @@ internal sealed class ClientConnection
         if (method is GorynychProtocol.MethodHostState or GorynychProtocol.MethodReportNote or GorynychProtocol.MethodReportNoteStatus or GorynychProtocol.MethodReportNoteAck or
             GorynychProtocol.MethodHostReportNote or GorynychProtocol.MethodHostReportNoteStatus or GorynychProtocol.MethodHostReportNoteAck or GorynychProtocol.MethodHostReportNoteReceipt or
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
-            GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation or
-            GorynychProtocol.MethodCompletionGuardedSubmit or GorynychProtocol.MethodCompletionGuardedStatus or GorynychProtocol.MethodCompletionGuardedAck or GorynychProtocol.MethodCompletionGuardedRetire or GorynychProtocol.MethodCompletionGuardedAbort or
-            GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort) return;
+            GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
         if (conductor.RootOfSubagent(sid) is not null || IsV2 &&
             (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
