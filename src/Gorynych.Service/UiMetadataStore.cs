@@ -296,11 +296,12 @@ internal sealed class UiMetadataStore
         Field(JsonValue.Create(id), "sessionId");
         lock (gate)
         {
-            var next = state.DeepClone().AsObject();
-            var attrs = Attributes(next, id);
+            var attrs = Attributes(state, id);
             Merge(attrs, patch);
-            ValidateGroup(next, attrs);
+            ValidateGroup(state, attrs);
             if (attrs.ToJsonString().Length > MaxAttributes) throw new ArgumentException("Attributes too large");
+            if (sqlite is not null && JsonNode.DeepEquals(Sessions(state)[id], attrs)) return attrs;
+            var next = state.DeepClone().AsObject();
             Sessions(next)[id] = attrs;
             Commit(next);
             return attrs.DeepClone().AsObject();

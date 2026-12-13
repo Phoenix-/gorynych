@@ -26,7 +26,7 @@ Put the DB, `-wal`, `-shm`, report files and migration backups inside the privat
 
 ## Schema
 
-The tables specify logical keys and indexed fields; remaining open or evolving payloads stay JSON. Use ordinal ID comparison, UTC timestamps and checked 64-bit counters. Keep indexed fields and JSON consistent in one transaction. Preserve supported fields, access checks, ordering, cursors and receipt identities. Foreign keys must not cascade away pending work or refer to external objects that can outlive a local row.
+The tables specify logical keys and indexed fields. Open or evolving payloads stay JSON. New SQLite JSON writes use the relaxed text encoder, which stores Cyrillic directly. Existing escaped rows remain readable and keep their stored byte count until updated. Use ordinal ID comparison, UTC timestamps and checked 64-bit counters. Keep indexed fields and JSON consistent in one transaction. Preserve supported fields, access checks, ordering, cursors and receipt identities. Foreign keys must not cascade away pending work or refer to external objects that can outlive a local row.
 
 | Table | Keys and contents |
 |---|---|

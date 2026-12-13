@@ -792,6 +792,7 @@ internal sealed partial class ReportStore
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "claimed" || (string?)item["delivery"]?["attemptId"] != attempt)
                 throw new InvalidOperationException("Delivery claim is not current");
+            if (sqlite is not null && (bool?)item["delivery"]!["dispatchStarted"] == true) return;
             item["delivery"]!["dispatchStarted"] = true; Save(entries);
         }
     }
@@ -880,6 +881,7 @@ internal sealed partial class ReportStore
             if (!allowed) throw new InvalidOperationException("Invalid report disposition transition");
             if (previous == status && status is "completed" or "failed" or "retained" && (string?)item["reason"] != reason) throw new InvalidOperationException("A terminal disposition is immutable");
             if (previous == "uncertain" && status != previous && string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Resolving uncertainty requires evidence");
+            if (sqlite is not null && previous == status && (string?)item["reason"] == reason) return;
             item["status"] = status; item["reason"] = reason;
             if (status is "completed" or "failed" or "retained" && previous != status) item["terminalAt"] = Now().ToUnixTimeMilliseconds();
             Save(entries);

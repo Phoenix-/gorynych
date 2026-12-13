@@ -7,6 +7,20 @@ namespace Gorynych.Tests;
 public sealed class ReportStoreTests
 {
     [TestMethod]
+    public void RepeatingSqliteReportDispositionDoesNotCommit()
+    {
+        const string reason = "\u041e\u0442\u043b\u043e\u0436\u0435\u043d\u043e";
+        var dir = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
+        var store = new ReportStore(dir, sqliteDatabase: db);
+        var id = store.Reserve(Identity("disposition")).ReportId;
+        using (var capture = Sealed(store, id, "body")) store.Commit(id, capture);
+        store.SetDisposition(id, "retained", reason);
+        store.SqliteForTests!.BeforeCommitForTests = () => Assert.Fail("An unchanged disposition must not commit");
+        store.SetDisposition(id, "retained", reason);
+        using var connection = StorageDatabase.Open(db);
+        StringAssert.Contains((string)StorageDatabase.Scalar(connection, "SELECT payload_json FROM reports")!, reason);
+    }
+    [TestMethod]
     public async Task BusyDatabaseWriterDoesNotHoldReportLockUntilFileLockTimeout()
     {
         var directory = TestDirs.New(); var path = Path.Combine(TestDirs.New(), "gorynych.db");

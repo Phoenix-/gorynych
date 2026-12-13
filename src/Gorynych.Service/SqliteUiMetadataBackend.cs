@@ -1,3 +1,4 @@
+using Gorynych.Acp;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 
@@ -66,7 +67,7 @@ internal sealed class SqliteUiMetadataBackend(string path)
         using (var cmd = db.CreateCommand())
         {
             cmd.Transaction = tx; cmd.CommandText = "INSERT INTO ui_state VALUES(1,$json,$write) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,write_id=excluded.write_id";
-            cmd.Parameters.AddWithValue("$json", header.ToJsonString()); cmd.Parameters.AddWithValue("$write", candidate); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$json", header.ToJsonString(AcpJson.TextOptions)); cmd.Parameters.AddWithValue("$write", candidate); cmd.ExecuteNonQuery();
         }
         beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke();
         try { tx.Commit(); writeId = candidate; }
@@ -99,7 +100,7 @@ internal sealed class SqliteUiMetadataBackend(string path)
             cmd.CommandText = table == "ui_groups"
                 ? "INSERT INTO ui_groups VALUES($id,$instance,$json) ON CONFLICT(group_id) DO UPDATE SET instance_id=excluded.instance_id,payload_json=excluded.payload_json"
                 : "INSERT INTO ui_sessions VALUES($id,$json) ON CONFLICT(session_id) DO UPDATE SET payload_json=excluded.payload_json";
-            cmd.Parameters.AddWithValue("$id", key); cmd.Parameters.AddWithValue("$json", value?.ToJsonString() ?? "null");
+            cmd.Parameters.AddWithValue("$id", key); cmd.Parameters.AddWithValue("$json", value?.ToJsonString(AcpJson.TextOptions) ?? "null");
             if (table == "ui_groups") cmd.Parameters.AddWithValue("$instance", (object?)(string?)value?["instanceId"] ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
@@ -119,7 +120,7 @@ internal sealed class SqliteUiMetadataBackend(string path)
             using var cmd = db.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = "INSERT INTO ui_legacy_aliases VALUES($project,$id,$json) ON CONFLICT(project,legacy_id) DO UPDATE SET payload_json=excluded.payload_json";
             cmd.Parameters.AddWithValue("$project", project); cmd.Parameters.AddWithValue("$id", key);
-            cmd.Parameters.AddWithValue("$json", value?.ToJsonString() ?? "null"); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$json", value?.ToJsonString(AcpJson.TextOptions) ?? "null"); cmd.ExecuteNonQuery();
         }
     }
 }
