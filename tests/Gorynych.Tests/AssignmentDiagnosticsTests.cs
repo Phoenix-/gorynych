@@ -165,7 +165,7 @@ public sealed class AssignmentDiagnosticsTests
             new JsonObject { ["source"] = "delegation", ["assignmentId"] = id, ["_meta"] = Auth() }).WaitAsync(Wait);
         try
         {
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "exact work",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "exact work",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "exact" } }).WaitAsync(Wait);
             await entered.Task.WaitAsync(Wait);
             service.ReplyMailbox.Accept("other", parent, child, "other work", delegation: true);
@@ -211,7 +211,7 @@ public sealed class AssignmentDiagnosticsTests
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = false; });
         agent.BeforePrompt = id => id == child ? Task.FromException(new JsonRpcException(JsonRpcException.InternalError, "native failure")) : Task.CompletedTask;
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "fails",
+        await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "fails",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "failed" } }).WaitAsync(Wait);
         await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("failed", parent)?["delivery"] == "failed", "failed native delivery").WaitAsync(Wait);
         var read = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment, new JsonObject { ["source"] = "delegation", ["assignmentId"] = "failed",
@@ -256,7 +256,7 @@ public sealed class AssignmentDiagnosticsTests
                 await LinkHarness.Until(() => service.Feed(child).HostCursor(route.HostId!) > prior, "native status observed").WaitAsync(Wait);
             }
             await Status("idle"); // precedes the initial turn and must not carry over
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "assignment",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "assignment",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = "strict-idle" } }).WaitAsync(Wait);
             if (variant == 3)
             {
@@ -386,7 +386,7 @@ public sealed class AssignmentDiagnosticsTests
             var token = service.Store.Get(parent)!.PeerToken;
             async Task<JsonNode?> Read() => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment, new JsonObject
                 { ["source"] = "delegation", ["assignmentId"] = "early-e2e", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } }).WaitAsync(Wait);
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "early e2e",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "early e2e",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = "early-e2e" } }).WaitAsync(Wait);
             await arrived.Task.WaitAsync(Wait); await processed.Reader.ReadAsync().AsTask().WaitAsync(Wait);
             await LinkHarness.Until(() => service.Feed(child).EarlyIdleStateForTests.Seen, "confirmation staged before durable terminal").WaitAsync(Wait);
@@ -495,7 +495,7 @@ public sealed class AssignmentDiagnosticsTests
             var parent = await HostTests.NewSession(client); child = await HostTests.NewSession(client);
             service.Store.Update(child, "codex", r => { r.ParentSessionId = parent; r.ReportToParent = false; });
             var token = service.Store.Get(parent)!.PeerToken;
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "queued idle",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "queued idle",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = "queued-idle" } }).WaitAsync(Wait);
             await held.Task.WaitAsync(Wait);
             await fake.Rpc!.SendNotificationAsync("thread/status/changed", new JsonObject { ["threadId"] = child,
@@ -527,7 +527,7 @@ public sealed class AssignmentDiagnosticsTests
             var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
             service.Store.Update(child, "codex", r => { r.ParentSessionId = parent; r.ReportToParent = false; });
             var token = service.Store.Get(parent)!.PeerToken;
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "early idle",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "early idle",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = "early-idle" } }).WaitAsync(Wait);
             await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("early-idle", parent)?["delivery"] == "delivered", "delegation delivered").WaitAsync(Wait);
             await LinkHarness.Until(() => service.Feed(child).TurnGate.CurrentCount == 1, "delegation ended").WaitAsync(Wait);

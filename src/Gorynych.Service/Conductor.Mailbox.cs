@@ -267,30 +267,12 @@ public sealed partial class Conductor
             var machine = (string?)request.Params?["machine"];
             if (await SendMachineMessageAsync(sender, targetOrMessage, text, requestId, machine, ct) is { } remote) return remote;
         }
-        if (reply && mailbox.FindAddress(targetOrMessage) is null && Feed(sender).CurrentOpinion == targetOrMessage)
-        {
-            var result = await ReplyAsync(request, ct);
-            if ((bool?)result?["delivered"] != true) throw new JsonRpcException(JsonRpcException.InvalidParams, "Legacy request is no longer open.");
-            return new JsonObject { ["messageId"] = targetOrMessage, ["status"] = "legacy_delivered", ["durable"] = false, ["delivery"] = "queue" };
-        }
         var childMessage = !reply && store.Get(targetOrMessage) is { Deleted: false } child && child.ParentSessionId == sender;
         var retainedMessage = mailbox.Find(requestId);
         var hasAssignment = retainedMessage is null ? childMessage && store.Get(targetOrMessage)?.SpawnAssignment is not null :
             (bool?)retainedMessage["spawnAssignment"] == true;
         return await AcceptMailboxAsync(sender, targetOrMessage, text, requestId, reply, ct, delegation: hasAssignment,
             spawnContinuation: hasAssignment, parentMessage: retainedMessage is null ? childMessage && !hasAssignment : (bool?)retainedMessage["parentMessage"] == true, requestedDelivery: delivery);
-    }
-
-    internal async Task<JsonNode?> DelegateTaskAsync(JsonRpcRequest request, CancellationToken ct)
-    {
-        var sender = MailboxPeer(request);
-        var requestId = RequiredMailboxText(request.Params?["_meta"], GorynychProtocol.MetaMessageRequestId);
-        var target = RequiredMailboxText(request.Params, "sessionId");
-        var text = RequiredMailboxText(request.Params, "text");
-        if (sender == target || store.Get(target) is not { Deleted: false } child || child.ParentSessionId != sender)
-            throw new JsonRpcException(JsonRpcException.InvalidParams,
-                "Delegation is only available to your immediate child. Use send_message for ordinary peers.");
-        return await AcceptMailboxAsync(sender, target, text, requestId, false, ct, delegation: true);
     }
 
     // Outside callers are authenticated by their private shim's bearer identity, never by

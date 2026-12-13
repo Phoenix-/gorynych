@@ -53,25 +53,6 @@ public sealed class ConductorOptions
     public TimeSpan ActivityNoticeInterval { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// While an agent outside Gorynych waits for an answer, how often it gets a progress
-    /// notification at the latest, so its host does not take the call for idle.
-    /// </summary>
-    public TimeSpan OutsideProgressInterval { get; init; } = TimeSpan.FromSeconds(60);
-
-    /// <summary>
-    /// After a restart, how long an asker that comes back for an answer (<c>gorynych/reclaim</c>), or a
-    /// reply to a question an earlier service asked, waits for the host answering it to come back:
-    /// hosts dial the next service within a second or two of its start.
-    /// </summary>
-    public TimeSpan ReclaimWait { get; init; } = TimeSpan.FromSeconds(15);
-
-    /// <summary>How long an answer no asker came back for is kept (<c>gorynych/reclaim</c>).</summary>
-    public TimeSpan ReclaimKeep { get; init; } = TimeSpan.FromMinutes(10);
-
-    /// <summary>How often the answers kept past <see cref="ReclaimKeep"/> are looked for and dropped.</summary>
-    public TimeSpan ReclaimSweep { get; init; } = TimeSpan.FromMinutes(1);
-
-    /// <summary>
     /// How long a session stays loaded in its agent once it is idle (no turn running, no operation
     /// registered) with no client attached; then it is closed there. Zero closes it at once.
     /// </summary>
@@ -204,7 +185,6 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly CancellationTokenSource shutdown = new();
     readonly ConcurrentDictionary<string, string> peerTokens = new(StringComparer.Ordinal);   // token -> session
     readonly ConcurrentDictionary<string, string> sessionTokens = new(StringComparer.Ordinal); // session -> token
-    readonly ConcurrentDictionary<string, PendingOpinion> pendingOpinions = new(StringComparer.Ordinal); // message_id -> request
     readonly ConcurrentDictionary<string, ClientConnection> steerOrigins = new(StringComparer.Ordinal); // internal token -> sender, for a host record
     readonly ConcurrentDictionary<string, SteerJournalCallback> steerCallbacks = new(StringComparer.Ordinal);
     sealed class SteerJournalCallback(Action<SessionFeed.SteeredTurn?, string>? callback, JsonRpcConnection source, string? idempotencyKey)
@@ -222,9 +202,6 @@ public sealed partial class Conductor : IAsyncDisposable
             { Failure = e; }
         }
     }
-    // askId -> a question an asker named: one this service asks (Own), or one an earlier service asked that a host answers or answered
-    readonly ConcurrentDictionary<string, Reclaim> reclaims = new(StringComparer.Ordinal);
-    readonly System.Diagnostics.Stopwatch sinceStart = System.Diagnostics.Stopwatch.StartNew();
     readonly ConcurrentDictionary<string, byte> removed = new(StringComparer.Ordinal); // deleted in this run
     readonly List<string> startupDrafts;
     readonly ConcurrentDictionary<Task, byte> cleanups = new();
@@ -236,8 +213,6 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly SemaphoreSlim autoTitleGate = new(4, 4); // bounded asks to adapters; generation itself is bounded there
     readonly SemaphoreSlim archiveGate = new(1, 1); // archive changes, so their session_info_updates keep the flag's order
 
-    long opinionCount;
-    readonly string runTag = GorynychProtocol.NewRunTag(); // in message IDs: m<tag>-<n>
     long spawnCount;
 
     /// <summary>
@@ -273,7 +248,7 @@ public sealed partial class Conductor : IAsyncDisposable
         store.Changed = OnRecordChanged;
         store.Removed = r => { if (r.Listed) AnnounceList(r.SessionId, r.Agent, "removed"); };
         store.Active = AnnounceActivity;
-        Outside = new OutsideService(this, options.OutsideProgressInterval);
+        Outside = new OutsideService(this);
         stoppedAgents = new HashSet<string>(options.StoppedAgents.Where(agents.ContainsKey), StringComparer.Ordinal);
         // A session's peer token outlives this run: the agent's peers server (in a host) keeps it.
         foreach (var r in store.All())
@@ -381,10 +356,6 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if ((string?)report["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
             Volatile.Write(ref reportRecoveryFailure, receiptFailure);
-        // The questions it is answering for an earlier service: their askers come back for the answers.
-        foreach (var ask in (report["asks"] as JsonArray ?? []).OfType<JsonObject>())
-            if ((string?)ask["askId"] is { } askId && (string?)ask["sessionId"] is { } asked && !removed.ContainsKey(asked) && !IsOwn(askId))
-                AdoptAsk(host, askId, asked, (string?)ask["opinion"], (string?)ask["from"]);
         foreach (var turn in (report["turns"] as JsonArray ?? []).OfType<JsonObject>())
         {
             if ((string?)turn["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) continue;
@@ -973,7 +944,6 @@ public sealed partial class Conductor : IAsyncDisposable
         Exception? failure = report["error"] is JsonObject error
             ? new JsonRpcException(error["code"] is JsonValue c && c.TryGetValue<int>(out var code) ? code : JsonRpcException.InternalError, (string?)error["message"] ?? "the prompt failed")
             : null;
-        if ((string?)report["askId"] is { } askId && !IsOwn(askId)) EndAskTurn(askId, feed, (string?)report["opinion"], (string?)report["from"], failure);
         KeepMark(feed, result);
         if (promptId is not null)
         {
@@ -1605,7 +1575,6 @@ public sealed partial class Conductor : IAsyncDisposable
             if (feed.PendingRequests > 0) reasons.Add("an approval or form waits for an answer");
             if (feed.Asking > 0) reasons.Add("an approval or form waits for an answer (the agent is asking)");
             if (feed.HasSteeringInFlight) reasons.Add("a steer is on its way");
-            if (feed.CurrentOpinion is { } opinion) reasons.Add($"it is answering opinion request {opinion}");
             if (feed.Adopted is not null) reasons.Add("a turn adopted from a host is running");
             if (feed.Users > 0 && reasons.Count == 0) reasons.Add("an operation is in progress");
             if (reasons.Count == 0) continue;
@@ -1809,11 +1778,6 @@ public sealed partial class Conductor : IAsyncDisposable
             if (@params is JsonObject record) await OnSteerAcceptedAsync(record, source);
             return;
         }
-        if (method == GorynychProtocol.MethodAskAnswered)
-        {
-            if (@params is JsonObject report) OnAskAnswered(report);
-            return;
-        }
         var sessionId = (string?)@params?["sessionId"];
         if (sessionId is null || removed.ContainsKey(sessionId)) return;
         var supportsSubagents = host.Name is "codex" or "claude" || host.Name == "codex-acp" && host.IsUpstreamV2(source);
@@ -1948,7 +1912,7 @@ public sealed partial class Conductor : IAsyncDisposable
             var mark = update["_meta"]?[GorynychProtocol.MetaHistoryMark]?.DeepClone();
             if (!feed.IsRepeatedTitle(update))
             {
-                feed.TagOpinionTurn(update);
+                feed.CaptureTurnText(update);
                 await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update));
             }
             SetMark(feed, mark);
@@ -5337,8 +5301,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// agent's text, whatever the agent believes.
     /// </summary>
     static string? WhyAskedAnyway(SessionFeed feed) =>
-        feed.CurrentOpinion is not null ? "this turn answers another session's question"
-        : !feed.ClientTurn ? "this turn did not start with a prompt from the user"
+        !feed.ClientTurn ? "this turn did not start with a prompt from the user"
         : feed.HasOtherSessionText ? "another session's text (a question or a report) came into this turn, or the turn did not start with a prompt from the user"
         : null;
 
@@ -5513,8 +5476,8 @@ public sealed partial class Conductor : IAsyncDisposable
         RequestPermissionOutcome outcome;
         try
         {
-            outcome = await AskPersonAsync(use.Feed, use.Record, callId, $"Ask {Who(asked)} for an opinion",
-                new JsonObject { ["session_id"] = asked.SessionId, ["question"] = question },
+            outcome = await AskPersonAsync(use.Feed, use.Record, callId, $"Send message to {Who(asked)}",
+                new JsonObject { ["session_id"] = asked.SessionId, ["text"] = question },
                 $"{question}\n\nThat session runs in full access, so it could act on this request without asking you; this session does not.",
                 allow, new PermissionOption { OptionId = "decline", Name = "Don't ask", Kind = PermissionOptionKind.RejectOnce }, ct);
         }
@@ -5533,8 +5496,8 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             await EndSpawnCardAsync(use.Feed, use.Record, callId, ToolCallStatus.Failed, "Not done: the user declined.");
             throw new JsonRpcException(JsonRpcException.InvalidRequest,
-                $"The user declined to let this session ask session_id {asked.SessionId}, so it was not asked: that session runs in " +
-                "full access and this one does not, so the user approves each such question. Go on without its opinion, or ask the user.");
+                $"The user declined to send to session_id {asked.SessionId}: that session runs in " +
+                "full access and this one does not, so the user approves each such message.");
         }
         await EndSpawnCardAsync(use.Feed, use.Record, callId, ToolCallStatus.Completed, "Allowed by the user.");
     }
@@ -6397,295 +6360,6 @@ public sealed partial class Conductor : IAsyncDisposable
         return result;
     }
 
-    // ---------------------------------------------------------------- opinions between agents
-
-    /// <summary>
-    /// <c>_gorynych/opinion</c>: asks the agent of <c>sessionId</c> for an opinion. A call from
-    /// the peers MCP server carries its token, which names the asking session and its agent.
-    /// </summary>
-    /// <param name="linkGone">Whether the asker's link to the service is gone (<see cref="AskAsync"/>).</param>
-    internal async Task<JsonNode?> OpinionAsync(JsonRpcRequest request, CancellationToken ct, Func<bool>? linkGone = null)
-    {
-        var target = (string?)request.Params?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "sessionId is required");
-        var text = (string?)request.Params?["text"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "text is required");
-        var sender = (string?)request.Params?["sender"];
-        string? from = null;
-        if ((string?)request.Params?["_meta"]?[GorynychProtocol.MetaPeerToken] is { } token)
-        {
-            from = peerTokens.TryGetValue(token, out var sid) ? sid : throw new JsonRpcException(JsonRpcException.InvalidRequest, "Unknown peer token");
-            if (from == target)
-                throw new JsonRpcException(JsonRpcException.InvalidParams,
-                    $"\"{target}\" is this session's own session_id; ask_agent asks another session." + AskableHint(from));
-            sender = $"peer_{store.Get(from)?.Agent ?? "agent"}";
-        }
-        var askId = (string?)request.Params?["_meta"]?[GorynychProtocol.MetaAskId];
-        if (askId is not null && request.Params?["_meta"]?[GorynychProtocol.MetaReclaim] is JsonValue r && r.TryGetValue<bool>(out var reclaim) && reclaim)
-            return await ReclaimAsync(askId, target, from, ct);
-        if (from is not null && Feed(from).CurrentOpinion is { } answering)
-            throw new JsonRpcException(JsonRpcException.InvalidRequest,
-                $"This session is answering opinion request {answering}, so it cannot ask another session during this turn. " +
-                $"Send your answer with the reply tool, passing message_id \"{answering}\"; if another opinion would help, say so in the answer.");
-        // The asked agent sees who asks by the asking session's real ID, which it can pass to ask_agent;
-        // sender (peer_claude) is only a label for GUIs.
-        var origin = from is not null && store.Get(from) is { } asking ? $"from {Who(asking)}" : $"from {sender ?? "a Gorynych client"}";
-        return await AskAsync(target, text, new Asker(from, sender ?? "peer_agent", origin, Outside: null, askId), onState: null, ct, linkGone);
-    }
-
-    /// <summary>
-    /// Who asks for an opinion: a session (<see cref="From"/>, named by its peer token), an agent
-    /// outside Gorynych (<see cref="Outside"/>, the host object of <c>_gorynych/mcp_message</c>), or
-    /// a client. <see cref="Origin"/> is how the request's first line names the asker.
-    /// </summary>
-    /// <param name="AskId">The asker's own name for the question (<c>gorynych/askId</c>), passed on to the host, by which the asker
-    /// takes the answer from the next service should this one restart meanwhile.</param>
-    internal sealed record Asker(string? From, string Sender, string Origin, JsonObject? Outside, string? AskId = null)
-    {
-        /// <summary>An agent asks, so errors say how to recover.</summary>
-        public bool IsAgent => From is not null || Outside is not null;
-    }
-
-    /// <summary>
-    /// Asks <paramref name="target"/> for an opinion on behalf of <paramref name="asker"/>: through
-    /// its agent's live-note path when it has one and runs, else in a turn, waking the session for
-    /// it if needed. <paramref name="onState"/> hears each change of state (waiting for the running
-    /// turn, starting the session, asked), for an outside agent's progress notifications.
-    /// </summary>
-    /// <param name="linkGone">Asked when <paramref name="ct"/> is cancelled: whether the asker's link to the service
-    /// is gone (rather than the asker withdrawing its question). A question the asker named (<see cref="Asker.AskId"/>)
-    /// then goes on, and the asker takes its answer when it comes back (<see cref="ReclaimAsync"/>).</param>
-    internal async Task<JsonNode?> AskAsync(string target, string text, Asker asker, Action<string>? onState, CancellationToken ct, Func<bool>? linkGone = null)
-    {
-        if (Draining) throw Restarting();
-        if (asker.AskId is not { } askId) return await AskOnceAsync(target, text, asker, onState, ct);
-        // Asked here: what a host reports of it is this service's own. It is kept by its askId, and runs
-        // whatever becomes of the asker's link: an asker that lost it comes back for the answer, as after a restart.
-        var own = new Reclaim(target, asker.From, own: true);
-        if (!reclaims.TryAdd(askId, own))
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, $"The question {askId} is being asked already.");
-        KeepSweeping();
-        var withdraw = new CancellationTokenSource();
-        // The asker withdrew it ($/cancel_request on a link that stays): so does the service, at once. The
-        // connection cancels the request in its read loop, so the question is withdrawn before the asker's
-        // next message is read, and an answer that comes later is no answer to take. A link that dropped is
-        // closed before its requests are cancelled: then the question goes on, for the asker to take.
-        // The callback lives as long as the question, not this call: the wait below registers on the token
-        // after it, so its callback runs first and may end this call within the cancel.
-        var withdrawn = ct.Register(() =>
-        {
-            if (linkGone?.Invoke() == true) return;
-            own.Fail(new OperationCanceledException($"question {askId} was withdrawn by its asker"));
-            withdraw.Cancel();
-        });
-        var listening = new StrongBox<bool>(true); // progress is for an asker still waiting here
-        var run = Task.Run(() => AskOnceAsync(target, text, asker, onState is null ? null : s =>
-        {
-            if (!Volatile.Read(ref listening.Value)) return;
-            try { onState(s); }
-            catch (Exception e) { ServiceLog.Warn($"opinion: progress of question {askId} not sent: {e.Message}"); }
-        }, withdraw.Token));
-        _ = run.ContinueWith(t =>
-        {
-            withdrawn.Dispose();
-            if (t.IsCompletedSuccessfully) own.Give(t.Result);
-            else own.Fail(t.Exception?.InnerException ?? new OperationCanceledException("the question was withdrawn"));
-        }, TaskScheduler.Default);
-        try
-        {
-            var answer = await own.Answer.Task.WaitAsync(ct);
-            // The link went as the answer came: it stays for the asker to take when it comes back.
-            if (linkGone?.Invoke() == true) throw new IOException($"the asker of question {askId} is gone; its answer waits for it");
-            if (!own.TryTake()) throw AskLost(target);
-            return answer;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            if (options.AskWaitEnded is { } ended) await ended(askId);
-            ServiceLog.Info(linkGone?.Invoke() == true
-                ? $"opinion: the asker of question {askId} to {target} lost its link; the question goes on for it to take"
-                : $"opinion: the asker withdrew question {askId} to {target}");
-            throw;
-        }
-        catch (Exception e) when (e is not OperationCanceledException && own.Answer.Task.IsFaulted)
-        {
-            // It failed: said once, here, unless an asker that came back took the failure already.
-            if (!own.TryTake()) throw AskLost(target);
-            throw;
-        }
-        finally
-        {
-            Volatile.Write(ref listening.Value, false);
-        }
-    }
-
-    async Task<JsonNode?> AskOnceAsync(string target, string text, Asker asker, Action<string>? onState, CancellationToken ct)
-    {
-        var use = await UseAskedAsync(target, asker, ct);
-        var turnHasUse = false; // an opinion turn releases the use when the turn ends, which may be after the answer
-        var unload = false; // the person declined a question into a session this call loaded only for it
-        try
-        {
-            var record = use.Record;
-            JsonRpcConnection rpc;
-            var woken = false; // by this call, so a failed turn is a failure to start
-            try
-            {
-                // Not loaded in its agent: loaded now, and unloaded again after its idle timer.
-                woken = !HostOf(record).IsLive(target);
-                if (woken) onState?.Invoke(StartingState(target));
-                (rpc, _) = await EnsureLiveAsync(record, ct);
-            }
-            catch (Exception e) when (asker.IsAgent && e is not OperationCanceledException)
-            {
-                // Held by another app (its agent says so: _gorynych/open_elsewhere): only closing it there helps.
-                if ((await OpenElsewhereAsync([record], ct)).GetValueOrDefault(record.SessionId) is { } holder)
-                    throw OpenElsewhereError(record, holder, asker, e);
-                throw CouldNotStart(record, e, asker);
-            }
-            // Open for reading only, as an agent opens one another app holds: it takes no question, said at once.
-            if (asker.IsAgent && use.Feed.ReadOnly is { } readOnly)
-            {
-                unload = woken;
-                var why = new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
-                throw readOnly.OpenElsewhere is { } holder ? OpenElsewhereError(record, holder, asker, why) : CouldNotStart(record, why, asker);
-            }
-            // Its mode now, as its agent reports it once it is loaded: for a session that was not, the
-            // mode it was loaded in. An agent outside Gorynych is approved by its own host.
-            var confirmed = false;
-            if (asker.From is { } from && InFullAccess(target) && !InFullAccess(from))
-            {
-                try
-                {
-                    await ConfirmAskIntoFullAccessAsync(from, record, text, ct);
-                }
-                catch
-                {
-                    unload = woken;
-                    throw;
-                }
-                confirmed = true;
-            }
-            ServiceLog.Info($"opinion: {asker.From ?? asker.Sender} asks {record.Agent} {target}");
-            var forwarded = new JsonObject
-            {
-                ["sessionId"] = target,
-                ["text"] = $"[Opinion request · {asker.Origin}]\n{text}",
-                ["sender"] = asker.Sender,
-                ["_meta"] = AskerMeta(asker), // for the user message the agent reports for it
-            };
-            if (asker.From is not null) forwarded["fromSessionId"] = asker.From;
-            // For the host, which keeps the answer for the next service if this one goes before it comes.
-            if (asker.AskId is not null) forwarded["askId"] = asker.AskId;
-            // A live-note path answers at once when its agent cannot take the request, so it counts
-            // as asked only after a moment.
-            using var askedLater = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var markedBefore = false; long markVersion = 0;
-            if (onState is not null)
-                _ = Task.Delay(TimeSpan.FromMilliseconds(500), askedLater.Token)
-                    .ContinueWith(t => { if (!t.IsCanceled) onState(AskedState(target)); }, TaskScheduler.Default);
-            try
-            {
-                // Serialize the live-note handoff with a user stop. A held request waits
-                // without occupying the session's turn gate.
-                Task<JsonNode?> response;
-                while (true)
-                {
-                    await use.Feed.ForwardGate.WaitAsync(ct);
-                    TaskCompletionSource? waiter = null;
-                    try
-                    {
-                        if (use.Feed.Retired) throw NotFound(target);
-                        if (store.Get(target)?.Hold is not null)
-                            waiter = heldTurnWaiters.GetOrAdd(target, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-                        else
-                        {
-                            markedBefore = use.Feed.MarkOtherSessionText(out markVersion);
-                            response = await rpc.StartRequestAsync(GorynychProtocol.MethodOpinion, forwarded, ct);
-                            break;
-                        }
-                    }
-                    finally { use.Feed.ForwardGate.Release(); }
-                    await waiter.Task.WaitAsync(ct);
-                }
-                var answer = await response.WaitAsync(ct);
-                if (record.Draft)
-                {
-                    // It answered, so it has history now.
-                    try { Promote(record); }
-                    catch (JsonRpcException e) { ServiceLog.Warn($"{record.Agent} {target}: {e.Message}"); }
-                }
-                return answer;
-            }
-            catch (JsonRpcException e) when (e.Code is JsonRpcException.MethodNotFound or JsonRpcException.InvalidRequest)
-            {
-                // No live-note path (Kimi), or the agent is not running (Claude refuses while its process
-                // is down): ask in a turn, which in the second case starts the agent just for it.
-                use.Feed.UnmarkOtherSessionText(markedBefore, markVersion);
-                askedLater.Cancel();
-                if (e.Code == JsonRpcException.InvalidRequest)
-                {
-                    woken = true;
-                    onState?.Invoke(StartingState(target));
-                }
-                turnHasUse = true;
-                return await OpinionTurnAsync(use, rpc, asker, text, woken, confirmed, onState, ct);
-            }
-            finally
-            {
-                askedLater.Cancel();
-            }
-        }
-        finally
-        {
-            if (!turnHasUse) use.Dispose(); // closes the session again if the service woke it for this
-            if (unload) await UnloadNowAsync(use.Feed);
-        }
-    }
-
-    /// <summary>Who asks, in the <c>_meta</c> keys the journal keeps on a request: the same on the live-note path as in a turn.</summary>
-    static JsonObject AskerMeta(Asker asker)
-    {
-        var meta = new JsonObject { [GorynychProtocol.MetaSender] = asker.Sender };
-        if (asker.From is not null) meta[GorynychProtocol.MetaFromSessionId] = asker.From;
-        if (asker.Outside is not null) meta[GorynychProtocol.MetaOutside] = asker.Outside.DeepClone();
-        return meta;
-    }
-
-    static string WaitingState(string sessionId) => $"Waiting for session_id {sessionId} to finish its running turn.";
-    static string StartingState(string sessionId) => $"Starting session_id {sessionId} to answer.";
-    static string AskedState(string sessionId) => $"Asked session_id {sessionId}; waiting for its answer.";
-
-    /// <summary>For an agent that asks: the asked session could not be started (or failed at once after it was).</summary>
-    /// <summary>For an agent that asks: the asked session is open in another app, which holds it.</summary>
-    static JsonRpcException OpenElsewhereError(SessionRecord record, string holder, Asker asker, Exception e) =>
-        new(e is JsonRpcException rpc ? rpc.Code : JsonRpcException.InvalidRequest,
-            $"{Who(record)} is open in {holder}, which holds it, so it cannot be asked until it is closed there. " +
-            $"Ask another session from {(asker.Outside is not null ? "list_sessions" : "list_agents")}, or ask the user to close it in {holder}.");
-
-    static JsonRpcException CouldNotStart(SessionRecord record, Exception e, Asker asker)
-    {
-        var reason = e.Message.TrimEnd();
-        if (!reason.EndsWith('.')) reason += ".";
-        return new JsonRpcException(e is JsonRpcException rpc ? rpc.Code : JsonRpcException.InternalError,
-            $"{Who(record)} could not be started to answer: {reason} " + (asker.Outside is not null
-                ? "Ask another session from list_sessions, or ask the user to open that session in Gorynych and check it."
-                : "Ask another session from list_agents, or ask the user to open that session and check it."));
-    }
-
-    /// <summary>The asked session; for an agent that asks, an unknown ID fails with the IDs it can pass instead.</summary>
-    async Task<SessionUse> UseAskedAsync(string target, Asker asker, CancellationToken ct)
-    {
-        try
-        {
-            return await UseAsync(target, ct);
-        }
-        catch (JsonRpcException e) when (asker.IsAgent && e.Code == JsonRpcException.ResourceNotFound)
-        {
-            throw new JsonRpcException(JsonRpcException.ResourceNotFound, asker.Outside is not null
-                ? UnknownToOutside(target)
-                : $"No session \"{target}\". Pass an exact session_id from list_agents." + AskableHint(asker.From!));
-        }
-    }
-
     /// <summary>What an agent outside Gorynych is told for a session ID that names no session.</summary>
     internal string UnknownToOutside(string target) =>
         $"No session \"{target}\". Pass an exact session_id from list_sessions." + Hint(" Sessions in Gorynych:",
@@ -6694,7 +6368,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     /// <summary>
     /// How a message the service puts in front of an agent names a session: its exact ID, labelled
-    /// <c>session_id</c> so the agent can pass it to <c>ask_agent</c>, then its agent and title.
+    /// <c>session_id</c> so the agent can pass it to <c>send_message</c>, then its agent and title.
     /// </summary>
     internal static string Who(SessionRecord r) =>
         $"session_id {r.SessionId} ({r.Agent}" + (r.Title is { Length: > 0 } title ? $", \"{Shorten(title).Replace('"', '\'')}\"" : "") + ")";
@@ -6707,14 +6381,10 @@ public sealed partial class Conductor : IAsyncDisposable
 
     /// <summary>
     /// The sessions <paramref name="self"/> lists with <c>list_agents</c>: the others with history,
-    /// archived ones only when asked for (<c>ask_agent</c> reaches those too).
+    /// archived ones only when requested (<c>send_message</c> reaches those too).
     /// </summary>
     IEnumerable<(SessionRecord Record, bool Live)> Askable(string? self, bool includeArchived = false) =>
         WithHistory().Where(c => c.Record.SessionId != self && (includeArchived || !c.Record.Archived));
-
-    /// <summary>For a peer tool's error: the first sessions the caller can ask, so it can retry with an exact ID.</summary>
-    string AskableHint(string self) => Hint(" Sessions you can ask:", Askable(self).Select(c => c.Record), self,
-        "\n- and more: list_agents shows them all", " There is no other session to ask now.");
 
     /// <summary>For <c>archive_session</c>'s error: the sessions it can archive, the caller's own first.</summary>
     string ArchivableHint(string self) => Hint(" Sessions you can archive:",
@@ -6735,399 +6405,6 @@ public sealed partial class Conductor : IAsyncDisposable
         if (list.Count > Shown) hint.Append(more);
         return hint.ToString();
     }
-
-    /// <summary>
-    /// Asks an agent without a live-note path (Kimi), or one that is not running (Claude), in an
-    /// ordinary <c>session/prompt</c> turn, marked with the asking session and a <c>message_id</c>.
-    /// The turn waits for the session's current turn, since ACP cannot inject into a running one.
-    /// The answer is the agent's <c>reply</c> tool call (<c>_gorynych/reply</c>), or else the turn's
-    /// own text. Takes over <paramref name="use"/> and releases it when the turn ends.
-    /// </summary>
-    /// <param name="woken">The service loaded or started the session for its turns, so a failure here is a failure to start.</param>
-    /// <param name="confirmed">The person was already asked about this question going into full access.</param>
-    async Task<JsonNode?> OpinionTurnAsync(SessionUse use, JsonRpcConnection rpc, Asker asker, string question,
-        bool woken, bool confirmed, Action<string>? onState, CancellationToken ct)
-    {
-        var record = use.Record;
-        var feed = use.Feed;
-        var messageId = $"m{runTag}-{Interlocked.Increment(ref opinionCount)}";
-        var pending = new PendingOpinion(record.SessionId);
-        pendingOpinions[messageId] = pending;
-        var turnStarted = false;
-        var unload = false; // declined: the session this call woke goes again at once
-        try
-        {
-        RetryOpinionAfterHold:
-            if (feed.TurnGate.CurrentCount == 0) onState?.Invoke(WaitingState(record.SessionId));
-            await feed.TurnGate.WaitAsync(ct);
-            // Either session's mode may have changed while the question waited for the turn: checked
-            // again, and asked, with the turn let go meanwhile, if it was not asked before.
-            if (!confirmed && asker.From is { } from && InFullAccess(record.SessionId) && !InFullAccess(from))
-            {
-                feed.TurnGate.Release();
-                try
-                {
-                    await ConfirmAskIntoFullAccessAsync(from, record, question, ct);
-                }
-                catch
-                {
-                    unload = woken;
-                    throw;
-                }
-                if (feed.TurnGate.CurrentCount == 0) onState?.Invoke(WaitingState(record.SessionId));
-                await feed.TurnGate.WaitAsync(ct);
-            }
-            Task turnDone;
-            string? askedPromptId = null; // once its message is out
-            var waitingForHold = false;
-            feed.Activity.Begin();
-            try
-            {
-                if (feed.Retired) throw NotFound(record.SessionId);
-                record = Promote(record);
-                rpc = await RpcForTurnAsync(record, rpc, ct, forAgent: true);
-                var text = OpinionPrompt(asker, messageId, question);
-                var meta = new JsonObject
-                {
-                    [GorynychProtocol.MetaOrigin] = "peer",
-                    [GorynychProtocol.MetaSender] = asker.Sender,
-                    [GorynychProtocol.MetaOpinion] = messageId,
-                };
-                if (asker.From is not null) meta[GorynychProtocol.MetaFromSessionId] = asker.From;
-                if (asker.Outside is not null) meta[GorynychProtocol.MetaOutside] = asker.Outside.DeepClone();
-                var askedId = SessionFeed.NewMessageId();
-                var promptId = ServicePromptId(askedId);
-                meta[GorynychProtocol.MetaPromptId] = promptId;
-                var asked = AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
-                {
-                    Content = new TextContent { Text = text }, MessageId = askedId, Meta = meta,
-                })!.AsObject();
-                Task<JsonNode?> response;
-                await feed.ForwardGate.WaitAsync(CancellationToken.None);
-                var forwardHeld = true;
-                try
-                {
-                    if (store.Get(record.SessionId)?.Hold is not null)
-                    {
-                        var waiter = heldTurnWaiters.GetOrAdd(record.SessionId, _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-                        feed.ForwardGate.Release(); forwardHeld = false;
-                        feed.Activity.End(); feed.TurnGate.Release();
-                        waitingForHold = true;
-                        await waiter.Task.WaitAsync(ct);
-                        goto RetryOpinionAfterHold;
-                    }
-                    await feed.PublishAsync(asked, except: null, () => store.Touch(record.SessionId));
-                    askedPromptId = promptId;
-                    feed.BeginOpinionTurn(messageId);
-                    var promptMeta = meta.DeepClone().AsObject();
-                    // For the host, as on the live-note path; not journaled with the request.
-                    if (asker.AskId is not null) promptMeta[GorynychProtocol.MetaAskId] = asker.AskId;
-                    response = await rpc.StartRequestAsync(AcpMethods.Agent.SessionPrompt, WithMessageId(AcpJson.ToNode(new PromptRequest
-                    {
-                        SessionId = record.SessionId,
-                        Prompt = [new TextContent { Text = text }],
-                        Meta = promptMeta,
-                    }), askedId), CancellationToken.None);
-                }
-                finally
-                {
-                    if (forwardHeld) feed.ForwardGate.Release();
-                }
-                turnDone = response.ContinueWith(async t =>
-                {
-                    try
-                    {
-                        if (t.IsCompletedSuccessfully) KeepMark(feed, t.Result);
-                        // The end of its turn, before the session takes the next one; one that goes on in a
-                        // host a restart leaves running is marked by the next service.
-                        var failure = t.Exception?.InnerException;
-                        if (!LivesOnInHost(failure)) await MarkPromptEndAsync(feed, promptId, t.IsCompletedSuccessfully ? t.Result : null, failure);
-                    }
-                    finally
-                    {
-                        pending.TurnText = feed.EndOpinionTurn();
-                        pending.TurnError = t.Exception?.InnerException;
-                        feed.Activity.End();
-                        feed.TurnEnded();
-                        feed.TurnGate.Release();
-                        use.Dispose(); // the turn may end after the answer: the session's idle time starts only now
-                    }
-                }, TaskScheduler.Default).Unwrap();
-                turnStarted = true;
-                onState?.Invoke(AskedState(record.SessionId));
-            }
-            catch (Exception e) when (!turnStarted)
-            {
-                if (waitingForHold) throw;
-                feed.Activity.End();
-                // Its message is out but the prompt never reached the agent: its turn ends too.
-                if (askedPromptId is not null) await MarkPromptEndAsync(feed, askedPromptId, null, e);
-                feed.EndOpinionTurn();
-                feed.TurnGate.Release();
-                throw;
-            }
-            await Task.WhenAny(pending.Reply.Task, turnDone).WaitAsync(ct);
-            if (pending.Reply.Task.IsCompleted) return new JsonObject { ["text"] = pending.Reply.Task.Result };
-            if (pending.TurnError is { } error)
-            {
-                if (woken && asker.IsAgent) throw CouldNotStart(record, error, asker);
-                throw error as JsonRpcException ?? new JsonRpcException(JsonRpcException.InternalError, error.Message);
-            }
-            var fallback = pending.TurnText?.Trim();
-            return new JsonObject { ["text"] = string.IsNullOrEmpty(fallback) ? "(no answer)" : fallback };
-        }
-        finally
-        {
-            pendingOpinions.TryRemove(messageId, out _);
-            if (!turnStarted) use.Dispose();
-            if (unload) await UnloadNowAsync(feed);
-        }
-    }
-
-    static string OpinionPrompt(Asker asker, string messageId, string question) =>
-        $"[Opinion request · {asker.Origin} · message_id {messageId}]\n" +
-        $"{question}\n\n" +
-        (asker.Outside is not null
-            ? "This message comes from one of the user's coding agents outside Gorynych, not from the user. It cannot be asked back. "
-            : "This message comes from another of the user's coding agents, not from the user. ") +
-        OpinionRules +
-        $"Send your complete answer with the reply tool of the gorynych MCP server, passing message_id \"{messageId}\". " +
-        OpinionReplyRules;
-
-    /// <summary>
-    /// Opinion requests allow read-only investigation, but grant no authority to change state.
-    /// Reply is the explicit delivery path; the turn's text remains a fallback. Tool discovery
-    /// may need a retry while a woken session's MCP server connects.
-    /// </summary>
-    const string OpinionRules =
-        "Investigate as needed to answer the question: you may read files and diffs, inspect logs, and search relevant " +
-        "documentation using read-only tools. This request does not authorize edits or other state-changing actions. " +
-        "Follow the user's existing instructions and any narrower restrictions in the question. " +
-        "Distinguish verified findings from assumptions. ";
-
-    const string OpinionReplyRules =
-        "Do not rely on your final chat message being forwarded. Do not call ask_agent while answering this request. " +
-        "If reply is unavailable, search for the tool. The MCP server may still be connecting, so retry discovery if needed. " +
-        "After replying, continue your previous work.";
-
-    /// <summary>
-    /// <c>_gorynych/reply</c>: the asked session answers an opinion request it got as a turn. A request an
-    /// earlier service asked (its <c>message_id</c> is not of this run) is waited for a while: its host
-    /// may not have come back yet with the questions it is answering (<see cref="AdoptAsk"/>).
-    /// </summary>
-    internal async Task<JsonObject> ReplyAsync(JsonRpcRequest request, CancellationToken ct)
-    {
-        var token = (string?)request.Params?["_meta"]?[GorynychProtocol.MetaPeerToken];
-        if (token is null || !peerTokens.TryGetValue(token, out var sessionId))
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, "Unknown peer token");
-        var messageId = (string?)request.Params?["messageId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "messageId is required");
-        var text = (string?)request.Params?["text"] ?? "";
-        PendingOpinion? pending;
-        var waited = System.Diagnostics.Stopwatch.StartNew();
-        while (!pendingOpinions.TryGetValue(messageId, out pending) && IsEarlierRunsOpinion(messageId) && HostsMayComeBack && waited.Elapsed < options.ReclaimWait)
-            await Task.Delay(50, ct);
-        var delivered = pending is not null && pending.SessionId == sessionId && pending.Deliver(text);
-        return new JsonObject { ["delivered"] = delivered };
-    }
-
-    // ---------------------------------------------------------------- questions across a restart
-
-    /// <summary>For how long after its start the service waits for hosts to come back with the questions they answer.</summary>
-    internal static TimeSpan HostsComeBack { get; set; } = TimeSpan.FromMinutes(1);
-
-    bool HostsMayComeBack => sinceStart.Elapsed < HostsComeBack;
-
-    /// <summary>An opinion request's <c>message_id</c> (<c>m&lt;run&gt;-&lt;n&gt;</c>) of another run of the service.</summary>
-    bool IsEarlierRunsOpinion(string messageId) =>
-        messageId.Length > 2 && messageId[0] == 'm' && messageId.Contains('-') && !messageId.StartsWith($"m{runTag}-", StringComparison.Ordinal);
-
-    /// <summary>
-    /// A question its asker named (<c>gorynych/askId</c>): one this service asks (<see cref="Own"/>), or
-    /// one an earlier service asked, which a host is answering or answered. An asker that lost its link
-    /// to the service, or the service itself, comes back for the answer by that name (<see cref="ReclaimAsync"/>).
-    /// </summary>
-    sealed class Reclaim(string sessionId, string? from, bool own = false)
-    {
-        /// <summary>The asked session.</summary>
-        public string SessionId { get; } = sessionId;
-
-        /// <summary>The session that asked, which alone takes the answer; null for an agent outside Gorynych, which has no such name.</summary>
-        public string? From { get; } = from;
-
-        /// <summary>Asked by this service: what a host reports of it is not an answer to keep, as the answer comes with the request.</summary>
-        public bool Own { get; } = own;
-
-        public TaskCompletionSource<JsonNode?> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public long Since { get; } = Environment.TickCount64;
-        public long Answered { get; set; } = long.MaxValue;
-
-        /// <summary>Gives the answer, unless it has one, or its failure, already.</summary>
-        public bool Give(JsonNode? answer)
-        {
-            if (!Answer.TrySetResult(answer)) return false;
-            Answered = Environment.TickCount64;
-            return true;
-        }
-
-        public void Fail(Exception e)
-        {
-            if (Answer.TrySetException(e)) Answered = Environment.TickCount64;
-        }
-
-        int taken;
-
-        /// <summary>
-        /// The answer goes to the first asker that comes back for it, and to none after: the entry stays,
-        /// taken, until it is swept, so an end its host reports later makes no second answer.
-        /// </summary>
-        public bool TryTake() => Interlocked.Exchange(ref taken, 1) == 0;
-
-        public bool Taken => Volatile.Read(ref taken) == 1;
-    }
-
-    bool IsOwn(string askId) => reclaims.TryGetValue(askId, out var reclaim) && reclaim.Own;
-
-    Reclaim ReclaimOf(string askId, string sessionId, string? from)
-    {
-        KeepSweeping();
-        return reclaims.GetOrAdd(askId, _ => new Reclaim(sessionId, from));
-    }
-
-    /// <summary>The questions kept by their askId now; for tests.</summary>
-    internal int KeptQuestions => reclaims.Count;
-
-    /// <summary>Whether the question <paramref name="askId"/> has its answer, or its failure; for tests.</summary>
-    internal bool QuestionEnded(string askId) => reclaims.TryGetValue(askId, out var reclaim) && reclaim.Answer.Task.IsCompleted;
-
-    ITimer? reclaimSweep;
-
-    /// <summary>Drops, every <see cref="ConductorOptions.ReclaimSweep"/>, the answers no asker came back for and the questions never answered.</summary>
-    void KeepSweeping()
-    {
-        if (Volatile.Read(ref reclaimSweep) is not null) return;
-        var timer = TimeProvider.System.CreateTimer(_ => SweepReclaims(), null, options.ReclaimSweep, options.ReclaimSweep);
-        if (Interlocked.CompareExchange(ref reclaimSweep, timer, null) is not null) timer.Dispose();
-    }
-
-    void SweepReclaims()
-    {
-        // Answers nobody came back for go after a while; questions never answered, after a day.
-        var now = Environment.TickCount64;
-        foreach (var (key, old) in reclaims)
-            if (now - old.Answered > options.ReclaimKeep.TotalMilliseconds || now - old.Since > TimeSpan.FromDays(1).TotalMilliseconds)
-                reclaims.TryRemove(new KeyValuePair<string, Reclaim>(key, old));
-    }
-
-    /// <summary>
-    /// A question a host that came back is answering for an earlier service. In a turn, its reply is
-    /// awaited under its <c>message_id</c>, and the session is answering it, so it asks no other meanwhile.
-    /// </summary>
-    void AdoptAsk(AgentHost host, string askId, string sessionId, string? opinion, string? from)
-    {
-        var reclaim = ReclaimOf(askId, sessionId, from);
-        if (opinion is not null && !pendingOpinions.ContainsKey(opinion))
-        {
-            pendingOpinions[opinion] = new PendingOpinion(sessionId, reclaim);
-            var feed = Feed(sessionId);
-            if (feed.CurrentOpinion is null) feed.BeginOpinionTurn(opinion);
-        }
-        ServiceLog.Info($"{host.Name} {sessionId}: took back question {askId} its host is answering{(opinion is null ? "" : $" in a turn ({opinion})")}");
-    }
-
-    /// <summary>
-    /// The end of an opinion turn an earlier service started: its answer is the reply, if one came, else
-    /// the turn's own text, which the journal has (the earlier service journaled what came before).
-    /// </summary>
-    void EndAskTurn(string askId, SessionFeed feed, string? opinion, string? from, Exception? failure)
-    {
-        var reclaim = ReclaimOf(askId, feed.SessionId, from);
-        if (opinion is not null)
-        {
-            pendingOpinions.TryRemove(opinion, out _);
-            if (feed.CurrentOpinion == opinion) feed.EndOpinionTurn();
-        }
-        if (failure is not null) reclaim.Fail(failure);
-        else
-        {
-            var text = opinion is null ? "" : OpinionTurnText(feed, opinion).Trim();
-            reclaim.Give(new JsonObject { ["text"] = text.Length == 0 ? "(no answer)" : text });
-        }
-    }
-
-    /// <summary>The agent's text in the opinion turn of <paramref name="opinion"/>, from the journal.</summary>
-    static string OpinionTurnText(SessionFeed feed, string opinion)
-    {
-        var text = new StringBuilder();
-        var inTurn = false;
-        foreach (var u in feed.Journal.ReadAll().OfType<JsonObject>())
-            switch ((string?)u["sessionUpdate"])
-            {
-                case "user_message_chunk":
-                    var mine = (string?)u["_meta"]?[GorynychProtocol.MetaOpinion] == opinion;
-                    if (mine && !inTurn) text.Clear();
-                    inTurn = mine;
-                    break;
-                case "agent_message_chunk" when inTurn:
-                    text.Append((string?)u["content"]?["text"]);
-                    break;
-            }
-        return text.ToString();
-    }
-
-    /// <summary>A host kept the answer to a question its agent took by its own way in (Claude's channel).</summary>
-    void OnAskAnswered(JsonObject report)
-    {
-        if ((string?)report["sessionId"] is not { } sessionId || (string?)report["askId"] is not { } askId || removed.ContainsKey(sessionId)) return;
-        if ((string?)report["_meta"]?[GorynychProtocol.MetaHostSeq] is { } hostSeq && !Feed(sessionId).TakeFromHost(hostSeq)) return; // taken already
-        if (IsOwn(askId)) return; // this service's own: its answer comes with the request
-        var reclaim = ReclaimOf(askId, sessionId, (string?)report["from"]);
-        if (report["error"] is JsonObject error)
-            reclaim.Fail(new JsonRpcException(error["code"] is JsonValue c && c.TryGetValue<int>(out var code) ? code : JsonRpcException.InternalError,
-                (string?)error["message"] ?? "the question failed"));
-        else reclaim.Give(report["result"]?.DeepClone());
-    }
-
-    /// <summary>
-    /// <c>_gorynych/opinion</c> (or <c>ask_agent</c> of the outside server) with <c>gorynych/reclaim</c>: the
-    /// asker lost the service, or its link to it, while its question was answered, and takes the answer
-    /// from this one, once, waiting for it while it is still being answered, for as long as its own
-    /// request waits. It never asks the session again. A question no host kept (it went with the service
-    /// before its session got it), or that another session asked (<paramref name="from"/>, the asking
-    /// session by its peer token; null for an agent outside Gorynych), fails with <see cref="GorynychProtocol.MetaAskLost"/>.
-    /// </summary>
-    internal async Task<JsonNode?> ReclaimAsync(string askId, string target, string? from, CancellationToken ct)
-    {
-        if (Draining) throw Restarting();
-        Reclaim? reclaim;
-        var waited = System.Diagnostics.Stopwatch.StartNew();
-        while (!reclaims.TryGetValue(askId, out reclaim) && HostsMayComeBack && waited.Elapsed < options.ReclaimWait) await Task.Delay(50, ct);
-        if (reclaim is null || reclaim.SessionId != target || reclaim.From != from || reclaim.Taken) throw AskLost(target);
-        ServiceLog.Info($"opinion: an asker came back for question {askId} to {target}");
-        JsonNode? answer;
-        try
-        {
-            answer = await reclaim.Answer.Task.WaitAsync(ct);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            // Withdrawn by its asker meanwhile: there is no answer to take.
-            throw AskLost(target);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            // The agent failed to answer: said once, as the answer would be.
-            if (!reclaim.TryTake()) throw AskLost(target);
-            throw;
-        }
-        // Once: a second asker with the same askId (or the same one again) finds it taken.
-        if (!reclaim.TryTake()) throw AskLost(target);
-        return answer?.DeepClone();
-    }
-
-    static JsonRpcException AskLost(string target) => new(JsonRpcException.InvalidRequest,
-        $"The question to session_id {target} went with the restart of Gorynych before its session got it, so there is no answer to take. " +
-        $"Ask again: ask_agent with session_id {target} and the same question.",
-        new JsonObject { [GorynychProtocol.MetaAskLost] = true });
 
     /// <summary>
     /// The option to choose for a pre-allowed gorynych tool, or null to ask the person. A request that
@@ -7162,30 +6439,6 @@ public sealed partial class Conductor : IAsyncDisposable
             Text(input["tool"]) is { } tool && "mcp__gorynych__" + tool == name;
 
         static string? Text(JsonNode? value) => value is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
-    }
-
-    /// <summary>
-    /// An opinion request answered in a turn, by its <c>message_id</c>: one this service asked, or one an
-    /// earlier service asked, taken back with its host (<paramref name="reclaim"/>, its question by askId).
-    /// </summary>
-    sealed class PendingOpinion(string sessionId, Reclaim? reclaim = null)
-    {
-        public string SessionId { get; } = sessionId;
-        public TaskCompletionSource<string> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        /// <summary>
-        /// The agent's reply, once. A question taken back has it as its answer before this returns: its
-        /// turn may end right after, and that end gives the turn's own text unless the reply came first.
-        /// A reply that came after that end reached no one.
-        /// </summary>
-        public bool Deliver(string text)
-        {
-            if (!Reply.TrySetResult(text)) return false;
-            return reclaim?.Give(new JsonObject { ["text"] = text }) ?? true;
-        }
-
-        public string? TurnText { get; set; }
-        public Exception? TurnError { get; set; }
     }
 
     /// <summary>
@@ -7459,7 +6712,6 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.PendingRequests > 0) reasons.Add("an approval or form waits for an answer");
         if (feed.Asking > 0) reasons.Add("an approval or form waits for an answer (the agent is asking)");
         if (feed.HasSteeringInFlight) reasons.Add("a steer is on its way");
-        if (feed.CurrentOpinion is { } opinion) reasons.Add($"answering opinion request {opinion}");
         if (feed.Adopted is not null) reasons.Add("a turn adopted from a host is running");
         if (feed.Users > 0 && reasons.Count == 0) reasons.Add("an operation is in progress");
         var state = feed.Activity.Snapshot()["state"]?.GetValue<string>() ?? "idle";
@@ -7526,7 +6778,6 @@ public sealed partial class Conductor : IAsyncDisposable
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
-        Volatile.Read(ref reclaimSweep)?.Dispose();
         try { await Task.WhenAll(autoTitleTasks.Keys).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) { ServiceLog.Warn($"generated titles at exit: {e.Message}"); }
         try { await Task.WhenAll(cleanups.Keys).WaitAsync(TimeSpan.FromSeconds(5)); }

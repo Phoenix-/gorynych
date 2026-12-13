@@ -147,7 +147,7 @@ async Task TurnAsync(string prompt)
         foreach (var (tool, input) in new[]
         {
             ("mcp__gorynych__list_agents", new JsonObject()),
-            ("mcp__gorynych__ask_agent", new JsonObject { ["session_id"] = "other", ["question"] = "tabs?" }),
+            ("mcp__gorynych__send_message", new JsonObject { ["session_id"] = "other", ["text"] = "tabs?" }),
         })
         {
             var reply = await PostAsync(Hook("PermissionRequest", promptId, new JsonObject { ["tool_name"] = tool, ["tool_input"] = input }));

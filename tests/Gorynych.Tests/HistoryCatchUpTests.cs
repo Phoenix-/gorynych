@@ -307,29 +307,6 @@ public sealed class HistoryCatchUpTests
         Assert.AreEqual("t3", (string?)codex.Replays[^1].ReplayFrom["mark"]);
     }
 
-    [TestMethod]
-    public async Task AQuestionFromAnotherSession_IsAskedAfterTheTurnsMadeOutside()
-    {
-        var codex = new LifecycleAgent("codex", canDelete: true) { KeepsHistory = true };
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        await using var conductor = Conductor(codex.Adapter, kimi.Adapter);
-        var target = await LeftSessionAsync(conductor, "codex", "First");
-        codex.AddNativeTurn(target, "Outside", "Done outside");
-        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
-        var asker = await NewPromptedAsync(zed, "kimi", "Coordinate");
-
-        // ask_agent wakes the session: the question is its next turn, after what was done outside.
-        var answer = await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = target, ["text"] = "Is it done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = kimi.Tokens[asker] },
-        });
-
-        Assert.AreEqual("ok", (string?)answer!["text"]);
-        var texts = (await SeenAsync(conductor, target)).Texts;
-        var outside = Array.IndexOf(texts, "user: Outside");
-        var question = Array.FindIndex(texts, t => t.StartsWith("user: [Opinion request", StringComparison.Ordinal));
-        Assert.IsTrue(outside >= 0 && question > outside, string.Join(" | ", texts));
-    }
 
     [TestMethod]
     public async Task ASessionStillLoaded_IsNotCaughtUp()

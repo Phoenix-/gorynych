@@ -65,16 +65,9 @@ public sealed class StableAcpTests
         await zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = asked });
         await zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = asked, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
         await zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = asked });
-        await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = asked,
-            ["text"] = "Done?",
-            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = kimi.Tokens[other] },
-        });
-
         var peers = $"append: text {PeersServer.SystemPrompt}";
         CollectionAssert.AreEqual(
-            new[] { $"session/new {peers}", $"session/resume {peers}", $"session/resume {peers}" },
+            new[] { $"session/new {peers}", $"session/resume {peers}" },
             claude.SystemPrompts.Where(c => c.SessionId == asked).Select(c => $"{c.Method} {Describe(c.SystemPrompt)}").ToArray());
         Assert.AreEqual("none", Describe(kimi.SystemPrompts.Single(c => c.SessionId == other).SystemPrompt),
             "Kimi does not advertise sessionCapabilities.systemPrompt");

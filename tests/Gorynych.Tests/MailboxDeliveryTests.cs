@@ -1286,7 +1286,7 @@ public sealed class MailboxDeliveryTests
         try
         {
             await busy.Task.WaitAsync(Wait);
-            var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             {
                 ["sessionId"] = child.Id, ["text"] = "Implement the change",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token,
@@ -1323,7 +1323,7 @@ public sealed class MailboxDeliveryTests
         service.BeforeMailboxMarkStarted = () => { entered.Set(); if (!release.Wait(Wait)) throw new IOException("claim barrier timed out"); };
         try
         {
-            var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             { ["sessionId"] = child.Id, ["text"] = "cancelled task", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = parent.Token, [GorynychProtocol.MetaMessageRequestId] = "cancel-task" } }).WaitAsync(Wait);
             Assert.AreEqual("cancel-task", (string?)receipt!["assignmentId"]);
@@ -1360,7 +1360,7 @@ public sealed class MailboxDeliveryTests
         };
         try
         {
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             { ["sessionId"] = child.Id, ["text"] = "work after claim", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = parent.Token, [GorynychProtocol.MetaMessageRequestId] = "claimed-task" } }).WaitAsync(Wait);
             await entered.Task.WaitAsync(Wait);
@@ -1385,7 +1385,7 @@ public sealed class MailboxDeliveryTests
         await New(client, parent, child);
         service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = true; });
         service.ReplyMailbox.CapacityForTests = 1; service.ReplyMailbox.AssignmentCapacityForTests = 1;
-        Task<JsonNode?> Delegate(string text) => client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+        Task<JsonNode?> Delegate(string text) => LegacyDelegationFixture.AcceptAsync(service, new JsonObject
         { ["sessionId"] = child.Id, ["text"] = text, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token,
             [GorynychProtocol.MetaMessageRequestId] = "same" } });
         await Delegate("first incarnation").WaitAsync(Wait);
@@ -1436,7 +1436,7 @@ public sealed class MailboxDeliveryTests
         try
         {
             await entered.Task.WaitAsync(Wait);
-            var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             { ["sessionId"] = child.Id, ["text"] = "delegated body", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = parent.Token, [GorynychProtocol.MetaMessageRequestId] = "same" } }).WaitAsync(Wait);
             Assert.AreEqual("same", (string?)receipt!["assignmentId"]);
@@ -1688,7 +1688,7 @@ public sealed class MailboxDeliveryTests
         try
         {
             await entered.Task.WaitAsync(Wait);
-            var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var result = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             {
                 ["sessionId"] = childId, ["text"] = "authorized work",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Tokens[parentId],

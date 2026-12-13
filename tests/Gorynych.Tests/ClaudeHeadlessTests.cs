@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
@@ -254,7 +254,7 @@ public sealed partial class ClaudeHeadlessTests
         StringAssert.Contains(client.Text(), "you chose Red");
 
         await PromptAsync(client, sessionId, "peers please");
-        StringAssert.Contains(client.Text(), "list_agents:allow ask_agent:allow");
+        StringAssert.Contains(client.Text(), "list_agents:allow send_message:allow");
         Assert.IsFalse(client.Approvals.Any(a => a.ToolCall.Title?.Contains("(gorynych)", StringComparison.Ordinal) == true), "the gorynych tools ask nothing");
 
         client.Approve = r => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = ClaudeHooks.DenyOptionId });
@@ -347,69 +347,6 @@ public sealed partial class ClaudeHeadlessTests
 
         Assert.AreEqual(StopReason.EndTurn, (await PromptAsync(client, sessionId, "after")).StopReason);
         StringAssert.Contains(client.Text(), "echo: after");
-    }
-
-    [TestMethod]
-    public void LiveOpinionText_PreservesTheQuestion_AndAllowsReadOnlyInvestigation()
-    {
-        var text = ClaudeAgent.LiveOpinionText("Inspect the diff without editing files.", "c-test");
-        StringAssert.StartsWith(text, "Inspect the diff without editing files.\n\n");
-        StringAssert.Contains(text, "using read-only tools");
-        StringAssert.Contains(text, "does not authorize edits or other state-changing actions");
-        StringAssert.Contains(text, "passing message_id \"c-test\"");
-        StringAssert.Contains(text, "Do not call ask_agent while answering this request");
-        Assert.IsFalse(text.Contains("Take no other action", StringComparison.Ordinal));
-    }
-
-    [TestMethod]
-    [Timeout(120_000, CooperativeCancellation = true)]
-    public async Task LiveNotes_StartATurnOfClaudesOwn_OrJoinTheRunningOne()
-    {
-        var dir = TestDirs.New();
-        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, liveNotes: true)));
-        await using var client = await TestClient.ConnectAsync(conductor);
-        var sessionId = await NewAsync(client, dir);
-        await PromptAsync(client, sessionId, "hello");
-        var args = LaunchArgs(sessionId);
-        var mcp = JsonNode.Parse(File.ReadAllText(args[args.IndexOf("--mcp-config") + 1]))!["mcpServers"]!["gorynych"]!["args"]!.AsArray().Select(a => (string)a!).ToList();
-        CollectionAssert.Contains(mcp, "--reply-url");
-        CollectionAssert.DoesNotContain(mcp, "--channel-url", "no development channel");
-        var instructions = args[args.IndexOf("--append-system-prompt") + 1];
-        StringAssert.Contains(instructions, "[Opinion request");
-        StringAssert.Contains(instructions, "using read-only tools");
-        StringAssert.Contains(instructions, "does not authorize edits or other state-changing actions");
-        StringAssert.Contains(instructions, "Distinguish verified findings from assumptions");
-        StringAssert.Contains(instructions, "passing the message_id the request names");
-        StringAssert.Contains(instructions, "Do not call ask_agent while answering this request");
-        Assert.IsFalse(instructions.Contains("Run no tool", StringComparison.Ordinal));
-
-        // Claude is idle: the request starts a turn of its own, marked from the request to its result.
-        var opinion = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = sessionId, ["sender"] = "peer_kimi", ["text"] = "Tabs or spaces?",
-        });
-        Assert.AreEqual("fake opinion", (string?)opinion?["text"]);
-        await Until(() => client.Snapshot().Any(u => Mark(u) == "ended"));
-        var updates = client.Snapshot().ToList();
-        var request = updates.Single(u => (string?)u["sessionUpdate"] == "user_message_chunk");
-        Assert.AreEqual("live", (string?)request["_meta"]![GorynychProtocol.MetaOrigin]);
-        StringAssert.StartsWith((string?)request["_meta"]![GorynychProtocol.MetaOpinion], "c");
-        Assert.AreEqual("started", Mark(request));
-        StringAssert.Contains((string?)request["content"]!["text"], "Tabs or spaces?");
-        StringAssert.Contains((string?)request["content"]!["text"], "message_id \"c");
-        Assert.AreEqual(1, updates.Count(u => Mark(u) == "ended"));
-
-        // Claude is busy with the client's turn: the request joins it, and nothing is marked.
-        var slow = PromptAsync(client, sessionId, "slow work");
-        await Until(() => client.Snapshot().Any(u => (string?)u["sessionUpdate"] == "tool_call" && (string?)u["title"] is { } t && t.Contains("sleep", StringComparison.Ordinal)));
-        var joined = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = sessionId, ["sender"] = "peer_codex", ["text"] = "Tabs?",
-        });
-        Assert.AreEqual(StopReason.EndTurn, (await slow).StopReason);
-        Assert.AreEqual("fake opinion", (string?)joined?["text"]);
-        StringAssert.Contains(client.Text(), "also: [Opinion request");
-        Assert.AreEqual(1, client.Snapshot().Count(u => Mark(u) == "started"), "a request inside the client's turn is not a turn of Claude's own");
     }
 
     [TestMethod]
@@ -1304,35 +1241,6 @@ public sealed partial class ClaudeHeadlessTests
     }
 
     [TestMethod]
-    [Timeout(120_000, CooperativeCancellation = true)]
-    public async Task ACancel_DropsAQueuedLiveNote_AndTheServiceAsksInATurnInstead()
-    {
-        var dir = TestDirs.New();
-        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, liveNotes: true)));
-        await using var client = await TestClient.ConnectAsync(conductor);
-        var sessionId = await NewAsync(client, dir);
-        await PromptAsync(client, sessionId, "hello");
-
-        var slow = PromptAsync(client, sessionId, "slow, hold the rest");
-        await Until(() => client.Snapshot().Any(u => (string?)u["sessionUpdate"] == "tool_call" && (string?)u["title"] is { } t && t.Contains("sleep", StringComparison.Ordinal)));
-        var opinion = client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = sessionId, ["sender"] = "peer_kimi", ["text"] = "Tabs?",
-        });
-        await Task.Delay(300); // the request waits in Claude's queue
-        await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId });
-        Assert.AreEqual(StopReason.Cancelled, (await slow).StopReason);
-        var interrupt = Controls(sessionId).Last(c => (string?)c["subtype"] == "interrupt");
-        Assert.IsTrue((bool?)interrupt["cancel_queued"] == true);
-
-        // The dropped live note waits through the hold, then is asked in a turn.
-        Assert.IsFalse(opinion.IsCompleted);
-        Assert.AreEqual(StopReason.EndTurn, (await PromptAsync(client, sessionId, "after")).StopReason);
-        var answer = (string?)(await opinion)?["text"];
-        StringAssert.Contains(answer, "Tabs?");
-    }
-
-    [TestMethod]
     public async Task SteeringCapability_IsHeadlessOnly()
     {
         var dir = TestDirs.New();
@@ -1595,7 +1503,7 @@ public sealed partial class ClaudeHeadlessTests
             await acp.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
                 new PromptRequest { SessionId = sessionId, Prompt = [new TextContent { Text = "warm up" }] });
 
-            _ = acp.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
+            _ = acp.SendRequestAsync(GorynychProtocol.MethodNote, new JsonObject
             {
                 ["sessionId"] = sessionId, ["sender"] = "peer_kimi", ["text"] = "slow work, please",
             });

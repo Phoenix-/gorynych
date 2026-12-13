@@ -159,7 +159,7 @@ public sealed class CoordinatorInboxTests
         try
         {
             await busy.Task.WaitAsync(Wait);
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = "child", ["text"] = "work",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = "child", ["text"] = "work",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parentToken, [GorynychProtocol.MetaMessageRequestId] = "task" } });
             await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("task", "owner")?["delivery"] == "started", "delegation started").WaitAsync(Wait);
             service.ReplyMailbox.Accept("question", "owner", "child", "question");
@@ -399,7 +399,7 @@ public sealed class CoordinatorInboxTests
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         service.Store.Update(parent, "kimi", r => r.Archived = true);
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "work",
+        await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "work",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent],
                 [GorynychProtocol.MetaMessageRequestId] = "retained-task" } });
         await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(r => r.Identity.AssignmentId == "retained-task" &&

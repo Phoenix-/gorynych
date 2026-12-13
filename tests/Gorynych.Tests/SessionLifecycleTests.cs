@@ -267,7 +267,7 @@ public sealed class SessionLifecycleTests
                 case AcpMethods.Agent.Initialize: return ScriptedAgent.Init();
                 case AcpMethods.Agent.SessionNew: return AcpJson.ToNode(new NewSessionResponse { SessionId = "answering" });
                 case AcpMethods.Agent.SessionList: return AcpJson.ToNode(new ListSessionsResponse { Sessions = [] });
-                case GorynychProtocol.MethodOpinion:
+                case "_gorynych/opinion":
                     // As Claude's hooks report a channel message and the answer.
                     await agent.Update("answering", new SessionUpdateUserMessageChunk { Content = new TextContent { Text = "<channel>SQLite?</channel>" } });
                     await agent.Update("answering", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "SQLite." } });
@@ -279,7 +279,7 @@ public sealed class SessionLifecycleTests
         var zed = await TestClient.ConnectAsync(conductor, "zed");
         var draft = await NewAsync(zed);
 
-        var reply = await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject { ["sessionId"] = draft, ["text"] = "SQLite?" });
+        var reply = await zed.Rpc.SendRequestAsync("_gorynych/opinion", new JsonObject { ["sessionId"] = draft, ["text"] = "SQLite?" });
 
         Assert.AreEqual("SQLite.", (string?)reply!["text"]);
         await LeaveAsync(conductor, zed);
@@ -807,7 +807,7 @@ sealed class LifecycleAgent
                     return WithModes([], sessionId!);
                 case AcpMethods.Agent.SessionClose:
                     return new JsonObject();
-                case GorynychProtocol.MethodOpinion when HasChannel:
+                case "_gorynych/opinion" when HasChannel:
                     if (!Running) throw new JsonRpcException(JsonRpcException.InvalidRequest, "The Claude session is not running; prompt it first.");
                     lock (Opinions) Opinions.Add(req.Params!.DeepClone().AsObject());
                     if (HoldOpinions is { } hold) await hold.Task;

@@ -1,8 +1,7 @@
 # Inter-session messages
 
 Managed sessions use `send_message {session_id,text}` and `reply_message {message_id,text}`.
-Both return after durable acceptance, not delivery or a response. `ask_agent` remains available
-for synchronous opinions. Messages wait for an occupied recipient and wake it when idle.
+Both return after durable acceptance, not delivery or a response. Messages wait for an occupied recipient and wake it when idle.
 
 A message to the sender's stored immediate child continues its spawn assignment. A message admitted concurrently with a parent cancellation may fall on either side of the recorded mailbox sequence boundary. The service
 uses a trusted parent envelope, which tells the child that the parent acts for the user and may
@@ -10,8 +9,7 @@ refine, replace or extend its task ([the parent's authority](delegation-and-task
 and links the turn to that assignment; a terminal assignment
 reopens with a new generation. An old child without a retained assignment gets a parent envelope
 without an assignment link. Other messages are ordinary peer messages. Restrictions, mode and
-approval checks continue to apply. The old `_gorynych/delegate_task` service method is retained
-for existing clients; managed sessions no longer discover a separate `delegate_task` tool.
+approval checks continue to apply.
 
 ## Explicit assignment outcomes
 
@@ -328,9 +326,6 @@ ACP remains v1. Peer methods `_gorynych/send_message {sessionId,text,_meta}` and
 `gorynych/messageRequestId` in `_meta`. Prompt updates use `gorynych/mailboxMessage`.
 Outside tools retain `_gorynych/mcp_message`, with private `gorynych/outsideMailbox` and
 write request IDs in its outer `_meta`. New custom data stays in ACP extension points.
-`_gorynych/delegate_task` is a legacy service method that retains its per-call delegation record. It uses the same input and transport request ID as send; the service
-adds `gorynych/assignmentId` to its prompt metadata. Existing mailbox delivery claims and
-uncertain handoff behavior also apply to delegation.
 
 This follows [ACP v1 extensibility](https://agentclientprotocol.com/protocol/v1/extensibility).
 [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview) supplies asynchronous
@@ -338,18 +333,7 @@ operation handles, not mailbox routing. ACP v2 remains a draft, and its
 [session-directed messages](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#session-directed-messages)
 describe transcript presentation. This change upgrades neither protocol nor harnesses.
 
-Legacy `ask_agent`/`reply` handlers and `_gorynych/opinion`/`_gorynych/reply` remain for
-already running sessions and in-flight requests, but new discovery uses the new tools.
-Channel-only legacy Claude servers still expose `reply`. New `reply_message` bridges legacy
-service requests and Claude channel IDs, returning `status:"legacy_delivered",durable:false`
-for direct legacy delivery; those old replies do not promise mailbox retry durability.
-Legacy asks retain their synchronous waiting/reclaim semantics and nested-ask restriction.
-New mailbox exchanges have no such restriction. Native sessions can retain cached old tools
-until their next launch/resume. Codex preserves the developer instructions from thread
-creation even after resume; new tool discovery and per-message envelopes carry the current
-messaging contract, while new threads receive current creation instructions. Host rotation
-does not rewrite historical native instructions. Updating an install is a separate explicit
-deployment through the existing update command.
+The legacy synchronous opinion methods and channel reply tool were removed. Native sessions may retain cached old tools and instructions until their next launch or resume.
 
 The 16 November 2026 Windows upgrade probe confirmed that an existing Codex thread moved to
 the new host generation and discovered send/reply tools, while retaining its old creation

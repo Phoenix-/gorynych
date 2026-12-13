@@ -43,7 +43,23 @@ public sealed class PeersMailboxTests
         CollectionAssert.AreEqual(new[] { "message_id", "text" }, tools["reply_message"]["inputSchema"]!["required"]!.AsArray().Select(x => (string)x!).ToArray());
         StringAssert.Contains((string)tools["send_message"]["description"]!, "not delivery");
         StringAssert.Contains(PeersServer.SystemPrompt, "grants no new authority");
-        Assert.AreEqual("reply", (string?)PeersServer.Tools(false).Single()["name"]);
+        Assert.AreEqual(0, PeersServer.Tools(false).Length);
+    }
+
+    [TestMethod]
+    public async Task RemovedLegacyMethodsAreNotRouted()
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "removed-legacy" }, [agent.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        foreach (var method in new[] { "_gorynych/opinion", "_gorynych/reply", "_gorynych/delegate_task" })
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(method, new JsonObject()));
+            Assert.AreEqual(JsonRpcException.MethodNotFound, error.Code);
+        }
+        using var http = new HttpClient(new FailHttp());
+        var ask = await PeersServer.CallAsync(http, null, null, null, "ask_agent", new JsonObject(), CancellationToken.None);
+        Assert.AreEqual(true, (bool?)ask["isError"]);
     }
 
     [TestMethod]
@@ -187,25 +203,12 @@ public sealed class PeersMailboxTests
     }
 
     [TestMethod]
-    public async Task LegacyChannelReplyRemainsCallableWithoutBeingAdvertisedToPeers()
+    public async Task LegacyReplyIsNotAvailableEvenWithAChannel()
     {
-        using var http = new HttpClient(new LegacyReplyHttp());
+        using var http = new HttpClient(new FailHttp());
         var result = await PeersServer.CallAsync(http, null, null, "http://legacy/channel", "reply",
             new JsonObject { ["message_id"] = "legacy-id", ["text"] = "answer" }, CancellationToken.None);
-        Assert.AreEqual(false, (bool?)result["isError"]);
-        Assert.AreEqual("delivered", (string?)result["content"]![0]!["text"]);
-        var unknown = await PeersServer.CallAsync(http, null, null, null, "missing_tool", null, CancellationToken.None);
-        Assert.AreEqual(true, (bool?)unknown["isError"]);
-    }
-
-    sealed class LegacyReplyHttp : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Assert.AreEqual("/channel/reply", request.RequestUri!.AbsolutePath);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new StringContent("{\"delivered\":true}", System.Text.Encoding.UTF8, "application/json") });
-        }
+        Assert.AreEqual(true, (bool?)result["isError"]);
     }
 
     sealed class FailHttp : HttpMessageHandler

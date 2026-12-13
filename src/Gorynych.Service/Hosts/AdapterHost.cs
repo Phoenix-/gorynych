@@ -302,22 +302,9 @@ public sealed class AdapterHost
                         if (report["_meta"] is not JsonObject deliveryMeta) report["_meta"] = deliveryMeta = new JsonObject();
                         deliveryMeta[GorynychProtocol.MetaReportDelivery] = delivery.DeepClone();
                     }
-                    if (request.AskId is { } askId) report["askId"] = askId;
-                    if (request.Opinion is { } opinion) report["opinion"] = opinion;
-                    if (request.AskId is not null && request.From is { } from) report["from"] = from;
                     if (message["result"] is { } r) report["result"] = r.DeepClone();
                     if (message["error"] is { } e) report["error"] = e.DeepClone();
                     ended = Number(Notification(GorynychProtocol.MethodTurnEnded, report));
-                }
-                // So is the answer to a question the agent took by its own way in (Claude's channel):
-                // the conductor that asked may be gone, and the next one gives it to the asker.
-                else if (request.Method == GorynychProtocol.MethodOpinion && request.AskId is { } askId && request.SessionId is { } asked)
-                {
-                    var report = new JsonObject { ["sessionId"] = asked, ["askId"] = askId };
-                    if (request.From is { } from) report["from"] = from;
-                    if (message["result"] is { } r) report["result"] = r.DeepClone();
-                    if (message["error"] is { } e) report["error"] = e.DeepClone();
-                    ended = Number(Notification(GorynychProtocol.MethodAskAnswered, report));
                 }
                 // An accepted steer is kept before its answer, like a turn's end: a conductor that
                 // journals it and then goes without recording the reply finds it after its cursor.
@@ -1328,7 +1315,7 @@ public sealed class AdapterHost
         Exception? refusal = null;
         JsonObject? admissionRevocation = null;
         var sharedIdleAdmission = IsHistoryOperation(method) || method is AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete;
-        var claudeInputAdmission = method is GorynychProtocol.MethodSteering or GorynychProtocol.MethodNote or GorynychProtocol.MethodOpinion or GorynychProtocol.MethodReportNote;
+        var claudeInputAdmission = method is GorynychProtocol.MethodSteering or GorynychProtocol.MethodNote or GorynychProtocol.MethodReportNote;
         var idleAdmissionGate = sessionId is not null && ((IdleSupported(connection) && sharedIdleAdmission) ||
             (ClaudeObservationSupported(connection) && (sharedIdleAdmission || claudeInputAdmission)));
         if (idleAdmissionGate) await sendGate.WaitAsync();
@@ -1396,9 +1383,6 @@ public sealed class AdapterHost
                 TurnKind = reportId is not null ? "work" : Text(@params?["_meta"]?[GorynychProtocol.MetaOrigin]) == "report" ? "report" : "unknown",
                 ModeId = method == AcpMethods.Agent.SessionSetMode ? Text(@params?["modeId"]) : null,
                 ModelId = method == "session/set_model" ? Text(@params?["modelId"]) : null,
-                AskId = Text(@params?["_meta"]?[GorynychProtocol.MetaAskId]) ?? Text(@params?["askId"]), // a prompt's _meta; _gorynych/opinion's params
-                Opinion = Text(@params?["_meta"]?[GorynychProtocol.MetaOpinion]),
-                From = Text(@params?["_meta"]?[GorynychProtocol.MetaFromSessionId]),
                 MessageId = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaMessageId]) : null,
                 SteerOrigin = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaSteerOrigin]) : null,
                 SteerMailboxMeta = method == GorynychProtocol.MethodSteering ? @params?["_meta"]?["gorynych/steerMailboxMeta"]?.DeepClone() as JsonObject : null,
@@ -1677,10 +1661,6 @@ public sealed class AdapterHost
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportId] = f.Value.ReportId,
                             [GorynychProtocol.MetaHostTurnKind] = f.Value.TurnKind,
                             [GorynychProtocol.MetaReportDelivery] = f.Value.Delivery?.DeepClone() } }).ToArray()),
-                // The questions the agent is answering, by turn or by its own way in: the next conductor waits for their answers.
-                ["asks"] = new JsonArray(forwarded.Values.Where(f => f.AskId is not null && f.SessionId is not null
-                        && f.Method is AcpMethods.Agent.SessionPrompt or GorynychProtocol.MethodOpinion)
-                    .Select(f => (JsonNode)new JsonObject { ["sessionId"] = f.SessionId, ["askId"] = f.AskId, ["opinion"] = f.Opinion, ["from"] = f.From }).ToArray()),
                 ["buffered"] = new JsonArray(buffer.Select(b => b.SessionId).Distinct(StringComparer.Ordinal).Select(s => (JsonNode)s).ToArray()),
                 ["requests"] = asked.Count,
                 ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } },
@@ -1910,15 +1890,6 @@ public sealed class AdapterHost
         public bool TerminalReceived { get; set; }
         public string? ModeId { get; init; }
         public string? ModelId { get; init; }
-
-        /// <summary>The asker's name for the question this request carries (<c>gorynych/askId</c>): an opinion, by channel or in a turn.</summary>
-        public string? AskId { get; init; }
-
-        /// <summary>For an opinion asked in a turn: its <c>message_id</c> (<c>gorynych/opinion</c>), which the agent's reply names.</summary>
-        public string? Opinion { get; init; }
-
-        /// <summary>For an opinion: the session that asks (<c>gorynych/fromSessionId</c>), which alone takes the answer from the next service.</summary>
-        public string? From { get; init; }
 
         /// <summary>For a steer: the service message ID under which its content is journaled and kept natively.</summary>
         public string? MessageId { get; init; }

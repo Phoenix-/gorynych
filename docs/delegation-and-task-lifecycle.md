@@ -18,8 +18,7 @@ assignment is reopened with a new generation for the next parent message.
 
 The coordinator inbox and blocked notifications remain for existing delegation records.
 Session activity remains separate from assignment status. Background work observation does
-not itself prove completion. The historical `_gorynych/delegate_task` method still accepts
-calls from older clients, but the managed tool is no longer advertised.
+not itself prove completion. The legacy `_gorynych/delegate_task` method has been removed.
 
 A child's terminal assignment update outside a service-started turn records a pending
 parent notice with the assignment transition. The service reconciles it at startup and
@@ -75,8 +74,7 @@ handoff protections. Old `completion-host-ledger.json` and `completion-auto-pilo
 left on disk unused, as is `reply-reminders.json`. Old mailbox completion claims, receipts,
 streams and reply waits are ignored;
 messages and assignments remain available. Continuation and reply-wait APIs and internals have
-been removed; older report identities remain readable. Legacy messaging ACP methods remain pending
-removal. The background-task registration method and listing have been
+been removed; older report identities remain readable. The legacy synchronous messaging methods and their internal recovery are removed. The background-task registration method and listing have been
 removed, while session activity remains available.
 See [messaging](messaging.md) and [report storage](report-storage.md) for delivery details.
 

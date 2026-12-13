@@ -203,7 +203,7 @@ public sealed class LiveSmokeTests
             for (var i = 0; i < 100 && conductor.Agents["claude"].IsLive(id); i++) await Task.Delay(100);
             Assert.IsFalse(conductor.Agents["claude"].IsLive(id), "unloaded once idle with no client");
 
-            var answer = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
+            var answer = await client.Rpc.SendRequestAsync("_gorynych/opinion", new JsonObject
             {
                 ["sessionId"] = id,
                 ["sender"] = "peer_kimi",

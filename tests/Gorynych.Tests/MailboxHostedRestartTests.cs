@@ -65,14 +65,13 @@ public sealed class MailboxHostedRestartTests
                 await entered.Task.WaitAsync(Wait);
             }
             var messageId = Guid.NewGuid().ToString("N");
-            var method = delegation ? GorynychProtocol.MethodDelegateTask : GorynychProtocol.MethodSendMessage;
             JsonObject Message() => new()
             {
                 ["sessionId"] = to, ["text"] = marker, ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = service.Store.Get(from)!.PeerToken,
                     [GorynychProtocol.MetaMessageRequestId] = messageId },
             };
-            var receipt = await client.Rpc.SendRequestAsync(method, Message()).WaitAsync(Wait);
+            var receipt = await (delegation ? LegacyDelegationFixture.AcceptAsync(service, Message()) : client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, Message())).WaitAsync(Wait);
             Assert.AreEqual("accepted", (string?)receipt!["status"]);
             if (delegation) Assert.AreEqual(messageId, (string?)receipt["assignmentId"]);
             if (inFlight) await entered.Task.WaitAsync(Wait);
@@ -103,7 +102,7 @@ public sealed class MailboxHostedRestartTests
 
             if (delegation)
             {
-                var retry = await client.Rpc.SendRequestAsync(method, Message()).WaitAsync(Wait);
+                var retry = await (delegation ? LegacyDelegationFixture.AcceptAsync(service, Message()) : client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, Message())).WaitAsync(Wait);
                 Assert.AreEqual(messageId, (string?)retry!["assignmentId"]);
                 Assert.AreEqual(messageId, (string?)retry["messageId"]);
             }

@@ -466,7 +466,7 @@ static partial class FakeHeadless
             var verdicts = new List<string>();
             foreach (var (tool, input) in new[]
             {
-                ("mcp__gorynych__ask_agent", new JsonObject { ["session_id"] = "other", ["question"] = "tabs?" }),
+                ("mcp__gorynych__send_message", new JsonObject { ["session_id"] = "other", ["text"] = "tabs?" }),
                 ("mcp__gorynych__archive_session", new JsonObject { ["session_id"] = "other" }),
                 ("mcp__gorynych__restore_session", new JsonObject { ["session_id"] = "other" }),
             })
@@ -484,7 +484,7 @@ static partial class FakeHeadless
             foreach (var (tool, input) in new[]
             {
                 ("mcp__gorynych__list_agents", new JsonObject()),
-                ("mcp__gorynych__ask_agent", new JsonObject { ["session_id"] = "other", ["question"] = "tabs?" }),
+                ("mcp__gorynych__send_message", new JsonObject { ["session_id"] = "other", ["text"] = "tabs?" }),
             })
             {
                 var toolUse = await ToolUseAsync(sessionId, tool, input);

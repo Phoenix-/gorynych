@@ -121,13 +121,6 @@ public static class GorynychProtocol
     /// <summary>Identifies the asking session in calls from the peers MCP server the service gave it.</summary>
     public const string MetaPeerToken = "gorynych/peerToken";
 
-    /// <summary>Asks a session's agent for an opinion: <c>{sessionId, text, sender?}</c> → <c>{text}</c>.</summary>
-    public const string MethodOpinion = "_gorynych/opinion";
-
-    /// <summary>Durably delegate already authorized work to an immediate child.</summary>
-    public const string MethodDelegateTask = "_gorynych/delegate_task";
-    /// <summary>Advertises support for <see cref="MethodDelegateTask"/>.</summary>
-    public const string CapDelegateTask = "gorynych/delegateTask";
     /// <summary>Read an immutable report, or list report metadata as an authenticated peer.</summary>
     public const string MethodReadReport = "_gorynych/read_report";
     public const string MethodListReports = "_gorynych/list_reports";
@@ -160,29 +153,8 @@ public static class GorynychProtocol
     public const string MetaMailboxMessage = "gorynych/mailboxMessage";
     public const string MetaOutsideMailbox = "gorynych/outsideMailbox";
 
-    /// <summary>An answer to an opinion request that was delivered as a turn: <c>{messageId, text}</c>.</summary>
-    public const string MethodReply = "_gorynych/reply";
-
     /// <summary>The opinion request a message or update belongs to (its <c>message_id</c>).</summary>
     public const string MetaOpinion = "gorynych/opinion";
-
-    /// <summary>
-    /// The asker's own name for a question (<c>ask_agent</c>), a random one it makes: in the <c>_meta</c>
-    /// of <c>_gorynych/opinion</c> from the peers server and of <c>_gorynych/mcp_message</c> from the
-    /// outside server. The service passes it on to the host with the question, so the next service, after
-    /// a restart, can give the answer to the asker that comes back for it (<see cref="MetaReclaim"/>).
-    /// </summary>
-    public const string MetaAskId = "gorynych/askId";
-
-    /// <summary>
-    /// <c>true</c> next to <see cref="MetaAskId"/>: the asker lost its connection while the question was
-    /// answered (a restart) and asks for the answer, not again. A service that does not know the question
-    /// fails with <see cref="MetaAskLost"/> in the error's <c>data</c>; it never asks the session anew.
-    /// </summary>
-    public const string MetaReclaim = "gorynych/reclaim";
-
-    /// <summary>In the <c>data</c> of the error a reclaim gets for a question no host kept: it went with the service; ask again.</summary>
-    public const string MetaAskLost = "gorynych/askLost";
 
     /// <summary>The sessions a peer can ask: <c>{token}</c> → <c>{sessions: [...]}</c>.</summary>
     public const string MethodPeers = "_gorynych/peers";
@@ -498,7 +470,7 @@ public static class GorynychProtocol
     /// </summary>
     public static readonly IReadOnlyList<string> PeerTools =
     [
-        "mcp__gorynych__list_agents", "mcp__gorynych__reply", "mcp__gorynych__ask_agent",
+        "mcp__gorynych__list_agents",
         "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session",
         "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks",
         "mcp__gorynych__read_report", "mcp__gorynych__list_reports",
@@ -672,13 +644,6 @@ public static class GorynychProtocol
     /// conductor went before its answer ended so in the agent.
     /// </summary>
     public const string MethodTurnEnded = "_gorynych/turn_ended";
-
-    /// <summary>
-    /// Host → conductor, a notification: <c>{sessionId, askId, result | error}</c>: the agent answered a
-    /// question (<c>_gorynych/opinion</c>) a conductor sent with <see cref="MetaAskId"/>. Numbered and
-    /// kept as <see cref="MethodTurnEnded"/> is, so the next conductor learns an answer whose conductor went.
-    /// </summary>
-    public const string MethodAskAnswered = "_gorynych/ask_answered";
 
     /// <summary>
     /// On what a host sends: <c>"&lt;hostId&gt;/&lt;seq&gt;"</c>, its place in the host's stream, in the

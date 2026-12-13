@@ -256,7 +256,7 @@ an ACP client. The types are generated from the published JSON schema
 | List changes | `session/list/subscribe` | open PR | own `_gorynych/sessions_changed` meanwhile |
 | Native Codex and headless Claude subagents | [Subagent Sessions Preview](https://agentclientprotocol.com/rfds/subagents) | ACP v1 preview | capability-gated associations and child traffic through the native parent's connection |
 | Gorynych child sessions | ordinary ACP sessions | stable v1 | the service's own parent link preserves direct prompting ([below](#child-sessions)) |
-| Questions between agents | none | — | own `_gorynych/opinion`, through the `gorynych` MCP server |
+| Messages between agents | none | - | `_gorynych/send_message` and `_gorynych/reply_message` via the `gorynych` MCP server |
 | The service as an intermediary | [proxy-chains RFD](https://agentclientprotocol.com/rfds/proxy-chains.md): a conductor, `proxy/initialize`, `proxy/successor` | unstable RFD | the service is a conductor in that sense; no `proxy/*` methods until the RFD settles |
 | Transport | [stdio only](https://agentclientprotocol.com/protocol/transports); Streamable HTTP and WebSocket are an RFD draft | v1 / RFD | a named pipe locally, stdio through the bridge; remote over `ssh -T` (checked); a standard network transport once accepted |
 
@@ -375,43 +375,12 @@ automatic wake, external pull reception and recovery are specified in [messaging
 All **done**; the exact texts agents see are
 in [service-protocol.md](service-protocol.md#what-agents-are-told).
 
-### Legacy synchronous opinions
+### Messaging
 
-New send/reply calls return on durable acceptance. Managed delivery queues a normal prompt
-turn, and replies wake their original sender. There is no separate opinion or internal wait
-tool. An agent ends its turn when independent work is exhausted; that is not task completion.
-Outside agents explicitly receive messages with optional long-polling. The sequence below
-describes the retained legacy `ask_agent` compatibility path only.
-
-```mermaid
-sequenceDiagram
-  participant P as asking agent
-  participant M as its gorynych MCP server
-  participant S as service
-  participant Q as asked session
-  P->>M: ask_agent(session_id, question)
-  M->>S: _gorynych/opinion (peer token)
-  alt Claude, running (headless: on stdin; TUI: through its channel)
-    S->>Q: _gorynych/opinion
-    Q->>Q: a user message (or channel message) naming the adapter's message_id
-    Q->>S: reply(message_id, text) through the adapter
-  else Kimi, or Claude not running or without a live-note path
-    S->>Q: session/prompt, a turn marked with the asker and message_id
-    Q->>M: reply(message_id, text)
-    M->>S: _gorynych/reply
-  end
-  S-->>M: the answer
-  M-->>P: tool result
-```
-
-- The asked session is woken if it is not loaded ([below](#waking-and-idle-unload)); a turn
-  waits for the session's running turn, because ACP cannot inject into a turn.
-- A session answering a legacy request cannot make another legacy ask meanwhile, so two agents cannot wait
-  on each other.
-- No gorynych tool needs the agent's own approval. The service asks the person itself before a
-  spawn they did not ask for in their own turn, and before a session that is not in full access
-  asks one that is, since the asked agent runs anything unasked and so could lend the asker its
-  rights ([service-protocol.md](service-protocol.md#approvals)).
+Send and reply calls return on durable acceptance. Managed delivery queues a normal prompt
+turn, and replies wake their original sender. An agent ends its turn when independent work is
+exhausted; that is not task completion. Outside agents explicitly receive messages with optional
+long-polling. Legacy synchronous opinion and reply handlers have been removed.
 
 ### Child sessions
 
@@ -665,14 +634,7 @@ themselves, is **done** on 10 November 2026 as well
     conductor was there, or that a dying conductor never read, is marked by the next one, once.
   - The next conductor takes the running turns back: they hold their sessions, so a new prompt
     waits for them, and a resuming bridge is told they run.
-  - A restart waits for no turn. A prompt waiting behind a running turn is refused and goes to the
-    next service. An `ask_agent` the asked agent is answering goes on in its host, and the asker
-    takes the answer from the next service by its own name for the question (`gorynych/askId`),
-    once, without the agent being asked again; so does an asker whose link to the service dropped
-    with no restart, and a session's answer goes only to the session that asked. What still lives
-    only in the conductor is cut: a
-    question that had not reached the asked agent gets an error that says to ask again, with the
-    session ID.
+  - A restart waits for no turn. Retained mailbox messages and delivery evidence recover as described in [messaging.md](messaging.md).
 - How many hosts depends on the agent:
   - Claude runs a process per session, so it gets a host per session (3b), and one more for what
     no session has open, such as the list.
@@ -786,9 +748,7 @@ last acknowledged one, and send the pending requests again. So it is built once.
   exits. What it did meanwhile is in the agents' own history, not in a journal.
 - **A host that dies** ends its turns `cancelled`, with their marks, and the next request starts
   another.
-- **The peers server inside an agent** connects for each call, and waits up to 30 seconds for a
-  service that restarts. An `ask_agent` that was waiting during the restart comes back for its
-  answer; only one whose question went with the service returns an error that says to ask again.
+- **The peers server inside an agent** connects for each call and waits for a restarting service.
 - **Job objects.** Hosts are detached from the service's process, as `DetachedProcess` already
   does for the service.
 - **Platforms.** Hosts are on by default on Windows and Linux, where they are tried (Linux in WSL,
@@ -922,7 +882,7 @@ What an AHP face would take, checked on 10 November 2026:
 - **Different, not missing.** An approval is a piece of state that every client sees, and the
   first answer wins. The service gives it to the session's most recently attached client and
   moves it on if that client leaves.
-- **Ours either way.** Questions and child sessions between agents (`_gorynych/opinion`,
+- **Ours either way.** Messages and child sessions between agents (`_gorynych/send_message`,
   `_gorynych/spawn`, the `gorynych` MCP server): AHP leaves agent-to-agent talk out. Managing
   the service (`_gorynych/restart` and the like), for which AHP reserves an `x-` prefix on
   methods, channels and actions, next to `_meta`.

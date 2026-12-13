@@ -248,7 +248,7 @@ public sealed partial class ClaudeLiveTests
             Assert.AreEqual(0, Asked(client).Length, "nothing asked");
 
             // 3. The echo session, outside full access, asks this one: the person is asked first, on the echo session, and declines.
-            var declined = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
+            var declined = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync("_gorynych/opinion", new JsonObject
             {
                 ["sessionId"] = id,
                 ["text"] = "What did you just write?",

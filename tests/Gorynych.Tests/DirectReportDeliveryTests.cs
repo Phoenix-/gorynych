@@ -37,10 +37,10 @@ public sealed class DirectReportDeliveryTests
         Task<JsonNode?> Message(string method, string token, string key, string target, string id) => client.Rpc.SendRequestAsync(method,
             new JsonObject { [key] = target, ["text"] = "work " + id, ["_meta"] = new JsonObject {
                 [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = id } });
-        await Message(GorynychProtocol.MethodDelegateTask, agent.Tokens[parent], "sessionId", child, "direct-delegate").WaitAsync(Wait);
+        await Message(GorynychProtocol.MethodSendMessage, agent.Tokens[parent], "sessionId", child, "direct-delegate").WaitAsync(Wait);
         await Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.MessageId == "direct-delegate" && x.ProducerAck), "direct delegation result");
         var delegated = service.ReportStorage.List(child).Items.Single(x => x.Identity.MessageId == "direct-delegate");
-        Assert.AreEqual(ReportCause.Delegation, delegated.Identity.Cause); Assert.AreEqual("direct-delegate", delegated.Identity.AssignmentId);
+        Assert.AreEqual(ReportCause.Delegation, delegated.Identity.Cause); Assert.AreEqual(assignment, delegated.Identity.AssignmentId);
         await Message(GorynychProtocol.MethodSendMessage, agent.Tokens[parent], "sessionId", child, "direct-peer").WaitAsync(Wait);
         await Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.MessageId == "direct-peer" && x.ProducerAck), "direct peer result");
         var peer = service.ReportStorage.List(child).Items.Single(x => x.Identity.MessageId == "direct-peer");

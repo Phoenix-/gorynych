@@ -59,23 +59,13 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
                 return OutsideTools.Initialize(@params, version, inside);
         }
         if (inside) return Local(request.Method, @params, inside: true, serviceDown: null);
-        // An ask_agent gets a name of its own: should the service restart while the session answers, the
-        // answer is taken from the next one by it, and the session is not asked again.
-        var askId = request.Method == "tools/call" && (string?)@params?["name"] == "ask_agent" ? Guid.NewGuid().ToString("N") : null;
         var tool = request.Method == "tools/call" ? (string?)@params?["name"] : null;
         var isMailbox = tool is "send_message" or "reply_message" or "receive_messages";
         var messageId = tool is "send_message" or "reply_message" ? Guid.NewGuid().ToString("N") : null;
         try
         {
             if (isMailbox) return await ForwardMailboxAsync(host, request, @params, messageId, ct);
-            try
-            {
-                return await ForwardAsync(host, request, @params, askId, reclaim: false, ct);
-            }
-            catch (ServiceLostException) when (askId is not null)
-            {
-                return await ReclaimAsync(host, request, @params, askId, ct);
-            }
+            return await ForwardAsync(host, request, @params, ct);
         }
         catch (ServiceUnreachableException e)
         {
@@ -84,13 +74,9 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
         catch (ServiceLostException)
         {
             // The service went once the call was on its way (a restart): it may have been done, or not.
-            var target = (string?)@params?["arguments"]?["session_id"];
             var text = messageId is not null
                 ? $"Acceptance is unknown for request {messageId}; the message may have been accepted. Do not assume it was not sent."
                 : tool == "receive_messages" ? "The mailbox read did not return. Repeat receive_messages with the same after cursor."
-                : (string?)@params?["name"] == "ask_agent"
-                ? $"Gorynych restarted while session_id {target} was answering, so its answer was lost. Ask again in a moment: " +
-                  $"ask_agent with session_id {target} and the same question."
                 : "Gorynych restarted while it handled this call, so its answer was lost. Call the tool again in a moment.";
             if (request.Method == "tools/call") return OutsideTools.ToolResult(text, isError: true, modern);
             throw new JsonRpcException(JsonRpcException.InternalError, text);
@@ -103,7 +89,7 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
         var uncertain = false;
         while (true)
         {
-            try { return await ForwardAsync(host, request, args, null, false, ct, id); }
+            try { return await ForwardAsync(host, request, args, ct, id); }
             catch (ServiceLostException) { uncertain = true; }
             catch (ServiceUnreachableException) when (elapsed.Elapsed < TimeSpan.FromSeconds(30)) { }
             catch (JsonRpcException e) when (e.ErrorData?[GorynychProtocol.MetaRestarting] is not null && elapsed.Elapsed < TimeSpan.FromSeconds(30)) { }
@@ -131,33 +117,7 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
         };
     }
 
-    /// <summary>
-    /// The service went while the session answered: the answer from the next service, by the question's
-    /// <c>gorynych/askId</c>, once, never the question again; also across one more restart, and while the
-    /// next service is still starting (up to 30 s). A question the next service does not know went with
-    /// the earlier one before its session got it: <see cref="ServiceLostException"/>, so the agent is told
-    /// to ask again.
-    /// </summary>
-    async Task<JsonNode?> ReclaimAsync(JsonRpcConnection host, JsonRpcRequest request, JsonObject? @params, string askId, CancellationToken ct)
-    {
-        var waited = System.Diagnostics.Stopwatch.StartNew();
-        for (var lost = 1; ; )
-        {
-            try
-            {
-                return await ForwardAsync(host, request, @params, askId, reclaim: true, ct);
-            }
-            catch (JsonRpcException e) when (e.ErrorData?[GorynychProtocol.MetaAskLost] is not null || e.ErrorData?[GorynychProtocol.MetaRestarting] is not null)
-            {
-                if (e.ErrorData?[GorynychProtocol.MetaAskLost] is not null || waited.Elapsed > TimeSpan.FromSeconds(30)) throw new ServiceLostException(e.Message);
-            }
-            catch (ServiceUnreachableException) when (waited.Elapsed < TimeSpan.FromSeconds(30)) { }
-            catch (ServiceLostException) when (++lost <= 3) { }
-            await Task.Delay(500, ct);
-        }
-    }
-
-    async Task<JsonNode?> ForwardAsync(JsonRpcConnection host, JsonRpcRequest request, JsonObject? @params, string? askId, bool reclaim, CancellationToken ct, string? mailboxRequestId = null)
+    async Task<JsonNode?> ForwardAsync(JsonRpcConnection host, JsonRpcRequest request, JsonObject? @params, CancellationToken ct, string? mailboxRequestId = null)
     {
         // The host's id as a string; the answer goes back under the host's own id.
         var requestId = request.Id is JsonValue v && v.TryGetValue<string>(out var text) ? text : request.Id.ToJsonString();
@@ -179,8 +139,6 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaOutside] = HostObject(@params), [GorynychProtocol.MetaOutsideMailbox] = mailbox },
         };
         if (mailboxRequestId is not null) envelope["_meta"]![GorynychProtocol.MetaMessageRequestId] = mailboxRequestId;
-        if (askId is not null) envelope["_meta"]![GorynychProtocol.MetaAskId] = askId;
-        if (reclaim) envelope["_meta"]![GorynychProtocol.MetaReclaim] = true;
         JsonNode? answer;
         try
         {

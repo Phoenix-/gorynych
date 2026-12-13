@@ -1025,30 +1025,6 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         return configuration.Snapshot();
     }
 
-    string? opinionTurn;
-    System.Text.StringBuilder opinionText = new();
-
-    /// <summary>The <c>message_id</c> of the opinion request whose turn is running, if any.</summary>
-    public string? CurrentOpinion
-    {
-        get { lock (clientsGate) return opinionTurn; }
-    }
-
-    public void BeginOpinionTurn(string messageId)
-    {
-        lock (clientsGate) { opinionTurn = messageId; opinionText = new(); }
-    }
-
-    /// <summary>Ends the opinion turn and returns the agent's text from it.</summary>
-    public string EndOpinionTurn()
-    {
-        lock (clientsGate)
-        {
-            opinionTurn = null;
-            return opinionText.ToString();
-        }
-    }
-
     System.Text.StringBuilder? turnText;
     int turnTextLimit;
     bool turnTextStale; // a tool call came after the text kept so far
@@ -1083,32 +1059,20 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate) return turnText is null || turnTextStale || !turnTextHasText ? null : turnText.ToString();
     }
 
-    /// <summary>
-    /// Marks an update that belongs to a running opinion turn with <c>_meta["gorynych/opinion"]</c>,
-    /// so a GUI can keep that exchange apart from the user's own turns, and keeps its text. In a
-    /// turn begun with <see cref="BeginTurnText"/> it keeps the agent's latest message instead.
-    /// </summary>
-    public void TagOpinionTurn(JsonObject update)
+    /// <summary>Captures the final text of a reportable turn.</summary>
+    public void CaptureTurnText(JsonObject update)
     {
         var kind = (string?)update["sessionUpdate"];
         var text = kind == "agent_message_chunk" ? (string?)update["content"]?["text"] : null;
         lock (clientsGate)
         {
-            if (opinionTurn is null)
-            {
-                if (turnText is null) return;
-                if (kind == "tool_call") turnTextStale = true; // what the agent says next is a new message
-                if (text is null) return;
-                if (turnTextStale) { turnText.Clear(); turnTextStale = false; turnTextHasText = false; }
-                turnTextHasText = true;
-                var room = turnTextLimit - turnText.Length;
-                if (room > 0) turnText.Append(text, 0, Math.Min(room, text.Length));
-                return;
-            }
-            var meta = update["_meta"] as JsonObject ?? [];
-            meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaOpinion] = opinionTurn;
-            update["_meta"] = meta;
-            if (text is not null) opinionText.Append(text);
+            if (turnText is null) return;
+            if (kind == "tool_call") turnTextStale = true;
+            if (text is null) return;
+            if (turnTextStale) { turnText.Clear(); turnTextStale = false; turnTextHasText = false; }
+            turnTextHasText = true;
+            var room = turnTextLimit - turnText.Length;
+            if (room > 0) turnText.Append(text, 0, Math.Min(room, text.Length));
         }
     }
 

@@ -336,35 +336,6 @@ public sealed class SessionActivityTests
         }
     }
 
-    [TestMethod]
-    public async Task ServiceOpinion_AndOwnAgentTurn_ReachAnObserverWithoutAPrompt()
-    {
-        var agent = new HeldAgent();
-        await using var conductor = TestDirs.Conductor(TestDirs.New(), agent.Adapter);
-        await using var owner = await TestClient.ConnectAsync(conductor);
-        await using var observer = await TestClient.ConnectAsync(conductor);
-        var id = await NewAsync(owner);
-        var states = Observe(observer);
-        var opinion = observer.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject { ["sessionId"] = id, ["text"] = "opinion" });
-        await agent.Started.Reader.ReadAsync().AsTask().WaitAsync(Wait);
-        await Next(states, "running");
-        agent.Release.Release();
-        await opinion.WaitAsync(Wait);
-        await Next(states, "idle");
-        async Task Mark(string mark) => await agent.Adapter.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
-            new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update",
-                ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = mark } } });
-        await Mark("started");
-        await Next(states, "running");
-        var resumed = await observer.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = id, ["cwd"] = Path.GetTempPath() });
-        Assert.AreEqual("running", State(resumed!["_meta"]![GorynychProtocol.MetaSessionState]!));
-        var refreshed = await Next(states, "running");
-        Assert.AreEqual((long)resumed["_meta"]![GorynychProtocol.MetaSessionState]!["revision"]!, (long)refreshed["revision"]!);
-        await Mark("ended");
-        await Next(states, "idle");
-        var loaded = await observer.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = id, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
-        Assert.AreEqual("idle", State(loaded!["_meta"]![GorynychProtocol.MetaSessionState]!));
-    }
 
     [TestMethod]
     public async Task NativeCodexStatus_ReportsWholeWorkflowBlocking_AndIsNotJournaled()

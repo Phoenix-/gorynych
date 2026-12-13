@@ -44,7 +44,7 @@ public sealed class AssignmentTeamDiagnosticsTests
                 service.ReplyMailbox.Accept(id, parent, child, "fixture work", delegation: true);
                 service.ReplyMailbox.MarkStarted(id, child); service.ReplyMailbox.MarkDelivered(id, child);
             }
-            await Call(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = worker4, ["text"] = "only intentional native prompt",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = worker4, ["text"] = "only intentional native prompt",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = Token(coordinator), [GorynychProtocol.MetaMessageRequestId] = "worker4" } });
             await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("worker4", coordinator)?["delivery"] == "delivered", "worker4 delivery").WaitAsync(Wait);
             await LinkHarness.Until(() => service.Feed(worker4).TurnGate.CurrentCount == 1, "worker4 terminal").WaitAsync(Wait);

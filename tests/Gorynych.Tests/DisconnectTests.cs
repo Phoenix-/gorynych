@@ -75,7 +75,7 @@ public sealed class DisconnectTests
             new JsonObject { ["sessionId"] = sessionId, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
 
     static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
+        client.Rpc.SendRequestAsync("_gorynych/opinion",
             new JsonObject { ["sessionId"] = target, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
 
     static Task CloseSessionAsync(TestClient client, string sessionId) =>
@@ -223,36 +223,6 @@ public sealed class DisconnectTests
         Assert.AreEqual("All green.", (string?)updates.Last()!["content"]!["text"], "the turn ran to its end");
     }
 
-    [TestMethod]
-    public async Task QuitWithAQuestionQueuedBehindTheTurn_RunsBothFirst()
-    {
-        var time = new ManualTime();
-        var claude = new LifecycleAgent("claude", canDelete: false);
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var conductor = Conductor(time, claude.Adapter, kimi.Adapter);
-        var target = await SavedSessionAsync(conductor, time, "kimi", "Fix the flaky test");
-        await using var peer = await TestClient.ConnectAsync(conductor, "peer");
-        var asker = await NewPromptedAsync(peer, "claude", "Coordinate the release");
-        var held = 0;
-        kimi.BeforePrompt = sid => sid == target && Interlocked.Increment(ref held) == 1 ? hold.Task : Task.CompletedTask;
-        var zed = await TestClient.ConnectAsync(conductor, "zed");
-        await LoadAsync(zed, target);
-        var turn = PromptAsync(zed, target, "Run the tests");
-        await Until(() => kimi.CallsFor(target).Last() == Prompt, "the turn");
-        var asking = AskAsync(peer, claude.Tokens[asker], target);
-        await Until(() => kimi.CallsFor(target).Last() == GorynychProtocol.MethodOpinion, "the question, waiting for the turn");
-
-        await QuitAsync(conductor, zed);
-        _ = turn.ContinueWith(t => t.Exception, TaskScheduler.Default);
-        await AdvanceAsync(conductor, time, Idle * 2);
-        hold.SetResult();
-
-        Assert.AreEqual("ok", (string?)(await asking.WaitAsync(Wait))!["text"], "the queued question was asked and answered");
-        CollectionAssert.AreEqual(new[] { Resume, Prompt, GorynychProtocol.MethodOpinion, Prompt }, kimi.CallsFor(target)[^4..]);
-        await AdvanceAsync(conductor, time, Idle);
-        Assert.AreEqual(Close, kimi.CallsFor(target).Last(), "the unload after both");
-    }
 
     [TestMethod]
     public async Task AClientThatComesBackWithinTheIdleTime_KeepsTheSessionLoaded()
@@ -507,32 +477,6 @@ public sealed class DisconnectTests
 
     // ---------------------------------------------------------------- sessions the service wakes
 
-    [TestMethod]
-    public async Task AnAsk_KeepsAWokenSessionLoadedForTheIdleTime_SoASecondAskNeedsNoStart()
-    {
-        var time = new ManualTime();
-        var claude = new LifecycleAgent("claude", canDelete: false);
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        await using var conductor = Conductor(time, claude.Adapter, kimi.Adapter);
-        var target = await SavedSessionAsync(conductor, time, "kimi", "Fix the flaky test");
-        await using var peer = await TestClient.ConnectAsync(conductor, "peer");
-        var asker = await NewPromptedAsync(peer, "claude", "Coordinate the release");
-        var resumes = kimi.CallsFor(target).Count(c => c == Resume);
-
-        Assert.AreEqual("ok", (string?)(await AskAsync(peer, claude.Tokens[asker], target))!["text"]);
-        Assert.AreEqual(resumes + 1, kimi.CallsFor(target).Count(c => c == Resume), "woken");
-        await AdvanceAsync(conductor, time, Idle / 2);
-        Assert.AreEqual("open", Status(conductor, target), "loaded after its turn");
-
-        Assert.AreEqual("ok", (string?)(await AskAsync(peer, claude.Tokens[asker], target))!["text"]);
-        Assert.AreEqual(resumes + 1, kimi.CallsFor(target).Count(c => c == Resume), "the second ask needs no start");
-        await AdvanceAsync(conductor, time, Idle - Second);
-        Assert.AreEqual(Prompt, kimi.CallsFor(target).Last(), "the idle time counts from the second turn's end");
-
-        await AdvanceAsync(conductor, time, Second);
-        Assert.AreEqual(Close, kimi.CallsFor(target).Last());
-        Assert.AreEqual("saved", Status(conductor, target));
-    }
 
     // ---------------------------------------------------------------- close, delete, drafts
 
@@ -565,33 +509,6 @@ public sealed class DisconnectTests
         Assert.AreEqual((Close, Close), (kimi.CallsFor(idle).Last(), kimi.CallsFor(busy).Last()), "both unloaded");
     }
 
-    [TestMethod]
-    public async Task CloseDuringAnotherSessionsQuestion_CancelsNothing()
-    {
-        var time = new ManualTime();
-        var claude = new LifecycleAgent("claude", canDelete: false);
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var conductor = Conductor(time, claude.Adapter, kimi.Adapter);
-        var target = await SavedSessionAsync(conductor, time, "kimi", "Fix the flaky test");
-        await using var peer = await TestClient.ConnectAsync(conductor, "peer");
-        var asker = await NewPromptedAsync(peer, "claude", "Coordinate the release");
-        kimi.BeforePrompt = sid => sid == target ? hold.Task : Task.CompletedTask;
-        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
-        await LoadAsync(zed, target);
-        var asking = AskAsync(peer, claude.Tokens[asker], target);
-        await Until(() => kimi.CallsFor(target).Last() == Prompt, "the question's turn");
-
-        await CloseSessionAsync(zed, target); // housekeeping in Zed: the question is not its work
-        hold.SetResult();
-
-        Assert.AreEqual("ok", (string?)(await asking.WaitAsync(Wait))!["text"], "the question was answered");
-        CollectionAssert.DoesNotContain(Methods(kimi), Cancel);
-        await AdvanceAsync(conductor, time, Idle - Second);
-        Assert.AreEqual(Prompt, kimi.CallsFor(target).Last(), "the idle time counts from the question's turn");
-        await AdvanceAsync(conductor, time, Second);
-        Assert.AreEqual(Close, kimi.CallsFor(target).Last());
-    }
 
     [TestMethod]
     public async Task CloseDuringAChildsReport_CancelsNothing()

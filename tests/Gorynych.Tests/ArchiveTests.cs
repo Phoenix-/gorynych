@@ -58,7 +58,7 @@ public sealed class ArchiveTests
     static string[] Ids(ListSessionsResponse list) => list.Sessions.Select(s => s.SessionId).ToArray();
 
     static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
+        client.Rpc.SendRequestAsync("_gorynych/opinion",
             new JsonObject { ["sessionId"] = target, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
 
     static Task<JsonNode?> SpawnAsync(TestClient client, string token, string agent, string prompt) =>
@@ -189,10 +189,6 @@ public sealed class ArchiveTests
 
         // The user prompts it, another session asks it (as a turn, and through Claude's channel), its agent renames it.
         await PromptAsync(zed, archivedKimi, "One more thing");
-        var token = claude.Tokens[asker];
-        Assert.AreEqual("ok", (string?)(await AskAsync(zed, token, archivedKimi))!["text"]);
-        await AskAsync(zed, token, archivedClaude);
-        Assert.AreEqual(1, claude.Opinions.Count);
         await kimi.Adapter.Current!.Update(archivedKimi, new SessionInfoUpdate { Title = "Renamed by Kimi" });
         await Until(() => conductor.Store.Get(archivedKimi)!.Title == "Renamed by Kimi", "the new title");
 
@@ -239,8 +235,6 @@ public sealed class ArchiveTests
         Assert.AreEqual(false, (bool?)all.Single(s => (string?)s!["session_id"] == open)!["archived"]);
         Assert.AreEqual(true, (bool?)all.Single(s => (string?)s!["session_id"] == archived)!["archived"]);
 
-        var e = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => AskAsync(zed, token, "peer_kimi"));
-        Assert.AreEqual($"No session \"peer_kimi\". Pass an exact session_id from list_agents. Sessions you can ask:\n- session_id {open} (kimi, \"Review the API\")", e.Message);
     }
 
     [TestMethod]
@@ -351,7 +345,7 @@ public sealed class ArchiveTests
         // all but spawn_session also by the launch's allow rule.
         CollectionAssert.AreEquivalent(new[]
         {
-            "mcp__gorynych__reply", "mcp__gorynych__list_agents", "mcp__gorynych__ask_agent",
+            "mcp__gorynych__list_agents",
             "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session",
             "mcp__gorynych__read_report", "mcp__gorynych__list_reports",
             "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks",

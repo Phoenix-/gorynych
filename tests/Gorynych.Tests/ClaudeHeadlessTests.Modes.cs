@@ -251,12 +251,12 @@ public sealed partial class ClaudeHeadlessTests
 
         await PromptAsync(client, id, "gorynych tools");
 
-        StringAssert.Contains(client.Text(), "ask_agent:allow archive_session:allow restore_session:allow");
+        StringAssert.Contains(client.Text(), "send_message:allow archive_session:allow restore_session:allow");
         Assert.AreEqual(before, client.Approvals.Count, "nothing asked: " + string.Join(" | ", AskedTools(client, before)));
         var args = LaunchArgs(id);
         var permissions = JsonNode.Parse(File.ReadAllText(args[args.IndexOf("--settings") + 1]))!["permissions"]!;
         CollectionAssert.AreEquivalent(
-            new[] { "mcp__gorynych__reply", "mcp__gorynych__list_agents", "mcp__gorynych__ask_agent", "mcp__gorynych__archive_session", "mcp__gorynych__restore_session", "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session", "mcp__gorynych__read_report", "mcp__gorynych__list_reports", "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks" },
+            new[] { "mcp__gorynych__list_agents", "mcp__gorynych__archive_session", "mcp__gorynych__restore_session", "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session", "mcp__gorynych__read_report", "mcp__gorynych__list_reports", "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks" },
             permissions["allow"]!.AsArray().Select(r => (string?)r).ToArray(), "allowed by the launch, so auto's classifier does not judge them; spawn_session is not");
         CollectionAssert.AreEqual(new[] { "mcp__gorynych-outside" }, permissions["deny"]!.AsArray().Select(r => (string?)r).ToArray());
         Assert.IsTrue(Controls(id).Where(c => (string?)c["subtype"] == "initialize").All(c => c["hooks"] is null), "no hooks");
@@ -270,7 +270,7 @@ public sealed partial class ClaudeHeadlessTests
     {
         var dir = TestDirs.New();
         Directory.CreateDirectory(Path.Combine(dir, ".claude"));
-        File.WriteAllText(Path.Combine(dir, ".claude", "settings.json"), """{"permissions":{"deny":["mcp__gorynych__ask_agent"]}}""");
+        File.WriteAllText(Path.Combine(dir, ".claude", "settings.json"), """{"permissions":{"deny":["mcp__gorynych__send_message"]}}""");
         await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, fetchCatalog: false)));
         await using var client = await TestClient.ConnectAsync(conductor);
         var id = await NewAsync(client, dir);
@@ -280,7 +280,7 @@ public sealed partial class ClaudeHeadlessTests
 
         await PromptAsync(client, id, "gorynych tools");
 
-        StringAssert.Contains(client.Text(), "ask_agent:deny archive_session:allow restore_session:allow");
+        StringAssert.Contains(client.Text(), "send_message:deny archive_session:allow restore_session:allow");
         Assert.AreEqual(before, client.Approvals.Count);
     }
 

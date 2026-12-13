@@ -604,14 +604,11 @@ public sealed class HostTests
         // The agent's peers server still holds the token: the next service knows it.
         await using var next = Next(data, hosts, null, agent);
         await using var peers = await TestClient.ConnectAsync(next, "peers");
-        var reply = await peers.Rpc.SendRequestAsync(GorynychProtocol.MethodReply, new JsonObject
+        var listed = await peers.Rpc.SendRequestAsync(GorynychProtocol.MethodPeers, new JsonObject { ["token"] = token });
+        Assert.IsNotNull(listed);
+        var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => peers.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
         {
-            ["messageId"] = "none", ["text"] = "hello", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token },
-        }).WaitAsync(Wait);
-        Assert.IsFalse((bool)reply!["delivered"]!, "taken as the session's: there was just nothing to deliver");
-        var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => peers.Rpc.SendRequestAsync(GorynychProtocol.MethodReply, new JsonObject
-        {
-            ["messageId"] = "none", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = "not-a-token" },
+            ["sessionId"] = sid, ["text"] = "hello", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = "not-a-token", [GorynychProtocol.MetaMessageRequestId] = "probe" },
         }).WaitAsync(Wait));
         StringAssert.Contains(refused.Message, "Unknown peer token");
     }

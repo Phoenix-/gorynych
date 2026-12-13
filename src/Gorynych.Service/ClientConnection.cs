@@ -340,14 +340,10 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodClaudePromptObservation:
             case GorynychProtocol.MethodHostClaudePromptObservation:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
-            case GorynychProtocol.MethodOpinion:
-                return await conductor.OpinionAsync(request, ct, linkGone: () => Rpc.IsClosed);
             case GorynychProtocol.MethodReadReport:
                 return conductor.ReadReport(request);
             case GorynychProtocol.MethodListReports:
                 return conductor.ListReports(request);
-            case GorynychProtocol.MethodDelegateTask:
-                return await conductor.DelegateTaskAsync(request, ct);
             case GorynychProtocol.MethodSendMessage:
                 return await conductor.SendMessageAsync(request, reply: false, ct);
             case GorynychProtocol.MethodStopSession:
@@ -362,8 +358,6 @@ internal sealed class ClientConnection
                 return await conductor.SendMessageAsync(request, reply: true, ct);
             case GorynychProtocol.MethodPeers:
                 return await conductor.PeersAsync(request, ct);
-            case GorynychProtocol.MethodReply:
-                return await conductor.ReplyAsync(request, ct);
             case GorynychProtocol.MethodSpawn:
                 return await conductor.SpawnAsync(request, ct);
             case GorynychProtocol.MethodArchive:
@@ -573,7 +567,6 @@ internal sealed class ClientConnection
         flags[GorynychProtocol.CapSessionAttributes] = true;
         flags[GorynychProtocol.CapGroups] = true;
         flags[GorynychProtocol.CapServiceGroups] = true;
-        flags[GorynychProtocol.CapDelegateTask] = true;
         flags[GorynychProtocol.CapReportRetrieval] = true;
         flags[GorynychProtocol.CapAssignments] = true;
         flags[GorynychProtocol.CapAssignmentDiagnostics] = true;

@@ -257,7 +257,7 @@ internal sealed class ClaudeAgent : IAsyncDisposable
     void OnRequestArrived(JsonRpcRequest request)
     {
         var ordered = request.Method is AcpMethods.Agent.SessionPrompt or GorynychProtocol.MethodSteering;
-        if (!ordered && request.Method is not (GorynychProtocol.MethodNote or GorynychProtocol.MethodOpinion or GorynychProtocol.MethodReportNote)) return;
+        if (!ordered && request.Method is not (GorynychProtocol.MethodNote or GorynychProtocol.MethodReportNote)) return;
         if ((string?)request.Params?["sessionId"] is not { } id || !sessions.TryGetValue(id, out var session) || session is not HeadlessSession headless) return;
         headless.ObserveInputArrival();
         if (ordered) headless.NoteArrival(request.Sequence);
@@ -517,8 +517,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 taskPrimes.TryRemove(id, out _);
                 return new JsonObject();
             }
-            case GorynychProtocol.MethodOpinion:
-                return await OpinionAsync(request, ct);
             case GorynychProtocol.MethodReportNote:
                 return await ReportNoteAsync(request, ct);
             case GorynychProtocol.MethodReportNoteStatus:
@@ -668,45 +666,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
         }
         return Task.CompletedTask;
     }
-
-    /// <summary>
-    /// <c>_gorynych/opinion</c>: another agent asks this session for an opinion on the live-note path,
-    /// the development channel (TUI) or Claude's input (headless); the result carries Claude's <c>reply</c>.
-    /// </summary>
-    async Task<JsonNode?> OpinionAsync(JsonRpcRequest request, CancellationToken ct)
-    {
-        // Without a channel the service falls back to asking in an ordinary turn.
-        if (Channel is null) throw new JsonRpcException(JsonRpcException.MethodNotFound, "Claude sessions run without a live-note path.");
-        var id = (string?)request.Params?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "sessionId is required");
-        var text = (string?)request.Params?["text"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "text is required");
-        var session = Session(id, null);
-        if (!session.IsRunning) throw new JsonRpcException(JsonRpcException.InvalidRequest, "The Claude session is not running; prompt it first.");
-        if (session is HeadlessSession headless)
-        {
-            var (messageId, reply) = Channel.OpenRequest();
-            try
-            {
-                var meta = (request.Params?["_meta"] as JsonObject)?.DeepClone().AsObject() ?? [];
-                meta[GorynychProtocol.MetaOpinion] = messageId;
-                var dropped = await headless.DeliverAsync(LiveOpinionText(text, messageId), meta, ct);
-                if (await Task.WhenAny(reply, dropped).WaitAsync(ct) != reply)
-                    // Cancelled with the client's turn, or lost with the process: the service asks in a turn instead.
-                    throw new JsonRpcException(JsonRpcException.MethodNotFound, "Claude did not take the request on its live-note path.");
-                return new JsonObject { ["text"] = await reply };
-            }
-            finally { Channel.Forget(messageId); }
-        }
-        if (!OperatingSystem.IsWindows() || session is not ClaudeSession { ChannelLoaded: true })
-            throw new JsonRpcException(JsonRpcException.MethodNotFound, "This Claude session runs without a channel.");
-        var answer = await Channel.AskAsync(id, text, request.Params?["_meta"] as JsonObject, ct);
-        return new JsonObject { ["text"] = answer };
-    }
-
-    /// <summary>The service's text unchanged, with how to answer it after it.</summary>
-    internal static string LiveOpinionText(string text, string messageId) =>
-        $"{text}\n\n" + ChannelHost.OpinionInvestigationRules +
-        $"Send your complete answer with the reply tool of the gorynych MCP server, passing message_id \"{messageId}\". " +
-        ChannelHost.OpinionReplyRules;
 
     /// <summary>
     /// <c>_gorynych/note</c>: something for a running session that needs no answer (a child's
@@ -1119,8 +1078,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 return await tui.OnHookAsync(body, ct);
             case "channel-next" when Channel is not null:
                 return await Channel.NextAsync(sessionId, ct);
-            case "channel-reply" when Channel is not null:
-                return Channel.Reply(body);
             default:
                 return null;
         }
