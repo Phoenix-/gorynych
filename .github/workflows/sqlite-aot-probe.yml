@@ -1,4 +1,4 @@
-﻿name: SQLite AOT probe
+name: SQLite AOT probe
 on:
   push:
     branches: [terra/sqlite-aot-probe]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        platform:
           - os: windows-latest
             rid: win-x64
           - os: ubuntu-latest
@@ -18,7 +18,7 @@ jobs:
           - os: macos-latest
             rid: osx-arm64
         mode: [system, static, shared]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -26,9 +26,10 @@ jobs:
           dotnet-version: 10.0.x
       - name: Publish
         shell: bash
-        run: dotnet publish tools/Gorynych.SqliteProbe -c Release -r ${{ matrix.rid }} -p:SqliteMode=${{ matrix.mode }} -o out
+        run: dotnet publish tools/Gorynych.SqliteProbe -c Release -r ${{ matrix.platform.rid }} -p:SqliteMode=${{ matrix.mode }} -o out
       - name: Run and report files
         shell: bash
         run: |
           ls -l out
           if [[ "$RUNNER_OS" == Windows ]]; then out/Gorynych.SqliteProbe.exe; else out/Gorynych.SqliteProbe; fi
+
