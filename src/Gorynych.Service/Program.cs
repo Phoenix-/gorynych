@@ -207,6 +207,14 @@ if (!owned)
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
     return 3;
 }
+bool previousSessionsExitClean;
+try { previousSessionsExitClean = SessionStorage.ConsumeCleanMarker(dataDirectory); }
+catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+{
+    ServiceLog.Error($"sessions: could not consume the clean-shutdown marker: {error.Message}");
+    Console.Error.WriteLine($"gorynych: could not consume the sessions clean-shutdown marker: {error.Message}");
+    return 2;
+}
 if (!OperatingSystem.IsWindows())
 {
     // Do not unlink a live service or host socket, even when it uses a different data folder.
@@ -262,7 +270,8 @@ await using var conductor = new Conductor(new ConductorOptions
     DataDirectory = dataDirectory,
     SessionStoreFactory = () => SessionStorage.Open(dataDirectory, CommandLine.AdapterNames,
         (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeld(pipeName, adapter, slot, dataDirectory),
-        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn),
+        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn, previousSessionsExitClean),
+    SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,
     DefaultAgent = options.DefaultAgent,
     OfferedAgents = options.Agents,

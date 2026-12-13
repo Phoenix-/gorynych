@@ -5,9 +5,9 @@ internal static class SessionStorage
 {
     internal static SessionStore Open(string directory, IEnumerable<string> adapters,
         Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot,
-        Action<string>? log = null)
+        Action<string>? log = null, bool previousClean = false)
     {
-        try { return OpenCore(directory, adapters, hostIsAlive, currentSlot, log); }
+        try { return OpenCore(directory, adapters, hostIsAlive, currentSlot, log, previousClean); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
         {
             log?.Invoke($"sessions: could not open or migrate storage: {error.Message}; inspect the data folder before restarting");
@@ -16,7 +16,7 @@ internal static class SessionStorage
     }
 
     static SessionStore OpenCore(string directory, IEnumerable<string> adapters,
-        Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot, Action<string>? log)
+        Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot, Action<string>? log, bool previousClean)
     {
         var source = Path.Combine(directory, "sessions.json");
         var db = Path.Combine(directory, "gorynych.db");
@@ -24,6 +24,11 @@ internal static class SessionStorage
             return new SessionStore(source, SqliteSessionBackend.Import(db, source));
 
         var legacy = new SessionStore(source);
+        if (!previousClean)
+        {
+            log?.Invoke("sessions: previous exit was not clean; sessions stay on JSON until a clean restart");
+            return legacy;
+        }
         var known = adapters.ToHashSet(StringComparer.Ordinal);
         var candidates = known.Select(adapter => (Adapter: adapter, Slot: ""))
             .Concat(legacy.All().Where(record => record.HostOf is not null || record.HostSlot is not null)
@@ -50,6 +55,34 @@ internal static class SessionStorage
             return legacy;
         }
         return new SessionStore(source, SqliteSessionBackend.Import(db, source));
+    }
+
+    internal static bool ConsumeCleanMarker(string directory)
+    {
+        var path = Path.Combine(directory, "sessions.clean");
+        string value;
+        try { value = File.ReadAllText(path); }
+        catch (FileNotFoundException) { return false; }
+        File.Delete(path);
+        return value == "1\n";
+    }
+
+    internal static void WriteCleanMarker(string directory)
+    {
+        var path = Path.Combine(directory, "sessions.clean");
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(temporary, options))
+            {
+                stream.Write("1\n"u8);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
     internal static SessionRecord? ReadForHost(string directory, string sessionId, Action? afterFirstCheck = null,

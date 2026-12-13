@@ -8,6 +8,64 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    public void MissingCleanMarkerDefersUntilNextCleanStart()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var logs = new List<string>();
+        Assert.IsFalse(SessionStorage.ConsumeCleanMarker(dir));
+        var deferred = SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current", logs.Add, previousClean: false);
+        deferred.Update("s", "fake", r => r.Title = "kept", durable: true);
+        Assert.IsTrue(File.Exists(path)); Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
+        StringAssert.Contains(logs.Single(), "previous exit was not clean");
+        deferred.FlushDurable(); SessionStorage.WriteCleanMarker(dir);
+        if (!OperatingSystem.IsWindows())
+            Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(dir, "sessions.clean")));
+        Assert.IsTrue(SessionStorage.ConsumeCleanMarker(dir));
+        Assert.IsFalse(SessionStorage.ConsumeCleanMarker(dir), "the marker is consumed before hosts start");
+        var migrated = SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current", previousClean: true);
+        Assert.AreEqual("kept", migrated.Get("s")!.Title);
+        Assert.IsTrue(File.Exists(path + ".migrated"));
+    }
+
+    [TestMethod]
+    public async Task FailedShutdownFlushDoesNotWriteCleanMarker()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        var store = new SessionStore(path);
+        var adapter = new ScriptedAdapter("fake", (_, _, _) => Task.FromResult<JsonNode?>(null));
+        var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = dir, ServiceId = "test", SessionStoreFactory = () => store,
+            SessionCleanExit = () => SessionStorage.WriteCleanMarker(dir)
+        }, [adapter]);
+        store.WriteFile = (_, _, _) => throw new IOException("injected failure");
+        store.Update("s", "fake", r => r.Title = "pending");
+        await conductor.DisposeAsync();
+        Assert.IsFalse(File.Exists(Path.Combine(dir, "sessions.clean")));
+        Assert.IsFalse(SessionStorage.ConsumeCleanMarker(dir));
+    }
+
+    [TestMethod]
+    public async Task CleanConductorShutdownWritesMarkerForNextCutover()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        var adapter = new ScriptedAdapter("fake", (_, _, _) => Task.FromResult<JsonNode?>(null));
+        var options = new ConductorOptions
+        {
+            DataDirectory = dir, ServiceId = "test",
+            SessionStoreFactory = () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current"),
+            SessionCleanExit = () => SessionStorage.WriteCleanMarker(dir)
+        };
+        await using (var conductor = new Conductor(options, [adapter]))
+            conductor.Store.Update("s", "fake", r => r.Title = "kept", durable: true);
+        Assert.IsTrue(File.Exists(path));
+        var clean = SessionStorage.ConsumeCleanMarker(dir);
+        Assert.IsTrue(clean);
+        var migrated = SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current", previousClean: clean);
+        Assert.AreEqual("kept", migrated.Get("s")!.Title);
+        Assert.IsTrue(File.Exists(path + ".migrated"));
+    }
+
+    [TestMethod]
     public async Task ProcessExitAfterImportCommitIsRecovered()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
@@ -43,11 +101,11 @@ public sealed class SqliteSessionBackendTests
         using (held)
         {
             var log = new List<string>();
-            _ = SessionStorage.Open(dir, ["kimi"], (a, s) => Gorynych.Service.Hosts.HostNames.IsHeld(pipe, a, s, dir), _ => "bbbbbbbbbbbb", log.Add);
+            _ = SessionStorage.Open(dir, ["kimi"], (a, s) => Gorynych.Service.Hosts.HostNames.IsHeld(pipe, a, s, dir), _ => "bbbbbbbbbbbb", log.Add, previousClean: true);
             Assert.AreEqual(1, log.Count); StringAssert.Contains(log[0], slot);
             Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
         }
-        var store = SessionStorage.Open(dir, ["kimi"], (a, s) => Gorynych.Service.Hosts.HostNames.IsHeld(pipe, a, s, dir), _ => "bbbbbbbbbbbb");
+        var store = SessionStorage.Open(dir, ["kimi"], (a, s) => Gorynych.Service.Hosts.HostNames.IsHeld(pipe, a, s, dir), _ => "bbbbbbbbbbbb", previousClean: true);
         Assert.IsNotNull(store.Get("s")); Assert.IsTrue(File.Exists(path + ".migrated"));
     }
 
@@ -127,7 +185,7 @@ public sealed class SqliteSessionBackendTests
         var options = new ConductorOptions
         {
             DataDirectory = dir, ServiceId = "test",
-            SessionStoreFactory = () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current")
+            SessionStoreFactory = () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current", previousClean: true)
         };
         await using (var conductor = new Conductor(options, [adapter]))
         {
@@ -176,7 +234,7 @@ public sealed class SqliteSessionBackendTests
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
         new SessionStore(path).Update("s", "fake", r => r.Title = "kept", durable: true);
-        var record = SessionStorage.ReadForHost(dir, "s", () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current"));
+        var record = SessionStorage.ReadForHost(dir, "s", () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current", previousClean: true));
         Assert.AreEqual("kept", record!.Title);
     }
 
@@ -186,7 +244,7 @@ public sealed class SqliteSessionBackendTests
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
         new SessionStore(path).Update("s", "fake", r => r.Title = "kept", durable: true);
         var record = SessionStorage.ReadForHost(dir, "s",
-            () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current"),
+            () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current", previousClean: true),
             () => throw new FileNotFoundException());
         Assert.AreEqual("kept", record!.Title);
     }
@@ -222,11 +280,11 @@ public sealed class SqliteSessionBackendTests
         var legacy = new SessionStore(source);
         legacy.Update("child", "fake", r => { r.HostOf = "old-host"; r.HostSlot = "old.0123"; }, durable: true);
         var logs = new List<string>();
-        var deferred = SessionStorage.Open(dir, ["fake"], (adapter, slot) => slot == "old.0123", _ => "new", logs.Add);
+        var deferred = SessionStorage.Open(dir, ["fake"], (adapter, slot) => slot == "old.0123", _ => "new", logs.Add, previousClean: true);
         deferred.Update("child", "fake", r => r.Title = "while deferred", durable: true);
         Assert.IsTrue(File.Exists(source)); Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
         StringAssert.Contains(logs.Single(), "old.0123");
-        var migrated = SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "new", logs.Add);
+        var migrated = SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "new", logs.Add, previousClean: true);
         Assert.AreEqual("while deferred", migrated.Get("child")!.Title);
         Assert.IsTrue(File.Exists(source + ".migrated")); Assert.IsFalse(File.Exists(source));
         migrated.Update("child", "fake", r => r.Title = "SQLite", durable: true);
@@ -237,7 +295,7 @@ public sealed class SqliteSessionBackendTests
     public void EmptyLegacySlotIsCheckedEvenWithoutSessionHostMetadata()
     {
         var dir = TestDirs.New(); var logs = new List<string>();
-        _ = SessionStorage.Open(dir, ["fake"], (_, slot) => slot == "", _ => "new", logs.Add);
+        _ = SessionStorage.Open(dir, ["fake"], (_, slot) => slot == "", _ => "new", logs.Add, previousClean: true);
         Assert.AreEqual(1, logs.Count); Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
     }
 

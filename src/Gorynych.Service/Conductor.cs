@@ -14,6 +14,7 @@ namespace Gorynych.Service;
 public sealed class ConductorOptions
 {
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
+    internal Action? SessionCleanExit { get; init; }
     internal JsonObject? ServiceSettings { get; init; }
     public required string DataDirectory { get; init; }
     public required string ServiceId { get; init; }
@@ -6826,7 +6827,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     store.Update(feed.SessionId, record.Agent, r => { r.HostSeen = seen; r.HostPrompts = left; r.HostOf = hostOf; r.HostSlot = hostSlot; });
             }
         await StopMailboxAsync();
-        store.Flush();
+        if (options.SessionCleanExit is { } markClean)
+        {
+            try { store.FlushDurable(); markClean(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { ServiceLog.Warn($"sessions: could not mark a clean shutdown: {error.Message}"); }
+        }
+        else store.Flush();
         shutdown.Dispose();
         cleanupStop.Dispose();
     }

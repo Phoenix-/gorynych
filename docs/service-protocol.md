@@ -2178,9 +2178,11 @@ no harness can store yet. The one-attempt flag is kept so a restart does not ask
 a title that never arrives leaves the provisional one.
 
 The service imports the former `sessions.json` in one SQLite transaction and renames it
-`sessions.json.migrated` after commit. If a surviving old host holds a candidate slot, import waits
-until a later service start and the unchanged JSON store remains active in the meantime. New hosts
-read the committed backend. [Storage](storage.md) describes the gate and recovery.
+`sessions.json.migrated` after commit. A missing clean-shutdown marker or a surviving old host
+holding a candidate slot defers import until a later service start; the JSON store remains active
+in the meantime. The marker is consumed at startup and written only after the overlay was flushed
+on a clean shutdown. New hosts read the committed backend. [Storage](storage.md) describes the gate
+and recovery.
 
 Session updates write affected records and assignment receipts in transactions. A failed ordinary
 write stays in memory for the next write; durable spawn changes commit before they are visible. A

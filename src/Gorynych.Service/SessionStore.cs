@@ -412,7 +412,11 @@ public sealed partial class SessionStore
     }
 
     /// <summary>Writes pending changes, such as a recent <see cref="Touch"/>.</summary>
-    public void Flush()
+    public void Flush() => FlushCore(durable: false);
+
+    internal void FlushDurable() => FlushCore(durable: true);
+
+    void FlushCore(bool durable)
     {
         SessionSnapshot snapshot;
         lock (gate)
@@ -421,7 +425,7 @@ public sealed partial class SessionStore
             if (changes <= Volatile.Read(ref written)) return;
             snapshot = Snapshot(counted: true);
         }
-        Write(snapshot, durable: false);
+        Write(snapshot, durable);
     }
 
     SessionRecord? GetOrCreate(string sessionId, string agent)

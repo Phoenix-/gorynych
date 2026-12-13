@@ -557,7 +557,8 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
   - `gorynych.db`: the service's session overlay, including titles, parents and archive flags.
     SQLite may also create `gorynych.db-wal` and `gorynych.db-shm` while it is open.
   - `sessions.json.migrated`: the pre-migration session overlay backup. If an old host is still
-    running, the service uses `sessions.json` for that start and retries migration on the next start.
+    running, or the previous exit was not clean, the service uses `sessions.json` for that start and
+    retries migration on the next start. `sessions.clean` records a clean shutdown and is consumed at startup.
   - `session-defaults.json`: optional per-agent model-related defaults for new sessions
     ([above](#set-up-zed)); missing means none.
   - `settings.json`: optional per-machine service options, read at service start ([above](#set-up-zed)).
