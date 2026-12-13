@@ -16,7 +16,7 @@ public sealed class StorageDatabaseTests
             using (var db = StorageDatabase.Open(path))
             {
                 Assert.AreEqual("3.55.0", StorageDatabase.Scalar(db, "SELECT sqlite_version()"));
-                Assert.AreEqual(1L, StorageDatabase.Scalar(db, "PRAGMA user_version"));
+                Assert.AreEqual(2L, StorageDatabase.Scalar(db, "PRAGMA user_version"));
                 Assert.AreEqual("wal", StorageDatabase.Scalar(db, "PRAGMA journal_mode"));
                 StorageDatabase.Execute(db, "CREATE TABLE sample (value TEXT)");
                 using var tx = db.BeginTransaction();

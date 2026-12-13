@@ -16,6 +16,15 @@ internal static class SqliteSmoke
         }
         if ((string?)StorageDatabase.Scalar(db, "SELECT value FROM probe") != "Привет, 世界 🌍")
             throw new InvalidDataException("SQLite text round-trip failed");
+        var source = path + ".sessions.json";
+        var backend = SqliteSessionBackend.Import(path, source);
+        var store = new SessionStore(source, backend);
+        store.Update("child", "fake", r => r.ParentSessionId = "parent", durable: true);
+        store.CommitSpawnAssignment("child", "assignment");
+        var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
+        store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "op", "completed", "done", generation: generation);
+        var reread = new SessionStore(source, backend).FindSpawnAssignment("assignment", "parent");
+        if ((string?)reread?["status"] != "completed") throw new InvalidDataException("SQLite session round-trip failed");
         Console.WriteLine($"SQLite {StorageDatabase.Scalar(db, "SELECT sqlite_version()")} WAL OK");
         return 0;
     }

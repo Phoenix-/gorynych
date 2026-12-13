@@ -13,6 +13,7 @@ namespace Gorynych.Service;
 
 public sealed class ConductorOptions
 {
+    internal Func<SessionStore>? SessionStoreFactory { get; init; }
     internal JsonObject? ServiceSettings { get; init; }
     public required string DataDirectory { get; init; }
     public required string ServiceId { get; init; }
@@ -232,7 +233,7 @@ public sealed partial class Conductor : IAsyncDisposable
         Directory.CreateDirectory(options.DataDirectory);
         journalDirectory = Path.Combine(options.DataDirectory, "journal");
         Directory.CreateDirectory(journalDirectory);
-        store = new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
+        store = options.SessionStoreFactory?.Invoke() ?? new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
         store.ReconcileSpawnAssignments();
         foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
             recoveredHeldSpawns.TryAdd(r.SessionId, 0);

@@ -2168,7 +2168,7 @@ still waits; `restart` prints the hosts that keep running. The executable an upd
 
 ## Overlay
 
-`sessions.json` holds, per session: the owning adapter, `cwd`, `title` and its source
+`gorynych.db` holds the session overlay in SQLite, per session: the owning adapter, `cwd`, `title` and its source
 (`agent` when the harness gave it, `prompt` for the provisional first-prompt title, `spawn`
 for a name given to `spawn_session`), `autoTitleAttempted` once the service has asked an
 adapter for a generated title, `createdAt`, `updatedAt`, `parentSessionId` and
@@ -2177,17 +2177,18 @@ a title or `updatedAt` from the harness replaces the overlay's, except a `spawn`
 no harness can store yet. The one-attempt flag is kept so a restart does not ask again, and
 a title that never arrives leaves the provisional one.
 
-The file is replaced atomically (a temporary file moved over it). An antivirus scanner or
-the indexer can hold it open for a moment, so the move is retried for up to about 400 ms,
-outside the lock on the records. A write that still fails is logged and the change stays in
-memory for the next write; ending a draft is the exception (see above). The activity stamp of
-a streaming turn tries a write at most once a second after the last attempt ended, and makes one
-attempt, without the retries: the next write carries the stamp anyway, and the stamp's caller is
-the agent's update on its way in, which must not wait out the retries. So a file that cannot be
-written slows no update down, however long a failed write took. A session removed in this run is not
-recreated by a late write, and an activity stamp never creates a record: an update an agent
-sends before its `session/new` answer must not list the session ahead of time. The list of
-commands is no activity and stamps nothing.
+The service imports the former `sessions.json` in one SQLite transaction and renames it
+`sessions.json.migrated` after commit. If a surviving old host holds a candidate slot, import waits
+until a later service start and the unchanged JSON store remains active in the meantime. New hosts
+read the committed backend. [Storage](storage.md) describes the gate and recovery.
+
+Session updates write affected records and assignment receipts in transactions. A failed ordinary
+write stays in memory for the next write; durable spawn changes commit before they are visible. A
+commit with an unverifiable outcome blocks further session operations until restart, rather than
+repeating a potentially committed claim. A
+streaming activity stamp is coalesced to at most one write per second and does not wait for SQLite.
+Flush persists pending changes. A removed session is not recreated by a late update, and an activity
+stamp never creates a record. The list of commands is no activity and stamps nothing.
 
 ## Live session activity
 

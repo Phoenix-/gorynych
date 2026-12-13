@@ -255,6 +255,9 @@ await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
+    SessionStoreFactory = () => SessionStorage.Open(dataDirectory, CommandLine.AdapterNames,
+        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeld(pipeName, adapter, slot, dataDirectory),
+        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn),
     ServiceId = state.ServiceId,
     DefaultAgent = options.DefaultAgent,
     OfferedAgents = options.Agents,
@@ -448,7 +451,7 @@ static async Task<int> HostCommand(CommandLine line)
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
-        NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
+        NativeReportSession = id => SessionStorage.ReadForHost(data, id),
         PeerTerminal = options.PeerTurnReplies,
         });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
