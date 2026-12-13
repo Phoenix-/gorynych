@@ -9,6 +9,8 @@ using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
 
+if (args is ["--internal-sqlite-smoke", var sqlitePath]) return SqliteSmoke.Run(sqlitePath);
+
 // Consume the test runner guard at this process boundary. Hosts, bridges and agents
 // started by the service inherit its normal environment.
 var testIsolation = Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") == "1";

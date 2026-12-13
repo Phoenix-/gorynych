@@ -1,0 +1,30 @@
+<Project>
+  <PropertyGroup>
+    <SqliteRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</SqliteRid>
+    <SqliteRid Condition="'$(SqliteRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</SqliteRid>
+    <SqliteRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../third_party/sqlite'))</SqliteRoot>
+    <SqliteVariant Condition="'$(PublishAot)' == 'true'">static</SqliteVariant>
+    <SqliteVariant Condition="'$(PublishAot)' != 'true'">shared</SqliteVariant>
+    <SqliteOut>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/$(BaseIntermediateOutputPath)sqlite/$(Configuration)/$(SqliteRid)/$(SqliteVariant)'))</SqliteOut>
+    <SqliteStatic Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(SqliteOut)\e_sqlite3.lib</SqliteStatic>
+    <SqliteShared Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(SqliteOut)\e_sqlite3.dll</SqliteShared>
+    <SqliteStatic Condition="$([MSBuild]::IsOSPlatform('Linux')) Or $([MSBuild]::IsOSPlatform('OSX'))">$(SqliteOut)/libe_sqlite3.a</SqliteStatic>
+    <SqliteShared Condition="$([MSBuild]::IsOSPlatform('Linux'))">$(SqliteOut)/libe_sqlite3.so</SqliteShared>
+    <SqliteShared Condition="$([MSBuild]::IsOSPlatform('OSX'))">$(SqliteOut)/libe_sqlite3.dylib</SqliteShared>
+    <SqliteArtifact Condition="'$(PublishAot)' == 'true'">$(SqliteStatic)</SqliteArtifact>
+    <SqliteArtifact Condition="'$(PublishAot)' != 'true'">$(SqliteShared)</SqliteArtifact>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <DirectPInvoke Include="e_sqlite3" />
+    <NativeLibrary Include="$(SqliteStatic)" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PublishAot)' != 'true'">
+    <Content Include="$(SqliteShared)" Link="$([System.IO.Path]::GetFileName('$(SqliteShared)'))" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="BuildSqliteNative" BeforeTargets="PrepareForBuild;GetCopyToOutputDirectoryItems" Condition="'$(DesignTimeBuild)' != 'true'" Inputs="$(SqliteRoot)/sqlite3.c;$(SqliteRoot)/sqlite3.h;$(MSBuildThisFileFullPath);$(MSBuildThisFileDirectory)build-sqlite.cmd;$(MSBuildThisFileDirectory)build-sqlite.sh" Outputs="$(SqliteArtifact)">
+    <Error Condition="'$(SqliteRid)' != '$(NETCoreSdkRuntimeIdentifier)'" Text="SQLite native build requires a matching host and target RID (host $(NETCoreSdkRuntimeIdentifier), target $(SqliteRid))." />
+    <MakeDir Directories="$(SqliteOut)" />
+    <Exec Condition="$([MSBuild]::IsOSPlatform('Windows'))" Command="&quot;$(MSBuildThisFileDirectory)build-sqlite.cmd&quot; &quot;$(SqliteRoot)&quot; &quot;$(SqliteOut)&quot; &quot;$(PublishAot)&quot; &quot;$(SqliteRid)&quot;" />
+    <Exec Condition="!$([MSBuild]::IsOSPlatform('Windows'))" Command="sh &quot;$(MSBuildThisFileDirectory)build-sqlite.sh&quot; &quot;$(SqliteRoot)&quot; &quot;$(SqliteOut)&quot; &quot;$(PublishAot)&quot;" />
+  </Target>
+</Project>
