@@ -72,9 +72,11 @@ their complexity:
 The completion owner, group observation, automatic pilot, completion claims and their private
 host bridge have been removed. Report-note and peer-turn delivery retain their independent
 handoff protections. Old `completion-host-ledger.json` and `completion-auto-pilot-*` files are
-left on disk unused. Old mailbox completion claims, receipts, streams and reply waits are ignored;
-messages and assignments remain available. Continuation and reply-wait APIs and legacy ACP
-methods remain pending removal. The background-task registration method and listing have been
+left on disk unused, as is `reply-reminders.json`. Old mailbox completion claims, receipts,
+streams and reply waits are ignored;
+messages and assignments remain available. Continuation and reply-wait APIs and internals have
+been removed; older report identities remain readable. Legacy messaging ACP methods remain pending
+removal. The background-task registration method and listing have been
 removed, while session activity remains available.
 See [messaging](messaging.md) and [report storage](report-storage.md) for delivery details.
 

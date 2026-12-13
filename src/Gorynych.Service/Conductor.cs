@@ -262,7 +262,6 @@ public sealed partial class Conductor : IAsyncDisposable
         foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
             recoveredHeldSpawns.TryAdd(r.SessionId, 0);
         uiMetadata = new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
-        reminderPolicy = ReplyReminderPolicy.Load(Path.Combine(options.DataDirectory, "reply-reminders.json"), out reminderPolicyStatus);
         startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
         foreach (var a in adapters) agents[a.Name] = new AgentHost(a, this);
         OfferedAgents = options.OfferedAgents is null ? agents.Keys.ToArray() : agents.Keys.Where(options.OfferedAgents.Contains).ToArray();
@@ -288,7 +287,6 @@ public sealed partial class Conductor : IAsyncDisposable
         machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
         ReconcileSpawnParentNotices();
-        StartReminderSweep();
         Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
         foreach (var session in recoveredHeldSpawns.Keys)
             if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
@@ -3638,7 +3636,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (request.Params is JsonObject raw && raw["_meta"] is JsonObject untrusted)
         {
             foreach (var name in new[] { GorynychProtocol.MetaReportId, GorynychProtocol.MetaReportCapture, GorynychProtocol.MetaReportDelivery, GorynychProtocol.MetaPeerTerminal,
-                GorynychProtocol.MetaAssignmentId, GorynychProtocol.MetaOrigin, GorynychProtocol.MetaMailboxMessage, GorynychProtocol.MetaExpectsReply, GorynychProtocol.MetaReplyReminder, GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
+                GorynychProtocol.MetaAssignmentId, GorynychProtocol.MetaOrigin, GorynychProtocol.MetaMailboxMessage, GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
                 GorynychProtocol.MetaSender, GorynychProtocol.MetaParentSessionId, GorynychProtocol.MetaFromSessionId,
                 GorynychProtocol.MetaCodexLoadedIdle }) untrusted.Remove(name);
             prompt.Meta = untrusted.DeepClone().AsObject();
@@ -4282,7 +4280,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     openAssignment ? (string?)assignment?["assignmentId"] : null, messageId,
                     openAssignment ? (string?)assignment?["generation"] : null);
                 var forwarded = WithReport(WithMessageId(request.Params, messageId), report);
-                feed.BeginReminderActivityEpoch();
+                feed.InvalidateConfirmedIdle();
                 startAttempted = true;
                 response = await rpc.StartRequestAsync(request.Method, forwarded, CancellationToken.None);
                 handed();
@@ -7415,9 +7413,7 @@ public sealed partial class Conductor : IAsyncDisposable
         ["hosts"] = options.Hosts is not null,
         ["build"] = HostGeneration.ThisBuild,
         ["maintenance"] = MaintenanceStatus(),
-        ["_meta"] = new JsonObject { ["gorynych/serviceSettings"] = options.ServiceSettings?.DeepClone(), ["gorynych/reportRecovery"] = ReportRecoveryStatus(), ["gorynych/reportDelivery"] = ReportDeliveryStatus(),
-            ["gorynych/replyWaits"] = new JsonObject { ["open"] = mailbox.OpenReplyWaitCount,
-                ["reminders"] = new JsonObject { ["policy"] = ReminderPolicyStatus(), ["counts"] = mailbox.ReminderCounts(options.Time.GetUtcNow()) } } },
+        ["_meta"] = new JsonObject { ["gorynych/serviceSettings"] = options.ServiceSettings?.DeepClone(), ["gorynych/reportRecovery"] = ReportRecoveryStatus(), ["gorynych/reportDelivery"] = ReportDeliveryStatus() },
         ["agents"] = new JsonArray(agents.Values.Select(a => (JsonNode)a.Describe(s => !removed.ContainsKey(s) && Feed(s).TurnRunning, WhyNotMoved)).ToArray()),
         ["sessionDetails"] = SessionStatus(),
         ["ahp"] = AhpStatus?.Invoke(),
@@ -7531,7 +7527,6 @@ public sealed partial class Conductor : IAsyncDisposable
         await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
         Volatile.Read(ref reclaimSweep)?.Dispose();
-        reminderTimer?.Dispose();
         try { await Task.WhenAll(autoTitleTasks.Keys).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) { ServiceLog.Warn($"generated titles at exit: {e.Message}"); }
         try { await Task.WhenAll(cleanups.Keys).WaitAsync(TimeSpan.FromSeconds(5)); }

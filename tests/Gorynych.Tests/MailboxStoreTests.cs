@@ -27,7 +27,6 @@ public class MailboxStoreTests
         mailbox = new MailboxStore(path);
         Assert.AreEqual("work", (string?)mailbox.Find("task")!["text"]);
         Assert.IsNull(mailbox.Find("old-reminder"));
-        Assert.AreEqual(0, mailbox.OpenReplyWaitCount);
         Assert.IsNull(mailbox.FindAssignment("task", "parent")!["continuation"]);
         mailbox.Accept("next", "parent", "child", "next message");
         saved = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
@@ -47,6 +46,19 @@ public class MailboxStoreTests
         Assert.IsNotNull(session);
         Assert.AreEqual("task", (string?)session.SpawnAssignment!["assignmentId"]);
         Assert.IsNull(session.SpawnAssignment["continuation"]);
+    }
+
+    [TestMethod]
+    public void RetryOnlyNeverReadmitsAnEvictedMessage()
+    {
+        var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"), capacity: 1);
+        mailbox.Accept("one", "alice", "bob", "first");
+        mailbox.MarkDelivered("one", "bob");
+        mailbox.Accept("two", "alice", "bob", "second");
+        Assert.IsNull(mailbox.TryRetry("one", "alice", "bob", "first", false));
+        Assert.IsNull(mailbox.Find("one"));
+        Assert.AreEqual("bob", mailbox.TryRetry("two", "alice", "bob", "second", false));
+        Assert.ThrowsExactly<InvalidOperationException>(() => mailbox.TryRetry("two", "alice", "bob", "changed", false));
     }
 
     [TestMethod]
@@ -217,86 +229,6 @@ public class MailboxStoreTests
             Assert.AreEqual(50, new MailboxStore(path, 100).Read("b", 0, 100).Count);
         }
         finally { Directory.Delete(directory, recursive: true); }
-    }
-    [TestMethod]
-    public void OpenWaitsAreNeverEvictedAndCancelDoesNotPreventReply()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path, capacity: 10, waitCapacity: 1);
-        store.Accept("one", "alice", "bob", "question", expectReply: true);
-        var error = Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("two", "alice", "bob", "question", expectReply: true));
-        StringAssert.Contains(error.Message, "full of open waits");
-        Assert.IsNull(store.Find("two"));
-        Assert.ThrowsExactly<InvalidOperationException>(() => store.CancelReplyWait("one", "bob"));
-        Assert.AreEqual("cancelled", (string?)store.CancelReplyWait("one", "alice")["state"]);
-        store.Accept("reply", "bob", "alice", "answer", "one");
-        Assert.AreEqual("cancelled", (string?)store.CancelReplyWait("one", "alice")["state"]);
-        store.Accept("two", "alice", "bob", "question", expectReply: true);
-        Assert.AreEqual("two", (string?)store.ListReplyWaits("bob", 0, 10)["items"]![0]!["messageId"]);
-    }
-
-    [TestMethod]
-    public void ReplyWaitFailedWriteDoesNotPublishMessageOrWait()
-    {
-        var path = Path.Combine(TestDirs.New(), "missing", "mailbox.json");
-        var store = new MailboxStore(path);
-        Assert.ThrowsExactly<DirectoryNotFoundException>(() => store.Accept("id", "a", "b", "text", expectReply: true));
-        Assert.IsNull(store.Find("id"));
-        Assert.AreEqual(0, store.ListReplyWaits("a", 0, 10)["items"]!.AsArray().Count);
-    }
-
-    [TestMethod]
-    public void RetryOfExpiredWaitDoesNotPromiseAnExpectation()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path, capacity: 10, waitCapacity: 1);
-        store.Accept("old", "a", "b", "question", expectReply: true);
-        store.CancelReplyWait("old", "a");
-        store.Accept("new", "a", "b", "other", expectReply: true);
-        var error = Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("old", "a", "b", "question", expectReply: true));
-        StringAssert.Contains(error.Message, "expired");
-        Assert.AreEqual("new", (string?)store.ListReplyWaits("a", 0, 10)["items"]![0]!["messageId"]);
-    }
-
-    [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void RetryOnlyNeverReadmitsAfterObservedIdentityIsEvicted(bool firstReply)
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path, capacity: 1, waitCapacity: 1);
-        store.Accept("q", "alice", "bob", "question", expectReply: true);
-        store.MarkDelivered("q", "bob");
-        if (firstReply)
-        {
-            store.Accept("r", "bob", "alice", "answer", "q");
-            store.MarkDelivered("r", "alice");
-        }
-        else store.CancelReplyWait("q", "alice");
-        var id = firstReply ? "r" : "q";
-        var sender = firstReply ? "bob" : "alice";
-        var target = firstReply ? "q" : "bob";
-        var text = firstReply ? "answer" : "question";
-        Assert.IsNotNull(store.FindAddress(id), "the previous lookup observed an identity");
-        store.Accept("new", "alice", "bob", "new question", expectReply: true);
-        Assert.IsNull(store.FindAddress(id), "both message and terminal wait correlation were evicted");
-        Assert.IsNull(store.TryRetry(id, sender, target, text, firstReply, expectReply: !firstReply));
-        Assert.IsNull(store.Find(id), "retry-only must never create a message or dispatchable work");
-        Assert.AreEqual(1, store.Read("bob", 0, 10, pendingOnly: true).Count);
-        Assert.AreEqual(0, store.Read("alice", 0, 10, pendingOnly: true).Count);
-    }
-
-
-    [TestMethod]
-    public void RetryOnlyValidatesRetainedIdentityAndDoesNotMutate()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path);
-        store.Accept("q", "alice", "bob", "question", expectReply: true);
-        Assert.AreEqual("bob", store.TryRetry("q", "alice", "bob", "question", false, expectReply: true));
-        Assert.ThrowsExactly<InvalidOperationException>(() => store.TryRetry("q", "mallory", "bob", "question", false, expectReply: true));
-        Assert.ThrowsExactly<InvalidOperationException>(() => store.TryRetry("q", "alice", "bob", "changed", false, expectReply: true));
-        Assert.AreEqual(1, store.Read("bob", 0, 10, pendingOnly: true).Count);
     }
 
 }

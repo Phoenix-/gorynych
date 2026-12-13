@@ -90,51 +90,6 @@ public sealed class AssignmentDiagnosticsTests
             { ["sessionId"] = child, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaBackgroundWork] = new JsonArray() } } });
             await LinkHarness.Until(() => !service.Feed(child).HasBackgroundWork, "background released").WaitAsync(Wait);
-            service.ReplyMailbox.Accept("wait", child, peer, "question", expectReply: true);
-            var register = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "a", ["generation"] = generation,
-                ["expectedRevision"] = 1, ["operationId"] = "wait", ["action"] = "register", ["messageId"] = "wait", ["_meta"] = Meta(child) };
-            await Call(GorynychProtocol.MethodUpdateContinuation, register);
-            Assert.AreEqual("dependency_queued", await Code("a"));
-            service.ReplyMailbox.MarkStarted("wait", peer);
-            Assert.AreEqual("dependency_handoff_unconfirmed", await Code("a"));
-            service.ReplyMailbox.MarkDelivered("wait", peer);
-            Assert.AreEqual("waiting_reply", await Code("a"));
-            service.ReplyMailbox.Accept("reply", peer, child, "answer", replyTo: "wait");
-            Assert.AreEqual("reply_delivery_queued", await Code("a"));
-            service.ReplyMailbox.MarkStarted("reply", child);
-            Assert.AreEqual("reply_delivery_unconfirmed", await Code("a"));
-            service.ReplyMailbox.MarkFailed("reply", child, "unknown native handoff", uncertain: true);
-            Assert.AreEqual("reply_delivery_unconfirmed", await Code("a"));
-            service.ReplyMailbox.Accept("c", parent, child, "three", delegation: true);
-            var cGeneration = (string)service.ReplyMailbox.FindAssignment("c", child)!["generation"]!;
-            service.ReplyMailbox.MarkStarted("c", child); service.ReplyMailbox.MarkDelivered("c", child);
-            service.ReplyMailbox.Accept("wait2", child, peer, "second question", expectReply: true);
-            service.ReplyMailbox.MarkStarted("wait2", peer); service.ReplyMailbox.MarkDelivered("wait2", peer);
-            service.ReplyMailbox.Accept("reply2", peer, child, "second answer", replyTo: "wait2");
-            service.ReplyMailbox.MarkStarted("reply2", child); service.ReplyMailbox.MarkDelivered("reply2", child);
-            var register2 = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "c", ["generation"] = cGeneration,
-                ["expectedRevision"] = 1, ["operationId"] = "wait2", ["action"] = "register", ["messageId"] = "wait2", ["_meta"] = Meta(child) };
-            await Call(GorynychProtocol.MethodUpdateContinuation, register2);
-            Assert.AreEqual("ready_to_inspect", await Code("c"));
-            service.ReplyMailbox.TransitionAssignment("c", child, 2, "complete-c", "completed", "done", generation: cGeneration);
-            Assert.AreEqual("terminal_completed", await Code("c"));
-            service.ReplyMailbox.Accept("d", parent, child, "four", delegation: true);
-            var dGeneration = (string)service.ReplyMailbox.FindAssignment("d", child)!["generation"]!;
-            service.ReplyMailbox.MarkStarted("d", child); service.ReplyMailbox.MarkDelivered("d", child);
-            service.ReplyMailbox.Accept("target", child, peer, "child work", delegation: true);
-            var targetGeneration = (string)service.ReplyMailbox.FindAssignment("target", child)!["generation"]!;
-            var childWait = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "d", ["generation"] = dGeneration,
-                ["expectedRevision"] = 1, ["operationId"] = "child", ["action"] = "register", ["targetSource"] = "delegation",
-                ["targetAssignmentId"] = "target", ["targetGeneration"] = targetGeneration, ["_meta"] = Meta(child) };
-            await Call(GorynychProtocol.MethodUpdateContinuation, childWait);
-            Assert.AreEqual("dependency_queued", await Code("d"));
-            service.ReplyMailbox.MarkStarted("target", peer); service.ReplyMailbox.MarkDelivered("target", peer);
-            Assert.AreEqual("waiting_child", await Code("d"));
-            service.ReplyMailbox.TransitionAssignment("target", peer, 1, "block-target", "blocked", "waiting", generation: targetGeneration);
-            Assert.AreEqual("dependency_needs_attention", await Code("d"));
-            service.ReplyMailbox.TransitionAssignment("target", peer, 2, "finish-target", "failed", "cannot finish", generation: targetGeneration);
-            Assert.AreEqual("ready_to_inspect", await Code("d"));
-            service.ReplyMailbox.TransitionAssignment("d", parent, 2, "cancel-d", "cancelled", "stop", generation: dGeneration);
             service.ReplyMailbox.TransitionAssignment("b", parent, 1, "cancel", "cancelled", "stop", generation: otherGeneration);
             Assert.AreEqual("terminal_cancelled", await Code("b"));
             await client.DisposeAsync(); await service.DisposeAsync(); service = Next(); client = await TestClient.ConnectAsync(service);
@@ -143,9 +98,9 @@ public sealed class AssignmentDiagnosticsTests
             Assert.IsNull(recovered["continuation"]);
             Assert.AreEqual("unavailable", (string?)recovered["diagnostic"]!["sessionActivity"]!["route"]);
             Assert.AreEqual(1, agent.Prompts.Count, "only the explicitly requested unrelated user turn was dispatched");
-            service.ReplyMailbox.TransitionAssignment("a", child, 2, "block", "blocked", "waiting for a person", generation: generation);
+            service.ReplyMailbox.TransitionAssignment("a", child, 1, "block", "blocked", "waiting for a person", generation: generation);
             Assert.AreEqual("explicit_blocked", await Code("a"));
-            service.ReplyMailbox.TransitionAssignment("a", child, 3, "fail", "failed", "cannot finish", generation: generation);
+            service.ReplyMailbox.TransitionAssignment("a", child, 2, "fail", "failed", "cannot finish", generation: generation);
             Assert.AreEqual("terminal_failed", await Code("a"));
             Assert.AreEqual("terminal_cancelled", await Code("b")); Assert.AreEqual(1, agent.Prompts.Count);
         }
@@ -163,18 +118,13 @@ public sealed class AssignmentDiagnosticsTests
             new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
         var parent = await New(); var child = await New(); var peer = await New();
         service.ReplyMailbox.Accept("outcome", parent, child, "work", delegation: true);
-        service.ReplyMailbox.Accept("continuation", parent, child, "work", delegation: true);
-        service.ReplyMailbox.Accept("wait", child, peer, "question", expectReply: true);
         JsonObject Meta() => new() { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] };
         string Generation(string id) => (string)service.ReplyMailbox.FindAssignment(id, child)!["generation"]!;
         var outcome = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "outcome", ["generation"] = Generation("outcome"),
             ["expectedRevision"] = 1, ["operationId"] = "block", ["outcome"] = "blocked", ["summary"] = "waiting", ["_meta"] = Meta() };
-        var continuation = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "continuation", ["generation"] = Generation("continuation"),
-            ["expectedRevision"] = 1, ["operationId"] = "register", ["action"] = "register", ["messageId"] = "wait", ["_meta"] = Meta() };
         async Task<JsonNode?> Call(string method, JsonObject args) => await client.Rpc.SendRequestAsync(method, args.DeepClone()).WaitAsync(Wait);
         var firstOutcome = await Call(GorynychProtocol.MethodUpdateAssignment, outcome);
-        var firstContinuation = await Call(GorynychProtocol.MethodUpdateContinuation, continuation);
-        Assert.IsNull(firstOutcome!["diagnostic"]); Assert.IsNull(firstContinuation!["diagnostic"]);
+        Assert.IsNull(firstOutcome!["diagnostic"]);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         agent.BeforePrompt = async id => { if (id == child) { entered.TrySetResult(); await release.Task.WaitAsync(Wait); } };
@@ -187,7 +137,6 @@ public sealed class AssignmentDiagnosticsTests
                 ["assignmentId"] = "outcome", ["_meta"] = Meta() });
             Assert.AreEqual("running", (string?)read!["diagnostic"]!["sessionActivity"]!["state"]);
             Assert.IsTrue(JsonNode.DeepEquals(firstOutcome, await Call(GorynychProtocol.MethodUpdateAssignment, outcome)));
-            Assert.IsTrue(JsonNode.DeepEquals(firstContinuation, await Call(GorynychProtocol.MethodUpdateContinuation, continuation)));
         }
         finally { release.TrySetResult(); await prompt.WaitAsync(Wait); }
     }
@@ -277,10 +226,7 @@ public sealed class AssignmentDiagnosticsTests
     [DataRow(3)]
     [DataRow(4)]
     [DataRow(5)]
-    [DataRow(6)]
     [DataRow(7)]
-    [DataRow(8)]
-    [DataRow(9)]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task HostedCodexStrictLoadedIdleRequiresLaterLiveObservation(int variant)
     {
@@ -340,67 +286,8 @@ public sealed class AssignmentDiagnosticsTests
                 return;
             }
             Assert.AreEqual("loaded_idle_observed", (string?)(await Read())!["diagnostic"]!["foregroundIdle"]);
-            Assert.AreEqual("open_without_recorded_continuation", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
+            Assert.AreEqual("no_correlated_execution", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
             Assert.AreEqual("unknown", (string?)(await Read())!["diagnostic"]!["execution"]);
-            if (variant is 8 or 9)
-            {
-                var generation = (string)service.ReplyMailbox.FindAssignment("strict-idle", child)!["generation"]!;
-                JsonObject? target = null;
-                if (variant == 8)
-                {
-                    service.ReplyMailbox.Accept("race-wait", child, parent, "waiting", expectReply: true);
-                    service.ReplyMailbox.MarkStarted("race-wait", parent); service.ReplyMailbox.MarkDelivered("race-wait", parent);
-                    target = service.ReplyMailbox.ContinuationWait("race-wait", child)!; target["kind"] = "reply_wait";
-                    target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-                }
-                service.AfterDiagnosticProofForTests = () =>
-                {
-                    service.AfterDiagnosticProofForTests = null;
-                    if (variant == 8) service.ReplyMailbox.UpdateContinuation("strict-idle", child, generation, 1, "race-register", "register", target);
-                    else service.ReplyMailbox.TransitionAssignment("strict-idle", parent, 1, "race-cancel", "cancelled", "stop", generation: generation);
-                };
-                var stale = await Read();
-                Assert.AreEqual(1L, (long?)stale!["revision"], "read retains its earlier durable row");
-                Assert.AreEqual("no_correlated_execution", (string?)stale["diagnostic"]!["reasonCode"], "stale snapshot cannot yield the actionable reason");
-                Assert.AreEqual(variant == 8 ? "waiting_reply" : "terminal_cancelled", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
-                Assert.AreEqual(1, fake.All("turn/start").Count(c => (string?)c["threadId"] == child));
-                return;
-            }
-            if (variant == 6)
-            {
-                var generation = (string)service.ReplyMailbox.FindAssignment("strict-idle", child)!["generation"]!;
-                service.ReplyMailbox.Accept("question", child, parent, "waiting", expectReply: true);
-                service.ReplyMailbox.MarkStarted("question", parent); service.ReplyMailbox.MarkDelivered("question", parent);
-                async Task<JsonNode?> Change(string op, string action, long rev)
-                {
-                    var args = new JsonObject { ["source"] = "delegation", ["assignmentId"] = "strict-idle", ["generation"] = generation,
-                        ["expectedRevision"] = rev, ["operationId"] = op, ["action"] = action,
-                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(child)!.PeerToken } };
-                    if (action == "register") args["messageId"] = "question";
-                    return await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateContinuation, args).WaitAsync(Wait);
-                }
-                var registered = await Change("register", "register", 1);
-                Assert.IsNull(registered!["diagnostic"]);
-                Assert.AreEqual("waiting_reply", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
-                service.ReplyMailbox.Accept("answer", parent, child, "answer", replyTo: "question");
-                Assert.AreEqual("reply_delivery_queued", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
-                service.ReplyMailbox.MarkStarted("answer", child); service.ReplyMailbox.MarkDelivered("answer", child);
-                Assert.AreEqual("ready_to_inspect", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
-                await Change("withdraw", "withdraw", 2);
-                Assert.AreEqual("open_without_recorded_continuation", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
-                service.ReplyMailbox.Accept("other", parent, child, "other", delegation: true);
-                service.ReplyMailbox.MarkStarted("other", child); service.ReplyMailbox.MarkDelivered("other", child);
-                var other = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment, new JsonObject { ["source"] = "delegation",
-                    ["assignmentId"] = "other", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } }).WaitAsync(Wait);
-                Assert.AreEqual("no_correlated_execution", (string?)other!["diagnostic"]!["reasonCode"]);
-                var list = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodListAssignments, new JsonObject { ["_meta"] = new JsonObject
-                    { [GorynychProtocol.MetaPeerToken] = token } }).WaitAsync(Wait);
-                Assert.AreEqual("open_without_recorded_continuation", (string?)list!["items"]!.AsArray().Single(x => (string?)x?["assignmentId"] == "strict-idle")!["diagnostic"]!["reasonCode"]);
-                Assert.AreEqual(1, fake.All("turn/start").Count(c => (string?)c["threadId"] == child), "diagnostic and continuation reads do not issue native input");
-                service.ReplyMailbox.TransitionAssignment("strict-idle", child, 3, "blocked", "blocked", "waiting for user", generation: generation);
-                Assert.AreEqual("explicit_blocked", (string?)(await Read())!["diagnostic"]!["reasonCode"]);
-                return;
-            }
             if (variant == 7)
             {
                 var generation = (string)service.ReplyMailbox.FindAssignment("strict-idle", parent)!["generation"]!;
@@ -519,7 +406,7 @@ public sealed class AssignmentDiagnosticsTests
                 service.Feed(child).TurnGate.CurrentCount == 1, "durable terminal and gate release").WaitAsync(Wait);
             var row = await Read(); Assert.AreEqual("terminal_observed", (string?)row!["diagnostic"]!["initialTurn"]);
             Assert.AreEqual(variant == 1 ? "unknown" : "loaded_idle_observed", (string?)row["diagnostic"]!["foregroundIdle"]);
-            Assert.AreEqual(variant == 1 ? "no_correlated_execution" : "open_without_recorded_continuation", (string?)row["diagnostic"]!["reasonCode"]);
+            Assert.AreEqual(variant == 1 ? "no_correlated_execution" : "no_correlated_execution", (string?)row["diagnostic"]!["reasonCode"]);
             if (variant == 0)
             {
                 var managedConnections = new List<TestClient>();
@@ -535,7 +422,7 @@ public sealed class AssignmentDiagnosticsTests
                         new JsonObject { ["source"] = "delegation", ["assignment_id"] = "early-e2e" }, CancellationToken.None).WaitAsync(Wait);
                     Assert.AreEqual(false, (bool?)mcp["isError"]);
                     var body = JsonNode.Parse((string)mcp["content"]![0]!["text"]!)!;
-                    Assert.AreEqual("open_without_recorded_continuation", (string?)body["diagnostic"]!["reasonCode"]);
+                    Assert.AreEqual("no_correlated_execution", (string?)body["diagnostic"]!["reasonCode"]);
                     var historyRoute = service.Agents["codex"].RouteOf(child)!.Rpc;
                     service.Feed(child).BeginHistoryImport(historyRoute);
                     try

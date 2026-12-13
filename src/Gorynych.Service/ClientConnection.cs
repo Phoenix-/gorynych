@@ -352,20 +352,12 @@ internal sealed class ClientConnection
                 return await conductor.SendMessageAsync(request, reply: false, ct);
             case GorynychProtocol.MethodStopSession:
                 return await conductor.StopSessionAsync(request, ct);
-            case GorynychProtocol.MethodRequestReply:
-                return await conductor.SendMessageAsync(request, reply: false, ct, expectReply: true);
             case GorynychProtocol.MethodListAssignments:
                 return conductor.ListAssignments(request);
             case GorynychProtocol.MethodReadAssignment:
                 return conductor.ReadAssignment(request);
             case GorynychProtocol.MethodUpdateAssignment:
                 return conductor.UpdateAssignment(request);
-            case GorynychProtocol.MethodUpdateContinuation:
-                return conductor.UpdateContinuation(request);
-            case GorynychProtocol.MethodListReplyWaits:
-                return conductor.ListReplyWaits(request);
-            case GorynychProtocol.MethodCancelReplyWait:
-                return conductor.CancelReplyWait(request);
             case GorynychProtocol.MethodReplyMessage:
                 return await conductor.SendMessageAsync(request, reply: true, ct);
             case GorynychProtocol.MethodPeers:
@@ -583,9 +575,7 @@ internal sealed class ClientConnection
         flags[GorynychProtocol.CapServiceGroups] = true;
         flags[GorynychProtocol.CapDelegateTask] = true;
         flags[GorynychProtocol.CapReportRetrieval] = true;
-        flags[GorynychProtocol.CapReplyWaits] = true;
         flags[GorynychProtocol.CapAssignments] = true;
-        flags[GorynychProtocol.CapAssignmentContinuations] = true;
         flags[GorynychProtocol.CapAssignmentDiagnostics] = true;
         flags[GorynychProtocol.CapLink] = GorynychProtocol.LinkVersion;
         flags[GorynychProtocol.MetaSessionState] = 1;

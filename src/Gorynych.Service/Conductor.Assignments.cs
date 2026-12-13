@@ -9,14 +9,13 @@ public sealed partial class Conductor
 {
     JsonObject PublicAssignment(JsonObject state, bool includeDiagnostic = false)
     {
-        var continuation = ContinuationView(state);
         var result = new JsonObject
         {
             ["source"] = state["source"]?.DeepClone(), ["assignmentId"] = state["assignmentId"]?.DeepClone(),
             ["parent"] = state["parent"]?.DeepClone(), ["child"] = state["child"]?.DeepClone(),
             ["generation"] = state["generation"]?.DeepClone(), ["status"] = state["status"]?.DeepClone(), ["revision"] = state["revision"]?.DeepClone(),
             ["delivery"] = state["delivery"]?.DeepClone(), ["summary"] = state["summary"]?.DeepClone(),
-            ["outcomeReportId"] = state["outcomeReportId"]?.DeepClone(), ["continuation"] = continuation,
+            ["outcomeReportId"] = state["outcomeReportId"]?.DeepClone(),
         };
         if ((string?)state["child"] is { } heldChild && store.Get(heldChild)?.Hold?.Owner == "user")
             result["childStatus"] = "held (stopped by the user)";
@@ -24,7 +23,7 @@ public sealed partial class Conductor
             result["childStatus"] = "held (stopped by its parent)";
         if (includeDiagnostic)
         {
-            result["diagnostic"] = AssignmentDiagnostic(state, continuation);
+            result["diagnostic"] = AssignmentDiagnostic(state);
             result["latestReportId"] = reports.LatestAssignmentReport((string)state["assignmentId"]!, (string)state["generation"]!,
                 (string)state["parent"]!, (string)state["child"]!, (string)state["source"]!);
             if (state["coordinatorNotice"] is JsonObject notice)
@@ -51,15 +50,11 @@ public sealed partial class Conductor
             ArgumentException or KeyNotFoundException or System.Text.Json.JsonException) { return null; }
     }
 
-    internal Action? AfterDiagnosticProofForTests { get; set; }
 
     // This is a read-only projection, not a scheduler and not a claim about task success.
-    JsonObject AssignmentDiagnostic(JsonObject assignment, JsonObject? continuation)
+    JsonObject AssignmentDiagnostic(JsonObject assignment)
     {
         var status = (string?)assignment["status"]; var delivery = (string?)assignment["delivery"];
-        var kind = (string?)continuation?["kind"]; var dependency = (string?)continuation?["state"];
-        var requestDelivery = (string?)continuation?["requestDelivery"]; var replyDelivery = (string?)continuation?["replyDelivery"];
-        var childDelivery = (string?)continuation?["delivery"];
         var reason = status switch
         {
             "completed" => "terminal_completed", "failed" => "terminal_failed", "cancelled" => "terminal_cancelled",
@@ -72,29 +67,6 @@ public sealed partial class Conductor
             "failed" or "not_started" or "suppressed" => "assignment_delivery_failed", "delivered" => null,
             _ => "assignment_delivery_unknown",
         };
-        if (reason is null && continuation is null && assignment["continuation"] is not null) reason = "dependency_unknown";
-        if (reason is null && continuation is not null)
-        {
-            reason = dependency switch
-            {
-                "cancelled" or "undeliverable" or "blocked" => "dependency_needs_attention",
-                "unknown" or "unavailable" => "dependency_unknown",
-                "ready" when kind == "reply_wait" && replyDelivery == "delivered" => "ready_to_inspect",
-                "ready" when kind == "reply_wait" && replyDelivery is "queued" => "reply_delivery_queued",
-                "ready" when kind == "reply_wait" && replyDelivery is "handoff_started" or "uncertain" => "reply_delivery_unconfirmed",
-                "ready" when kind == "reply_wait" && replyDelivery == "failed" => "reply_delivery_failed",
-                "ready" when kind == "reply_wait" => "reply_delivery_unknown",
-                "ready" => "ready_to_inspect",
-                "waiting" when kind == "reply_wait" && requestDelivery == "delivered" => "waiting_reply",
-                "waiting" when kind == "reply_wait" && requestDelivery == "queued" => "dependency_queued",
-                "waiting" when kind == "reply_wait" && requestDelivery == "handoff_started" => "dependency_handoff_unconfirmed",
-                "waiting" when kind == "child_assignment" && childDelivery == "delivered" => "waiting_child",
-                "waiting" when kind == "child_assignment" && childDelivery == "queued" => "dependency_queued",
-                "waiting" when kind == "child_assignment" && childDelivery == "started" => "dependency_handoff_unconfirmed",
-                "waiting" when kind == "background_task" => "waiting_background",
-                _ => "dependency_unknown",
-            };
-        }
         // Session activity is deliberately separate: it may be an unrelated turn or job.
         // An idle default is not authoritative evidence that this assignment was abandoned.
         var observed = new JsonObject { ["route"] = "unavailable", ["state"] = "unknown", ["background"] = "unknown",
@@ -117,130 +89,10 @@ public sealed partial class Conductor
             agents.TryGetValue(owner.Agent, out var agent) && feeds.TryGetValue(session, out var assignmentFeed))
             proof = agent.OnCurrentRoute(session, null, link => link.HostId is null ? (false, false) :
                 assignmentFeed.InitialAssignmentEvidence(link.Rpc, assignmentId, generation), (false, false));
-        if (reason is null && status == "open" && assignment["continuation"] is null && proof.Terminal && proof.LoadedIdle &&
-            (string?)assignment["assignmentId"] is { } checkedId && (string?)assignment["child"] is { } checkedChild)
-        {
-            // Do not nest mailbox and route locks. A concurrent durable mutation or eviction
-            // invalidates only the actionable reason; the public row remains its original snapshot.
-            AfterDiagnosticProofForTests?.Invoke();
-            var current = mailbox.FindAssignment(checkedId, checkedChild);
-            if (current is not null && (string?)current["source"] == "delegation" &&
-                (string?)current["parent"] == (string?)assignment["parent"] && (string?)current["child"] == checkedChild &&
-                (string?)current["generation"] == (string?)assignment["generation"] &&
-                (long?)current["revision"] == (long?)assignment["revision"] && (string?)current["status"] == "open" &&
-                (string?)current["delivery"] == "delivered" && current["continuation"] is null)
-                reason = "open_without_recorded_continuation";
-        }
         var initialTurn = proof.Terminal ? "terminal_observed" : "unknown";
         var foregroundIdle = proof.LoadedIdle ? "loaded_idle_observed" : "unknown";
         return new JsonObject { ["reasonCode"] = reason ?? "no_correlated_execution", ["execution"] = "unknown",
             ["initialTurn"] = initialTurn, ["foregroundIdle"] = foregroundIdle, ["sessionActivity"] = observed };
-    }
-
-    JsonObject? ContinuationView(JsonObject owner)
-    {
-        if (owner["continuation"] is not JsonObject reference) return null;
-        var actor = (string)owner["child"]!;
-        if ((string?)reference["kind"] == "reply_wait")
-        {
-            var message = (string)reference["messageId"]!;
-            var wait = mailbox.ContinuationWait(message, actor, (long)reference["sequence"]!);
-            var state = (string?)wait?["state"]; var requestDelivery = (string?)wait?["requestDelivery"];
-            var disposition = wait is null ? "unavailable" : state == "replied" ? "ready" : state == "cancelled" ? "cancelled" :
-                requestDelivery == "failed" ? "undeliverable" : requestDelivery == "uncertain" ? "unknown" : "waiting";
-            return new JsonObject { ["kind"] = "reply_wait", ["messageId"] = message, ["state"] = disposition,
-                ["requestDelivery"] = requestDelivery, ["replyDelivery"] = wait?["replyDelivery"]?.DeepClone(),
-                ["reason"] = wait is null ? "Retained reply wait unavailable" : disposition is "undeliverable" or "unknown" ? requestDelivery : null };
-        }
-        if ((string?)reference["kind"] == "background_task")
-        {
-            var taskId = (string)reference["taskId"]!; var current = CurrentBackgroundEvidence(actor);
-            var comparable = (string?)reference["nativeType"] == "_claude_task" && current is not null && current.HostId == (string?)reference["hostId"] &&
-                current.Stream == (string?)reference["stream"] && current.Revision >= (long)reference["revision"]!;
-            var present = comparable && current!.Items.Contains(taskId, StringComparer.Ordinal);
-            var finished = comparable && !present && current!.Revision > (long)reference["revision"]!;
-            return new JsonObject { ["kind"] = "background_task", ["nativeType"] = "_claude_task", ["taskId"] = taskId,
-                ["state"] = !comparable || !present && !finished ? "unknown" : finished ? "ready" : "waiting",
-                ["reason"] = finished ? "Task is no longer listed; inspect its result" : !comparable ? "Comparable background evidence unavailable" : null };
-        }
-        if ((string?)reference["kind"] != "child_assignment") return null;
-        var source = (string)reference["source"]!; var id = (string)reference["assignmentId"]!;
-        var generation = (string)reference["generation"]!;
-        var child = AssignmentFor(source, id, actor);
-        if ((string?)child?["parent"] != actor || (string?)child?["generation"] != generation) child = null;
-        var status = (string?)child?["status"]; var delivery = (string?)child?["delivery"];
-        var childState = child is null ? "unavailable" : status is "completed" or "failed" or "cancelled" ? "ready" :
-            status == "blocked" ? "blocked" : delivery is "failed" or "not_started" or "suppressed" ? "undeliverable" :
-            delivery == "uncertain" ? "unknown" : "waiting";
-        var reason = childState switch
-        {
-            "unavailable" => "Retained child assignment unavailable",
-            "blocked" => "Child assignment is blocked",
-            "ready" => status,
-            "undeliverable" => "Child assignment delivery: " + delivery,
-            "unknown" => "Child assignment delivery is uncertain",
-            _ => null,
-        };
-        return new JsonObject { ["kind"] = "child_assignment", ["source"] = source, ["assignmentId"] = id,
-            ["generation"] = generation, ["state"] = childState, ["delivery"] = delivery, ["reason"] = reason };
-    }
-
-    internal Action? ContinuationAfterLookupForTests { get; set; }
-
-    internal JsonObject UpdateContinuation(JsonRpcRequest request)
-    {
-        if (Draining) throw Restarting();
-        var actor = MailboxPeer(request);
-        var args = AssignmentParams(request, "source", "assignmentId", "generation", "expectedRevision", "operationId", "action", "messageId", "targetSource", "targetAssignmentId", "targetGeneration");
-        var (source, id) = AssignmentIdentity(args);
-        var generation = RequiredMailboxText(args, "generation"); var operation = RequiredMailboxText(args, "operationId");
-        var action = RequiredMailboxText(args, "action");
-        if (!Guid.TryParseExact(generation, "N", out _) || operation.Length > 256 || action is not ("register" or "withdraw") ||
-            args["expectedRevision"] is not JsonValue value || !(value.TryGetValue<long>(out var revision) ||
-                value.TryGetValue<int>(out var small) && (revision = small) >= 0) || revision < 1)
-            throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid continuation operation");
-        var hasMessage = args.ContainsKey("messageId");
-        var hasChild = args.ContainsKey("targetSource") || args.ContainsKey("targetAssignmentId") || args.ContainsKey("targetGeneration");
-        if (action == "withdraw" && (hasMessage || hasChild) ||
-            action == "register" && (Convert.ToInt32(hasMessage) + Convert.ToInt32(hasChild) != 1))
-            throw new JsonRpcException(JsonRpcException.InvalidParams, "Register requires one target; withdraw accepts none");
-        string? message = null, childSource = null, childId = null, childGeneration = null;
-        if (action == "register" && hasMessage)
-        {
-            message = RequiredMailboxText(args, "messageId");
-            if (message.Length > 256) throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid message ID");
-        }
-        else if (action == "register")
-        {
-            childSource = RequiredMailboxText(args, "targetSource"); childId = RequiredMailboxText(args, "targetAssignmentId");
-            childGeneration = RequiredMailboxText(args, "targetGeneration");
-            if (childSource is not ("spawn" or "delegation") || childId.Length > 256 || !Guid.TryParseExact(childGeneration, "N", out _))
-                throw new JsonRpcException(JsonRpcException.InvalidParams, "Invalid child assignment identity");
-        }
-        try
-        {
-            var owner = AssignmentFor(source, id, actor);
-            if (owner is null || (string?)owner["child"] != actor) throw new InvalidOperationException("Assignment unavailable");
-            JsonObject? target = null;
-            if (message is not null)
-            {
-                target = mailbox.ContinuationWait(message, actor) ?? new JsonObject { ["messageId"] = message };
-                target["kind"] = "reply_wait"; target["confirmed"] = target["sequence"] is not null;
-                target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-            }
-            else if (childId is not null)
-            {
-                var dependency = AssignmentFor(childSource!, childId, actor);
-                target = new JsonObject { ["kind"] = "child_assignment", ["source"] = childSource, ["assignmentId"] = childId,
-                    ["generation"] = childGeneration, ["confirmed"] = (string?)dependency?["parent"] == actor && (string?)dependency?["generation"] == childGeneration };
-            }
-            ContinuationAfterLookupForTests?.Invoke();
-            var result = source == "spawn" ? store.UpdateSpawnContinuation((string)owner["child"]!, id, actor, generation, revision, operation, action, target)
-                : mailbox.UpdateContinuation(id, actor, generation, revision, operation, action, target);
-            return PublicAssignment(result);
-        }
-        catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
-        { throw new JsonRpcException(JsonRpcException.InvalidParams, "Continuation unavailable: " + e.Message); }
     }
 
     static JsonObject AssignmentParams(JsonRpcRequest request, params string[] allowed)

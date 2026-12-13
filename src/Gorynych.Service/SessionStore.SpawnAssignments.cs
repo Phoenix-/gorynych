@@ -261,17 +261,6 @@ public sealed partial class SessionStore
         });
     }
 
-    internal JsonObject UpdateSpawnContinuation(string child, string id, string actor, string generation, long revision, string operation, string action, JsonObject? target) =>
-        ChangeSpawn(child, (_, state) =>
-        {
-            if ((string?)state["assignmentId"] != id) throw new InvalidOperationException("Assignment unavailable");
-            if (action == "register" && (string?)target?["kind"] == "child_assignment" && (string?)target?["source"] == "spawn")
-                target!["confirmed"] = records.Values.Any(r => r.SpawnAssignment is JsonObject dependency &&
-                    (string?)dependency["assignmentId"] == (string?)target["assignmentId"] &&
-                    (string?)dependency["parent"] == actor && (string?)dependency["generation"] == (string?)target["generation"]);
-            return AssignmentContinuations.Update(state, actor, generation, revision, operation, action, target);
-        });
-
     // No spawn prompt is blindly replayed after conductor loss. A claim is not a native receipt.
     internal void ReconcileSpawnAssignments()
     {

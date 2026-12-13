@@ -179,14 +179,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     string? completeBackgroundStream;
     // A full change stream remains authoritative across ordinary turns on the same
     // live host; null/invalid/exit or a different route revokes that evidence.
-    public void BeginReminderActivityEpoch() => Volatile.Write(ref confirmedIdleRoute, null);
-    public bool HasFreshReminderBackground(JsonRpcConnection rpc)
+    public void InvalidateConfirmedIdle() => Volatile.Write(ref confirmedIdleRoute, null);
+    public bool HasFreshCompleteBackground(JsonRpcConnection rpc)
     {
         lock (nativeActivityGate) return ReferenceEquals(completeBackgroundRoute, rpc) && completeBackgroundStream is not null;
-    }
-    public string? ReminderBackgroundStream(JsonRpcConnection rpc)
-    {
-        lock (nativeActivityGate) return ReferenceEquals(completeBackgroundRoute, rpc) ? completeBackgroundStream : null;
     }
     internal int UsersOutsideBackground
     {
@@ -679,7 +675,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 strictLoadedIdleRoute = null; strictIdleEligible = false; assignmentActivityFence++;
                 if (Interlocked.Exchange(ref agentTurn, 1) != 0) return false;
             }
-            BeginReminderActivityEpoch();
+            InvalidateConfirmedIdle();
             Activity.Begin();
             return true;
         }

@@ -172,40 +172,19 @@ public sealed partial class ClaudeHeadlessTests
         try
         {
             var route = conductor.Agents["claude"].RouteOf(id)!.Rpc;
-            JsonObject Reminder(string stream, string text) => new()
-            {
-                ["sessionId"] = id, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
-                ["_meta"] = new JsonObject { [GorynychProtocol.MetaReplyReminder] = new JsonObject { ["backgroundStream"] = stream } },
-            };
-            var beforeStart = await Assert.ThrowsExactlyAsync<Gorynych.Acp.JsonRpc.JsonRpcException>(() =>
-                route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "must not start")));
-            StringAssert.Contains(beforeStart.Message, "changed or exited");
-            Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, id + ".inputs.jsonl")), "a reminder never starts a native process");
             await PromptAsync(client, id, "hello").WaitAsync(TimeSpan.FromSeconds(20));
             var feed = conductor.Feed(id);
-            await LinkHarness.Until(() => feed.HasFreshReminderBackground(route), "initial full Claude stream").WaitAsync(TimeSpan.FromSeconds(20));
+            await LinkHarness.Until(() => feed.HasFreshCompleteBackground(route), "initial full Claude stream").WaitAsync(TimeSpan.FromSeconds(20));
             Assert.IsNull(feed.Activity.Snapshot()["backgroundKnown"]);
             Assert.IsTrue(feed.HasConfirmedIdle(route));
             await PromptAsync(client, id, "another ordinary turn").WaitAsync(TimeSpan.FromSeconds(20));
-            Assert.IsTrue(feed.HasFreshReminderBackground(route), "no fabricated second background update is needed");
+            Assert.IsTrue(feed.HasFreshCompleteBackground(route), "no fabricated second background update is needed");
             Assert.IsNull(feed.Activity.Snapshot()["backgroundKnown"]);
-            var inputs = Path.Combine(FakeRoot, id + ".inputs.jsonl"); var before = TestDirs.FakeInputLines(inputs).Length;
-            var mismatch = await Assert.ThrowsExactlyAsync<Gorynych.Acp.JsonRpc.JsonRpcException>(() =>
-                route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "must not be written")));
-            StringAssert.Contains(mismatch.Message, "changed or exited"); Assert.AreEqual(before, TestDirs.FakeInputLines(inputs).Length);
-            var stream = feed.ReminderBackgroundStream(route)!;
-            await route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder(stream, "same process reminder")).WaitAsync(TimeSpan.FromSeconds(20));
-            Assert.AreEqual(before + 1, TestDirs.FakeInputLines(inputs).Length, "the attested process receives exactly one native input");
             await PromptAsync(client, id, "background snapshot probe").WaitAsync(TimeSpan.FromSeconds(20));
             await LinkHarness.Until(() => feed.HasBackgroundWork, "native background became busy").WaitAsync(TimeSpan.FromSeconds(20));
-            Assert.IsFalse(feed.HasFreshReminderBackground(route));
-            var busyCount = TestDirs.FakeInputLines(inputs).Length;
-            var busy = await Assert.ThrowsExactlyAsync<Gorynych.Acp.JsonRpc.JsonRpcException>(() =>
-                route.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Reminder(stream, "must not wake busy process")));
-            StringAssert.Contains(busy.Message, "not sent");
-            Assert.AreEqual(busyCount, TestDirs.FakeInputLines(inputs).Length, "known busy background blocks native input");
+            Assert.IsFalse(feed.HasFreshCompleteBackground(route));
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
-            await LinkHarness.Until(() => feed.HasFreshReminderBackground(route) && !feed.HasBackgroundWork,
+            await LinkHarness.Until(() => feed.HasFreshCompleteBackground(route) && !feed.HasBackgroundWork,
                 "native complete stream became empty again").WaitAsync(TimeSpan.FromSeconds(20));
         }
         finally { File.WriteAllText(Path.Combine(dir, "release-background"), ""); }

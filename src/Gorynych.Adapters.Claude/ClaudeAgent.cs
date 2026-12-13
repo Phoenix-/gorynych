@@ -429,21 +429,15 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 if (!StreamJson.HasContent(p.Prompt)) throw new JsonRpcException(JsonRpcException.InvalidParams, "The prompt has no text.");
                 var sequence = request.Sequence;
                 state.Update(session.Id, session.Cwd, r => KeepSettings(session, r));
-                var reminder = p.Meta?[GorynychProtocol.MetaReplyReminder] as JsonObject;
-                var stream = (string?)reminder?["backgroundStream"];
-                if (reminder is not null && (session is not HeadlessSession || string.IsNullOrWhiteSpace(stream)))
-                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "A reminder requires a confirmed live headless Claude process.");
                 Func<bool> cancelled = () => cancelledAt.TryGetValue(session.Id, out var at) && at > sequence;
                 var observedPromptId = p.Meta?[GorynychProtocol.MetaPromptId] is JsonValue promptValue && promptValue.TryGetValue<string>(out var promptText)
                     ? promptText : null;
                 ClaudePeerTerminalEvidence? peerTerminal = null;
-                var source = negotiatedPeerTerminal && reminder is null && observedPromptId is not null &&
+                var source = negotiatedPeerTerminal && observedPromptId is not null &&
                     p.Meta?[GorynychProtocol.MetaPeerTerminal] is JsonObject requested && requested.Count == 1 &&
                     requested["sourceMessageId"] is JsonValue sourceValue && sourceValue.TryGetValue<string>(out var sourceText) &&
                     sourceText is { Length: > 0 and <= 256 } ? sourceText : null;
-                var stop = reminder is not null
-                    ? await ((HeadlessSession)session).ReminderPromptAsync(p.Prompt, cancelled, ct, request.Sequence, stream!)
-                    : session is HeadlessSession observed
+                var stop = session is HeadlessSession observed
                         ? await observed.ObservedPromptAsync(p.Prompt, cancelled, ct, request.Sequence, observedPromptId,
                             source is null ? null : e => peerTerminal = e)
                         : await session.PromptAsync(p.Prompt, cancelled, ct, request.Sequence);

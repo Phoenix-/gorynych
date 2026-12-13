@@ -26,7 +26,7 @@ internal sealed partial class MailboxStore
             string.IsNullOrWhiteSpace(turn.PromptId) || turn.PromptId.Length > 512 ||
             turn.Sender == "service" ||
             turn.Recipient.StartsWith("outside:", StringComparison.Ordinal) ||
-            (bool?)item["delegation"] == true || (bool?)item["expectReply"] == true ||
+            (bool?)item["delegation"] == true ||
             (bool?)item["peerAutoReply"] == true || item["replyTo"] is not null || item["peerTurn"] is not null) return false;
         item["peerTurn"] = new JsonObject { ["promptId"] = turn.PromptId, ["state"] = "started" };
         return true;

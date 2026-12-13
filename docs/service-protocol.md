@@ -2957,56 +2957,6 @@ process identity remain unresolved. `read_report`, `list_reports` and status exp
 conflict metadata without a body.
 
 
-### Reply expectations (legacy service API)
-
-These ACP methods and stored records remain for compatibility; managed MCP does not advertise their tools.
-
-Managed peers discover `gorynych/replyWaits` in `_meta`. ACP methods
-`_gorynych/request_reply`, `_gorynych/list_reply_waits`, and
-`_gorynych/cancel_reply_wait` require the existing authenticated peer token. Request uses
-`sessionId`, `text`, and the transport-generated `gorynych/messageRequestId` in `_meta`;
-it returns `messageId`, `status: accepted`, and `replyExpected: true` after the message
-and wait commit together. List accepts `cursor` and `limit` (1..100) and returns
-participant-only `items` and `nextCursor`. Cancel accepts `messageId` and is restricted
-to the waiter. The immutable first correlated reply resolves an open wait in the same
-mailbox commit that accepts the reply; cancellation never retracts a message. Delivery
-dispositions are distinct from wait state. Retention and uncertainty are described in
-[messaging.md](messaging.md).
-
-
-### Reply reminder metadata (legacy service API)
-
-When a wait is scheduled, participant-only `list_reply_waits` metadata contains a bounded
-`reminders` object with the group, admitted/review/overdue timestamps, reminder and
-escalation dispositions, optional message IDs and reasons, and overdue/reciprocal details.
-`_gorynych/status` exposes policy state and aggregate counts without message content.
-An adapter can attest a complete live background change stream for its current process
-by carrying a per-process opaque `gorynych/backgroundCompleteStream` ID alongside a complete
-`gorynych/backgroundWork` snapshot in `_meta`. Claude headless emits this only after a
-supported native startup or a valid native background change. The service binds it to the
-actual live RPC route; unknown, process exit, lost route, and host-state recovery without a
-new live attestation do not establish a stream. Claude refuses reminder prompts if that ID no
-longer identifies its live native process and never launches a new process for one. An empty partial `backgroundKnown` is not
-a substitute. Service-generated reminder prompts carry `gorynych/replyReminder` under `_meta`, naming
-the original message and kind. The policy and retention guarantees are described in
-[messaging.md](messaging.md#targeted-reply-reminders).
-Legacy policies resolve their project/group pair through the instance-bound alias. Before
-accepting clients, the service atomically binds each unbound legacy wait to the instance
-recorded for that pair at metadata migration, or records it as unresolved if no such alias
-existed. An unresolved wait never attaches to a subsequently created group. A v2 metadata
-file written by an older build without migration-provenance markers cannot safely establish
-this origin, so its still-unbound waits are recorded unresolved. An atomic
-`mailbox.json.reminder-migration-v1` sidecar records the mailbox sequence cutoff before
-binding; unbound waits admitted after that cutoff, including by a downgraded service, are
-unresolved on re-upgrade. If the boundary is missing when v2 metadata already exists,
-unbound waits fail closed. Keep the sidecar with the mailbox when moving or restoring
-service data. New waits record the instance; for a service-wide group
-without an alias, set `instanceId` in `reply-reminders.json` alongside the existing
-`projectKey` and `groupId`. The instance selects the group and must still exist. Reminder
-claims and reciprocal wait status compare the resolved instance; deletion and recreation cannot
-transfer an old wait to the new group.
-
-
 ### Assignment outcomes (managed sessions)
 
 ACP `agentCapabilities._meta["gorynych/assignments"]` advertises
@@ -3029,14 +2979,6 @@ The service does not synthesize an outcome from native turn results and does not
 model turn on an outcome update. MCP Tasks informs the lifecycle design; these methods do
 not implement the `tasks/*` protocol.
 
-### Passive assignment continuations
-
-The legacy service method `_gorynych/update_continuation` remains; managed MCP does not advertise `update_continuation`. The authenticated assignee supplies `source`, `assignmentId`, `generation`, `expectedRevision`, `operationId`, and `action` (`register` or `withdraw`). Registration supplies exactly one target: `messageId` for the assignee's retained reply wait, or `targetSource`, `targetAssignmentId` and `targetGeneration` for an assignment whose retained parent is the assignee. ACP advertises `gorynych/assignmentContinuations` in capability `_meta`.
-
-Assignment reads by its parent or assignee reconcile a retained target identity. A reply-wait view separately reports request and reply delivery, and `ready` means reply acceptance only. A child target exposes its state and a generic blocked reason, without disclosing its summary. A same-store target is checked under the owner's commit lock; a cross-store target is a snapshot and an evicted or replaced identity is reported unavailable on read. Retried operations remain idempotent after target eviction. No call here wakes a session, changes a dependency or completes the owner.
-
-A child continuation also exposes the exact independent assignment `delivery`. For an open child, `failed`, `not_started` or `suppressed` yields `undeliverable`, while `uncertain` yields `unknown`; terminal outcomes remain `ready` and blocked outcomes remain `blocked`. These dispositions neither change the owner outcome nor start or repeat a turn.
-
 ### Host background evidence checkpoint
 
 For the headless Claude adapter, a supporting host advertises `gorynych/hostBackgroundEvidenceCapability` in its initialization `_meta`. It derives `gorynych/hostBackgroundEvidence` only from a complete, valid live Claude background snapshot outside a history operation. The compact observation contains the host ID, the adapter's per-native-process stream ID, the host sequence, and at most 256 unique bounded native task IDs. It omits task descriptions and is retained in the host's current session activity independently of bounded replay. It is not a durable store across host-process loss.
@@ -3045,7 +2987,7 @@ During reattach the conductor accepts bounded evidence from the exact authentica
 
 ### Passive assignment diagnostics
 
-`_gorynych/read_assignment` and each `_gorynych/list_assignments` item expose `diagnostic`; the managed MCP tools return the same view. ACP advertises `gorynych/assignmentDiagnostics` in `_meta`. Access remains restricted to the assignment's authenticated parent or assignee. `reasonCode` is one of `terminal_completed`, `terminal_failed`, `terminal_cancelled`, `explicit_blocked`, `assignment_status_unknown`, `assignment_queued`, `assignment_handoff_unconfirmed`, `assignment_delivery_failed`, `assignment_delivery_unknown`, `dependency_needs_attention`, `dependency_unknown`, `dependency_queued`, `dependency_handoff_unconfirmed`, `waiting_reply`, `waiting_child`, `waiting_background`, `reply_delivery_queued`, `reply_delivery_unconfirmed`, `reply_delivery_failed`, `reply_delivery_unknown`, `ready_to_inspect`, `open_without_recorded_continuation`, or `no_correlated_execution`. Reply acceptance is not proof of native delivery or reading; the underlying continuation retains its separate delivery fields.
+`_gorynych/read_assignment` and `_gorynych/list_assignments` expose participant-scoped `diagnostic`. ACP advertises `gorynych/assignmentDiagnostics` in `_meta`. `reasonCode` is `terminal_completed`, `terminal_failed`, `terminal_cancelled`, `explicit_blocked`, `assignment_status_unknown`, `assignment_queued`, `assignment_handoff_unconfirmed`, `assignment_delivery_failed`, `assignment_delivery_unknown` or `no_correlated_execution`.
 
 `execution` is `unknown`: no current evidence here correlates an active native turn with the exact assignment source, ID and generation. `sessionActivity` is a separate, unverified session-only observation; it is not assignment execution. Missing routes and an unconfirmed idle default report unknown. This projection neither asserts abandonment nor authorizes wake-up. No timer, polling loop, native input or assignment transition is added.
 
@@ -3054,11 +2996,5 @@ For an exact hosted delegation with a durably delivered initial prompt, `diagnos
 `diagnostic.foregroundIdle` is a separate, ephemeral observation. For the exact currently retained hosted delegation terminal, `loaded_idle_observed` requires live Codex idle evidence for a loaded thread on the same uninterrupted admitted host route. This can come from an `IdleThreadStatus` after the terminal or the guarded early-idle confirmation described below. Both paths require no subsequent prompt, native activity or permission request and no currently pending foreground work. Replay, history, generic idle, not-loaded, errors, closed or replaced routes and other adapters cannot establish it. A new activity invalidates this correlation even if another idle arrives later. Otherwise it is `unknown`.
 
 The exact response arrival samples an in-memory activity fence synchronously before the RPC response task completes. Activity or permission intervention before terminal publication invalidates later idle correlation even if it has already ended; the independently observed terminal can still be retained. Codex notLoaded, thread/closed, systemError and unknown lifecycle status revoke this correlation for the old terminal, including during history import. A later idle on the same connection cannot restore it; a new exact terminal is needed.
-
-`open_without_recorded_continuation` is a passive participant-facing reason. It requires an open, delivered hosted delegation, no durable continuation, and exact initial terminal plus confirmed loaded foreground idle together on the current route. Explicit outcomes, blocked state, and all continuation dispositions take precedence. Loss of evidence yields `no_correlated_execution`. The reason leaves the assignment open and grants no wake authority. Background work is observed separately.
-
-Before returning `open_without_recorded_continuation`, the service re-reads the durable delegation after observing the route-scoped proof and requires identical parent, child, generation and revision, still open and delivered, with no continuation. A concurrent transition, registration or eviction suppresses this reason on the older snapshot. The mailbox and route locks are not nested; this does not turn the complete view into a cross-store transaction.
-
-A matching native Codex idle received before `turn/completed` may be retained as an ephemeral observation. The hosted adapter and the host negotiate private support during initialization; each authenticated conductor connection separately advertises and receives host support. Direct adapters and older peers leave it disabled. The adapter's `_gorynych/codex_provisional_idle` confirmation commits under the JSON-RPC write gate after synchronous witness validation; later invalidating ingress queues matching revocation on the same stream. The host validates the exact successful prompt and native history mark and forwards only to the admitted supporting conductor, without buffering or replay. The conductor requires exact delivered, journaled successful delegation terminal and the same route/activity fence. Matching revocation is honored even during history import; confirmation during import is ignored. Reattachment, route change, native EOF and later activity discard the proof. This is an observation at an ordered commit point, not a guarantee about future activity or authority to wake.
 
 Early-idle confirmation is passive evidence as of its ordered guarded publication point. A matching revocation received before or after terminal publication prevents that evidence from being used; the consumer does not infer a result from the private frame alone. This checkpoint uses internal test opt-ins only and is not production negotiation.

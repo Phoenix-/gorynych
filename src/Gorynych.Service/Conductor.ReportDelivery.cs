@@ -306,14 +306,10 @@ public sealed partial class Conductor
     {
         var identity = info.Identity;
         if (identity.Parent is null) return false;
-        var resume = identity.Cause == ReportCause.Reply && identity.ReplyWaitId is not null &&
-            identity.ReplyWaitSequence is > 0 && identity.ReplyMessageSequence is > 0;
-        if (identity.Cause != ReportCause.Delegation && !resume || identity.LegacyCapture ||
-            identity.AssignmentId is not { } id || identity.AssignmentGeneration is not { } generation)
-            return false;
+        if (identity.Cause != ReportCause.Delegation || identity.LegacyCapture ||
+            identity.AssignmentId is not { } id || identity.AssignmentGeneration is not { } generation) return false;
         var notEnded = info.Outcome is "failed" or "cancelled" or "not_started" || info.Outcome?.StartsWith("stopped:", StringComparison.Ordinal) == true;
-        if (!mailbox.RecordCoordinatorReport(id, generation, identity.Child, identity.Parent, info.ReportId, terminalNotEnded: notEnded, resume: resume,
-            replySequence: identity.ReplyMessageSequence, waitId: identity.ReplyWaitId, waitSequence: identity.ReplyWaitSequence)) return false;
+        if (!mailbox.RecordCoordinatorReport(id, generation, identity.Child, identity.Parent, info.ReportId, terminalNotEnded: notEnded)) return false;
         reports.SetDisposition(info.ReportId, "retained", "Available through assignment history; lifecycle notice handles owner wake");
         ReevaluateCoordinatorSupervision();
         QueueMailbox(identity.Parent);

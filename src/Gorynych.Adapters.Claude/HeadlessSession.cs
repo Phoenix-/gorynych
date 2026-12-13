@@ -53,7 +53,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         {
             var evidence = promptObservation;
             var result = !observationClosing && evidence is not null && evidence.PromptId == promptId && process is { Exited.IsCompleted: false } live &&
-                !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && live.BackgroundStreamId == evidence.Stream && processUp && reminderBackgroundEmpty == true &&
+                !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && live.BackgroundStreamId == evidence.Stream && processUp && completeBackgroundEmpty == true &&
                 !active && !ownOpen && incoming is null && turn is null && pending.Count == 0 && steers.Count == 0 &&
                 observingInputs == 0 && observingControls == 0 && asks.IsEmpty ? evidence : null;
             return result;
@@ -96,7 +96,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     long lastOutput;
     bool processUp;         // the current process said system/init: it is up, its MCP servers too
     bool backgroundReported;
-    bool? reminderBackgroundEmpty;
+    bool? completeBackgroundEmpty;
     string? authenticationError; // a native auth or billing error of the running turn
     string? lastResultError;
 
@@ -194,14 +194,11 @@ internal sealed partial class HeadlessSession : IClaudeSession
     // ---------------------------------------------------------------- prompts
 
     public Task<StopReason> PromptAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct, long arrivalSequence = 0) =>
-        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, requiredStream: null);
+        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null);
 
     internal Task<StopReason> ObservedPromptAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct,
         long arrivalSequence, string? promptId, Action<ClaudePeerTerminalEvidence>? peerTerminal = null) =>
-        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, requiredStream: null, promptId, peerTerminal);
-
-    internal Task<StopReason> ReminderPromptAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct,
-        long arrivalSequence, string requiredStream) => PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, requiredStream);
+        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, promptId, peerTerminal);
 
     /// <summary>
     /// The shared extension's legacy idle start for a direct ACP caller that did not opt in: runs
@@ -211,7 +208,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     public async Task<JsonObject> StartIdleAsync(AcpSteering.Request request, CancellationToken ct)
     {
         var started = NewSignal();
-        var run = PromptCoreAsync(request.Prompt, () => false, CancellationToken.None, 0, started, requiredStream: null);
+        var run = PromptCoreAsync(request.Prompt, () => false, CancellationToken.None, 0, started);
         _ = run.ContinueWith(t =>
         {
             if (t.IsFaulted) started.TrySetException(t.Exception!.GetBaseException());
@@ -222,27 +219,17 @@ internal sealed partial class HeadlessSession : IClaudeSession
     }
 
     async Task<StopReason> PromptCoreAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct,
-        long arrivalSequence, TaskCompletionSource? started, string? requiredStream, string? promptId = null,
+        long arrivalSequence, TaskCompletionSource? started, string? promptId = null,
         Action<ClaudePeerTerminalEvidence>? peerTerminal = null)
     {
-        if (requiredStream is null) await promptGate.WaitAsync(ct);
-        else if (!await promptGate.WaitAsync(0, ct))
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, "Claude is busy; the reminder was not sent.");
+        await promptGate.WaitAsync(ct);
         var current = new Turn(Guid.NewGuid().ToString()) { PromptId = promptId is { Length: > 0 and <= 256 } ? promptId : null, ArrivalSequence = arrivalSequence, CapturePeerTerminal = peerTerminal is not null };
         lock (stateGate) incoming = current;
         AdmitArrival(arrivalSequence); // a steer behind it waits for its input write, not for this admission
         try
         {
             if (cancelled()) return StopReason.Cancelled;
-            ClaudeProcess claude;
-            if (requiredStream is null) claude = await EnsureRunningAsync(ct);
-            else
-            {
-                lock (stateGate)
-                    claude = process is { Exited.IsCompleted: false } currentProcess && currentProcess.BackgroundStreamId == requiredStream
-                        ? currentProcess : throw new JsonRpcException(JsonRpcException.InvalidRequest,
-                            "The confirmed Claude process changed or exited; the reminder was not sent.");
-            }
+            var claude = await EnsureRunningAsync(ct);
             // One turn at a time: wait until Claude is idle, and take the input in the same step.
             while (true)
             {
@@ -256,8 +243,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
                         UpdateIdle();
                         break;
                     }
-                    if (requiredStream is not null)
-                        throw new JsonRpcException(JsonRpcException.InvalidRequest, "Claude is busy; the reminder was not sent.");
                     wake = Task.WhenAny(idle.Task, cancelSignal.Task);
                 }
                 await wake.WaitAsync(ct);
@@ -265,16 +250,11 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             var written = false;
             await inputGate.WaitAsync(ct);
-            var backgroundHeld = false;
             try
             {
-                if (requiredStream is not null) { await backgroundGate.WaitAsync(ct); backgroundHeld = true; }
                 lock (stateGate)
                 {
                     if (current.CancelRequested || cancelled()) return StopReason.Cancelled;
-                    if (requiredStream is not null && (!ReferenceEquals(process, claude) || claude.Exited.IsCompleted ||
-                        claude.BackgroundStreamId != requiredStream || reminderBackgroundEmpty != true))
-                        throw new JsonRpcException(JsonRpcException.InvalidRequest, "Claude process or background evidence changed; the reminder was not sent.");
                     current.Written = true;
                 }
                 lock (stateGate) lastOutput = Environment.TickCount64;
@@ -295,7 +275,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             finally
             {
-                if (backgroundHeld) backgroundGate.Release();
                 inputGate.Release();
                 if (!written) Withdraw(current);
             }
@@ -1075,7 +1054,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             {
                 titleReady.TrySetResult(false);
                 // Nothing runs that was not checked: a launch that failed, timed out or was cancelled is stopped.
-                lock (stateGate) if (ReferenceEquals(process, claude)) { process = null; observedBackgroundOwner = null; reminderBackgroundEmpty = null; promptObservation = null; }
+                lock (stateGate) if (ReferenceEquals(process, claude)) { process = null; observedBackgroundOwner = null; completeBackgroundEmpty = null; promptObservation = null; }
                 await claude.StopAsync(TimeSpan.FromMilliseconds(options.CloseTimeoutMs));
                 await claude.DisposeAsync();
                 throw;
@@ -1122,7 +1101,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         lock (stateGate)
         {
             process = claude;
-            observedBackgroundOwner = null; reminderBackgroundEmpty = null;
+            observedBackgroundOwner = null; completeBackgroundEmpty = null;
             promptObservation = null; observationIngress++;
             processUp = false;
             backgroundReported = false;
@@ -1161,7 +1140,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         {
             if (!ReferenceEquals(process, claude)) return;
             process = null;
-            observedBackgroundOwner = null; reminderBackgroundEmpty = null;
+            observedBackgroundOwner = null; completeBackgroundEmpty = null;
             promptObservation = null; observationIngress++;
             if (agent.ClientHasSubagents) nativeSubagentReset = Task.Run(LoseNativeSubagentsAsync);
             own = ownOpen || (active && activeOwn && activeMarked);
@@ -1224,7 +1203,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             {
                 if ((owner is not null && !ReferenceEquals(process, owner)) || (exited && process is not null)) return;
                 if (initial && backgroundReported) return;
-                reminderBackgroundEmpty = owner is not null && tasks is not null ? tasks.Count == 0 : null;
+                completeBackgroundEmpty = owner is not null && tasks is not null ? tasks.Count == 0 : null;
                 observedBackgroundOwner = owner is not null && tasks is not null ? owner : null;
                 if (owner is not null && !initial) backgroundReported = true;
             }
@@ -1646,7 +1625,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             if (current is { Echoed: true, CancelRequested: false, SteerLost: false, PromptId: { } exact } && !current.Task.IsCompleted && !deferred && !hasPending &&
                 error is null && !waiting && steers.Count == 0 && observingControls == 0 && asks.IsEmpty &&
                 observingInputs == 1 && current.ArrivalSequence != 0 && process is { Exited.IsCompleted: false } live &&
-                ReferenceEquals(owner, live) && !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && !observationClosing && processUp && reminderBackgroundEmpty == true &&
+                ReferenceEquals(owner, live) && !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && !observationClosing && processUp && completeBackgroundEmpty == true &&
                 StreamJson.StopReasonOf(m, current.CancelRequested) == StopReason.EndTurn)
             {
                 promptObservation = new PromptObservation(Id, exact, current.Uuid, live.BackgroundStreamId, observationIngress);

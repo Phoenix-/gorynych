@@ -25,8 +25,7 @@ A turn or report alone does not complete an assignment. The latest published rep
 its exact identity is exposed as `latestReportId`, independently of an outcome.
 
 The managed completion, continuation, background-list and reply-wait tools have been removed.
-Legacy ACP endpoints and internal state for completion, continuations and reply waits remain
-pending separate review; session activity reporting remains. See
+Their legacy ACP endpoints and internal state have also been removed; session activity remains. See
 [delegation and assignment lifecycle](delegation-and-task-lifecycle.md).
 
 ## Delivery and authority
@@ -76,7 +75,7 @@ The defaults follow the sender's relation to the recipient:
 | `send_message` to the sender's own immediate child | `steer` | the child's work is the parent's assignment; a correction is about that work |
 | `reply_message` | `steer` | the recipient asked; its running work is usually waiting for the answer |
 | any other `send_message`, from a session or an outside agent | `queue` | a new request from someone else gets its own turn and its own [peer-turn result](delegation-and-task-lifecycle.md#peer-turn-results) |
-| a machine peer's message, a service notice, a reminder, a coordinator inbox batch, a child's report | `queue`, not selectable | unchanged by this work; a report into the parent's running turn is the separate live-note path ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)) |
+| a machine peer's message, a service notice, a coordinator inbox batch, a child's report | `queue`, not selectable | unchanged by this work; a report into the parent's running turn is the separate live-note path ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)) |
 
 A sender may still pass `steer` to a peer, saying the message concerns the recipient's
 current work. The message then has no turn of its own, so it gets no automatic peer-turn
@@ -98,7 +97,7 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   ordinary mailbox turn, with its report admission, assignment link and peer-turn rules.
 - **What stays `queue` whatever was asked.** A message that needs a turn of its own: a
   delegation or spawn continuation whose assignment is terminal (it reopens with a new
-  generation), and a legacy `expectReply` ask. A recipient whose agent does not steer
+  generation). A recipient whose agent does not steer
   (`notSupported`: Kimi and DeepSeek Harness until issue #70, the Claude TUI) or whose turn cannot take it now
   (`turnNotSteerable`: Codex `/review` or a manual compaction, omp with a request open)
   keeps the message in its queue place. These are definite refusals, so there is no doubt
@@ -135,7 +134,7 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   `delivery: "steer"` is the accepted choice: insert into the running turn when possible,
   or start an ordinary turn when idle. `delivery: "queue"` is a separate turn. A known
   downgrade carries `queueReason`: `reopensAssignment`, `notSupported`, `hold`, or
-  `forced` (for example an `expectReply` request or a cross-machine message). A held message retains its requested
+  `forced` (for example a cross-machine message). A held message retains its requested
   steering preference for release, even though its current receipt says `queue` and `hold`.
   The receipt is not a handoff confirmation: a later `turnNotSteerable` refusal leaves
   the message queued, and cannot be announced in this already returned receipt. Retried
@@ -145,7 +144,7 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 ## Stop and hold
 
 **Status:** specified 2026-12-08; stages 1 and 2 are built. The durable hold gates
-mailbox turns, steering, reminders and child report delivery. On a client prompt, eligible held
+mailbox turns, steering and child report delivery. On a client prompt, eligible held
 mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
 Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
 receipts identify the user or parent hold; senders with waiting mail get one queued service notice per hold.
@@ -196,7 +195,7 @@ ACP v2 prompt already handed off but refused before insertion fails with a notic
 A session can carry one durable **hold**: `{owner: "user" | "parent", parent?, since,
 sequence}`, where `sequence` is the mailbox sequence at the moment it was set. While a hold is
 set, the service starts no turn in that session on its own: no queued or steered message, no
-reply, no service notice, reminder, coordinator batch or child report. Messages are still
+reply, no service notice, coordinator batch or child report. Messages are still
 accepted and wait in the mailbox in order. A held session's running work is already
 cancelled, so steering has nothing to join.
 
