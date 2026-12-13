@@ -68,7 +68,7 @@ internal sealed class SqliteMailboxBackend(string path)
         return (StorageDatabase.Scalar(db, "SELECT write_id FROM mailbox_state WHERE id=1") as string) == writeId;
     }
 
-    internal void Save(JsonObject before, JsonObject after)
+    internal void Save(JsonObject before, JsonObject after, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
         if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
         var candidate = Guid.NewGuid().ToString("N");
@@ -89,6 +89,7 @@ internal sealed class SqliteMailboxBackend(string path)
             state.Parameters.AddWithValue("$peer", (object?)(string?)after["peerMailboxIncarnation"] ?? DBNull.Value);
             state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
         }
+        beforeCommit?.Invoke(db, tx);
         BeforeCommitForTests?.Invoke();
         try { tx.Commit(); AfterCommitForTests?.Invoke(); writeId = candidate; }
         catch

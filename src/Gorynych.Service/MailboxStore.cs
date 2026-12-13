@@ -30,20 +30,21 @@ internal sealed partial class MailboxStore
     string? peerMailboxIncarnation;
     internal Action<string, string> WriteFile { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
 
-    internal MailboxStore(string path, int capacity = 5000, TimeProvider? clock = null, int assignmentCapacity = 1000, string? sqliteDatabase = null)
+    internal MailboxStore(string path, int capacity = 5000, TimeProvider? clock = null, int assignmentCapacity = 1000, string? sqliteDatabase = null,
+        byte[]? legacyBytes = null, bool providedLegacyBytes = false)
     {
         this.path = path;
         this.clock = clock ?? TimeProvider.System;
         this.capacity = capacity > 0 ? capacity : throw new ArgumentOutOfRangeException(nameof(capacity));
         this.assignmentCapacity = assignmentCapacity > 0 ? assignmentCapacity : throw new ArgumentOutOfRangeException(nameof(assignmentCapacity));
         sqlite = sqliteDatabase is null ? null : new SqliteMailboxBackend(sqliteDatabase);
-        if (sqlite is not null || File.Exists(path))
+        if (sqlite is not null || (providedLegacyBytes ? legacyBytes is not null : File.Exists(path)))
         {
             JsonObject root;
             if (sqlite is not null) root = sqlite.Load();
             else
             {
-                var bytes = File.ReadAllBytes(path);
+                var bytes = providedLegacyBytes ? legacyBytes! : File.ReadAllBytes(path);
                 committedDigest = SHA256.HashData(bytes);
                 root = ParseSnapshot(bytes) ?? throw new InvalidDataException("Invalid mailbox state");
             }
@@ -640,6 +641,13 @@ internal sealed partial class MailboxStore
         ["machineReceipts"] = receipts.DeepClone(), ["machineOutbounds"] = outbounds.DeepClone(),
         ["holdNoticeLedger"] = ledger.DeepClone()
     };
+
+    // Migration captures the same normalized state the JSON store would use on startup.
+    internal JsonObject SnapshotForImport()
+    {
+        lock (gate) return SqliteSnapshot(entries, next, trimmedThrough, assignments,
+            machineReceipts, machineOutbounds, holdNoticeLedger, peerMailboxIncarnation);
+    }
 
     static byte[] Utf8Digest(string text)
     {
