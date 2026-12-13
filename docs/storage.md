@@ -41,7 +41,7 @@ The tables specify logical keys and indexed fields; remaining open or evolving p
 
 Report bodies and capture spools stay in files. Retain the current producer leases, limits, space reservation, body staging, digest checks and pinning rules. Reserve metadata first, publish a staged body, then commit the corresponding index state. Recovery must reconcile each crash gap and delete only proven orphans; SQLite cannot atomically commit a file rename. Journal files and prompt-receipt sidecars remain independent.
 
-`PRAGMA user_version` versions the shared schema. An exclusive startup coordinator applies ordered forward-only migrations in transactions, updating the version in the same commit, before admitting writers. Unknown newer versions fail closed. New conductors and hosts check a versioned generation/schema fence before access; migrations must exclude incompatible live writers.
+`PRAGMA user_version` versions the shared schema. `storage_schema.min_reader_version` records the oldest schema version that can safely use it. A binary may open a newer schema only when that minimum is no greater than its own version; it accesses only tables and columns it knows. Missing or invalid compatibility metadata on a newer schema fails closed. An exclusive startup coordinator applies ordered forward-only migrations in transactions, updating both versions as needed in the same commit before admitting writers. Additive migrations leave the minimum unchanged; a migration that changes tables an older binary uses raises it and excludes incompatible live writers with the generation/schema fence.
 
 ## Transactions and retention
 

@@ -33,10 +33,9 @@ internal static class StorageDatabase
         {
             db.Open();
             Execute(db, "PRAGMA busy_timeout=5000");
-            // Do not change journal mode on a database owned by a newer binary.
+            // Check compatibility before changing journal mode or touching domain tables.
             var existingVersion = Convert.ToInt32(Scalar(db, "PRAGMA user_version"));
-            if (existingVersion > SchemaVersion || existingVersion < 0)
-                throw new InvalidDataException($"Unsupported SQLite schema version {existingVersion}");
+            CheckVersion(db, existingVersion);
             if (!string.Equals(Scalar(db, "PRAGMA journal_mode=WAL") as string, "wal", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("SQLite WAL mode is unavailable");
             Execute(db, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
@@ -44,11 +43,11 @@ internal static class StorageDatabase
                 Convert.ToInt64(Scalar(db, "PRAGMA foreign_keys")) != 1 ||
                 Convert.ToInt64(Scalar(db, "PRAGMA busy_timeout")) != 5000)
                 throw new InvalidOperationException("SQLite connection settings were not applied");
-            if (existingVersion < SchemaVersion)
+            if (existingVersion < SchemaVersion || existingVersion == SchemaVersion && !HasSchemaMeta(db))
             {
                 using var transaction = db.BeginTransaction(deferred: false);
                 var version = Convert.ToInt32(Scalar(db, "PRAGMA user_version", transaction));
-                if (version > SchemaVersion || version < 0) throw new InvalidDataException($"Unsupported SQLite schema version {version}");
+                CheckVersion(db, version, transaction);
                 // Operations also hold delegation receipts in a later migration; their owner is
                 // selected by source, so no single-table foreign key applies here.
                 if (version < 2) Execute(db, """
@@ -76,12 +75,37 @@ internal static class StorageDatabase
                     CREATE TABLE sessions_commit_marker (id INTEGER PRIMARY KEY CHECK(id=1), write_id TEXT NOT NULL);
                     PRAGMA user_version=2;
                     """, transaction);
+                if (version <= SchemaVersion) Execute(db, """
+                    CREATE TABLE IF NOT EXISTS storage_schema (id INTEGER PRIMARY KEY CHECK(id=1), min_reader_version INTEGER NOT NULL);
+                    INSERT OR IGNORE INTO storage_schema(id,min_reader_version) VALUES(1,2);
+                    """, transaction);
                 transaction.Commit();
             }
             return db;
         }
         catch { db.Dispose(); throw; }
     }
+
+    static void CheckVersion(SqliteConnection db, int version, SqliteTransaction? transaction = null)
+    {
+        if (version < 0) throw new InvalidDataException($"Unsupported SQLite schema version {version}");
+        var hasMeta = HasSchemaMeta(db, transaction);
+        if (!hasMeta)
+        {
+            if (version > SchemaVersion) throw new InvalidDataException($"Unsupported SQLite schema version {version}: reader compatibility is missing");
+            return; // Version 2 databases created before reader compatibility was introduced.
+        }
+        try
+        {
+            var value = Scalar(db, "SELECT min_reader_version FROM storage_schema WHERE id=1", transaction);
+            if (value is not long minimum || minimum < 1 || minimum > version || minimum > SchemaVersion)
+                throw new InvalidDataException($"Unsupported SQLite schema version {version}: incompatible minimum reader version");
+        }
+        catch (SqliteException error) { throw new InvalidDataException($"Invalid SQLite schema compatibility metadata for version {version}", error); }
+    }
+
+    static bool HasSchemaMeta(SqliteConnection db, SqliteTransaction? transaction = null) =>
+        Convert.ToInt64(Scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='storage_schema'", transaction)) != 0;
 
     internal static object? Scalar(SqliteConnection db, string sql, SqliteTransaction? transaction = null)
     {
