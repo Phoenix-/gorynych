@@ -1,6 +1,6 @@
 # SQLite Native AOT probe
 
-The standalone probe opens a fresh database, checks WAL, inserts and updates parameterized Unicode text in a transaction, reads it back and commits. An exception fails the process. It is not service code. [CI run 49120881263](https://github.com/Phoenix-/gorynych/actions/runs/49120881263) passed all nine combinations. Executable sizes below are bytes, excluding debug symbols; shared-library sizes are separate.
+The standalone probe opens a fresh database, checks WAL, inserts and updates parameterized Unicode text in a transaction, reads it back and commits. An exception fails the process. It is not service code. [CI run 49120881263](https://github.com/Phoenix-/gorynych/actions/runs/49120881263) passed all nine combinations. Executable sizes below are bytes, excluding debug symbols; shared-library sizes are separate. The old static and shared modes have since been removed from the probe and workflow; these results are historical. The retained workflow exercises system and amalgamation modes.
 
 | Runner / RID | System: version, exe | Third-party static: version, exe (delta vs system) | Shared: version, exe + native library |
 |---|---|---|---|
