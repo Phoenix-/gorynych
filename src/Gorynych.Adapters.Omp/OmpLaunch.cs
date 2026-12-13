@@ -10,10 +10,9 @@ internal static class OmpLaunch
         "The Gorynych MCP tools are available as bash commands named mcp__gorynych_<tool>, " +
         "for example mcp__gorynych_reply_message. Use these commands for Gorynych peer tools.";
 
-    public static string[] Arguments(string overlayPath, bool fullAccess, string? instructions)
+    public static string[] Arguments(string overlayPath, string? instructions)
     {
         List<string> args = ["--mode", "acp", "--config", overlayPath];
-        if (fullAccess) args.AddRange(["--approval-mode", "yolo"]);
         if (instructions is not null)
             args.AddRange(["--append-system-prompt", instructions + "\n\n" + PeerToolNames]);
         return [.. args];

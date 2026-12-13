@@ -1052,11 +1052,17 @@ instead of a shared daemon, and never changes `~/.omp` or `tools.approval`. The 
 peer instructions are added with `--append-system-prompt`; omp presents MCP tools as bash
 commands such as `mcp__gorynych_list_agents`.
 
-The permission selector is separate from omp's native default/plan workflow selector. Its
-`default` (Ask) process has no approval-mode flag: omp's ACP gate asks for shell commands
-and its own rules remain in force. Its `full-access` process uses explicit
-`--approval-mode yolo` and is marked `gorynych/fullAccess`; user deny rules still apply.
-The router closes and resumes a session in the other process when its permission mode changes.
+The permission selector is separate from omp's native default/plan workflow selector. One
+process serves all sessions, without an approval-mode flag. In `default` (Ask), omp's ACP
+gate forwards permission requests to the client. For a session explicitly set to `full-access`
+(marked `gorynych/fullAccess`), the router answers those requests with `allow_once`, without
+caching, and saves the choice in `<data>/omp/modes.json`. Switching takes effect during a turn;
+an outstanding permission request is withdrawn from the client and allowed once. User deny
+rules still apply before omp asks. Unlike native `--approval-mode yolo`, this also allows user
+`prompt` rules: omp does not identify their origin in the request. omp's `task` tool starts its
+subagents in yolo regardless of the parent session's mode; the tool itself is not gated.
+If the user's omp configuration explicitly sets `tools.approvalMode: yolo`, omp treats that
+as an opt-in to auto-approval and skips the ACP gate, so Gorynych's Ask mode cannot prompt.
 `always-ask`, `always-ask-cached` and `write` are not offered: they can raise form
 elicitations for peer tools, and cached approval can persist across sessions. A bash permission
 is titled by its command, so the service's exact peer-tool-title pre-allow does not match it.
@@ -1067,10 +1073,10 @@ omp's native `_session/steering` is passed on. A bare `promptRequired` gains
 `reason: noRunningTurn`; a `failed` outcome becomes the contract's refusal error. While a
 request from that session to the client is outstanding, steering is refused with
 `turnNotSteerable`, so it cannot cancel a pending permission or elicitation.
-New sessions are durable immediately, and `session/resume` replays nothing; `session/load`
-replays the whole history. No ACP delete exists, so Gorynych uses a tombstone. ACP mode disables
-omp's own generated titles. A complete unpaged list is supplemented with the router's open
-sessions; paged results are left unchanged.
+New sessions are durable immediately until an empty session is closed: omp deletes its jsonl on
+that close. `session/resume` replays nothing; `session/load` replays the whole history. No ACP
+delete exists, so Gorynych uses a tombstone. ACP mode disables omp's own generated titles. Lists
+and their cursors come from omp.
 
 ### Peer-turn evidence boundary
 
