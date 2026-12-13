@@ -15,6 +15,13 @@ internal sealed class SqliteUiMetadataBackend(string path)
         if (uncertain) throw new IOException("UI metadata commit outcome is unknown; restart to recover");
     }
 
+    internal bool IsCurrent()
+    {
+        EnsureCertain();
+        using var db = StorageDatabase.Open(path);
+        return (StorageDatabase.Scalar(db, "SELECT write_id FROM ui_state WHERE id=1") as string) == writeId;
+    }
+
     internal JsonObject Load()
     {
         using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: true);

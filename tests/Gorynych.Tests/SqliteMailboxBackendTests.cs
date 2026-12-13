@@ -382,4 +382,17 @@ public sealed class SqliteMailboxBackendTests
         Assert.IsNull(reopened.Find("second"));
         Assert.IsFalse(File.Exists(path));
     }
+
+    [TestMethod]
+    public void StaleMailboxCannotSkipAnUnchangedDelta()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var first = new MailboxStore(path, sqliteDatabase: db);
+        var message = first.Accept("first", "a", "b", "message");
+        var stale = new MailboxStore(path, sqliteDatabase: db);
+        first.MarkDelivered("first", "b");
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.ReleaseSteerBatch([message]));
+        Assert.IsTrue((bool?)new MailboxStore(path, sqliteDatabase: db).Find("first")!["delivered"]);
+    }
 }

@@ -21,6 +21,20 @@ public sealed class UiMetadataTests
         using var connection = StorageDatabase.Open(db);
         StringAssert.Contains((string)StorageDatabase.Scalar(connection, "SELECT payload_json FROM ui_sessions WHERE session_id='s'")!, (string)patch["label"]!);
     }
+
+    [TestMethod]
+    public void StaleSqliteUiStoreCannotSkipAnUnchangedAttributePatch()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
+        var first = new UiMetadataStore(path, sqliteDatabase: db);
+        var old = new JsonObject { ["label"] = "old" };
+        first.Patch("s", old);
+        var stale = new UiMetadataStore(path, sqliteDatabase: db);
+        first.Patch("s", new JsonObject { ["label"] = "new" });
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.Patch("s", old));
+        Assert.AreEqual("new", (string?)new UiMetadataStore(path, sqliteDatabase: db).Get("s")["label"]);
+    }
     [TestMethod]
     public void SqliteUiStoreRejectsStaleWriterAndKeepsGroupDeletionAtomic()
     {

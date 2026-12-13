@@ -272,9 +272,10 @@ public sealed partial class SessionStore
             if (GetOrCreate(sessionId, agent) is not { } r) return null;
             change(r);
             result = Clone(r);
-            // session/list refreshes every native session through here; an update that changes
-            // nothing is not written (with SQLite each write is a synced commit).
-            if (!durable && before is not null && SameRecord(before, r)) return result;
+            // session/list refreshes every native session through here. Skip an unchanged
+            // record only when it has already been saved. A JSON write covers all records.
+            var pendingWrite = sqlite is null ? changes > Volatile.Read(ref written) : sqliteDirty.ContainsKey(sessionId);
+            if (!durable && !pendingWrite && before is not null && SameRecord(before, r)) return result;
             MarkSqliteDirty(sessionId);
             snapshot = Snapshot();
             Changed?.Invoke(before, Clone(r));

@@ -255,7 +255,7 @@ internal sealed partial class MailboxStore
         var peer = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
         var after = SqliteSnapshot(afterRows, sequence, trimmed, assignmentDelta?.After ?? empty, receiptDelta?.After ?? empty,
             outboundDelta?.After ?? empty, holdDelta?.After ?? empty, peer);
-        if (JsonNode.DeepEquals(before, after)) return;
+        if (JsonNode.DeepEquals(before, after) && sqlite.IsCurrent()) return;
         sqlite.Save(before, after);
         try
         {

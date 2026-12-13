@@ -300,7 +300,7 @@ internal sealed class UiMetadataStore
             Merge(attrs, patch);
             ValidateGroup(state, attrs);
             if (attrs.ToJsonString().Length > MaxAttributes) throw new ArgumentException("Attributes too large");
-            if (sqlite is not null && JsonNode.DeepEquals(Sessions(state)[id], attrs)) return attrs;
+            if (sqlite is not null && JsonNode.DeepEquals(Sessions(state)[id], attrs) && sqlite.IsCurrent()) return attrs;
             var next = state.DeepClone().AsObject();
             Sessions(next)[id] = attrs;
             Commit(next);
