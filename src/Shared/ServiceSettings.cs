@@ -10,11 +10,14 @@ namespace Gorynych.Service;
 internal static class ServiceSettings
 {
     internal static readonly string[] Excluded = ["--pipe", "--data", "--console"];
-    static readonly HashSet<string> RemovedKeys = new(StringComparer.Ordinal)
+    // The value indicates whether a retired service option consumed the following token.
+    internal static readonly Dictionary<string, bool> RetiredServiceOptions = new(StringComparer.Ordinal)
     {
-        "peerTurnReplies", "completionAuto", "completionProject", "completionGroup", "completionInstance",
-        "completionObserveProject", "completionObserveGroup", "completionObserveInstance",
+        ["--peer-turn-replies"] = false, ["--completion-auto"] = false,
+        ["--completion-project"] = true, ["--completion-group"] = true, ["--completion-instance"] = true,
+        ["--completion-observe-project"] = true, ["--completion-observe-group"] = true, ["--completion-observe-instance"] = true,
     };
+    static readonly HashSet<string> RemovedKeys = RetiredServiceOptions.Keys.Select(Key).ToHashSet(StringComparer.Ordinal);
 
     internal static string Key(string option)
     {

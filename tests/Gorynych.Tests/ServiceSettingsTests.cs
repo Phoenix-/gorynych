@@ -159,6 +159,36 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void RememberedRetiredOptionsAreRemovedWithoutLosingCurrentOptions()
+    {
+        var dir = FileIn("{}");
+        string[] oldArguments = ["--peer-turn-replies", "--agents", "claude", "--hosts", "off", "--no-peers",
+            "--completion-project", "project", "--completion-group", "group", "--completion-instance", "instance",
+            "--completion-observe-project", "observed-project", "--completion-observe-group", "observed-group",
+            "--completion-observe-instance", "observed-instance", "--completion-auto", "--no-peer-turn-replies"];
+        RememberedServiceOptions.Write(dir, oldArguments);
+        var retained = RememberedServiceOptions.Read(dir).ToArray();
+        CollectionAssert.AreEqual(new[] { "--agents", "claude", "--hosts", "off", "--no-peers", "--no-peer-turn-replies" }, retained);
+        var options = ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", .. retained]));
+        CollectionAssert.AreEqual(new[] { "claude" }, options.Agents!);
+        Assert.IsFalse(options.RunHosts);
+        Assert.IsTrue(options.NoPeers);
+        Assert.IsFalse(options.PeerTurnReplies);
+        CollectionAssert.AreEqual(oldArguments, JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!["arguments"]!
+            .AsArray().Select(n => (string)n!).ToArray(), "reading must not rewrite the remembered file");
+        Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["serve", "--peer-turn-replies"]));
+        Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["serve", "--completion-project", "project"]));
+    }
+
+    [TestMethod]
+    public void RetiredRememberedValueMustNotConsumeAnotherOption()
+    {
+        var dir = FileIn("{}");
+        RememberedServiceOptions.Write(dir, ["--completion-project", "--no-peers"]);
+        Assert.AreEqual(0, RememberedServiceOptions.Read(dir).Count);
+    }
+
+    [TestMethod]
     public void InvalidRememberedArgumentsAreIgnoredAndUnchanged()
     {
         var dir = TestDirs.New(); var path = RememberedServiceOptions.PathIn(dir);
