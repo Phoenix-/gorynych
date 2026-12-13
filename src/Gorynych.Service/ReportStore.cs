@@ -111,7 +111,7 @@ internal sealed partial class ReportStore
             var fileLock = SharedFileLock.Acquire(manifest);
             try
             {
-                if (sqlite is null && autoDatabase is not null && DomainImport.HasMarker(autoDatabase, "reports"))
+                if (sqlite is null && autoDatabase is not null && DomainImport.HasMarker(autoDatabase, "reports", SqliteReportBackend.TimeoutSeconds))
                     sqlite = new SqliteReportBackend(autoDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
             }
             catch { fileLock.Dispose(); throw; }

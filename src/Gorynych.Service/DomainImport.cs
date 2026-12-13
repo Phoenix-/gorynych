@@ -7,18 +7,18 @@ namespace Gorynych.Service;
 // The marker and domain rows commit together. Rename is retried only for the exact bytes imported.
 internal static class DomainImport
 {
-    internal static bool HasMarker(string database, string domain)
+    internal static bool HasMarker(string database, string domain, int timeoutSeconds = 5)
     {
         if (!File.Exists(database)) return false;
-        using var db = StorageDatabase.Open(database); using var cmd = db.CreateCommand();
+        using var db = StorageDatabase.Open(database, timeoutSeconds); using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT count(*) FROM storage_imports WHERE domain=$domain";
         cmd.Parameters.AddWithValue("$domain", domain);
         return Convert.ToInt64(cmd.ExecuteScalar()) != 0;
     }
 
-    internal static string? Read(string database, string domain)
+    internal static string? Read(string database, string domain, int timeoutSeconds = 5)
     {
-        using var db = StorageDatabase.Open(database); using var cmd = db.CreateCommand();
+        using var db = StorageDatabase.Open(database, timeoutSeconds); using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT source_sha256 FROM storage_imports WHERE domain=$domain";
         cmd.Parameters.AddWithValue("$domain", domain);
         return cmd.ExecuteScalar() as string;

@@ -26,9 +26,14 @@ internal sealed class SqliteSessionBackend(string path)
     }
 
     // Called with the conductor's migration/host gate held, before accepting requests.
-    internal static SqliteSessionBackend Import(string database, string source, Action? afterCommit = null, Action? beforeCommit = null)
+    internal static SqliteSessionBackend Import(string database, string source, Action? afterCommit = null, Action? beforeCommit = null, Action? afterPrepare = null)
     {
         using var db = StorageDatabase.Open(database);
+        // Parse and validate the legacy file before taking SQLite's single-writer lock.
+        // Recheck the marker in the transaction in case another importer finished first.
+        var marked = Convert.ToInt64(StorageDatabase.Scalar(db, "SELECT count(*) FROM storage_imports WHERE domain='sessions'")) != 0;
+        (string? Hash, List<SessionRecord> Records)? prepared = marked ? null : PrepareImport(source);
+        afterPrepare?.Invoke();
         string? expectedHash;
         using (var transaction = db.BeginTransaction(deferred: false))
         {
@@ -45,39 +50,12 @@ internal sealed class SqliteSessionBackend(string path)
                 row.Close();
                 if (Convert.ToInt64(StorageDatabase.Scalar(db, "SELECT count(*) FROM sessions", transaction)) != 0)
                     throw new InvalidDataException("Sessions exist without an import marker");
-                byte[]? bytes;
-                try { bytes = File.ReadAllBytes(source); }
-                catch (FileNotFoundException) { bytes = null; }
-                expectedHash = bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes));
-                if (File.Exists(source + ".migrated"))
-                    throw new IOException("Sessions migration backup already exists without an import marker");
-                if (bytes is not null)
+                if (prepared is null) throw new InvalidDataException("Sessions import marker disappeared during startup");
+                expectedHash = prepared.Value.Hash;
+                foreach (var record in prepared.Value.Records)
                 {
-                    using var stream = new MemoryStream(bytes, writable: false);
-                    using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
-                    var text = reader.ReadToEnd();
-                    var root = JsonNode.Parse(text)?.AsArray() ?? throw new InvalidDataException("Invalid sessions document");
-                    ValidateJson(root);
-                    var records = JsonSerializer.Deserialize(text, ServiceJsonContext.Default.ListSessionRecord)
-                        ?? throw new InvalidDataException("Invalid sessions document");
-                    var ids = new HashSet<string>(StringComparer.Ordinal);
-                    var assignmentIds = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var record in records)
-                    {
-                        if (record is null || string.IsNullOrEmpty(record.SessionId) || !ids.Add(record.SessionId))
-                            throw new InvalidDataException("Invalid or duplicate session ID");
-                        if (record.SpawnAssignment is { } assignment)
-                        {
-                            var id = (string?)assignment["assignmentId"];
-                            if (string.IsNullOrWhiteSpace(id) || !assignmentIds.Add(id))
-                                throw new InvalidDataException("Invalid or duplicate spawn assignment ID");
-                        }
-                    }
-                    foreach (var record in records)
-                    {
-                        record.SpawnAssignment?.Remove("continuation");
-                        Put(db, transaction, record, importing: true);
-                    }
+                    record.SpawnAssignment?.Remove("continuation");
+                    Put(db, transaction, record, importing: true);
                 }
                 using var insert = db.CreateCommand(); insert.Transaction = transaction;
                 insert.CommandText = "INSERT INTO storage_imports(domain,source_name,source_sha256,generation) VALUES('sessions',$name,$hash,$generation)";
@@ -92,6 +70,35 @@ internal sealed class SqliteSessionBackend(string path)
         afterCommit?.Invoke();
         FinishImport(source, expectedHash);
         return new SqliteSessionBackend(database);
+    }
+
+    static (string? Hash, List<SessionRecord> Records) PrepareImport(string source)
+    {
+        byte[]? bytes;
+        try { bytes = File.ReadAllBytes(source); } catch (FileNotFoundException) { bytes = null; }
+        if (File.Exists(source + ".migrated")) throw new IOException("Sessions migration backup already exists without an import marker");
+        if (bytes is null) return (null, []);
+        var hash = Convert.ToHexString(SHA256.HashData(bytes));
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+        var text = reader.ReadToEnd();
+        var root = JsonNode.Parse(text)?.AsArray() ?? throw new InvalidDataException("Invalid sessions document");
+        ValidateJson(root);
+        var records = JsonSerializer.Deserialize(text, ServiceJsonContext.Default.ListSessionRecord)
+            ?? throw new InvalidDataException("Invalid sessions document");
+        var ids = new HashSet<string>(StringComparer.Ordinal); var assignmentIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var record in records)
+        {
+            if (record is null || string.IsNullOrEmpty(record.SessionId) || !ids.Add(record.SessionId))
+                throw new InvalidDataException("Invalid or duplicate session ID");
+            if (record.SpawnAssignment is { } assignment)
+            {
+                var id = (string?)assignment["assignmentId"];
+                if (string.IsNullOrWhiteSpace(id) || !assignmentIds.Add(id))
+                    throw new InvalidDataException("Invalid or duplicate spawn assignment ID");
+            }
+        }
+        return (hash, records);
     }
 
     static void ValidateJson(JsonNode? node)

@@ -8,6 +8,8 @@ namespace Gorynych.Service;
 // Bodies and capture spools stay on disk; only their index and ID allocator move here.
 internal sealed class SqliteReportBackend(string path, int bodyLimit, long totalLimit, int recordLimit, int pinnedLimit)
 {
+    // Keep each SQLite lock wait shorter than the five-second report file lease timeout.
+    internal const int TimeoutSeconds = 2;
     string? writeId;
     JsonArray baseline = [];
     bool uncertain;
@@ -22,7 +24,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
     internal JsonArray Load()
     {
         EnsureCertain();
-        using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: true);
+        using var db = StorageDatabase.Open(path, TimeoutSeconds); using var tx = db.BeginTransaction(deferred: true);
         using var state = db.CreateCommand(); state.Transaction = tx;
         state.CommandText = "SELECT body_limit,total_limit,record_limit,pinned_limit,write_id FROM report_state WHERE id=1";
         using var reader = state.ExecuteReader();
@@ -42,7 +44,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
 
     internal (string? Prefix, long? Next) Sequence()
     {
-        EnsureCertain(); using var db = StorageDatabase.Open(path); using var cmd = db.CreateCommand();
+        EnsureCertain(); using var db = StorageDatabase.Open(path, TimeoutSeconds); using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT id_prefix,next_id FROM report_state WHERE id=1";
         using var row = cmd.ExecuteReader();
         return row.Read() ? (row.IsDBNull(0) ? null : row.GetString(0), row.IsDBNull(1) ? null : row.GetInt64(1)) : (null, null);
@@ -50,7 +52,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
 
     internal string AllocateId()
     {
-        EnsureCertain(); using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
+        EnsureCertain(); using var db = StorageDatabase.Open(path, TimeoutSeconds); using var tx = BeginWrite(db);
         CheckVersion(db, tx);
         using var lookup = db.CreateCommand(); lookup.Transaction = tx;
         lookup.CommandText = "SELECT id_prefix,next_id FROM report_state WHERE id=1";
@@ -77,7 +79,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
 
     internal void Save(JsonArray entries, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
-        EnsureCertain(); using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
+        EnsureCertain(); using var db = StorageDatabase.Open(path, TimeoutSeconds); using var tx = BeginWrite(db);
         CheckVersion(db, tx);
         var before = baseline.OfType<JsonObject>().ToDictionary(row => (string)row["id"]!, StringComparer.Ordinal);
         var after = entries.OfType<JsonObject>().ToDictionary(row => (string)row["id"]!, StringComparer.Ordinal);
@@ -115,6 +117,15 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
             throw new InvalidOperationException("Report index changed outside this store's lease");
     }
 
+    static SqliteTransaction BeginWrite(SqliteConnection db)
+    {
+        try { return db.BeginTransaction(deferred: false); }
+        catch (SqliteException error) when (error.SqliteErrorCode is 5 or 6)
+        {
+            throw new IOException("Report index is busy because another database writer holds the lock", error);
+        }
+    }
+
     void Commit(SqliteConnection db, SqliteTransaction tx, string candidate)
     {
         try { tx.Commit(); writeId = candidate; }
@@ -123,7 +134,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
             uncertain = true;
             try
             {
-                tx.Dispose(); db.Dispose(); using var fresh = StorageDatabase.Open(path);
+                tx.Dispose(); db.Dispose(); using var fresh = StorageDatabase.Open(path, TimeoutSeconds);
                 var observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM report_state WHERE id=1") as string;
                 if (observed == candidate) { writeId = candidate; uncertain = false; return; }
                 if (observed == writeId) uncertain = false;

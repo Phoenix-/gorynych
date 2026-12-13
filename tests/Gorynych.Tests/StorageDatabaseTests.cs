@@ -6,6 +6,19 @@ namespace Gorynych.Tests;
 public sealed class StorageDatabaseTests
 {
     [TestMethod]
+    public void ProviderTimeoutMatchesSqliteBusyBudget()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using (var ordinary = StorageDatabase.Open(path))
+        {
+            Assert.AreEqual(5, ordinary.DefaultTimeout);
+            Assert.AreEqual(5000L, StorageDatabase.Scalar(ordinary, "PRAGMA busy_timeout"));
+        }
+        using var report = StorageDatabase.Open(path, SqliteReportBackend.TimeoutSeconds);
+        Assert.AreEqual(2, report.DefaultTimeout);
+        Assert.AreEqual(2000L, StorageDatabase.Scalar(report, "PRAGMA busy_timeout"));
+    }
+    [TestMethod]
     public void AdditiveVersionFourKeepsMailboxAndMinimumReader()
     {
         var path = Path.Combine(TestDirs.New(), "gorynych.db");
