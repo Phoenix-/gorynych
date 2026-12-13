@@ -12,9 +12,15 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
     internal const int TimeoutSeconds = 2;
     string? writeId;
     JsonArray baseline = [];
+    // The write_id whose rows `baseline` mirrors. Every writer of the report index, in any
+    // process, stores a fresh write_id, so an unchanged write_id means unchanged rows and
+    // Load can skip reading and parsing every payload (inventory pages call it repeatedly).
+    string? baselineRevision;
     bool uncertain;
     internal Action? BeforeCommitForTests { get; set; }
     internal string? Revision => writeId;
+    /// <summary>How many times Load read and parsed every row; for tests.</summary>
+    internal int ParseCount { get; private set; }
 
     void EnsureCertain()
     {
@@ -36,10 +42,12 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
         }
         else writeId = null;
         reader.Close();
+        if (writeId is not null && writeId == baselineRevision) { tx.Commit(); return baseline.DeepClone().AsArray(); }
+        ParseCount++;
         var entries = new JsonArray(); using var cmd = db.CreateCommand(); cmd.Transaction = tx;
         cmd.CommandText = "SELECT payload_json FROM reports ORDER BY report_id";
         using var rows = cmd.ExecuteReader(); while (rows.Read()) entries.Add(JsonNode.Parse(rows.GetString(0)));
-        rows.Close(); tx.Commit(); baseline = entries.DeepClone().AsArray(); return entries;
+        rows.Close(); tx.Commit(); baseline = entries.DeepClone().AsArray(); baselineRevision = writeId; return entries;
     }
 
     internal (string? Prefix, long? Next) Sequence()
@@ -73,7 +81,10 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
             cmd.Parameters.AddWithValue("$prefix", prefix); cmd.Parameters.AddWithValue("$next", next + 1); cmd.Parameters.AddWithValue("$write", candidate);
             cmd.ExecuteNonQuery();
         }
+        var rowsCurrent = baselineRevision is not null && baselineRevision == writeId;
         Commit(db, tx, candidate);
+        // Allocation changes only report_state, not the rows baseline mirrors.
+        baselineRevision = rowsCurrent && writeId == candidate ? candidate : null;
         return prefix + next.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
     }
 
@@ -88,16 +99,20 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
             using var del = db.CreateCommand(); del.Transaction = tx; del.CommandText = "DELETE FROM reports WHERE report_id=$id";
             del.Parameters.AddWithValue("$id", id); del.ExecuteNonQuery();
         }
+        // The next baseline mirrors the rows as read back from the database: a row's
+        // serialized form reparsed, since constructed JsonValue numbers convert differently.
+        var next = new JsonArray();
         foreach (var (id, value) in after)
         {
-            if (before.TryGetValue(id, out var old) && JsonNode.DeepEquals(old, value)) continue;
+            if (before.TryGetValue(id, out var old) && JsonNode.DeepEquals(old, value)) { next.Add(old.DeepClone()); continue; }
+            var json = value.ToJsonString(); next.Add(JsonNode.Parse(json));
             using var cmd = db.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = "INSERT INTO reports VALUES($id,$turn,$child,$parent,$status,$ack,$lease,$created,$json) ON CONFLICT(report_id) DO UPDATE SET turn_key=excluded.turn_key,child_id=excluded.child_id,parent_id=excluded.parent_id,status=excluded.status,producer_ack=excluded.producer_ack,lease_slot=excluded.lease_slot,created=excluded.created,payload_json=excluded.payload_json";
             cmd.Parameters.AddWithValue("$id", id); cmd.Parameters.AddWithValue("$turn", (string)value["identity"]!["turnKey"]!);
             cmd.Parameters.AddWithValue("$child", (string)value["identity"]!["child"]!); cmd.Parameters.AddWithValue("$parent", (object?)(string?)value["identity"]?["parent"] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$status", (string)value["status"]!); cmd.Parameters.AddWithValue("$ack", (bool?)value["producerAck"] == true ? 1 : 0);
             cmd.Parameters.AddWithValue("$lease", (int)value["leaseSlot"]!); cmd.Parameters.AddWithValue("$created", (long)value["created"]!);
-            cmd.Parameters.AddWithValue("$json", value.ToJsonString()); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$json", json); cmd.ExecuteNonQuery();
         }
         var candidate = Guid.NewGuid().ToString("N");
         using (var state = db.CreateCommand())
@@ -108,7 +123,10 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
             state.Parameters.AddWithValue("$records", recordLimit); state.Parameters.AddWithValue("$pinned", pinnedLimit);
             state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
         }
-        beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke(); Commit(db, tx, candidate); baseline = entries.DeepClone().AsArray();
+        beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke(); baselineRevision = null; Commit(db, tx, candidate);
+        // Same order as Load reads them.
+        baseline = new JsonArray(next.OfType<JsonObject>().OrderBy(row => (string)row["id"]!, StringComparer.Ordinal).Select(row => (JsonNode)row.DeepClone()).ToArray());
+        baselineRevision = writeId == candidate ? candidate : null;
     }
 
     void CheckVersion(SqliteConnection db, SqliteTransaction tx)

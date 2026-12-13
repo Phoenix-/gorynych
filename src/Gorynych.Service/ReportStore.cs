@@ -259,7 +259,9 @@ internal sealed partial class ReportStore
     {
         if (sqlite is not null)
         {
-            var rows = sqlite.Load(); cachedManifestText = sqlite.Revision; return rows;
+            var parsed = sqlite.ParseCount; var rows = sqlite.Load(); cachedManifestText = sqlite.Revision;
+            if (sqlite.ParseCount != parsed) ManifestParseCount++;
+            return rows;
         }
         if (!File.Exists(manifest)) { cachedManifestText = null; cachedEntries = null; return []; }
         var text = File.ReadAllText(manifest);
