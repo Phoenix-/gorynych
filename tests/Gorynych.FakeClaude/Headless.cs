@@ -5,7 +5,7 @@
 // replays its `<local-command-stdout>` record, in no turn. A message that arrives during a "slow"
 // turn joins it. Prompts:
 //   "write"     asks can_use_tool for Write;           "pick a color" asks AskUserQuestion;
-//   "peers"     asks for list_agents and ask_agent;     "think"    streams a thought first;
+//   "peers"     asks for list_agents and send_message;     "think"    streams a thought first;
 //   "slow"      runs a Bash call that waits for an interrupt or 1.5 s ("hold": messages that arrive
 //               meanwhile stay queued instead of joining);  "swallow" is taken in silence: no
 //               replay, no turn, as a message Claude drops;
@@ -25,7 +25,7 @@
 // rule (the tool is not there at all), an ask rule (asks through can_use_tool), the mode
 // (bypassPermissions lets the call run; plan asks for an MCP tool whatever the allow rules say),
 // an allow rule, then auto's classifier lets the call run, and the other modes ask. Prompt
-// `gorynych tools` calls ask_agent, archive_session and restore_session.
+// `gorynych tools` calls send_message, archive_session and restore_session.
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -78,7 +78,6 @@ static partial class FakeHeadless
         model = Arg("--model") ?? model;
         var mcpConfigPath = Arg("--mcp-config");
         peerConfig = mcpConfigPath is not null && File.Exists(mcpConfigPath) ? JsonNode.Parse(File.ReadAllText(mcpConfigPath))?["mcpServers"]?["gorynych"] as JsonObject : null;
-        var replyUrl = ReplyUrl(mcpConfigPath);
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -124,7 +123,7 @@ static partial class FakeHeadless
         {
             while (File.Exists(Path.Combine(cwd, "hold-guard-dequeue")) && !File.Exists(Path.Combine(cwd, "release-guard-dequeue"))) await Task.Delay(20);
             if (!Inbox.Reader.TryRead(out var first)) continue;
-            await TurnAsync(first, sessionId, http, replyUrl);
+            await TurnAsync(first, sessionId, http);
         }
         await reading;
         if (File.Exists(Path.Combine(cwd, "hold-exit-after-eof")))
@@ -268,7 +267,7 @@ static partial class FakeHeadless
         }
     }
 
-    static async Task TurnAsync(JsonObject first, string sessionId, HttpClient http, string? replyUrl)
+    static async Task TurnAsync(JsonObject first, string sessionId, HttpClient http)
     {
         interrupted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var prompt = Text(first);
@@ -466,7 +465,7 @@ static partial class FakeHeadless
             var verdicts = new List<string>();
             foreach (var (tool, input) in new[]
             {
-                ("mcp__gorynych__ask_agent", new JsonObject { ["session_id"] = "other", ["question"] = "tabs?" }),
+                ("mcp__gorynych__send_message", new JsonObject { ["session_id"] = "other", ["text"] = "tabs?" }),
                 ("mcp__gorynych__archive_session", new JsonObject { ["session_id"] = "other" }),
                 ("mcp__gorynych__restore_session", new JsonObject { ["session_id"] = "other" }),
             })
@@ -484,7 +483,7 @@ static partial class FakeHeadless
             foreach (var (tool, input) in new[]
             {
                 ("mcp__gorynych__list_agents", new JsonObject()),
-                ("mcp__gorynych__ask_agent", new JsonObject { ["session_id"] = "other", ["question"] = "tabs?" }),
+                ("mcp__gorynych__send_message", new JsonObject { ["session_id"] = "other", ["text"] = "tabs?" }),
             })
             {
                 var toolUse = await ToolUseAsync(sessionId, tool, input);
@@ -583,10 +582,6 @@ static partial class FakeHeadless
             while (!File.Exists(Path.Combine(Environment.CurrentDirectory, "release-background"))) await Task.Delay(20);
             await WriteAsync(new JsonObject { ["type"] = "system", ["subtype"] = "background_tasks_changed", ["session_id"] = sessionId, ["tasks"] = new JsonArray() });
         }
-        foreach (var asked in new[] { prompt }.Concat(joined))
-            if (OpinionId().Match(asked) is { Success: true } opinion && replyUrl is not null)
-                await http.PostAsync(replyUrl + "/reply", new StringContent(
-                    new JsonObject { ["message_id"] = opinion.Groups[1].Value, ["text"] = "fake opinion" }.ToJsonString(), Encoding.UTF8, "application/json"));
         if (prompt.Contains("on your own", StringComparison.OrdinalIgnoreCase))
         {
             if (prompt.Contains("delayed self task", StringComparison.OrdinalIgnoreCase))
@@ -855,15 +850,4 @@ static partial class FakeHeadless
         _ => "",
     };
 
-    static string? ReplyUrl(string? mcpConfig)
-    {
-        if (mcpConfig is null || !File.Exists(mcpConfig)) return null;
-        var args = JsonNode.Parse(File.ReadAllText(mcpConfig))?["mcpServers"]?["gorynych"]?["args"] as JsonArray;
-        var list = args?.Select(a => (string?)a).ToList() ?? [];
-        var i = list.IndexOf("--reply-url");
-        return i >= 0 && i + 1 < list.Count ? list[i + 1] : null;
-    }
-
-    [GeneratedRegex("message_id \"([^\"]+)\"")]
-    private static partial Regex OpinionId();
 }

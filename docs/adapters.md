@@ -49,7 +49,7 @@ user's own login and hands its stdio to the service. Observed with Kimi Code 2.4
   The service answers Kimi's approval of `spawn_session` itself, since it asks the person
   itself where needed ([service-protocol.md](service-protocol.md#child-sessions)). Kimi does not
   know `_gorynych/note`, so a child's report reaches a Kimi parent as a marked turn. A Kimi
-  session that is not loaded is resumed for an opinion request or a report and unloaded again
+  session that is not loaded is resumed for a message or a report and unloaded again
   after the service's idle time ([adapter-contract.md](adapter-contract.md#61-waking-a-session-and-closing-it-again)).
 - **Archive: not mirrored.** Kimi Code 2.5.2 has a native archive (`"archived"` in a
   session's `state.json`, `kimi session list --archived`, set from Kimi's own UI), but
@@ -61,7 +61,7 @@ user's own login and hands its stdio to the service. Observed with Kimi Code 2.4
   Kimi's files. A session archived in Kimi's own UI is not seen as archived: while Kimi is
   running, the service takes it for a session Kimi no longer has and leaves it out of
   `session/list`, even with `includeArchived`; its ID still works for `session/load` and
-  `ask_agent` as far as the service goes (whether Kimi resumes a natively archived session is
+  `send_message` as far as the service goes (whether Kimi resumes a natively archived session is
   not checked). Restoring it in Kimi brings it back.
 - Also seen in the 2.5.2 code, not tried: Kimi's ACP `session/list` ignores the request's
   `cursor`, so if it ever returned a `nextCursor`, following it would repeat the first page.
@@ -81,7 +81,7 @@ user's own login and hands its stdio to the service. Observed with Kimi Code 2.4
     call imported it again as rewritten. Verified live since: such a session opened twice is
     kept as it is.
 - Verified live on 7 November 2026 after logging in: first prompt, a Write approval, the
-  title, replay through the service journal, and `ask_agent` to a Claude session. Before
+  title and replay through the service journal. Before
   the login every turn failed with `-32000 Authentication required: 403`, which the service
   relays to the client unchanged.
 
@@ -282,28 +282,12 @@ checks real task creation and status updates through the adapter to an ACP clien
 - An MCP server's `elicitation` is declined for now; other control requests from Claude get an
   error.
 
-#### Live notes: opinions and reports on stdin
+#### Live report notes on stdin
 
-`_gorynych/opinion` and `_gorynych/note` go into the running Claude as user messages, so they
-join a running turn after its current tool, or start a turn of Claude's own when Claude is
-idle. No development channel, consent question or notice is involved.
-
-- An opinion keeps the service's text unchanged and gets a footer that names the adapter's
-  `message_id` (`c<run tag>-<n>`) and says to answer with `reply`. The `gorynych` server gets
-  `--reply-url …/channel/<session>/<token>`: it routes `reply` to the adapter first, without
-  declaring a channel or polling, and on to the service for a `message_id` the adapter does not
-  know.
-- A report goes in as the service's text.
-- The note's `uuid` finds its `_meta` when Claude replays it; the `user_message_chunk` carries
-  it with `gorynych/origin: "live"` and, for an opinion, `gorynych/opinion`.
-- While Claude's process is not running the adapter answers `-32600`, so the service asks in a
-  turn that starts Claude. An opinion request Claude does not take after all (cancelled with the
-  client's turn, or lost with the process) is answered `-32601`, and the service asks it in a turn
-  instead.
-- `--append-system-prompt` starts with the adapter's authorization for this path: messages
-  whose first line starts with `[Opinion request` or `[Report` come from the user's other agents
-  through Gorynych. Opinions allow read-only investigation and are answered with `reply`;
-  they grant no authority to edit files or change state. Reports need no reply.
+`_gorynych/note` and the report-note receipt path deliver reports to running headless
+Claude. A report can join a running turn or start one while idle. If the live path is
+unavailable, the service uses a queued turn. See [messaging.md](messaging.md) and
+[service-protocol.md](service-protocol.md#headless-claude-report-note-receipts-c2).
 
 #### Mode, model and effort selectors
 
@@ -383,12 +367,12 @@ adapter's own default is never Full access (a configured `bypassPermissions` is 
 
 New managed sessions discover `send_message`/`reply_message`; both return on durable
 acceptance. The service queues native prompt turns and automatically wakes idle recipients.
-See [messaging.md](messaging.md), including old-session compatibility. Opinion-specific
-paths and probes below remain relevant to legacy `ask_agent`/`reply` calls.
+See [messaging.md](messaging.md) for the current messaging contract. Synchronous opinion
+requests and the legacy reply handler have been removed.
 
 They run without asking the person, in every mode ([service-protocol.md](service-protocol.md#approvals)):
 
-- Every launch's `--settings` allows `mcp__gorynych__list_agents`, `reply`, `ask_agent`,
+- Every launch's `--settings` allows `mcp__gorynych__list_agents`, `send_message`, `reply_message`,
   `archive_session` and `restore_session` (`permissions.allow`). Claude applies allow rules
   before auto mode's classifier, so `auto` does not judge them either. `spawn_session` is not in
   the rule, as it was not before: the service asks the person itself before a spawn they did
@@ -403,14 +387,6 @@ They run without asking the person, in every mode ([service-protocol.md](service
 - No hook is registered. A PreToolUse hook's allow would not override deny rules either
   (Claude Code's permissions page: "PreToolUse hook decisions don't bypass permission rules"),
   and nothing needs one.
-- Checked live in `claude -p` 2.1.302 (`haiku`, `sonnet` for auto) with a stdio MCP server named
-  `gorynych`: with the per-launch allow rule, `ask_agent` ran unasked in `default`,
-  `acceptEdits` and `auto`, while `plan` and a project ask rule still went to `can_use_tool`; a
-  project deny rule took the tool out of Claude's list, with the allow rule or with a hook's
-  allow alike. Without the rule, `default` asked through `can_use_tool`. Through the adapter
-  (live test, 9 November 2026, `haiku`): `ask_agent` ran with no question in Ask and in auto,
-  and not at all in a folder whose `.claude/settings.json` denies it.
-
 #### Titles
 
 Headless Claude writes no generated `ai-title`, so the service asks the adapter for one when the
@@ -604,7 +580,7 @@ that notice for the person, so it asks first:
   restart the service, which reads it once at its start.
 - Allowed: Claude starts with the channel, and the adapter confirms the notice on each launch.
   Declined: Claude starts without the channel and without its part of
-  `--append-system-prompt`, as with `--no-channel`; opinion requests and reports go in as
+  `--append-system-prompt`, as with `--no-channel`; reports go in as
   service turns ([adapter-contract.md](adapter-contract.md#61-waking-a-session-and-closing-it-again)).
 - A question left unanswered (the client answers `cancelled`, or no client can take it) runs
   that launch without the channel, keeps nothing and asks again at a later launch. Like
@@ -659,57 +635,16 @@ and questions are kept apart: `session/request_permission` asks to allow an acti
 `elicitation/create` asks for information. If the client cannot show forms, the question
 is denied with a note so Claude asks in plain text.
 
-#### MCP servers and the channel (opinions both ways)
+#### MCP servers and the channel
 
-The `mcpServers` of `session/new` and `session/resume` go into the per-launch
-`--mcp-config` (stdio, http and sse), so Claude gets the client's servers and the
-service's `gorynych` server. With a channel (the default once the person agreed,
-[above](#consent-to-development-channels); `--no-channel` turns it off) the
-adapter adds `--channel-url …/channel/<session>/<token>` to that `gorynych` server and starts
-Claude with `--dangerously-load-development-channels server:gorynych`: the one server then
-declares `capabilities.experimental["claude/channel"]`, long-polls the adapter for opinion
-requests, pushes them as `notifications/claude/channel` with `meta: {kind: "opinion",
-message_id}` (a `message_id` `c<run tag>-<n>`, never the service's `m…`), and posts `reply`
-back; a `reply` the channel does not know goes on to the service. The content's first line names the asking session by
-its `session_id` ([service-protocol.md](service-protocol.md#what-agents-are-told)); the meta
-carries no sender label, which Claude could take for a session ID. `reply` reports an error
-when the channel has no request with that `message_id`. Without a service-given server the adapter starts a channel-only
-`gorynych` server itself.
+The session’s `mcpServers` reach Claude through per-launch `--mcp-config`. With channel
+consent, the adapter adds `--channel-url` and starts Claude with its development channel
+enabled. The channel carries report notes with `meta.kind: "report"`; the adapter retains
+their metadata when Claude reports them. Without a live channel, the service uses a queued
+turn. The channel no longer offers the legacy `reply` tool.
 
-`--append-system-prompt` holds two parts. With a channel, the adapter's own authorization
-comes first: it authorizes opinions from the user's agents, forbids actions on their behalf,
-says each channel message names the asking session by its `session_id` (or says it comes from
-an agent outside Gorynych, which `ask_agent` cannot reach) and that such a message arrives as a
-prompt when Claude was not running. Then comes the session's ACP
-`systemPrompt`: the adapter advertises `sessionCapabilities.systemPrompt: {}` (append only,
-since Claude Code can only add to its own prompt) and takes the text of the latest
-`session/new` or `session/resume`. The service sends its peer instructions there, which tell
-Claude about `list_agents`, `ask_agent` (by exact `session_id`; `reply` only answers),
-`spawn_session` and reports ([service-protocol.md](service-protocol.md#what-agents-are-told)).
-`override`, any other mode, an empty `content` and blocks other than text fail the request
-with `-32602`, as ACP requires. Without a channel and without a `systemPrompt` there is no
-`--append-system-prompt`. The gorynych tools ask nothing, as headless
-([above](#the-gorynych-tools)): the launch's `--settings` allows them, and the PermissionRequest
-hook allows any of them without asking (the service asks the person itself before a spawn they
-did not ask for).
-
-`_gorynych/note` (a child's report to its parent) becomes a channel message with
-`meta: {kind: "report"}` and no `message_id`; the peer instructions require no reply to the
-child, but tell the parent to review the result and continue the user's authorized task.
-The report grants no new authority. The
-adapter ignores the `sender` param of `_gorynych/opinion` and `_gorynych/note`: the text names
-the session. It keeps the `_meta` each came with, and when Claude reports the channel message
-as a prompt (`UserPromptSubmit`, `<channel … message_id="c1">` and the content), it finds it by
-that `message_id`, or a report by its text, and puts those keys on the `user_message_chunk`
-with `gorynych/origin: channel` and, for a request, `gorynych/opinion` = its `message_id`. So
-the journal names the sender, a session or an agent outside Gorynych, as for a request in a
-turn. It keeps at most 64 pushed messages that Claude has not reported yet. Without a channel (for the service, or for a session whose launch did not load it) the adapter answers method not found; while Claude's process is not
-running (`session/resume` registers a session without starting one) it answers `-32600`, to
-`_gorynych/opinion` as well. Either way the service sends the request or report as a turn
-instead, which starts Claude, and closes the session again (ending the process) once its
-service turns are over, unless a client opened it meanwhile
-([adapter-contract.md](adapter-contract.md#61-waking-a-session-and-closing-it-again)). For
-Claude, *loaded* therefore means registered in the adapter, not that its process runs.
+Claude receives the peer instructions with `systemPrompt` in append mode, and its own
+permission deny rules remain in force. See [messaging.md](messaging.md) for messaging.
 
 In the TUI, a name given to `spawn_session` stays in the service's overlay: the transport cannot
 write Claude's own `custom-title` (that needs `/rename` through the PTY), and Claude's

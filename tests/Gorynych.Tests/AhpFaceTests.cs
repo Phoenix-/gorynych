@@ -502,13 +502,13 @@ public sealed partial class AhpFaceTests
         await vscode.SubscribeAsync(chatUri);
         await using var peers = await TestClient.ConnectAsync(rig.Service, "peers");
 
-        var answer = await peers.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
+        var answer = await peers.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
         {
             ["sessionId"] = asked, ["text"] = "SQLite or Postgres?",
-            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = rig.Service.Store.Get(asker)!.PeerToken },
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = rig.Service.Store.Get(asker)!.PeerToken, [GorynychProtocol.MetaMessageRequestId] = "ahp-peer" },
         }).WaitAsync(Wait);
 
-        Assert.AreEqual("ok", (string?)answer!["text"]);
+        Assert.AreEqual("accepted", (string?)answer!["status"]);
         await LinkHarness.Until(() => vscode.Of<ChatTurnCompleteAction>(chatUri).Length == 1, "the question's turn ended in VS Code");
         var started = vscode.Of<ChatTurnStartedAction>(chatUri).Single();
         StringAssert.StartsWith(started.TurnId, "service-", "the service's own prompt ID for its turn");

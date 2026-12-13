@@ -39,17 +39,9 @@ if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, va
         DataDirectory = Path.Combine(cwd, "claude-host"), Executable = executable, FetchCatalog = false,
         ProjectsDirectory = nativePilot ? null : Path.Combine(Path.GetTempPath(), "gorynych-fake-claude", "projects"),
         ClaudeStatePath = nativePilot ? null : Path.Combine(cwd, "no-claude-state.json"), HostedPromptObservation = true,
-        HostedCompletionGuarded = true, HostedPeerTerminal = hostMode == "peer-host" && !File.Exists(Path.Combine(cwd, "disable-peer-cap")), DisableForceKillForTests = true,
+        HostedPeerTerminal = hostMode == "peer-host" && !File.Exists(Path.Combine(cwd, "disable-peer-cap")), DisableForceKillForTests = true,
         PeerTerminalWireOverrideForTests = hostMode == "peer-host" && File.Exists(Path.Combine(cwd, "malformed-peer-wire"))
             ? marker => { marker["nativeUuid"] = "invalid"; return marker; } : null,
-        GuardedReceiptLimitForTests = File.Exists(Path.Combine(cwd, "small-guarded-cap")) ? 2 : 64,
-        BeforeGuardedWriteForTests = async () =>
-        {
-            if (!File.Exists(Path.Combine(cwd, "hold-guarded-write"))) return;
-            File.WriteAllText(Path.Combine(cwd, "guarded-write-entered"), "");
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            while (!File.Exists(Path.Combine(cwd, "release-guarded-write"))) await Task.Delay(20, timeout.Token);
-        },
         NativeProcessStartedForTests = p => { lock (processGate) processes.Add(p); },
         ChannelServerCommand = nativePilot ? null : ["gorynych-peers-not-started"], StartupTimeoutSeconds = 20, StallMs = nativePilot ? int.MaxValue : 1500,
         CloseTimeoutMs = 3000, InterruptGraceMs = 3000,
@@ -61,18 +53,10 @@ if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, va
         try { await client.ConnectAsync(ct); return (client, client); }
         catch { await client.DisposeAsync(); throw; }
     }
-    void FailOnce(string name)
-    {
-        var marker = Path.Combine(cwd, name);
-        if (!File.Exists(marker)) return;
-        File.Delete(marker);
-        throw new IOException("Injected test-only host ledger fault");
-    }
     var processHost = new AdapterHost(processAgent, Connect, new AdapterHostOptions
     {
         Adapter = "claude", Token = "0123456789abcdef0123456789abcdef-test", Slot = slot,
         Generation = new HostGeneration("build-1", []),
-        CompletionHostLedger = hostMode == "completion-host" ? new CompletionHostLedger(ledgerPath) : null,
         ReportStore = hostMode == "peer-host" ? new ReportStore(Path.Combine(ledgerPath, "reports")) : null,
         PeerTerminal = hostMode == "peer-host" && !File.Exists(Path.Combine(cwd, "disable-peer-cap")),
         CaptureOpened = hostMode == "peer-host" && File.Exists(Path.Combine(cwd, "fail-peer-capture")) ? capture =>
@@ -80,36 +64,11 @@ if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, va
             var write = capture.WriteFrame;
             capture.WriteFrame = frame => { if (frame[0] == 3) throw new IOException("Injected peer capture seal failure"); write(frame); };
         } : null,
-        GuardedAbortRefusedForTests = reason => File.AppendAllText(Path.Combine(cwd, "guarded-abort-refusals"), reason + "\n"),
         BeforeProducerEvidence = hostMode == "peer-host" && File.Exists(Path.Combine(cwd, "fail-peer-evidence")) ? () =>
         {
             File.WriteAllText(Path.Combine(cwd, "peer-evidence-failed"), "");
             throw new IOException("Injected peer producer evidence failure");
         } : null,
-        BeforeCompletionAckRecordForTests = () => FailOnce("fail-completion-ack-record"),
-        BeforeCompletionRetireRecordForTests = () => FailOnce("fail-completion-retire-record"),
-        BeforeCompletionHandlerForTests = async method =>
-        {
-            if (method != GorynychProtocol.MethodHostCompletionGuardedAck || !File.Exists(Path.Combine(cwd, "hold-ack-before-handler"))) return;
-            File.WriteAllText(Path.Combine(cwd, "ack-before-handler-entered"), "");
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            while (!File.Exists(Path.Combine(cwd, "release-ack-before-handler"))) await Task.Delay(20, timeout.Token);
-        },
-        AfterCompletionHandlerForTests = async method =>
-        {
-            var kind = method == GorynychProtocol.MethodHostCompletionGuardedStatus ? "status" :
-                method == GorynychProtocol.MethodHostCompletionGuardedAck ? "ack" : null;
-            if (kind is null || !File.Exists(Path.Combine(cwd, $"hold-{kind}-handler")) ||
-                File.Exists(Path.Combine(cwd, $"{kind}-handler-entered"))) return;
-            File.WriteAllText(Path.Combine(cwd, $"{kind}-handler-entered"), "");
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            while (!File.Exists(Path.Combine(cwd, $"release-{kind}-handler"))) await Task.Delay(20, timeout.Token);
-        },
-        AfterCompletionHandlerFinallyForTests = method =>
-        {
-            if (method == GorynychProtocol.MethodHostCompletionGuardedStatus && File.Exists(Path.Combine(cwd, "status-handler-entered")))
-                File.WriteAllText(Path.Combine(cwd, "status-handler-finished"), "");
-        },
         RetryDelays = [TimeSpan.FromMilliseconds(50)],
     });
     Console.WriteLine("HOST_STARTED");

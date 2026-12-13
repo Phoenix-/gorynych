@@ -135,10 +135,10 @@ public sealed partial class ClaudeLiveTests
         client.Approvals.Where(a => a.ToolCall.ToolCallId != "trust-folder").Select(a => a.ToolCall.Title ?? "").ToArray();
 
     static string AskPrompt(string target, string question) =>
-        $"Call the tool mcp__gorynych__ask_agent once with session_id \"{target}\" and question \"{question}\". Then reply in one sentence with what it returned.";
+        $"Call the tool mcp__gorynych__send_message once with session_id \"{target}\" and text \"{question}\". Then reply in one sentence with what it returned.";
 
     /// <summary>
-    /// Outside full access, <c>ask_agent</c> asking a session that is not in it runs unasked in Ask and
+    /// Outside full access, <c>send_message</c> asking a session that is not in it runs unasked in Ask and
     /// in auto (the launch's allow rule comes before the classifier), and a project deny rule still
     /// stops it. Three short turns on <c>haiku</c>; every approval but the folder's trust is declined.
     /// </summary>
@@ -152,7 +152,7 @@ public sealed partial class ClaudeLiveTests
         var denied = Path.Combine(dir, "denied");
         Directory.CreateDirectory(folder);
         Directory.CreateDirectory(Path.Combine(denied, ".claude"));
-        File.WriteAllText(Path.Combine(denied, ".claude", "settings.json"), """{"permissions":{"deny":["mcp__gorynych__ask_agent"]}}""");
+        File.WriteAllText(Path.Combine(denied, ".claude", "settings.json"), """{"permissions":{"deny":["mcp__gorynych__send_message"]}}""");
         var (service, echo, log, listen) = LiveService(dir);
         await using var conductor = service;
         using var stop = new CancellationTokenSource();
@@ -179,13 +179,15 @@ public sealed partial class ClaudeLiveTests
             }
 
             await AskFromAsync(folder, null, "ping");
+            await LinkHarness.Until(() => PromptsOf(echo) == 2, "the first message arrived");
             Assert.AreEqual(2, PromptsOf(echo), "asked, in Ask: " + string.Join(" | ", log));
             await AskFromAsync(folder, "auto", "ping again");
+            await LinkHarness.Until(() => PromptsOf(echo) == 3, "the second message arrived");
             Assert.AreEqual(3, PromptsOf(echo), "asked, in auto: " + string.Join(" | ", log));
             Assert.AreEqual(0, Asked(client).Length, "nothing asked but the folder's trust");
 
             await AskFromAsync(denied, null, "ping once more");
-            Assert.AreEqual(3, PromptsOf(echo), "the deny rule kept ask_agent from running");
+            Assert.AreEqual(3, PromptsOf(echo), "the deny rule kept send_message from running");
             Assert.AreEqual(0, Asked(client).Length);
         }
         finally
@@ -196,7 +198,7 @@ public sealed partial class ClaudeLiveTests
     }
 
     /// <summary>
-    /// Full access on <c>haiku</c>: a shell write and <c>ask_agent</c> to a session outside full access
+    /// Full access on <c>haiku</c>: a shell write and <c>send_message</c> to a session outside full access
     /// run with no question; a session outside full access asking this one is approved by the person
     /// first (declined here, so Claude gets nothing); back in Ask a write asks again. Three short turns
     /// in a temporary folder.
@@ -219,7 +221,7 @@ public sealed partial class ClaudeLiveTests
             // The folder-trust question and Claude's own approvals are allowed; the question into full access is declined.
             client.Approve = r => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome
             {
-                OptionId = r.ToolCall.Title?.StartsWith("Ask session_id", StringComparison.Ordinal) == true ? "decline" : r.Options[0].OptionId,
+                OptionId = r.ToolCall.Title?.StartsWith("Send message to session_id", StringComparison.Ordinal) == true ? "decline" : r.Options[0].OptionId,
             });
             var target = (await NewAsync(client, folder, "echo")).SessionId;
             await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
@@ -242,22 +244,23 @@ public sealed partial class ClaudeLiveTests
             Assert.IsTrue(File.Exists(Path.Combine(folder, "shell.txt")), "the shell wrote: " + string.Join(" | ", log));
             Assert.AreEqual(0, Asked(client).Length, "nothing asked in full access but the folder's trust");
 
-            // 2. ask_agent into a session outside full access: no question either.
+            // 2. send_message into a session outside full access: no question either.
             await PromptAsync(AskPrompt(target, "ping"));
+            await LinkHarness.Until(() => PromptsOf(echo) == 2, "the message arrived");
             Assert.AreEqual(2, PromptsOf(echo), "asked: " + string.Join(" | ", log));
             Assert.AreEqual(0, Asked(client).Length, "nothing asked");
 
             // 3. The echo session, outside full access, asks this one: the person is asked first, on the echo session, and declines.
-            var declined = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
+            var declined = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
             {
                 ["sessionId"] = id,
                 ["text"] = "What did you just write?",
-                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = echo.Tokens[target] },
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = echo.Tokens[target], [GorynychProtocol.MetaMessageRequestId] = Guid.NewGuid().ToString("N") },
             }));
             Console.WriteLine($"echo -> claude in full access: {declined.Message}");
-            var card = client.Approvals.Single(a => a.ToolCall.Title?.StartsWith("Ask session_id", StringComparison.Ordinal) == true);
+            var card = client.Approvals.Single(a => a.ToolCall.Title?.StartsWith("Send message to session_id", StringComparison.Ordinal) == true);
             Assert.AreEqual(target, card.SessionId, "asked on the asking session");
-            StringAssert.StartsWith(card.ToolCall.Title, $"Ask session_id {id}");
+            StringAssert.StartsWith(card.ToolCall.Title, $"Send message to session_id {id}");
             lock (client.Updates)
                 Assert.IsFalse(client.SessionUpdates.Any(u => u.SessionId == id && u.Update.ToJsonString().Contains("What did you just write?", StringComparison.Ordinal)),
                     "declined, so Claude got nothing");

@@ -134,7 +134,7 @@ B2 configures one `reports` directory under the service data directory in the co
 new adapter-host processes. The conductor checks the actual routed host link's initialized
 capture capability before reserving. Eligible user, spawn and mailbox turns get a reservation
 with service-derived cause and correlation before native prompt handoff; client report and
-assignment provenance metadata are stripped. Report-only and opinion turns do not reserve.
+assignment provenance metadata are stripped. Report-only turns do not reserve.
 An old host without the capability continues on the legacy reporting path. Its observed results
 are stored with explicit capture incompleteness; restart reconciliation preserves uncertainty where
 the old host cannot supply durable evidence.

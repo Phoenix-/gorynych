@@ -56,10 +56,24 @@ internal static class RememberedServiceOptions
                 if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } text) throw new FormatException("expected string arguments");
                 list.Add(text);
             }
-            var parsed = CommandLine.Parse(["serve", .. list]);
+            // Earlier services persisted options that are no longer public. Filter only
+            // those exact tokens, keeping unrelated options subject to normal validation.
+            var retained = new List<string>(list.Count);
+            for (var i = 0; i < list.Count; i++)
+            {
+                var argument = list[i];
+                if (!ServiceSettings.RetiredServiceOptions.TryGetValue(argument, out var takesValue))
+                {
+                    retained.Add(argument);
+                    continue;
+                }
+                if (takesValue && (++i >= list.Count || string.IsNullOrEmpty(list[i]) || list[i].StartsWith("--", StringComparison.Ordinal)))
+                    throw new FormatException($"{argument} requires a value");
+            }
+            var parsed = CommandLine.Parse(["serve", .. retained]);
             if (parsed.Command is not null || parsed.Flag("--pipe") || parsed.Flag("--data") || parsed.Flag("--console"))
                 throw new FormatException("expected only service options");
-            return list;
+            return retained;
         }
         catch (Exception e)
         {

@@ -18,8 +18,7 @@ assignment is reopened with a new generation for the next parent message.
 
 The coordinator inbox and blocked notifications remain for existing delegation records.
 Session activity remains separate from assignment status. Background work observation does
-not itself prove completion. The historical `_gorynych/delegate_task` method still accepts
-calls from older clients, but the managed tool is no longer advertised.
+not itself prove completion. The legacy `_gorynych/delegate_task` method has been removed.
 
 A child's terminal assignment update outside a service-started turn records a pending
 parent notice with the assignment transition. The service reconciles it at startup and
@@ -69,18 +68,24 @@ their complexity:
 - Explicit `delegate_task`: 31 calls against 2,257 `send_message` calls. A message to an
   immediate child now continues its assignment.
 
-This is an interface reduction, not yet full removal of the old implementations. Completion,
-continuation, reply-wait and guarded-handoff internals and legacy ACP methods remain. Guarded
-handoff is shared with report delivery; its removal is pending a separate decision after the
-parallel report-delivery change and review. Existing data is still loaded. The background-task
-registration method and listing have been removed, while session activity remains available.
-See [messaging](messaging.md) and [report storage](report-storage.md) for delivery details.
+On 13 December 2026 the completion owner, group observation, automatic pilot, completion
+claims and their private host bridge were removed. Report-note and peer-turn delivery retain their independent
+handoff protections. Old `completion-host-ledger.json` and `completion-auto-pilot-*` files are
+left on disk unused, as is `reply-reminders.json`. Old mailbox completion claims, receipts,
+streams and reply waits are ignored; messages and assignments remain available. Continuation
+and reply-wait APIs and internals were removed; older report identities remain readable. Legacy
+synchronous messaging and its internal recovery, and background-task registration and listing,
+were removed. Session activity remains available.
+The retired settings keys ignored on load are `peerTurnReplies`, `completionAuto`,
+`completionProject`, `completionGroup`, `completionInstance`, `completionObserveProject`,
+`completionObserveGroup` and `completionObserveInstance`. See [messaging](messaging.md)
+and [report storage](report-storage.md) for delivery details.
 
 ## Peer-turn results
 
 Parent-to-child managed messages are classified as spawn delegations and currently do not enter peer-turn settlement. An explicit reply is delivered, but peer-turn suppression is not evaluated for that delegation; child-report delivery remains separate.
 
-Peer-turn replies are on by default; `--no-peer-turn-replies` disables them and the legacy `--peer-turn-replies` remains accepted. This enables new sender-addressed captures for ordinary direct `send_message` turns on negotiated hosted headless Claude and Codex routes, including outside senders. The service must have supplied the managed `gorynych` MCP server for the exact live session and connection. A client-supplied `gorynych`, `--no-peers`, an unknown server form, an unsupported adapter or host, and a session without a proven live binding use the existing delivery path. The binding is not reconstructed from a surviving host and is cleared on load or resume; those sessions remain on the existing path until a fresh proven binding is available. A client-supplied stdio `gorynych` is not replaced to establish this feature.
+Peer-turn replies are on by default; `--no-peer-turn-replies` disables them. This enables new sender-addressed captures for ordinary direct `send_message` turns on negotiated hosted headless Claude and Codex routes, including outside senders. The service must have supplied the managed `gorynych` MCP server for the exact live session and connection. A client-supplied `gorynych`, `--no-peers`, an unknown server form, an unsupported adapter or host, and a session without a proven live binding use the existing delivery path. The binding is not reconstructed from a surviving host and is cleared on load or resume; those sessions remain on the existing path until a fresh proven binding is available. A client-supplied stdio `gorynych` is not replaced to establish this feature.
 
 The source message ID, mailbox admission sequence, sender, recipient and prompt ID bind a capture to its triggering turn. On a successful terminal, the final answer goes to that sender regardless of its relationship to the recipient. An automatic answer does not itself start another automatic-answer chain. An empty successful turn creates no empty message. Long results use the bounded report preview, indicate truncation and give a `read_report` reference.
 

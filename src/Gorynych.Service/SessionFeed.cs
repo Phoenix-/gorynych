@@ -179,14 +179,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     string? completeBackgroundStream;
     // A full change stream remains authoritative across ordinary turns on the same
     // live host; null/invalid/exit or a different route revokes that evidence.
-    public void BeginReminderActivityEpoch() => Volatile.Write(ref confirmedIdleRoute, null);
-    public bool HasFreshReminderBackground(JsonRpcConnection rpc)
+    public void InvalidateConfirmedIdle() => Volatile.Write(ref confirmedIdleRoute, null);
+    public bool HasFreshCompleteBackground(JsonRpcConnection rpc)
     {
         lock (nativeActivityGate) return ReferenceEquals(completeBackgroundRoute, rpc) && completeBackgroundStream is not null;
-    }
-    public string? ReminderBackgroundStream(JsonRpcConnection rpc)
-    {
-        lock (nativeActivityGate) return ReferenceEquals(completeBackgroundRoute, rpc) ? completeBackgroundStream : null;
     }
     internal int UsersOutsideBackground
     {
@@ -521,7 +517,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <summary>One resume or load of the session in its agent at a time.</summary>
     public SemaphoreSlim OpenGate { get; } = new(1, 1);
 
-    /// <summary>One prompt turn at a time: the user's turns and opinion requests delivered as turns.</summary>
+    /// <summary>One prompt turn at a time: the user's turns and mailbox messages delivered as turns.</summary>
     public SemaphoreSlim TurnGate { get; } = new(1, 1);
 
     readonly Lock promptCancelGate = new();
@@ -562,7 +558,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>
     /// True while the turn that holds <see cref="TurnGate"/> is a client's prompt; false for a
-    /// service turn (an opinion request, a report) and a spawned session's first turn. A client's
+    /// service turn (a message or report) and a spawned session's first turn. A client's
     /// <c>session/close</c> cancels only a client's turn.
     /// </summary>
     public bool ClientTurn
@@ -679,7 +675,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 strictLoadedIdleRoute = null; strictIdleEligible = false; assignmentActivityFence++;
                 if (Interlocked.Exchange(ref agentTurn, 1) != 0) return false;
             }
-            BeginReminderActivityEpoch();
+            InvalidateConfirmedIdle();
             Activity.Begin();
             return true;
         }
@@ -1029,30 +1025,6 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         return configuration.Snapshot();
     }
 
-    string? opinionTurn;
-    System.Text.StringBuilder opinionText = new();
-
-    /// <summary>The <c>message_id</c> of the opinion request whose turn is running, if any.</summary>
-    public string? CurrentOpinion
-    {
-        get { lock (clientsGate) return opinionTurn; }
-    }
-
-    public void BeginOpinionTurn(string messageId)
-    {
-        lock (clientsGate) { opinionTurn = messageId; opinionText = new(); }
-    }
-
-    /// <summary>Ends the opinion turn and returns the agent's text from it.</summary>
-    public string EndOpinionTurn()
-    {
-        lock (clientsGate)
-        {
-            opinionTurn = null;
-            return opinionText.ToString();
-        }
-    }
-
     System.Text.StringBuilder? turnText;
     int turnTextLimit;
     bool turnTextStale; // a tool call came after the text kept so far
@@ -1087,32 +1059,20 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate) return turnText is null || turnTextStale || !turnTextHasText ? null : turnText.ToString();
     }
 
-    /// <summary>
-    /// Marks an update that belongs to a running opinion turn with <c>_meta["gorynych/opinion"]</c>,
-    /// so a GUI can keep that exchange apart from the user's own turns, and keeps its text. In a
-    /// turn begun with <see cref="BeginTurnText"/> it keeps the agent's latest message instead.
-    /// </summary>
-    public void TagOpinionTurn(JsonObject update)
+    /// <summary>Captures the final text of a reportable turn.</summary>
+    public void CaptureTurnText(JsonObject update)
     {
         var kind = (string?)update["sessionUpdate"];
         var text = kind == "agent_message_chunk" ? (string?)update["content"]?["text"] : null;
         lock (clientsGate)
         {
-            if (opinionTurn is null)
-            {
-                if (turnText is null) return;
-                if (kind == "tool_call") turnTextStale = true; // what the agent says next is a new message
-                if (text is null) return;
-                if (turnTextStale) { turnText.Clear(); turnTextStale = false; turnTextHasText = false; }
-                turnTextHasText = true;
-                var room = turnTextLimit - turnText.Length;
-                if (room > 0) turnText.Append(text, 0, Math.Min(room, text.Length));
-                return;
-            }
-            var meta = update["_meta"] as JsonObject ?? [];
-            meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaOpinion] = opinionTurn;
-            update["_meta"] = meta;
-            if (text is not null) opinionText.Append(text);
+            if (turnText is null) return;
+            if (kind == "tool_call") turnTextStale = true;
+            if (text is null) return;
+            if (turnTextStale) { turnText.Clear(); turnTextStale = false; turnTextHasText = false; }
+            turnTextHasText = true;
+            var room = turnTextLimit - turnText.Length;
+            if (room > 0) turnText.Append(text, 0, Math.Min(room, text.Length));
         }
     }
 

@@ -58,12 +58,15 @@ that the build adds no trim or AOT warnings.
   - `IReadOnlySet<string> UpstreamAcpV2`;
   - and the rest.
 
-  The record also owns the derived values: the completion scopes as tuples, the offered and
+  The record also owns the derived values: the offered and
   default agent check, the arguments for each adapter host (today's `AdapterArguments`), and the
   arguments to remember. The record is everything the service reads. `Program.cs` builds
   `ConductorOptions` and the adapters from it alone.
-- **Keys stay as they are.** `settings.json` keeps its flat camelCase keys, its schema and its
-  values. An existing file and the arguments of an existing logon task go on working unchanged.
+- **File keys.** `settings.json` uses flat camelCase keys with values described by its schema.
+  Removed legacy file keys are ignored on load; removed command-line options are no longer accepted.
+  The ignored keys are `peerTurnReplies`, `completionAuto`, `completionProject`, `completionGroup`,
+  `completionInstance`, `completionObserveProject`, `completionObserveGroup` and
+  `completionObserveInstance`.
 - **The layers, lowest first:**
   1. built-in defaults;
   2. `settings.json`;

@@ -126,7 +126,6 @@ gorynych-test new --agent claude --cwd <folder> --wait-title 20 "first prompt"
 gorynych-test list
 gorynych-test prompt <session> "next prompt"
 gorynych-test load <session> [--follow]
-gorynych-test opinion --to <session> "a question from another agent"
 gorynych-test status | shutdown
 ```
 

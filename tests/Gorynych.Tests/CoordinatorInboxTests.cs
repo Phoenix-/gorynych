@@ -44,41 +44,6 @@ public sealed class CoordinatorInboxTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public void BlockedResumeReportRequiresNoticeAfterExactDurableClaim(bool blockedBeforeClaim)
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var box = new MailboxStore(path);
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        box.Accept("wait", "child", "peer", "question", expectReply: true);
-        var target = box.ContinuationWait("wait", "child")!; target["kind"] = "reply_wait";
-        target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-        box.UpdateContinuation("task", "child", generation, 1, "register", "register", target);
-        box.Accept("reply", "peer", "child", "answer", replyTo: "wait");
-        var reply = box.ReadManagedQueue("child", 8).Single(x => (string?)x["id"] == "reply");
-        var exact = box.ResolveCoordinatorReply([reply], "owner"); Assert.IsNotNull(exact);
-        if (blockedBeforeClaim)
-        {
-            box.TransitionAssignment("task", "child", 2, "block", "blocked", "obstacle", generation: generation);
-            Assert.IsFalse(box.RecordCoordinatorReport("task", generation, "child", "owner", "unclaimed", resume: true,
-                replySequence: exact.ReplySequence, waitId: exact.WaitId, waitSequence: exact.WaitSequence));
-        }
-        Assert.IsTrue(box.TryStartCoordinatorBatch([reply], exact, "owner"));
-        box = new MailboxStore(path);
-        if (!blockedBeforeClaim) box.TransitionAssignment("task", "child", 2, "block", "blocked", "obstacle", generation: generation);
-        box = new MailboxStore(path);
-        Assert.IsFalse(box.RecordCoordinatorReport("task", generation, "child", "owner", "foreign", resume: true,
-            replySequence: exact.ReplySequence, waitId: "wrong", waitSequence: exact.WaitSequence));
-        var retained = box.RecordCoordinatorReport("task", generation, "child", "owner", "report", resume: true,
-            replySequence: exact.ReplySequence, waitId: exact.WaitId, waitSequence: exact.WaitSequence);
-        Assert.AreEqual(!blockedBeforeClaim, retained, "only a post-claim notice replaces legacy report delivery");
-        if (retained) Assert.AreEqual("report", (string?)box.ReadManagedQueue("owner", 8).Single()["reportId"]);
-    }
-
-    [TestMethod]
     [DataRow("cancelled")]
     [DataRow("completed")]
     public void TerminalTransitionSupersedesUnstartedBlockedNotice(string outcome)
@@ -103,7 +68,7 @@ public sealed class CoordinatorInboxTests
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
         box.TransitionAssignment("task", "child", 1, "done", "completed", "finished", generation: generation);
-        box.Accept("question", "owner", "peer", "question", expectReply: true);
+        box.Accept("question", "owner", "peer", "question");
         box.MarkStarted("question", "peer"); box.MarkDelivered("question", "peer");
         box.Accept("answer", "peer", "owner", "reply text", replyTo: "question");
         var batch = box.ReadManagedQueue("owner", 8);
@@ -147,7 +112,7 @@ public sealed class CoordinatorInboxTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task BusyOwnerReceivesOutcomeAndReplyInOnePrompt()
+    public async Task BusyOwnerReceivesOutcomeAndOrdinaryReplyInOrder()
     {
         var prompts = new ConcurrentQueue<string>();
         var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -194,10 +159,10 @@ public sealed class CoordinatorInboxTests
         try
         {
             await busy.Task.WaitAsync(Wait);
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = "child", ["text"] = "work",
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = "child", ["text"] = "work",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parentToken, [GorynychProtocol.MetaMessageRequestId] = "task" } });
             await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("task", "owner")?["delivery"] == "started", "delegation started").WaitAsync(Wait);
-            service.ReplyMailbox.Accept("question", "owner", "child", "question", expectReply: true);
+            service.ReplyMailbox.Accept("question", "owner", "child", "question");
             service.ReplyMailbox.MarkStarted("question", "child"); service.ReplyMailbox.MarkDelivered("question", "child");
             var generation = (string)service.ReplyMailbox.FindAssignment("task", "owner")!["generation"]!;
             await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "delegation",
@@ -215,13 +180,13 @@ public sealed class CoordinatorInboxTests
             service.ReplyMailbox.TransitionAssignment("later-task", "child", 1, "later-done", "completed", "later summary", generation: laterGeneration);
             service.QueueMailbox("owner"); finishFirstBatch.TrySetResult();
             await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue("owner", 8).Count == 0, "batch delivered").WaitAsync(Wait);
-            var texts = prompts.ToArray(); Assert.AreEqual(3, texts.Length);
+            var texts = prompts.ToArray(); Assert.AreEqual(4, texts.Length);
             StringAssert.Contains(texts[1], "assignment_id task");
             StringAssert.Contains(texts[1], "exact outcome summary");
-            StringAssert.Contains(texts[1], "message_id answer");
-            StringAssert.Contains(texts[1], "exact reply");
-            StringAssert.Contains(texts[2], "assignment_id later-task");
-            StringAssert.Contains(texts[2], "later summary");
+            StringAssert.Contains(texts[2], "message_id answer");
+            StringAssert.Contains(texts[2], "exact reply");
+            StringAssert.Contains(texts[3], "assignment_id later-task");
+            StringAssert.Contains(texts[3], "later summary");
             Assert.AreEqual("completed", (string?)service.ReplyMailbox.FindAssignment("task", "owner")!["status"]);
         }
         finally { finishFirstBatch.TrySetResult(); releaseChild.TrySetResult(); release.TrySetResult(); }
@@ -229,7 +194,6 @@ public sealed class CoordinatorInboxTests
 
     [TestMethod]
     [DataRow(false)]
-    [DataRow(true)]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task ModeChangeBeforeBatchAdmissionExcludesUnapprovedReply(bool replyOnly)
     {
@@ -246,7 +210,7 @@ public sealed class CoordinatorInboxTests
         var box = service.ReplyMailbox;
         if (replyOnly)
         {
-            box.Accept("question-head", parent, worker, "question", expectReply: true);
+            box.Accept("question-head", parent, worker, "question");
             box.MarkStarted("question-head", worker); box.MarkDelivered("question-head", worker);
             box.Accept("reply-head", worker, parent, "first secret", replyTo: "question-head");
         }
@@ -257,7 +221,7 @@ public sealed class CoordinatorInboxTests
             var generation = (string)box.FindAssignment("task-mode", parent)!["generation"]!;
             box.TransitionAssignment("task-mode", worker, 1, "done", "completed", "summary", generation: generation);
         }
-        box.Accept("question-mode", parent, worker, "question", expectReply: true);
+        box.Accept("question-mode", parent, worker, "question");
         box.MarkStarted("question-mode", worker); box.MarkDelivered("question-mode", worker);
         box.Accept("reply-mode", worker, parent, "secret reply", replyTo: "question-mode");
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -283,32 +247,6 @@ public sealed class CoordinatorInboxTests
     }
 
     [TestMethod]
-    public void ReminderSettlementAndNoticeAreAtomicAndIdempotent()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64),
-            "host", "generation", null, null);
-        var attempt = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, binding).Acquired);
-        Assert.IsTrue(box.RecordCoordinatorReport("task", generation, "child", "owner", "report-id"));
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        var first = box.ReadManagedQueue("owner", 8).Single();
-        Assert.AreEqual("reminder_ended", (string?)first["kind"]);
-        Assert.AreEqual("report-id", (string?)first["reportId"]);
-        box = new MailboxStore(path);
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        Assert.AreEqual((long)first["sequence"]!, (long)box.ReadManagedQueue("owner", 8).Single()["sequence"]!);
-        Assert.AreEqual("open", (string?)box.FindAssignment("task", "owner")!["status"]);
-        Assert.AreEqual(1L, (long)box.FindAssignment("task", "owner")!["revision"]!);
-        box.TransitionAssignment("task", "owner", 1, "cancel", "cancelled", "cancel", generation: generation);
-        Assert.AreEqual(0, box.ReadManagedQueue("owner", 8).Count, "an unstarted escalation is superseded");
-    }
-
-    [TestMethod]
     public void ReverseReportAcknowledgementsKeepLatestAllocatedReportAndNotice()
     {
         var directory = TestDirs.New(); var path = Path.Combine(directory, "mailbox.json");
@@ -318,9 +256,8 @@ public sealed class CoordinatorInboxTests
         var gen = (string)box.FindAssignment("task", "child")!["generation"]!;
         var initial = reports.Reserve(new ReportIdentity("initial", "child", "owner", ReportCause.Delegation,
             "initial-prompt", "task", "initial-message", AssignmentGeneration: gen)).ReportId;
-        var resumed = reports.Reserve(new ReportIdentity("reply", "child", "owner", ReportCause.Reply,
-            "reply-prompt", "task", "reply-message", AssignmentGeneration: gen,
-            ReplyWaitId: "wait", ReplyWaitSequence: 3, ReplyMessageSequence: 4)).ReportId;
+        var resumed = reports.Reserve(new ReportIdentity("later", "child", "owner", ReportCause.Delegation,
+            "later-prompt", "task", "later-message", AssignmentGeneration: gen)).ReportId;
         Assert.IsTrue(ReportStore.TryCompareReportOrder(resumed, initial, out var order)); Assert.IsTrue(order > 0);
         var foreign = (initial[0] == '0' ? "1" : "0") + initial[1..];
         Assert.IsFalse(ReportStore.TryCompareReportOrder(foreign, initial, out _), "different store incarnations cannot be ordered");
@@ -330,7 +267,7 @@ public sealed class CoordinatorInboxTests
             reports.AcknowledgeProducer(id);
         }
         box.TransitionAssignment("task", "child", 1, "done", "completed", "finished", generation: gen);
-        Assert.IsTrue(box.RecordCoordinatorReport("task", gen, "child", "owner", resumed, resume: true));
+        Assert.IsTrue(box.RecordCoordinatorReport("task", gen, "child", "owner", resumed));
         Assert.IsTrue(box.RecordCoordinatorReport("task", gen, "child", "owner", initial));
         box = new MailboxStore(path); var row = box.FindAssignment("task", "owner")!;
         Assert.AreEqual(resumed, (string?)row["latestReportId"]);
@@ -395,35 +332,7 @@ public sealed class CoordinatorInboxTests
         box = new MailboxStore(path);
         if (!terminalNotEnded) Assert.IsTrue(box.RecoverCoordinatorReportWithoutBoundary("task", gen, "child", "owner"));
         Assert.AreEqual("report_only", (string?)box.ReadManagedQueue("owner", 8).Single()["kind"]);
-        Assert.AreEqual(0, box.CompletionAutoCandidates(null, 16).Length);
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        Assert.IsFalse(box.ClaimCompletionReminder("delegation", "task", "owner", "child", gen, 1,
-            Guid.NewGuid().ToString("N"), binding, automatic: true).Acquired);
-        var manual = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", gen, 1,
-            manual, binding).Acquired, "explicit manual path remains available");
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", gen, 1, manual, CompletionReminderSettlement.NativeEnded));
-        Assert.AreEqual(1, box.ReadManagedQueue("owner", 8).Count, "manual settlement must not duplicate the earlier factual fallback");
-    }
 
-    [TestMethod]
-    public async Task FallbackAndAutomaticClaimAreMutuallyExclusiveAtMailboxCommit()
-    {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var gen = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        box.RecordCoordinatorInitialTurn("task", gen, "child", "owner", true, "host", "build", 4);
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var fallback = Task.Run(async () => { await start.Task; return box.RecordCoordinatorInitialTurn("task", gen, "child", "owner", false); });
-        var claim = Task.Run(async () => { await start.Task; return box.ClaimCompletionReminder("delegation", "task", "owner", "child", gen, 1,
-            Guid.NewGuid().ToString("N"), binding, automatic: true).Acquired; });
-        start.TrySetResult(); await Task.WhenAll(fallback, claim);
-        Assert.AreNotEqual(fallback.Result, claim.Result, "exactly one mailbox publication wins");
-        Assert.AreEqual(fallback.Result ? 1 : 0, box.ReadManagedQueue("owner", 8).Count);
     }
 
     [TestMethod]
@@ -479,55 +388,6 @@ public sealed class CoordinatorInboxTests
     }
 
     [TestMethod]
-    public void UnknownClosureAndLateTerminalProduceOnlyOneNotice()
-    {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        var attempt = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, binding).Acquired);
-        Assert.IsTrue(box.CloseCompletionReminderUnknown("delegation", "task", "owner", "child", generation, 1, attempt));
-        var notice = box.ReadManagedQueue("owner", 8).Single();
-        Assert.AreEqual("reminder_unavailable", (string?)notice["kind"]);
-        Assert.IsTrue(box.TryStartCoordinatorBatch([notice])); box.CompleteCoordinatorBatch([notice]);
-        box = new MailboxStore(path);
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        Assert.AreEqual(0, box.ReadManagedQueue("owner", 8).Count);
-        Assert.AreEqual("open", (string?)box.FindAssignment("task", "owner")!["status"]);
-    }
-
-    [TestMethod]
-    [DataRow("continuation")]
-    [DataRow("completed")]
-    [DataRow("cancelled")]
-    public void ChangedAssignmentSuppressesLateReminderEscalation(string change)
-    {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
-        box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
-        var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
-        var binding = new CompletionReminderBinding("project", "group", Guid.NewGuid().ToString("N"), "prompt",
-            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("N"), 1, new string('A', 64), "host", "generation", null, null);
-        var attempt = Guid.NewGuid().ToString("N");
-        Assert.IsTrue(box.ClaimCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, binding).Acquired);
-        if (change == "continuation")
-        {
-            box.Accept("wait", "child", "peer", "question", expectReply: true);
-            var target = box.ContinuationWait("wait", "child")!; target["kind"] = "reply_wait";
-            target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-            box.UpdateContinuation("task", "child", generation, 1, "register", "register", target);
-        }
-        else box.TransitionAssignment("task", change == "cancelled" ? "owner" : "child", 1, "end", change, "result", generation: generation);
-        Assert.IsTrue(box.SettleCompletionReminder("delegation", "task", "owner", "child", generation, 1, attempt, CompletionReminderSettlement.NativeEnded));
-        var notices = box.ReadManagedQueue("owner", 8);
-        Assert.IsFalse(notices.Any(n => (string?)n["kind"] == "reminder_ended"));
-        Assert.AreEqual(change == "completed" ? 1 : 0, notices.Count);
-    }
-
-    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task ExactDelegationReportRemainsReadableWithoutASecondWake()
     {
@@ -539,7 +399,7 @@ public sealed class CoordinatorInboxTests
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         service.Store.Update(parent, "kimi", r => r.Archived = true);
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "work",
+        await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "work",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent],
                 [GorynychProtocol.MetaMessageRequestId] = "retained-task" } });
         await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(r => r.Identity.AssignmentId == "retained-task" &&
@@ -558,129 +418,6 @@ public sealed class CoordinatorInboxTests
         await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "restored notice delivered").WaitAsync(Wait);
         Assert.AreEqual(1, agent.Prompts.Count(p => p.Item1 == parent), "restore emits one notice, not a second report wake");
         StringAssert.Contains(agent.Prompts.Single(p => p.Item1 == parent).Item2, report.ReportId);
-    }
-
-    [TestMethod]
-    [DataRow(false, false, false)]
-    [DataRow(true, false, false)]
-    [DataRow(false, true, false)]
-    [DataRow(false, true, true)]
-    [Timeout(60000, CooperativeCancellation = true)]
-    public async Task ExactReplyResumesAssignmentAndRetainsReportWithoutSecondWake(bool ambiguous, bool blocked, bool blockedBeforeClaim)
-    {
-        var agent = new LifecycleAgent("kimi", canDelete: true) { Answer = "full resumed report" };
-        var hosts = new InProcessHosts(_ => agent.Adapter);
-        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "resume-report",
-            Hosts = hosts, HostToken = InProcessHosts.Token, PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [agent.Adapter]);
-        hosts.Service = service; await using var client = await TestClient.ConnectAsync(service);
-        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client); var peer = await HostTests.NewSession(client);
-        service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        service.Store.Update(parent, "kimi", r => r.Archived = true);
-        string? generation = null; var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        agent.DuringPrompt = async (_, sid) =>
-        {
-            if (sid != child) return;
-            string text; lock (agent.Prompts) text = agent.Prompts.Last(p => p.SessionId == child).Text;
-            if (text.Contains("initial-delegation", StringComparison.Ordinal))
-            {
-                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRequestReply, new JsonObject { ["sessionId"] = peer, ["text"] = "question",
-                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child], [GorynychProtocol.MetaMessageRequestId] = "wait-exact" } });
-                generation = (string)service.ReplyMailbox.FindAssignment("task-resume", child)!["generation"]!;
-                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateContinuation, new JsonObject { ["source"] = "delegation", ["assignmentId"] = "task-resume",
-                    ["generation"] = generation, ["expectedRevision"] = 1, ["operationId"] = "register", ["action"] = "register", ["messageId"] = "wait-exact",
-                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
-                registered.TrySetResult();
-            }
-            else if (text.Contains("reply-exact", StringComparison.Ordinal) && !blockedBeforeClaim)
-                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "delegation", ["assignmentId"] = "task-resume",
-                    ["generation"] = generation, ["expectedRevision"] = 2, ["operationId"] = "complete", ["outcome"] = blocked ? "blocked" : "completed", ["summary"] = "finished after reply",
-                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
-        };
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject { ["sessionId"] = child, ["text"] = "initial-delegation",
-            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "task-resume" } });
-        await registered.Task.WaitAsync(Wait);
-        await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("task-resume", parent)?["delivery"] == "delivered" &&
-            service.ReportStorage.List(child).Items.Any(r => r.Identity.Cause == ReportCause.Delegation && r.Status == "retained"), "initial turn retained").WaitAsync(Wait);
-        if (ambiguous)
-        {
-            var box = service.ReplyMailbox;
-            box.Accept("second-task", parent, child, "other work", delegation: true, coordinatorLifecycle: true);
-            box.MarkStarted("second-task", child); box.MarkDelivered("second-task", child);
-            var second = (string)box.FindAssignment("second-task", child)!["generation"]!;
-            var target = box.ContinuationWait("wait-exact", child)!; target["kind"] = "reply_wait";
-            target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-            box.UpdateContinuation("second-task", child, second, 1, "second-register", "register", target);
-        }
-        var beforeClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (blockedBeforeClaim) service.BeforeCoordinatorModeWaitForTests = async () => { beforeClaim.TrySetResult(); await releaseClaim.Task; };
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReplyMessage, new JsonObject { ["messageId"] = "wait-exact", ["text"] = "answer",
-            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[peer], [GorynychProtocol.MetaMessageRequestId] = "reply-exact" } });
-        if (blockedBeforeClaim)
-        {
-            try
-            {
-                await beforeClaim.Task.WaitAsync(Wait);
-                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "delegation", ["assignmentId"] = "task-resume",
-                    ["generation"] = generation, ["expectedRevision"] = 2, ["operationId"] = "block-before-claim", ["outcome"] = "blocked", ["summary"] = "finished after reply",
-                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
-            }
-            finally { service.BeforeCoordinatorModeWaitForTests = null; releaseClaim.TrySetResult(); }
-        }
-        await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(r => r.Identity.Cause == ReportCause.Reply &&
-            (ambiguous || blockedBeforeClaim ? r.Status == "pending" : r.Status == "retained")), "reply report recorded").WaitAsync(Wait);
-        var report = service.ReportStorage.List(child).Items.Single(r => r.Identity.Cause == ReportCause.Reply);
-        if (ambiguous)
-        {
-            Assert.IsNull(report.Identity.AssignmentId); Assert.IsNull(report.Identity.ReplyWaitId);
-        }
-        else
-        {
-            Assert.AreEqual("task-resume", report.Identity.AssignmentId); Assert.AreEqual(generation, report.Identity.AssignmentGeneration);
-            Assert.AreEqual("wait-exact", report.Identity.ReplyWaitId); Assert.IsTrue(report.Identity.ReplyWaitSequence > 0);
-            Assert.IsTrue(report.Identity.ReplyMessageSequence > 0);
-        }
-        StringAssert.Contains(service.ReportStorage.Read(report.ReportId, parent).Text, "full resumed report");
-        var view = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment, new JsonObject { ["source"] = "delegation", ["assignmentId"] = "task-resume",
-            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent] } });
-        Assert.AreEqual(blocked ? "blocked" : "completed", (string?)view!["status"]);
-        if (!ambiguous && !blockedBeforeClaim) Assert.AreEqual(report.ReportId, (string?)view["latestReportId"]);
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
-        await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "one owner outcome").WaitAsync(Wait);
-        if (ambiguous || blockedBeforeClaim) await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "legacy report delivered").WaitAsync(Wait);
-        string[] prompts; lock (agent.Prompts) prompts = agent.Prompts.Where(p => p.SessionId == parent).Select(p => p.Text).ToArray();
-        Assert.AreEqual(ambiguous || blockedBeforeClaim ? 2 : 1, prompts.Length);
-        Assert.AreEqual(1, prompts.Count(text => text.Contains("finished after reply", StringComparison.Ordinal)));
-        Assert.AreEqual(ambiguous || blockedBeforeClaim ? 1 : 0, prompts.Count(text => text.StartsWith("[Report", StringComparison.Ordinal)));
-    }
-
-    [TestMethod]
-    public void ReplyProvenanceRejectsAmbiguityAndStaleWaitSequence()
-    {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
-        box.Accept("a", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("a", "child"); box.MarkDelivered("a", "child");
-        box.Accept("wait", "child", "peer", "question", expectReply: true);
-        var gen = (string)box.FindAssignment("a", "child")!["generation"]!;
-        var target = box.ContinuationWait("wait", "child")!; target["kind"] = "reply_wait";
-        target.Remove("state"); target.Remove("requestDelivery"); target.Remove("replyDelivery");
-        box.UpdateContinuation("a", "child", gen, 1, "register", "register", target);
-        box.Accept("reply", "peer", "child", "answer", replyTo: "wait");
-        var reply = box.ReadManagedQueue("child", 8).Single(x => (string?)x["id"] == "reply");
-        var exact = box.ResolveCoordinatorReply([reply], "owner"); Assert.IsNotNull(exact);
-        Assert.IsNull(box.ResolveCoordinatorReply([reply], "foreign"));
-        var changed = reply.DeepClone().AsObject(); changed["sequence"] = exact.ReplySequence + 1;
-        Assert.IsFalse(box.TryStartCoordinatorBatch([changed], exact, "owner"));
-        box.UpdateContinuation("a", "child", gen, 2, "withdraw", "withdraw", null);
-        Assert.IsFalse(box.TryStartCoordinatorBatch([reply], exact, "owner"), "withdrawal before handoff invalidates the captured provenance");
-        Assert.IsFalse((bool?)box.ReadManagedQueue("child", 8).Single(x => (string?)x["id"] == "reply")["started"] == true);
-        box.UpdateContinuation("a", "child", gen, 3, "register-again", "register", target.DeepClone().AsObject());
-        box.Accept("b", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
-        box.MarkStarted("b", "child"); box.MarkDelivered("b", "child");
-        var gen2 = (string)box.FindAssignment("b", "child")!["generation"]!;
-        box.UpdateContinuation("b", "child", gen2, 1, "register-b", "register", target.DeepClone().AsObject());
-        Assert.IsNull(box.ResolveCoordinatorReply([reply], "owner"), "two assignments waiting on the same reply are ambiguous");
-        Assert.IsNull(box.ResolveCoordinatorReply([reply, reply.DeepClone().AsObject()], "owner"), "multi-item batch remains legacy");
     }
 
     [TestMethod]

@@ -27,8 +27,6 @@ internal sealed class ClaudeProcess : IAsyncDisposable
     readonly string? stderrLog;
     long counter;
     bool inputClosed;
-    bool inputTainted;
-    internal bool InputTainted => Volatile.Read(ref inputTainted);
 
     const int StderrTailChars = 2000;
     const long StderrLogLimit = 1024 * 1024;
@@ -181,47 +179,11 @@ internal sealed class ClaudeProcess : IAsyncDisposable
         await writeGate.WaitAsync(ct);
         try
         {
-            if (inputClosed || inputTainted) throw new IOException("Claude's input is closed or uncertain");
+            if (inputClosed) throw new IOException("Claude's input is closed or uncertain");
             await stdin.WriteAsync(bytes, ct);
             await stdin.FlushAsync(ct);
         }
         catch (ObjectDisposedException e) { throw new IOException("Claude's input is closed", e); }
-        finally { writeGate.Release(); }
-    }
-
-    internal enum GuardedWriteOutcome { NoInput, WriteCompleted, Uncertain }
-
-    // The caller's synchronous guard commits under its state lock after writeGate is held.
-    // Once committed, cancellation or write/flush failure cannot prove that no bytes were sent.
-    internal async Task<GuardedWriteOutcome> WriteGuardedAsync(JsonObject message, Func<bool> commit,
-        CancellationToken ct)
-    {
-        var bytes = Encoding.UTF8.GetBytes(message.ToJsonString() + "\n");
-        try
-        {
-            await writeGate.WaitAsync(ct);
-        }
-        catch (OperationCanceledException) { return GuardedWriteOutcome.NoInput; }
-        try
-        {
-            if (inputClosed || inputTainted || ct.IsCancellationRequested || !commit()) return GuardedWriteOutcome.NoInput;
-            try
-            {
-                await stdin.WriteAsync(bytes, ct);
-                await stdin.FlushAsync(ct);
-                return ct.IsCancellationRequested ? GuardedWriteOutcome.Uncertain : GuardedWriteOutcome.WriteCompleted;
-            }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
-            {
-                // A partial JSON line may be present. Never append another frame to it.
-                Volatile.Write(ref inputTainted, true);
-                // Close stdin gracefully: never append to a potentially partial JSON line.
-                // A replacement is only allowed after this process has actually exited.
-                try { stdin.Close(); inputClosed = true; }
-                catch (Exception closeError) when (closeError is IOException or ObjectDisposedException) { }
-                return GuardedWriteOutcome.Uncertain;
-            }
-        }
         finally { writeGate.Release(); }
     }
 
@@ -230,14 +192,9 @@ internal sealed class ClaudeProcess : IAsyncDisposable
     /// <c>response</c> of its success; an error response throws <see cref="ClaudeControlException"/>.
     /// </summary>
     public async Task<JsonObject> ControlAsync(JsonObject request, TimeSpan timeout, CancellationToken ct = default) =>
-        (await ControlCoreAsync(request, timeout, null, ct))!;
+        (await ControlCoreAsync(request, timeout, ct))!;
 
-    // A guarded-only interrupt must still address the exact cycle at the stdin writer.
-    // The synchronous predicate commits directly before the first write; no state lock crosses I/O.
-    internal Task<JsonObject?> ControlGuardedAsync(JsonObject request, TimeSpan timeout, Func<bool> guard,
-        CancellationToken ct = default) => ControlCoreAsync(request, timeout, guard, ct);
-
-    async Task<JsonObject?> ControlCoreAsync(JsonObject request, TimeSpan timeout, Func<bool>? guard, CancellationToken ct)
+    async Task<JsonObject?> ControlCoreAsync(JsonObject request, TimeSpan timeout, CancellationToken ct)
     {
         var id = "g" + Interlocked.Increment(ref counter);
         var waiting = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -245,21 +202,7 @@ internal sealed class ClaudeProcess : IAsyncDisposable
         try
         {
             var frame = new JsonObject { ["type"] = "control_request", ["request_id"] = id, ["request"] = request };
-            if (guard is null) await WriteAsync(frame, ct);
-            else
-            {
-                var bytes = Encoding.UTF8.GetBytes(frame.ToJsonString() + "\n");
-                await writeGate.WaitAsync(ct);
-                try
-                {
-                    if (inputClosed || inputTainted) throw new IOException("Claude's input is closed or uncertain");
-                    if (!guard()) return null;
-                    await stdin.WriteAsync(bytes, ct);
-                    await stdin.FlushAsync(ct);
-                }
-                catch (ObjectDisposedException e) { throw new IOException("Claude's input is closed", e); }
-                finally { writeGate.Release(); }
-            }
+            await WriteAsync(frame, ct);
             // An exit after the sweep of pending requests would otherwise leave this to its timeout.
             if (await Task.WhenAny(waiting.Task, exited.Task).WaitAsync(timeout, ct) != waiting.Task && !waiting.Task.IsCompleted)
                 throw new IOException($"Claude exited with code {exited.Task.Result}");

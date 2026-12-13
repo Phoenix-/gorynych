@@ -36,7 +36,7 @@ public sealed partial class ClientV2FaceTests
         service.Store.WriteFile = (_, _, _) => { writeEntered.TrySetResult(); releaseWrite.Wait(TimeSpan.FromSeconds(15)); throw new IOException("injected hold write fault"); };
         try
         {
-            var stop = Task.Run(() => service.CompletionUserCancelAsync(Session, new JsonObject { ["sessionId"] = Session }));
+            var stop = Task.Run(() => service.CancelSessionAsync(Session, new JsonObject { ["sessionId"] = Session }));
             await writeEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.AreEqual("user", service.Store.Get(Session)?.Hold?.Owner);

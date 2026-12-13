@@ -158,7 +158,7 @@ public sealed partial class Conductor
 
     ReportAdmission? AdmitReport(SessionRecord record, JsonRpcConnection rpc, string promptId, string turnKey,
         ReportCause cause, string? assignment, string? message, string? assignmentGeneration = null,
-        MailboxStore.CoordinatorReplyResume? resume = null, PeerTurnIdentity? peerRoute = null)
+        PeerTurnIdentity? peerRoute = null)
     {
         var parent = record.ReportToParent ? record.ParentSessionId : null;
         if (peerRoute is null && parent is null) return null;
@@ -171,7 +171,7 @@ public sealed partial class Conductor
             var identity = new ReportIdentity(turnKey, record.SessionId, parent, cause, promptId, assignment, message,
                 link.HostId, link.Generation?.Key, link.HostId is null ? Environment.ProcessId : link.ProcessId > 0 ? link.ProcessId : null,
                 link.HostId is null ? AgentHost.ProcessStartedAt(Environment.ProcessId) : peerRoute is not null ? link.CompletionProcessStart : link.ProcessStart, legacy, assignmentGeneration,
-                resume?.WaitId, resume?.WaitSequence, resume?.ReplySequence, peerRoute);
+                PeerRoute: peerRoute);
             var receipt = reports.Reserve(identity);
             var id = receipt.ReportId;
             var admission = new ReportAdmission(id, identity, receipt.Created);
@@ -444,7 +444,7 @@ public sealed partial class Conductor
                             {
                                 var exactPeerExit = identity.PeerRoute is not null && identity.HostId is { Length: > 0 } &&
                                     identity.HostGeneration is { Length: > 0 } && identity.HostProcessId is > 0 &&
-                                    identity.HostProcessStart is { } start && CompletionReminderBinding.CanonicalProducerStart(start) &&
+                                    identity.HostProcessStart is { } start && ProcessIncarnation.CanonicalStart(start) &&
                                     (!OperatingSystem.IsLinux() || ProcessIncarnation.ValidLinux(start)) &&
                                     ProcessIncarnation.DefinitelyExited(identity.HostProcessId.Value, start);
                                 if (identity.PeerRoute is not null ? !exactPeerExit : !ProducerDefinitelyExited(identity)) continue;

@@ -268,7 +268,7 @@ it is; after an adapter restart, or a `session/close`, it is not.
   end the turn with an ACP `stopReason`.
 - A prompt for a session that is loaded but whose agent is not running MUST start the agent
   and run the turn (Claude after a resume).
-- The service sends one turn at a time per session: a prompt, an opinion turn or a report turn
+- The service sends one turn at a time per session: a prompt, a mailbox message or a report turn
   waits for the running one. The adapter need not queue.
 - `session/cancel` MUST stop the running turn, which then ends with `cancelled`.
 - The adapter MUST NOT echo the client's own prompt as `user_message_chunk` (ACP does not);
@@ -297,7 +297,7 @@ field names the message that each `agent_message_chunk`, `agent_thought_chunk` a
   the service as it publishes it. Consecutive chunks of one kind are one message, as a client
   would infer without IDs, and any other part of the turn (a chunk of another kind or with its
   own ID, a tool call, a plan) ends it; a title or usage update does not.
-- Messages the service writes itself (the client's prompt, an opinion request or a report
+- Messages the service writes itself (the client's prompt, a message or a report
   asked as a turn, a spawned session's first prompt) get the service's IDs, one per message.
   Every `session/prompt` the service sends carries that ID in `_meta["gorynych/messageId"]`. An
   adapter whose harness can keep a client's ID with the message SHOULD store it there, so
@@ -368,137 +368,22 @@ The conductor always sends `idleBehavior: "promptRequired"` and a fresh
 `clientUserMessageId`) MUST use it. An adapter that keeps nothing on the wire itself returns only
 after it has taken the message for the running turn (Queue admission, not model consumption).
 
-## 6. Service turns: opinions and reports
+## 6. Service turns and peer messages
 
-Current mailbox messages are also service turns, sent through ordinary queued
-`session/prompt` with `_meta["gorynych/mailboxMessage"]` and existing prompt/message
-correlation. The adapter needs no new wire method. Send/reply return after durable service
-acceptance; see [messaging.md](messaging.md). Child reports describe completed turns, which
-may be awaiting replies, not necessarily completed tasks. Opinion-specific rules below
-apply to the legacy synchronous path.
+Mailbox messages and child reports use normal queued `session/prompt` turns, with
+`_meta` correlation where applicable. A session not loaded is opened first and may be
+unloaded after its idle time. Archived sessions remain archived. Acceptance is durable,
+not proof of native processing; see [messaging.md](messaging.md).
 
-A *service turn* is a turn the service runs on a session on another session's behalf: an
-opinion request asked as a turn (`ask_agent`), or a child's report to its parent. A user's
-prompt and a spawned session's first turn are not service turns.
+The service supplies each session its own `gorynych` MCP server in `session/new`,
+`session/load` and `session/resume`. Adapters MUST pass that server to its own session
+and preserve the user’s deny rules. Managed sessions use the message, assignment, report,
+spawn and archive tools. When supported, `systemPrompt` uses ACP append mode.
 
-- The service sends it as `session/prompt` with one text block and `_meta`:
-  `gorynych/origin` (`peer` or `report`), `gorynych/sender` (a label for GUIs),
-  `gorynych/fromSessionId`, and for an opinion `gorynych/opinion` (its `message_id`). The
-  text's first line names the sending session by its ID, and the rest says what to do
-  ([service-protocol.md](service-protocol.md#what-agents-are-told)).
-- The turn waits for the session's running turn ([§5](#5-prompts-and-turns)).
-
-### 6.1 Waking a session, and closing it again
-
-- A service turn for a session that is not loaded opens it first ([§4](#4-opening-a-session-that-is-not-loaded)),
-  and a turn whose agent is not running starts it ([§5](#5-prompts-and-turns)). An agent that
-  refuses the live-note path because it is not running ([§6.4](#64-the-live-note-path)) gets
-  the request as a turn instead, which starts it.
-- A session the service opened or started for service turns is closed again
-  (`session/close`) like any session with no client: once it has been idle (no turn running,
-  no operation registered, the next queued service turn included) for the service's idle time
-  (`--unload-after`, 10 minutes by default), so a follow-up turn within it finds the session
-  loaded. A client that opens it meanwhile keeps it while it has it open
-  ([service-protocol.md](service-protocol.md#unloading-idle-sessions)).
-- The adapter SHOULD implement `session/close` so this frees the agent's resources
-  ([§7](#7-closing-and-unloading)). Fallback: the session stays loaded.
-- An archived session is woken the same way and stays archived.
-- If the session cannot be opened or started, `ask_agent` fails with
-  `session_id <id> (<agent>, "<title>") could not be started to answer: <reason> Ask another
-  session from list_agents, or ask the user to open that session and check it.` A report that
-  cannot be delivered is logged.
-
-### 6.2 The gorynych MCP server
-
-- The service adds a stdio MCP server named `gorynych` to the `mcpServers` of every
-  `session/new`, `session/resume` and `session/load` (`Gorynych.Service peers --pipe … --token …`).
-  The adapter MUST give it to the agent for that session, on every launch, with its command and
-  arguments unchanged, and MUST NOT give it to another session. It MAY add arguments of its own
-  (Claude adds `--channel-url`).
-- Its tools: `list_agents`, `ask_agent`, `spawn_session`, `archive_session`,
-  `restore_session` and `reply`. Their texts are in
-  [service-protocol.md](service-protocol.md#opinions-between-agents).
-- All six run without the agent's approval ([service-protocol.md](service-protocol.md#approvals)).
-  An adapter whose approvals reach the service as `session/request_permission` SHOULD title
-  them `mcp__gorynych__<tool>`, as Kimi does, so the service can answer them itself. An adapter
-  that approves tools on its own MUST allow them without asking (Claude: a per-launch allow
-  rule and its own approvals; Codex: the server's `default_tools_approval_mode`), and MUST
-  leave the person's own deny rules in force. Fallback: the person is asked for each.
-- The service asks the person itself where the person must decide: before a spawn the user
-  did not ask for in their own turn, and before a session that is not in full access asks one
-  that is. A child starts with no mode in its `session/new`, so in its agent's default. For that an adapter whose agent
-  has a mode in which it runs anything without asking MUST mark that mode's value with
-  `_meta["gorynych/fullAccess"]: true` in its mode option (category `mode`) or `SessionMode`,
-  in every state it reports (Claude's `bypassPermissions`, DSH's and Codex's `full-access`).
-  Fallback: an unmarked mode counts as not full access, so a question into it is not asked.
-- Fallback without the server: the agent cannot ask, answer, spawn or archive; an opinion
-  asked as a turn is answered with the turn's text.
-
-**The instructions as a system prompt.** ACP's
-[client-system-prompt](https://agentclientprotocol.com/rfds/client-system-prompt) RFD (completed
-6 November 2026) lets a client add to the agent's system prompt.
-
-- With the server, the service sends what it tells agents about these tools as
-  `systemPrompt {mode: "append", content: [text]}` on every `session/new`, `session/load` and
-  `session/resume` (agents need not keep it) to an adapter that advertises
-  `sessionCapabilities.systemPrompt`. The text is in
-  [service-protocol.md](service-protocol.md#what-agents-are-told); it names no transport.
-- An adapter that advertises the capability MUST support `append` and SHOULD give the content
-  system-level precedence (Claude: `--append-system-prompt`). It MUST apply the latest
-  request's value, so a resume without one leaves none, unless its agent keeps the instructions
-  with the session: then the session keeps those it was given, and the adapter SHOULD replace
-  them where the agent allows (Codex keeps the instructions a thread was created with and does
-  not replace them on resume). (Codex) It MUST fail the request with
-  `-32602`, instead of creating, loading or resuming the session, for a mode it does not
-  advertise and for content it cannot apply (an empty list, a block that is not text). It MAY
-  add text of its own for its own delivery (Claude's channel authorization comes first).
-- Fallback without the capability: the agent learns the tools from the server's MCP
-  `instructions` and the tools' descriptions, and each request's or report's text says what to
-  do (Kimi).
-- An adapter whose agent takes instructions only per process (DSH: a `--patch` with
-  `personaSuffix`) applies the service's text at launch, from its options, and does not advertise
-  the capability. It MAY add text of its own for that harness (DSH names the gorynych tools in
-  full, since the harness has a `list_agents` of its own). (DSH)
-
-### 6.3 Answering with reply
-
-- An opinion request permits read-only investigation (files, diffs, logs and documentation),
-  subject to the user's existing instructions and any narrower restrictions in the question.
-  It grants no authority to edit files or change state. These rules apply to every agent and
-  delivery path.
-- An agent answers an opinion request with `reply {message_id, text}`. The peers server tries
-  the live-note path first, when it has one, then the service (`_gorynych/reply`), so a
-  request asked as a turn is answered even by an agent that has a live-note path.
-- If the turn ends without `reply`, its text is the answer.
-- The service's `message_id`s start with `m`. An adapter's own live-note `message_id`s MUST
-  NOT start with `m`, so neither path takes the other's answer (Claude's channel uses `c`).
-  Both are `<letter><run tag>-<count>` (`mk7q2-3`, `c9xw4-1`): a count kept in memory starts
-  again after a restart, and an adapter SHOULD tag its own the same way, so a late reply to a
-  request of an earlier run does not answer a new one.
-
-### 6.4 The live-note path
-
-OPTIONAL. Lets the service reach an agent that is running without starting a turn, also
-in the middle of one.
-
-- `_gorynych/opinion {sessionId, text, sender, fromSessionId?}` → `{text}`: asks for an
-  opinion and returns the agent's `reply`.
-- `_gorynych/note {sessionId, text, sender, fromSessionId?}` → `{}`: tells the agent something
-  that needs no answer (a report).
-- An adapter without the path MUST answer both with `-32601` (method not found); the service
-  then uses a turn. An adapter that has the path but whose agent is not running MUST answer
-  `-32600`; the service then uses a turn that starts the agent ([§6.1](#61-waking-a-session-and-closing-it-again)).
-- The adapter MUST pass the text unchanged, whose first line names the sending session, and
-  SHOULD NOT show the agent the `sender` label, which an agent could take for a session ID.
-- The request's `_meta` holds the keys the journal keeps on a request asked in a turn
-  (`gorynych/sender`, and `gorynych/fromSessionId` or `gorynych/outside`). When the agent
-  reports the delivered message as a `user_message_chunk`, the adapter SHOULD put those keys on
-  it, with `gorynych/origin` saying how it arrived and, for an opinion, `gorynych/opinion` set
-  to its own `message_id`; the GUI and `read_session` tell requests and reports apart by them.
-- Today only Claude has it: on Claude's input when it runs headless ([adapters.md](adapters.md#live-notes-opinions-and-reports-on-stdin)),
-  through its development channel in the TUI ([adapters.md](adapters.md#mcp-servers-and-the-channel-opinions-both-ways)).
-- A person's message into a running turn is not a live note but steering, a separate path
-  (`_session/steering`, [§5.1](#51-steering)): [steering.md](steering.md).
+Adapters MAY support the private live-note and report-note paths for reports. An unavailable
+path falls back to normal turn delivery; the report-note receipt protocol is specified in
+[service-protocol.md](service-protocol.md#headless-claude-report-note-receipts-c2). Legacy
+synchronous opinion and reply methods have been removed.
 
 ## 7. Closing and unloading
 
@@ -668,7 +553,7 @@ DSH speaks ACP, and its adapter is a thin proxy.
 | … on Linux and macOS | runs there (not tried yet); only the deny rule would hide it | runs on Windows only (ConPTY) | not hidden: the parent walk is Windows only yet, so every caller counts as outside | hidden: turned off per thread | not hidden, as for Kimi | not hidden by the Windows-only parent walk; not tried |
 | Commands ([§5](#5-prompts-and-turns)) | none sent | none sent | after the `session/new` answer, and twice on each `session/load` and `session/resume` (before the replay, after the answer) | none sent | none seen (new and prompts in the recorded 0.2.2-rc.1 traffic) | native ACP updates |
 | Message IDs ([§5](#5-prompts-and-turns)) | answers: the API's `msg_…`; live notes: the `uuid` the adapter wrote them with; texts Claude gives no ID: a new UUID | answers: `MessageDisplay`'s `message_id`; typed and channel messages: the hook's `prompt_id` (the transcript's `promptId`), a new UUID for a channel message within a turn; texts Claude gives no ID: a new UUID | none sent by 2.5.2: the service assigns them | item IDs (`msg_…`, `rs_…`, UUIDv7 user messages); the service's prompt ID kept as `clientUserMessageId` | DSH's on answers; thoughts as `<id>:thought` | native IDs in history and updates |
-| Live-note path ([§6.4](#64-the-live-note-path)) | user messages on stdin, `reply` routed by `--reply-url`; `-32600` while not running | the development channel; `-32600` while not running | none (`-32601`) | none (`-32601`); `turn/steer` could carry notes into a running turn later | none (`-32601`) | none |
+| Live report notes | user messages on stdin | the development channel | none | none | none | none |
 | Turns of its own marked ([§7](#7-closing-and-unloading)) | yes: from the first update of a turn the client did not start (a live note's, or one Claude began itself) to its `result` or the exit | yes: channel and terminal turns, from `UserPromptSubmit` to `Stop` or exit | none to mark: Kimi runs no turn of its own | none: one writer, so the adapter's process drives every turn | none marked: autonomous work after a cancel falls back to idle since the last update | not established for autonomous background work |
 | Approvals ([§8](#8-approvals-and-forms)) | `can_use_tool` control requests; Allow / Deny only; the gorynych tools allowed by a per-launch rule and pre-allowed; in Full access nothing asks; `bypassPermissions` marked `gorynych/fullAccess` | the PermissionRequest hook; Allow / Deny only; the gorynych tools allowed by a per-launch rule and pre-allowed | Kimi's own `session/request_permission`; the service pre-allows the gorynych tools | command, file change, permissions and MCP tool approvals; no option that writes `~/.codex`; the gorynych tools run unasked (`default_tools_approval_mode: "approve"`); `full-access` marked | sandbox escalations only: a shell escalation refused by the proxy, a file write asks the person; in full access nothing asks; MCP tools unasked; `full-access` marked | native permission gate for bash and destructive edits; full access marked; user policies preserved |
 | Forms | `AskUserQuestion` as `elicitation/create`, through `can_use_tool`; MCP elicitations declined | `AskUserQuestion` as `elicitation/create`; MCP elicitations shown only in the terminal | none seen | `item/tool/requestUserInput` and MCP form elicitations as `elicitation/create`; URL elicitations declined | none (no ask tool, no elicitation in the acp profile) | other approval forms and ask tools are relayed |
@@ -682,11 +567,11 @@ DSH speaks ACP, and its adapter is a thin proxy.
 1. Go through §1–§12 and fill in a column of the table above, marking every MUST it cannot meet;
    then check it against the tiers of [harness-support.md](harness-support.md).
 2. The service side of each feature is covered by contract tests against scripted agents
-   (`tests/Gorynych.Tests`: `SessionLifecycleTests`, `OpinionTurnTests`, `SessionTreeTests`,
+   (`tests/Gorynych.Tests`: `SessionLifecycleTests`, `MailboxDeliveryTests`, `SessionTreeTests`,
    `ArchiveTests`, `WakeTests`, `StableAcpTests`, `AutoTitleTests`). A new adapter needs tests of its own translation, as
    `ClaudeAdapterTests` and `ClaudeHooksTests` do for Claude.
 3. Add a live smoke test under `GORYNYCH_LIVE=1` (`LiveSmokeTests`): a first prompt, an
-   approval, a title, a reload, an `ask_agent` both ways, and a service turn that wakes a
+   approval, a title, a reload, a `send_message` and `reply_message`, and a service turn that wakes a
    session that is not loaded.
 
 ## 15. Open questions

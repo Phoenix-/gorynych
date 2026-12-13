@@ -17,7 +17,6 @@ internal sealed partial class MailboxStore
         {
             var victim = copy.Where(p => (string?)p.Value?["status"] is "completed" or "cancelled" or "failed" &&
                     (string?)p.Value?["delivery"] is "delivered" or "failed" or "suppressed" &&
-                    CompletionAllowsAssignmentEviction(p.Key, p.Value!.AsObject()) &&
                     (p.Value["coordinatorNotice"] is not JsonObject notice || !IsPending(notice)) &&
                     (p.Value["coordinatorPreviousNotice"] is not JsonObject previous || !IsPending(previous)))
                 .OrderBy(p => (long)p.Value!["sequence"]!).ThenBy(p => p.Key, StringComparer.Ordinal)
@@ -26,7 +25,7 @@ internal sealed partial class MailboxStore
             copy.Remove(victim);
         }
         copy[id] = new JsonObject { ["parent"] = parent, ["child"] = child, ["source"] = "delegation",
-            ["generation"] = generation, ["sequence"] = next + 1, ["fingerprint"] = WaitFingerprint(text), ["status"] = "open", ["revision"] = 1L,
+            ["generation"] = generation, ["sequence"] = next + 1, ["fingerprint"] = TextFingerprint(text), ["status"] = "open", ["revision"] = 1L,
             ["delivery"] = "queued", ["operations"] = new JsonObject() };
         if (coordinatorLifecycle) copy[id]!["coordinatorLifecycle"] = true;
         return copy;
@@ -84,7 +83,7 @@ internal sealed partial class MailboxStore
             if (ops[operationId] is JsonObject receipt)
             {
                 if ((string?)receipt["actor"] != actor || (string?)receipt["outcome"] != outcome ||
-                    (string?)receipt["summaryFingerprint"] != WaitFingerprint(summary) || (string?)receipt["outcomeReportId"] != outcomeReportId ||
+                    (string?)receipt["summaryFingerprint"] != TextFingerprint(summary) || (string?)receipt["outcomeReportId"] != outcomeReportId ||
                     (long?)receipt["expectedRevision"] != expectedRevision)
                     throw new InvalidOperationException("Operation ID is already used for another transition");
                 return (receipt["result"]!.DeepClone().AsObject(), false);
@@ -138,54 +137,11 @@ internal sealed partial class MailboxStore
                 updatedOps.Remove(oldest);
             }
             updatedOps[operationId] = new JsonObject { ["actor"] = actor, ["outcome"] = outcome,
-                ["summaryFingerprint"] = WaitFingerprint(summary), ["outcomeReportId"] = outcomeReportId, ["expectedRevision"] = expectedRevision, ["result"] = result.DeepClone() };
+                ["summaryFingerprint"] = TextFingerprint(summary), ["outcomeReportId"] = outcomeReportId, ["expectedRevision"] = expectedRevision, ["result"] = result.DeepClone() };
             Save(entriesCopy, sequence, assigned: copy);
             return (result, true);
         }
     }
-    internal JsonObject UpdateContinuation(string id, string actor, string generation, long revision, string operation, string action, JsonObject? target)
-    {
-        lock (gate)
-        {
-            if (assignments[id] is not JsonObject) throw new InvalidOperationException("Assignment unavailable");
-            var copy = assignments.DeepClone().AsObject();
-            // Recheck same-store identities inside the same lock as publication. A retained
-            // operation receipt is checked first by Update and survives later target eviction.
-            if (action == "register" && target is not null)
-            {
-                if ((string?)target["kind"] == "reply_wait")
-                    target["confirmed"] = ContinuationWait((string)target["messageId"]!, actor, (long?)target["sequence"]) is not null && target["sequence"] is not null;
-                else if ((string?)target["source"] == "delegation")
-                    target["confirmed"] = assignments[(string)target["assignmentId"]!] is JsonObject dependency &&
-                        (string?)dependency["parent"] == actor && (string?)dependency["generation"] == (string?)target["generation"];
-            }
-            var (changed, result) = AssignmentContinuations.Update(copy[id]!.AsObject(), actor, generation, revision, operation, action, target);
-            result["assignmentId"] = id;
-            if (changed)
-            {
-                if (action == "register") RemoveUnstartedCoordinatorEscalation(copy[id]!.AsObject());
-                Save(entries.DeepClone().AsArray(), next, assigned: copy);
-            }
-            return result;
-        }
-    }
-
-    // A bounded service-owned scan, ordered by the public assignment ID. No text
-    // or peer credentials leave the store. Claimed generations never re-enter it.
-    internal JsonObject[] CompletionAutoCandidates(string? after, int limit)
-    {
-        lock (gate)
-            return assignments.Where(p => (after is null || string.CompareOrdinal(p.Key, after) > 0) &&
-                    p.Value is JsonObject a && (string?)a["source"] == "delegation" &&
-                    (string?)a["status"] == "open" && (string?)a["delivery"] == "delivered" &&
-                    a["continuation"] is null && a["completionReminder"] is null &&
-                    (bool?)a["coordinatorFallbackIssued"] != true)
-                .OrderBy(p => p.Key, StringComparer.Ordinal).Take(limit)
-                .Select(p => new JsonObject { ["assignmentId"] = p.Key, ["parent"] = p.Value!["parent"]!.DeepClone(),
-                    ["child"] = p.Value!["child"]!.DeepClone(), ["generation"] = p.Value!["generation"]!.DeepClone(),
-                    ["revision"] = p.Value!["revision"]!.DeepClone() }).ToArray();
-    }
-
     internal JsonObject[] AssignmentViews(string participant)
     {
         lock (gate) return assignments.Where(p => p.Value is JsonObject a &&
@@ -211,7 +167,7 @@ internal sealed partial class MailboxStore
             if ((string?)current["generation"] != generation) throw new InvalidOperationException("Assignment generation conflict");
             if (current["operations"]?[operationId] is not JsonObject receipt) return null;
             if ((string?)receipt["actor"] != actor || (string?)receipt["outcome"] != outcome ||
-                (string?)receipt["summaryFingerprint"] != WaitFingerprint(summary) ||
+                (string?)receipt["summaryFingerprint"] != TextFingerprint(summary) ||
                 (string?)receipt["outcomeReportId"] != reportId || (long?)receipt["expectedRevision"] != revision)
                 throw new InvalidOperationException("Operation ID is already used for another transition");
             return receipt["result"]!.DeepClone().AsObject();

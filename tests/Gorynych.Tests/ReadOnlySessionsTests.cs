@@ -636,30 +636,6 @@ public sealed class ReadOnlySessionsTests
         Assert.IsTrue(options[0]["configOptions"]!.AsArray().Count > 0);
     }
 
-    [TestMethod]
-    [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task AQuestionFromAnotherSession_ToAReadOnlySession_IsRefusedInWordsForTheAskingAgent()
-    {
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        await using var rig = new Rig(heldAtStart: true, kimi.Adapter);
-        await using var zed = await TestClient.ConnectAsync(rig.Service, "zed");
-        var asker = (await zed.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest
-        {
-            Cwd = Cwd, McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" },
-        })).SessionId;
-        await PromptAsync(zed, "Coordinate", asker).WaitAsync(Wait);
-
-        var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = Thread, ["text"] = "Is it done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = kimi.Tokens[asker] },
-        }).WaitAsync(Wait));
-
-        // As before for a session another app holds: at once, with its ID and what the agent can do.
-        StringAssert.Contains(refused.Message, Thread);
-        StringAssert.Contains(refused.Message, "is open in Codex Desktop, which holds it, so it cannot be asked until it is closed there.");
-        StringAssert.Contains(refused.Message, "Ask another session from list_agents, or ask the user to close it in Codex Desktop.");
-        Assert.AreEqual(0, rig.Fake.All("turn/start").Length);
-    }
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]

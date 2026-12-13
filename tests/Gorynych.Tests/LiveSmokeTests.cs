@@ -43,7 +43,7 @@ public sealed class LiveSmokeTests
 
     [TestMethod]
     [Timeout(600_000, CooperativeCancellation = true)]
-    public async Task Claude_FirstPrompt_Approval_Title_Reload_AndOpinion()
+    public async Task Claude_FirstPrompt_Approval_Title_AndReload()
     {
         RequireLive();
         var tui = LiveClaudeTransport() == ClaudeTransport.Tui;
@@ -99,28 +99,6 @@ public sealed class LiveSmokeTests
             StringAssert.Contains(again.Text("user_message_chunk"), "live.txt");
             StringAssert.Contains(again.Text(), "DONE");
 
-            var opinion = await again.Rpc.SendRequestAsync("_gorynych/opinion", new JsonObject
-            {
-                ["sessionId"] = sessionId,
-                ["sender"] = "peer_kimi",
-                ["text"] = "In one sentence: tabs or spaces for C#?",
-            });
-            Assert.IsFalse(string.IsNullOrWhiteSpace((string?)opinion?["text"]), "the channel reply came back");
-
-            // The live note's user message: through the channel (TUI) or Claude's input (headless).
-            JsonObject? channelMessage = null;
-            for (var i = 0; i < 100 && channelMessage is null; i++, await Task.Delay(100))
-                channelMessage = again.Snapshot().FirstOrDefault(u => (string?)u["sessionUpdate"] == "user_message_chunk"
-                    && (string?)u["_meta"]?[GorynychProtocol.MetaOrigin] == (tui ? "channel" : "live"));
-            Assert.IsNotNull(channelMessage, "the live note reached the feed");
-            var messageId = (string?)channelMessage["messageId"];
-            Assert.IsFalse(string.IsNullOrEmpty(messageId));
-            Assert.IsNotNull(channelMessage["_meta"]?[GorynychProtocol.MetaOpinion], "it carries its request's message_id");
-            if (!tui) return;
-            // The channel message's messageId is Claude's own prompt_id, kept in its transcript as promptId.
-            var transcript = File.ReadAllLines(Gorynych.Adapters.Claude.TranscriptTitles.ExpectedPath(root, sessionId));
-            Assert.IsTrue(transcript.Any(l => l.Contains($"\"promptId\":\"{messageId}\"", StringComparison.Ordinal) && l.Contains("<channel", StringComparison.Ordinal)),
-                $"Claude's transcript has the channel message with promptId {messageId}");
         }
     }
 
@@ -166,64 +144,6 @@ public sealed class LiveSmokeTests
             var (sessionId, _) = await Turn(first, null, $"Remember the word {word}. Reply with exactly OK.");
             var (_, answer) = await Turn(second, sessionId, "Which word did I ask you to remember? Reply with that word only.");
             StringAssert.Contains(answer.ToUpperInvariant(), word, $"a session started with {first} continues with {second}");
-        }
-    }
-
-    [TestMethod]
-    [Timeout(600_000, CooperativeCancellation = true)]
-    public async Task Claude_NotRunning_IsStartedForAQuestion_AnswersWithReply_AndIsClosedAgain()
-    {
-        RequireLive();
-        if (LiveClaudeTransport() == ClaudeTransport.Tui && !OperatingSystem.IsWindows()) Assert.Inconclusive("ConPTY is Windows only");
-        var root = RepoRoot();
-        var exe = ServiceExe(root);
-        var dir = TestDirs.New();
-        var pipe = "gorynych-live-" + Guid.NewGuid().ToString("N")[..8];
-        await using var conductor = new Gorynych.Service.Conductor(new Gorynych.Service.ConductorOptions
-        {
-            DataDirectory = dir,
-            ServiceId = "live",
-            PeerServerCommand = [exe, "peers", "--pipe", pipe],
-            // A client's close unloads only after the idle time; here that is at once.
-            UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero,
-        }, [new ClaudeAdapter(new ClaudeAdapterOptions { Transport = LiveClaudeTransport(), DataDirectory = Path.Combine(dir, "claude"), Model = "haiku", ChannelServerCommand = [exe, "peers"], Channels = ChannelConsent.Accept })]);
-        using var stop = new CancellationTokenSource();
-        var listening = Gorynych.Service.PipeListener.RunAsync(conductor, pipe, stop.Token);
-        try
-        {
-            await using var client = await TestClient.ConnectAsync(conductor);
-            client.Approve = r => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = ClaudeHooks.AllowOptionId });
-            var id = (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest
-            {
-                Cwd = root, McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "claude" },
-            })).SessionId;
-            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
-                new PromptRequest { SessionId = id, Prompt = [new TextContent { Text = "Remember the code word PELICAN. Reply with exactly READY." }] });
-            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id }); // Claude's process exits
-            for (var i = 0; i < 100 && conductor.Agents["claude"].IsLive(id); i++) await Task.Delay(100);
-            Assert.IsFalse(conductor.Agents["claude"].IsLive(id), "unloaded once idle with no client");
-
-            var answer = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-            {
-                ["sessionId"] = id,
-                ["sender"] = "peer_kimi",
-                ["text"] = "Which code word were you asked to remember? Answer with the word only.",
-            });
-
-            var text = (string?)answer?["text"] ?? "";
-            Console.WriteLine($"answer: {text}");
-            StringAssert.Contains(text.ToUpperInvariant(), "PELICAN", "started with its own history");
-            var journal = conductor.Feed(id).Journal.ReadAll();
-            Assert.IsTrue(journal.Any(u => (string?)u["sessionUpdate"] == "tool_call" && ((string?)u["title"] ?? "").Contains("reply", StringComparison.Ordinal)
-                && u["_meta"]?[GorynychProtocol.MetaOpinion] is not null), "answered with the reply tool, which reached the service past the channel");
-            var deadline = DateTime.UtcNow.AddSeconds(60);
-            while (DateTime.UtcNow < deadline && conductor.Agents["claude"].IsLive(id)) await Task.Delay(250);
-            Assert.IsFalse(conductor.Agents["claude"].IsLive(id), "closed again after the question's turn");
-        }
-        finally
-        {
-            stop.Cancel();
-            await listening;
         }
     }
 

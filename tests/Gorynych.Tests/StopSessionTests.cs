@@ -184,7 +184,7 @@ public sealed class StopSessionTests
         var parent = await New(client, "kimi"); var child = await New(client, "kimi");
         service.Store.Update(child, "kimi", r => r.ParentSessionId = parent, durable: true);
         await Stop(client, agent.Tokens[parent], child);
-        var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject {
+        var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject {
             ["sessionId"] = child, ["text"] = "delegated work",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "held-delegation" } });
         Assert.AreEqual("held", (string?)receipt?["status"]); Assert.AreEqual("parent", (string?)receipt?["heldBy"]);

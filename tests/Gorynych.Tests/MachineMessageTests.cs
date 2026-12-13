@@ -109,7 +109,7 @@ public sealed class MachineMessageTests
             {
                 var sent = await home.SendMachineMessageAsync("home-id", "work-id", "waiting", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
                 original = (string)sent!["messageId"]!;
-                await work.CompletionUserCancelAsync("work-id", new JsonObject { ["sessionId"] = "work-id" });
+                await work.CancelSessionAsync("work-id", new JsonObject { ["sessionId"] = "work-id" });
                 var held = await home.SendMachineMessageAsync("home-id", "work-id", "later", Guid.NewGuid().ToString("N"), null, CancellationToken.None);
                 Assert.AreEqual("held", (string?)held?["status"]); Assert.AreEqual("user", (string?)held?["heldBy"]);
                 Assert.AreEqual("hold", (string?)held?["queueReason"]);
@@ -122,7 +122,7 @@ public sealed class MachineMessageTests
             Assert.AreEqual(1, homePrompts.Count(p => p.Contains("user stopped")));
             StringAssert.Contains(homePrompts.Single(p => p.Contains("user stopped")), "work-id");
             Assert.IsFalse(workPrompts.Any(p => p.Contains("waiting") || p.Contains("later")));
-            await home.CompletionUserCancelAsync("home-id", new JsonObject { ["sessionId"] = "home-id" });
+            await home.CancelSessionAsync("home-id", new JsonObject { ["sessionId"] = "home-id" });
             var reply = await work.SendMachineReplyAsync("work-id", original, "reply to held home", Guid.NewGuid().ToString("N"), CancellationToken.None);
             Assert.AreEqual("held", (string?)reply?["status"]); Assert.AreEqual("user", (string?)reply?["heldBy"]);
             Assert.AreEqual("hold", (string?)reply?["queueReason"]);

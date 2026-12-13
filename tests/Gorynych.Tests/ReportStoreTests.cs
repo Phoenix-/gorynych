@@ -7,6 +7,22 @@ namespace Gorynych.Tests;
 public sealed class ReportStoreTests
 {
     [TestMethod]
+    public void LegacyReplyIdentityRemainsReadableAfterRestart()
+    {
+        var directory = TestDirs.New();
+        var store = new ReportStore(directory);
+        var identity = new ReportIdentity("reply", "child", "parent", ReportCause.Reply,
+            "prompt", "assignment", "message", AssignmentGeneration: Guid.NewGuid().ToString("N"),
+            ReplyWaitId: "old-wait", ReplyWaitSequence: 4, ReplyMessageSequence: 5);
+        var id = store.Reserve(identity).ReportId;
+        using (var capture = Sealed(store, id, "old reply report")) store.Commit(id, capture);
+        store.AcknowledgeProducer(id);
+        store = new ReportStore(directory);
+        Assert.AreEqual(identity, store.GetReport(id).Identity);
+        Assert.AreEqual("old reply report", store.Read(id, "parent").Text);
+    }
+
+    [TestMethod]
     public void StoredOnlyPublicationIsAtomicAndSurvivesReopen()
     {
         var directory = TestDirs.New();

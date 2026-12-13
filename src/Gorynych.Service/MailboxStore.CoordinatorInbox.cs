@@ -8,8 +8,7 @@ internal sealed partial class MailboxStore
 
     internal static bool IsCoordinatorNotice(JsonObject item) => (bool?)item["coordinatorNotice"] == true;
 
-    internal static bool IsCoordinatorItem(JsonObject item) => IsCoordinatorNotice(item) ||
-        (bool?)item["coordinatorReply"] == true || (string?)item["reminderKind"] == "escalation";
+    internal static bool IsCoordinatorItem(JsonObject item) => IsCoordinatorNotice(item);
 
     IEnumerable<JsonObject> CoordinatorNotices(JsonObject? snapshot = null) => (snapshot ?? assignments)
         .SelectMany(pair => new[] { pair.Value?["coordinatorPreviousNotice"], pair.Value?["coordinatorNotice"] }.OfType<JsonObject>());
@@ -35,7 +34,7 @@ internal sealed partial class MailboxStore
             (string?)item["recipient"] == recipient && (string?)item["sender"] == parent &&
             (long?)item["sequence"] > after && IsPending(item) &&
             ((bool?)item["parentMessage"] == true || (bool?)item["spawnAssignment"] == true) &&
-            item["replyTo"] is null && (bool?)item["expectReply"] != true)?.DeepClone().AsObject();
+            item["replyTo"] is null)?.DeepClone().AsObject();
     }
 
     static void SetCoordinatorNotice(string assignmentId, JsonObject assignment, long sequence, string kind)
@@ -63,22 +62,13 @@ internal sealed partial class MailboxStore
     // Producer acknowledgement proves only the retained report, not the hosted
     // prompt boundary or the current route. The normal terminal path records those.
     internal bool RecordCoordinatorReport(string id, string generation, string child, string parent, string reportId,
-        bool terminalNotEnded = false, bool resume = false, long? replySequence = null, string? waitId = null, long? waitSequence = null)
+        bool terminalNotEnded = false)
     {
         lock (gate)
         {
             if (assignments[id] is not JsonObject current || (bool?)current["coordinatorLifecycle"] != true ||
                 (string?)current["generation"] != generation || (string?)current["child"] != child ||
-                (string?)current["parent"] != parent || resume && (string?)current["status"] is not ("completed" or "failed" or "blocked")) return false;
-            // Acceptance is earlier than the handoff: only a notice published after
-            // the exact durable claim can be attributed to this resumed episode.
-            if (resume && (string?)current["status"] == "blocked" &&
-                (replySequence is not > 0 || waitSequence is not > 0 || string.IsNullOrEmpty(waitId) ||
-                 current["coordinatorReplyClaim"] is not JsonObject claim ||
-                 (string?)claim["waitId"] != waitId || (long?)claim["waitSequence"] != waitSequence ||
-                 (long?)claim["replySequence"] != replySequence || (long?)claim["cutoff"] is not { } cutoff ||
-                 current["coordinatorNotice"] is not JsonObject blocked ||
-                 (string?)blocked["kind"] != "blocked" || (long?)blocked["sequence"] is not { } noticeSequence || noticeSequence <= cutoff)) return false;
+                (string?)current["parent"] != parent) return false;
             if ((string?)current["latestReportId"] == reportId && (bool?)current["coordinatorReportObserved"] == true &&
                 (!terminalNotEnded || (bool?)current["coordinatorFallbackIssued"] == true || !StillNeedsOutcome(current))) return true;
             var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
@@ -88,10 +78,10 @@ internal sealed partial class MailboxStore
             var advance = latest is null || latest == reportId ||
                 ReportStore.TryCompareReportOrder(reportId, latest, out var order) && order > 0;
             if (advance) item["latestReportId"] = reportId;
-            if (!resume) item["coordinatorReportObserved"] = true;
+            item["coordinatorReportObserved"] = true;
             var sequence = next;
-            if (!resume && terminalNotEnded && StillNeedsOutcome(item) && item["coordinatorNotice"] is null &&
-                (bool?)item["coordinatorFallbackIssued"] != true && item["completionReminder"] is null)
+            if (terminalNotEnded && StillNeedsOutcome(item) && item["coordinatorNotice"] is null &&
+                (bool?)item["coordinatorFallbackIssued"] != true)
             {
                 SetCoordinatorNotice(id, item, ++sequence, "report_only"); item["coordinatorFallbackIssued"] = true;
             }
@@ -111,7 +101,7 @@ internal sealed partial class MailboxStore
             if (assignments[id] is not JsonObject item || (bool?)item["coordinatorLifecycle"] != true ||
                 (string?)item["generation"] != generation || (string?)item["child"] != child || (string?)item["parent"] != parent ||
                 (bool?)item["coordinatorReportObserved"] != true || (bool?)item["coordinatorInitialTurnSettled"] == true ||
-                (bool?)item["coordinatorFallbackIssued"] == true || item["completionReminder"] is not null ||
+                (bool?)item["coordinatorFallbackIssued"] == true ||
                 item["coordinatorNotice"] is not null || !StillNeedsOutcome(item)) return false;
             var copy = assignments.DeepClone().AsObject(); var updated = copy[id]!.AsObject();
             SetCoordinatorNotice(id, updated, next + 1, "report_only"); updated["coordinatorFallbackIssued"] = true;
@@ -130,7 +120,7 @@ internal sealed partial class MailboxStore
                 (string?)current["generation"] != generation || (string?)current["child"] != child ||
                 (string?)current["parent"] != parent) return false;
             var issue = fallbackAllowed && (bool?)current["coordinatorImplicitNoticeOptOut"] != true && !supervision && StillNeedsOutcome(current) && current["coordinatorNotice"] is null &&
-                (bool?)current["coordinatorFallbackIssued"] != true && current["completionReminder"] is null;
+                (bool?)current["coordinatorFallbackIssued"] != true;
             var upgradesLegacyMarker = supervision && routeEpoch is not null && (long?)current["coordinatorRouteEpoch"] is null;
             if (!issue && !upgradesLegacyMarker && (bool?)current["coordinatorInitialTurnSettled"] == true) return false;
             var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
@@ -155,11 +145,11 @@ internal sealed partial class MailboxStore
             return assignments.Where(p => p.Value is JsonObject item && (bool?)item["coordinatorLifecycle"] == true &&
                     ((bool?)item["coordinatorInitialTurnSettled"] == true || includeReportOnly && (bool?)item["coordinatorReportObserved"] == true) &&
                     (bool?)item["coordinatorFallbackIssued"] != true && (bool?)item["coordinatorImplicitNoticeOptOut"] != true &&
-                    item["completionReminder"] is null && StillNeedsOutcome(item))
+                    StillNeedsOutcome(item))
                 .Select(p => { var item = p.Value!.DeepClone().AsObject(); item["assignmentId"] = p.Key; return item; }).ToArray();
     }
 
-    static bool StillNeedsOutcome(JsonObject item) => (string?)item["status"] == "open" && item["continuation"] is null;
+    static bool StillNeedsOutcome(JsonObject item) => (string?)item["status"] == "open";
 
     static void RemoveUnstartedCoordinatorEscalation(JsonObject item)
     {
@@ -168,45 +158,19 @@ internal sealed partial class MailboxStore
             item.Remove("coordinatorNotice");
     }
 
-    internal sealed record CoordinatorReplyResume(string AssignmentId, string Generation, string WaitId, long WaitSequence, long ReplySequence);
-
-    // Provenance is derived only from the durable exact wait and reply. An ambiguous
-    // batch or more than one matching assignment stays on ordinary report delivery.
-    CoordinatorReplyResume? ResolveCoordinatorReplyLocked(IReadOnlyList<JsonObject> batch, string parent)
-    {
-        if (batch.Count != 1 || (bool?)batch[0]["coordinatorReply"] != true ||
-            (string?)batch[0]["replyTo"] is not { } waitId || (string?)batch[0]["id"] is not { } replyId ||
-            (long?)batch[0]["sequence"] is not { } replySequence || (string?)batch[0]["recipient"] is not { } child ||
-            replyWaits[waitId] is not JsonObject wait || (long?)wait["sequence"] is not { } waitSequence ||
-            (string?)wait["sender"] != child || (string?)wait["recipient"] != (string?)batch[0]["sender"] ||
-            (string?)wait["state"] != "replied" || (string?)wait["replyId"] != replyId ||
-            (string?)wait["replyDelivery"] != "queued") return null;
-        var matches = assignments.Where(p => p.Value is JsonObject row && (bool?)row["coordinatorLifecycle"] == true &&
-            (string?)row["source"] == "delegation" && (string?)row["parent"] == parent && (string?)row["child"] == child &&
-            (string?)row["status"] is ("open" or "blocked") && (string?)row["continuation"]?["kind"] == "reply_wait" &&
-            (string?)row["continuation"]?["messageId"] == waitId && (long?)row["continuation"]?["sequence"] == waitSequence)
-            .Take(2).ToArray();
-        return matches.Length == 1 ? new(matches[0].Key, (string)matches[0].Value!["generation"]!, waitId, waitSequence, replySequence) : null;
-    }
-
-    internal CoordinatorReplyResume? ResolveCoordinatorReply(IReadOnlyList<JsonObject> batch, string parent)
-    { lock (gate) return ResolveCoordinatorReplyLocked(batch, parent); }
-
     // Every member of the batch is claimed in the same mailbox publication. A lost reply
     // or restart after the claim leaves every member uncertain and ineligible for replay.
-    internal bool TryStartCoordinatorBatch(IReadOnlyList<JsonObject> batch, CoordinatorReplyResume? resume = null, string? parent = null) => WriteCoordinatorBatch(batch, "handoff_started", resume, parent);
+    internal bool TryStartCoordinatorBatch(IReadOnlyList<JsonObject> batch) => WriteCoordinatorBatch(batch, "handoff_started");
 
     internal void CompleteCoordinatorBatch(IReadOnlyList<JsonObject> batch) => WriteCoordinatorBatch(batch, "delivered");
 
-    bool WriteCoordinatorBatch(IReadOnlyList<JsonObject> batch, string disposition, CoordinatorReplyResume? resume = null, string? parent = null)
+    bool WriteCoordinatorBatch(IReadOnlyList<JsonObject> batch, string disposition)
     {
         lock (gate)
         {
             var starting = disposition == "handoff_started";
-            if (starting && resume is not null && (parent is null || ResolveCoordinatorReplyLocked(batch, parent) != resume)) return false;
             var entryCopy = entries.DeepClone().AsArray();
             var assignmentCopy = assignments.DeepClone().AsObject();
-            var waitCopy = replyWaits.DeepClone().AsObject();
             var changed = false;
             foreach (var expected in batch)
             {
@@ -224,14 +188,9 @@ internal sealed partial class MailboxStore
 
                 item[starting ? "started" : "delivered"] = true;
                 if (IsCoordinatorNotice(item)) item["delivery"] = disposition;
-                ApplyWaitDelivery(waitCopy, item, disposition);
                 changed = true;
             }
-            if (changed && starting && resume is not null)
-                assignmentCopy[resume.AssignmentId]!["coordinatorReplyClaim"] = new JsonObject {
-                    ["waitId"] = resume.WaitId, ["waitSequence"] = resume.WaitSequence,
-                    ["replySequence"] = resume.ReplySequence, ["cutoff"] = next };
-            if (changed) Save(entryCopy, next, waits: waitCopy, assigned: assignmentCopy);
+            if (changed) Save(entryCopy, next, assigned: assignmentCopy);
             return changed;
         }
     }

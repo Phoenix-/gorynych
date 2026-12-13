@@ -55,17 +55,9 @@ public sealed class AdapterHostOptions
     public TimeSpan InitializeWait { get; init; } = TimeSpan.FromSeconds(60);
 
     internal ReportStore? ReportStore { get; init; }
-    internal CompletionHostLedger? CompletionHostLedger { get; init; }
-    internal Action? BeforeCompletionAckRecordForTests { get; init; }
-    internal Action? BeforeCompletionRetireRecordForTests { get; init; }
-    internal Func<string, Task>? BeforeCompletionHandlerForTests { get; init; }
-    internal Func<string, Task>? AfterCompletionHandlerForTests { get; init; }
-    internal Action<string>? AfterCompletionHandlerFinallyForTests { get; init; }
     internal Action<ReportCapture>? CaptureOpened { get; init; }
     internal Func<string, SessionRecord?>? NativeReportSession { get; init; }
     internal Action? BeforeProducerEvidence { get; init; }
-    internal Func<Task>? GuardedWriterTakenForTests { get; init; }
-    internal Action<string>? GuardedAbortRefusedForTests { get; init; }
     internal Action? OrderedWriteWaitingForTests { get; init; }
     internal Func<Task>? OrphanBeforeDecisionForTests { get; init; }
     internal Action? TerminalDeferredForTests { get; init; }
@@ -292,8 +284,7 @@ public sealed class AdapterHost
                     && pending.Method == AcpMethods.Agent.SessionPrompt && pending.SessionId is { } pendingSession
                     && DeferTerminal(message, key, pendingSession)) return;
                 if (!forwarded.TryGetValue(key, out request)) return;
-                // Keep a guarded request reserved through durable receipt processing.
-                if (request.GuardedAttempt is null) forwarded.Remove(key);
+                forwarded.Remove(key);
                 Track(request, message);
                 if (request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } sessionId)
                 {
@@ -311,22 +302,9 @@ public sealed class AdapterHost
                         if (report["_meta"] is not JsonObject deliveryMeta) report["_meta"] = deliveryMeta = new JsonObject();
                         deliveryMeta[GorynychProtocol.MetaReportDelivery] = delivery.DeepClone();
                     }
-                    if (request.AskId is { } askId) report["askId"] = askId;
-                    if (request.Opinion is { } opinion) report["opinion"] = opinion;
-                    if (request.AskId is not null && request.From is { } from) report["from"] = from;
                     if (message["result"] is { } r) report["result"] = r.DeepClone();
                     if (message["error"] is { } e) report["error"] = e.DeepClone();
                     ended = Number(Notification(GorynychProtocol.MethodTurnEnded, report));
-                }
-                // So is the answer to a question the agent took by its own way in (Claude's channel):
-                // the conductor that asked may be gone, and the next one gives it to the asker.
-                else if (request.Method == GorynychProtocol.MethodOpinion && request.AskId is { } askId && request.SessionId is { } asked)
-                {
-                    var report = new JsonObject { ["sessionId"] = asked, ["askId"] = askId };
-                    if (request.From is { } from) report["from"] = from;
-                    if (message["result"] is { } r) report["result"] = r.DeepClone();
-                    if (message["error"] is { } e) report["error"] = e.DeepClone();
-                    ended = Number(Notification(GorynychProtocol.MethodAskAnswered, report));
                 }
                 // An accepted steer is kept before its answer, like a turn's end: a conductor that
                 // journals it and then goes without recording the reply finds it after its cursor.
@@ -351,66 +329,6 @@ public sealed class AdapterHost
         finally
         {
             sendGate.Release();
-        }
-        if (request.GuardedAttempt is { } guardedAttempt && request.GuardedIdentity is { } guardedIdentity && options.CompletionHostLedger is { } guardedStore)
-        {
-            try
-            {
-                if (message["error"] is not null) { /* Admission remains unresolved; never retry it. */ }
-                else if (request.GuardedIsAbort && message["result"]?["_meta"] is JsonObject abort && Text(abort["state"]) is "confirmed_precommit" or "already_committed")
-                {
-                    guardedStore.RecordAbort(guardedAttempt, guardedIdentity, abort);
-                    var retained = guardedStore.ReadAttempt(guardedAttempt)!;
-                    retained["attemptId"] = guardedAttempt;
-                    message["result"] = new JsonObject { ["_meta"] = retained };
-                }
-                else if (request.GuardedRetireRevision is { } retireRevision && message["result"]?["_meta"] is JsonObject retired && Text(retired["state"]) == "retired")
-                {
-                    options.BeforeCompletionRetireRecordForTests?.Invoke();
-                    var retained = guardedStore.RecordRetire(guardedAttempt, guardedIdentity, retireRevision, retired);
-                    retained["adapterState"] = "retired";
-                    message["result"] = new JsonObject { ["_meta"] = retained };
-                }
-                else if (request.GuardedAckRevision is { } ackRevision && message["result"]?["_meta"] is JsonObject ack && Text(ack["state"]) == "acknowledged")
-                {
-                    options.BeforeCompletionAckRecordForTests?.Invoke();
-                    var retained = guardedStore.RecordAck(guardedAttempt, guardedIdentity, ackRevision, ack);
-                    retained["adapterState"] = "acknowledged";
-                    message["result"] = new JsonObject { ["_meta"] = retained };
-                }
-                else if (!request.GuardedIsAbort && request.GuardedAckRevision is null && request.GuardedRetireRevision is null && message["result"]?["_meta"] is JsonObject facts && Text(facts["state"]) == "receipt" && Text(facts["attemptId"]) == guardedAttempt)
-                {
-                    var retained = guardedStore.Record(guardedAttempt, guardedIdentity, facts);
-                    retained["adapterState"] = "observed";
-                    message["result"] = new JsonObject { ["_meta"] = retained };
-                }
-                else
-                {
-                    var retained = guardedStore.ReadAttempt(guardedAttempt) ?? new JsonObject();
-                    retained["adapterState"] = "unknown";
-                    message["result"] = new JsonObject { ["_meta"] = retained };
-                }
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException)
-            {
-                message.Remove("result");
-                message["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = "Guarded receipt persistence unresolved; do not retry input: " + e.Message };
-            }
-        }
-        if (request.GuardedAttempt is not null)
-        {
-            lock (state) forwarded.Remove(key);
-            await sendGate.WaitAsync();
-            try
-            {
-                lock (state)
-                    if (current != request.Connection || request.Connection.IsLost || !request.Connection.AcceptsCompletionGuarded ||
-                        request.Connection.CompletionGuardedEpoch != request.GuardedEpoch) return;
-                message["id"] = request.ConductorId.DeepClone();
-                await TryWriteAsync(request.Connection, message);
-            }
-            finally { sendGate.Release(); }
-            return;
         }
         if (request.ClaudeObservationAdmission is { } queryAdmission)
         {
@@ -1104,27 +1022,6 @@ public sealed class AdapterHost
                 var id = message["id"];
                 if (method is null) await ConductorAnsweredAsync(connection, id, message);
                 else if (id is null) await ConductorNotifiedAsync(connection, method, message);
-                else if (options.CompletionHostLedger is not null && method is (GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort))
-                {
-                    // Abort and retire must remain available while a submit waits at its writer.
-                    var abort = method is GorynychProtocol.MethodHostCompletionGuardedAbort or GorynychProtocol.MethodHostCompletionGuardedRetire;
-                    GuardedLease? lease = null;
-                    lock (state)
-                    {
-                        var alreadyForwarded = forwarded.Values.Any(f => f.Connection == connection && f.GuardedAttempt is not null &&
-                            (f.GuardedIsAbort || f.GuardedRetireRevision is not null) == abort);
-                        var occupied = abort ? connection.GuardedAbortLease : connection.CompletionGuardedLease;
-                        if (!alreadyForwarded && occupied is null)
-                        {
-                            lease = new GuardedLease(this, connection, abort);
-                            if (abort) connection.GuardedAbortLease = lease; else connection.CompletionGuardedLease = lease;
-                        }
-                    }
-                    if (lease is null)
-                        await TryWriteAsync(connection, new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(),
-                            ["error"] = new JsonObject { ["code"] = JsonRpcException.InvalidRequest, ["message"] = "Guarded bridge busy" } });
-                    else _ = HandleCompletionGuardedRequestAsync(connection, id.DeepClone(), method, message, lease);
-                }
                 else await ConductorAsksAsync(connection, id, method, message);
             }
         }
@@ -1134,25 +1031,6 @@ public sealed class AdapterHost
             Log($"the connection to the conductor failed: {e.GetType().Name}: {e.Message}");
         }
         await LostAsync(connection);
-    }
-
-    // A bounded detached operation keeps the private host reader responsive. Keeping the reader live lets it
-    // observe disconnect and capability changes while a guarded write is waiting for a gate.
-    async Task HandleCompletionGuardedRequestAsync(Connection connection, JsonNode id, string method, JsonObject message, GuardedLease lease)
-    {
-        try
-        {
-            if (options.BeforeCompletionHandlerForTests is { } before) await before(method);
-            await ConductorAsksAsync(connection, id, method, message, lease);
-            if (options.AfterCompletionHandlerForTests is { } barrier) await barrier(method);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException)
-        {
-            lease.Release();
-            await TryWriteAsync(connection, new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(),
-                ["error"] = new JsonObject { ["code"] = JsonRpcException.InternalError, ["message"] = "Guarded bridge unresolved" } });
-        }
-        finally { lease.Release(); options.AfterCompletionHandlerFinallyForTests?.Invoke(method); }
     }
 
     async Task ConductorAnsweredAsync(Connection connection, JsonNode? id, JsonObject message)
@@ -1179,9 +1057,7 @@ public sealed class AdapterHost
             meta?.Remove("gorynych/cancelOrigin");
             if (origin is "client" or "service" or "parent") { cancelSession = cancelled; cancelOrigin = origin; }
         }
-        if (method is GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation or
-            GorynychProtocol.MethodCompletionGuardedSubmit or GorynychProtocol.MethodCompletionGuardedStatus or GorynychProtocol.MethodCompletionGuardedAck or GorynychProtocol.MethodCompletionGuardedRetire or GorynychProtocol.MethodCompletionGuardedAbort or
-            GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort) return;
+        if (method is GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } session && ClaudeObservationSupported(connection))
         {
             await sendGate.WaitAsync();
@@ -1207,163 +1083,9 @@ public sealed class AdapterHost
             ordered: cancelledNative is not null);
     }
 
-    async Task ConductorAsksAsync(Connection connection, JsonNode id, string method, JsonObject message, GuardedLease? lease = null)
+    async Task ConductorAsksAsync(Connection connection, JsonNode id, string method, JsonObject message)
     {
-        Task<bool> RespondAsync(JsonObject response) { lease?.Release(); return TryWriteAsync(connection, response); }
-        JsonObject? guardedIdentity = null;
-        long? guardedAdmissionNumber = null, guardedEpoch = null, guardedWriteAdmission = null, guardedAckRevision = null, guardedRetireRevision = null;
-        string? guardedAttempt = null;
-        var guardedIsAbort = method == GorynychProtocol.MethodHostCompletionGuardedAbort;
-        var guardedIsRetire = method == GorynychProtocol.MethodHostCompletionGuardedRetire;
-        if (method is GorynychProtocol.MethodCompletionGuardedSubmit or GorynychProtocol.MethodCompletionGuardedStatus or GorynychProtocol.MethodCompletionGuardedAck or GorynychProtocol.MethodCompletionGuardedRetire or GorynychProtocol.MethodCompletionGuardedAbort)
-        {
-            await RespondAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(),
-                ["error"] = new JsonObject { ["code"] = JsonRpcException.MethodNotFound, ["message"] = "Private adapter method" } });
-            return;
-        }
-        if (method is GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort)
-        {
-            try
-            {
-                var store = options.CompletionHostLedger ?? throw new InvalidOperationException("Completion bridge disabled");
-                var p = message["params"] as JsonObject ?? throw new ArgumentException("Missing params");
-                var meta = p["_meta"] as JsonObject ?? throw new ArgumentException("Missing metadata");
-                string Field(string key, int max = 256) => Text(meta[key]) is { Length: > 0 } value && value.Length <= max
-                    ? value : throw new ArgumentException("Invalid " + key);
-                var session = Field("sessionId"); guardedAttempt = Field("attemptId", 32);
-                if (!Guid.TryParseExact(guardedAttempt, "N", out _) || guardedAttempt != guardedAttempt.ToLowerInvariant()) throw new ArgumentException("Invalid attempt");
-                await sendGate.WaitAsync();
-                try
-                {
-                    lock (state)
-                        if (current != connection || connection.IsLost || !connection.AcceptsCompletionGuarded || options.Adapter != "claude" ||
-                            !live.Contains(session) || subagents.RootOf(session) is not null ||
-                            initialize?["_meta"]?[GorynychProtocol.CapCompletionGuardedAdapter]?.GetValue<bool>() != true)
-                            throw new InvalidOperationException("Completion bridge unavailable");
-                    if (method == GorynychProtocol.MethodHostCompletionGuardedSubmit)
-                    {
-                        var prompt = Field("promptId"); var native = Field("nativeUuid"); var stream = Field("stream");
-                        if (!Guid.TryParseExact(native, "D", out _) || !Guid.TryParseExact(stream, "N", out _) ||
-                            options.HostId.Length is < 1 or > 256 || options.Generation?.Key is not { Length: > 0 and <= 256 })
-                            throw new ArgumentException("Invalid process or host identity");
-                        var assignment = Field("assignmentId"); var assignmentGeneration = Field("assignmentGeneration"); var owner = Field("ownerId");
-                        var project = Field("projectKey", 512); var group = Field("groupId");
-                        var producerStart = ProcessIncarnation.Read(Environment.ProcessId);
-                        var text = Field("text", 32000);
-                        if (meta["assignmentRevision"] is not JsonValue ar || !ar.TryGetValue<long>(out var assignmentRevision) || assignmentRevision <= 0 ||
-                            meta["observationRevision"] is not JsonValue ov || !ov.TryGetValue<long>(out var observationRevision) || observationRevision < 0)
-                            throw new ArgumentException("Invalid revision");
-                        var instance = Field("groupInstance"); var ledgerStream = Field("ledgerStream");
-                        if (meta["ledgerNumber"] is not JsonValue lv || !lv.TryGetValue<long>(out var ledgerNumber) || ledgerNumber < 1 ||
-                            !Guid.TryParseExact(ledgerStream, "N", out _)) throw new ArgumentException("Invalid ledger identity");
-                        var binding = new CompletionReminderBinding(project, group, instance, prompt, native, stream, observationRevision,
-                            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))),
-                            options.HostId, options.Generation!.Key, producerStart is null ? null : Environment.ProcessId, producerStart);
-                        if (!binding.Valid()) throw new ArgumentException("Invalid completion binding");
-                        guardedIdentity = CompletionHostLedger.Identity("delegation", assignment, owner, session, assignmentGeneration,
-                            assignmentRevision, guardedAttempt, binding, ledgerStream, ledgerNumber);
-                        foreach (var field in guardedIdentity)
-                            if (!JsonNode.DeepEquals(meta[field.Key], field.Value)) throw new InvalidOperationException("Submit identity mismatch: " + field.Key);
-                        var existingAttempt = store.ReadAttempt(guardedAttempt) ?? throw new InvalidOperationException("No durable admission");
-                        if (!JsonNode.DeepEquals(existingAttempt["identity"], guardedIdentity) ||
-                            (long?)existingAttempt["number"] != ledgerNumber || (string?)existingAttempt["state"] != "admitted" ||
-                            (bool?)existingAttempt["forwardStarted"] != false)
-                            throw new InvalidOperationException("Admission unavailable or already forwarded");
-                        lock (state)
-                            if (!claudeObservations.TryGetValue(session, out var previous) || previous.Owner != connection || previous.Prompt != prompt ||
-                                idleAdmissions.GetValueOrDefault(session) != previous.Admission)
-                                throw new InvalidOperationException("No matching live prompt admission");
-                            else guardedAdmissionNumber = previous.Admission;
-                        method = GorynychProtocol.MethodCompletionGuardedSubmit;
-                    }
-                    else
-                    {
-                        var row = store.ReadAttempt(guardedAttempt);
-                        if (row is null) throw new InvalidOperationException("Unknown attempt");
-                        guardedIdentity = row["identity"] as JsonObject ?? throw new InvalidDataException("Invalid identity");
-                        foreach (var field in guardedIdentity)
-                            if (!JsonNode.DeepEquals(field.Value, meta[field.Key])) throw new InvalidOperationException("Status identity mismatch");
-                        if (guardedIsAbort)
-                        {
-                            foreach (var field in new[] { "hostId", "hostGeneration", "producerPid", "producerStart", "projectKey", "groupId", "groupInstance", "source", "digest", "ledgerStream", "ledgerNumber" })
-                                if (!JsonNode.DeepEquals(guardedIdentity[field], meta[field])) throw new InvalidOperationException("Abort identity mismatch");
-                            if (Text(guardedIdentity["hostId"]) != options.HostId || Text(guardedIdentity["hostGeneration"]) != options.Generation?.Key)
-                            {
-                                row["abortState"] = "unresolved";
-                                await RespondAsync(Response(id, new JsonObject { ["_meta"] = row })); return;
-                            }
-                            // A matching name and generation do not identify a restarted OS
-                            // producer. Only the original instance can fence its live adapter.
-                            var producerStart = Text(guardedIdentity["producerStart"]);
-                            if ((int?)guardedIdentity["producerPid"] != Environment.ProcessId || producerStart is null ||
-                                !CompletionReminderBinding.CanonicalProducerStart(producerStart) ||
-                                producerStart != ProcessIncarnation.Read(Environment.ProcessId))
-                            {
-                                row["abortState"] = "unresolved";
-                                await RespondAsync(Response(id, new JsonObject { ["_meta"] = row })); return;
-                            }
-                            if ((string?)row["abortVerdict"] is "confirmed_precommit" or "already_committed")
-                            {
-                                row["attemptId"] = guardedAttempt;
-                                await RespondAsync(Response(id, new JsonObject { ["_meta"] = row })); return;
-                            }
-                            var verdict = store.AbortBeforeForward(guardedAttempt, guardedIdentity);
-                            if (verdict != "needs_adapter")
-                            {
-                                row = store.ReadAttempt(guardedAttempt)!; row["attemptId"] = guardedAttempt;
-                                await RespondAsync(Response(id, new JsonObject { ["_meta"] = row })); return;
-                            }
-                        }
-                        if (method == GorynychProtocol.MethodHostCompletionGuardedAck)
-                        {
-                            if (meta["receiptRevision"] is not JsonValue rv || !rv.TryGetValue<long>(out var requestedRevision) || requestedRevision < 0)
-                                throw new ArgumentException("Invalid receipt revision");
-                            guardedAckRevision = requestedRevision;
-                            row = store.PrepareAck(guardedAttempt, guardedIdentity, requestedRevision);
-                            if ((long?)row["ackRevision"] == requestedRevision)
-                            {
-                                await RespondAsync(Response(id, new JsonObject { ["_meta"] = row }));
-                                return;
-                            }
-                        }
-                        if (guardedIsRetire)
-                        {
-                            if (meta["receiptRevision"] is not JsonValue rv || !rv.TryGetValue<long>(out var requestedRevision) || requestedRevision < 0)
-                                throw new ArgumentException("Invalid receipt revision");
-                            guardedRetireRevision = requestedRevision;
-                            row = store.PrepareRetire(guardedAttempt, guardedIdentity, requestedRevision);
-                            if ((long?)row["retiredRevision"] == requestedRevision)
-                            {
-                                row["adapterState"] = "retired";
-                                await RespondAsync(Response(id, new JsonObject { ["_meta"] = row })); return;
-                            }
-                        }
-                        var originalStart = Text(guardedIdentity["producerStart"]);
-                        if (Text(guardedIdentity["hostId"]) != options.HostId || Text(guardedIdentity["hostGeneration"]) != options.Generation?.Key ||
-                            (int?)guardedIdentity["producerPid"] != Environment.ProcessId || originalStart is null ||
-                            !CompletionReminderBinding.CanonicalProducerStart(originalStart) || originalStart != ProcessIncarnation.Read(Environment.ProcessId))
-                        {
-                            row["adapterState"] = "unknown";
-                            await RespondAsync(Response(id, new JsonObject { ["_meta"] = row }));
-                            return;
-                        }
-                        guardedIdentity = (JsonObject)guardedIdentity.DeepClone();
-                        method = guardedIsAbort ? GorynychProtocol.MethodCompletionGuardedAbort : guardedIsRetire ? GorynychProtocol.MethodCompletionGuardedRetire : guardedAckRevision is null ? GorynychProtocol.MethodCompletionGuardedStatus : GorynychProtocol.MethodCompletionGuardedAck;
-                    }
-                    meta["digest"] = guardedIdentity!["digest"]!.DeepClone();
-                    guardedEpoch = connection.CompletionGuardedEpoch;
-                    p["sessionId"] = session;
-                    message["method"] = method;
-                }
-                finally { sendGate.Release(); }
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException)
-            {
-                await RespondAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(),
-                    ["error"] = new JsonObject { ["code"] = JsonRpcException.InvalidRequest, ["message"] = "Guarded bridge unresolved: " + e.Message } });
-                return;
-            }
-        }
+        Task<bool> RespondAsync(JsonObject response) => TryWriteAsync(connection, response);
         string? observationSession = null, observationPrompt = null;
         long? observationAdmission = null, observationCapabilityEpoch = null;
         if (method == GorynychProtocol.MethodClaudePromptObservation)
@@ -1503,11 +1225,6 @@ public sealed class AdapterHost
                 initMeta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
                 if (options.PeerTerminal && options.ReportStore is not null && (options.Adapter is "claude" or "codex" or "claude-acp"))
                     initMeta[GorynychProtocol.CapPeerTerminalReceiver] = true;
-                var acceptsCompletionGuarded = options.CompletionHostLedger is not null && initMeta[GorynychProtocol.CapHostCompletionGuarded] is JsonValue testValue && testValue.TryGetValue<bool>(out var testAccepted) && testAccepted;
-                initMeta.Remove(GorynychProtocol.CapHostCompletionGuarded);
-                initMeta.Remove(GorynychProtocol.CapCompletionGuardedReceiver);
-                if (options.Adapter == "claude" && options.CompletionHostLedger is not null)
-                    initMeta[GorynychProtocol.CapCompletionGuardedReceiver] = true;
                 var acceptsClaude = initMeta[GorynychProtocol.CapHostClaudePromptObservation] is JsonValue requestedClaude && requestedClaude.TryGetValue<bool>(out var acceptedClaude) && acceptedClaude;
                 await sendGate.WaitAsync();
                 try
@@ -1515,8 +1232,6 @@ public sealed class AdapterHost
                     lock (state)
                     {
                         connection.ClaudeObservationEpoch++;
-                        connection.CompletionGuardedEpoch++;
-                        connection.AcceptsCompletionGuarded = acceptsCompletionGuarded;
                         connection.AcceptsClaudeObservation = acceptsClaude;
                         foreach (var session in claudeObservations.Where(p => p.Value.Owner == connection).Select(p => p.Key).ToArray()) claudeObservations.Remove(session);
                     }
@@ -1600,8 +1315,8 @@ public sealed class AdapterHost
         Exception? refusal = null;
         JsonObject? admissionRevocation = null;
         var sharedIdleAdmission = IsHistoryOperation(method) || method is AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete;
-        var claudeInputAdmission = method is GorynychProtocol.MethodSteering or GorynychProtocol.MethodNote or GorynychProtocol.MethodOpinion or GorynychProtocol.MethodReportNote or GorynychProtocol.MethodCompletionGuardedSubmit;
-        var idleAdmissionGate = sessionId is not null && ((guardedAttempt is not null) || (IdleSupported(connection) && sharedIdleAdmission) ||
+        var claudeInputAdmission = method is GorynychProtocol.MethodSteering or GorynychProtocol.MethodNote or GorynychProtocol.MethodReportNote;
+        var idleAdmissionGate = sessionId is not null && ((IdleSupported(connection) && sharedIdleAdmission) ||
             (ClaudeObservationSupported(connection) && (sharedIdleAdmission || claudeInputAdmission)));
         if (idleAdmissionGate) await sendGate.WaitAsync();
         try
@@ -1611,10 +1326,6 @@ public sealed class AdapterHost
               try
               {
                 if (stopping.IsCancellationRequested) throw new InvalidOperationException("The host is stopping");
-                if (guardedAttempt is not null && (current != connection || connection.IsLost || !connection.AcceptsCompletionGuarded ||
-                    guardedEpoch != connection.CompletionGuardedEpoch || sessionId is null || !live.Contains(sessionId) ||
-                    method == GorynychProtocol.MethodCompletionGuardedSubmit && (guardedAdmissionNumber is null || idleAdmissions.GetValueOrDefault(sessionId) != guardedAdmissionNumber)))
-                    throw new InvalidOperationException("Guarded admission changed before forwarding");
                 var history = IsHistoryOperation(method);
                 long? idleAdmission = null;
                 if (idleAdmissionGate && sessionId is not null && (sharedIdleAdmission || claudeInputAdmission))
@@ -1626,7 +1337,6 @@ public sealed class AdapterHost
                     else idleAdmissions[sessionId] = ++nextIdleAdmission;
 
                     if (method == AcpMethods.Agent.SessionPrompt && idleAdmissions.TryGetValue(sessionId, out var admitted)) idleAdmission = admitted;
-                    if (method == GorynychProtocol.MethodCompletionGuardedSubmit && idleAdmissions.TryGetValue(sessionId, out var guardedAdmission)) guardedWriteAdmission = guardedAdmission;
                 }
                 if (sessionId is not null && (history || method == AcpMethods.Agent.SessionPrompt) &&
                     forwarded.Values.Any(f => f.SessionId == sessionId && f.Capture is not null))
@@ -1664,7 +1374,6 @@ public sealed class AdapterHost
                 forwarded[key] = new Forwarded
                 {
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
-                GuardedAttempt = guardedAttempt, GuardedIdentity = guardedIdentity, GuardedEpoch = guardedEpoch, GuardedWriteAdmission = guardedWriteAdmission, GuardedAckRevision = guardedAckRevision, GuardedRetireRevision = guardedRetireRevision, GuardedIsAbort = guardedIsAbort,
                 ClaudeObservationAdmission = observationAdmission,
                 ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
@@ -1674,16 +1383,11 @@ public sealed class AdapterHost
                 TurnKind = reportId is not null ? "work" : Text(@params?["_meta"]?[GorynychProtocol.MetaOrigin]) == "report" ? "report" : "unknown",
                 ModeId = method == AcpMethods.Agent.SessionSetMode ? Text(@params?["modeId"]) : null,
                 ModelId = method == "session/set_model" ? Text(@params?["modelId"]) : null,
-                AskId = Text(@params?["_meta"]?[GorynychProtocol.MetaAskId]) ?? Text(@params?["askId"]), // a prompt's _meta; _gorynych/opinion's params
-                Opinion = Text(@params?["_meta"]?[GorynychProtocol.MetaOpinion]),
-                From = Text(@params?["_meta"]?[GorynychProtocol.MetaFromSessionId]),
                 MessageId = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaMessageId]) : null,
                 SteerOrigin = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaSteerOrigin]) : null,
                 SteerMailboxMeta = method == GorynychProtocol.MethodSteering ? @params?["_meta"]?["gorynych/steerMailboxMeta"]?.DeepClone() as JsonObject : null,
                 Prompt = method == GorynychProtocol.MethodSteering ? @params?["prompt"]?.DeepClone() as JsonArray : null,
                 };
-                // Transfer to forwarded while holding the same lock used by admission.
-                lease?.Release();
               }
               catch
               {
@@ -1715,13 +1419,7 @@ public sealed class AdapterHost
             return;
         }
         message["id"] = key;
-        if (guardedAttempt is not null)
-        {
-            if (!await WriteCompletionGuardedToAgentAsync(message, connection, key, guardedEpoch, guardedIsAbort))
-                await RespondAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(),
-                    ["error"] = new JsonObject { ["code"] = JsonRpcException.InvalidRequest, ["message"] = "Guarded admission unresolved" } });
-        }
-        else if (method == AcpMethods.Agent.SessionClose && sessionId is not null)
+        if (method == AcpMethods.Agent.SessionClose && sessionId is not null)
         {
             // Order a successful close write before any resulting native end notification.
             var native = CapturedNativeTurn(sessionId);
@@ -1963,10 +1661,6 @@ public sealed class AdapterHost
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportId] = f.Value.ReportId,
                             [GorynychProtocol.MetaHostTurnKind] = f.Value.TurnKind,
                             [GorynychProtocol.MetaReportDelivery] = f.Value.Delivery?.DeepClone() } }).ToArray()),
-                // The questions the agent is answering, by turn or by its own way in: the next conductor waits for their answers.
-                ["asks"] = new JsonArray(forwarded.Values.Where(f => f.AskId is not null && f.SessionId is not null
-                        && f.Method is AcpMethods.Agent.SessionPrompt or GorynychProtocol.MethodOpinion)
-                    .Select(f => (JsonNode)new JsonObject { ["sessionId"] = f.SessionId, ["askId"] = f.AskId, ["opinion"] = f.Opinion, ["from"] = f.From }).ToArray()),
                 ["buffered"] = new JsonArray(buffer.Select(b => b.SessionId).Distinct(StringComparer.Ordinal).Select(s => (JsonNode)s).ToArray()),
                 ["requests"] = asked.Count,
                 ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } },
@@ -2053,11 +1747,6 @@ public sealed class AdapterHost
         meta.Remove(GorynychProtocol.CapHostPeerTerminal);
         if (options.PeerTerminal && (options.Adapter is "claude" or "codex" or "claude-acp") && options.ReportStore is not null && peerAdapter)
             meta[GorynychProtocol.CapHostPeerTerminal] = true;
-        meta.Remove(GorynychProtocol.CapHostCompletionGuarded);
-        var guardedAdapter = meta[GorynychProtocol.CapCompletionGuardedAdapter] is JsonValue tv && tv.TryGetValue<bool>(out var ts) && ts;
-        meta.Remove(GorynychProtocol.CapCompletionGuardedAdapter);
-        if (options.CompletionHostLedger is not null && connection.AcceptsCompletionGuarded && options.Adapter == "claude" && guardedAdapter)
-            meta[GorynychProtocol.CapHostCompletionGuarded] = true;
         meta.Remove(GorynychProtocol.CapHostBackgroundEvidence);
         meta.Remove(GorynychProtocol.CapHostCodexProvisionalIdle);
         meta.Remove(GorynychProtocol.CapHostClaudePromptObservation);
@@ -2080,90 +1769,6 @@ public sealed class AdapterHost
                 ["durableRouting"] = (bool?)result["_meta"]?[GorynychProtocol.CapReportNoteAck] == true };
         result["_meta"] = meta;
         return result;
-    }
-
-    // Commit the frame under the ordered current-connection gate after taking the adapter writer.
-    // Never hold either host state lock across I/O. A lost/downgraded connection leaves the
-    // already durable attempt unresolved and cannot cause a second forward.
-    async Task<bool> WriteCompletionGuardedToAgentAsync(JsonObject message, Connection connection, long key, long? epoch, bool isAbort)
-    {
-        var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
-        if (isAbort && !agentGate.Wait(0))
-        { ObserveGuardedGateForTests(agentGate, "agent writer"); lock (state) forwarded.Remove(key); return false; }
-        if (!isAbort)
-        {
-            var waiting = agentGate.WaitAsync();
-            await waiting;
-        }
-        try
-        {
-            bool submitting;
-            lock (state) submitting = forwarded.TryGetValue(key, out var pending) && pending.Method == GorynychProtocol.MethodCompletionGuardedSubmit;
-            if (submitting && options.GuardedWriterTakenForTests is { } held) await held();
-            if (isAbort && !sendGate.Wait(0))
-            { ObserveGuardedGateForTests(sendGate, "connection sender"); lock (state) forwarded.Remove(key); return false; }
-            if (!isAbort) await sendGate.WaitAsync();
-            ValueTask write;
-            try
-            {
-                Forwarded guardedRequest;
-                lock (state)
-                {
-                    if (stopping.IsCancellationRequested || current != connection || connection.IsLost ||
-                        !connection.AcceptsCompletionGuarded || connection.CompletionGuardedEpoch != epoch ||
-                        !forwarded.TryGetValue(key, out guardedRequest!) || guardedRequest.SessionId is not { } session ||
-                        !live.Contains(session) || subagents.RootOf(session) is not null ||
-                        guardedRequest.Method == GorynychProtocol.MethodCompletionGuardedSubmit &&
-                            (guardedRequest.GuardedWriteAdmission is null || idleAdmissions.GetValueOrDefault(session) != guardedRequest.GuardedWriteAdmission))
-                    {
-                        if (isAbort) options.GuardedAbortRefusedForTests?.Invoke("route or admission changed");
-                        forwarded.Remove(key);
-                        return false;
-                    }
-                }
-                if (guardedRequest.Method == GorynychProtocol.MethodCompletionGuardedSubmit)
-                {
-                    try
-                    {
-                        if (guardedRequest.GuardedAttempt is null || guardedRequest.GuardedIdentity is null || options.CompletionHostLedger is null ||
-                            !options.CompletionHostLedger.BeginForward(guardedRequest.GuardedAttempt, guardedRequest.GuardedIdentity))
-                        { lock (state) forwarded.Remove(key); return false; }
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException)
-                    { lock (state) forwarded.Remove(key); return false; }
-                }
-                write = agent.Output.WriteAsync(bytes);
-            }
-            finally { sendGate.Release(); }
-            await write;
-            await agent.Output.FlushAsync();
-            return true;
-        }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or NotSupportedException or InvalidOperationException)
-        {
-            lock (state) forwarded.Remove(key);
-            ended.TrySetResult(0);
-            return false;
-        }
-        finally { agentGate.Release(); }
-    }
-
-    // Fixture-only observation of the exact gate that refused a non-blocking abort. The
-    // host's production decision remains fail-closed; tests may wait for that gate to clear.
-    void ObserveGuardedGateForTests(SemaphoreSlim gate, string name)
-    {
-        if (options.GuardedAbortRefusedForTests is not { } report) return;
-        report($"blocked:{name}");
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await gate.WaitAsync(stopping.Token);
-                gate.Release();
-                report($"released:{name}");
-            }
-            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
-        });
     }
 
     async Task WriteToAgentAsync(JsonObject message, Action? written = null, bool ordered = false)
@@ -2261,13 +1866,6 @@ public sealed class AdapterHost
     /// <summary>A conductor's request on its way to the agent.</summary>
     sealed class Forwarded
     {
-        public string? GuardedAttempt { get; init; }
-        public JsonObject? GuardedIdentity { get; init; }
-        public long? GuardedEpoch { get; init; }
-        public long? GuardedWriteAdmission { get; init; }
-        public long? GuardedAckRevision { get; init; }
-        public long? GuardedRetireRevision { get; init; }
-        public bool GuardedIsAbort { get; init; }
         public required Connection Connection { get; init; }
         public required JsonNode ConductorId { get; init; }
         public required string Method { get; init; }
@@ -2293,15 +1891,6 @@ public sealed class AdapterHost
         public string? ModeId { get; init; }
         public string? ModelId { get; init; }
 
-        /// <summary>The asker's name for the question this request carries (<c>gorynych/askId</c>): an opinion, by channel or in a turn.</summary>
-        public string? AskId { get; init; }
-
-        /// <summary>For an opinion asked in a turn: its <c>message_id</c> (<c>gorynych/opinion</c>), which the agent's reply names.</summary>
-        public string? Opinion { get; init; }
-
-        /// <summary>For an opinion: the session that asks (<c>gorynych/fromSessionId</c>), which alone takes the answer from the next service.</summary>
-        public string? From { get; init; }
-
         /// <summary>For a steer: the service message ID under which its content is journaled and kept natively.</summary>
         public string? MessageId { get; init; }
 
@@ -2324,22 +1913,6 @@ public sealed class AdapterHost
         public long? ConductorId { get; set; }
     }
 
-    // A release belongs to one admission, never to a subsequent use of the lane.
-    sealed class GuardedLease(AdapterHost owner, Connection connection, bool abort)
-    {
-        public void Release()
-        {
-            lock (owner.state)
-            {
-                if (abort)
-                {
-                    if (ReferenceEquals(connection.GuardedAbortLease, this)) connection.GuardedAbortLease = null;
-                }
-                else if (ReferenceEquals(connection.CompletionGuardedLease, this)) connection.CompletionGuardedLease = null;
-            }
-        }
-    }
-
     sealed class Connection(long number, Stream input, Stream output)
     {
         public long Number { get; } = number;
@@ -2351,9 +1924,6 @@ public sealed class AdapterHost
         public TaskCompletionSource Gone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public long NextAsk;
         public bool AcceptsIdle;
-        public GuardedLease? CompletionGuardedLease, GuardedAbortLease;
-        public bool AcceptsCompletionGuarded;
-        public long CompletionGuardedEpoch;
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;
         public bool IsLost => Lost.IsCancellationRequested;

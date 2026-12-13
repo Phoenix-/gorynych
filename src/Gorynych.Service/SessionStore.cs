@@ -45,7 +45,7 @@ public sealed class SessionRecord
 
 
     /// <summary>
-    /// Made by <c>session/new</c> and not prompted yet (nor asked for an opinion). Clients such
+    /// Made by <c>session/new</c> and not prompted yet. Clients such
     /// as Zed create sessions eagerly, so the service deletes a draft when it is closed or its
     /// clients leave, and sweeps drafts left over from an earlier run at start.
     /// </summary>
@@ -179,7 +179,11 @@ public sealed partial class SessionStore
         try
         {
             var list = JsonSerializer.Deserialize(File.ReadAllText(path), ServiceJsonContext.Default.ListSessionRecord) ?? [];
-            foreach (var r in list) records[r.SessionId] = r;
+            foreach (var r in list)
+            {
+                r.SpawnAssignment?.Remove("continuation");
+                records[r.SessionId] = r;
+            }
         }
         catch (JsonException e)
         {

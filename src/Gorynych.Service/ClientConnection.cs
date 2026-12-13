@@ -302,10 +302,10 @@ internal sealed class ClientConnection
                 return await conductor.SteeringAsync(this, request, ct);
             case AcpMethods.Agent.SessionClose:
                 var closing = RequireSession(request);
-                return await conductor.CompletionParticipantMutationAsync(closing, () => conductor.CloseAsync(this, closing, ct), ct);
+                return await conductor.CloseAsync(this, closing, ct);
             case AcpMethods.Agent.SessionDelete:
                 var deleting = RequireSession(request);
-                return await conductor.CompletionParticipantMutationAsync(deleting, () => conductor.DeleteAsync(deleting, ct), ct);
+                return await conductor.DeleteAsync(deleting, ct);
             case GorynychProtocol.MethodStatus:
                 // An explicit status check is a bounded recovery opportunity after storage heals.
                 conductor.QueueReportDeliveries();
@@ -321,9 +321,7 @@ internal sealed class ClientConnection
                 return await conductor.UiMetadataAsync(this, request.Method, request.Params, ct);
             case GorynychProtocol.MethodStop:
                 ServiceLog.Info($"{Rpc.Name}: asked for a management stop");
-                var affectsClaude = (bool?)request.Params?["all"] == true ||
-                    request.Params?["agents"] is JsonArray stopped && stopped.Any(a => (string?)a == "claude");
-                return await conductor.CompletionServiceMutationAsync(affectsClaude, () => conductor.StopAsync(request), ct);
+                return await conductor.StopAsync(request);
             case GorynychProtocol.MethodStart:
                 ServiceLog.Info($"{Rpc.Name}: asked to start adapters");
                 return conductor.Start(request);
@@ -339,61 +337,27 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodHostReportNoteReceipt:
             case GorynychProtocol.MethodCodexProvisionalIdle:
             case GorynychProtocol.MethodHostCodexProvisionalIdle:
-            case GorynychProtocol.MethodCompletionGuardedSubmit:
-            case GorynychProtocol.MethodCompletionGuardedStatus:
-            case GorynychProtocol.MethodCompletionGuardedAck:
-            case GorynychProtocol.MethodCompletionGuardedRetire:
-            case GorynychProtocol.MethodCompletionGuardedAbort:
-            case GorynychProtocol.MethodHostCompletionGuardedSubmit:
-            case GorynychProtocol.MethodHostCompletionGuardedStatus:
-            case GorynychProtocol.MethodHostCompletionGuardedAck:
-            case GorynychProtocol.MethodHostCompletionGuardedRetire:
-            case GorynychProtocol.MethodHostCompletionGuardedAbort:
             case GorynychProtocol.MethodClaudePromptObservation:
             case GorynychProtocol.MethodHostClaudePromptObservation:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
-            case GorynychProtocol.MethodOpinion:
-                return await conductor.OpinionAsync(request, ct, linkGone: () => Rpc.IsClosed);
             case GorynychProtocol.MethodReadReport:
                 return conductor.ReadReport(request);
             case GorynychProtocol.MethodListReports:
                 return conductor.ListReports(request);
-            case GorynychProtocol.MethodDelegateTask:
-                return await conductor.DelegateTaskAsync(request, ct);
             case GorynychProtocol.MethodSendMessage:
                 return await conductor.SendMessageAsync(request, reply: false, ct);
             case GorynychProtocol.MethodStopSession:
                 return await conductor.StopSessionAsync(request, ct);
-            case GorynychProtocol.MethodRequestReply:
-                return await conductor.SendMessageAsync(request, reply: false, ct, expectReply: true);
-            case GorynychProtocol.MethodObserveCompletionGroup:
-                return await conductor.ObserveCompletionGroupAsync(request, ct);
-            case GorynychProtocol.MethodRecoverCompletionReminder:
-                return await conductor.RecoverCompletionOwnerAsync(request, ct);
-            case GorynychProtocol.MethodRequestCompletionReminder:
-                return await conductor.SubmitCompletionOwnerAsync(request, ct);
-            case GorynychProtocol.MethodListCompletionNotices:
-                return conductor.ListCompletionNotices(request);
-            case GorynychProtocol.MethodAckCompletionNotice:
-                return conductor.AckCompletionNotice(request);
             case GorynychProtocol.MethodListAssignments:
                 return conductor.ListAssignments(request);
             case GorynychProtocol.MethodReadAssignment:
                 return conductor.ReadAssignment(request);
             case GorynychProtocol.MethodUpdateAssignment:
-                return await conductor.CompletionAssignmentMutationAsync(request, false, ct);
-            case GorynychProtocol.MethodUpdateContinuation:
-                return await conductor.CompletionAssignmentMutationAsync(request, true, ct);
-            case GorynychProtocol.MethodListReplyWaits:
-                return conductor.ListReplyWaits(request);
-            case GorynychProtocol.MethodCancelReplyWait:
-                return conductor.CancelReplyWait(request);
+                return conductor.UpdateAssignment(request);
             case GorynychProtocol.MethodReplyMessage:
                 return await conductor.SendMessageAsync(request, reply: true, ct);
             case GorynychProtocol.MethodPeers:
                 return await conductor.PeersAsync(request, ct);
-            case GorynychProtocol.MethodReply:
-                return await conductor.ReplyAsync(request, ct);
             case GorynychProtocol.MethodSpawn:
                 return await conductor.SpawnAsync(request, ct);
             case GorynychProtocol.MethodArchive:
@@ -404,14 +368,11 @@ internal sealed class ClientConnection
                 return await conductor.Outside.HandleAsync(this, request, ct);
             case GorynychProtocol.MethodShutdown:
                 ServiceLog.Info($"{Rpc.Name}: asked the service to exit");
-                return await conductor.CompletionServiceMutationAsync(true, () =>
-                {
-                    _ = Task.Delay(200).ContinueWith(_ => conductor.RequestShutdown(), TaskScheduler.Default);
-                    return Task.FromResult<JsonNode?>(new JsonObject());
-                }, ct);
+                _ = Task.Delay(200).ContinueWith(_ => conductor.RequestShutdown(), TaskScheduler.Default);
+                return new JsonObject();
             case GorynychProtocol.MethodRestart:
                 ServiceLog.Info($"{Rpc.Name}: asked the service to restart");
-                return await conductor.CompletionServiceMutationAsync(true, () => conductor.RestartAsync(request), ct);
+                return await conductor.RestartAsync(request);
             default:
                 // Anything else about a session (modes, config options) goes to its agent.
                 if (!IsV2 && (string?)request.Params?["sessionId"] is { } sid)
@@ -431,9 +392,7 @@ internal sealed class ClientConnection
         if (method is GorynychProtocol.MethodHostState or GorynychProtocol.MethodReportNote or GorynychProtocol.MethodReportNoteStatus or GorynychProtocol.MethodReportNoteAck or
             GorynychProtocol.MethodHostReportNote or GorynychProtocol.MethodHostReportNoteStatus or GorynychProtocol.MethodHostReportNoteAck or GorynychProtocol.MethodHostReportNoteReceipt or
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
-            GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation or
-            GorynychProtocol.MethodCompletionGuardedSubmit or GorynychProtocol.MethodCompletionGuardedStatus or GorynychProtocol.MethodCompletionGuardedAck or GorynychProtocol.MethodCompletionGuardedRetire or GorynychProtocol.MethodCompletionGuardedAbort or
-            GorynychProtocol.MethodHostCompletionGuardedSubmit or GorynychProtocol.MethodHostCompletionGuardedStatus or GorynychProtocol.MethodHostCompletionGuardedAck or GorynychProtocol.MethodHostCompletionGuardedRetire or GorynychProtocol.MethodHostCompletionGuardedAbort) return;
+            GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
         if (conductor.RootOfSubagent(sid) is not null || IsV2 &&
             (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
@@ -444,8 +403,7 @@ internal sealed class ClientConnection
         }
         try
         {
-            if (method == AcpMethods.Agent.SessionCancel) await conductor.CompletionUserCancelAsync(sid, @params);
-            else await conductor.ForwardNotificationAsync(method, @params, sid);
+            await conductor.ForwardNotificationAsync(method, @params, sid, method == AcpMethods.Agent.SessionCancel ? "client" : "service");
         }
             catch (Exception e) when (e is IOException or JsonRpcException) { ServiceLog.Warn($"{method} for {sid}: {e.Message}"); }
     }
@@ -609,15 +567,8 @@ internal sealed class ClientConnection
         flags[GorynychProtocol.CapSessionAttributes] = true;
         flags[GorynychProtocol.CapGroups] = true;
         flags[GorynychProtocol.CapServiceGroups] = true;
-        flags[GorynychProtocol.CapDelegateTask] = true;
         flags[GorynychProtocol.CapReportRetrieval] = true;
-        flags[GorynychProtocol.CapReplyWaits] = true;
         flags[GorynychProtocol.CapAssignments] = true;
-        flags[GorynychProtocol.CapCompletionNotices] = true;
-        flags[GorynychProtocol.CapCompletionGroupObservation] = conductor.CompletionGroupObservationAvailable;
-        flags[GorynychProtocol.CapCompletionOwnerTrigger] = conductor.CompletionOwnerTriggerAvailable;
-        flags[GorynychProtocol.CapCompletionOwnerRecovery] = true;
-        flags[GorynychProtocol.CapAssignmentContinuations] = true;
         flags[GorynychProtocol.CapAssignmentDiagnostics] = true;
         flags[GorynychProtocol.CapLink] = GorynychProtocol.LinkVersion;
         flags[GorynychProtocol.MetaSessionState] = 1;

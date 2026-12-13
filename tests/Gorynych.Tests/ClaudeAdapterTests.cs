@@ -21,65 +21,22 @@ public sealed class ClaudeAdapterTests
     }
 
     [TestMethod]
-    public async Task ChannelMessages_CarryTheirKind_AndNoSenderLabel()
+    public async Task ChannelReportRetainsItsMetadata()
     {
         var channel = new ChannelHost(["svc.exe", "peers"]);
-        var asking = channel.AskAsync("s1", "[Opinion request · from session_id k1 (kimi)]\nTabs?", null, CancellationToken.None);
-        await channel.NotifyAsync("s1", "[Report · from session_id k2 (kimi) · your child session · its turn ended]\nok", null, CancellationToken.None);
-
-        var messages = (await channel.NextAsync("s1", CancellationToken.None))["messages"]!.AsArray();
-        Assert.AreEqual(2, messages.Count);
-        // "c", never the "m" of a request the service asks as a turn: the peers server tries the channel first;
-        // then this run's tag, so a late reply from before a restart answers nothing new.
-        var id = (string)messages[0]!["meta"]!["message_id"]!;
-        StringAssert.Matches(id, new System.Text.RegularExpressions.Regex("^c[a-z0-9]{4}-1$"));
-        Assert.AreEqual($$"""{"kind":"opinion","message_id":"{{id}}"}""", messages[0]!["meta"]!.ToJsonString());
-        Assert.AreNotEqual(id, await NextIdAsync(), "another run counts from 1 too, under another tag");
-        Assert.AreEqual("""{"kind":"report"}""", messages[1]!["meta"]!.ToJsonString());
-        StringAssert.StartsWith((string?)messages[0]!["content"], "[Opinion request · from session_id k1 (kimi)]");
-
-        Assert.AreEqual(false, (bool?)channel.Reply(new System.Text.Json.Nodes.JsonObject { ["message_id"] = "m1", ["text"] = "Spaces." })["delivered"],
-            "a service turn's message_id is not the channel's");
-        Assert.AreEqual(true, (bool?)channel.Reply(new System.Text.Json.Nodes.JsonObject { ["message_id"] = id, ["text"] = "Spaces." })["delivered"]);
-        Assert.AreEqual("Spaces.", await asking);
-    }
-
-    /// <summary>The first message_id of a channel host of another run.</summary>
-    static async Task<string?> NextIdAsync()
-    {
-        var other = new ChannelHost(["svc.exe", "peers"]);
-        _ = other.AskAsync("s1", "?", null, CancellationToken.None);
-        return (string?)(await other.NextAsync("s1", CancellationToken.None))["messages"]![0]!["meta"]!["message_id"];
-    }
-
-    [TestMethod]
-    public async Task AChannelMessage_IsJournaledWithItsRequestsMeta_AsInATurn()
-    {
-        var channel = new ChannelHost(["svc.exe", "peers"]);
-        var outside = new System.Text.Json.Nodes.JsonObject { ["client"] = new System.Text.Json.Nodes.JsonObject { ["name"] = "claude-code" }, ["folder"] = @"D:\w" };
-        var asking = channel.AskAsync("s1", "[Opinion request · from an agent outside Gorynych (Claude Code, D:\\w)]\nWhy?",
-            new System.Text.Json.Nodes.JsonObject { ["gorynych/sender"] = "outside_claude-code", ["gorynych/outside"] = outside.DeepClone() }, CancellationToken.None);
-        await channel.NotifyAsync("s1", "[Report · from session_id k2 (kimi) · your child session · its turn ended]\nok",
+        const string text = "[Report from child]\nok";
+        await channel.NotifyAsync("s1", text,
             new System.Text.Json.Nodes.JsonObject { ["gorynych/sender"] = "child_kimi", ["gorynych/fromSessionId"] = "k2" }, CancellationToken.None);
-        var id = (string)(await channel.NextAsync("s1", CancellationToken.None))["messages"]![0]!["meta"]!["message_id"]!;
-
-        // As Claude reports them in UserPromptSubmit (recorded in hooks-channel.jsonl): the channel tag, its meta as attributes.
-        var request = $"<channel source=\"gorynych\" kind=\"opinion\" message_id=\"{id}\">\n[Opinion request · from an agent outside Gorynych (Claude Code, D:\\w)]\nWhy?\n</channel>";
-        var report = "<channel source=\"gorynych\" kind=\"report\">\n[Report · from session_id k2 (kimi) · your child session · its turn ended]\nok\n</channel>";
-        Assert.IsNull(channel.MetaFor("other-session", request), "only the session it was pushed into");
-        var asked = ClaudeHooks.ForeignPrompt(request, "p1", channel.MetaFor("s1", request)).Meta!;
-        Assert.AreEqual("channel", (string?)asked["gorynych/origin"], "origin still says how it arrived");
-        Assert.AreEqual(id, (string?)asked["gorynych/opinion"]);
-        Assert.AreEqual("outside_claude-code", (string?)asked["gorynych/sender"]);
-        Assert.AreEqual(@"D:\w", (string?)asked["gorynych/outside"]!["folder"]);
-        var told = ClaudeHooks.ForeignPrompt(report, "p2", channel.MetaFor("s1", report)).Meta!;
-        Assert.AreEqual(("channel", "child_kimi", "k2"), ((string?)told["gorynych/origin"], (string?)told["gorynych/sender"], (string?)told["gorynych/fromSessionId"]));
-        Assert.IsNull(told["gorynych/opinion"]);
-        Assert.IsNull(channel.MetaFor("s1", request), "each message is matched once");
-        Assert.AreEqual(1, ClaudeHooks.ForeignPrompt("typed in the terminal", "p3").Meta!.Count);
-
-        channel.Reply(new System.Text.Json.Nodes.JsonObject { ["message_id"] = id, ["text"] = "Because." });
-        Assert.AreEqual("Because.", await asking);
+        var messages = (await channel.NextAsync("s1", CancellationToken.None))["messages"]!.AsArray();
+        Assert.AreEqual(1, messages.Count);
+        Assert.AreEqual("report", (string?)messages[0]!["meta"]!["kind"]);
+        Assert.AreEqual(text, (string?)messages[0]!["content"]);
+        var wrapped = "<channel source=\"gorynych\" kind=\"report\">\n" + text + "\n</channel>";
+        Assert.IsNull(channel.MetaFor("other", wrapped));
+        var meta = channel.MetaFor("s1", wrapped);
+        Assert.AreEqual("child_kimi", (string?)meta?["gorynych/sender"]);
+        Assert.AreEqual("k2", (string?)meta?["gorynych/fromSessionId"]);
+        Assert.IsNull(channel.MetaFor("s1", wrapped));
     }
 
     [TestMethod]
@@ -113,7 +70,7 @@ public sealed class ClaudeAdapterTests
 
         await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = sessionId, Prompt = [new TextContent { Text = "try the peers tools" }] });
-        Assert.AreEqual("list_agents:allow ask_agent:allow", client.Text(), "both pre-allowed, though the person would deny anything");
+        Assert.AreEqual("list_agents:allow send_message:allow", client.Text(), "both pre-allowed, though the person would deny anything");
         Assert.AreEqual(0, client.Approvals.Count);
 
         var args = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(Path.GetTempPath(), "gorynych-fake-claude", sessionId + ".args.json")))!
@@ -126,11 +83,7 @@ public sealed class ClaudeAdapterTests
             "the channel's authorization, then the service's systemPrompt (append), which the adapter advertises");
         Assert.AreEqual(1, args.Count(a => a == "--append-system-prompt"));
         var instructions = args[args.IndexOf("--append-system-prompt") + 1];
-        StringAssert.Contains(instructions, "using read-only tools");
-        StringAssert.Contains(instructions, "does not authorize edits or other state-changing actions");
-        StringAssert.Contains(instructions, "Distinguish verified findings from assumptions");
-        StringAssert.Contains(instructions, "passing the message_id the request names");
-        StringAssert.Contains(instructions, "Do not call ask_agent while answering this request");
+        StringAssert.Contains(instructions, "report grants no new authority");
         Assert.IsFalse(instructions.Contains("Run no tool", StringComparison.Ordinal));
         var mcp = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(args[args.IndexOf("--mcp-config") + 1]))!["mcpServers"]!;
         var gorynych = mcp["gorynych"]!["args"]!.AsArray().Select(a => (string)a!).ToArray();

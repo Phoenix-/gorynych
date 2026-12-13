@@ -52,12 +52,6 @@ public sealed class SpawnInitiationTests
         return client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn, args);
     }
 
-    static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = target, ["text"] = "Is it done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token },
-        });
-
     static string[] SpawnCards(TestClient client)
     {
         lock (client.Approvals) return client.Approvals.Where(a => a.ToolCall.Title?.StartsWith("Start a", StringComparison.Ordinal) == true).Select(a => a.ToolCall.Title!).ToArray();
@@ -142,12 +136,10 @@ public sealed class SpawnInitiationTests
     // ---------------------------------------------------------------- in a turn the user started
 
     [TestMethod]
-    [DataRow("user_asked", false, false, DisplayName = "user_asked, nothing open: started at once")]
-    [DataRow("user_asked", true, true, DisplayName = "user_asked, a question open: asked")]
-    [DataRow("proposal", false, true, DisplayName = "proposal: asked")]
-    [DataRow("proposal", true, true, DisplayName = "proposal, a question open: asked")]
-    [DataRow(null, false, true, DisplayName = "no initiation: a proposal, asked")]
-    public async Task InTheUsersOwnTurn_OnlyAUserAskedSpawnWithNoQuestionOpen_StartsUnasked(string? initiation, bool questionOpen, bool asked)
+    [DataRow("user_asked", false, DisplayName = "user_asked, nothing open: started at once")]
+    [DataRow("proposal", true, DisplayName = "proposal: asked")]
+    [DataRow(null, true, DisplayName = "no initiation: a proposal, asked")]
+    public async Task InTheUsersOwnTurn_OnlyAUserAskedSpawnWithNoQuestionOpen_StartsUnasked(string? initiation, bool asked)
     {
         var claude = new LifecycleAgent("claude", canDelete: false) { HasChannel = true };
         var kimi = new LifecycleAgent("kimi", canDelete: true);
@@ -157,25 +149,15 @@ public sealed class SpawnInitiationTests
         var parent = await NewPromptedAsync(zed, "claude", "Coordinate the release");
         var other = await NewPromptedAsync(zed, "kimi", "Review the notes");
         JsonNode? spawned = null;
-        Task<JsonNode?>? question = null;
         var armed = true;
         claude.BeforePrompt = async id =>
         {
             if (id != parent || !armed) return;
             armed = false;
-            if (questionOpen)
-            {
-                // Another session's question reaches the running turn through Claude's channel, unanswered yet.
-                claude.HoldOpinions = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                question = AskAsync(zed, kimi.Tokens[other], parent);
-                await Until(() => { lock (claude.Opinions) return claude.Opinions.Count == 1; }, "the question in the turn");
-            }
             spawned = await SpawnAsync(zed, claude.Tokens[parent], initiation);
-            claude.HoldOpinions?.SetResult();
         };
 
         await PromptAsync(zed, parent, "Start a Kimi session that fixes the flaky test");
-        if (question is not null) await question;
 
         var child = (string)spawned!["sessionId"]!;
         Assert.AreEqual(asked ? 1 : 0, SpawnCards(zed).Length);
@@ -189,32 +171,6 @@ public sealed class SpawnInitiationTests
                 "no card of the service's in the parent's thread: the agent's own tool call shows the spawn");
     }
 
-    [TestMethod]
-    public async Task AQuestionAnsweredEarlierInTheTurn_StillHoldsBackAUserAskedSpawn()
-    {
-        var claude = new LifecycleAgent("claude", canDelete: false) { HasChannel = true };
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        await using var conductor = Conductor(claude.Adapter, kimi.Adapter);
-        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
-        zed.Approve = Start;
-        var parent = await NewPromptedAsync(zed, "claude", "Coordinate the release");
-        var other = await NewPromptedAsync(zed, "kimi", "Review the notes");
-        JsonNode? spawned = null;
-        var armed = true;
-        claude.BeforePrompt = async id =>
-        {
-            if (id != parent || !armed) return;
-            armed = false;
-            await AskAsync(zed, kimi.Tokens[other], parent); // reaches the running turn and is answered
-            spawned = await SpawnAsync(zed, claude.Tokens[parent], "user_asked");
-        };
-
-        await PromptAsync(zed, parent, "Start a Kimi session that fixes the flaky test");
-
-        Assert.AreEqual(1, claude.Opinions.Count, "the question came through the channel");
-        Assert.AreEqual(1, SpawnCards(zed).Length, "its text stays in the turn, answered or not");
-        Assert.AreEqual($"The user was asked although you passed initiation user_asked, as {OtherText}.", (string?)spawned!["note"]);
-    }
 
     [TestMethod]
     [Timeout(120_000, CooperativeCancellation = true)]
@@ -345,8 +301,6 @@ public sealed class SpawnInitiationTests
     // ---------------------------------------------------------------- in any other turn
 
     [TestMethod]
-    [DataRow("opinion", "user_asked", DisplayName = "a question from another session, user_asked")]
-    [DataRow("opinion", "proposal", DisplayName = "a question from another session, proposal")]
     [DataRow("report", "user_asked", DisplayName = "a child's report, user_asked")]
     [DataRow("report", "proposal", DisplayName = "a child's report, proposal")]
     [DataRow("idle", "user_asked", DisplayName = "no client turn (the agent's own), user_asked")]
@@ -362,7 +316,7 @@ public sealed class SpawnInitiationTests
         var other = await NewPromptedAsync(zed, "kimi", "Review the notes");
         JsonNode? spawned = null;
         var armed = false;
-        var marker = origin == "opinion" ? "[Opinion request" : "[Report";
+        const string marker = "[Report";
         claude.BeforePrompt = async id =>
         {
             if (id != parent || !armed || !LastPrompt(claude).StartsWith(marker, StringComparison.Ordinal)) return;
@@ -373,10 +327,6 @@ public sealed class SpawnInitiationTests
 
         switch (origin)
         {
-            case "opinion":
-                armed = true;
-                await AskAsync(zed, kimi.Tokens[other], parent);
-                break;
             case "report":
                 // Armed before the child starts: its finished turn is reported when it likes, as often
                 // before the spawn's answer comes back as after it. That spawn is asked too (no client
@@ -394,11 +344,7 @@ public sealed class SpawnInitiationTests
 
         Assert.IsNotNull(spawned);
         Assert.AreEqual(before + 1, SpawnCards(zed).Length, "asked");
-        var why = origin switch
-        {
-            "opinion" => "this turn answers another session's question",
-            _ => "this turn did not start with a prompt from the user",
-        };
+        const string why = "this turn did not start with a prompt from the user";
         Assert.AreEqual(initiation == "user_asked" ? $"The user was asked although you passed initiation user_asked, as {why}." : null, (string?)spawned["note"]);
         var card = zed.Snapshot().Last(u => (string?)u["sessionUpdate"] == "tool_call" && ((string?)u["toolCallId"])!.StartsWith("gorynych-spawn-", StringComparison.Ordinal));
         Assert.AreEqual(initiation == "user_asked", ((string?)card["content"]![0]!["content"]!["text"])!.Contains("The agent says you asked for this", StringComparison.Ordinal),

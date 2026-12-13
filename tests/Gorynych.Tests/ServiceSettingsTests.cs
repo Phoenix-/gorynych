@@ -20,7 +20,7 @@ public sealed class ServiceSettingsTests
     [TestMethod]
     public void EveryServiceOptionIsMappedOrExplicitlyExcluded()
     {
-        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--completion-project", "--completion-group", "--completion-instance", "--completion-observe-project", "--completion-observe-group", "--completion-observe-instance", "--no-channel", "--no-peers", "--completion-auto", "--peer-turn-replies", "--no-peer-turn-replies", "--acp-v2", "--upstream-acp-v2"];
+        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--acp-v2", "--upstream-acp-v2"];
         CollectionAssert.AreEquivalent(supported.Concat(ServiceSettings.Excluded.Where(x => x != "--console")).ToArray(), CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).ToArray());
         CollectionAssert.AreEquivalent(supported.Where(x => x != "--no-peer-turn-replies").ToArray(), ServiceSettings.Keys.Values.ToArray());
     }
@@ -28,8 +28,8 @@ public sealed class ServiceSettingsTests
     [TestMethod]
     public void MergeUsesFlagsAndPassesFileValuesToHostsWithoutPersistingThem()
     {
-        var dir = FileIn("""{"agents":["claude","codex"],"defaultAgent":"claude","claudeModel":"file","claudeTransport":"tui","unloadAfter":2.5,"upstreamAcpV2":["codex-acp"],"peerTurnReplies":false,"acpV2":true,"noPeers":true,"ahp":9000}""");
-        var original = CommandLine.Parse(["--claude-model", "flag", "--peer-turn-replies"]);
+        var dir = FileIn("""{"agents":["claude","codex"],"defaultAgent":"claude","claudeModel":"file","claudeTransport":"tui","unloadAfter":2.5,"upstreamAcpV2":["codex-acp"],"acpV2":true,"noPeers":true,"ahp":9000}""");
+        var original = CommandLine.Parse(["--claude-model", "flag"]);
         var effective = ServiceSettings.Load(dir, original);
         Assert.AreEqual("flag", effective.ClaudeModel);
         CollectionAssert.AreEqual(new[] { "claude", "codex" }, effective.Agents);
@@ -42,7 +42,7 @@ public sealed class ServiceSettingsTests
         Assert.IsFalse(effective.UpstreamAcpV2.Contains("claude-acp"));
         Assert.IsTrue(effective.UpstreamAcpV2.Contains("codex-acp"));
         CollectionAssert.Contains(effective.AdapterArguments("claude"), "tui");
-        CollectionAssert.Contains(effective.AdapterArguments("claude"), "--peer-turn-replies");
+        Assert.IsTrue(effective.PeerTurnReplies);
         CollectionAssert.Contains(effective.AdapterArguments("dsh"), "--no-peers");
         RememberedServiceOptions.Write(dir, effective.PersistentServiceArguments());
         CollectionAssert.AreEqual(effective.PersistentServiceArguments(), RememberedServiceOptions.Read(dir).ToList());
@@ -72,12 +72,11 @@ public sealed class ServiceSettingsTests
               "claudeTransport": "headless",
               "claudeChannels": "ask",
               "unloadAfter": 2.5e0,
-              "ahp": 9e3,
-              "peerTurnReplies": true
+              "ahp": 9e3
             }
             """);
         string[] taskArgs = ["--pipe", "my-pipe", "--data", dir, "--agents", "claude, kimi",
-            "--upstream-acp-v2", "codex-acp", "--peer-turn-replies", "--no-peer-turn-replies"];
+            "--upstream-acp-v2", "codex-acp", "--no-peer-turn-replies"];
         var options = ServiceSettings.Load(dir, CommandLine.Parse(["serve", .. taskArgs]), out var snapshot);
 
         Assert.AreEqual("my-pipe", options.Pipe);
@@ -110,11 +109,8 @@ public sealed class ServiceSettingsTests
         Assert.IsNull(defaults.Agents);
         Assert.IsNull(defaults.UnloadAfter);
         Assert.IsNull(defaults.Ahp.Port);
-        Assert.IsNull(defaults.CompletionScope);
-        Assert.IsNull(defaults.CompletionObservationScope);
         Assert.AreEqual(OperatingSystem.IsWindows() || OperatingSystem.IsLinux(), defaults.RunHosts);
         Assert.IsTrue(defaults.PeerTurnReplies);
-        Assert.IsFalse(defaults.HostedPeerTurnReplies);
         Assert.IsEmpty(defaults.UpstreamAcpV2);
         Assert.IsEmpty(defaults.PersistentServiceArguments());
 
@@ -160,6 +156,36 @@ public sealed class ServiceSettingsTests
         CollectionAssert.AreEqual(args, json["arguments"]!.AsArray().Select(n => (string)n!).ToArray());
         CollectionAssert.AreEqual(args, RememberedServiceOptions.Read(dir).ToArray());
         Assert.IsNull(json["options"]);
+    }
+
+    [TestMethod]
+    public void RememberedRetiredOptionsAreRemovedWithoutLosingCurrentOptions()
+    {
+        var dir = FileIn("{}");
+        string[] oldArguments = ["--peer-turn-replies", "--agents", "claude", "--hosts", "off", "--no-peers",
+            "--completion-project", "project", "--completion-group", "group", "--completion-instance", "instance",
+            "--completion-observe-project", "observed-project", "--completion-observe-group", "observed-group",
+            "--completion-observe-instance", "observed-instance", "--completion-auto", "--no-peer-turn-replies"];
+        RememberedServiceOptions.Write(dir, oldArguments);
+        var retained = RememberedServiceOptions.Read(dir).ToArray();
+        CollectionAssert.AreEqual(new[] { "--agents", "claude", "--hosts", "off", "--no-peers", "--no-peer-turn-replies" }, retained);
+        var options = ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", .. retained]));
+        CollectionAssert.AreEqual(new[] { "claude" }, options.Agents!);
+        Assert.IsFalse(options.RunHosts);
+        Assert.IsTrue(options.NoPeers);
+        Assert.IsFalse(options.PeerTurnReplies);
+        CollectionAssert.AreEqual(oldArguments, JsonNode.Parse(File.ReadAllText(RememberedServiceOptions.PathIn(dir)))!["arguments"]!
+            .AsArray().Select(n => (string)n!).ToArray(), "reading must not rewrite the remembered file");
+        Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["serve", "--peer-turn-replies"]));
+        Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["serve", "--completion-project", "project"]));
+    }
+
+    [TestMethod]
+    public void RetiredRememberedValueMustNotConsumeAnotherOption()
+    {
+        var dir = FileIn("{}");
+        RememberedServiceOptions.Write(dir, ["--completion-project", "--no-peers"]);
+        Assert.AreEqual(0, RememberedServiceOptions.Read(dir).Count);
     }
 
     [TestMethod]
@@ -672,26 +698,26 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void RemovedSettingsAreIgnoredForExistingDataDirectories()
+    {
+        var dir = FileIn("""{"peerTurnReplies":false,"completionAuto":true,"completionProject":"p","completionGroup":"g","completionInstance":"i","completionObserveProject":"p","completionObserveGroup":"g","completionObserveInstance":"i"}""");
+        var options = ServiceSettings.Load(dir, CommandLine.Parse([]), out var snapshot);
+        Assert.IsTrue(options.PeerTurnReplies);
+        Assert.AreEqual(0, snapshot["options"]!.AsObject().Count);
+    }
+
+    [TestMethod]
     public void RemainingOptionsAreAcceptedAndNegativeReplyReachesHosts()
     {
-        var dir = FileIn("""{"$schema":"https://example.test/schema","claudeChannels":"accept","ompExecutable":"omp-path","claudeAcpExecutable":"claude-path","codexAcpExecutable":"codex-path","completionProject":"p","completionGroup":"g","completionInstance":"i","completionObserveProject":"op","completionObserveGroup":"og","completionObserveInstance":"oi","completionAuto":true,"noChannel":true,"peerTurnReplies":false,"upstreamAcpV2":true,"hosts":"off"}""");
-        var line = ServiceSettings.Load(dir, CommandLine.Parse([]));
+        var dir = FileIn("""{"$schema":"https://example.test/schema","claudeChannels":"accept","ompExecutable":"omp-path","claudeAcpExecutable":"claude-path","codexAcpExecutable":"codex-path","noChannel":true,"upstreamAcpV2":true,"hosts":"off"}""");
+        var line = ServiceSettings.Load(dir, CommandLine.Parse(["--no-peer-turn-replies"]));
         Assert.AreEqual(ClaudeChannelsSetting.Accept, line.ClaudeChannels);
         Assert.AreEqual("omp-path", line.OmpExecutable);
         Assert.AreEqual("claude-path", line.ClaudeAcpExecutable);
         Assert.AreEqual("codex-path", line.CodexAcpExecutable);
-        Assert.AreEqual("p", line.CompletionProject);
-        Assert.AreEqual("g", line.CompletionGroup);
-        Assert.AreEqual("i", line.CompletionInstance);
-        Assert.AreEqual("op", line.CompletionObserveProject);
-        Assert.AreEqual("og", line.CompletionObserveGroup);
-        Assert.AreEqual("oi", line.CompletionObserveInstance);
-        Assert.AreEqual(("p", "g", "i"), line.CompletionScope);
-        Assert.AreEqual(("op", "og", "oi"), line.CompletionObservationScope);
         Assert.AreEqual(HostsSetting.Off, line.Hosts);
         Assert.IsFalse(line.RunHosts);
         Assert.IsFalse(line.PeerTurnReplies);
-        Assert.IsTrue(line.CompletionAuto);
         Assert.IsTrue(line.NoChannel);
         Assert.IsTrue(line.UpstreamAcpV2.Contains("claude-acp"));
         CollectionAssert.DoesNotContain(line.AdapterArguments("claude"), "--peer-turn-replies");

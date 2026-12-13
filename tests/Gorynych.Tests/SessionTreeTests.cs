@@ -537,26 +537,6 @@ public sealed class SessionTreeTests
         var child = (string)spawned!["sessionId"]!; var assignmentId = (string)spawned["assignmentId"]!;
         await conductor.BackgroundTurnsIdleAsync();
         conductor.Store.Update(grandchild, "claude", record => record.ParentSessionId = child);
-        Task<JsonNode?> Delegate(string token, string target, string id) => client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask,
-            new JsonObject { ["sessionId"] = target, ["text"] = "Implement the authorized change",
-                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token,
-                    [GorynychProtocol.MetaMessageRequestId] = id, [GorynychProtocol.MetaParentSessionId] = parent } });
-        var countsBefore = new[] { parent, peer, child, grandchild }.ToDictionary(id => id, id => Prompts(agent, id).Length);
-        foreach (var target in new[] { parent, peer, grandchild })
-        {
-            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Delegate(agent.Tokens[parent], target, "bad-" + target));
-            StringAssert.Contains(error.Message, "send_message");
-        }
-        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Delegate(agent.Tokens[peer], child, "forged"));
-        foreach (var (id, count) in countsBefore)
-            Assert.AreEqual(count, Prompts(agent, id).Length, "rejected delegation must not dispatch a prompt");
-        var receipt = await Delegate(agent.Tokens[parent], child, "assignment-test");
-        Assert.AreEqual("assignment-test", (string?)receipt!["assignmentId"]);
-        await Until(() => Prompts(agent, child).Any(p => p.Contains("assignment-test", StringComparison.Ordinal)), "delegation");
-        var envelope = Prompts(agent, child).Single(p => p.Contains("assignment-test", StringComparison.Ordinal));
-        StringAssert.Contains(envelope, "may refine, replace or extend your task");
-        await Delegate(agent.Tokens[parent], child, "assignment-test");
-        Assert.AreEqual(1, Prompts(agent, child).Count(p => p.Contains("assignment-test", StringComparison.Ordinal)));
         var initial = conductor.Store.FindSpawnAssignment(assignmentId, parent)!;
         var oldGeneration = (string)initial["generation"]!;
         conductor.Store.TransitionSpawnAssignment(child, assignmentId, parent, (long)initial["revision"]!, "completed-by-parent", "completed", "done", generation: oldGeneration);
@@ -587,11 +567,7 @@ public sealed class SessionTreeTests
         await Send(agent.Tokens[parent], peer, "ordinary-message");
         await Until(() => Prompts(agent, peer).Any(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "ordinary peer prompt");
         StringAssert.Contains(Prompts(agent, peer).Single(p => p.Contains("ordinary-message", StringComparison.Ordinal)), "not from the user");
-        var saved = new MailboxStore(Path.Combine((string)conductor.Status()["dataDirectory"]!, "mailbox.json"));
-        foreach (var id in new[] { "bad-" + parent, "bad-" + peer, "bad-" + grandchild, "forged" })
-            Assert.IsNull(saved.Find(id), "rejected delegation must not be admitted");
-        foreach (var target in new[] { parent, peer, grandchild })
-            Assert.IsFalse(Prompts(agent, target).Any(p => p.Contains("Implement the authorized change", StringComparison.Ordinal)));
+
     }
 
     [TestMethod]
@@ -718,16 +694,13 @@ public sealed class SessionTreeTests
         var child = (string)spawned!["sessionId"]!;
         await Until(() => Prompts(kimi, child).Length == 1, "the first prompt");
 
-        var asking = zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
-            new JsonObject { ["sessionId"] = child, ["text"] = "How is it going?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
-        await Task.Delay(200);
-        Assert.IsFalse(asking.IsCompleted);
-        Assert.AreEqual(1, Prompts(kimi, child).Length, "the question waits for the first turn");
-
+        var accepted = await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage,
+            new JsonObject { ["sessionId"] = child, ["text"] = "How is it going?", ["_meta"] = new JsonObject {
+                [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = "after-spawn" } });
+        Assert.AreEqual("accepted", (string?)accepted!["status"]);
+        Assert.AreEqual(1, Prompts(kimi, child).Length);
         hold.SetResult();
-        var answer = await asking.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.AreEqual("ok", (string?)answer!["text"]);
-        StringAssert.Contains(Prompts(kimi, child)[1], "How is it going?");
+        await Until(() => Prompts(kimi, child).Any(p => p.Contains("How is it going?", StringComparison.Ordinal)), "queued message");
     }
 
     [TestMethod]
@@ -866,11 +839,6 @@ public sealed class SessionTreeTests
         await conductor.BackgroundTurnsIdleAsync();
         Assert.AreEqual(2, Reports(kimi, parent).Length);
 
-        // The parent asking the child is not a turn to report.
-        await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
-            new JsonObject { ["sessionId"] = child, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = kimi.Tokens[parent] } });
-        await conductor.BackgroundTurnsIdleAsync();
-        Assert.AreEqual(2, Reports(kimi, parent).Length);
     }
 
     [TestMethod]
@@ -1287,18 +1255,6 @@ public sealed class SessionTreeTests
         var asker = await NewPromptedAsync(zed, "claude", "Coordinate the release");
         var other = await NewPromptedAsync(zed, "kimi", "Review the \"API\"");
         var token = claude.Tokens[asker];
-        Task<JsonNode?> Ask(string target) => zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
-            new JsonObject { ["sessionId"] = target, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
-        var askable = $"Sessions you can ask:\n- session_id {other} (kimi, \"Review the 'API'\")";
-
-        var unknown = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Ask("peer_claude"));
-        Assert.AreEqual(JsonRpcException.ResourceNotFound, unknown.Code);
-        Assert.AreEqual($"No session \"peer_claude\". Pass an exact session_id from list_agents. {askable}", unknown.Message);
-
-        var self = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Ask(asker));
-        Assert.AreEqual(JsonRpcException.InvalidParams, self.Code);
-        Assert.AreEqual($"\"{asker}\" is this session's own session_id; ask_agent asks another session. {askable}", self.Message);
-
         var agent = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => SpawnAsync(zed, token, new JsonObject { ["agent"] = "codex", ["prompt"] = "x" }));
         Assert.AreEqual(JsonRpcException.InvalidParams, agent.Code);
         Assert.AreEqual("No agent \"codex\". Pass one of: claude, kimi.", agent.Message);
@@ -1308,47 +1264,7 @@ public sealed class SessionTreeTests
         Assert.AreEqual(JsonRpcException.InvalidParams, folder.Code);
         Assert.AreEqual($"No such folder: {missing}. Pass an existing folder, or leave cwd out to work in this session's folder, {FolderPath.Normalize(Cwd)}.", folder.Message);
 
-        // A client that asks has no list_agents: it gets the plain error.
-        var plain = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
-            new JsonObject { ["sessionId"] = "peer_claude", ["text"] = "Done?" }));
-        Assert.AreEqual("Unknown session peer_claude", plain.Message);
     }
 
-    [TestMethod]
-    public async Task PeerTools_WithNoOtherSession_TheErrorSaysSo()
-    {
-        var claude = new LifecycleAgent("claude", canDelete: false);
-        await using var conductor = Conductor(null, claude.Adapter);
-        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
-        var asker = await NewPromptedAsync(zed, "claude", "Coordinate the release");
-        await NewAsync(zed, "claude"); // a draft is not offered
 
-        var e = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
-            new JsonObject { ["sessionId"] = "peer_kimi", ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = claude.Tokens[asker] } }));
-        Assert.AreEqual("No session \"peer_kimi\". Pass an exact session_id from list_agents. There is no other session to ask now.", e.Message);
-    }
-
-    [TestMethod]
-    public async Task Ask_ThroughClaudesChannel_NamesTheAsker_AndANotRunningClaudeIsAskedInATurn()
-    {
-        var claude = new LifecycleAgent("claude", canDelete: false) { HasChannel = true };
-        var kimi = new LifecycleAgent("kimi", canDelete: true);
-        await using var conductor = Conductor(null, claude.Adapter, kimi.Adapter);
-        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
-        var asked = await NewPromptedAsync(zed, "claude", "Write the notes");
-        var asker = await NewPromptedAsync(zed, "kimi", "Coordinate the release");
-        Task<JsonNode?> Ask() => zed.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion,
-            new JsonObject { ["sessionId"] = asked, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = kimi.Tokens[asker] } });
-
-        await Ask();
-        var opinion = claude.Opinions.Single();
-        Assert.AreEqual($"[Opinion request · from session_id {asker} (kimi, \"Coordinate the release\")]\nDone?", (string?)opinion["text"]);
-        Assert.AreEqual("peer_kimi", (string?)opinion["sender"], "the label for GUIs stays");
-
-        // Claude's process is not running: the question becomes a turn, which starts it (WakeTests).
-        claude.Running = false;
-        Assert.AreEqual("ok", (string?)(await Ask())!["text"]);
-        Assert.AreEqual(1, claude.Opinions.Count, "the channel refused it");
-        StringAssert.StartsWith(Prompts(claude, asked).Last(), $"[Opinion request · from session_id {asker} (kimi, \"Coordinate the release\") · message_id m");
-    }
 }

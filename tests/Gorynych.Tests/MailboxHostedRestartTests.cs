@@ -12,14 +12,12 @@ public sealed class MailboxHostedRestartTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
-    [DataRow(false, false, false, DisplayName = "accepted message queued behind a surviving native turn")]
-    [DataRow(true, false, false, DisplayName = "mailbox turn already handed to a surviving host")]
-    [DataRow(false, true, false, DisplayName = "delegation retry across restart behind a surviving native turn")]
-    [DataRow(true, true, false, DisplayName = "cancelled delegation after claim across hosted restart")]
-    [DataRow(false, false, true, DisplayName = "reply wait queued across a surviving native turn")]
-    [DataRow(true, false, true, DisplayName = "reply wait retains uncertain handoff across restart")]
+    [DataRow(false, false, DisplayName = "accepted message queued behind a surviving native turn")]
+    [DataRow(true, false, DisplayName = "mailbox turn already handed to a surviving host")]
+    [DataRow(false, true, DisplayName = "delegation retry across restart behind a surviving native turn")]
+    [DataRow(true, true, DisplayName = "cancelled delegation after claim across hosted restart")]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedRestart_PreservesTheQueue_AndNeverSilentlyReplaysAnUncertainHandoff(bool inFlight, bool delegation, bool expectReply)
+    public async Task HostedRestart_PreservesTheQueue_AndNeverSilentlyReplaysAnUncertainHandoff(bool inFlight, bool delegation)
     {
         var directory = TestDirs.New();
         var recipient = new LifecycleAgent("claude", canDelete: false);
@@ -67,14 +65,13 @@ public sealed class MailboxHostedRestartTests
                 await entered.Task.WaitAsync(Wait);
             }
             var messageId = Guid.NewGuid().ToString("N");
-            var method = delegation ? GorynychProtocol.MethodDelegateTask : expectReply ? GorynychProtocol.MethodRequestReply : GorynychProtocol.MethodSendMessage;
             JsonObject Message() => new()
             {
                 ["sessionId"] = to, ["text"] = marker, ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = service.Store.Get(from)!.PeerToken,
                     [GorynychProtocol.MetaMessageRequestId] = messageId },
             };
-            var receipt = await client.Rpc.SendRequestAsync(method, Message()).WaitAsync(Wait);
+            var receipt = await (delegation ? LegacyDelegationFixture.AcceptAsync(service, Message()) : client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, Message())).WaitAsync(Wait);
             Assert.AreEqual("accepted", (string?)receipt!["status"]);
             if (delegation) Assert.AreEqual(messageId, (string?)receipt["assignmentId"]);
             if (inFlight) await entered.Task.WaitAsync(Wait);
@@ -103,19 +100,9 @@ public sealed class MailboxHostedRestartTests
             await LinkHarness.Until(() => service.Feed(to).Adopted is not null,
                 "the new conductor adopts the turn still running in its surviving host");
 
-            if (expectReply)
-            {
-                var retryWait = await client.Rpc.SendRequestAsync(method, Message()).WaitAsync(Wait);
-                Assert.AreEqual(messageId, (string?)retryWait!["messageId"]);
-                Assert.AreEqual(true, (bool?)retryWait["replyExpected"]);
-                var page = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodListReplyWaits,
-                    new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(from)!.PeerToken } }).WaitAsync(Wait);
-                Assert.AreEqual("waiting", (string?)page!["items"]![0]!["state"]);
-                Assert.AreEqual(messageId, (string?)page["items"]![0]!["messageId"]);
-            }
             if (delegation)
             {
-                var retry = await client.Rpc.SendRequestAsync(method, Message()).WaitAsync(Wait);
+                var retry = await (delegation ? LegacyDelegationFixture.AcceptAsync(service, Message()) : client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, Message())).WaitAsync(Wait);
                 Assert.AreEqual(messageId, (string?)retry!["assignmentId"]);
                 Assert.AreEqual(messageId, (string?)retry["messageId"]);
             }
@@ -134,14 +121,6 @@ public sealed class MailboxHostedRestartTests
                 Assert.AreEqual("cancelled", (string?)recovered!["status"]);
                 Assert.AreEqual("uncertain", (string?)recovered["delivery"]);
             }
-            if (inFlight && expectReply)
-            {
-                var page = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodListReplyWaits,
-                    new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(from)!.PeerToken } }).WaitAsync(Wait);
-                Assert.AreEqual("uncertain", (string?)page!["items"]![0]!["requestDelivery"]);
-                Assert.AreEqual("waiting", (string?)page["items"]![0]!["state"]);
-            }
-
             hold.TrySetResult();
             if (!inFlight)
                 await LinkHarness.Until(() =>

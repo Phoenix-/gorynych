@@ -68,18 +68,6 @@ public sealed class MailboxDeliveryTests
         });
 
     [TestMethod]
-    public async Task ReplyWaitForcesQueueAndReportsReason()
-    {
-        var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
-        await using var service = Create(TestDirs.New(), sender, target);
-        await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
-        var result = await service.AcceptMailboxAsync(sender.Id, target.Id, "question", "forced-reply-wait", false,
-            CancellationToken.None, expectReply: true, requestedDelivery: "steer");
-        Assert.AreEqual("queue", (string?)result?["delivery"]);
-        Assert.AreEqual("forced", (string?)result?["queueReason"]);
-    }
-
-    [TestMethod]
     public void QueueReasonSurvivesMailboxRestart()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
@@ -94,8 +82,8 @@ public sealed class MailboxDeliveryTests
     public void HeldCorrelatedReplyKeepsHoldReason()
     {
         var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
-        mailbox.Accept("question", "sender", "target", "question", expectReply: true);
-        var receipt = mailbox.Accept("reply", "target", "sender", "answer", replyTo: "question", delivery: "steer", queueReason: "hold");
+        mailbox.Accept("question", "sender", "target", "question");
+        var receipt = mailbox.Accept("reply", "target", "sender", "answer", replyTo: "question", delivery: "queue", queueReason: "hold");
         Assert.AreEqual("queue", (string?)receipt["delivery"]);
         Assert.AreEqual("hold", (string?)receipt["queueReason"]);
     }
@@ -217,7 +205,7 @@ public sealed class MailboxDeliveryTests
         service.Store.WriteFile = (_, _, _) => { Interlocked.Increment(ref failures); throw new IOException("injected stop write failure"); };
         try
         {
-            await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+            await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
             Assert.IsTrue(Volatile.Read(ref failures) > 0);
             Assert.IsNotNull(service.Store.Get(target.Id)?.Hold);
             Assert.AreEqual(1, service.Store.Get(target.Id)?.HoldNoticeBacklog?.Count);
@@ -249,7 +237,7 @@ public sealed class MailboxDeliveryTests
         Assert.AreEqual(1, a.Prompts.Count(p => p.Contains("user stopped")));
         Assert.AreEqual(1, b.Prompts.Count(p => p.Contains("user stopped")));
         var firstHold = service.Store.Get(target.Id)!.Hold!;
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         var repeatedHold = service.Store.Get(target.Id)!.Hold!;
         Assert.AreEqual(firstHold.Since, repeatedHold.Since); Assert.AreEqual(firstHold.Sequence, repeatedHold.Sequence);
         await Task.Delay(200);
@@ -431,7 +419,7 @@ public sealed class MailboxDeliveryTests
         await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
         var feed = service.Feed(target.Id);
         await feed.ForwardGate.WaitAsync();
-        var cancel = service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        var cancel = service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
         try
@@ -460,7 +448,7 @@ public sealed class MailboxDeliveryTests
         service.BeforeMailboxTurnGateForTests = id => { if (id == "held-late") queueRelease.Wait(TimeSpan.FromSeconds(15)); };
         service.BeforeSteerDispatchForTests = async () => { worker.TrySetResult(); await release.Task; };
         target.Prompt = async (_, _, text) => { if (text == "later") { later.TrySetResult(); await finishLater.Task; } };
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         await Send(client, sender, target.Id, "held mail", "held-late", delivery: "queue");
         var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
@@ -499,7 +487,7 @@ public sealed class MailboxDeliveryTests
             if (text == "resume") { resumeEntered.TrySetResult(); await finishResume.Task; }
             if (text == "later") { laterEntered.TrySetResult(); await finishLater.Task; }
         };
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         await Send(client, sender, target.Id, "held mail", "registered-late", delivery: "queue");
         var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
@@ -598,7 +586,7 @@ public sealed class MailboxDeliveryTests
         var sender = new Peer("alpha"); var target = new Peer("beta");
         await using var service = Create(TestDirs.New(), sender, target);
         await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         await Send(client, sender, target.Id, "waiting mail", "release-write-mail", delivery: "queue");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1298,7 +1286,7 @@ public sealed class MailboxDeliveryTests
         try
         {
             await busy.Task.WaitAsync(Wait);
-            var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             {
                 ["sessionId"] = child.Id, ["text"] = "Implement the change",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token,
@@ -1335,7 +1323,7 @@ public sealed class MailboxDeliveryTests
         service.BeforeMailboxMarkStarted = () => { entered.Set(); if (!release.Wait(Wait)) throw new IOException("claim barrier timed out"); };
         try
         {
-            var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             { ["sessionId"] = child.Id, ["text"] = "cancelled task", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = parent.Token, [GorynychProtocol.MetaMessageRequestId] = "cancel-task" } }).WaitAsync(Wait);
             Assert.AreEqual("cancel-task", (string?)receipt!["assignmentId"]);
@@ -1372,7 +1360,7 @@ public sealed class MailboxDeliveryTests
         };
         try
         {
-            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             { ["sessionId"] = child.Id, ["text"] = "work after claim", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = parent.Token, [GorynychProtocol.MetaMessageRequestId] = "claimed-task" } }).WaitAsync(Wait);
             await entered.Task.WaitAsync(Wait);
@@ -1397,7 +1385,7 @@ public sealed class MailboxDeliveryTests
         await New(client, parent, child);
         service.Store.Update(child.Id, "beta", r => { r.ParentSessionId = parent.Id; r.ReportToParent = true; });
         service.ReplyMailbox.CapacityForTests = 1; service.ReplyMailbox.AssignmentCapacityForTests = 1;
-        Task<JsonNode?> Delegate(string text) => client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+        Task<JsonNode?> Delegate(string text) => LegacyDelegationFixture.AcceptAsync(service, new JsonObject
         { ["sessionId"] = child.Id, ["text"] = text, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Token,
             [GorynychProtocol.MetaMessageRequestId] = "same" } });
         await Delegate("first incarnation").WaitAsync(Wait);
@@ -1448,7 +1436,7 @@ public sealed class MailboxDeliveryTests
         try
         {
             await entered.Task.WaitAsync(Wait);
-            var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var receipt = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             { ["sessionId"] = child.Id, ["text"] = "delegated body", ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaPeerToken] = parent.Token, [GorynychProtocol.MetaMessageRequestId] = "same" } }).WaitAsync(Wait);
             Assert.AreEqual("same", (string?)receipt!["assignmentId"]);
@@ -1515,44 +1503,6 @@ public sealed class MailboxDeliveryTests
             Assert.AreEqual(2, b.Prompts.Count, "retry does not enqueue the same request twice");
         }
         finally { release.TrySetResult(); }
-    }
-
-    [TestMethod]
-    public async Task RequestReplyRecordsFastCorrelatedResponseAndExcludesOtherPeers()
-    {
-        var a = new Peer("alpha"); var b = new Peer("beta"); var c = new Peer("gamma");
-        await using var service = Create(TestDirs.New(), a, b, c);
-        await using var client = await TestClient.ConnectAsync(service);
-        await New(client, a, b, c);
-        var replied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        b.Prompt = async (_, prompt, text) =>
-        {
-            if (!text.Contains("message_id question-1", StringComparison.Ordinal)) return;
-            Assert.AreEqual(true, (bool?)prompt.Meta?[GorynychProtocol.MetaExpectsReply]);
-            await Send(client, b, "question-1", "answer", "reply-1", reply: true);
-            replied.TrySetResult();
-        };
-        var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRequestReply, new JsonObject
-        {
-            ["sessionId"] = b.Id, ["text"] = "question", ["_meta"] = new JsonObject
-            {
-                [GorynychProtocol.MetaPeerToken] = a.Token,
-                [GorynychProtocol.MetaMessageRequestId] = "question-1",
-            },
-        }).WaitAsync(Wait);
-        Assert.AreEqual(true, (bool?)receipt!["replyExpected"]);
-        await replied.Task.WaitAsync(Wait);
-        async Task<JsonNode?> List(Peer peer) => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodListReplyWaits,
-            new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = peer.Token } }).WaitAsync(Wait);
-        foreach (var participant in new[] { a, b })
-        {
-            var item = (await List(participant))!["items"]![0]!;
-            Assert.AreEqual("replied", (string?)item["state"]);
-            Assert.AreEqual("reply-1", (string?)item["replyId"]);
-        }
-        Assert.AreEqual(0, (await List(c))!["items"]!.AsArray().Count);
-        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodCancelReplyWait,
-            new JsonObject { ["messageId"] = "question-1", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = c.Token } }));
     }
 
     [TestMethod]
@@ -1738,7 +1688,7 @@ public sealed class MailboxDeliveryTests
         try
         {
             await entered.Task.WaitAsync(Wait);
-            var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodDelegateTask, new JsonObject
+            var result = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
             {
                 ["sessionId"] = childId, ["text"] = "authorized work",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Tokens[parentId],

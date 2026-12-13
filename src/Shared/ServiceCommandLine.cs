@@ -29,16 +29,8 @@ internal sealed class CommandLine
         new("--codex-acp-executable", OptionKind.Value, true, true, "Codex ACP executable"),
         new("--hosts", OptionKind.Value, true, false, "Enable adapter hosts"),
         new("--ahp", OptionKind.Value, true, false, "AHP off, on or port"),
-        new("--completion-project", OptionKind.Value, true, false, "Completion project"),
-        new("--completion-group", OptionKind.Value, true, false, "Completion group"),
-        new("--completion-instance", OptionKind.Value, true, false, "Completion instance"),
-        new("--completion-observe-project", OptionKind.Value, true, false, "Observation project"),
-        new("--completion-observe-group", OptionKind.Value, true, false, "Observation group"),
-        new("--completion-observe-instance", OptionKind.Value, true, false, "Observation instance"),
         new("--no-channel", OptionKind.Flag, true, true, "Disable Claude channels"),
         new("--no-peers", OptionKind.Flag, true, true, "Disable peer tools"),
-        new("--completion-auto", OptionKind.Flag, true, false, "Enable automatic completion"),
-        new("--peer-turn-replies", OptionKind.Flag, true, true, "Enable peer turn results"),
         new("--no-peer-turn-replies", OptionKind.Flag, true, true, "Disable peer turn results"),
         new("--acp-v2", OptionKind.Flag, true, false, "Enable ACP v2"),
         new("--upstream-acp-v2", OptionKind.OptionalList, true, true, "Enable ACP v2 for upstream adapters"),
@@ -208,7 +200,7 @@ internal sealed class CommandLine
         Add(root, "update", ["--pipe", "--data", "--install"], ["--dry-run"], true);
         Add(root, "restart", ["--pipe", "--timeout"], ["--no-wait", "--force"]);
         Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name));
-        Add(root, "peers", ["--pipe", "--token", "--channel-url", "--reply-url", "--agents"], ["--peer-turn-replies"]);
+        Add(root, "peers", ["--pipe", "--token", "--channel-url", "--agents"], ["--peer-turn-replies"]);
         var ahp = Add(root, "ahp", [], []);
         Add(ahp, "address", ["--pipe"], []);
         var task = Add(root, "task", [], []);

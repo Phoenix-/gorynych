@@ -145,7 +145,7 @@ open at the ACP review above.
    order alone is insufficient: the current RPC dispatcher runs request handlers separately.
    Use its existing arrival/sequence tracking; do not serialize the whole prompt response or
    block the reader while a steer waits for native startup. A client's prompt still waiting for
-   the turn gate (behind an opinion turn, say) has not been sent: a steer meanwhile joins the
+   the turn gate (behind a mailbox turn, say) has not been sent: a steer meanwhile joins the
    turn that runs.
 5. **`injected`.** The conductor journals the message as a `user_message_chunk` with that
    `messageId`, `_meta["gorynych/steered"]: true`, and the client's `gorynych/promptId` when it
@@ -168,7 +168,7 @@ open at the ACP review above.
 The adapter decides whether a turn runs; the conductor does not guess from its own gate, since
 the turn may end while the request is on its way. Every kind of turn can be steered: a client's
 prompt, a turn of the agent's own, and a turn the service started (a spawned child's work, a
-report, an opinion request; for an opinion the answer is still the agent's `reply`).
+report or a mailbox message).
 
 With [adapter hosts](service-protocol.md#adapter-hosts) the request goes through the session's
 host to its adapter like a prompt; a turn that lives on in a host across a restart can be

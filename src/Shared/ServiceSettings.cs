@@ -10,6 +10,14 @@ namespace Gorynych.Service;
 internal static class ServiceSettings
 {
     internal static readonly string[] Excluded = ["--pipe", "--data", "--console"];
+    // The value indicates whether a retired service option consumed the following token.
+    internal static readonly Dictionary<string, bool> RetiredServiceOptions = new(StringComparer.Ordinal)
+    {
+        ["--peer-turn-replies"] = false, ["--completion-auto"] = false,
+        ["--completion-project"] = true, ["--completion-group"] = true, ["--completion-instance"] = true,
+        ["--completion-observe-project"] = true, ["--completion-observe-group"] = true, ["--completion-observe-instance"] = true,
+    };
+    static readonly HashSet<string> RemovedKeys = RetiredServiceOptions.Keys.Select(Key).ToHashSet(StringComparer.Ordinal);
 
     internal static string Key(string option)
     {
@@ -49,6 +57,7 @@ internal static class ServiceSettings
             {
                 key = property.Name;
                 if (!seen.Add(key)) throw new FormatException("duplicate key");
+                if (RemovedKeys.Contains(key)) continue;
                 if (key == "$schema")
                 {
                     if (property.Value.ValueKind != JsonValueKind.String) throw new FormatException("expected a string");
@@ -59,7 +68,9 @@ internal static class ServiceSettings
                 ValidateValue(option, property.Value);
             }
             key = "defaultAgent/agents";
-            var options = Bind(content, command, flags);
+            var retained = JsonNode.Parse(content)!.AsObject();
+            foreach (var removed in RemovedKeys) retained.Remove(removed);
+            var options = Bind(retained.ToJsonString(), command, flags);
             ServiceOptions.ValidateOfferedAgent(options.DefaultAgent, options.Agents);
             return options;
         }

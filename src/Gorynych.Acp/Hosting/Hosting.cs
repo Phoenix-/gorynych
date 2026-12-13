@@ -121,13 +121,6 @@ public static class GorynychProtocol
     /// <summary>Identifies the asking session in calls from the peers MCP server the service gave it.</summary>
     public const string MetaPeerToken = "gorynych/peerToken";
 
-    /// <summary>Asks a session's agent for an opinion: <c>{sessionId, text, sender?}</c> → <c>{text}</c>.</summary>
-    public const string MethodOpinion = "_gorynych/opinion";
-
-    /// <summary>Durably delegate already authorized work to an immediate child.</summary>
-    public const string MethodDelegateTask = "_gorynych/delegate_task";
-    /// <summary>Advertises support for <see cref="MethodDelegateTask"/>.</summary>
-    public const string CapDelegateTask = "gorynych/delegateTask";
     /// <summary>Read an immutable report, or list report metadata as an authenticated peer.</summary>
     public const string MethodReadReport = "_gorynych/read_report";
     public const string MethodListReports = "_gorynych/list_reports";
@@ -150,56 +143,18 @@ public static class GorynychProtocol
     /// <summary>Durably enqueue an inter-session message without waiting for a reply.</summary>
     public const string MethodSendMessage = "_gorynych/send_message";
     public const string MethodStopSession = "_gorynych/stop_session";
-    public const string MethodRequestReply = "_gorynych/request_reply";
-    public const string CapCompletionOwnerTrigger = "gorynych/completionOwnerTrigger";
-    public const string CapCompletionOwnerRecovery = "gorynych/completionOwnerRecovery";
-    public const string MethodObserveCompletionGroup = "_gorynych/observe_completion_group";
-    public const string CapCompletionGroupObservation = "gorynych/completionGroupObservation";
-    public const string MethodRecoverCompletionReminder = "_gorynych/recover_completion_reminder";
-    public const string MethodRequestCompletionReminder = "_gorynych/request_completion_reminder";
-    public const string MethodListCompletionNotices = "_gorynych/list_completion_notices";
-    public const string MethodAckCompletionNotice = "_gorynych/ack_completion_notice";
-    public const string CapCompletionNotices = "gorynych/completionNotices";
     public const string MethodListAssignments = "_gorynych/list_assignments";
     public const string MethodReadAssignment = "_gorynych/read_assignment";
     public const string MethodUpdateAssignment = "_gorynych/update_assignment";
     public const string CapAssignments = "gorynych/assignments";
-    public const string MethodUpdateContinuation = "_gorynych/update_continuation";
-    public const string CapAssignmentContinuations = "gorynych/assignmentContinuations";
     public const string CapAssignmentDiagnostics = "gorynych/assignmentDiagnostics";
-    public const string MethodListReplyWaits = "_gorynych/list_reply_waits";
-    public const string MethodCancelReplyWait = "_gorynych/cancel_reply_wait";
-    public const string CapReplyWaits = "gorynych/replyWaits";
-    public const string MetaExpectsReply = "gorynych/expectsReply";
-    public const string MetaReplyReminder = "gorynych/replyReminder";
     public const string MethodReplyMessage = "_gorynych/reply_message";
     public const string MetaMessageRequestId = "gorynych/messageRequestId";
     public const string MetaMailboxMessage = "gorynych/mailboxMessage";
     public const string MetaOutsideMailbox = "gorynych/outsideMailbox";
 
-    /// <summary>An answer to an opinion request that was delivered as a turn: <c>{messageId, text}</c>.</summary>
-    public const string MethodReply = "_gorynych/reply";
-
-    /// <summary>The opinion request a message or update belongs to (its <c>message_id</c>).</summary>
+    /// <summary>Historical journal key for a removed synchronous opinion request.</summary>
     public const string MetaOpinion = "gorynych/opinion";
-
-    /// <summary>
-    /// The asker's own name for a question (<c>ask_agent</c>), a random one it makes: in the <c>_meta</c>
-    /// of <c>_gorynych/opinion</c> from the peers server and of <c>_gorynych/mcp_message</c> from the
-    /// outside server. The service passes it on to the host with the question, so the next service, after
-    /// a restart, can give the answer to the asker that comes back for it (<see cref="MetaReclaim"/>).
-    /// </summary>
-    public const string MetaAskId = "gorynych/askId";
-
-    /// <summary>
-    /// <c>true</c> next to <see cref="MetaAskId"/>: the asker lost its connection while the question was
-    /// answered (a restart) and asks for the answer, not again. A service that does not know the question
-    /// fails with <see cref="MetaAskLost"/> in the error's <c>data</c>; it never asks the session anew.
-    /// </summary>
-    public const string MetaReclaim = "gorynych/reclaim";
-
-    /// <summary>In the <c>data</c> of the error a reclaim gets for a question no host kept: it went with the service; ask again.</summary>
-    public const string MetaAskLost = "gorynych/askLost";
 
     /// <summary>The sessions a peer can ask: <c>{token}</c> → <c>{sessions: [...]}</c>.</summary>
     public const string MethodPeers = "_gorynych/peers";
@@ -282,19 +237,6 @@ public static class GorynychProtocol
     public const string MethodCodexProvisionalIdle = "_gorynych/codex_provisional_idle";
     public const string MethodHostCodexProvisionalIdle = "_gorynych/host_codex_provisional_idle";
     public const string CapHostCodexProvisionalIdle = "gorynych/hostCodexProvisionalIdle";
-    public const string MethodCompletionGuardedSubmit = "_gorynych/completion_guarded_submit";
-    public const string MethodCompletionGuardedStatus = "_gorynych/completion_guarded_status";
-    public const string MethodCompletionGuardedAck = "_gorynych/completion_guarded_ack";
-    public const string MethodCompletionGuardedRetire = "_gorynych/completion_guarded_retire";
-    public const string MethodCompletionGuardedAbort = "_gorynych/completion_guarded_abort";
-    public const string MethodHostCompletionGuardedSubmit = "_gorynych/host_completion_guarded_submit";
-    public const string MethodHostCompletionGuardedStatus = "_gorynych/host_completion_guarded_status";
-    public const string MethodHostCompletionGuardedAck = "_gorynych/host_completion_guarded_ack";
-    public const string MethodHostCompletionGuardedRetire = "_gorynych/host_completion_guarded_retire";
-    public const string MethodHostCompletionGuardedAbort = "_gorynych/host_completion_guarded_abort";
-    public const string CapCompletionGuardedReceiver = "gorynych/completionGuardedReceiver";
-    public const string CapCompletionGuardedAdapter = "gorynych/completionGuardedAdapter";
-    public const string CapHostCompletionGuarded = "gorynych/hostCompletionGuarded";
     public const string MethodClaudePromptObservation = "_gorynych/claude_prompt_observation";
     public const string MethodHostClaudePromptObservation = "_gorynych/host_claude_prompt_observation";
     // Private hosted test negotiation; never a public caller authority.
@@ -347,7 +289,7 @@ public static class GorynychProtocol
 
     /// <summary>
     /// The agent outside Gorynych behind a <c>_gorynych/mcp_message</c>: <c>{client, folder,
-    /// hostSessionId}</c>; also in the <c>_meta</c> of the opinion request it asked.
+    /// hostSessionId}</c>.
     /// </summary>
     public const string MetaOutside = "gorynych/outside";
 
@@ -528,10 +470,9 @@ public static class GorynychProtocol
     /// </summary>
     public static readonly IReadOnlyList<string> PeerTools =
     [
-        "mcp__gorynych__list_agents", "mcp__gorynych__reply", "mcp__gorynych__ask_agent",
+        "mcp__gorynych__list_agents",
         "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session",
-        "mcp__gorynych__request_reply", "mcp__gorynych__list_reply_waits", "mcp__gorynych__cancel_reply_wait",
-        "mcp__gorynych__observe_completion_group", "mcp__gorynych__recover_completion_reminder", "mcp__gorynych__request_completion_reminder", "mcp__gorynych__list_completion_notices", "mcp__gorynych__ack_completion_notice", "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__update_continuation", "mcp__gorynych__list_background_tasks",
+        "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks",
         "mcp__gorynych__read_report", "mcp__gorynych__list_reports",
         "mcp__gorynych__archive_session", "mcp__gorynych__restore_session", SpawnTool,
     ];
@@ -703,13 +644,6 @@ public static class GorynychProtocol
     /// conductor went before its answer ended so in the agent.
     /// </summary>
     public const string MethodTurnEnded = "_gorynych/turn_ended";
-
-    /// <summary>
-    /// Host → conductor, a notification: <c>{sessionId, askId, result | error}</c>: the agent answered a
-    /// question (<c>_gorynych/opinion</c>) a conductor sent with <see cref="MetaAskId"/>. Numbered and
-    /// kept as <see cref="MethodTurnEnded"/> is, so the next conductor learns an answer whose conductor went.
-    /// </summary>
-    public const string MethodAskAnswered = "_gorynych/ask_answered";
 
     /// <summary>
     /// On what a host sends: <c>"&lt;hostId&gt;/&lt;seq&gt;"</c>, its place in the host's stream, in the

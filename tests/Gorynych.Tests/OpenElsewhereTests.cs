@@ -73,14 +73,6 @@ public sealed class OpenElsewhereTests
         Assert.AreEqual("Codex Desktop has it open; it cannot be asked until it is closed there",
             (string?)Entry(await conductor.PeerListAsync(null, includeArchived: false, CancellationToken.None), held)["open_elsewhere"], "list_sessions, outside Gorynych, too");
 
-        var asked = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = held, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token },
-        }));
-        Assert.AreEqual($"session_id {held} (codex, \"Fix the flaky test\") is open in Codex Desktop, which holds it, so it cannot be asked " +
-            "until it is closed there. Ask another session from list_agents, or ask the user to close it in Codex Desktop.", asked.Message);
-        Assert.IsNull(asked.ErrorData, "the holder came from _gorynych/open_elsewhere; the text names it");
-        lock (codex.Prompts) Assert.AreEqual(1, codex.Prompts.Count(p => p.SessionId == held), "asked nothing");
     }
 
     [TestMethod]

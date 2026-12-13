@@ -14,19 +14,13 @@ public sealed class HostGenerationTests
     [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
-    [DataRow(true, true)]
     public async Task FreshClaudeAndCodexHostsUseTheConductorsPeerTurnReplyGeneration(bool disabled, bool fromSettings)
     {
         var data = TestDirs.New();
         var cwd = TestDirs.New();
         var pipe = "peer-generation-" + Guid.NewGuid().ToString("N");
         string[] args = ["serve", "--pipe", pipe, "--data", data, "--hosts", "on", "--no-channel", "--no-peers"];
-        if (fromSettings)
-        {
-            DataFolder.Claim(data);
-            File.WriteAllText(Path.Combine(data, "settings.json"), """{"peerTurnReplies":false}""");
-        }
-        else if (disabled) args = [.. args, "--no-peer-turn-replies"];
+        if (disabled) args = [.. args, "--no-peer-turn-replies"];
         var start = new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true };
         var environmentReport = Path.Combine(cwd, "guard-environment.txt");
         start.Environment["GORYNYCH_TEST_ENV_REPORT"] = environmentReport;
@@ -75,8 +69,7 @@ public sealed class HostGenerationTests
                 var host = agent["hosts"]!.AsArray().Single(h => h!["sessions"]!.AsArray().Any(s => (string?)s == sessionId))!;
                 Assert.IsTrue((bool?)host["current"] == true, host.ToJsonString());
                 Assert.AreNotEqual(service.Id, (int?)host["processId"]);
-                var flag = disabled ? "--no-peer-turn-replies" : "--peer-turn-replies";
-                string[] expected = adapter == "claude" ? [flag, "--no-channel"] : [flag];
+                string[] expected = disabled ? (adapter == "claude" ? ["--no-peer-turn-replies", "--no-channel"] : ["--no-peer-turn-replies"]) : (adapter == "claude" ? ["--no-channel"] : []);
                 CollectionAssert.AreEqual(expected, host["options"]!.AsArray().Select(v => (string)v!).ToArray());
             }
         }
@@ -129,7 +122,7 @@ public sealed class HostGenerationTests
         Assert.IsTrue(Generation(onlyCodex, codex).Same(Generation(both, codex)));
         Assert.IsFalse(Generation(onlyCodex, claude).Same(Generation(both, claude)));
 
-        CollectionAssert.AreEqual(new[] { "--peer-turn-replies", "--upstream-acp-v2" }, legacy.AdapterArguments(claude));
+        CollectionAssert.AreEqual(new[] { "--upstream-acp-v2" }, legacy.AdapterArguments(claude));
         CollectionAssert.AreEqual(new[] { "--upstream-acp-v2" }, legacy.AdapterArguments(codex));
         CollectionAssert.AreEqual(new[] { "--no-peer-turn-replies", "--upstream-acp-v2" }, noReplies.AdapterArguments(claude));
         CollectionAssert.AreEqual(legacy.AdapterArguments(codex), noReplies.AdapterArguments(codex));

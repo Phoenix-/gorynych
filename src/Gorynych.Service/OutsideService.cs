@@ -12,7 +12,7 @@ namespace Gorynych.Service;
 /// in ACP's MCP-over-ACP RFD), in both eras of MCP, and runs the three tools for agents outside
 /// Gorynych (docs/service-protocol.md, "Agents outside Gorynych").
 /// </summary>
-internal sealed class OutsideService(Conductor conductor, TimeSpan progressInterval)
+internal sealed class OutsideService(Conductor conductor)
 {
     /// <summary>What <c>list_sessions</c> shows instead of an empty list.</summary>
     internal const string NoSession = "There is no session in Gorynych now.";
@@ -45,7 +45,6 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
         }
     }
 
-    /// <param name="meta">The envelope's <c>_meta</c>: an <c>ask_agent</c>'s <c>gorynych/askId</c>, and <c>gorynych/reclaim</c>.</param>
     async Task<JsonNode> DispatchAsync(ClientConnection client, string requestId, string method, JsonObject? inner, JsonObject host, JsonObject? meta, CancellationToken ct)
     {
         // A modern request (MCP 2026-07-28) names its revision in params._meta; a legacy one comes after
@@ -76,7 +75,7 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
         var name = (string?)call?["name"];
         var args = call?["arguments"] as JsonObject ?? [];
         if (name == "stop_session") return OutsideTools.ToolResult(OutsideTools.CouldNotDo(Conductor.StopSessionRule), isError: true, modern);
-        if (name is not ("list_sessions" or "read_session" or "ask_agent" or "send_message" or "reply_message" or "receive_messages" or "read_report"))
+        if (name is not ("list_sessions" or "read_session" or "send_message" or "reply_message" or "receive_messages" or "read_report"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown tool: {name}");
         try
         {
@@ -84,7 +83,6 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
             {
                 "list_sessions" => await ListSessionsAsync(args, ct),
                 "read_session" => await ReadSessionAsync(args, ct),
-                "ask_agent" => await AskAsync(client, requestId, call!, args, host, meta, ct),
                 _ => await MailboxAsync(name!, args, meta, ct),
             };
             return OutsideTools.ToolResult(text, isError: false, modern);
@@ -93,12 +91,9 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
         {
             return OutsideTools.ToolResult(e.Message, isError: true, modern);
         }
-        catch (JsonRpcException e) when (e.ErrorData?[GorynychProtocol.MetaAskLost] is null
-                                         && (e.ErrorData?[GorynychProtocol.MetaRestarting] is null ||
-                                             (meta?[GorynychProtocol.MetaReclaim] is null && name is not ("send_message" or "reply_message" or "receive_messages"))))
+        catch (JsonRpcException e) when (e.ErrorData?[GorynychProtocol.MetaRestarting] is null ||
+                                         name is not ("send_message" or "reply_message" or "receive_messages"))
         {
-            // A question that went with a restart is the outside server's to say: it knows how it lost it;
-            // and a reclaim this service refuses as it restarts too is the outside server's to send again.
             return OutsideTools.ToolResult(OutsideTools.CouldNotDo(e.Message), isError: true, modern);
         }
     }
@@ -308,6 +303,7 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
     /// </summary>
     static string Label(JsonObject? meta, string body)
     {
+        if (meta?[GorynychProtocol.MetaMailboxMessage] is not null) return " \u00b7 message";
         if (meta?[GorynychProtocol.MetaOutside] is not null) return " · opinion request · from outside";
         if (meta?[GorynychProtocol.MetaOpinion] is not null) return " · opinion request";
         var named = meta?[GorynychProtocol.MetaSender] is not null;
@@ -327,105 +323,6 @@ internal sealed class OutsideService(Conductor conductor, TimeSpan progressInter
         }
     }
 
-    /// <summary>
-    /// <c>ask_agent</c>: asks as a session's question is asked, but without a peer token and with
-    /// the outside host in the request. With a <c>progressToken</c> the host gets progress at each
-    /// change of state and at least every <see cref="progressInterval"/>, none after the answer.
-    /// </summary>
-    async Task<string> AskAsync(ClientConnection client, string requestId, JsonObject call, JsonObject args, JsonObject host, JsonObject? meta, CancellationToken ct)
-    {
-        var sessionId = Text(args, "session_id");
-        var question = Text(args, "question");
-        if (sessionId is null || question is null)
-            throw new ToolInputException("session_id and question are required: pass an exact session_id from list_sessions and the question.");
-        var askId = meta is null ? null : Text(meta, GorynychProtocol.MetaAskId);
-        // The outside server lost the service while it was answered (a restart): the answer, not the question again.
-        if (askId is not null && meta?[GorynychProtocol.MetaReclaim] is JsonValue r && r.TryGetValue<bool>(out var reclaim) && reclaim)
-            return (string?)(await conductor.ReclaimAsync(askId, sessionId, from: null, ct))?["text"] ?? "(no answer)";
-        var token = call["_meta"]?["progressToken"];
-        await using var progress = token is null ? null : new Progress(client.Rpc, requestId, token.DeepClone(), progressInterval);
-        var answer = await conductor.AskAsync(sessionId, question, Asker(host) with { AskId = askId }, progress is null ? null : progress.Report, ct,
-            linkGone: () => client.Rpc.IsClosed);
-        return (string?)answer?["text"] ?? "(no answer)";
-    }
-
-    /// <summary>The outside agent as the asked session sees it: its client's title and its folder.</summary>
-    internal static Conductor.Asker Asker(JsonObject host)
-    {
-        var client = host["client"] as JsonObject;
-        var name = (string?)client?["name"];
-        var shown = new[] { (string?)client?["title"] ?? name, (string?)host["folder"] }.Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
-        var who = shown.Count == 0 ? "an unknown agent" : string.Join(", ", shown);
-        return new Conductor.Asker(From: null, $"outside_{(string.IsNullOrWhiteSpace(name) ? "unknown" : name)}",
-            $"from an agent outside Gorynych ({who})", host.DeepClone().AsObject());
-    }
-
     static string? Text(JsonObject o, string key) => o[key] is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0 ? s : null;
 
-    /// <summary>
-    /// MCP <c>notifications/progress</c> for one request, sent as request-scoped
-    /// <c>_gorynych/mcp_message</c> notifications in order: one per state, and the current state again
-    /// every interval. Disposing it stops them and waits for the last, so none follows the result.
-    /// </summary>
-    sealed class Progress : IAsyncDisposable
-    {
-        readonly JsonRpcConnection rpc;
-        readonly string requestId;
-        readonly JsonNode token;
-        readonly Lock gate = new();
-        readonly Timer timer;
-        Task chain = Task.CompletedTask;
-        string? current;
-        int count;
-        bool done;
-
-        public Progress(JsonRpcConnection rpc, string requestId, JsonNode token, TimeSpan interval)
-        {
-            this.rpc = rpc;
-            this.requestId = requestId;
-            this.token = token;
-            timer = new Timer(_ => Tick(), null, interval, interval);
-        }
-
-        public void Report(string message)
-        {
-            lock (gate)
-            {
-                if (done || message == current) return;
-                current = message;
-                Send(message);
-            }
-        }
-
-        void Tick()
-        {
-            lock (gate)
-                if (!done && current is not null) Send(current);
-        }
-
-        void Send(string message) // under the gate
-        {
-            var notification = new JsonObject
-            {
-                ["serverId"] = OutsideTools.ServerName,
-                ["requestId"] = requestId,
-                ["method"] = "notifications/progress",
-                ["params"] = new JsonObject { ["progressToken"] = token.DeepClone(), ["progress"] = ++count, ["message"] = message },
-            };
-            chain = chain.ContinueWith(_ => rpc.SendNotificationAsync(GorynychProtocol.MethodMcpMessage, notification), TaskScheduler.Default).Unwrap();
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            Task last;
-            lock (gate)
-            {
-                done = true;
-                last = chain;
-            }
-            await timer.DisposeAsync();
-            try { await last; }
-            catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException) { }
-        }
-    }
 }

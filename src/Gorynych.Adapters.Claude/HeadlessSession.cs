@@ -44,7 +44,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
     bool observationClosing;
     int observingInputs;
     long observationIngress;
-    long guardedCancelRevision;
     int observingControls;
     internal void ObserveInputArrival() { lock (stateGate) { observingInputs++; promptObservation = null; observationIngress++; } }
     internal void ObserveInputDone() { lock (stateGate) if (observingInputs > 0) observingInputs--; }
@@ -54,7 +53,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         {
             var evidence = promptObservation;
             var result = !observationClosing && evidence is not null && evidence.PromptId == promptId && process is { Exited.IsCompleted: false } live &&
-                !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && live.BackgroundStreamId == evidence.Stream && processUp && reminderBackgroundEmpty == true &&
+                !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && live.BackgroundStreamId == evidence.Stream && processUp && completeBackgroundEmpty == true &&
                 !active && !ownOpen && incoming is null && turn is null && pending.Count == 0 && steers.Count == 0 &&
                 observingInputs == 0 && observingControls == 0 && asks.IsEmpty ? evidence : null;
             return result;
@@ -83,7 +82,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
     bool ownOpen;           // ... its ACP turn is open across native result cycles (an accepted steer is pending)
     readonly HashSet<string> taken = new(StringComparer.Ordinal);   // uuids the running turn replayed
     readonly List<string> pending = [];                              // written, not replayed yet
-    readonly HashSet<string> guardedPending = new(StringComparer.Ordinal); // committed guarded inputs
     readonly Dictionary<string, Note> notes = new(StringComparer.Ordinal);
     // Bounded for this adapter process only; unresolved receipts are never evicted.
     readonly Dictionary<string, ReportNoteAttempt> reportNotes = new(StringComparer.Ordinal);
@@ -98,7 +96,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     long lastOutput;
     bool processUp;         // the current process said system/init: it is up, its MCP servers too
     bool backgroundReported;
-    bool? reminderBackgroundEmpty;
+    bool? completeBackgroundEmpty;
     string? authenticationError; // a native auth or billing error of the running turn
     string? lastResultError;
 
@@ -196,14 +194,11 @@ internal sealed partial class HeadlessSession : IClaudeSession
     // ---------------------------------------------------------------- prompts
 
     public Task<StopReason> PromptAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct, long arrivalSequence = 0) =>
-        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, requiredStream: null);
+        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null);
 
     internal Task<StopReason> ObservedPromptAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct,
         long arrivalSequence, string? promptId, Action<ClaudePeerTerminalEvidence>? peerTerminal = null) =>
-        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, requiredStream: null, promptId, peerTerminal);
-
-    internal Task<StopReason> ReminderPromptAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct,
-        long arrivalSequence, string requiredStream) => PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, requiredStream);
+        PromptCoreAsync(prompt, cancelled, ct, arrivalSequence, started: null, promptId, peerTerminal);
 
     /// <summary>
     /// The shared extension's legacy idle start for a direct ACP caller that did not opt in: runs
@@ -213,7 +208,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     public async Task<JsonObject> StartIdleAsync(AcpSteering.Request request, CancellationToken ct)
     {
         var started = NewSignal();
-        var run = PromptCoreAsync(request.Prompt, () => false, CancellationToken.None, 0, started, requiredStream: null);
+        var run = PromptCoreAsync(request.Prompt, () => false, CancellationToken.None, 0, started);
         _ = run.ContinueWith(t =>
         {
             if (t.IsFaulted) started.TrySetException(t.Exception!.GetBaseException());
@@ -224,27 +219,17 @@ internal sealed partial class HeadlessSession : IClaudeSession
     }
 
     async Task<StopReason> PromptCoreAsync(IReadOnlyList<ContentBlock> prompt, Func<bool> cancelled, CancellationToken ct,
-        long arrivalSequence, TaskCompletionSource? started, string? requiredStream, string? promptId = null,
+        long arrivalSequence, TaskCompletionSource? started, string? promptId = null,
         Action<ClaudePeerTerminalEvidence>? peerTerminal = null)
     {
-        if (requiredStream is null) await promptGate.WaitAsync(ct);
-        else if (!await promptGate.WaitAsync(0, ct))
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, "Claude is busy; the reminder was not sent.");
+        await promptGate.WaitAsync(ct);
         var current = new Turn(Guid.NewGuid().ToString()) { PromptId = promptId is { Length: > 0 and <= 256 } ? promptId : null, ArrivalSequence = arrivalSequence, CapturePeerTerminal = peerTerminal is not null };
         lock (stateGate) incoming = current;
         AdmitArrival(arrivalSequence); // a steer behind it waits for its input write, not for this admission
         try
         {
             if (cancelled()) return StopReason.Cancelled;
-            ClaudeProcess claude;
-            if (requiredStream is null) claude = await EnsureRunningAsync(ct);
-            else
-            {
-                lock (stateGate)
-                    claude = process is { Exited.IsCompleted: false } currentProcess && currentProcess.BackgroundStreamId == requiredStream
-                        ? currentProcess : throw new JsonRpcException(JsonRpcException.InvalidRequest,
-                            "The confirmed Claude process changed or exited; the reminder was not sent.");
-            }
+            var claude = await EnsureRunningAsync(ct);
             // One turn at a time: wait until Claude is idle, and take the input in the same step.
             while (true)
             {
@@ -258,8 +243,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
                         UpdateIdle();
                         break;
                     }
-                    if (requiredStream is not null)
-                        throw new JsonRpcException(JsonRpcException.InvalidRequest, "Claude is busy; the reminder was not sent.");
                     wake = Task.WhenAny(idle.Task, cancelSignal.Task);
                 }
                 await wake.WaitAsync(ct);
@@ -267,16 +250,11 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             var written = false;
             await inputGate.WaitAsync(ct);
-            var backgroundHeld = false;
             try
             {
-                if (requiredStream is not null) { await backgroundGate.WaitAsync(ct); backgroundHeld = true; }
                 lock (stateGate)
                 {
                     if (current.CancelRequested || cancelled()) return StopReason.Cancelled;
-                    if (requiredStream is not null && (!ReferenceEquals(process, claude) || claude.Exited.IsCompleted ||
-                        claude.BackgroundStreamId != requiredStream || reminderBackgroundEmpty != true))
-                        throw new JsonRpcException(JsonRpcException.InvalidRequest, "Claude process or background evidence changed; the reminder was not sent.");
                     current.Written = true;
                 }
                 lock (stateGate) lastOutput = Environment.TickCount64;
@@ -297,7 +275,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             finally
             {
-                if (backgroundHeld) backgroundGate.Release();
                 inputGate.Release();
                 if (!written) Withdraw(current);
             }
@@ -440,12 +417,10 @@ internal sealed partial class HeadlessSession : IClaudeSession
         Turn? current;
         bool written, run;
         long serial;
-        string? guardedUuid;
-        GuardedReceipt? guardedObserver = null;
         var observed = new List<ReportNoteAttempt>();
         lock (stateGate)
         {
-            promptObservation = null; observationIngress++; guardedCancelRevision++;
+            promptObservation = null; observationIngress++;
             current = turn;
             if (current is not null) current.CancelRequested = true;
             if (active && activeOwn) ownCancelRequested = true;
@@ -456,14 +431,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     if (receipt.CycleResult is null) { receipt.CancelRequested = true; receipt.ObserverReferences++; observed.Add(receipt); }
             written = current?.Written == true;
             // A turn of Claude's own has no client prompt: it is interrupted by its active state.
-            guardedUuid = guardedPending.FirstOrDefault();
-            if (guardedUuid is not null && guardedReceiptsByUuid.TryGetValue(guardedUuid, out var guardedReceipt) &&
-                ReferenceEquals(guardedReceipt.Owner, process))
-            {
-                guardedReceipt.CancelRequested = true; guardedReceipt.Revision++;
-                if (current is not { Task.IsCompleted: true }) { guardedReceipt.CancelObservers++; guardedObserver = guardedReceipt; }
-            }
-            run = active || written || ownOpen || guardedUuid is not null;
+            run = active || written || ownOpen;
             serial = generation;
             var wake = cancelSignal;
             cancelSignal = NewSignal();
@@ -472,18 +440,14 @@ internal sealed partial class HeadlessSession : IClaudeSession
         foreach (var receipt in observed) QueueObservedReceipt(receipt);
         // Not written yet: the prompt sees the cancel and writes nothing.
         if (!run || current is { Task.IsCompleted: true }) return;
-        _ = InterruptAfterArrivalsAsync(current, serial, arrivalSequence, guardedObserver);
+        _ = InterruptAfterArrivalsAsync(current, serial, arrivalSequence);
     }
 
     /// <summary>A cancel goes after the prompts and steers that arrived before it, so a steer before it is written first.</summary>
-    async Task InterruptAfterArrivalsAsync(Turn? current, long serial, long arrivalSequence, GuardedReceipt? guarded)
+    async Task InterruptAfterArrivalsAsync(Turn? current, long serial, long arrivalSequence)
     {
-        try
-        {
-            await WaitArrivalsBefore(arrivalSequence, CancellationToken.None);
-            await InterruptAsync(current, serial, guarded);
-        }
-        finally { if (guarded is not null) lock (stateGate) { guarded.CancelObservers--; guarded.Revision++; } }
+        await WaitArrivalsBefore(arrivalSequence, CancellationToken.None);
+        await InterruptAsync(current, serial);
     }
 
     /// <summary>Withdraws the approvals still open; Claude does not wait for them once its turn is over.</summary>
@@ -501,12 +465,11 @@ internal sealed partial class HeadlessSession : IClaudeSession
     /// The turn ends with its result; without one, Claude's process is stopped, and the next prompt
     /// resumes the conversation in a new one.
     /// </summary>
-    async Task InterruptAsync(Turn? current, long serial, GuardedReceipt? guarded)
+    async Task InterruptAsync(Turn? current, long serial)
     {
         if (options.BeforeInterrupt is { } hook) await hook();
         if (process is not { Exited.IsCompleted: false } claude)
         {
-            if (guarded is not null) lock (stateGate) { guarded.CancelUnresolved = true; guarded.Uncertain = true; guarded.Revision++; }
             current?.TryComplete(StopReason.Cancelled);
             return;
         }
@@ -519,18 +482,11 @@ internal sealed partial class HeadlessSession : IClaudeSession
             {
                 if (!ReferenceEquals(process, claude))
                 {
-                    if (guarded is not null) { guarded.CancelUnresolved = true; guarded.Uncertain = true; guarded.Revision++; }
                     return;
                 }
                 if (current is not null)
                     if (!ReferenceEquals(turn, current) || current.Task.IsCompleted) return;
-                if (guarded is not null && (!ReferenceEquals(guarded.Owner, claude) ||
-                    !guardedPending.Contains(guarded.Uuid) || guarded.CycleResult is not null || guarded.NativeCancelled))
-                {
-                    // A guarded-only cancellation must not interrupt the next native cycle.
-                    if (current is null) return;
-                }
-                else if (current is null && guarded is null && ((!active && !ownOpen) || generation != serial)) return;
+                if (current is null && ((!active && !ownOpen) || generation != serial)) return;
                 foreach (var uuid in pending.Concat(taken).Distinct(StringComparer.Ordinal))
                     if (reportNotesByUuid.TryGetValue(uuid, out var receipt)) lock (receipt)
                     {
@@ -541,35 +497,15 @@ internal sealed partial class HeadlessSession : IClaudeSession
             }
             foreach (var receipt in cancellingReceipts) agent.QueueReportReceipt(Id, receipt);
             var request = new JsonObject { ["subtype"] = "interrupt", ["cancel_queued"] = true };
-            JsonObject? response;
-            if (current is null && guarded is not null)
-            {
-                bool StillTargeted()
-                {
-                    lock (stateGate)
-                        return ReferenceEquals(process, claude) && ReferenceEquals(guarded.Owner, claude) &&
-                            !claude.Exited.IsCompleted && !claude.PhysicallyExited && generation == serial &&
-                            guardedReceiptsByUuid.TryGetValue(guarded.Uuid, out var found) && ReferenceEquals(found, guarded) &&
-                            guardedPending.Contains(guarded.Uuid) && guarded.CycleResult is null && !guarded.NativeCancelled;
-                }
-                response = await claude.ControlGuardedAsync(request, TimeSpan.FromSeconds(5), StillTargeted);
-                if (response is null)
-                {
-                    foreach (var receipt in cancellingReceipts) lock (receipt) receipt.CancelReceiptPending = false;
-                    foreach (var receipt in cancellingReceipts) QueueObservedReceipt(receipt);
-                    return;
-                }
-            }
-            else response = await claude.ControlAsync(request, TimeSpan.FromSeconds(5));
+            var response = await claude.ControlAsync(request, TimeSpan.FromSeconds(5));
             // Probed with 2.1.302: {still_queued: [], cancelled: [uuids it dropped from the queue]}.
             if (response["cancelled"] is not JsonArray cancelled || cancelled.Any(n => n is not JsonValue v || !v.TryGetValue<string>(out _)))
                 throw new IOException("Native interrupt did not return a valid cancelled UUID list");
-            foreach (var uuid in cancelled.Select(n => (string)n!)) Drop(uuid, error: null, claude);
+            foreach (var uuid in cancelled.Select(n => (string)n!)) Drop(uuid, error: null);
             foreach (var receipt in cancellingReceipts) lock (receipt) receipt.CancelReceiptPending = false;
         }
         catch (Exception e) when (e is IOException or TimeoutException or ClaudeControlException or ObjectDisposedException)
         {
-            if (guarded is not null) lock (stateGate) { guarded.CancelUnresolved = true; guarded.Uncertain = true; guarded.Revision++; }
             foreach (var receipt in cancellingReceipts) lock (receipt)
                 receipt.Uncertainty = "Native interrupt receipt was not confirmed; do not retry blindly";
             agent.Log($"claude {Id}: interrupt failed: {e.Message}");
@@ -591,9 +527,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
                 await Task.Delay(50);
             }
         }
-        // A tainted stream is already closing gracefully. Do not detach/kill its owner or
-        // permit a competing resume before the original process has actually exited.
-        if (claude.InputTainted) { current?.TryComplete(StopReason.Cancelled); return; }
         // Given up before the turn ends, so a prompt sent as soon as the client reads the end starts a new process.
         Abandon(claude, "no result after the interrupt; the next prompt resumes the session in a new process");
         current?.TryComplete(StopReason.Cancelled);
@@ -604,7 +537,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     /// with the process. A live note's waiter learns of it; the client's prompt ends with
     /// <paramref name="error"/>, or as cancelled without one.
     /// </summary>
-    void Drop(string uuid, Exception? error, ClaudeProcess? cancellationOwner = null)
+    void Drop(string uuid, Exception? error)
     {
         Note? note;
         Steer? steer;
@@ -612,15 +545,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
         ReportNoteAttempt? observedReceipt = null; bool retiredReference = false;
         lock (stateGate)
         {
-            pending.Remove(uuid); guardedPending.Remove(uuid);
-            if (guardedReceiptsByUuid.TryGetValue(uuid, out var guarded))
-            {
-                if (error is null && cancellationOwner is not null && !cancellationOwner.PhysicallyExited && !cancellationOwner.Exited.IsCompleted &&
-                    ReferenceEquals(guarded.Owner, cancellationOwner) && ReferenceEquals(process, cancellationOwner))
-                { guarded.NativeCancelled = true; if (guarded.Taken) guarded.Contradiction = true; }
-                else guarded.Uncertain = true;
-                guarded.Revision++;
-            }
+            pending.Remove(uuid);
             steers.Remove(uuid, out steer);
             if (steer?.Owner is { } owner) owner.SteerLost = true;
             notes.Remove(uuid, out note);
@@ -702,7 +627,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     // ---------------------------------------------------------------- live notes
 
     /// <summary>
-    /// Writes a message for the service (an opinion request or a report) into the running Claude:
+    /// Writes a report note for the service into the running Claude:
     /// it joins a running turn after the current tool, or starts a turn of Claude's own. When
     /// Claude replays it, its <paramref name="meta"/> goes on the user message, with
     /// <c>gorynych/origin: "live"</c>. Not running: <c>-32600</c>, so the service asks in a turn.
@@ -898,9 +823,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     running = process is { Exited.IsCompleted: false } p ? p : null;
                     busy = Busy;
                 }
-                if (running?.InputTainted == true)
-                    throw new JsonRpcException(JsonRpcException.InternalError,
-                        "Claude is retiring an uncertain input stream; retry after the process exits.");
                 if (isFull && !wasFull)
                 {
                     // Claude cannot enter bypassPermissions in a process started without it (only
@@ -919,9 +841,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     }
                     catch (Exception e) when (e is ClaudeControlException or IOException or TimeoutException)
                     {
-                        if (running.InputTainted)
-                            throw new JsonRpcException(JsonRpcException.InternalError,
-                                "Claude is retiring an uncertain input stream; the mode change was not confirmed.");
                         if (!(wasFull && !isFull)) throw new JsonRpcException(JsonRpcException.InternalError, $"Claude did not take the change: {e.Message}");
                         // Leaving Full access must hold before Claude's next tool call: a Claude that kept it is stopped.
                         Abandon(running, $"it did not leave full access ({e.Message})");
@@ -1087,8 +1006,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
             {
                 if (!previous.Exited.IsCompleted)
                 {
-                    if (previous.InputTainted) throw new JsonRpcException(JsonRpcException.InternalError,
-                        "Claude is retiring an uncertain input stream; retry after the process exits.");
                     return previous;
                 }
                 OnExited(previous, previous.Exited.Result); // whichever runs first resets the state
@@ -1137,7 +1054,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             {
                 titleReady.TrySetResult(false);
                 // Nothing runs that was not checked: a launch that failed, timed out or was cancelled is stopped.
-                lock (stateGate) if (ReferenceEquals(process, claude)) { process = null; observedBackgroundOwner = null; reminderBackgroundEmpty = null; promptObservation = null; }
+                lock (stateGate) if (ReferenceEquals(process, claude)) { process = null; observedBackgroundOwner = null; completeBackgroundEmpty = null; promptObservation = null; }
                 await claude.StopAsync(TimeSpan.FromMilliseconds(options.CloseTimeoutMs));
                 await claude.DisposeAsync();
                 throw;
@@ -1184,14 +1101,14 @@ internal sealed partial class HeadlessSession : IClaudeSession
         lock (stateGate)
         {
             process = claude;
-            observedBackgroundOwner = null; reminderBackgroundEmpty = null;
+            observedBackgroundOwner = null; completeBackgroundEmpty = null;
             promptObservation = null; observationIngress++;
             processUp = false;
             backgroundReported = false;
             active = activeOwn = activeMarked = false;
             ownOpen = false;
             taken.Clear();
-            pending.Clear(); guardedPending.Clear();
+            pending.Clear();
             notes.Clear();
             steers.Clear();
             UpdateIdle();
@@ -1223,17 +1140,14 @@ internal sealed partial class HeadlessSession : IClaudeSession
         {
             if (!ReferenceEquals(process, claude)) return;
             process = null;
-            foreach (var guarded in guardedReceipts.Values)
-                if (ReferenceEquals(guarded.Owner, claude) && guarded.Committed && guarded.CycleResult is null && !guarded.NativeCancelled)
-                    { guarded.Uncertain = true; guarded.Revision++; }
-            observedBackgroundOwner = null; reminderBackgroundEmpty = null;
+            observedBackgroundOwner = null; completeBackgroundEmpty = null;
             promptObservation = null; observationIngress++;
             if (agent.ClientHasSubagents) nativeSubagentReset = Task.Run(LoseNativeSubagentsAsync);
             own = ownOpen || (active && activeOwn && activeMarked);
             active = activeOwn = activeMarked = false;
             ownOpen = false;
             taken.Clear();
-            pending.Clear(); guardedPending.Clear();
+            pending.Clear();
             steers.Clear();
             lost = notes.Values.ToList();
             observed = [];
@@ -1289,7 +1203,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             {
                 if ((owner is not null && !ReferenceEquals(process, owner)) || (exited && process is not null)) return;
                 if (initial && backgroundReported) return;
-                reminderBackgroundEmpty = owner is not null && tasks is not null ? tasks.Count == 0 : null;
+                completeBackgroundEmpty = owner is not null && tasks is not null ? tasks.Count == 0 : null;
                 observedBackgroundOwner = owner is not null && tasks is not null ? owner : null;
                 if (owner is not null && !initial) backgroundReported = true;
             }
@@ -1627,13 +1541,6 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     if (mark) ownOpen = true;
                 }
             }
-            if (guardedReceiptsByUuid.TryGetValue(uuid, out var guarded) && guarded.Committed &&
-                ReferenceEquals(guarded.Owner, owner) && ReferenceEquals(process, owner) && !owner.PhysicallyExited &&
-                !owner.Exited.IsCompleted && guarded.CycleResult is null)
-            {
-                guarded.Taken = true; guarded.TakenCycle = generation; guarded.Revision++;
-                if (guarded.NativeCancelled) guarded.Contradiction = true;
-            }
             UpdateIdle();
         }
         if (observedReceipt is not null)
@@ -1693,20 +1600,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
                     }
                     receipt.Uncertainty = null;
                 }
-            if (ReferenceEquals(process, owner) && !owner.PhysicallyExited && !owner.Exited.IsCompleted)
-                foreach (var uuid in taken)
-                    if (guardedReceiptsByUuid.TryGetValue(uuid, out var guarded) && ReferenceEquals(guarded.Owner, owner) &&
-                        guarded.Taken && guarded.TakenCycle == generation && guarded.CycleResult is null)
-                    {
-                        // A cancel request alone is not proof the native result was cancelled.
-                        var stop = StreamJson.StopReasonOf(m, false);
-                        guarded.CycleResult = nativeError is not null ? "failed" : stop == StopReason.EndTurn ? "ended" : "stopped";
-                        guarded.NativeStop = stop.ToString(); guarded.NativeSubtype = BoundedReportNativeField(m["subtype"]);
-                        guarded.NativeTerminal = BoundedReportNativeField(m["terminal_reason"]); guarded.Revision++;
-                        if (guarded.NativeCancelled) guarded.Contradiction = true;
-                    }
             active = activeOwn = activeMarked = false;
-            foreach (var uuid in taken) guardedPending.Remove(uuid);
             taken.Clear();
             generation++;
             authError = authenticationError;
@@ -1731,7 +1625,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
             if (current is { Echoed: true, CancelRequested: false, SteerLost: false, PromptId: { } exact } && !current.Task.IsCompleted && !deferred && !hasPending &&
                 error is null && !waiting && steers.Count == 0 && observingControls == 0 && asks.IsEmpty &&
                 observingInputs == 1 && current.ArrivalSequence != 0 && process is { Exited.IsCompleted: false } live &&
-                ReferenceEquals(owner, live) && !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && !observationClosing && processUp && reminderBackgroundEmpty == true &&
+                ReferenceEquals(owner, live) && !live.PhysicallyExited && ReferenceEquals(observedBackgroundOwner, live) && !observationClosing && processUp && completeBackgroundEmpty == true &&
                 StreamJson.StopReasonOf(m, current.CancelRequested) == StopReason.EndTurn)
             {
                 promptObservation = new PromptObservation(Id, exact, current.Uuid, live.BackgroundStreamId, observationIngress);

@@ -57,7 +57,6 @@ internal sealed class HookServer : IAsyncDisposable
 
         app.MapPost("/hook/{sid}/{token}", Route("hook"));
         app.MapGet("/channel/{sid}/{token}/next", Route("channel-next"));
-        app.MapPost("/channel/{sid}/{token}/reply", Route("channel-reply"));
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
         return new HookServer(app, address.TrimEnd('/'));

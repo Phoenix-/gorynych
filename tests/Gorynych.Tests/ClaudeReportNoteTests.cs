@@ -1101,7 +1101,7 @@ public sealed partial class ClaudeHeadlessTests
         box.MarkStarted("batch-task", child); box.MarkDelivered("batch-task", child);
         var generation = (string)box.FindAssignment("batch-task", parent)!["generation"]!;
         box.TransitionAssignment("batch-task", child, 1, "done", "completed", "result", generation: generation);
-        box.Accept("question", parent, child, "question", expectReply: true); box.MarkStarted("question", child); box.MarkDelivered("question", child);
+        box.Accept("question", parent, child, "question"); box.MarkStarted("question", child); box.MarkDelivered("question", child);
         box.Accept("reply", child, parent, "answer", replyTo: "question");
         var store = service.ReportStorage; var id = store.Reserve(new ReportIdentity("live-order", child, parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("report"); capture.Seal("ended"); store.Commit(id, capture); }

@@ -73,12 +73,9 @@ public sealed class ClaudeAdapterOptions
     // Per-session process-local report receipt bound; tests can exercise backpressure.
     internal int ReportNoteLedgerLimit { get; init; } = 256;
     internal int ReportNoteGlobalLimit { get; init; } = 4096;
-    internal int GuardedReceiptLimitForTests { get; init; } = 64;
-    internal Func<Task>? BeforeGuardedWriteForTests { get; init; }
     internal Func<Task>? AfterReportNoteWrite { get; init; }
     /// <summary>Allow the enclosing host to negotiate private read-only prompt observations.</summary>
     public bool HostedPromptObservation { get; init; }
-    public bool HostedCompletionGuarded { get; init; }
     public bool HostedPeerTerminal { get; init; }
     internal Func<JsonObject, JsonObject>? PeerTerminalWireOverrideForTests { get; init; }
     internal Action<ClaudePeerReplyWitness>? PeerReplyWitnessForTests { get; init; }
@@ -260,7 +257,7 @@ internal sealed class ClaudeAgent : IAsyncDisposable
     void OnRequestArrived(JsonRpcRequest request)
     {
         var ordered = request.Method is AcpMethods.Agent.SessionPrompt or GorynychProtocol.MethodSteering;
-        if (!ordered && request.Method is not (GorynychProtocol.MethodNote or GorynychProtocol.MethodOpinion or GorynychProtocol.MethodReportNote)) return;
+        if (!ordered && request.Method is not (GorynychProtocol.MethodNote or GorynychProtocol.MethodReportNote)) return;
         if ((string?)request.Params?["sessionId"] is not { } id || !sessions.TryGetValue(id, out var session) || session is not HeadlessSession headless) return;
         headless.ObserveInputArrival();
         if (ordered) headless.NoteArrival(request.Sequence);
@@ -282,29 +279,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
     bool Headless => options.Transport == ClaudeTransport.Headless;
     bool negotiatedPromptObservation;
     bool negotiatedPeerTerminal;
-    bool negotiatedCompletionGuarded;
-    readonly Lock guardedReceiptGate = new();
-    readonly Dictionary<string, string> guardedReceiptOwners = new(StringComparer.Ordinal);
-    internal bool TryReserveGuardedReceipt(string attempt, string session)
-    {
-        lock (guardedReceiptGate)
-        {
-            if (guardedReceiptOwners.Count >= 1024 || guardedReceiptOwners.ContainsKey(attempt)) return false;
-            guardedReceiptOwners.Add(attempt, session); return true;
-        }
-    }
-
-    internal bool GuardedReservationAbsent(string attempt)
-    {
-        lock (guardedReceiptGate) return !guardedReceiptOwners.ContainsKey(attempt);
-    }
-
-    internal void ReleaseGuardedReservation(string attempt, string session)
-    {
-        lock (guardedReceiptGate)
-            if (guardedReceiptOwners.TryGetValue(attempt, out var owner) && owner == session) guardedReceiptOwners.Remove(attempt);
-    }
-
     /// <summary>
     /// Claude's model catalog: kept from an earlier run (<c>catalog.json</c>), fetched at start, or from
     /// the latest headless launch's <c>initialize</c>; empty until one of them brings it.
@@ -339,8 +313,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                     request.Params?["_meta"]?[GorynychProtocol.CapPeerTerminalReceiver] is JsonValue peer && peer.TryGetValue<bool>(out var enabledPeer) && enabledPeer;
                 negotiatedPromptObservation = Headless && options.HostedPromptObservation &&
                     request.Params?["_meta"]?[GorynychProtocol.CapClaudeObservationReceiver] is JsonValue observation && observation.TryGetValue<bool>(out var accepted) && accepted;
-                negotiatedCompletionGuarded = Headless && options.HostedCompletionGuarded &&
-                    request.Params?["_meta"]?[GorynychProtocol.CapCompletionGuardedReceiver] is JsonValue guard && guard.TryGetValue<bool>(out var guarded) && guarded;
                 ClientHasForms = request.ParamsAs<InitializeRequest>().ClientCapabilities?.Elicitation?.Form is not null;
                 ClientHasSubagents = Headless && request.ParamsAs<InitializeRequest>().ClientCapabilities?.Subagents is not null;
                 ClientMarksSubagentLive = request.Params?["_meta"]?[GorynychProtocol.MetaSubagentLiveState] is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled;
@@ -387,72 +359,7 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                         [GorynychProtocol.CapPeerTerminalAdapter] = negotiatedPeerTerminal,
                     },
                 })!;
-                if (negotiatedCompletionGuarded) initialization["_meta"]![GorynychProtocol.CapCompletionGuardedAdapter] = true;
                 return initialization;
-            }
-            case GorynychProtocol.MethodCompletionGuardedSubmit:
-            case GorynychProtocol.MethodCompletionGuardedStatus:
-            case GorynychProtocol.MethodCompletionGuardedAck:
-            case GorynychProtocol.MethodCompletionGuardedAbort:
-            case GorynychProtocol.MethodCompletionGuardedRetire:
-            {
-                if (!negotiatedCompletionGuarded || request.Params?["_meta"] is not JsonObject meta ||
-                    meta["sessionId"] is not JsonValue sessionNode || !sessionNode.TryGetValue<string>(out var guardedSession) ||
-                    meta["attemptId"] is not JsonValue attemptNode || !attemptNode.TryGetValue<string>(out var guardedAttempt) ||
-                    !sessions.TryGetValue(guardedSession, out var target) || target is not HeadlessSession guardedHeadless)
-                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "Guarded bridge unavailable");
-                var prompt = (string?)meta["promptId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Missing prompt");
-                var uuid = (string?)meta["nativeUuid"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Missing UUID");
-                var stream = (string?)meta["stream"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Missing stream");
-                var revision = (long?)meta["observationRevision"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Missing revision");
-                var digest = (string?)meta["digest"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Missing digest");
-                var witness = new HeadlessSession.PromptObservation(guardedSession, prompt, uuid, stream, revision);
-                if (request.Method == GorynychProtocol.MethodCompletionGuardedSubmit)
-                {
-                    var text = (string?)meta["text"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "Missing text");
-                    var actualDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
-                    if (actualDigest != digest) throw new JsonRpcException(JsonRpcException.InvalidRequest, "Digest mismatch");
-                    await guardedHeadless.SubmitGuardedReceiptAsync(witness, guardedAttempt, text, TimeSpan.FromSeconds(10), ct);
-                }
-                if (request.Method == GorynychProtocol.MethodCompletionGuardedAbort)
-                {
-                    var verdict = guardedHeadless.AbortGuardedForBridge(guardedAttempt, witness, digest);
-                    return new JsonObject { ["_meta"] = new JsonObject { ["state"] = verdict.State, ["revision"] = verdict.Revision, ["attemptId"] = guardedAttempt,
-                        ["sessionId"] = witness.SessionId, ["promptId"] = witness.PromptId, ["witnessUuid"] = witness.NativeUuid,
-                        ["stream"] = witness.Stream, ["observationRevision"] = witness.IngressRevision, ["digest"] = digest } };
-                }
-                if (request.Method == GorynychProtocol.MethodCompletionGuardedRetire)
-                {
-                    if (meta["receiptRevision"] is not JsonValue retireValue || !retireValue.TryGetValue<long>(out var retireRevision) || retireRevision < 0 ||
-                        !guardedHeadless.RetireGuardedReceiptForBridge(guardedAttempt, witness, digest, retireRevision))
-                        return new JsonObject { ["_meta"] = new JsonObject { ["state"] = "unknown" } };
-                    return new JsonObject { ["_meta"] = new JsonObject { ["state"] = "retired", ["attemptId"] = guardedAttempt,
-                        ["revision"] = retireRevision, ["sessionId"] = witness.SessionId, ["promptId"] = witness.PromptId,
-                        ["witnessUuid"] = witness.NativeUuid, ["stream"] = witness.Stream, ["observationRevision"] = witness.IngressRevision, ["digest"] = digest } };
-                }
-                if (request.Method == GorynychProtocol.MethodCompletionGuardedAck)
-                {
-                    if (meta["receiptRevision"] is not JsonValue ackValue || !ackValue.TryGetValue<long>(out var ackRevision) || ackRevision < 0 ||
-                        !guardedHeadless.ReleaseGuardedReceiptForBridge(guardedAttempt, witness, digest, ackRevision))
-                        return new JsonObject { ["_meta"] = new JsonObject { ["state"] = "unknown" } };
-                    return new JsonObject { ["_meta"] = new JsonObject { ["state"] = "acknowledged", ["attemptId"] = guardedAttempt,
-                        ["nativeUuid"] = Guid.ParseExact(guardedAttempt, "N").ToString("D"), ["revision"] = ackRevision,
-                        ["sessionId"] = witness.SessionId, ["promptId"] = witness.PromptId, ["witnessUuid"] = witness.NativeUuid,
-                        ["stream"] = witness.Stream, ["observationRevision"] = witness.IngressRevision, ["digest"] = digest } };
-                }
-                var matched = guardedHeadless.GuardedReceiptForBridge(guardedAttempt, witness, digest);
-                var receipt = matched?.Snapshot;
-                return new JsonObject { ["_meta"] = receipt is null ? new JsonObject { ["state"] = "unknown" } : new JsonObject {
-                    ["state"] = "receipt", ["attemptId"] = receipt.AttemptId, ["nativeUuid"] = receipt.NativeUuid,
-                    ["sessionId"] = matched!.Value.Witness.SessionId, ["promptId"] = matched.Value.Witness.PromptId,
-                    ["witnessUuid"] = matched.Value.Witness.NativeUuid, ["stream"] = matched.Value.Witness.Stream,
-                    ["observationRevision"] = matched.Value.Witness.IngressRevision, ["digest"] = matched.Value.Digest,
-                    ["revision"] = receipt.Revision, ["committed"] = receipt.Committed, ["noInput"] = receipt.NoInput,
-                    ["writeCompleted"] = receipt.WriteCompleted, ["taken"] = receipt.Taken, ["cycleResult"] = receipt.CycleResult,
-                    ["nativeCancelled"] = receipt.NativeCancelled, ["cancelRequested"] = receipt.CancelRequested,
-                    ["uncertain"] = receipt.Uncertain, ["contradiction"] = receipt.Contradiction,
-                    ["nativeStop"] = receipt.NativeStop, ["nativeSubtype"] = receipt.NativeSubtype, ["nativeTerminal"] = receipt.NativeTerminal,
-                    ["cancelObservers"] = receipt.CancelObservers, ["cancelUnresolved"] = receipt.CancelUnresolved } };
             }
             case GorynychProtocol.MethodClaudePromptObservation:
             {
@@ -522,21 +429,15 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 if (!StreamJson.HasContent(p.Prompt)) throw new JsonRpcException(JsonRpcException.InvalidParams, "The prompt has no text.");
                 var sequence = request.Sequence;
                 state.Update(session.Id, session.Cwd, r => KeepSettings(session, r));
-                var reminder = p.Meta?[GorynychProtocol.MetaReplyReminder] as JsonObject;
-                var stream = (string?)reminder?["backgroundStream"];
-                if (reminder is not null && (session is not HeadlessSession || string.IsNullOrWhiteSpace(stream)))
-                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "A reminder requires a confirmed live headless Claude process.");
                 Func<bool> cancelled = () => cancelledAt.TryGetValue(session.Id, out var at) && at > sequence;
                 var observedPromptId = p.Meta?[GorynychProtocol.MetaPromptId] is JsonValue promptValue && promptValue.TryGetValue<string>(out var promptText)
                     ? promptText : null;
                 ClaudePeerTerminalEvidence? peerTerminal = null;
-                var source = negotiatedPeerTerminal && reminder is null && observedPromptId is not null &&
+                var source = negotiatedPeerTerminal && observedPromptId is not null &&
                     p.Meta?[GorynychProtocol.MetaPeerTerminal] is JsonObject requested && requested.Count == 1 &&
                     requested["sourceMessageId"] is JsonValue sourceValue && sourceValue.TryGetValue<string>(out var sourceText) &&
                     sourceText is { Length: > 0 and <= 256 } ? sourceText : null;
-                var stop = reminder is not null
-                    ? await ((HeadlessSession)session).ReminderPromptAsync(p.Prompt, cancelled, ct, request.Sequence, stream!)
-                    : session is HeadlessSession observed
+                var stop = session is HeadlessSession observed
                         ? await observed.ObservedPromptAsync(p.Prompt, cancelled, ct, request.Sequence, observedPromptId,
                             source is null ? null : e => peerTerminal = e)
                         : await session.PromptAsync(p.Prompt, cancelled, ct, request.Sequence);
@@ -616,8 +517,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 taskPrimes.TryRemove(id, out _);
                 return new JsonObject();
             }
-            case GorynychProtocol.MethodOpinion:
-                return await OpinionAsync(request, ct);
             case GorynychProtocol.MethodReportNote:
                 return await ReportNoteAsync(request, ct);
             case GorynychProtocol.MethodReportNoteStatus:
@@ -767,45 +666,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
         }
         return Task.CompletedTask;
     }
-
-    /// <summary>
-    /// <c>_gorynych/opinion</c>: another agent asks this session for an opinion on the live-note path,
-    /// the development channel (TUI) or Claude's input (headless); the result carries Claude's <c>reply</c>.
-    /// </summary>
-    async Task<JsonNode?> OpinionAsync(JsonRpcRequest request, CancellationToken ct)
-    {
-        // Without a channel the service falls back to asking in an ordinary turn.
-        if (Channel is null) throw new JsonRpcException(JsonRpcException.MethodNotFound, "Claude sessions run without a live-note path.");
-        var id = (string?)request.Params?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "sessionId is required");
-        var text = (string?)request.Params?["text"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "text is required");
-        var session = Session(id, null);
-        if (!session.IsRunning) throw new JsonRpcException(JsonRpcException.InvalidRequest, "The Claude session is not running; prompt it first.");
-        if (session is HeadlessSession headless)
-        {
-            var (messageId, reply) = Channel.OpenRequest();
-            try
-            {
-                var meta = (request.Params?["_meta"] as JsonObject)?.DeepClone().AsObject() ?? [];
-                meta[GorynychProtocol.MetaOpinion] = messageId;
-                var dropped = await headless.DeliverAsync(LiveOpinionText(text, messageId), meta, ct);
-                if (await Task.WhenAny(reply, dropped).WaitAsync(ct) != reply)
-                    // Cancelled with the client's turn, or lost with the process: the service asks in a turn instead.
-                    throw new JsonRpcException(JsonRpcException.MethodNotFound, "Claude did not take the request on its live-note path.");
-                return new JsonObject { ["text"] = await reply };
-            }
-            finally { Channel.Forget(messageId); }
-        }
-        if (!OperatingSystem.IsWindows() || session is not ClaudeSession { ChannelLoaded: true })
-            throw new JsonRpcException(JsonRpcException.MethodNotFound, "This Claude session runs without a channel.");
-        var answer = await Channel.AskAsync(id, text, request.Params?["_meta"] as JsonObject, ct);
-        return new JsonObject { ["text"] = answer };
-    }
-
-    /// <summary>The service's text unchanged, with how to answer it after it.</summary>
-    internal static string LiveOpinionText(string text, string messageId) =>
-        $"{text}\n\n" + ChannelHost.OpinionInvestigationRules +
-        $"Send your complete answer with the reply tool of the gorynych MCP server, passing message_id \"{messageId}\". " +
-        ChannelHost.OpinionReplyRules;
 
     /// <summary>
     /// <c>_gorynych/note</c>: something for a running session that needs no answer (a child's
@@ -1218,8 +1078,6 @@ internal sealed class ClaudeAgent : IAsyncDisposable
                 return await tui.OnHookAsync(body, ct);
             case "channel-next" when Channel is not null:
                 return await Channel.NextAsync(sessionId, ct);
-            case "channel-reply" when Channel is not null:
-                return Channel.Reply(body);
             default:
                 return null;
         }

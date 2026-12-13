@@ -39,6 +39,11 @@ internal static class ProcessIncarnation
             parts[2] == ticks.ToString(CultureInfo.InvariantCulture);
     }
 
+    internal static bool CanonicalStart(string value) =>
+        ValidLinux(value) || DateTime.TryParseExact(value, "O", CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind, out var parsed) && parsed.Kind == DateTimeKind.Utc &&
+        parsed.ToString("O", CultureInfo.InvariantCulture) == value;
+
     internal static bool DefinitelyExited(int pid, string saved)
     {
         if (pid <= 0 || pid == Environment.ProcessId) return false;

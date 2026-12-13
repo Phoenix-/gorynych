@@ -13,12 +13,11 @@ using Gorynych.Acp.JsonRpc;
 //     prompt <sessionId> [--idempotency-key <key>] [--insert-only] <prompt…>
 //     config <sessionId> [<configId> id|boolean <value>]
 //     load <sessionId> [--follow]          replay the history, then optionally keep watching
-//     opinion --to <sessionId> [--sender <name>] <question…>
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 var options = Options.Parse(args);
 if (options.Command is null)
 {
-    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|config|load|close|delete|opinion|shutdown …");
+    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|config|load|close|delete|shutdown …");
     return 2;
 }
 
@@ -174,17 +173,6 @@ switch (options.Command)
         Info($"session {id} deleted");
         return 0;
     }
-    case "opinion":
-    {
-        var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodOpinion, new JsonObject
-        {
-            ["sessionId"] = options.To ?? throw new ArgumentException("--to is required"),
-            ["sender"] = options.Sender ?? "peer_kimi",
-            ["text"] = options.Text,
-        });
-        Info($"reply: {(string?)result?["text"]}");
-        return 0;
-    }
     default:
         Console.Error.WriteLine($"unknown command {options.Command}");
         return 2;
@@ -236,8 +224,6 @@ sealed class Options
     public string Approve { get; private set; } = "ask";
     public string? Agent { get; private set; }
     public string? Cwd { get; private set; }
-    public string? To { get; private set; }
-    public string? Sender { get; private set; }
     public bool Follow { get; private set; }
     public bool AcpV2 { get; private set; }
     public string? IdempotencyKey { get; private set; }
@@ -263,8 +249,6 @@ sealed class Options
                 case "--approve": o.Approve = Next(); break;
                 case "--agent": o.Agent = Next(); break;
                 case "--cwd": o.Cwd = Next(); break;
-                case "--to": o.To = Next(); break;
-                case "--sender": o.Sender = Next(); break;
                 case "--wait-title": o.WaitTitleSeconds = int.Parse(Next()); break;
                 case "--follow": o.Follow = true; break;
                 case "--acp-v2": o.AcpV2 = true; break;

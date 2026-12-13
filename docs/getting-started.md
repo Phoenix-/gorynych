@@ -357,7 +357,7 @@ A child is an ordinary session you can open and prompt yourself. How it works:
 ## Optional: agents outside Gorynych
 
 Claude Code in a terminal or in Claude Desktop, Codex, and Kimi Code can list Gorynych's
-sessions, read them and ask one for its opinion through the `gorynych-outside` MCP server.
+sessions, read them and exchange messages through the `gorynych-outside` MCP server.
 Registering it changes that agent's own configuration, so Gorynych never does it for you. Run
 the command yourself, and keep the name `gorynych-outside`:
 
@@ -474,9 +474,6 @@ Codex CLI, and it never changes an agent's configuration or authentication.
    moves after its first prompt, or goes when the panel closes), or a close that failed (it moves
    at a later idle moment). A restart with other adapter options (`--claude-model`, …) moves the
    sessions the same way.
-   An agent that was waiting for another session's answer (`ask_agent`) during the restart gets it
-   all the same, from the next service; only a question that had not reached the other session
-   yet is lost, and the agent is told to ask again.
 4. **Without hosts** (`--hosts off`, the default on macOS) a restart still stops the
    agents, so it starts no new turn and waits up to five minutes for the running ones
    (`--timeout <duration>` changes that; `30s`, `5m`, `1h`, or a number of minutes). **If a turn still runs after the wait**, the restart is
