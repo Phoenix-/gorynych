@@ -12,7 +12,7 @@ public sealed class SqliteSessionBackendTests
     public async Task ServiceMigratesOnTheStartAfterACleanExit()
     {
         var dir = TestDirs.New(); DataFolder.Claim(dir); var path = Path.Combine(dir, "sessions.json");
-        var pipe = "sqlite-clean-" + Guid.NewGuid().ToString("N");
+        var pipe = "sc" + Guid.NewGuid().ToString("N")[..16];
         new SessionStore(path).Update("s", "kimi", r => r.Title = "kept", durable: true);
         async Task RunOnce(bool expectMigration)
         {
