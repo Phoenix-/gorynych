@@ -15,7 +15,7 @@ internal static class ReportStorage
         using var manifestLock = SharedFileLock.Acquire(files[0]);
         try
         {
-            var marker = DomainImport.Read(db, "reports");
+            var marker = DomainImport.Read(db, "reports", SqliteReportBackend.TimeoutSeconds);
             if (marker is not null) { DomainImport.Finish(files, marker); return new ReportStore(reports, autoDatabase: db); }
             if (!SessionStorage.CanCutOver(sessions, adapters, hostIsAlive, currentSlot, previousClean, "reports", log))
                 return new ReportStore(reports, autoDatabase: db);

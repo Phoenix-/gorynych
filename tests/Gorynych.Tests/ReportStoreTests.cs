@@ -7,6 +7,33 @@ namespace Gorynych.Tests;
 public sealed class ReportStoreTests
 {
     [TestMethod]
+    public async Task BusyDatabaseWriterDoesNotHoldReportLockUntilFileLockTimeout()
+    {
+        var directory = TestDirs.New(); var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
+        var first = new ReportStore(directory, sqliteDatabase: path); var second = new ReportStore(directory, sqliteDatabase: path);
+        var reservation = Task.Factory.StartNew(() => first.Reserve(Identity("probe")), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var lockPath = Path.Combine(directory, "reports.json.lock");
+        bool locked = false;
+        for (int i = 0; i < 200 && !locked; i++)
+        {
+            try { using var file = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { locked = true; }
+            if (!locked) await Task.Delay(10);
+        }
+        Assert.IsTrue(locked);
+        var other = Task.Factory.StartNew(() => second.Inventory(), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            var error = await Assert.ThrowsAsync<IOException>(async () => await reservation);
+            StringAssert.Contains(error.Message, "Report index is busy");
+            Assert.AreEqual(0, (await other.WaitAsync(TimeSpan.FromSeconds(5))).Items.Count,
+                "the reader acquires the file lock while the unrelated writer is still open");
+        }
+        finally { tx.Rollback(); }
+        Assert.AreEqual("reserved", first.Reserve(Identity("probe")).Status);
+    }
+    [TestMethod]
     public void SqliteReportPublishFailureKeepsReservationAndCanRetry()
     {
         var directory = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
@@ -28,9 +55,15 @@ public sealed class ReportStoreTests
         var first = new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db);
         var second = new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db);
         var ids = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using var round = new Barrier(2);
         var writers = new[] { first, second }.Select((store, writer) => Task.Factory.StartNew(() =>
         {
-            for (int i = 0; i < 10; i++) ids.Add(store.Reserve(Identity($"turn-{writer}-{i}")).ReportId);
+            for (int i = 0; i < 10; i++)
+            {
+                if (!round.SignalAndWait(TimeSpan.FromSeconds(30))) throw new TimeoutException("reservation round");
+                ids.Add(store.Reserve(Identity($"turn-{writer}-{i}")).ReportId);
+                if (!round.SignalAndWait(TimeSpan.FromSeconds(30))) throw new TimeoutException("reservation round");
+            }
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
         Task.WaitAll(writers);
         Assert.AreEqual(20, ids.Distinct(StringComparer.Ordinal).Count());

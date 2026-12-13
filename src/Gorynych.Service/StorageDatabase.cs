@@ -11,8 +11,10 @@ internal static class StorageDatabase
         return true;
     });
 
-    internal static SqliteConnection Open(string path)
+    internal static SqliteConnection Open(string path, int timeoutSeconds = 5)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutSeconds);
+        var timeoutMs = checked(timeoutSeconds * 1000);
         _ = Provider.Value;
         // SQLite derives WAL and shared-memory file permissions from the database file.
         if (!OperatingSystem.IsWindows())
@@ -27,11 +29,11 @@ internal static class StorageDatabase
             }
             catch (IOException) when (File.Exists(path)) { }
         }
-        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = timeoutSeconds }.ToString());
         try
         {
             db.Open();
-            Execute(db, "PRAGMA busy_timeout=5000");
+            Execute(db, $"PRAGMA busy_timeout={timeoutMs}");
             // Check compatibility before changing journal mode or touching domain tables.
             var existingVersion = Convert.ToInt32(Scalar(db, "PRAGMA user_version"));
             CheckVersion(db, existingVersion);
@@ -40,7 +42,7 @@ internal static class StorageDatabase
             Execute(db, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
             if (Convert.ToInt64(Scalar(db, "PRAGMA synchronous")) != 2 ||
                 Convert.ToInt64(Scalar(db, "PRAGMA foreign_keys")) != 1 ||
-                Convert.ToInt64(Scalar(db, "PRAGMA busy_timeout")) != 5000)
+                Convert.ToInt64(Scalar(db, "PRAGMA busy_timeout")) != timeoutMs)
                 throw new InvalidOperationException("SQLite connection settings were not applied");
             if (existingVersion < SchemaVersion || existingVersion == SchemaVersion && !HasSchemaMeta(db))
             {

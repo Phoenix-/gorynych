@@ -8,6 +8,15 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    public void SessionImportRechecksMarkerAfterPreparingOutsideWriteTransaction()
+    {
+        var dir = TestDirs.New(); var source = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
+        File.WriteAllText(source, "[]");
+        var backend = SqliteSessionBackend.Import(db, source, afterPrepare: () => SqliteSessionBackend.Import(db, source));
+        Assert.AreEqual(0, backend.ReadAll().Count);
+        Assert.IsTrue(File.Exists(source + ".migrated"));
+    }
+    [TestMethod]
     [Timeout(120000, CooperativeCancellation = true)]
     public async Task ServiceMigratesOnTheStartAfterACleanExit()
     {
