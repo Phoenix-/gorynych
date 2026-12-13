@@ -53,9 +53,12 @@ internal sealed class SqliteSessionBackend(string path)
                     throw new IOException("Sessions migration backup already exists without an import marker");
                 if (bytes is not null)
                 {
-                    var root = JsonNode.Parse(bytes)?.AsArray() ?? throw new InvalidDataException("Invalid sessions document");
+                    using var stream = new MemoryStream(bytes, writable: false);
+                    using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+                    var text = reader.ReadToEnd();
+                    var root = JsonNode.Parse(text)?.AsArray() ?? throw new InvalidDataException("Invalid sessions document");
                     ValidateJson(root);
-                    var records = JsonSerializer.Deserialize(bytes, ServiceJsonContext.Default.ListSessionRecord)
+                    var records = JsonSerializer.Deserialize(text, ServiceJsonContext.Default.ListSessionRecord)
                         ?? throw new InvalidDataException("Invalid sessions document");
                     var ids = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var record in records)

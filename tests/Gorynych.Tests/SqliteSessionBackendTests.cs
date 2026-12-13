@@ -8,6 +8,17 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    public void ImportsUtf8BomAndPreservesOriginalBackupBytes()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        var bytes = new System.Text.UTF8Encoding(true).GetPreamble().Concat(System.Text.Encoding.UTF8.GetBytes("[{\"sessionId\":\"s\",\"agent\":\"fake\"}]")).ToArray();
+        File.WriteAllBytes(path, bytes);
+        var backend = SqliteSessionBackend.Import(Path.Combine(dir, "gorynych.db"), path);
+        Assert.AreEqual("fake", backend.ReadAll().Single().Agent);
+        CollectionAssert.AreEqual(bytes, File.ReadAllBytes(path + ".migrated"));
+    }
+
+    [TestMethod]
     public void CommitErrorIsReconciledBeforePublishingSpawn()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
