@@ -40,8 +40,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         var main = await StartLaneAsync(OmpModes.ReadOnly, executable, ct);
         var link = new DuplexLink();
         var modes = new OmpModeStore(Path.Combine(options.DataDirectory, "modes.json"), options.Log);
-        var router = new OmpRouter(options, link.AgentEnd, main,
-            mode => StartLaneAsync(mode, executable, CancellationToken.None), modes,
+        var router = new OmpRouter(options, link.AgentEnd, main, modes,
             options.Lease ?? (executable is null ? ((_, _) => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>())) :
                 (ids, token) => OmpLease.FindAsync(executable, options.DataDirectory, ids, token)));
         router.Start();

@@ -13,7 +13,6 @@ internal static class OmpLaunch
     public static string[] Arguments(string overlayPath, bool fullAccess, string? instructions)
     {
         List<string> args = ["--mode", "acp", "--config", overlayPath];
-        if (fullAccess) args.AddRange(["--approval-mode", "yolo"]);
         if (instructions is not null)
             args.AddRange(["--append-system-prompt", instructions + "\n\n" + PeerToolNames]);
         return [.. args];
