@@ -272,6 +272,9 @@ public sealed partial class SessionStore
             if (GetOrCreate(sessionId, agent) is not { } r) return null;
             change(r);
             result = Clone(r);
+            // session/list refreshes every native session through here; an update that changes
+            // nothing is not written (with SQLite each write is a synced commit).
+            if (!durable && before is not null && SameRecord(before, r)) return result;
             MarkSqliteDirty(sessionId);
             snapshot = Snapshot();
             Changed?.Invoke(before, Clone(r));
@@ -503,6 +506,9 @@ public sealed partial class SessionStore
         sqlite!.Write(rows.Values.OfType<SessionRecord>(), rows.Where(p => p.Value is null).Select(p => p.Key));
         sqliteDirty.Clear();
     }
+
+    static bool SameRecord(SessionRecord a, SessionRecord b) =>
+        JsonSerializer.Serialize(a, ServiceJsonContext.Default.SessionRecord) == JsonSerializer.Serialize(b, ServiceJsonContext.Default.SessionRecord);
 
     static SessionRecord Clone(SessionRecord r) => new()
     {
