@@ -1879,6 +1879,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         if (update["_meta"] is not JsonObject meta) return;
         var data = (string?)meta["terminal_output"]?["data"];
+        // Upstream Claude sends its output in a separate metadata-only update.
+        // Plain clients still need a content patch for that update.
+        if (data is not null && update["content"] is null && meta["terminal_output"]?["terminal_id"] is JsonValue id && id.TryGetValue<string>(out var terminalId))
+            update["content"] = new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = terminalId });
         if (update["content"] is JsonArray content)
         {
             for (var i = content.Count - 1; i >= 0; i--)

@@ -14,8 +14,10 @@ internal sealed class UpstreamAirTasks(string agent)
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
-    internal static JsonObject? ClientMeta(string agent) => Supports(agent)
-        ? new JsonObject
+    internal static JsonObject? ClientMeta(string agent)
+    {
+        if (!Supports(agent)) return null;
+        var meta = new JsonObject
         {
             ["jetbrains"] = new JsonObject
             {
@@ -25,8 +27,10 @@ internal sealed class UpstreamAirTasks(string agent)
                     ["capabilities"] = agent == "claude-acp" ? new JsonArray("asyncTasks", "loadReplayEnd") : new JsonArray("asyncTasks"),
                 },
             },
-        }
-        : null;
+        };
+        if (agent == "claude-acp") meta["terminal_output"] = true;
+        return meta;
+    }
 
     internal static bool IsTaskUpdate(JsonObject update) =>
         Text(update["sessionUpdate"]) is "async_task_spawned" or "async_task_progress" or "async_task_state_update";
