@@ -139,6 +139,26 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
+    public void SqliteIndexCacheTracksOtherWriters()
+    {
+        var dir = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
+        var first = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
+        var second = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
+        var one = second.Reserve(Identity("first")).ReportId;
+        Assert.AreEqual(one, first.GetReport(one).ReportId);
+        var parsed = first.ManifestParseCount;
+        for (var i = 0; i < 5; i++) first.Inventory();
+        Assert.AreEqual(parsed, first.ManifestParseCount, "an unchanged index is not read and parsed again");
+        var two = second.Reserve(Identity("second")).ReportId;
+        Assert.AreEqual(two, first.GetReport(two).ReportId, "another store's write invalidates the cache");
+        Assert.AreEqual(parsed + 1, first.ManifestParseCount);
+        first.RecordProducerEvidence(one, "host", "ended", null, null);
+        Assert.AreEqual(2, second.Inventory().Items.Count);
+        first.Inventory();
+        Assert.AreEqual(parsed + 1, first.ManifestParseCount, "the writer's own commit keeps its cache current");
+    }
+
+    [TestMethod]
     public void ManifestCacheTracksOtherWritersAndFailedPublication()
     {
         var dir = TestDirs.New();
