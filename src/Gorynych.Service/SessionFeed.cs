@@ -1224,6 +1224,16 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (toolTitles) return toolTitles.GetValueOrDefault(toolCallId)?.DeepClone().AsObject();
     }
 
+    internal string? ClaudeToolName(string toolCallId)
+    {
+        var known = (string?)ToolIdentity(toolCallId)?["_meta"]?["claudeCode"]?["toolName"];
+        if (known is not null) return known;
+        return Journal.ReadAll().OfType<JsonObject>().Reverse()
+            .Where(row => (string?)row["toolCallId"] == toolCallId)
+            .Select(row => (string?)row["_meta"]?["claudeCode"]?["toolName"])
+            .FirstOrDefault(name => name is not null);
+    }
+
     void RememberToolTitle(JsonObject update)
     {
         if ((string?)update["sessionUpdate"] is not ("tool_call" or "tool_call_update")
@@ -1241,7 +1251,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (update.ContainsKey("rawInput"))
                 saved["rawInput"] = update["rawInput"] is JsonObject input
                     ? new JsonObject { ["server"] = IdentityValue(input["server"]), ["tool"] = IdentityValue(input["tool"]) } : null;
-            if (update["_meta"] is JsonObject meta && meta.ContainsKey("claudeCode"))
+            if (update["_meta"] is JsonObject meta && meta["claudeCode"] is JsonObject code && code.ContainsKey("toolName"))
                 saved["_meta"] = new JsonObject { ["claudeCode"] = meta["claudeCode"] is JsonObject claude
                     ? new JsonObject { ["toolName"] = IdentityValue(claude["toolName"]) } : null };
         }
@@ -1832,7 +1842,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         try
         {
-            if (method == AcpMethods.Client.SessionUpdate && @params?["update"] is JsonObject update &&
+            if (!client.IsV2 && method == AcpMethods.Client.SessionUpdate && @params?["update"] is JsonObject update &&
                 (!client.TakesTerminalOutput || update["_meta"] is JsonObject meta && meta.ContainsKey(TerminalProjection)))
             {
                 @params = @params.DeepClone();
@@ -1879,6 +1889,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         if (update["_meta"] is not JsonObject meta) return;
         var data = (string?)meta["terminal_output"]?["data"];
+        // Upstream Claude sends its output in a separate metadata-only update.
+        // Plain clients still need a content patch for that update.
+        if (data is not null && update["content"] is null && meta["terminal_output"]?["terminal_id"] is JsonValue id && id.TryGetValue<string>(out var terminalId))
+            update["content"] = new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = terminalId });
         if (update["content"] is JsonArray content)
         {
             for (var i = content.Count - 1; i >= 0; i--)
@@ -2149,6 +2163,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             JournalUpdateFormat.TurnState(row) is { } companion &&
             !await SendV2UpdateAsync(client, companion))
             return false;
+        foreach (var terminal in V2ClientProjection.Terminals(row))
+            if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target))) return false;
         var update = V2ClientProjection.Update(row, history);
         if (update is null) return true;
         if (update["content"] is JsonArray content && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update")

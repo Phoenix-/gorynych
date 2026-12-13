@@ -1377,18 +1377,27 @@ Hosted Codex and headless Claude can provide turn-bound peer reply evidence. Kim
 
 ACP v1 has no command field on a tool call. Claude's Bash and PowerShell and DSH's bash and pwsh calls use the description as the free-text `title` (Claude reads `description` before `command_description`). If absent, the command flattened to one line and limited to 120 characters is used, then the tool name. Content starts with the full command in a fenced `sh` or `powershell` block, with a fence longer than any backtick run in the command, followed by a display terminal reference. Output updates retain the command block and reference, including errors and replay. A history catch-up after a service restart may no longer know the command of a call that was still running; its result then has the terminal reference only. Codex uses the command as its title and a terminal reference without a separate command block.
 
-Gorynych implements the de-facto v1 `_meta.terminal_info`, `terminal_output`, and `terminal_exit` extension used by codex-acp and claude-agent-acp and rendered by Zed. The adapters emit the same canonical form regardless of the clients: `terminal_info` announces the display terminal using the tool call ID and cwd when known, and content references that ID. Terminal output is append-only, so the adapter sends the bounded display output once, on the final update with `terminal_exit`; it does not send intermediate output. Claude limits display output to 4000 characters, DSH and Codex to about 8000, with an ellipsis when truncated; `rawOutput` is unchanged. The journal keeps these updates; the conductor adapts each `session/update` to each connection's `clientCapabilities._meta.terminal_output`, replacing a terminal reference with fenced text from the same update's output for a client without the capability. See [service-protocol.md](service-protocol.md#standard-methods).
+Gorynych implements the de-facto v1 `_meta.terminal_info`, `terminal_output`, and `terminal_exit` extension used by codex-acp and claude-agent-acp and rendered by Zed. `terminal_info` announces the display terminal and content references its ID. Our adapters send bounded output once; Claude limits display output to 4000 characters, DSH and Codex to about 8000, with an ellipsis when truncated; `rawOutput` is unchanged. The journal keeps these updates; the conductor adapts each `session/update` to each connection's `clientCapabilities._meta.terminal_output`. A client without the capability receives fenced text, including when upstream sends output in a separate metadata-only update. See [service-protocol.md](service-protocol.md#standard-methods).
 
 When known, `terminal_info` includes the full `command` and absolute `cwd`, corresponding to ACP v2 `terminal_update.command` and `terminal_update.cwd`. Our Zed fork displays the command from this metadata.
 
-ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/terminal-output.mdx) is Preview since 2026-11-20. Agent-owned display-only terminals are referenced by `terminalId` in tool-call content. `terminal_update` carries `command` (SHOULD on the first update), absolute `cwd`, and optional `size`; base64 `terminal_output_chunk` events and snapshots support output and replay. A `command` permission subject requires `command` and `cwd`. Client-owned `terminal/create` is removed. The [v2 security guidance](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/tool-calls.mdx) says clients SHOULD present titles as agent-authored text and show commands in full; auto-approval SHOULD NOT rely only on title or description. When moving to v2, map Bash and PowerShell to display terminals with command and cwd, and permissions to the command subject.
+ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/terminal-output.mdx) is Preview since 2026-11-20. The v2 face projects the journal's terminal extension into `terminal_update` before the tool reference, base64 `terminal_output_chunk`, and a `terminal_update` with `exitStatus`. Incremental native v2 output is sent once, including on replay; a non-prefix snapshot replaces the output via `terminal_update.output`. A `command` permission subject requires `command` and `cwd`. Client-owned `terminal/create` is removed. The [v2 security guidance](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/protocol/v2/tool-calls.mdx) says clients SHOULD present titles as agent-authored text and show commands in full; auto-approval SHOULD NOT rely only on title or description.
 
 ## Claude ACP (preview)
 
 `claude-acp` runs the upstream `claude-agent-acp` executable from PATH, or from
 `--claude-acp-executable`, over stdio. It sets `CLAUDE_CODE_EXECUTABLE` to the installed
 `claude` on PATH (Claude Code 2.1.328 or newer is required). Startup warns, without refusing,
-when the bounded version check does not identify the checked version, 0.115.0.
+when the bounded version check does not identify the checked version, 0.117.1.
+
+For its v1 connection the service declares AIR `asyncTasks`, `loadReplayEnd`, and
+`terminal_output`, but not `terminal_output_delta`. The installed 0.117.1 renderer
+sends foreground command output once, in a separate metadata-only update. Bash and
+PowerShell descriptions from AIR `commandTitle` become the tool title; the command
+and session cwd enter `terminal_info`. The initial streamed title may be `Terminal`
+until input arrives. A v2 client receives standard terminal events from the journal.
+The 0.117.1 installed code was checked for these capabilities, the replay-end marker,
+and `systemPrompt` append handling; this is a code check, not a live version smoke.
 
 This is an early preview. The service removes durable permission choices such as
 `allow-with-updates` and Skill rules before pre-approval or display; Claude's

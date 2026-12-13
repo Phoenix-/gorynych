@@ -313,6 +313,7 @@ internal sealed class UpstreamV2Updates
     // Claude names display terminals after the tool that owns them. Keep state until each
     // terminal exits, including terminals whose initial report precedes the tool upsert.
     readonly Dictionary<string, DisplayTerminal> terminals = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> terminalOwners = new(StringComparer.Ordinal);
 
     public JsonObject? Convert(JsonObject row)
     {
@@ -368,8 +369,18 @@ internal sealed class UpstreamV2Updates
         if (UpdateMetadata.Text(call["toolCallId"]) is { } tool)
         {
             var ended = UpdateMetadata.Text(call["status"]) is "completed" or "failed";
-            if (terminals.TryGetValue(tool, out var terminal) && !terminal.Announced)
-                terminal.Publish(tool, call);
+            var terminalId = (call["content"] as JsonArray)?.OfType<JsonObject>()
+                .Where(item => UpdateMetadata.Text(item["type"]) == "terminal")
+                .Select(item => UpdateMetadata.Text(item["terminalId"]))
+                .FirstOrDefault(id => id is { Length: > 0 });
+            if (terminalId is not null)
+            {
+                if (terminalOwners.Count >= 256 && !terminalOwners.ContainsKey(terminalId)) terminalOwners.Remove(terminalOwners.Keys.First());
+                terminalOwners[terminalId] = tool;
+            }
+            terminalId ??= tool;
+            if (terminals.TryGetValue(terminalId, out var terminal) && !terminal.Announced)
+                terminal.Publish(terminalId, call);
             else
                 PreserveTerminalOutput(call);
             if (ended) toolContent.Remove(tool);
@@ -417,15 +428,16 @@ internal sealed class UpstreamV2Updates
             terminals[id] = terminal = new DisplayTerminal();
         }
 
-        var (output, delta, exited) = terminal.Observe(row);
+        var (output, delta, exited, infoChanged, replace) = terminal.Observe(row);
         // Claude names display terminals after their tool call. Until the tool is
         // announced, save the terminal data for the real announcement.
-        if (!converter.HasSeenTool(id) || terminal.Announced && output is null && !exited)
+        var tool = terminalOwners.GetValueOrDefault(id) ?? id;
+        if (!converter.HasSeenTool(tool) || terminal.Announced && output is null && !exited && !infoChanged)
             return null;
 
-        var tool = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = id };
-        terminal.Publish(id, tool, output, delta, exited);
-        return tool;
+        var update = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = tool };
+        terminal.Publish(id, update, output, delta, exited, infoChanged, replace);
+        return update;
     }
 
     sealed class DisplayTerminal
@@ -433,6 +445,7 @@ internal sealed class UpstreamV2Updates
         const int DisplayLimit = 64 * 1024;
         string? text;
         string? cwd;
+        string? command;
         JsonObject? exit;
         public bool Announced { get; private set; }
         public bool TryAddFallback(string id, JsonObject tool)
@@ -447,18 +460,24 @@ internal sealed class UpstreamV2Updates
 
         JsonObject OutputSnapshot(string id) => new() { ["terminal_id"] = id, ["data"] = text };
 
-        public (string? Output, bool Delta, bool Exited) Observe(JsonObject row)
+        public (string? Output, bool Delta, bool Exited, bool InfoChanged, bool Replace) Observe(JsonObject row)
         {
-            cwd ??= UpdateMetadata.Text(row["cwd"]);
+            var nextCwd = UpdateMetadata.Text(row["cwd"]);
+            var nextCommand = UpdateMetadata.Text(row["command"]);
+            var infoChanged = nextCwd is not null && nextCwd != cwd || nextCommand is not null && nextCommand != command;
+            cwd = nextCwd ?? cwd;
+            command = nextCommand ?? command;
             string? output = null;
             var delta = false;
+            var replace = false;
             if (UpdateMetadata.Text(row["output"]?["data"]) is { } snapshot && Decode(snapshot) is { } decoded)
             {
                 var bounded = decoded.Length <= DisplayLimit ? decoded : decoded[..DisplayLimit];
                 // v1 terminals append output. If v2 repeats a snapshot, send only
                 // the suffix that has not already been displayed.
                 var previous = text ?? "";
-                output = bounded.StartsWith(previous, StringComparison.Ordinal) ? bounded[previous.Length..] : bounded;
+                replace = !bounded.StartsWith(previous, StringComparison.Ordinal);
+                output = replace ? bounded : bounded[previous.Length..];
                 text = bounded;
             }
             else if (UpdateMetadata.Text(row["data"]) is { } chunk && Decode(chunk) is { } decodedChunk)
@@ -477,28 +496,30 @@ internal sealed class UpstreamV2Updates
                 exited = !JsonNode.DeepEquals(exit, next);
                 exit = next;
             }
-            return (output is { Length: > 0 } ? output : null, delta, exited);
+            return (output is { Length: > 0 } || replace ? output : null, delta, exited, infoChanged, replace);
         }
 
-        public void Publish(string id, JsonObject tool, string? output = null, bool delta = false, bool exited = false)
+        public void Publish(string id, JsonObject tool, string? output = null, bool delta = false, bool exited = false, bool infoChanged = false, bool replace = false)
         {
             var meta = tool["_meta"] as JsonObject;
             if (meta is null) tool["_meta"] = meta = [];
-            if (!Announced)
+            var wasAnnounced = Announced;
+            if (!Announced || infoChanged)
             {
                 var info = new JsonObject { ["terminal_id"] = id };
                 if (cwd is not null) info["cwd"] = cwd;
+                if (command is not null) info["command"] = command;
                 meta["terminal_info"] = info;
-                exited = exit is not null;
+                if (!Announced) exited = exit is not null;
                 Announced = true;
             }
-            else if (text is not null && (delta || output != text))
+            if (wasAnnounced && text is not null && (replace || delta || output != text))
             {
                 // A plain client needs the full snapshot. A terminal-aware client
                 // receives only the new text in the original snapshot or delta form.
                 meta[SessionFeed.TerminalProjection] = output is null ? null : new JsonObject
                 {
-                    ["data"] = output, ["delta"] = delta,
+                    ["data"] = output, ["delta"] = delta, ["replace"] = replace,
                 };
             }
             if (text is not null)

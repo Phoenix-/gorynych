@@ -979,6 +979,11 @@ sealed class LifecycleAgent
         return turn;
     }
 
+    public void AddNativeUpdates(string sessionId, params JsonObject[] updates)
+    {
+        lock (history) history[sessionId].Add((string.Concat("n", Interlocked.Increment(ref nativeTurns)), updates.Select(u => u.DeepClone().AsObject()).ToList()));
+    }
+
     /// <summary>Drops the last turns of the history, as a rollback or an undo does.</summary>
     public void DropNativeTurns(string sessionId, int count)
     {

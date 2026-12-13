@@ -1259,6 +1259,7 @@ public sealed class AdapterHost
                         message["params"]!["clientCapabilities"] = capabilities = new JsonObject();
                     if (capabilities["_meta"] is not JsonObject metadata) capabilities["_meta"] = metadata = new JsonObject();
                     metadata["jetbrains"] = UpstreamAirTasks.ClientMeta(options.Adapter)!["jetbrains"]!.DeepClone();
+                    if (options.Adapter == "claude-acp") metadata["terminal_output"] = true;
                 }
                 if (known is null && !forward)
                 {

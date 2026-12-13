@@ -126,7 +126,7 @@ open a fresh terminal. Run these commands for the agents you want. The checked a
 Claude Code 2.1.328 or newer.
 
 ```powershell
-npm.cmd install -g @agentclientprotocol/claude-agent-acp@0.115.0
+npm.cmd install -g @agentclientprotocol/claude-agent-acp@0.117.1
 npm.cmd install -g @agentclientprotocol/codex-acp@2.13.0
 ```
 

@@ -17,6 +17,48 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class HistoryCatchUpTests
 {
+    [TestMethod]
+    public async Task ReopenCatchesUpTerminalOutputAfterDisconnectAtRefinement()
+    {
+        JsonObject Parse(string json) => JsonNode.Parse(json)!.AsObject();
+        var call = Parse("""{"sessionUpdate":"tool_call","toolCallId":"t","title":"Terminal","status":"pending"}""");
+        var refinement = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","rawInput":{"command":"echo hi"}}""");
+        var output = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","_meta":{"terminal_output":{"terminal_id":"t","data":"hi\n"}}}""");
+        var done = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}""");
+        var agent = new LifecycleAgent("claude-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        string id;
+        await using (var client = await TestClient.ConnectAsync(conductor, "owner"))
+        {
+            id = await NewPromptedAsync(client, "claude-acp", "First");
+            await conductor.Feed(id).PublishAsync(call.DeepClone().AsObject(), null, () => { });
+            await conductor.Feed(id).PublishAsync(refinement.DeepClone().AsObject(), null, () => { });
+            agent.AddNativeUpdates(id, call, refinement, output, done);
+            await CloseAsync(client, id);
+        }
+        await conductor.CleanupsIdleAsync();
+        Assert.IsFalse(conductor.Feed(id).Journal.ReadAll().Any(row => row["_meta"]?["terminal_output"] is not null));
+        await SeenAsync(conductor, id);
+        Assert.AreEqual("hi\n", (string?)conductor.Feed(id).Journal.ReadAll().Single(row => row["_meta"]?["terminal_output"] is not null)["_meta"]?["terminal_output"]?["data"]);
+    }
+    [TestMethod]
+    public void CatchUpRestoresMetadataOnlyTerminalOutputAfterRefinement()
+    {
+        JsonObject Parse(string json) => JsonNode.Parse(json)!.AsObject();
+        var call = Parse("""{"sessionUpdate":"tool_call","toolCallId":"t","title":"Terminal","status":"pending"}""");
+        var refinement = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","rawInput":{"command":"echo hi"}}""");
+        var output = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","_meta":{"terminal_output":{"terminal_id":"t","data":"hi\n"}}}""");
+        var done = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}""");
+        JsonNode[] journal = [User("q", "u"), call, refinement];
+        JsonObject[] replay = [User("q", "u"), call, refinement, output, done];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Claude ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        Assert.AreEqual("hi\n", (string?)plan.Updates.Single(row => row["_meta"]?["terminal_output"] is not null)["_meta"]?["terminal_output"]?["data"]);
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Claude ACP").Kind);
+        var delta = Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","_meta":{"terminal_output_delta":{"terminal_id":"t","data":"hi\n"}}}""");
+        var deltaPlan = HistoryCatchUp.Make([.. journal, output], [User("q", "u"), call, refinement, output, delta], HistoryCatchUp.Replayed.All, "Claude ACP");
+        Assert.IsNotNull(deltaPlan.Updates.Single()["_meta"]?["terminal_output_delta"]);
+    }
     static readonly string Cwd = Path.GetTempPath();
 
     static Conductor Conductor(params IAgentAdapter[] adapters) => new(new ConductorOptions

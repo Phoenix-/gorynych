@@ -355,7 +355,13 @@ internal static class HistoryCatchUp
     {
         var id = AnchorId(update);
         if (id is null) return "";
-        return id.StartsWith("tool:", StringComparison.Ordinal) ? $"{id}:{(update!["status"] is JsonValue s && s.TryGetValue<string>(out var status) ? status : "")}" : id;
+        if (!id.StartsWith("tool:", StringComparison.Ordinal)) return id;
+        var state = update!["status"] is JsonValue s && s.TryGetValue<string>(out var status) ? status : "";
+        var meta = update["_meta"] as JsonObject;
+        var output = meta?["terminal_output"];
+        var kind = "terminal_output";
+        if (output is null) { output = meta?["terminal_output_delta"]; kind = "terminal_output_delta"; }
+        return output is null ? $"{id}:{state}" : $"{id}:{state}:{kind}:{output.ToJsonString()}";
     }
 
     static HashSet<string> KnownKeys(IReadOnlyList<JsonNode> journal)

@@ -1786,6 +1786,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (method == AcpMethods.Client.SessionUpdate)
         {
             if (@params!["update"] is not JsonObject update) return;
+            if (host.Name == "claude-acp") UpstreamClaudeTerminal.Normalize(update, store.Get(sessionId)?.Cwd);
             UpstreamAcp.MarkFullAccess(host.Name, update);
             if (root is not null || SubagentRouting.IsPreview(update))
             {
@@ -2192,6 +2193,11 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
                         return await FormFallback.AskAsync(client, outgoing, fallbackFormId ??= SessionFeed.NewMessageId(), ct);
                     var parameters = outgoing.Params?.DeepClone();
+                    if (host.Name == "claude-acp" && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject upstreamCall)
+                    {
+                        var toolId = (string?)upstreamCall["toolCallId"];
+                        UpstreamClaudeTerminal.Normalize(upstreamCall, store.Get(sessionId)?.Cwd, toolId is null ? null : feed.ClaudeToolName(toolId));
+                    }
                     if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
                     var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct, foregroundCandidate: root is null);

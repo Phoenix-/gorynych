@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
@@ -84,7 +85,15 @@ internal static class V2ClientProjection
         if (kind == "tool_call_update")
         {
             visible.Remove("capabilities");
-            SessionFeed.ProjectTerminalOutput(visible, takesTerminalOutput: false);
+            if (visible["_meta"] is JsonObject terminalMeta)
+            {
+                terminalMeta.Remove("terminal_info");
+                terminalMeta.Remove("terminal_output");
+                terminalMeta.Remove("terminal_output_delta");
+                terminalMeta.Remove("terminal_exit");
+                terminalMeta.Remove(SessionFeed.TerminalProjection);
+                if (terminalMeta.Count == 0) visible.Remove("_meta");
+            }
             if (visible["content"] is JsonArray content)
                 for (var index = content.Count - 1; index >= 0; index--)
                 {
@@ -94,6 +103,48 @@ internal static class V2ClientProjection
                 }
         }
         return visible;
+    }
+
+    // The journal retains the v1 extension. Its private projection selects the
+    // incremental part of a native v2 snapshot, avoiding a second append.
+    internal static IEnumerable<JsonObject> Terminals(JsonObject model)
+    {
+        if (UpdateMetadata.Text(model["sessionUpdate"]) != "tool_call_update") yield break;
+        var replacement = (bool?)model["_meta"]?[SessionFeed.TerminalProjection]?["replace"] == true;
+        var row = model.DeepClone().AsObject();
+        SessionFeed.ProjectTerminalOutput(row, takesTerminalOutput: true);
+        var meta = row["_meta"] as JsonObject;
+        var info = meta?["terminal_info"] as JsonObject;
+        var infoId = UpdateMetadata.Text(info?["terminal_id"]);
+        var announced = new HashSet<string>(StringComparer.Ordinal);
+        if (infoId is { Length: > 0 })
+        {
+            var terminal = new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = infoId };
+            foreach (var field in new[] { "command", "cwd" })
+                if (info![field] is { } value) terminal[field] = value.DeepClone();
+            announced.Add(infoId);
+            yield return terminal;
+        }
+        if (row["content"] is JsonArray content)
+            foreach (var item in content.OfType<JsonObject>())
+                if (UpdateMetadata.Text(item["type"]) == "terminal" && UpdateMetadata.Text(item["terminalId"]) is { Length: > 0 } id && announced.Add(id))
+                    yield return new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = id };
+        foreach (var key in new[] { "terminal_output", "terminal_output_delta" })
+            if (meta?[key] is JsonObject output && UpdateMetadata.Text(output["terminal_id"]) is { Length: > 0 } id &&
+                UpdateMetadata.Text(output["data"]) is { } data)
+            {
+                var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(data));
+                yield return replacement
+                    ? new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = id, ["output"] = new JsonObject { ["data"] = encoded } }
+                    : new JsonObject { ["sessionUpdate"] = "terminal_output_chunk", ["terminalId"] = id, ["data"] = encoded };
+            }
+        if (meta?["terminal_exit"] is JsonObject exit && UpdateMetadata.Text(exit["terminal_id"]) is { Length: > 0 } exitId)
+        {
+            var status = new JsonObject();
+            if (exit.TryGetPropertyValue("exit_code", out var code)) status["exitCode"] = code?.DeepClone();
+            if (exit.TryGetPropertyValue("signal", out var signal)) status["signal"] = signal?.DeepClone();
+            yield return new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = exitId, ["exitStatus"] = status };
+        }
     }
 
     internal static JsonObject ConfigChange(JsonObject request, JsonObject state, out string method)
