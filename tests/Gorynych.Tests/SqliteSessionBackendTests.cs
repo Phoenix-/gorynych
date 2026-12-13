@@ -8,6 +8,39 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    [Timeout(120000, CooperativeCancellation = true)]
+    public async Task ServiceMigratesOnTheStartAfterACleanExit()
+    {
+        var dir = TestDirs.New(); DataFolder.Claim(dir); var path = Path.Combine(dir, "sessions.json");
+        var pipe = "sqlite-clean-" + Guid.NewGuid().ToString("N");
+        new SessionStore(path).Update("s", "kimi", r => r.Title = "kept", durable: true);
+        async Task RunOnce(bool expectMigration)
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", pipe, "--hosts", "off"])
+            { UseShellExecute = false, CreateNoWindow = true })!;
+            try
+            {
+                await using (var ready = await Gorynych.Acp.Hosting.ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(30)))
+                    Assert.IsNotNull(ready, "service opened its pipe");
+                Assert.AreEqual(expectMigration, File.Exists(path + ".migrated"));
+                Assert.AreEqual(expectMigration, File.Exists(Path.Combine(dir, "gorynych.db")));
+                Assert.AreEqual(0, await AcpBridge.ShutdownAsync(pipe));
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.AreEqual(0, process.ExitCode);
+                Assert.IsTrue(File.Exists(Path.Combine(dir, "sessions.clean")));
+            }
+            finally
+            {
+                if (!process.HasExited) { process.Kill(); await process.WaitForExitAsync(); }
+            }
+        }
+        await RunOnce(expectMigration: false);
+        await RunOnce(expectMigration: true);
+        Assert.AreEqual("kept", SessionStorage.ReadForHost(dir, "s")!.Title);
+    }
+
+    [TestMethod]
     public void MissingCleanMarkerDefersUntilNextCleanStart()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var logs = new List<string>();
