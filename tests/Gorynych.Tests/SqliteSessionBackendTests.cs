@@ -181,6 +181,17 @@ public sealed class SqliteSessionBackendTests
     }
 
     [TestMethod]
+    public void HostReadRetriesIfRenameRacesWithOpeningLegacyFile()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        new SessionStore(path).Update("s", "fake", r => r.Title = "kept", durable: true);
+        var record = SessionStorage.ReadForHost(dir, "s",
+            () => SessionStorage.Open(dir, ["fake"], (_, _) => false, _ => "current"),
+            () => throw new FileNotFoundException());
+        Assert.AreEqual("kept", record!.Title);
+    }
+
+    [TestMethod]
     public void TouchDoesNotWaitForSqliteWriterAndFlushKeepsLatestStamp()
     {
         var dir = TestDirs.New(); var source = Path.Combine(dir, "sessions.json");

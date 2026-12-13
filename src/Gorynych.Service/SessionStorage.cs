@@ -52,12 +52,25 @@ internal static class SessionStorage
         return new SessionStore(source, SqliteSessionBackend.Import(db, source));
     }
 
-    internal static SessionRecord? ReadForHost(string directory, string sessionId, Action? afterFirstCheck = null)
+    internal static SessionRecord? ReadForHost(string directory, string sessionId, Action? afterFirstCheck = null,
+        Func<SessionRecord?>? readLegacyForTests = null)
     {
         var db = Path.Combine(directory, "gorynych.db");
         if (SqliteSessionBackend.HasImportMarker(db)) return new SqliteSessionBackend(db).ReadAll(sessionId).SingleOrDefault();
         afterFirstCheck?.Invoke();
-        var old = new SessionStore(Path.Combine(directory, "sessions.json")).Get(sessionId);
+        SessionRecord? old;
+        try
+        {
+            old = readLegacyForTests is null
+                ? new SessionStore(Path.Combine(directory, "sessions.json")).Get(sessionId)
+                : readLegacyForTests();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // The file may have been renamed between File.Exists and File.ReadAllText.
+            if (SqliteSessionBackend.HasImportMarker(db)) return new SqliteSessionBackend(db).ReadAll(sessionId).SingleOrDefault();
+            throw;
+        }
         // A new host can straddle cutover: retry from the committed DB if the JSON was renamed.
         return SqliteSessionBackend.HasImportMarker(db) ? new SqliteSessionBackend(db).ReadAll(sessionId).SingleOrDefault() : old;
     }
