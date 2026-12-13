@@ -21,6 +21,7 @@ internal sealed partial class MailboxStore
     readonly Dictionary<string, SortedDictionary<long, string>> sqlitePending = new(StringComparer.Ordinal);
     readonly Dictionary<(string Recipient, string Batch), SortedDictionary<long, string>> sqliteBatches = new();
     readonly Dictionary<(string Recipient, string Batch), SortedDictionary<long, string>> sqliteUnreadBatches = new();
+    readonly SortedDictionary<long, string> sqliteReadChecks = new();
     readonly Dictionary<string, SortedDictionary<long, JsonObject>> sqliteCoordinatorPending = new(StringComparer.Ordinal);
     static readonly IComparer<(long Ticks, string Key)> ExpiryOrder = Comparer<(long Ticks, string Key)>.Create((a, b) =>
         a.Ticks != b.Ticks ? a.Ticks.CompareTo(b.Ticks) : StringComparer.Ordinal.Compare(a.Key, b.Key));
@@ -496,8 +497,16 @@ internal sealed partial class MailboxStore
         }
     }
 
-    internal IReadOnlyList<JsonObject> PendingSteerReadChecks() { lock (gate) return entries.OfType<JsonObject>()
-        .Where(e => e["readCheck"] is JsonObject).Select(e => e.DeepClone().AsObject()).ToArray(); }
+    internal IReadOnlyList<JsonObject> PendingSteerReadChecks()
+    {
+        lock (gate)
+        {
+            sqlite?.EnsureCertain();
+            return (sqlite is null ? entries.OfType<JsonObject>().Where(e => e["readCheck"] is JsonObject)
+                : sqliteReadChecks.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()))
+                .Select(e => e.DeepClone().AsObject()).ToArray();
+        }
+    }
 
     internal void ConfirmSteerReadCheck(string recipient, string batchId)
     {

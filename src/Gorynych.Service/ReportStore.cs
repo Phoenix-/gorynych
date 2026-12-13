@@ -73,6 +73,9 @@ internal sealed partial class ReportStore
     static readonly UTF8Encoding Utf8 = new(false, true);
     readonly string directory;
     readonly string manifest;
+    SqliteReportBackend? sqlite;
+    readonly string? autoDatabase;
+    internal SqliteReportBackend? SqliteForTests => sqlite;
     readonly int bodyLimit, recordLimit, pinnedLimit;
     readonly long totalLimit;
     readonly Lock gate = new();
@@ -84,7 +87,7 @@ internal sealed partial class ReportStore
     internal Action<string, string> WriteManifest { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
 
     internal ReportStore(string directory, int bodyLimit = DefaultBodyLimit, long totalLimit = DefaultTotalLimit,
-        int recordLimit = DefaultRecordLimit, int pinnedLimit = DefaultPinnedLimit)
+        int recordLimit = DefaultRecordLimit, int pinnedLimit = DefaultPinnedLimit, string? sqliteDatabase = null, string? autoDatabase = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bodyLimit);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(totalLimit);
@@ -94,6 +97,8 @@ internal sealed partial class ReportStore
         this.bodyLimit = bodyLimit; this.totalLimit = totalLimit; this.recordLimit = recordLimit; this.pinnedLimit = pinnedLimit;
         Directory.CreateDirectory(this.directory);
         manifest = Path.Combine(this.directory, "reports.json");
+        this.autoDatabase = autoDatabase;
+        if (sqliteDatabase is not null) sqlite = new SqliteReportBackend(sqliteDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
     }
 
     // Include both the in-process gate and the cross-process file lock in wait time.
@@ -104,6 +109,12 @@ internal sealed partial class ReportStore
         try
         {
             var fileLock = SharedFileLock.Acquire(manifest);
+            try
+            {
+                if (sqlite is null && autoDatabase is not null && DomainImport.HasMarker(autoDatabase, "reports"))
+                    sqlite = new SqliteReportBackend(autoDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
+            }
+            catch { fileLock.Dispose(); throw; }
             return new ManifestLease(this, fileLock, operation, started);
         }
         catch
@@ -246,6 +257,10 @@ internal sealed partial class ReportStore
         (long?)value["ledgerAbsentReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["ledgerAbsentReleasedRevision"] is not null ? "ledger_not_retained" : null);
     JsonArray Load()
     {
+        if (sqlite is not null)
+        {
+            var rows = sqlite.Load(); cachedManifestText = sqlite.Revision; return rows;
+        }
         if (!File.Exists(manifest)) { cachedManifestText = null; cachedEntries = null; return []; }
         var text = File.ReadAllText(manifest);
         if (cachedEntries is not null && text == cachedManifestText) return cachedEntries.DeepClone().AsArray();
@@ -267,6 +282,8 @@ internal sealed partial class ReportStore
         cachedManifestText = text; cachedEntries = entries.DeepClone().AsArray();
         return entries;
     }
+    // The caller holds reports.json's shared file lock throughout import.
+    internal JsonArray ReadLegacyForImport() => Load();
     void Save(JsonArray entries)
     {
         var json = new JsonObject { ["version"] = 1, ["bodyLimit"] = bodyLimit, ["totalLimit"] = totalLimit,
@@ -274,7 +291,7 @@ internal sealed partial class ReportStore
         var maxManifest = RootOverhead + entries.OfType<JsonObject>().Sum(EntryBudget);
         if (Utf8.GetByteCount(json) > maxManifest) throw new InvalidOperationException("Report metadata exceeds its reserved bound");
         if (Used(entries) > totalLimit) throw new InvalidOperationException("Report storage has insufficient publication space");
-        try { WriteManifest(manifest, json); }
+        try { if (sqlite is null) WriteManifest(manifest, json); else sqlite.Save(entries); }
         catch { cachedManifestText = null; cachedEntries = null; throw; }
         // Reparse the serialized representation: constructed JsonValue numbers do not have
         // the same conversions as values read from disk.
@@ -360,6 +377,7 @@ internal sealed partial class ReportStore
     // retaining this tiny counter prevents an evicted ID from ever aliasing a later report.
     string AllocateId()
     {
+        if (sqlite is not null) return sqlite.AllocateId();
         var path = Path.Combine(directory, "id-sequence.json");
         string prefix;
         long next;
@@ -911,9 +929,10 @@ internal sealed partial class ReportStore
             var parts = cursor.Split(':');
             if (parts.Length != 2 || parts[0] != scope || !Guid.TryParseExact(parts[1], "N", out _)) throw new ArgumentException("Invalid report list cursor");
             var sequencePath = Path.Combine(directory, "id-sequence.json");
-            var sequence = File.Exists(sequencePath) ? JsonNode.Parse(File.ReadAllText(sequencePath)) : null;
-            var prefix = (string?)sequence?["prefix"];
-            var next = (long?)sequence?["next"];
+            var sequence = sqlite is null && File.Exists(sequencePath) ? JsonNode.Parse(File.ReadAllText(sequencePath)) : null;
+            var (dbPrefix, dbNext) = sqlite?.Sequence() ?? (null, null);
+            var prefix = sqlite is null ? (string?)sequence?["prefix"] : dbPrefix;
+            var next = sqlite is null ? (long?)sequence?["next"] : dbNext;
             if (prefix is null || !parts[1].StartsWith(prefix, StringComparison.Ordinal) ||
                 !long.TryParse(parts[1].AsSpan(16), System.Globalization.NumberStyles.HexNumber,
                     System.Globalization.CultureInfo.InvariantCulture, out after) || after < 1 || next is null || after >= next)

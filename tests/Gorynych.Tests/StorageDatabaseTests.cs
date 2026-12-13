@@ -6,6 +6,22 @@ namespace Gorynych.Tests;
 public sealed class StorageDatabaseTests
 {
     [TestMethod]
+    public void AdditiveVersionFourKeepsMailboxAndMinimumReader()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using (var db = StorageDatabase.Open(path))
+            StorageDatabase.Execute(db, """
+                DROP TABLE reports; DROP TABLE report_state; DROP TABLE ui_sessions; DROP TABLE ui_groups;
+                DROP TABLE ui_legacy_aliases; DROP TABLE ui_state;
+                INSERT INTO mailbox_state VALUES(1,7,2,NULL,'old'); PRAGMA user_version=3;
+                """);
+        using var upgraded = StorageDatabase.Open(path);
+        Assert.AreEqual(4L, StorageDatabase.Scalar(upgraded, "PRAGMA user_version"));
+        Assert.AreEqual(2L, StorageDatabase.Scalar(upgraded, "SELECT min_reader_version FROM storage_schema WHERE id=1"));
+        Assert.AreEqual(7L, StorageDatabase.Scalar(upgraded, "SELECT next_sequence FROM mailbox_state WHERE id=1"));
+        Assert.AreEqual(0L, StorageDatabase.Scalar(upgraded, "SELECT count(*) FROM reports"));
+    }
+    [TestMethod]
     public void AddsReaderMetadataToExistingVersionTwoDatabase()
     {
         var path = Path.Combine(TestDirs.New(), "gorynych.db");
@@ -14,12 +30,14 @@ public sealed class StorageDatabaseTests
             StorageDatabase.Execute(db, """
                 DROP TABLE mailbox_entries; DROP TABLE mailbox_state; DROP TABLE mailbox_assignments;
                 DROP TABLE machine_receipts; DROP TABLE machine_outbounds; DROP TABLE hold_notice_ledger;
+                DROP TABLE reports; DROP TABLE report_state; DROP TABLE ui_sessions; DROP TABLE ui_groups;
+                DROP TABLE ui_legacy_aliases; DROP TABLE ui_state;
                 INSERT INTO sessions VALUES('s','kimi','2026','2026',NULL,0,0,0,'{}'); DROP TABLE storage_schema;
                 PRAGMA user_version=2;
                 """);
         }
         using var upgraded = StorageDatabase.Open(path);
-        Assert.AreEqual(3L, StorageDatabase.Scalar(upgraded, "PRAGMA user_version"));
+        Assert.AreEqual(4L, StorageDatabase.Scalar(upgraded, "PRAGMA user_version"));
         Assert.AreEqual(2L, StorageDatabase.Scalar(upgraded, "SELECT min_reader_version FROM storage_schema WHERE id=1"));
         Assert.AreEqual(1L, StorageDatabase.Scalar(upgraded, "SELECT count(*) FROM sessions WHERE session_id='s'"));
         Assert.AreEqual(0L, StorageDatabase.Scalar(upgraded, "SELECT count(*) FROM mailbox_entries"));
@@ -31,14 +49,14 @@ public sealed class StorageDatabaseTests
         var path = Path.Combine(TestDirs.New(), "gorynych.db");
         using (var db = StorageDatabase.Open(path))
         {
-            StorageDatabase.Execute(db, "CREATE TABLE future_additive(value TEXT); PRAGMA user_version=4");
+            StorageDatabase.Execute(db, "CREATE TABLE future_additive(value TEXT); PRAGMA user_version=5");
         }
         using (var oldReader = StorageDatabase.Open(path))
         {
-            Assert.AreEqual(4L, StorageDatabase.Scalar(oldReader, "PRAGMA user_version"));
+            Assert.AreEqual(5L, StorageDatabase.Scalar(oldReader, "PRAGMA user_version"));
             Assert.AreEqual(2L, StorageDatabase.Scalar(oldReader, "SELECT min_reader_version FROM storage_schema WHERE id=1"));
             Assert.AreEqual(0L, StorageDatabase.Scalar(oldReader, "SELECT count(*) FROM sessions"));
-            StorageDatabase.Execute(oldReader, "UPDATE storage_schema SET min_reader_version=4 WHERE id=1");
+            StorageDatabase.Execute(oldReader, "UPDATE storage_schema SET min_reader_version=5 WHERE id=1");
         }
         Assert.ThrowsExactly<InvalidDataException>(() => StorageDatabase.Open(path));
         using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
@@ -59,7 +77,7 @@ public sealed class StorageDatabaseTests
             using (var db = StorageDatabase.Open(path))
             {
                 Assert.AreEqual("3.55.0", StorageDatabase.Scalar(db, "SELECT sqlite_version()"));
-                Assert.AreEqual(3L, StorageDatabase.Scalar(db, "PRAGMA user_version"));
+                Assert.AreEqual(4L, StorageDatabase.Scalar(db, "PRAGMA user_version"));
                 Assert.AreEqual("wal", StorageDatabase.Scalar(db, "PRAGMA journal_mode"));
                 StorageDatabase.Execute(db, "CREATE TABLE sample (value TEXT)");
                 using var tx = db.BeginTransaction();

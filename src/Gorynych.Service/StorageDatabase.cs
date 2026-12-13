@@ -4,7 +4,7 @@ namespace Gorynych.Service;
 
 internal static class StorageDatabase
 {
-    internal const int SchemaVersion = 3;
+    internal const int SchemaVersion = 4;
     static readonly Lazy<bool> Provider = new(() =>
     {
         SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
@@ -103,6 +103,29 @@ internal static class StorageDatabase
                     CREATE TABLE machine_outbounds (key TEXT PRIMARY KEY, peer TEXT, payload_json TEXT NOT NULL);
                     CREATE TABLE hold_notice_ledger (key TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
                     PRAGMA user_version=3;
+                    """, transaction);
+                if (version < 4) Execute(db, """
+                    CREATE TABLE report_state (
+                        id INTEGER PRIMARY KEY CHECK(id=1), body_limit INTEGER NOT NULL, total_limit INTEGER NOT NULL,
+                        record_limit INTEGER NOT NULL, pinned_limit INTEGER NOT NULL, id_prefix TEXT, next_id INTEGER,
+                        write_id TEXT NOT NULL
+                    );
+                    CREATE TABLE reports (
+                        report_id TEXT PRIMARY KEY, turn_key TEXT NOT NULL UNIQUE, child_id TEXT NOT NULL, parent_id TEXT,
+                        status TEXT NOT NULL, producer_ack INTEGER NOT NULL, lease_slot INTEGER NOT NULL,
+                        created INTEGER NOT NULL, payload_json TEXT NOT NULL
+                    );
+                    CREATE UNIQUE INDEX reports_active_lease ON reports(lease_slot) WHERE producer_ack=0;
+                    CREATE INDEX reports_child ON reports(child_id, report_id);
+                    CREATE INDEX reports_parent ON reports(parent_id, report_id);
+                    CREATE INDEX reports_status ON reports(status, producer_ack, report_id);
+                    CREATE TABLE ui_state (id INTEGER PRIMARY KEY CHECK(id=1), payload_json TEXT NOT NULL, write_id TEXT NOT NULL);
+                    CREATE TABLE ui_sessions (session_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+                    CREATE TABLE ui_groups (group_id TEXT PRIMARY KEY, instance_id TEXT, payload_json TEXT NOT NULL);
+                    CREATE INDEX ui_group_instance ON ui_groups(instance_id);
+                    CREATE TABLE ui_legacy_aliases (project TEXT NOT NULL, legacy_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+                        PRIMARY KEY(project, legacy_id));
+                    PRAGMA user_version=4;
                     """, transaction);
                 transaction.Commit();
             }

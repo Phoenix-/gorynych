@@ -7,8 +7,11 @@ namespace Gorynych.Service;
 internal sealed class UiMetadataStore
 {
     readonly string path;
+    readonly SqliteUiMetadataBackend? sqlite;
+    internal SqliteUiMetadataBackend? SqliteForTests => sqlite;
     readonly Lock gate = new();
-    JsonObject state;
+    JsonObject stateValue = new();
+    JsonObject state { get { sqlite?.EnsureCertain(); return stateValue; } set => stateValue = value; }
     string? migrationError;
     internal string? MigrationError => migrationError;
     internal bool MigratedLegacyOnOpen { get; private set; }
@@ -18,10 +21,17 @@ internal sealed class UiMetadataStore
     const int MaxField = 1024;
     const string Group = GorynychProtocol.MetaGroup;
 
-    internal UiMetadataStore(string path, Action<string, string>? writeFile = null)
+    internal UiMetadataStore(string path, Action<string, string>? writeFile = null, string? sqliteDatabase = null)
     {
         this.path = path + ".v2";
         if (writeFile is not null) WriteFile = writeFile;
+        if (sqliteDatabase is not null)
+        {
+            sqlite = new SqliteUiMetadataBackend(sqliteDatabase);
+            state = sqlite.Load();
+            _ = Sessions(state); _ = Groups(state);
+            return;
+        }
         var source = File.Exists(this.path) ? this.path : path;
         state = File.Exists(source) ? JsonNode.Parse(File.ReadAllText(source))?.AsObject() ?? throw new FormatException("Empty UI metadata") : new JsonObject();
         state["sessions"] ??= new JsonObject();
@@ -54,6 +64,32 @@ internal sealed class UiMetadataStore
     }
 
     sealed class MigrationLimitException(string message) : Exception(message);
+    internal static JsonObject PrepareImport(byte[]? bytes, bool v2)
+    {
+        JsonObject doc;
+        if (bytes is null) doc = new JsonObject();
+        else
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+            doc = JsonNode.Parse(reader.ReadToEnd())?.AsObject() ?? throw new InvalidDataException("Invalid UI metadata");
+            ValidateImportNodes(doc);
+        }
+        doc["sessions"] ??= new JsonObject(); _ = doc["sessions"]!.AsObject();
+        if (v2) { if ((int?)doc["version"] != 2) throw new InvalidDataException("Invalid UI metadata version"); }
+        else Migrate(doc);
+        _ = Groups(doc);
+        foreach (var (_, value) in Sessions(doc))
+            if (value is JsonObject attrs && attrs.ToJsonString().Length > MaxAttributes)
+                throw new InvalidDataException("UI metadata session attributes exceed 64 KiB");
+        if (doc.ToJsonString().Length > MaxDocument) throw new InvalidDataException("UI metadata exceeds 16 MiB");
+        return doc;
+    }
+    static void ValidateImportNodes(JsonNode? node)
+    {
+        if (node is JsonObject obj) foreach (var (_, value) in obj) ValidateImportNodes(value);
+        else if (node is JsonArray array) foreach (var value in array) ValidateImportNodes(value);
+    }
     void RequireWritable() { if (migrationError is not null) throw new InvalidOperationException(migrationError); }
 
     static string Field(JsonNode? value, string name)
@@ -249,7 +285,8 @@ internal sealed class UiMetadataStore
     {
         var text = next.ToJsonString();
         if (text.Length > MaxDocument) throw new ArgumentException("UI metadata too large");
-        WriteFile(path, text);
+        if (sqlite is null) WriteFile(path, text);
+        else sqlite.Save(state, next);
         state = next;
     }
 

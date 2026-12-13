@@ -7,26 +7,63 @@ namespace Gorynych.Tests;
 public sealed class ReportStoreTests
 {
     [TestMethod]
-    public void LegacyReplyIdentityRemainsReadableAfterRestart()
+    public void SqliteReportPublishFailureKeepsReservationAndCanRetry()
+    {
+        var directory = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
+        var store = new ReportStore(directory, sqliteDatabase: db);
+        var id = store.Reserve(Identity("fault")).ReportId;
+        using var capture = Sealed(store, id, "saved body");
+        store.SqliteForTests!.BeforeCommitForTests = () => throw new IOException("fault");
+        Assert.ThrowsExactly<IOException>(() => store.Commit(id, capture));
+        Assert.AreEqual("reserved", new ReportStore(directory, sqliteDatabase: db).GetReport(id).Status);
+        store.SqliteForTests.BeforeCommitForTests = null;
+        Assert.AreEqual("pending", store.Commit(id, capture).Status);
+        Assert.AreEqual("saved body", new ReportStore(directory, sqliteDatabase: db).Read(id, "parent").Text);
+    }
+
+    [TestMethod]
+    public void SqliteReportStoresSerializeReservationsAcrossInstances()
+    {
+        var directory = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
+        var first = new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db);
+        var second = new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db);
+        var ids = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var writers = new[] { first, second }.Select((store, writer) => Task.Factory.StartNew(() =>
+        {
+            for (int i = 0; i < 10; i++) ids.Add(store.Reserve(Identity($"turn-{writer}-{i}")).ReportId);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        Task.WaitAll(writers);
+        Assert.AreEqual(20, ids.Distinct(StringComparer.Ordinal).Count());
+        Assert.AreEqual(20, new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db).Inventory(limit: 100).Items.Count);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void LegacyReplyIdentityRemainsReadableAfterRestart(bool sqlite)
     {
         var directory = TestDirs.New();
-        var store = new ReportStore(directory);
+        var db = sqlite ? Path.Combine(TestDirs.New(), "gorynych.db") : null;
+        var store = new ReportStore(directory, sqliteDatabase: db);
         var identity = new ReportIdentity("reply", "child", "parent", ReportCause.Reply,
             "prompt", "assignment", "message", AssignmentGeneration: Guid.NewGuid().ToString("N"),
             ReplyWaitId: "old-wait", ReplyWaitSequence: 4, ReplyMessageSequence: 5);
         var id = store.Reserve(identity).ReportId;
         using (var capture = Sealed(store, id, "old reply report")) store.Commit(id, capture);
         store.AcknowledgeProducer(id);
-        store = new ReportStore(directory);
+        store = new ReportStore(directory, sqliteDatabase: db);
         Assert.AreEqual(identity, store.GetReport(id).Identity);
         Assert.AreEqual("old reply report", store.Read(id, "parent").Text);
     }
 
     [TestMethod]
-    public void StoredOnlyPublicationIsAtomicAndSurvivesReopen()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void StoredOnlyPublicationIsAtomicAndSurvivesReopen(bool sqlite)
     {
         var directory = TestDirs.New();
-        var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        var db = sqlite ? Path.Combine(TestDirs.New(), "gorynych.db") : null;
+        var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
         var id = store.Reserve(new ReportIdentity("native:one", "child", "parent", ReportCause.Native)).ReportId;
         using (var capture = Sealed(store, id, "still waiting"))
         {
@@ -35,23 +72,26 @@ public sealed class ReportStoreTests
             Assert.ThrowsExactly<InvalidOperationException>(() => store.Commit(id, capture));
         }
         store.AcknowledgeProducer(id);
-        store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
         Assert.AreEqual("retained", store.GetReport(id).Status);
         Assert.AreEqual("still waiting", store.Read(id, "parent").Text);
         Assert.IsFalse(store.Inventory().Items.Any(item => item.ReportId == id && item.Status == "pending"));
     }
 
     [TestMethod]
-    public void SteeredMessagesPersistWithAdmissionAndCannotChangeAfterPublication()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SteeredMessagesPersistWithAdmissionAndCannotChangeAfterPublication(bool sqlite)
     {
         var directory = TestDirs.New();
-        var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        var db = sqlite ? Path.Combine(TestDirs.New(), "gorynych.db") : null;
+        var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
         var id = store.Reserve(Identity("steered")).ReportId;
         var messages = new[] { new ReportSteeredMessage("one", "alice"), new ReportSteeredMessage("two", "bob") };
         Assert.IsTrue(store.TryRecordSteeredMessages(id, messages));
         Assert.IsTrue(store.TryRecordSteeredMessages(id, messages));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TryRecordSteeredMessages(id, [new("one", "other")]));
-        store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
+        store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
         using (var capture = Sealed(store, id, "done")) store.Commit(id, capture);
         Assert.IsFalse(store.TryRecordSteeredMessages(id, [new("three", "alice")]));
         CollectionAssert.AreEqual(messages, store.Read(id, "parent").SteeredMessages!.ToArray());

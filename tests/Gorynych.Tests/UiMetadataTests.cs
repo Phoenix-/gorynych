@@ -10,6 +10,20 @@ namespace Gorynych.Tests;
 public sealed class UiMetadataTests
 {
     [TestMethod]
+    public void SqliteUiStoreRejectsStaleWriterAndKeepsGroupDeletionAtomic()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
+        var first = new UiMetadataStore(path, sqliteDatabase: db);
+        first.Set("p", "group", "Group");
+        first.SetInitial("s", JsonNode.Parse("""{"gorynych/group":{"groupId":"group"}}""")!.AsObject());
+        var stale = new UiMetadataStore(path, sqliteDatabase: db);
+        first.Delete("p", "group", out var changed); Assert.IsTrue(changed);
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.Patch("s", new JsonObject { ["label"] = "stale" }));
+        var reopened = new UiMetadataStore(path, sqliteDatabase: db);
+        Assert.AreEqual(0, reopened.List("p").Count); Assert.IsNull(reopened.Get("s")["gorynych/group"]);
+        Assert.IsNull(reopened.Get("s")["label"]);
+    }
+    [TestMethod]
     public async Task LegacyMergePatchPreservesProjectAndHiddenModernGroup()
     {
         var agent = new LifecycleAgent("kimi", canDelete: true);
@@ -83,23 +97,28 @@ public sealed class UiMetadataTests
     }
 
     [TestMethod]
-    public void Store_MergesDeletesAndPersistsAtomically()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Store_MergesDeletesAndPersistsAtomically(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "ui.json");
-        var s = new UiMetadataStore(path);
+        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
+        var s = new UiMetadataStore(path, sqliteDatabase: db);
         s.Set("a", "same", "One");
         s.Set("b", "other", "Two");
         s.SetInitial("draft", JsonNode.Parse("""{"gorynych/group":{"projectKey":"a","groupId":"same"},"nested":{"a":1,"b":2}}""")!.AsObject());
         s.Patch("draft", JsonNode.Parse("""{"nested":{"a":null,"c":[1,2]},"other":true}""")!.AsObject());
         s.SetInitial("archived", JsonNode.Parse("""{"gorynych/group":{"projectKey":"b","groupId":"other"}}""")!.AsObject());
-        var broken = new UiMetadataStore(path) { WriteFile = (_, _) => throw new IOException("failed") };
+        var broken = new UiMetadataStore(path, sqliteDatabase: db);
+        if (sqlite) broken.SqliteForTests!.BeforeCommitForTests = () => throw new IOException("failed");
+        else broken.WriteFile = (_, _) => throw new IOException("failed");
         Assert.ThrowsExactly<IOException>(() => broken.Delete("a", "same", out _));
         Assert.IsNotNull(broken.Get("draft")["gorynych/group"]);
         Assert.AreEqual(2, broken.List("a").Count);
         var affected = s.Delete("a", "same", out var changed);
         Assert.IsTrue(changed);
         CollectionAssert.AreEqual(new[] { "draft" }, affected);
-        var reopened = new UiMetadataStore(path);
+        var reopened = new UiMetadataStore(path, sqliteDatabase: db);
         Assert.AreEqual(1, reopened.List("a").Count);
         Assert.AreEqual(1, reopened.List("b").Count);
         Assert.IsNull(reopened.Get("draft")["gorynych/group"]);

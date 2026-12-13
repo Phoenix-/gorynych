@@ -29,6 +29,30 @@ if (args is ["reserve-report", var reportDirectory])
     Console.WriteLine(store.Reserve(new ReportIdentity("other-process", "child", "parent", ReportCause.User)).ReportId);
     return;
 }
+if (args is ["sqlite-report-producer", var producerDirectory, var producerDb])
+{
+    var store = new ReportStore(producerDirectory, autoDatabase: producerDb);
+    var id = store.Reserve(new ReportIdentity("other-process", "child", "parent", ReportCause.User)).ReportId;
+    using var capture = store.OpenCapture(id);
+    capture.Append("cross-process report"); Console.WriteLine(id); Console.Out.Flush();
+    Console.ReadLine(); capture.Seal("ended"); store.Commit(id, capture); return;
+}
+if (args is ["sqlite-report-cutover", var cutoverDirectory, var cutoverDb])
+{
+    var store = new ReportStore(cutoverDirectory, autoDatabase: cutoverDb);
+    var id = store.Reserve(new ReportIdentity("before-cutover", "child", "parent", ReportCause.User)).ReportId;
+    Console.WriteLine(id); Console.Out.Flush(); Console.ReadLine();
+    using var capture = store.OpenCapture(id); capture.Append("after cutover"); capture.Seal("ended"); store.Commit(id, capture);
+    Console.WriteLine("committed"); return;
+}
+if (args is ["sqlite-report-import-exit", var importDirectory, var exitPoint])
+{
+    var sessions = new SessionStore(Path.Combine(importDirectory, "sessions.json"));
+    Action crash = () => Environment.Exit(78);
+    ReportStorage.Open(importDirectory, sessions, ["fake"], (_, _) => false, _ => "current", true,
+        beforeCommit: exitPoint == "before" ? crash : null, afterCommit: exitPoint == "after" ? crash : null);
+    return;
+}
 if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, var slot] && hostMode is "completion-host" or "peer-host")
 {
     // Isolated fixture: an actual AdapterHost and headless adapter in this OS process.
