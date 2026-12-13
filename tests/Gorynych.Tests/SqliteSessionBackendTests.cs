@@ -8,6 +8,50 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    public async Task ProcessExitAfterImportCommitIsRecovered()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
+        new SessionStore(path).Update("s", "kimi", r => r.Title = "survived", durable: true);
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            BridgeTests.ServiceExe(), ["--internal-session-import-exit", dir])
+        { UseShellExecute = false, CreateNoWindow = true })!;
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.AreEqual(73, process.ExitCode);
+            Assert.IsTrue(File.Exists(path)); Assert.IsFalse(File.Exists(path + ".migrated"));
+            var backend = SqliteSessionBackend.Import(db, path);
+            Assert.AreEqual("survived", backend.ReadAll().Single().Title);
+            Assert.IsTrue(File.Exists(path + ".migrated"));
+        }
+        finally
+        {
+            if (!process.HasExited) { process.Kill(); await process.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public void LiveHostSlotLockDefersImportUntilNextStart()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        var pipe = "sqlite-gate-" + Guid.NewGuid().ToString("N");
+        const string slot = "aaaaaaaaaaaa.abcdef12";
+        new SessionStore(path).Update("s", "kimi", r => { r.HostOf = "old"; r.HostSlot = slot; }, durable: true);
+        IDisposable held = OperatingSystem.IsWindows()
+            ? new Mutex(false, Gorynych.Service.Hosts.HostNames.Mutex(pipe, "kimi", slot), Gorynych.Service.Hosts.HostNames.MutexOptions)
+            : UnixFileLock.Acquire(dir, UnixFileLock.HostKey("kimi", slot), TimeSpan.Zero)!;
+        using (held)
+        {
+            var log = new List<string>();
+            _ = SessionStorage.Open(dir, ["kimi"], (a, s) => Gorynych.Service.Hosts.HostNames.IsHeld(pipe, a, s, dir), _ => "bbbbbbbbbbbb", log.Add);
+            Assert.AreEqual(1, log.Count); StringAssert.Contains(log[0], slot);
+            Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
+        }
+        var store = SessionStorage.Open(dir, ["kimi"], (a, s) => Gorynych.Service.Hosts.HostNames.IsHeld(pipe, a, s, dir), _ => "bbbbbbbbbbbb");
+        Assert.IsNotNull(store.Get("s")); Assert.IsTrue(File.Exists(path + ".migrated"));
+    }
+
+    [TestMethod]
     public void DuplicateSessionIdsRollBackImportAndKeepSource()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");

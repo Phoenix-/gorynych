@@ -10,6 +10,11 @@ using Gorynych.Management;
 using Gorynych.Service;
 
 if (args is ["--internal-sqlite-smoke", var sqlitePath]) return SqliteSmoke.Run(sqlitePath);
+if (args is ["--internal-session-import-exit", var importDirectory])
+{
+    SqliteSessionBackend.Import(Path.Combine(importDirectory, "gorynych.db"), Path.Combine(importDirectory, "sessions.json"), () => Environment.Exit(73));
+    return 1;
+}
 
 // Consume the test runner guard at this process boundary. Hosts, bridges and agents
 // started by the service inherit its normal environment.
