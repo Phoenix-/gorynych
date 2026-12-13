@@ -24,6 +24,9 @@ public sealed class StorageDatabaseTests
                 command.CommandText = "INSERT INTO sample VALUES ($value)";
                 command.Parameters.AddWithValue("$value", "Привет, 世界 🌍");
                 command.ExecuteNonQuery(); tx.Commit();
+                if (!OperatingSystem.IsWindows())
+                    foreach (var suffix in new[] { "", "-wal", "-shm" })
+                        Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path + suffix));
             }
             using (var db = StorageDatabase.Open(path))
             {
