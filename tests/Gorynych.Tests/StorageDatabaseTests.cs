@@ -6,6 +6,20 @@ namespace Gorynych.Tests;
 public sealed class StorageDatabaseTests
 {
     [TestMethod]
+    public void AddsReaderMetadataToExistingVersionTwoDatabase()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using (var db = StorageDatabase.Open(path))
+        {
+            StorageDatabase.Execute(db, "INSERT INTO sessions VALUES('s','kimi','2026','2026',NULL,0,0,0,'{}'); DROP TABLE storage_schema");
+        }
+        using var upgraded = StorageDatabase.Open(path);
+        Assert.AreEqual(2L, StorageDatabase.Scalar(upgraded, "PRAGMA user_version"));
+        Assert.AreEqual(2L, StorageDatabase.Scalar(upgraded, "SELECT min_reader_version FROM storage_schema WHERE id=1"));
+        Assert.AreEqual(1L, StorageDatabase.Scalar(upgraded, "SELECT count(*) FROM sessions WHERE session_id='s'"));
+    }
+
+    [TestMethod]
     public void NewerAdditiveSchemaIsAcceptedButRaisedOrMissingMinimumIsRefused()
     {
         var path = Path.Combine(TestDirs.New(), "gorynych.db");
