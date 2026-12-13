@@ -306,11 +306,23 @@ remains the local trust boundary.
 
 ## Persistence and failure
 
-Atomic `mailbox.json` in the service data folder retains at most 5000 entries of up to
-32000 text characters. The oldest terminal entries are evicted to admit new messages;
-pending entries are never evicted. A store full of pending messages refuses acceptance.
-Deduplication and reply ownership are available while their entries remain in this bounded
-history. A retained reply receipt can be retried even after its original was evicted.
+The conductor stores mailbox state in the data folder's `gorynych.db`. On first startup it
+imports `mailbox.json` in one transaction and renames the original to `mailbox.json.migrated`;
+an interrupted rename is finished on restart. Hosts do not open the mailbox file: they use
+the conductor's peers service. An invalid source or conflicting backup stops import with a diagnostic.
+
+The mailbox retains at most 5000 entries, 32 MiB of logical UTF-8 entry data and 90 days of
+terminal history. Entries accept at most 32000 text characters. Admission and periodic cleanup
+evict only eligible terminal entries; pending messages, unresolved peer turns and pinned read
+checks remain. If they prevent admission within the limits, the service refuses it. An oversized
+legacy mailbox is imported without dropping entries and eligible history is then cleaned up.
+Legacy entries with no terminal time start their 90-day history at import. Deduplication and reply
+ownership last while their entries remain in this bounded history, so byte and age limits may
+shorten that window. A retained reply receipt can be retried even after its original was evicted.
+
+The entry, sequence, assignment, notices and affected receipts commit together. When a COMMIT
+response is lost, the conductor checks the durable write identity on a fresh connection. If it
+cannot establish the outcome, mailbox access fails closed until restart.
 
 A restart resumes messages queued before handoff. A durable started claim precedes writing
 a native prompt and stays pending until the adapter answers. If a crash leaves only that

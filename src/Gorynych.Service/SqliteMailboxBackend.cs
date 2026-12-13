@@ -19,6 +19,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
     {
         if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
     }
+    internal void Invalidate() => uncertain = true;
 
     internal JsonObject Load()
     {
@@ -85,6 +86,19 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
         return result;
     }
 
+    internal IReadOnlyList<JsonObject> ReadRecipient(string recipient, long after, int limit, bool pendingOnly)
+    {
+        EnsureCertain();
+        using var db = StorageDatabase.Open(path); using var cmd = db.CreateCommand();
+        cmd.CommandText = pendingOnly
+            ? "SELECT payload_json FROM mailbox_entries WHERE recipient=$recipient AND sequence>$after AND delivered=0 ORDER BY sequence LIMIT $limit"
+            : "SELECT payload_json FROM mailbox_entries WHERE recipient=$recipient AND sequence>$after ORDER BY sequence LIMIT $limit";
+        cmd.Parameters.AddWithValue("$recipient", recipient); cmd.Parameters.AddWithValue("$after", after); cmd.Parameters.AddWithValue("$limit", limit);
+        var result = new List<JsonObject>(); using var reader = cmd.ExecuteReader();
+        while (reader.Read()) result.Add(JsonNode.Parse(reader.GetString(0))?.AsObject() ?? throw new InvalidDataException("Invalid mailbox entry"));
+        return result;
+    }
+
     internal void Save(JsonObject before, JsonObject after, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
         if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
@@ -112,9 +126,10 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
         catch
         {
             // End the old transaction/connection before asking SQLite which commit survived.
-            tx.Dispose(); db.Dispose();
+            uncertain = true;
             try
             {
+                tx.Dispose(); db.Dispose();
                 string? observed;
                 if (ReadCommitIdentityForTests is not null) observed = ReadCommitIdentityForTests();
                 else
@@ -122,10 +137,10 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
                     using var fresh = StorageDatabase.Open(path);
                     observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM mailbox_state WHERE id=1") as string;
                 }
-                if (observed == candidate) { writeId = candidate; return; }
-                if (observed != writeId) uncertain = true;
+                if (observed == candidate) { writeId = candidate; uncertain = false; return; }
+                if (observed == writeId) uncertain = false;
             }
-            catch { uncertain = true; }
+            catch { }
             throw;
         }
     }
@@ -145,7 +160,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
             cmd.Parameters.AddWithValue("$delivered", (bool?)row["delivered"] == true ? 1 : 0);
             cmd.Parameters.AddWithValue("$bytes", Encoding.UTF8.GetByteCount(json)); cmd.Parameters.AddWithValue("$json", json);
             cmd.Parameters.AddWithValue("$now", nowUtc.ToUniversalTime().ToString("O"));
-            cmd.Parameters.AddWithValue("$terminal", (bool?)row["delivered"] == true ? nowUtc.ToUniversalTime().ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("$terminal", MailboxStore.PeerTurnEvictable(row) ? nowUtc.ToUniversalTime().ToString("O") : DBNull.Value);
             cmd.ExecuteNonQuery();
         }
     }

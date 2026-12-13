@@ -11,7 +11,7 @@ internal sealed record PeerSettlementPin(PeerTurnIdentity Turn, string ReportId)
 
 internal sealed partial class MailboxStore
 {
-    static bool PeerTurnEvictable(JsonObject item) => (bool?)item["delivered"] == true && item["readCheck"] is null &&
+    internal static bool PeerTurnEvictable(JsonObject item) => (bool?)item["delivered"] == true && item["readCheck"] is null &&
         (string?)item["peerTurn"]?["state"] != "started" && item["peerTurn"]?["settlementPin"] is null;
 
     static bool PeerTurnMatches(JsonObject item, PeerTurnIdentity turn) =>
@@ -89,13 +89,14 @@ internal sealed partial class MailboxStore
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
                 { return false; }
             }
-            var row = entries.OfType<JsonObject>().FirstOrDefault(e => (long?)e["sequence"] == turn.Sequence);
+            var row = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => (long?)e["sequence"] == turn.Sequence)
+                : sqliteSequences.TryGetValue(turn.Sequence, out var retainedId) ? entries[sqlitePositions[retainedId]] as JsonObject : null;
             if (row is null) return trimmedThrough >= turn.Sequence && next >= turn.Sequence;
             if (!PeerTurnMatches(row, turn) || (string?)row["peerTurn"]?["reportId"] != reportId ||
                 (string?)row["peerTurn"]?["mailboxIncarnation"] != incarnation || (string?)row["peerTurn"]?["state"] == "started") return false;
             if (row["peerTurn"]?["settlementPin"] is null) return (string?)row["peerTurn"]?["retentionAck"] == reportId;
             if ((string?)row["peerTurn"]?["settlementPin"] != reportId) return false;
-            var copy = PrepareEntryChanges(); var target = copy.Edit(copy.First(e => PeerTurnMatches(e, turn)));
+            var copy = PrepareEntryChanges(); var target = copy.Edit(copy.Find(turn.MessageId)!);
             target["peerTurn"]!.AsObject().Remove("settlementPin"); target["peerTurn"]!["retentionAck"] = reportId;
             Save(copy, next, recoveryWriteId: "peer-retention:" + reportId); return true;
         }
@@ -113,7 +114,8 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain");
-            var current = entries.OfType<JsonObject>().FirstOrDefault(e => PeerTurnMatches(e, turn));
+            var current = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => PeerTurnMatches(e, turn)) : SqliteEntry(turn.MessageId, turn.Recipient);
+            if (current is not null && !PeerTurnMatches(current, turn)) current = null;
             if (current?["peerTurn"] is not JsonObject prior) return new JsonObject { ["state"] = "unknown" };
             if ((string?)prior["state"] != "started")
             {
@@ -123,7 +125,7 @@ internal sealed partial class MailboxStore
                     throw new InvalidOperationException("Unknown peer terminal conflicts with retained disposition");
                 return prior.DeepClone().AsObject();
             }
-            var copy = PrepareEntryChanges(); var target = copy.Edit(copy.First(e => PeerTurnMatches(e, turn)));
+            var copy = PrepareEntryChanges(); var target = copy.Edit(copy.Find(turn.MessageId)!);
             var state = target["peerTurn"]!.AsObject(); var incarnation = peerMailboxIncarnation ?? Guid.NewGuid().ToString("N");
             state["state"] = "outcome_unknown"; state["outcome"] = outcome; state["unknownReason"] = reason;
             state["reportId"] = reportId; state["settlementPin"] = reportId; state["mailboxIncarnation"] = incarnation;
@@ -148,7 +150,8 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain");
-            var current = entries.OfType<JsonObject>().FirstOrDefault(e => PeerTurnMatches(e, turn));
+            var current = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => PeerTurnMatches(e, turn)) : SqliteEntry(turn.MessageId, turn.Recipient);
+            if (current is not null && !PeerTurnMatches(current, turn)) current = null;
             if (current?["peerTurn"] is not JsonObject prior) return new JsonObject { ["state"] = "unknown" };
             var finalDigest = outcome == "ended" ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(finalText ?? ""))) : null;
             var (preview, previewWasLimited) = ReportStore.LimitPreview(finalText ?? "");
@@ -167,15 +170,14 @@ internal sealed partial class MailboxStore
                 return prior.DeepClone().AsObject();
             }
             var copy = PrepareEntryChanges();
-            var initial = copy.Edit(copy.First(e => PeerTurnMatches(e, turn)));
+            var initial = copy.Edit(copy.Find(turn.MessageId)!);
             var state = initial["peerTurn"]!.AsObject(); state["outcome"] = outcome;
             var incarnation = reportId is null ? null : peerMailboxIncarnation ?? Guid.NewGuid().ToString("N");
             if (reportId is not null) { state["reportId"] = reportId; state["settlementPin"] = reportId; state["mailboxIncarnation"] = incarnation; }
             if (witnessedAcceptedId is not null) state["witnessedAcceptedId"] = witnessedAcceptedId;
             // Witness belongs to the terminal capture, never to Accept. Verify the exact
             // already-durable outgoing reply while holding the same lock as settlement.
-            var accepted = witnessedAcceptedId is null ? null : copy.OfType<JsonObject>()
-                .FirstOrDefault(e => (string?)e["id"] == witnessedAcceptedId);
+            var accepted = witnessedAcceptedId is null ? null : copy.Find(witnessedAcceptedId);
             if (witnessedAcceptedId is not null)
             {
                 var receipts = (state["acceptanceReceipts"] as JsonArray)?.OfType<JsonObject>()
@@ -202,7 +204,7 @@ internal sealed partial class MailboxStore
             {
                 while (copy.Count >= capacity)
                 {
-                    var evict = copy.OfType<JsonObject>().FirstOrDefault(e => PeerTurnEvictable(e) && !ReferenceEquals(e, initial));
+                    var evict = FindEvictable(copy, (string)initial["id"]!);
                     if (evict is null) return new JsonObject { ["state"] = "deferred" };
                     trimmed = Math.Max(trimmed, (long)evict["sequence"]!); copy.Remove(evict);
                 }
@@ -210,7 +212,7 @@ internal sealed partial class MailboxStore
                     ["promptId"] = turn.PromptId, ["sender"] = turn.Sender, ["recipient"] = turn.Recipient };
                 var bytes = Encoding.UTF8.GetBytes(identity.ToJsonString());
                 var replyId = "peer-answer-" + Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                if (copy.OfType<JsonObject>().Any(e => (string?)e["id"] == replyId)) throw new InvalidOperationException("Automatic reply identity collision");
+                if (copy.Find(replyId) is not null) throw new InvalidOperationException("Automatic reply identity collision");
                 copy.Add((JsonNode)new JsonObject { ["id"] = replyId, ["sequence"] = ++sequence, ["sender"] = turn.Recipient,
                     ["recipient"] = turn.Sender, ["text"] = truncated ? preview + (reportId is not null ? $"\n\n[Response truncated. Use read_report with report_id {reportId}.]" : "\n\n[Response truncated.]") : preview, ["replyTo"] = turn.MessageId,
                     ["peerAutoReply"] = true, ["approvedFullAccess"] = false, ["delivered"] = false });

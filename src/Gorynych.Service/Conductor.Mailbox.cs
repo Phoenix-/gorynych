@@ -35,7 +35,8 @@ public sealed partial class Conductor
 
     void InitializeMailbox()
     {
-        mailbox = new MailboxStore(Path.Combine(options.DataDirectory, "mailbox.json"), clock: options.Time);
+        mailbox = options.MailboxStoreFactory?.Invoke() ?? new MailboxStore(Path.Combine(options.DataDirectory, "mailbox.json"), clock: options.Time);
+        if (mailbox.IsSqlite) Track(Task.Run(PruneMailboxHistoryAsync));
         foreach (var group in mailbox.PendingSteerReadChecks().GroupBy(e => (Recipient: (string)e["recipient"]!, Batch: (string)e["steerBatch"]!)))
         {
             var check = group.First()["readCheck"]!;
@@ -81,6 +82,21 @@ public sealed partial class Conductor
         { ServiceLog.Warn($"hold notice ledger cleanup: {e.Message}"); }
         foreach (var record in records.Where(r => r.HoldNoticeBacklog is { Count: > 0 })) QueueHoldNotices(record.SessionId);
         foreach (var recipient in mailbox.PendingRecipients()) QueueMailbox(recipient);
+    }
+
+    async Task PruneMailboxHistoryAsync()
+    {
+        try
+        {
+            while (!cleanupStop.IsCancellationRequested)
+            {
+                try { mailbox.PruneSqliteHistory(); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                { ServiceLog.Warn($"mailbox retention: {error.Message}"); }
+                await Task.Delay(TimeSpan.FromHours(6), options.Time, cleanupStop.Token);
+            }
+        }
+        catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested) { }
     }
 
     bool RecoverParentHold(string recipient)

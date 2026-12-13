@@ -4,7 +4,8 @@ using System.Text.Json.Nodes;
 namespace Gorynych.Service;
 
 // Copy-on-write view of mailbox entries. No original row is modified before commit.
-internal sealed class MailboxEntryChanges(JsonArray entries, int? liveCount = null, bool legacy = false) : IEnumerable<JsonObject>
+internal sealed class MailboxEntryChanges(JsonArray entries, int? liveCount = null, bool legacy = false,
+    IReadOnlyDictionary<string, int>? positions = null) : IEnumerable<JsonObject>
 {
     readonly Dictionary<string, JsonObject> changed = new(StringComparer.Ordinal);
     readonly HashSet<string> removed = new(StringComparer.Ordinal);
@@ -15,6 +16,17 @@ internal sealed class MailboxEntryChanges(JsonArray entries, int? liveCount = nu
     internal IReadOnlyList<JsonObject> Added => added;
     internal int Count => legacy ? entries.Count : (liveCount ?? entries.Count) - removed.Count + added.Count;
     internal JsonArray LegacyArray => legacy ? entries : throw new InvalidOperationException("Not a JSON mailbox snapshot");
+
+    internal JsonObject? Find(string id)
+    {
+        if (removed.Contains(id)) return null;
+        if (changed.TryGetValue(id, out var updated)) return updated;
+        var pending = added.FirstOrDefault(row => (string?)row["id"] == id);
+        if (pending is not null) return pending;
+        return positions is not null
+            ? positions.TryGetValue(id, out var index) ? entries[index] as JsonObject : null
+            : entries.OfType<JsonObject>().FirstOrDefault(row => (string?)row["id"] == id);
+    }
 
     internal JsonObject Edit(JsonObject row)
     {

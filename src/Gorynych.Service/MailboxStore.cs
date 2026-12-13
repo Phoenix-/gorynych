@@ -14,14 +14,27 @@ internal sealed partial class MailboxStore
     internal const int MaxTextLength = 32000;
     readonly string path;
     readonly SqliteMailboxBackend? sqlite;
+    internal bool IsSqlite => sqlite is not null;
     internal SqliteMailboxBackend? SqliteForTests => sqlite;
     readonly Dictionary<string, int> sqlitePositions = new(StringComparer.Ordinal);
+    readonly Dictionary<long, string> sqliteSequences = new();
+    readonly Dictionary<string, SortedDictionary<long, string>> sqlitePending = new(StringComparer.Ordinal);
+    readonly Dictionary<(string Recipient, string Batch), SortedDictionary<long, string>> sqliteBatches = new();
+    readonly Dictionary<(string Recipient, string Batch), SortedDictionary<long, string>> sqliteUnreadBatches = new();
+    readonly Dictionary<string, SortedDictionary<long, JsonObject>> sqliteCoordinatorPending = new(StringComparer.Ordinal);
+    static readonly IComparer<(long Ticks, string Key)> ExpiryOrder = Comparer<(long Ticks, string Key)>.Create((a, b) =>
+        a.Ticks != b.Ticks ? a.Ticks.CompareTo(b.Ticks) : StringComparer.Ordinal.Compare(a.Key, b.Key));
+    readonly SortedSet<(long Ticks, string Key)> sqliteReceiptExpiry = new(ExpiryOrder), sqliteOutboundExpiry = new(ExpiryOrder);
+    readonly SortedSet<(long Ticks, string Key)> sqliteAssignmentEligible = new(ExpiryOrder);
+    readonly Dictionary<string, int> sqliteReceiptPeers = new(StringComparer.OrdinalIgnoreCase), sqliteReceiptMessageIds = new(StringComparer.Ordinal);
     readonly SortedDictionary<long, string> sqliteEvictable = new();
     readonly SortedSet<(long Ticks, long Sequence, string Id)> sqliteTerminalAge = new();
     Dictionary<string, (long Bytes, DateTimeOffset? Terminal)> sqliteAccounting = new(StringComparer.Ordinal);
     long sqliteLogicalBytes;
     long sqliteByteCapacity = 32L * 1024 * 1024;
     internal long SqliteByteCapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); sqliteByteCapacity = value; } }
+    int sqliteTombstoneSlack = 1024;
+    internal int SqliteTombstoneSlackForTests { set { if (value < 0) throw new ArgumentOutOfRangeException(nameof(value)); sqliteTombstoneSlack = value; } }
     int capacity;
     internal int CapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); lock (gate) capacity = value; } }
     readonly TimeProvider clock;
@@ -92,10 +105,16 @@ internal sealed partial class MailboxStore
         {
             sqliteAccounting = sqlite.ReadAccounting();
             sqliteLogicalBytes = sqliteAccounting.Values.Sum(item => item.Bytes);
+            foreach (var (key, value) in machineReceipts) AddReceiptIndex(key, value);
+            foreach (var (key, value) in machineOutbounds) AddOutboundIndex(key, value);
+            foreach (var (key, value) in assignments) { AddCoordinatorIndex(value); AddAssignmentIndex(key, value); }
             for (var i = 0; i < entries.Count; i++)
                 if (entries[i] is JsonObject entry)
                 {
                     var id = (string)entry["id"]!; sqlitePositions.Add(id, i);
+                    sqliteSequences.Add((long)entry["sequence"]!, id);
+                    AddSqlitePending(entry);
+                    AddSqliteBatch(entry);
                     if (PeerTurnEvictable(entry))
                     {
                         var rowSequence = (long)entry["sequence"]!; sqliteEvictable.Add(rowSequence, id);
@@ -236,6 +255,7 @@ internal sealed partial class MailboxStore
     {
         if (after < 0 || limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
         lock (gate)
+            if (sqlite is not null) return sqlite.ReadRecipient(recipient, after, limit, pendingOnly);
             return entries.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient && (long?)e["sequence"] > after &&
                 (!pendingOnly || (bool?)e["delivered"] != true)).Take(limit).Select(e => e.DeepClone().AsObject()).ToArray();
     }
@@ -256,7 +276,7 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var rows = entries.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+            var rows = (sqlite is null ? entries.OfType<JsonObject>() : PendingSqliteRows(recipient)).Where(e => (string?)e["recipient"] == recipient &&
                 (long?)e["sequence"] <= sequence && ((bool?)e["started"] != true || e["steerBatch"] is not null && (bool?)e["steerHandoff"] != true) &&
                 (bool?)e["delivered"] != true && (string?)e["sender"] is { } sender && sender != "service");
             return new JsonArray(rows.GroupBy(e => (string)e["sender"]!, StringComparer.Ordinal).Select(group =>
@@ -280,7 +300,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var copy = PrepareEntryChanges();
-            var ledger = holdNoticeLedger.DeepClone().AsObject();
+            var ledger = PrepareMap(holdNoticeLedger);
             if (ledger[holdId] is JsonValue)
             {
                 // Older versions recorded the entire captured obligation as one bit.
@@ -300,7 +320,7 @@ internal sealed partial class MailboxStore
         }
     }
 
-    string[] AddHoldNotices(MailboxEntryChanges copy, JsonObject ledger, string recipient, SessionHold hold, JsonArray targets, ref long sequence, ref long trimmed)
+    string[] AddHoldNotices(MailboxEntryChanges copy, MailboxMapChanges ledger, string recipient, SessionHold hold, JsonArray targets, ref long sequence, ref long trimmed)
     {
         var holdId = HoldNoticeKey(recipient, hold);
         if (ledger[holdId] is JsonValue) return []; // pre-upgrade completed obligation
@@ -311,7 +331,7 @@ internal sealed partial class MailboxStore
         if (senders.Length == 0) return [];
         while (copy.Count + senders.Length > capacity)
         {
-            var evict = copy.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable);
+            var evict = FindEvictable(copy);
             if (evict is null) throw new InvalidOperationException("Mailbox storage is full of pending messages");
             trimmed = Math.Max(trimmed, (long)evict["sequence"]!); copy.Remove(evict);
         }
@@ -342,7 +362,7 @@ internal sealed partial class MailboxStore
         {
             var id = HoldNoticeKey(recipient, hold);
             if (!holdNoticeLedger.ContainsKey(id)) return;
-            var ledger = holdNoticeLedger.DeepClone().AsObject(); ledger.Remove(id);
+            var ledger = PrepareMap(holdNoticeLedger); ledger.Remove(id);
             Save(PrepareEntryChanges(), next, newHoldNoticeLedger: ledger);
         }
     }
@@ -352,7 +372,7 @@ internal sealed partial class MailboxStore
         var keep = pending.Select(x => HoldNoticeKey(x.Recipient, x.Hold)).ToHashSet(StringComparer.Ordinal);
         lock (gate)
         {
-            var ledger = holdNoticeLedger.DeepClone().AsObject();
+            var ledger = PrepareMap(holdNoticeLedger);
             foreach (var key in ledger.Select(p => p.Key).Where(key => !keep.Contains(key)).ToArray()) ledger.Remove(key);
             if (ledger.Count != holdNoticeLedger.Count) Save(PrepareEntryChanges(), next, newHoldNoticeLedger: ledger);
         }
@@ -361,9 +381,13 @@ internal sealed partial class MailboxStore
     // Snapshot candidates in FIFO order. Only ordinary, unstarted mail can join a steer.
     internal IReadOnlyList<JsonObject> SteerCandidates(string recipient)
     {
-        lock (gate) return entries.OfType<JsonObject>()
-            .Where(e => (string?)e["recipient"] == recipient && (bool?)e["delivered"] != true)
-            .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
+        lock (gate)
+        {
+            var rows = (sqlite is null ? entries.OfType<JsonObject>() : PendingSqliteRows(recipient))
+                .Where(e => (string?)e["recipient"] == recipient && (bool?)e["delivered"] != true);
+            if (sqlite is null) rows = rows.OrderBy(e => (long)e["sequence"]!);
+            return rows.Select(e => e.DeepClone().AsObject()).ToArray();
+        }
     }
 
     internal bool ClaimSteerBatch(IReadOnlyList<JsonObject> batch)
@@ -374,7 +398,7 @@ internal sealed partial class MailboxStore
             var batchId = (string)batch[^1]["id"]!;
             foreach (var expected in batch)
             {
-                var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"]);
+                var row = copy.Find((string)expected["id"]!);
                 if (row is null || !JsonNode.DeepEquals(row, expected) || (bool?)row["started"] == true || (bool?)row["delivered"] == true) return false;
                 row = copy.Edit(row);
                 row["started"] = true;
@@ -392,7 +416,8 @@ internal sealed partial class MailboxStore
             var copy = PrepareEntryChanges();
             foreach (var expected in batch)
             {
-                var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] && (long?)e["sequence"] == (long?)expected["sequence"]);
+                var row = copy.Find((string)expected["id"]!);
+                if ((long?)row?["sequence"] != (long?)expected["sequence"]) row = null;
                 if (row is not null && (bool?)row["delivered"] != true) { row = copy.Edit(row); row.Remove("started"); row.Remove("steerBatch"); row.Remove("steerHandoff"); }
             }
             Save(copy, next);
@@ -404,7 +429,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var copy = PrepareEntryChanges();
-            var batch = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+            var batch = (sqlite is null ? copy : SqliteBatchRows(recipient, batchId)).Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && (bool?)e["started"] == true && (bool?)e["delivered"] != true).ToArray();
             if (batch.Length == 0) return;
             foreach (var row in batch) copy.Edit(row)["steerHandoff"] = true;
@@ -414,7 +439,7 @@ internal sealed partial class MailboxStore
 
     internal IReadOnlyList<JsonObject> StartedSteerBatch(string recipient, string batchId)
     {
-        lock (gate) return entries.OfType<JsonObject>()
+        lock (gate) return (sqlite is null ? entries.OfType<JsonObject>() : SqliteBatchRows(recipient, batchId))
             .Where(e => (string?)e["recipient"] == recipient && (string?)e["steerBatch"] == batchId &&
                 (bool?)e["started"] == true && (bool?)e["delivered"] != true)
             .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
@@ -431,11 +456,11 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var copy = PrepareEntryChanges();
-            var assigned = assignments.DeepClone().AsObject();
+            var assigned = PrepareMap(assignments);
             foreach (var expected in batch)
             {
-                var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] &&
-                    (long?)e["sequence"] == (long?)expected["sequence"] && (string?)e["recipient"] == recipient);
+                var row = copy.Find((string)expected["id"]!);
+                if ((long?)row?["sequence"] != (long?)expected["sequence"] || (string?)row?["recipient"] != recipient) row = null;
                 if (row is null || (bool?)row["started"] != true ||
                     ((bool?)row["delivered"] == true && !(reason is not null && row["readCheck"] is JsonObject)))
                     throw new InvalidOperationException("Steered batch changed during handoff");
@@ -454,11 +479,11 @@ internal sealed partial class MailboxStore
             {
                 var id = (string)batch[^1]["id"]!;
                 var notice = "failure-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
-                if (!copy.OfType<JsonObject>().Any(e => (string?)e["id"] == notice))
+                if (copy.Find(notice) is null)
                 {
                     while (copy.Count >= capacity)
                     {
-                        var evict = copy.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable) ??
+                        var evict = FindEvictable(copy) ??
                             throw new InvalidOperationException("Mailbox storage is full of pending messages and unresolved turns");
                         trimmed = Math.Max(trimmed, (long)evict["sequence"]!);
                         copy.Remove(evict);
@@ -479,7 +504,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var copy = PrepareEntryChanges();
-            var rows = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+            var rows = (sqlite is null ? copy : SqliteBatchRows(recipient, batchId)).Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && (bool?)e["readCheck"]?["awaitingResponse"] == true).ToArray();
             if (rows.Length == 0) throw new InvalidOperationException("Steered batch has no pending response to confirm");
             foreach (var row in rows) copy.Edit(row)["readCheck"]!["awaitingResponse"] = false;
@@ -489,7 +514,7 @@ internal sealed partial class MailboxStore
 
     internal IReadOnlyList<JsonObject> UnreadSteerBatch(string recipient, string batchId)
     {
-        lock (gate) return entries.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+        lock (gate) return (sqlite is null ? entries.OfType<JsonObject>() : SqliteUnreadBatchRows(recipient, batchId)).Where(e => (string?)e["recipient"] == recipient &&
             (string?)e["unreadBatch"] == batchId && (bool?)e["delivered"] != true)
             .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
     }
@@ -500,7 +525,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var copy = PrepareEntryChanges();
-            var rows = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
+            var rows = (sqlite is null ? copy : SqliteBatchRows(recipient, batchId)).Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && e["readCheck"] is JsonObject).ToArray();
             if (rows.Length == 0) return;
             foreach (var original in rows)
@@ -526,19 +551,27 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            if (!entries.OfType<JsonObject>().Any(e => (string?)e["recipient"] == recipient &&
-                (long)e["sequence"]! <= through && (bool?)e["delivered"] != true)) return;
+            var pending = (sqlite is null ? entries.OfType<JsonObject>() : PendingSqliteRows(recipient))
+                .Where(e => (string?)e["recipient"] == recipient && (long)e["sequence"]! <= through && (bool?)e["delivered"] != true).ToArray();
+            if (pending.Length == 0) return;
             var replacement = PrepareEntryChanges();
-            foreach (var item in replacement.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient && (long)e["sequence"]! <= through))
-                replacement.Edit(item)["delivered"] = true;
+            foreach (var item in pending)
+                replacement.Edit(replacement.Find((string)item["id"]!)!)["delivered"] = true;
             Save(replacement, next);
         }
     }
 
     internal string[] PendingRecipients()
     {
-        lock (gate) return entries.OfType<JsonObject>().Concat(CoordinatorNotices()).Where(IsPending)
-            .Select(e => (string)e["recipient"]!).Distinct(StringComparer.Ordinal).ToArray();
+        lock (gate)
+        {
+            sqlite?.EnsureCertain();
+            if (sqlite is not null)
+                return sqlitePending.Keys.Concat(sqliteCoordinatorPending.Keys)
+                    .Distinct(StringComparer.Ordinal).ToArray();
+            return entries.OfType<JsonObject>().Concat(CoordinatorNotices()).Where(IsPending)
+                .Select(e => (string)e["recipient"]!).Distinct(StringComparer.Ordinal).ToArray();
+        }
     }
 
     // A persisted claim precedes handing a prompt to a host. Recovery must treat a claim as
@@ -628,17 +661,17 @@ internal sealed partial class MailboxStore
         }
     }
 
-    void Save(JsonArray replacement, long sequence, long? trimmed = null, JsonObject? assigned = null,
+    void Save(JsonArray replacement, long sequence, long? trimmed = null, MailboxMapChanges? assigned = null,
         string? recoveryWriteId = null, string? newPeerMailboxIncarnation = null,
-        JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
+        MailboxMapChanges? newMachineReceipts = null, MailboxMapChanges? newMachineOutbounds = null, MailboxMapChanges? newHoldNoticeLedger = null)
     {
         if (sqlite is not null) throw new InvalidOperationException("SQLite mailbox writes require entry deltas");
         if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain; reconcile before writing");
         var root = new JsonObject { ["next"] = sequence, ["entries"] = replacement, ["trimmedThrough"] = trimmed ?? trimmedThrough };
-        if (assigned is not null || assignments.Count > 0) root["assignments"] = assigned ?? assignments.DeepClone();
-        if (newMachineReceipts is not null || machineReceipts.Count > 0) root["machineReceipts"] = newMachineReceipts ?? machineReceipts.DeepClone();
-        if (newMachineOutbounds is not null || machineOutbounds.Count > 0) root["machineOutbounds"] = newMachineOutbounds ?? machineOutbounds.DeepClone();
-        if (newHoldNoticeLedger is not null || holdNoticeLedger.Count > 0) root["holdNoticeLedger"] = newHoldNoticeLedger ?? holdNoticeLedger.DeepClone();
+        if (assigned is not null || assignments.Count > 0) root["assignments"] = assigned?.LegacyObject ?? assignments.DeepClone();
+        if (newMachineReceipts is not null || machineReceipts.Count > 0) root["machineReceipts"] = newMachineReceipts?.LegacyObject ?? machineReceipts.DeepClone();
+        if (newMachineOutbounds is not null || machineOutbounds.Count > 0) root["machineOutbounds"] = newMachineOutbounds?.LegacyObject ?? machineOutbounds.DeepClone();
+        if (newHoldNoticeLedger is not null || holdNoticeLedger.Count > 0) root["holdNoticeLedger"] = newHoldNoticeLedger?.LegacyObject ?? holdNoticeLedger.DeepClone();
         var peerIncarnation = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
         if (peerIncarnation is not null) root["peerMailboxIncarnation"] = peerIncarnation;
         // AtomicFile.WriteAllText uses UTF-8 without a BOM. Hash the exact encoded bytes
@@ -654,10 +687,10 @@ internal sealed partial class MailboxStore
         }
         committedDigest = candidateDigest;
         entries = root["entries"]!.AsArray();
-        if (assigned is not null) assignments = assigned;
-        if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
-        if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
-        if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
+        if (assigned is not null) assignments = assigned.LegacyObject;
+        if (newMachineReceipts is not null) machineReceipts = newMachineReceipts.LegacyObject;
+        if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds.LegacyObject;
+        if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger.LegacyObject;
         peerMailboxIncarnation = peerIncarnation;
         next = sequence;
         trimmedThrough = trimmed ?? trimmedThrough;
@@ -679,15 +712,32 @@ internal sealed partial class MailboxStore
             machineReceipts, machineOutbounds, holdNoticeLedger, peerMailboxIncarnation);
     }
 
+    internal void ValidateSqliteIndexesForImport()
+    {
+        lock (gate)
+        {
+            // Validate every shape needed by the SQLite indexes before the import commits.
+            foreach (var row in entries.OfType<JsonObject>())
+            {
+                _ = PeerTurnEvictable(row); AddSqlitePending(row); AddSqliteBatch(row);
+            }
+            foreach (var (key, value) in assignments) { AddCoordinatorIndex(value); AddAssignmentIndex(key, value); }
+            foreach (var (key, value) in machineReceipts) AddReceiptIndex(key, value);
+            foreach (var (key, value) in machineOutbounds) AddOutboundIndex(key, value);
+        }
+    }
+
     JsonArray CloneEntries() => entries.DeepClone().AsArray(); // JSON fallback only
 
     MailboxEntryChanges PrepareEntryChanges() => sqlite is null
         ? new MailboxEntryChanges(entries.DeepClone().AsArray(), legacy: true)
-        : new MailboxEntryChanges(entries, sqlitePositions.Count);
+        : new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions);
 
-    void Save(MailboxEntryChanges changes, long sequence, long? trimmed = null, JsonObject? assigned = null,
+    MailboxMapChanges PrepareMap(JsonObject map) => new(map, legacy: sqlite is null);
+
+    void Save(MailboxEntryChanges changes, long sequence, long? trimmed = null, MailboxMapChanges? assigned = null,
         string? recoveryWriteId = null, string? newPeerMailboxIncarnation = null,
-        JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
+        MailboxMapChanges? newMachineReceipts = null, MailboxMapChanges? newMachineOutbounds = null, MailboxMapChanges? newHoldNoticeLedger = null)
     {
         if (sqlite is null)
             Save(changes.LegacyArray, sequence, trimmed, assigned, recoveryWriteId, newPeerMailboxIncarnation,
@@ -732,6 +782,7 @@ internal sealed partial class MailboxStore
 
     bool ReconcilePublicationLocked()
     {
+        sqlite?.EnsureCertain();
         if (!publicationUncertain) return true;
         try
         {

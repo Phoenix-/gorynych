@@ -11,12 +11,13 @@ internal sealed partial class MailboxStore
     JsonObject assignments { get { sqlite?.EnsureCertain(); return assignmentState; } set => assignmentState = value; }
     const int AssignmentOperationLimit = 64;
 
-    JsonObject AdmitAssignment(string id, string parent, string child, string text, string generation, bool coordinatorLifecycle)
+    MailboxMapChanges AdmitAssignment(string id, string parent, string child, string text, string generation, bool coordinatorLifecycle)
     {
-        var copy = assignments.DeepClone().AsObject();
+        var copy = PrepareMap(assignments);
         while (copy.Count >= assignmentCapacity)
         {
-            var victim = copy.Where(p => (string?)p.Value?["status"] is "completed" or "cancelled" or "failed" &&
+            var victim = sqlite is not null ? sqliteAssignmentEligible.Where(p => copy.ContainsKey(p.Key)).Select(p => p.Key).FirstOrDefault()
+                : copy.Where(p => (string?)p.Value?["status"] is "completed" or "cancelled" or "failed" &&
                     (string?)p.Value?["delivery"] is "delivered" or "failed" or "suppressed" &&
                     (p.Value["coordinatorNotice"] is not JsonObject notice || !IsPending(notice)) &&
                     (p.Value["coordinatorPreviousNotice"] is not JsonObject previous || !IsPending(previous)))
@@ -32,10 +33,25 @@ internal sealed partial class MailboxStore
         return copy;
     }
 
-    JsonObject? WithAssignmentDelivery(string id, string delivery)
+    static bool AssignmentEvictable(JsonObject value) => (string?)value["status"] is "completed" or "cancelled" or "failed" &&
+        (string?)value["delivery"] is "delivered" or "failed" or "suppressed" &&
+        (value["coordinatorNotice"] is not JsonObject notice || !IsPending(notice)) &&
+        (value["coordinatorPreviousNotice"] is not JsonObject previous || !IsPending(previous));
+
+    void AddAssignmentIndex(string key, JsonNode? value)
+    {
+        if (value is JsonObject row && AssignmentEvictable(row)) sqliteAssignmentEligible.Add(((long)row["sequence"]!, key));
+    }
+
+    void RemoveAssignmentIndex(string key, JsonNode? value)
+    {
+        if (value is JsonObject row && AssignmentEvictable(row)) sqliteAssignmentEligible.Remove(((long)row["sequence"]!, key));
+    }
+
+    MailboxMapChanges? WithAssignmentDelivery(string id, string delivery)
     {
         if (assignments[id] is null) return null;
-        var copy = assignments.DeepClone().AsObject();
+        var copy = PrepareMap(assignments);
         copy[id]!["delivery"] = delivery;
         return copy;
     }
@@ -94,7 +110,7 @@ internal sealed partial class MailboxStore
             if (outcome == "open" && status == "open") return (AssignmentView(id, current), false);
             if (status is "completed" or "cancelled" or "failed") throw new InvalidOperationException("Assignment is already terminal");
             if (outcome == "open" && status != "blocked") throw new InvalidOperationException("Only a blocked assignment can be reopened");
-            var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
+            var copy = PrepareMap(assignments); var item = copy[id]!.AsObject();
             item["status"] = outcome; item["summary"] = summary; item["revision"] = expectedRevision + 1;
             if (outcome is "completed" or "failed" or "cancelled") item.Remove("continuation");
             if (outcomeReportId is not null) item["outcomeReportId"] = outcomeReportId;
@@ -126,7 +142,7 @@ internal sealed partial class MailboxStore
             var entriesCopy = PrepareEntryChanges();
             if (outcome == "cancelled" && (string?)item["delivery"] == "queued")
             {
-                var entry = entriesCopy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id);
+                var entry = entriesCopy.Find(id);
                 if (entry is null || (bool?)entry["started"] == true) throw new InvalidOperationException("Assignment delivery state is inconsistent");
                 entry = entriesCopy.Edit(entry);
                 entry["delivered"] = true; entry["suppressed"] = true; item["delivery"] = "suppressed";

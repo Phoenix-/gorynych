@@ -24,7 +24,7 @@ public sealed class SqliteSessionBackendTests
                 await using (var ready = await Gorynych.Acp.Hosting.ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(30)))
                     Assert.IsNotNull(ready, "service opened its pipe");
                 Assert.AreEqual(expectMigration, File.Exists(path + ".migrated"));
-                Assert.AreEqual(expectMigration, File.Exists(Path.Combine(dir, "gorynych.db")));
+                Assert.AreEqual(expectMigration, SqliteSessionBackend.HasImportMarker(Path.Combine(dir, "gorynych.db")));
                 Assert.AreEqual(0, await AcpBridge.ShutdownAsync(pipe));
                 await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
                 Assert.AreEqual(0, process.ExitCode);

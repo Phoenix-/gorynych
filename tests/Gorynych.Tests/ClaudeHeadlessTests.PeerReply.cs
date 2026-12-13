@@ -110,7 +110,7 @@ public sealed partial class ClaudeHeadlessTests
             var sent = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "send_message", ["arguments"] = new JsonObject { ["session_id"] = receiver, ["text"] = explicitReply ? "peer-real-reply-probe" : "ordinary peer message" } });
             var id = (string)JsonNode.Parse((string)sent!["content"]![0]!["text"]!)!["messageId"]!;
             JsonObject? source = null;
-            await LinkHarness.Until(() => { try { source = new MailboxStore(Path.Combine(data, "mailbox.json")).Find(id); }
+            await LinkHarness.Until(() => { try { source = new MailboxStore(Path.Combine(data, "mailbox.json"), sqliteDatabase: Path.Combine(data, "gorynych.db")).Find(id); }
                 catch (IOException) { return false; }
                 return enabled ? (string?)source?["peerTurn"]?["state"] == (explicitReply ? "explicit_reply_accepted" : "automatic_reply_accepted") && source?["peerTurn"]?["retentionAck"] is not null : (bool?)source?["delivered"] == true; },
                 "production launcher peer result").WaitAsync(TimeSpan.FromSeconds(40));
@@ -131,7 +131,7 @@ public sealed partial class ClaudeHeadlessTests
             {
                 var senderInputs = Path.Combine(FakeRoot, sender + ".inputs.jsonl");
                 await LinkHarness.Until(() => SafePeerInputCount(senderInputs) == 1, "exactly one fake sender input").WaitAsync(TimeSpan.FromSeconds(20));
-                await LinkHarness.Until(() => { try { var snapshot = new MailboxStore(Path.Combine(data, "mailbox.json"));
+                await LinkHarness.Until(() => { try { var snapshot = new MailboxStore(Path.Combine(data, "mailbox.json"), sqliteDatabase: Path.Combine(data, "gorynych.db"));
                     return snapshot.Read(sender, 0, 100, false).Count(e => (string?)e["replyTo"] == id) == 1; }
                     catch (IOException) { return false; } }, "exactly one durable reply").WaitAsync(TimeSpan.FromSeconds(15));
             }

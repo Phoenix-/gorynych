@@ -26,6 +26,7 @@ internal static class MailboxStorage
             var hash = bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes));
             if (bytes is not null) Validate(bytes);
             var legacy = new MailboxStore(source, clock: clock, legacyBytes: bytes, providedLegacyBytes: true);
+            legacy.ValidateSqliteIndexesForImport();
             var snapshot = legacy.SnapshotForImport();
             var backend = new SqliteMailboxBackend(database, clock); var empty = backend.Load();
             if ((long)empty["next"]! != 0 || empty["entries"]!.AsArray().Count != 0 || empty["assignments"]!.AsObject().Count != 0 ||

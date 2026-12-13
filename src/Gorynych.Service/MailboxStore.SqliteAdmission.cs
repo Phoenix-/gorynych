@@ -4,14 +4,119 @@ namespace Gorynych.Service;
 
 internal sealed partial class MailboxStore
 {
+    void AddSqlitePending(JsonObject row)
+    {
+        if (!IsPending(row)) return;
+        var recipient = (string)row["recipient"]!;
+        if (!sqlitePending.TryGetValue(recipient, out var queue)) sqlitePending.Add(recipient, queue = new SortedDictionary<long, string>());
+        queue.Add((long)row["sequence"]!, (string)row["id"]!);
+    }
+
+    void RemoveSqlitePending(JsonObject row)
+    {
+        if (!IsPending(row)) return;
+        var recipient = (string)row["recipient"]!;
+        if (sqlitePending.TryGetValue(recipient, out var queue))
+        {
+            queue.Remove((long)row["sequence"]!);
+            if (queue.Count == 0) sqlitePending.Remove(recipient);
+        }
+    }
+
+    IEnumerable<JsonObject> PendingSqliteRows(string recipient)
+    {
+        sqlite?.EnsureCertain();
+        return sqlitePending.TryGetValue(recipient, out var queue)
+            ? queue.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()) : [];
+    }
+
+    void AddSqliteBatch(JsonObject row)
+    {
+        if ((string?)row["unreadBatch"] is { } unread && IsPending(row))
+        {
+            var unreadKey = ((string)row["recipient"]!, unread);
+            if (!sqliteUnreadBatches.TryGetValue(unreadKey, out var unreadQueue)) sqliteUnreadBatches.Add(unreadKey, unreadQueue = new SortedDictionary<long, string>());
+            unreadQueue.Add((long)row["sequence"]!, (string)row["id"]!);
+        }
+        if ((string?)row["steerBatch"] is not { } batch) return;
+        var key = ((string)row["recipient"]!, batch);
+        if (!sqliteBatches.TryGetValue(key, out var queue)) sqliteBatches.Add(key, queue = new SortedDictionary<long, string>());
+        queue.Add((long)row["sequence"]!, (string)row["id"]!);
+    }
+
+    void RemoveSqliteBatch(JsonObject row)
+    {
+        if ((string?)row["unreadBatch"] is { } unread && IsPending(row))
+        {
+            var unreadKey = ((string)row["recipient"]!, unread);
+            if (sqliteUnreadBatches.TryGetValue(unreadKey, out var unreadQueue))
+            {
+                unreadQueue.Remove((long)row["sequence"]!);
+                if (unreadQueue.Count == 0) sqliteUnreadBatches.Remove(unreadKey);
+            }
+        }
+        if ((string?)row["steerBatch"] is not { } batch) return;
+        var key = ((string)row["recipient"]!, batch);
+        if (sqliteBatches.TryGetValue(key, out var queue))
+        {
+            queue.Remove((long)row["sequence"]!);
+            if (queue.Count == 0) sqliteBatches.Remove(key);
+        }
+    }
+
+    IEnumerable<JsonObject> SqliteBatchRows(string recipient, string batch)
+    {
+        sqlite?.EnsureCertain();
+        return sqliteBatches.TryGetValue((recipient, batch), out var queue)
+            ? queue.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()) : [];
+    }
+
+    IEnumerable<JsonObject> SqliteUnreadBatchRows(string recipient, string batch)
+    {
+        sqlite?.EnsureCertain();
+        return sqliteUnreadBatches.TryGetValue((recipient, batch), out var queue)
+            ? queue.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()) : [];
+    }
+
+    static IEnumerable<JsonObject> PendingCoordinatorNotices(JsonNode? value) =>
+        value is JsonObject row
+            ? new[] { row["coordinatorPreviousNotice"], row["coordinatorNotice"] }.OfType<JsonObject>().Where(IsPending)
+            : [];
+
+    void AddCoordinatorIndex(JsonNode? value)
+    {
+        foreach (var row in PendingCoordinatorNotices(value))
+        {
+            var recipient = (string)row["recipient"]!;
+            if (!sqliteCoordinatorPending.TryGetValue(recipient, out var queue)) sqliteCoordinatorPending.Add(recipient, queue = new SortedDictionary<long, JsonObject>());
+            queue.Add((long)row["sequence"]!, row);
+        }
+    }
+
+    void RemoveCoordinatorIndex(JsonNode? value)
+    {
+        foreach (var row in PendingCoordinatorNotices(value))
+        {
+            var recipient = (string)row["recipient"]!;
+            if (sqliteCoordinatorPending.TryGetValue(recipient, out var queue))
+            {
+                queue.Remove((long)row["sequence"]!);
+                if (queue.Count == 0) sqliteCoordinatorPending.Remove(recipient);
+            }
+        }
+    }
+
+    IEnumerable<JsonObject> CoordinatorSqliteRows(string recipient) =>
+        sqliteCoordinatorPending.TryGetValue(recipient, out var queue) ? queue.Values : [];
+
     internal void PruneSqliteHistory()
     {
         lock (gate)
         {
             if (sqlite is null) return;
             sqlite.EnsureCertain();
-            var changes = new MailboxEntryChanges(entries, sqlitePositions.Count); var trimmed = trimmedThrough;
-            ApplySqliteRetention(changes, ref trimmed);
+            var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var trimmed = trimmedThrough;
+            ApplySqliteRetention(changes, ref trimmed, enforceBounds: true, allowOversized: true);
             if (changes.Removed.Count != 0) SaveSqliteChanges(changes, next, trimmed);
         }
     }
@@ -31,7 +136,7 @@ internal sealed partial class MailboxStore
         if (existing is null) throw new InvalidOperationException("Unknown message for recipient");
         if ((bool?)existing["delivered"] == true) return false;
         if ((bool?)existing["started"] == true) return !onlyUnstarted && (peerTurn is null || PeerTurnMatches(existing, peerTurn));
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count); var item = changes.Edit(existing);
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var item = changes.Edit(existing);
         if (peerTurn is not null && !InitializePeerTurn(item, peerTurn)) return false;
         item["started"] = true;
         SaveSqliteChanges(changes, next, trimmedThrough, WithAssignmentDelivery(id, "started"));
@@ -42,7 +147,7 @@ internal sealed partial class MailboxStore
     {
         var existing = SqliteEntry(id, recipient) ?? throw new InvalidOperationException("Unknown message for recipient");
         if ((bool?)existing[flag] == true) return;
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count); changes.Edit(existing)[flag] = true;
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); changes.Edit(existing)[flag] = true;
         SaveSqliteChanges(changes, next, trimmedThrough, WithAssignmentDelivery(id, flag == "started" ? "started" : "delivered"));
     }
 
@@ -52,7 +157,7 @@ internal sealed partial class MailboxStore
         if (expectedSequence is not null && (long?)existing?["sequence"] != expectedSequence) return false;
         if (existing is null) throw new InvalidOperationException("Unknown message for recipient");
         if ((string?)assignments[id]?["delivery"] == "suppressed") return false;
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count); var item = changes.Edit(existing);
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var item = changes.Edit(existing);
         item["error"] = reason; if (cancelled) item["cancelled"] = true; item["delivered"] = true;
         var sequence = next; var trimmed = trimmedThrough;
         if (notify is not null)
@@ -86,7 +191,7 @@ internal sealed partial class MailboxStore
             if (original?.Recipient != sender || original?.Sender != recipient)
                 throw new InvalidOperationException("Reply does not belong to this recipient");
         }
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count); var trimmed = trimmedThrough;
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var trimmed = trimmedThrough;
         while (changes.Count >= capacity)
         {
             var evict = FirstSqliteEvictable(changes) ?? throw new InvalidOperationException("Mailbox storage is full of pending messages");
@@ -126,9 +231,9 @@ internal sealed partial class MailboxStore
         return item.DeepClone().AsObject();
     }
 
-    void SaveSqliteChanges(MailboxEntryChanges changes, long sequence, long trimmed, JsonObject? assigned = null,
-        string? newPeerMailboxIncarnation = null, JsonObject? newMachineReceipts = null,
-        JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
+    void SaveSqliteChanges(MailboxEntryChanges changes, long sequence, long trimmed, MailboxMapChanges? assigned = null,
+        string? newPeerMailboxIncarnation = null, MailboxMapChanges? newMachineReceipts = null,
+        MailboxMapChanges? newMachineOutbounds = null, MailboxMapChanges? newHoldNoticeLedger = null)
     {
         ApplySqliteRetention(changes, ref trimmed);
         var beforeRows = new JsonArray(); var afterRows = new JsonArray();
@@ -137,60 +242,87 @@ internal sealed partial class MailboxStore
         foreach (var row in changes.Changed.Values.Concat(changes.Added)) afterRows.Add(row.DeepClone());
         // Unchanged maps are omitted from this delta; the backend leaves their rows untouched.
         var empty = new JsonObject();
-        var before = SqliteSnapshot(beforeRows, next, trimmedThrough, assigned is null ? empty : assignments,
-            newMachineReceipts is null ? empty : machineReceipts, newMachineOutbounds is null ? empty : machineOutbounds,
-            newHoldNoticeLedger is null ? empty : holdNoticeLedger, peerMailboxIncarnation);
+        var assignmentDelta = assigned?.Delta(); var receiptDelta = newMachineReceipts?.Delta();
+        var outboundDelta = newMachineOutbounds?.Delta(); var holdDelta = newHoldNoticeLedger?.Delta();
+        var before = SqliteSnapshot(beforeRows, next, trimmedThrough, assignmentDelta?.Before ?? empty,
+            receiptDelta?.Before ?? empty, outboundDelta?.Before ?? empty, holdDelta?.Before ?? empty, peerMailboxIncarnation);
         var peer = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
-        var after = SqliteSnapshot(afterRows, sequence, trimmed, assigned ?? empty, newMachineReceipts ?? empty,
-            newMachineOutbounds ?? empty, newHoldNoticeLedger ?? empty, peer);
+        var after = SqliteSnapshot(afterRows, sequence, trimmed, assignmentDelta?.After ?? empty, receiptDelta?.After ?? empty,
+            outboundDelta?.After ?? empty, holdDelta?.After ?? empty, peer);
         sqlite!.Save(before, after);
-        foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
-            if (entries[sqlitePositions[id]] is JsonObject old && PeerTurnEvictable(old) && sqliteAccounting[id].Terminal is { } terminal)
-                sqliteTerminalAge.Remove((terminal.UtcTicks, (long)old["sequence"]!, id));
-        foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
-            sqliteLogicalBytes -= sqliteAccounting[id].Bytes;
-        foreach (var id in changes.Removed) sqliteAccounting.Remove(id);
-        foreach (var row in changes.Changed.Values.Concat(changes.Added))
+        try
         {
-            var id = (string)row["id"]!;
-            var size = System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString());
-            var oldTerminal = sqliteAccounting.TryGetValue(id, out var previous) ? previous.Terminal : null;
-            var terminal = (bool?)row["delivered"] == true ? oldTerminal ?? clock.GetUtcNow() : (DateTimeOffset?)null;
-            sqliteAccounting[id] = (size, terminal); sqliteLogicalBytes += size;
-        }
-        foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
-            if (entries[sqlitePositions[id]] is JsonObject old && PeerTurnEvictable(old)) sqliteEvictable.Remove((long)old["sequence"]!);
-        foreach (var id in changes.Removed) { entries[sqlitePositions[id]] = null; sqlitePositions.Remove(id); }
-        foreach (var (id, row) in changes.Changed) entries[sqlitePositions[id]] = row;
-        foreach (var row in changes.Added) { sqlitePositions.Add((string)row["id"]!, entries.Count); entries.Add((JsonNode)row); }
-        foreach (var row in changes.Changed.Values.Concat(changes.Added))
-            if (PeerTurnEvictable(row))
+            var touchedReceipts = newMachineReceipts?.TouchedKeys.ToArray() ?? [];
+            var touchedOutbounds = newMachineOutbounds?.TouchedKeys.ToArray() ?? [];
+            var touchedAssignments = assigned?.TouchedKeys.ToArray() ?? [];
+            foreach (var key in touchedReceipts) RemoveReceiptIndex(key, machineReceipts[key]);
+            foreach (var key in touchedOutbounds) RemoveOutboundIndex(key, machineOutbounds[key]);
+            foreach (var key in touchedAssignments) { RemoveCoordinatorIndex(assignments[key]); RemoveAssignmentIndex(key, assignments[key]); }
+            foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
+                if (entries[sqlitePositions[id]] is JsonObject old && PeerTurnEvictable(old) && sqliteAccounting[id].Terminal is { } terminal)
+                    sqliteTerminalAge.Remove((terminal.UtcTicks, (long)old["sequence"]!, id));
+            foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
             {
-                var id = (string)row["id"]!; var rowSequence = (long)row["sequence"]!;
-                sqliteEvictable.Add(rowSequence, id);
-                if (sqliteAccounting[id].Terminal is { } terminal) sqliteTerminalAge.Add((terminal.UtcTicks, rowSequence, id));
+                var old = entries[sqlitePositions[id]]!.AsObject(); RemoveSqlitePending(old); RemoveSqliteBatch(old);
             }
-        if (assigned is not null) assignments = assigned;
-        if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
-        if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
-        if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
-        peerMailboxIncarnation = peer;
-        next = sequence; trimmedThrough = trimmed;
-        // Bound tombstones without cloning entries; the occasional scan is amortized over evictions.
-        if (entries.Count > sqlitePositions.Count * 2 + 1024)
-        {
-            var compact = new JsonArray(); sqlitePositions.Clear();
-            for (var i = 0; i < entries.Count; i++)
+            foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
+                sqliteLogicalBytes -= sqliteAccounting[id].Bytes;
+            foreach (var id in changes.Removed) sqliteAccounting.Remove(id);
+            foreach (var row in changes.Changed.Values.Concat(changes.Added))
             {
-                if (entries[i] is not JsonObject row) continue;
-                entries[i] = null;
-                sqlitePositions.Add((string)row["id"]!, compact.Count); compact.Add((JsonNode)row);
+                var id = (string)row["id"]!;
+                var size = System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString());
+                var oldTerminal = sqliteAccounting.TryGetValue(id, out var previous) ? previous.Terminal : null;
+                var terminal = PeerTurnEvictable(row) ? oldTerminal ?? clock.GetUtcNow() : (DateTimeOffset?)null;
+                sqliteAccounting[id] = (size, terminal); sqliteLogicalBytes += size;
             }
-            entries = compact;
+            foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
+                if (entries[sqlitePositions[id]] is JsonObject old && PeerTurnEvictable(old)) sqliteEvictable.Remove((long)old["sequence"]!);
+            foreach (var id in changes.Removed)
+            {
+                sqliteSequences.Remove((long)entries[sqlitePositions[id]]!["sequence"]!);
+                entries[sqlitePositions[id]] = null; sqlitePositions.Remove(id);
+            }
+            foreach (var (id, row) in changes.Changed) entries[sqlitePositions[id]] = row;
+            foreach (var row in changes.Added)
+            {
+                var id = (string)row["id"]!;
+                sqlitePositions.Add(id, entries.Count); sqliteSequences.Add((long)row["sequence"]!, id); entries.Add((JsonNode)row);
+            }
+            foreach (var row in changes.Changed.Values.Concat(changes.Added))
+            {
+                AddSqlitePending(row);
+                AddSqliteBatch(row);
+                if (PeerTurnEvictable(row))
+                {
+                    var id = (string)row["id"]!; var rowSequence = (long)row["sequence"]!;
+                    sqliteEvictable.Add(rowSequence, id);
+                    if (sqliteAccounting[id].Terminal is { } terminal) sqliteTerminalAge.Add((terminal.UtcTicks, rowSequence, id));
+                }
+            }
+            assigned?.Publish(); newMachineReceipts?.Publish(); newMachineOutbounds?.Publish(); newHoldNoticeLedger?.Publish();
+            foreach (var key in touchedAssignments) { AddCoordinatorIndex(assignments[key]); AddAssignmentIndex(key, assignments[key]); }
+            foreach (var key in touchedReceipts) AddReceiptIndex(key, machineReceipts[key]);
+            foreach (var key in touchedOutbounds) AddOutboundIndex(key, machineOutbounds[key]);
+            peerMailboxIncarnation = peer;
+            next = sequence; trimmedThrough = trimmed;
+            // Bound tombstones without cloning entries; the occasional scan is amortized over evictions.
+            if (entries.Count > sqlitePositions.Count * 2 + sqliteTombstoneSlack)
+            {
+                var compact = new JsonArray(); sqlitePositions.Clear();
+                for (var i = 0; i < entries.Count; i++)
+                {
+                    if (entries[i] is not JsonObject row) continue;
+                    entries[i] = null;
+                    sqlitePositions.Add((string)row["id"]!, compact.Count); compact.Add((JsonNode)row);
+                }
+                entries = compact;
+            }
         }
+        catch { sqlite.Invalidate(); throw; }
     }
 
-    void ApplySqliteRetention(MailboxEntryChanges changes, ref long trimmed)
+    void ApplySqliteRetention(MailboxEntryChanges changes, ref long trimmed, bool enforceBounds = false, bool allowOversized = false)
     {
         var cutoff = (clock.GetUtcNow() - TimeSpan.FromDays(90)).UtcTicks;
         foreach (var (ticks, _, id) in sqliteTerminalAge)
@@ -201,13 +333,18 @@ internal sealed partial class MailboxStore
             if (!PeerTurnEvictable(row)) continue;
             trimmed = Math.Max(trimmed, (long)row["sequence"]!); changes.Remove(row);
         }
-        if (changes.Added.Count == 0) return;
+        if (!enforceBounds && changes.Added.Count == 0) return;
         long bytes = sqliteLogicalBytes;
         foreach (var id in changes.Removed.Concat(changes.Changed.Keys)) bytes -= sqliteAccounting[id].Bytes;
         foreach (var row in changes.Changed.Values.Concat(changes.Added)) bytes += System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString());
         while (changes.Count > capacity || bytes > sqliteByteCapacity)
         {
-            var evict = FirstSqliteEvictable(changes) ?? throw new InvalidOperationException("Mailbox storage is full of pending messages and unresolved turns");
+            var evict = FirstSqliteEvictable(changes);
+            if (evict is null)
+            {
+                if (allowOversized) break;
+                throw new InvalidOperationException("Mailbox storage is full of pending messages and unresolved turns");
+            }
             var id = (string)evict["id"]!;
             bytes -= changes.Changed.ContainsKey(id) || changes.Added.Contains(evict)
                 ? System.Text.Encoding.UTF8.GetByteCount(evict.ToJsonString()) : sqliteAccounting[id].Bytes;
@@ -215,17 +352,21 @@ internal sealed partial class MailboxStore
         }
     }
 
-    JsonObject? FirstSqliteEvictable(MailboxEntryChanges changes)
+    JsonObject? FindEvictable(MailboxEntryChanges changes, string? exceptId = null) => sqlite is null
+        ? changes.FirstOrDefault(row => PeerTurnEvictable(row) && (string?)row["id"] != exceptId)
+        : FirstSqliteEvictable(changes, exceptId);
+
+    JsonObject? FirstSqliteEvictable(MailboxEntryChanges changes, string? exceptId = null)
     {
         JsonObject? earliest = null;
         foreach (var (sequence, id) in sqliteEvictable)
         {
-            if (changes.Removed.Contains(id)) continue;
+            if (id == exceptId || changes.Removed.Contains(id)) continue;
             var row = changes.Changed.TryGetValue(id, out var updated) ? updated : entries[sqlitePositions[id]]!.AsObject();
             if (PeerTurnEvictable(row)) { earliest = row; break; }
         }
         foreach (var row in changes.Changed.Values.Concat(changes.Added))
-            if (PeerTurnEvictable(row) && (earliest is null || (long)row["sequence"]! < (long)earliest["sequence"]!)) earliest = row;
+            if ((string?)row["id"] != exceptId && PeerTurnEvictable(row) && (earliest is null || (long)row["sequence"]! < (long)earliest["sequence"]!)) earliest = row;
         return earliest;
     }
 }
