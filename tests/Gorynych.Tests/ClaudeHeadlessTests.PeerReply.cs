@@ -101,7 +101,7 @@ public sealed partial class ClaudeHeadlessTests
                 new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }))!["sessionId"]!;
             var sender = await New(); var receiver = await New();
             string? token = null;
-            await LinkHarness.Until(() => { token = new SessionStore(Path.Combine(data, "sessions.json")).Get(sender)?.PeerToken; return token is not null; },
+            await LinkHarness.Until(() => { token = SessionStorage.ReadForHost(data, sender)?.PeerToken; return token is not null; },
                 "sender credentials persisted").WaitAsync(TimeSpan.FromSeconds(20));
             var peerStart = new ProcessStartInfo(executable) { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
             foreach (var arg in new[] { "peers", "--pipe", pipe, "--token", token! }) peerStart.ArgumentList.Add(arg);
