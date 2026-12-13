@@ -13,10 +13,13 @@ public sealed class CoordinatorInboxTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
-    public void BlockedNoticeIsDeduplicatedAndReopenSupersedesOnlyUnstarted()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void BlockedNoticeIsDeduplicatedAndReopenSupersedesOnlyUnstarted(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var box = new MailboxStore(path);
+        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
+        var box = new MailboxStore(path, sqliteDatabase: db);
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
         JsonObject Change(long revision, string operation, string state, string text) =>
@@ -29,13 +32,13 @@ public sealed class CoordinatorInboxTests
         Change(2, "again", "blocked", "still waiting");
         Assert.AreEqual((long?)original["sequence"], (long?)box.ReadManagedQueue("owner", 8).Single()["sequence"]);
         Change(3, "reopen", "open", "");
-        Assert.AreEqual(0, new MailboxStore(path).ReadManagedQueue("owner", 8).Count);
+        Assert.AreEqual(0, new MailboxStore(path, sqliteDatabase: db).ReadManagedQueue("owner", 8).Count);
         Change(4, "block2", "blocked", "another obstacle");
         var second = box.ReadManagedQueue("owner", 8).Single();
         Assert.IsTrue((long)second["sequence"]! > (long)original["sequence"]!);
         Assert.IsTrue(box.TryStartCoordinatorBatch([second]));
         Change(5, "reopen2", "open", "");
-        box = new MailboxStore(path);
+        box = new MailboxStore(path, sqliteDatabase: db);
         Assert.IsFalse(box.TryStartCoordinatorBatch(box.ReadManagedQueue("owner", 8)));
         box.FailCoordinatorNotice(second, "lost", true);
         Assert.AreEqual("uncertain", (string?)box.FindAssignment("task", "owner")!["coordinatorNotice"]!["delivery"]);

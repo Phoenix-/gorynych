@@ -15,6 +15,13 @@ if (args is ["--internal-session-import-exit", var importDirectory])
     SqliteSessionBackend.Import(Path.Combine(importDirectory, "gorynych.db"), Path.Combine(importDirectory, "sessions.json"), () => Environment.Exit(73));
     return 1;
 }
+if (args is ["--internal-mailbox-import-exit", var mailboxDirectory, var phase])
+{
+    MailboxStorage.Open(mailboxDirectory,
+        afterCommit: phase == "after" ? () => Environment.Exit(73) : null,
+        beforeCommit: phase == "before" ? () => Environment.Exit(73) : null);
+    return 1;
+}
 
 // Consume the test runner guard at this process boundary. Hosts, bridges and agents
 // started by the service inherit its normal environment.
@@ -271,6 +278,7 @@ await using var conductor = new Conductor(new ConductorOptions
     SessionStoreFactory = () => SessionStorage.Open(dataDirectory, CommandLine.AdapterNames,
         (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
         adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn, previousSessionsExitClean),
+    MailboxStoreFactory = () => MailboxStorage.Open(dataDirectory, log: ServiceLog.Warn),
     SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,
     DefaultAgent = options.DefaultAgent,

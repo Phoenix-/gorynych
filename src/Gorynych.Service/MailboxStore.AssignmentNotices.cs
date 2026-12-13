@@ -38,19 +38,19 @@ internal sealed partial class MailboxStore
             if (assignments[id] is not JsonObject current || AssignmentNotice(current, generation, revision) is not { } pending ||
                 (string?)pending["state"] != "pending" || (string?)pending["generation"] != generation || expectedOutcome is not null &&
                 ((string?)pending["outcome"] != expectedOutcome || (string?)pending["summary"] != expectedSummary)) return false;
-            var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
+            var copy = PrepareMap(assignments); var item = copy[id]!.AsObject();
             var notice = AssignmentNotice(item, generation, revision)!; var sequence = next; var trimmed = trimmedThrough;
-            var messages = entries.DeepClone().AsArray();
+            var messages = PrepareEntryChanges();
             if (disposition == "notice")
             {
                 var keyInput = id + "\n" + generation + (revision is null ? "" : "\n" + revision.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keyInput))).ToLowerInvariant();
                 var noticeId = "assignment-outcome-" + key;
-                if (!messages.OfType<JsonObject>().Any(m => (string?)m["id"] == noticeId))
+                if (messages.Find(noticeId) is null)
                 {
                     while (messages.Count >= capacity)
                     {
-                        var evict = messages.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable) ?? throw new InvalidOperationException("Mailbox storage is full");
+                        var evict = FindEvictable(messages) ?? throw new InvalidOperationException("Mailbox storage is full");
                         trimmed = Math.Max(trimmed, (long)evict["sequence"]!); messages.Remove(evict);
                     }
                     var child = (string)item["child"]!; var outcome = (string)notice["outcome"]!;

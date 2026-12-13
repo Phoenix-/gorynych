@@ -6,6 +6,8 @@ namespace Gorynych.Tests;
 [TestClass]
 public class MailboxStoreTests
 {
+    static MailboxStore Open(string path, bool sqlite, int capacity = 5000) =>
+        new(path, capacity, sqliteDatabase: sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null);
     [TestMethod]
     public void OldExperimentRecordsAreIgnoredWithoutLosingMessagesOrAssignments()
     {
@@ -62,27 +64,30 @@ public class MailboxStoreTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    [DataRow(null)]
-    public void SteerReadCheckSurvivesRestartAndSettlesBatchAtomically(bool? step)
+    [DataRow(true, false)]
+    [DataRow(false, false)]
+    [DataRow(null, false)]
+    [DataRow(true, true)]
+    [DataRow(false, true)]
+    [DataRow(null, true)]
+    public void SteerReadCheckSurvivesRestartAndSettlesBatchAtomically(bool? step, bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path, 2);
+        var store = Open(path, sqlite, 2);
         store.Accept("one", "alice", "bob", "first", delivery: "queue");
         store.Accept("two", "alice", "bob", "second", delivery: "steer");
         var batch = store.SteerCandidates("bob");
         Assert.IsTrue(store.ClaimSteerBatch(batch));
         store.MarkSteerBatchDelivered(batch, "bob", new("prompt", "host", "1"));
-        store = new MailboxStore(path, 2);
+        store = Open(path, sqlite, 2);
         Assert.AreEqual(2, store.PendingSteerReadChecks().Count);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("three", "alice", "bob", "third"));
         var writes = 0;
-        var write = store.WriteFile;
-        store.WriteFile = (name, contents) => { writes++; write(name, contents); };
+        if (sqlite) store.SqliteForTests!.BeforeCommitForTests = () => writes++;
+        else { var write = store.WriteFile; store.WriteFile = (name, contents) => { writes++; write(name, contents); }; }
         store.SettleSteerReadCheck("bob", "two", step);
         Assert.AreEqual(1, writes);
-        store = new MailboxStore(path, 2);
+        store = Open(path, sqlite, 2);
         Assert.AreEqual(0, store.PendingSteerReadChecks().Count);
         Assert.AreEqual(step == false ? 2 : 0, store.Read("bob", 0, 10, pendingOnly: true).Count);
         if (step == false) Assert.AreEqual("two", (string?)store.Find("one")!["unreadBatch"]);
@@ -148,27 +153,31 @@ public class MailboxStoreTests
     }
 
     [TestMethod]
-    public void DelegationRetrySurvivesRestartAndCannotCollideWithOrdinaryMessages()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DelegationRetrySurvivesRestartAndCannotCollideWithOrdinaryMessages(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path);
+        var store = Open(path, sqlite);
         store.Accept("ordinary", "parent", "child", "task");
         Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("ordinary", "parent", "child", "task", delegation: true));
         var item = store.Accept("assignment", "parent", "child", "task", delegation: true);
         Assert.AreEqual("assignment", (string?)item["assignmentId"]);
-        store = new MailboxStore(path);
+        store = Open(path, sqlite);
         Assert.AreEqual("assignment", (string?)store.Accept("assignment", "parent", "child", "task", delegation: true)["assignmentId"]);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("assignment", "parent", "child", "task"));
         Assert.AreEqual(2, store.Read("child", 0, 10).Count);
     }
     [TestMethod]
-    public void FailureAndItsNotice_ArePersistedTogetherEvenAtCapacity()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FailureAndItsNotice_ArePersistedTogetherEvenAtCapacity(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var store = new MailboxStore(path, 1);
+        var store = Open(path, sqlite, 1);
         store.Accept("failed", "alice", "bob", "hello");
         store.MarkFailed("failed", "bob", "cannot start", "alice");
-        var recovered = new MailboxStore(path, 1);
+        var recovered = Open(path, sqlite, 1);
         var notice = recovered.Read("alice", 0, 10).Single();
         Assert.AreEqual("service", (string?)notice["sender"]);
         StringAssert.Contains((string?)notice["text"], "cannot start");
@@ -176,16 +185,18 @@ public class MailboxStoreTests
     }
 
     [TestMethod]
-    public void RecoveryRetryAndReplyOwnership()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void RecoveryRetryAndReplyOwnership(bool sqlite)
     {
         var directory = Path.Combine(Path.GetTempPath(), "gorynych-mailbox-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
             var path = Path.Combine(directory, "mailbox.json");
-            var store = new MailboxStore(path, 3);
+            var store = Open(path, sqlite, 3);
             store.Accept("one", "alice", "bob", "hello");
-            store = new MailboxStore(path, 3);
+            store = Open(path, sqlite, 3);
             Assert.AreEqual("one", (string?)store.Accept("one", "alice", "bob", "hello")["id"]);
             Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("one", "mallory", "bob", "hello"));
             Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("two", "mallory", "alice", "forged", "one"));
@@ -193,7 +204,7 @@ public class MailboxStoreTests
             Assert.AreEqual("one", (string?)store.Read("alice", 0, 10)[0]["replyTo"]);
             Assert.AreEqual(1, store.Read("bob", 0, 10, pendingOnly: true).Count);
             store.MarkDelivered("one", "bob");
-            store = new MailboxStore(path, 3);
+            store = Open(path, sqlite, 3);
             Assert.AreEqual(0, store.Read("bob", 0, 10, pendingOnly: true).Count);
             Assert.AreEqual(1, store.Read("bob", 0, 10).Count);
             Assert.AreEqual(0, store.Read("bob", 1, 10).Count);

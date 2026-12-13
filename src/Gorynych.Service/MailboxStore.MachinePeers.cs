@@ -6,6 +6,38 @@ namespace Gorynych.Service;
 
 internal sealed partial class MailboxStore
 {
+    static void AdjustCount(Dictionary<string, int> counts, string key, int by)
+    {
+        var count = counts.GetValueOrDefault(key) + by;
+        if (count == 0) counts.Remove(key); else counts[key] = count;
+    }
+
+    void AddReceiptIndex(string key, JsonNode? value)
+    {
+        if (value is not JsonObject row) return;
+        if ((string?)row["machine"] is { } machine) AdjustCount(sqliteReceiptPeers, machine, 1);
+        if ((string?)row["messageId"] is { } id) AdjustCount(sqliteReceiptMessageIds, id, 1);
+        if ((bool?)row["holdNotice"] != true && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at)) sqliteReceiptExpiry.Add((at.UtcTicks, key));
+    }
+
+    void RemoveReceiptIndex(string key, JsonNode? value)
+    {
+        if (value is not JsonObject row) return;
+        if ((string?)row["machine"] is { } machine) AdjustCount(sqliteReceiptPeers, machine, -1);
+        if ((string?)row["messageId"] is { } id) AdjustCount(sqliteReceiptMessageIds, id, -1);
+        if ((bool?)row["holdNotice"] != true && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at)) sqliteReceiptExpiry.Remove((at.UtcTicks, key));
+    }
+
+    void AddOutboundIndex(string key, JsonNode? value)
+    {
+        if (value is JsonObject row && DateTimeOffset.TryParse((string?)row["createdAt"], out var at)) sqliteOutboundExpiry.Add((at.UtcTicks, key));
+    }
+
+    void RemoveOutboundIndex(string key, JsonNode? value)
+    {
+        if (value is JsonObject row && DateTimeOffset.TryParse((string?)row["createdAt"], out var at)) sqliteOutboundExpiry.Remove((at.UtcTicks, key));
+    }
+
     int machineReceiptCapacity = 10000;
     internal int MachineReceiptCapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); lock (gate) machineReceiptCapacity = value; } }
     static string MachineHash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -56,23 +88,31 @@ internal sealed partial class MailboxStore
                 (string?)route["sender"] != recipient || (string?)route["target"] != (string?)origin["sessionId"]))
                 throw new InvalidOperationException("No matching outbound message for this reply");
             var now = clock.GetUtcNow();
-            var receipts = machineReceipts.DeepClone().AsObject();
-            foreach (var pair in receipts.ToArray())
-                if (pair.Value is JsonObject row && (bool?)row["holdNotice"] != true && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at) && now - at >= TimeSpan.FromHours(24))
-                    receipts.Remove(pair.Key);
-            if (receipts.Count(p => string.Equals((string?)p.Value?["machine"], peer, StringComparison.OrdinalIgnoreCase)) >= machineReceiptCapacity)
+            var receipts = PrepareMap(machineReceipts);
+            var expired = sqlite is null
+                ? receipts.Where(pair => pair.Value is JsonObject row && (bool?)row["holdNotice"] != true && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at) && now - at >= TimeSpan.FromHours(24)).Select(pair => pair.Key).ToArray()
+                : sqliteReceiptExpiry.TakeWhile(item => item.Ticks <= (now - TimeSpan.FromHours(24)).UtcTicks).Select(item => item.Key).ToArray();
+            var peerCount = sqlite is null ? 0 : sqliteReceiptPeers.GetValueOrDefault(peer);
+            foreach (var expiredKey in expired)
+            {
+                if (sqlite is not null && string.Equals((string?)machineReceipts[expiredKey]?["machine"], peer, StringComparison.OrdinalIgnoreCase)) peerCount--;
+                receipts.Remove(expiredKey);
+            }
+            if ((sqlite is null ? receipts.Count(p => string.Equals((string?)p.Value?["machine"], peer, StringComparison.OrdinalIgnoreCase)) : peerCount) >= machineReceiptCapacity)
                 throw new InvalidOperationException("Machine peer deduplication store is full");
-            var replacement = entries.DeepClone().AsArray();
+            var replacement = PrepareEntryChanges();
             var trimmed = trimmedThrough;
             while (replacement.Count >= capacity)
             {
-                var evict = replacement.OfType<JsonObject>().FirstOrDefault(PeerTurnEvictable);
+                var evict = FindEvictable(replacement);
                 if (evict is null) throw new InvalidOperationException("Mailbox storage is full of pending messages");
                 trimmed = Math.Max(trimmed, (long)evict["sequence"]!); replacement.Remove(evict);
             }
             var messageId = proposedId ?? Guid.NewGuid().ToString("N");
-            if (messageId.Length > 256 || entries.OfType<JsonObject>().Any(e => (string?)e["id"] == messageId) ||
-                receipts.Any(p => (string?)p.Value?["messageId"] == messageId))
+            var retainedReceiptCount = sqlite is null ? 0 : sqliteReceiptMessageIds.GetValueOrDefault(messageId) -
+                expired.Count(expiredKey => (string?)machineReceipts[expiredKey]?["messageId"] == messageId);
+            if (messageId.Length > 256 || (sqlite is null ? entries.OfType<JsonObject>().Any(e => (string?)e["id"] == messageId) : sqlitePositions.ContainsKey(messageId)) ||
+                (sqlite is null ? receipts.Any(p => (string?)p.Value?["messageId"] == messageId) : retainedReceiptCount > 0))
                 throw new InvalidOperationException("Message ID is already used for another message");
             var sender = holdNotice ? "service" : "machine:" + MachineHash(peer.ToUpperInvariant() + "\0" + (string?)origin["sessionId"]);
             replacement.Add((JsonNode)new JsonObject { ["id"] = messageId, ["sequence"] = next + 1, ["sender"] = sender,
@@ -97,15 +137,17 @@ internal sealed partial class MailboxStore
                     throw new InvalidOperationException("Message ID is already used for another message");
                 return existing.DeepClone().AsObject();
             }
-            var routes = machineOutbounds.DeepClone().AsObject();
+            var routes = PrepareMap(machineOutbounds);
             var now = clock.GetUtcNow();
-            foreach (var pair in routes.ToArray())
-                if (pair.Value is JsonObject row && DateTimeOffset.TryParse((string?)row["createdAt"], out var at) && now - at >= TimeSpan.FromHours(24)) routes.Remove(pair.Key);
+            var expired = sqlite is null
+                ? routes.Where(pair => pair.Value is JsonObject row && DateTimeOffset.TryParse((string?)row["createdAt"], out var at) && now - at >= TimeSpan.FromHours(24)).Select(pair => pair.Key).ToArray()
+                : sqliteOutboundExpiry.TakeWhile(item => item.Ticks <= (now - TimeSpan.FromHours(24)).UtcTicks).Select(item => item.Key).ToArray();
+            foreach (var key in expired) routes.Remove(key);
             if (routes.Count >= 10000) throw new InvalidOperationException("Machine return-route storage is full");
             var route = new JsonObject { ["machine"] = machine, ["sender"] = sender, ["target"] = target,
                 ["origin"] = origin.DeepClone(), ["fingerprint"] = fingerprint, ["createdAt"] = now.ToString("O") };
             routes[id] = route;
-            Save(entries.DeepClone().AsArray(), next, recoveryWriteId: "machine-route:" + id, newMachineOutbounds: routes);
+            Save(PrepareEntryChanges(), next, recoveryWriteId: "machine-route:" + id, newMachineOutbounds: routes);
             return route.DeepClone().AsObject();
         }
     }
@@ -114,10 +156,11 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var original = entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender);
+            var original = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender)
+                : SqliteEntry(originalId, sender);
             if (original?["machineOrigin"] is null || original["peerTurn"] is not JsonObject peer || (string?)peer["state"] != "started") return;
-            var copy = entries.DeepClone().AsArray();
-            var target = copy.OfType<JsonObject>().First(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender);
+            var copy = PrepareEntryChanges();
+            var target = copy.Edit(copy.Find(originalId) ?? throw new InvalidOperationException("Unknown original message"));
             var state = target["peerTurn"]!.AsObject();
             var receipts = state["acceptanceReceipts"] as JsonArray;
             if (receipts is null) state["acceptanceReceipts"] = receipts = new JsonArray();
@@ -140,8 +183,8 @@ internal sealed partial class MailboxStore
                 return;
             }
             if (machineOutbounds.Count >= 10000) throw new InvalidOperationException("Machine return-route storage is full");
-            var copy = machineOutbounds.DeepClone().AsObject(); copy[acceptedId] = route.DeepClone();
-            Save(entries.DeepClone().AsArray(), next, recoveryWriteId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
+            var copy = PrepareMap(machineOutbounds); copy[acceptedId] = route.DeepClone();
+            Save(PrepareEntryChanges(), next, recoveryWriteId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
         }
     }
 }

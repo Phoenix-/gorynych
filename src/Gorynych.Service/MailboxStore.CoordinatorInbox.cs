@@ -21,16 +21,34 @@ internal sealed partial class MailboxStore
     internal IReadOnlyList<JsonObject> ReadManagedQueue(string recipient, int limit, bool includeNotices = true)
     {
         lock (gate)
+        {
+            if (sqlite is not null)
+                return MergeMailboxRows(PendingSqliteRows(recipient), includeNotices ? CoordinatorSqliteRows(recipient) : [])
+                    .Where(item => includeNotices || item["assignmentOutcomeNotice"] is null)
+                    .Take(limit).Select(item => item.DeepClone().AsObject()).ToArray();
             return entries.OfType<JsonObject>().Concat(includeNotices ? CoordinatorNotices() : [])
                 .Where(item => (string?)item["recipient"] == recipient && IsPending(item) &&
                     (includeNotices || item["assignmentOutcomeNotice"] is null))
                 .OrderBy(item => (long)item["sequence"]!).Take(limit)
                 .Select(item => item.DeepClone().AsObject()).ToArray();
+        }
+    }
+
+    static IEnumerable<JsonObject> MergeMailboxRows(IEnumerable<JsonObject> left, IEnumerable<JsonObject> right)
+    {
+        using var a = left.GetEnumerator(); using var b = right.GetEnumerator();
+        var hasA = a.MoveNext(); var hasB = b.MoveNext();
+        while (hasA || hasB)
+        {
+            if (!hasB || hasA && (long)a.Current["sequence"]! <= (long)b.Current["sequence"]!)
+            { yield return a.Current; hasA = a.MoveNext(); }
+            else { yield return b.Current; hasB = b.MoveNext(); }
+        }
     }
 
     internal JsonObject? PendingParentStopLift(string recipient, string parent, long after)
     {
-        lock (gate) return entries.OfType<JsonObject>().FirstOrDefault(item =>
+        lock (gate) return (sqlite is null ? entries.OfType<JsonObject>() : PendingSqliteRows(recipient)).FirstOrDefault(item =>
             (string?)item["recipient"] == recipient && (string?)item["sender"] == parent &&
             (long?)item["sequence"] > after && IsPending(item) &&
             ((bool?)item["parentMessage"] == true || (bool?)item["spawnAssignment"] == true) &&
@@ -71,7 +89,7 @@ internal sealed partial class MailboxStore
                 (string?)current["parent"] != parent) return false;
             if ((string?)current["latestReportId"] == reportId && (bool?)current["coordinatorReportObserved"] == true &&
                 (!terminalNotEnded || (bool?)current["coordinatorFallbackIssued"] == true || !StillNeedsOutcome(current))) return true;
-            var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
+            var copy = PrepareMap(assignments); var item = copy[id]!.AsObject();
             var latest = (string?)item["latestReportId"];
             // Never let a delayed ACK replace a later allocation. A foreign or
             // unorderable incarnation is not authority to rewrite this pointer.
@@ -87,7 +105,7 @@ internal sealed partial class MailboxStore
             }
             else if (advance && item["coordinatorNotice"] is JsonObject notice && IsPending(notice) && (bool?)notice["started"] != true &&
                 item["outcomeReportId"] is null) notice["reportId"] = reportId;
-            Save(entries.DeepClone().AsArray(), sequence, assigned: copy);
+            Save(PrepareEntryChanges(), sequence, assigned: copy);
             return true;
         }
     }
@@ -103,9 +121,9 @@ internal sealed partial class MailboxStore
                 (bool?)item["coordinatorReportObserved"] != true || (bool?)item["coordinatorInitialTurnSettled"] == true ||
                 (bool?)item["coordinatorFallbackIssued"] == true ||
                 item["coordinatorNotice"] is not null || !StillNeedsOutcome(item)) return false;
-            var copy = assignments.DeepClone().AsObject(); var updated = copy[id]!.AsObject();
+            var copy = PrepareMap(assignments); var updated = copy[id]!.AsObject();
             SetCoordinatorNotice(id, updated, next + 1, "report_only"); updated["coordinatorFallbackIssued"] = true;
-            Save(entries.DeepClone().AsArray(), next + 1, assigned: copy); return true;
+            Save(PrepareEntryChanges(), next + 1, assigned: copy); return true;
         }
     }
 
@@ -123,7 +141,7 @@ internal sealed partial class MailboxStore
                 (bool?)current["coordinatorFallbackIssued"] != true;
             var upgradesLegacyMarker = supervision && routeEpoch is not null && (long?)current["coordinatorRouteEpoch"] is null;
             if (!issue && !upgradesLegacyMarker && (bool?)current["coordinatorInitialTurnSettled"] == true) return false;
-            var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
+            var copy = PrepareMap(assignments); var item = copy[id]!.AsObject();
             item["coordinatorInitialTurnSettled"] = true;
             if (!fallbackAllowed) item["coordinatorImplicitNoticeOptOut"] = true;
             if (supervision) { item["coordinatorHostId"] = hostId; item["coordinatorHostGeneration"] = hostGeneration; item["coordinatorRouteEpoch"] = routeEpoch; }
@@ -133,7 +151,7 @@ internal sealed partial class MailboxStore
                 SetCoordinatorNotice(id, item, ++sequence, "unsupervised");
                 item["coordinatorFallbackIssued"] = true;
             }
-            Save(entries.DeepClone().AsArray(), sequence, assigned: copy);
+            Save(PrepareEntryChanges(), sequence, assigned: copy);
             return issue;
         }
     }
@@ -169,15 +187,15 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var starting = disposition == "handoff_started";
-            var entryCopy = entries.DeepClone().AsArray();
-            var assignmentCopy = assignments.DeepClone().AsObject();
+            var entryCopy = PrepareEntryChanges();
+            var assignmentCopy = PrepareMap(assignments);
             var changed = false;
             foreach (var expected in batch)
             {
                 var id = (string)expected["id"]!;
                 var item = IsCoordinatorNotice(expected)
                     ? NoticeForSequence(assignmentCopy[(string)expected["assignmentId"]!] as JsonObject, (long?)expected["sequence"])
-                    : entryCopy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id);
+                    : entryCopy.Find(id);
                 if (item is null || (long?)item["sequence"] != (long?)expected["sequence"] ||
                     (string?)item["recipient"] != (string?)expected["recipient"] || !IsPending(item) ||
                     starting && (!JsonNode.DeepEquals(item, expected) || (bool?)item["started"] == true))
@@ -186,6 +204,7 @@ internal sealed partial class MailboxStore
                     continue; // an in-flight notice can be superseded by a newer assignment outcome
                 }
 
+                if (!IsCoordinatorNotice(expected)) item = entryCopy.Edit(item);
                 item[starting ? "started" : "delivered"] = true;
                 if (IsCoordinatorNotice(item)) item["delivery"] = disposition;
                 changed = true;
@@ -201,12 +220,12 @@ internal sealed partial class MailboxStore
         {
             var id = (string)expected["assignmentId"]!;
             if (NoticeForSequence(assignments[id] as JsonObject, (long?)expected["sequence"]) is not { } item || !IsPending(item)) return;
-            var copy = assignments.DeepClone().AsObject();
+            var copy = PrepareMap(assignments);
             var notice = NoticeForSequence(copy[id] as JsonObject, (long?)expected["sequence"])!;
             notice["error"] = reason.Length <= 1024 ? reason : reason[..1024];
             notice["delivery"] = uncertain && (bool?)notice["started"] == true ? "uncertain" : "failed";
             notice["delivered"] = true;
-            Save(entries.DeepClone().AsArray(), next, assigned: copy);
+            Save(PrepareEntryChanges(), next, assigned: copy);
         }
     }
 }

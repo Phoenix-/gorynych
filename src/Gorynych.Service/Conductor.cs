@@ -14,6 +14,7 @@ namespace Gorynych.Service;
 public sealed class ConductorOptions
 {
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
+    internal Func<MailboxStore>? MailboxStoreFactory { get; init; }
     internal Action? SessionCleanExit { get; init; }
     internal JsonObject? ServiceSettings { get; init; }
     public required string DataDirectory { get; init; }

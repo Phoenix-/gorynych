@@ -21,11 +21,14 @@ public sealed class PeerTurnStoreTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void OutsideMailboxReceivesAutomaticReplyOrExactExplicitReply(bool explicitReply)
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public void OutsideMailboxReceivesAutomaticReplyOrExactExplicitReply(bool explicitReply, bool sqlite)
     {
-        var box = new MailboxStore(System.IO.Path.Combine(TestDirs.New(), "mailbox.json"));
+        var dir = TestDirs.New(); var path = System.IO.Path.Combine(dir, "mailbox.json");
+        var box = new MailboxStore(path, sqliteDatabase: sqlite ? System.IO.Path.Combine(dir, "gorynych.db") : null);
         var outside = "outside:" + Guid.NewGuid().ToString("N");
         var item = box.Accept("trigger", outside, "worker", "question");
         var turn = new PeerTurnIdentity("trigger", (long)item["sequence"]!, outside, "worker", "prompt");
