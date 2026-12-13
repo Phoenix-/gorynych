@@ -9,11 +9,11 @@ public sealed class OmpAdapterOptions
     public required string DataDirectory { get; init; }
     public string? Executable { get; init; }
     public string? Instructions { get; init; }
-    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Action<string>? Log { get; init; }
+    internal Func<Task>? BeforeNativeConfigPublish { get; init; }
     internal Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease { get; init; }
     internal Func<string?, System.Text.Json.Nodes.JsonObject, string?>? PermissionPolicy { get; init; }
-    public Func<bool, string, CancellationToken, Task<AgentInstance>>? Launch { get; init; }
+    public Func<string, CancellationToken, Task<AgentInstance>>? Launch { get; init; }
 }
 
 public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
@@ -37,7 +37,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
             options.Log?.Invoke($"omp: version {version ?? "unknown"}");
             if (VersionWarning(version) is { } warning) options.Log?.Invoke(warning);
         }
-        var main = await StartLaneAsync(OmpModes.ReadOnly, executable, ct);
+        var main = await StartLaneAsync(executable, ct);
         var link = new DuplexLink();
         var modes = new OmpModeStore(Path.Combine(options.DataDirectory, "modes.json"), options.Log);
         var router = new OmpRouter(options, link.AgentEnd, main, modes,
@@ -52,14 +52,14 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         });
     }
 
-    async Task<OmpLane> StartLaneAsync(OmpMode mode, string? executable, CancellationToken ct)
+    async Task<OmpLane> StartLaneAsync(string? executable, CancellationToken ct)
     {
         var overlay = Path.Combine(options.DataDirectory, "gorynych.yml");
         AtomicFile.WriteAllText(overlay, OmpLaunch.Overlay);
         var agent = options.Launch is { } launch
-            ? await launch(mode == OmpModes.FullAccess, overlay, ct)
-            : StartProcess(executable!, overlay, mode);
-        return new OmpLane(mode, agent.Input, agent.Output, agent.Exited, () => agent.DisposeAsync());
+            ? await launch(overlay, ct)
+            : StartProcess(executable!, overlay);
+        return new OmpLane(agent.Input, agent.Output, () => agent.DisposeAsync());
     }
 
     internal static string? ParseVersion(string line)
@@ -100,7 +100,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or InvalidOperationException) { return null; }
     }
 
-    AgentInstance StartProcess(string executable, string overlay, OmpMode mode)
+    AgentInstance StartProcess(string executable, string overlay)
     {
         var psi = new ProcessStartInfo(executable)
         {
@@ -109,7 +109,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         };
         foreach (var arg in OmpLaunch.Arguments(overlay, options.Instructions)) psi.ArgumentList.Add(arg);
         var process = Process.Start(psi) ?? throw new InvalidOperationException("omp --mode acp did not start");
-        options.Log?.Invoke($"omp: started {executable} ({mode.Id}), pid {process.Id}");
+        options.Log?.Invoke($"omp: started {executable}, pid {process.Id}");
         _ = Task.Run(async () =>
         {
             string? line;

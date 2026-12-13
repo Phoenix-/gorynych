@@ -1126,6 +1126,8 @@ an outstanding permission request is withdrawn from the client and allowed once.
 rules still apply before omp asks. Unlike native `--approval-mode yolo`, this also allows user
 `prompt` rules: omp does not identify their origin in the request. omp's `task` tool starts its
 subagents in yolo regardless of the parent session's mode; the tool itself is not gated.
+If the user's omp configuration explicitly sets `tools.approvalMode: yolo`, omp treats that
+as an opt-in to auto-approval and skips the ACP gate, so Gorynych's Ask mode cannot prompt.
 `always-ask`, `always-ask-cached` and `write` are not offered: they can raise form
 elicitations for peer tools, and cached approval can persist across sessions. A bash permission
 is titled by its command, so the service's exact peer-tool-title pre-allow does not match it.

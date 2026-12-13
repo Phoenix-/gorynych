@@ -13,9 +13,8 @@ sealed class FakeOmpStore
     public int Next;
 }
 
-sealed class FakeOmp(FakeOmpStore store, bool full)
+sealed class FakeOmp(FakeOmpStore store)
 {
-    public bool Full => full;
     public JsonRpcConnection Rpc { get; private set; } = null!;
     public HashSet<string> Open { get; } = [];
     public List<(string Method, string? Session)> Calls { get; } = [];
@@ -58,6 +57,13 @@ sealed class FakeOmp(FakeOmpStore store, bool full)
                     store.Cwds[id] = (string)request.Params!["cwd"]!;
                     Open.Add(id);
                     return Task.FromResult<JsonNode?>(new JsonObject { ["sessionId"] = id, ["configOptions"] = Options() });
+                case "session/fork":
+                    var fork = $"s-{++store.Next}";
+                    store.Cwds[fork] = store.Cwds[id!];
+                    Open.Add(fork);
+                    return Task.FromResult<JsonNode?>(new JsonObject { ["sessionId"] = fork, ["configOptions"] = Options() });
+                case AcpMethods.Agent.SessionSetConfigOption:
+                    return Task.FromResult<JsonNode?>(new JsonObject { ["configOptions"] = Options() });
                 case AcpMethods.Agent.SessionClose:
                     Open.Remove(id!);
                     return Task.FromResult<JsonNode?>(new JsonObject());
@@ -99,7 +105,7 @@ sealed class FakeOmp(FakeOmpStore store, bool full)
         return new JsonObject { ["configOptions"] = Options() };
     }
 
-    static JsonArray Options() => JsonNode.Parse("""[{"id":"mode","name":"Workflow","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}]""")!.AsArray();
+    public static JsonArray Options() => JsonNode.Parse("""[{"id":"mode","name":"Workflow","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}]""")!.AsArray();
 }
 
 [TestClass]
@@ -114,6 +120,7 @@ public sealed class OmpAdapterTests
         public Harness(string? data = null) => Data = data ?? TestDirs.New();
         public Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease;
         public Func<string?, JsonObject, string?>? PermissionPolicy;
+        public Func<Task>? BeforeNativeConfigPublish;
         public AgentInstance Instance = null!;
         public JsonRpcConnection Rpc = null!;
         public async Task StartAsync()
@@ -121,11 +128,12 @@ public sealed class OmpAdapterTests
             var adapter = new OmpAdapter(new OmpAdapterOptions
             {
                 DataDirectory = Data, Instructions = "Peer instructions.", Lease = Lease, PermissionPolicy = PermissionPolicy,
-                Launch = async (full, path, ct) =>
+                BeforeNativeConfigPublish = BeforeNativeConfigPublish,
+                Launch = async (path, ct) =>
                 {
                     Assert.AreEqual(Path.Combine(Data, "gorynych.yml"), path);
                     Assert.AreEqual("mcp:\n  shared: false\n", File.ReadAllText(path));
-                    var fake = new FakeOmp(Store, full);
+                    var fake = new FakeOmp(Store);
                     lock (Agents) Agents.Add(fake);
                     return await fake.LaunchAsync();
                 }
@@ -316,7 +324,7 @@ public sealed class OmpAdapterTests
         h.Rpc.RequestHandler = (r, _) => { Interlocked.Increment(ref forwarded); return Task.FromResult<JsonNode?>(new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = "reject_once" } }); };
         var result = await h.Mode(id, "full-access");
         Assert.AreEqual("full-access", (string?)result!["configOptions"]![0]!["currentValue"]);
-        Assert.AreEqual(1, h.Agents.Count); Assert.IsFalse(h.Agents[0].Full);
+        Assert.AreEqual(1, h.Agents.Count);
         Assert.IsFalse(h.Agents[0].Calls.Any(c => c.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionResume));
         var response = await h.Agents[0].Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Permission(id)).WaitAsync(Bound);
         Assert.AreEqual("allow_once", (string?)response!["outcome"]!["optionId"]); Assert.AreEqual(0, forwarded);
@@ -326,6 +334,91 @@ public sealed class OmpAdapterTests
         response = await h.Agents[0].Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Permission(id)).WaitAsync(Bound);
         Assert.AreEqual("reject_once", (string?)response!["outcome"]!["optionId"]); Assert.AreEqual(2, forwarded);
         await h.Call(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = id, ["prompt"] = new JsonArray() });
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativeConfigPublication_AfterSwitchUsesCurrentPermissionMode(bool response)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var h = new Harness { BeforeNativeConfigPublish = async () => { entered.TrySetResult(); await release.Task; } };
+        await h.StartAsync(); var id = await h.New(h.Data);
+        var updates = new List<string?>();
+        var received = new SemaphoreSlim(0);
+        h.Rpc.NotificationHandler = (method, p) =>
+        {
+            if (method == AcpMethods.Client.SessionUpdate && (string?)p?["update"]?["sessionUpdate"] == "config_option_update")
+            {
+                lock (updates) updates.Add((string?)p!["update"]!["configOptions"]![0]!["currentValue"]);
+                received.Release();
+            }
+            return Task.CompletedTask;
+        };
+        Task<JsonNode?>? nativeResponse = null;
+        try
+        {
+            if (response)
+                nativeResponse = h.Call(AcpMethods.Agent.SessionSetConfigOption,
+                    new JsonObject { ["sessionId"] = id, ["configId"] = "mode", ["value"] = "plan" });
+            else
+                await h.Agents[0].Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+                    new JsonObject { ["sessionId"] = id, ["update"] = new JsonObject
+                        { ["sessionUpdate"] = "config_option_update", ["configOptions"] = FakeOmp.Options() } });
+            await entered.Task.WaitAsync(Bound);
+            await h.Mode(id, "full-access");
+            Assert.IsTrue(await received.WaitAsync(Bound));
+            release.TrySetResult();
+            if (response)
+                Assert.AreEqual("full-access", (string?)(await nativeResponse!)!["configOptions"]![0]!["currentValue"]);
+            else
+            {
+                Assert.IsTrue(await received.WaitAsync(Bound));
+                lock (updates) CollectionAssert.AreEqual(new[] { "full-access", "full-access" }, updates.ToArray());
+            }
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    public async Task Fork_InheritsAndPersistsPermissionMode()
+    {
+        await using var h = new Harness(); await h.StartAsync(); var id = await h.New(h.Data);
+        await h.Mode(id, "full-access");
+        var fork = await h.Call("session/fork", new JsonObject { ["sessionId"] = id, ["cwd"] = h.Data, ["mcpServers"] = new JsonArray() });
+        var forkId = (string)fork!["sessionId"]!;
+        Assert.AreEqual("full-access", (string?)fork["configOptions"]![0]!["currentValue"]);
+        Assert.AreEqual("full-access", (string?)JsonNode.Parse(File.ReadAllText(Path.Combine(h.Data, "modes.json")))![forkId]);
+        await h.Mode(id, "default");
+        var answer = await h.Agents[0].Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Permission(forkId)).WaitAsync(Bound);
+        Assert.AreEqual("allow_once", (string?)answer!["outcome"]!["optionId"]);
+    }
+
+    [TestMethod]
+    public async Task ProcessEof_FailsPendingPromptAndWithdrawsPermission()
+    {
+        await using var h = new Harness(); await h.StartAsync(); var id = await h.New(h.Data);
+        var promptRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var permissionRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var withdrawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Agents[0].HoldPrompt = promptRelease;
+        h.Rpc.RequestHandler = async (_, ct) => { using var reg = ct.Register(() => withdrawn.TrySetResult()); entered.TrySetResult(); await permissionRelease.Task; return new JsonObject(); };
+        var prompt = h.Call(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = id, ["prompt"] = new JsonArray() });
+        Task<JsonNode?>? permission = null;
+        try
+        {
+            await h.Agents[0].PromptEntered.Task.WaitAsync(Bound);
+            permission = h.Agents[0].Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Permission(id));
+            await entered.Task.WaitAsync(Bound);
+            await h.Agents[0].EndOutputAsync();
+            await withdrawn.Task.WaitAsync(Bound);
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => prompt);
+            StringAssert.Contains(error.Message, "process stopped");
+        }
+        finally { promptRelease.TrySetResult(); permissionRelease.TrySetResult(); }
+        if (permission is not null) try { await permission.WaitAsync(Bound); } catch (IOException) { }
     }
 
     [TestMethod]

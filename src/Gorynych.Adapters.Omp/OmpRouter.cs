@@ -8,18 +8,15 @@ using static Gorynych.Adapters.Omp.OmpLines;
 
 namespace Gorynych.Adapters.Omp;
 
-/// <summary>The omp process behind its <see cref="OmpProxy"/>.</summary>
-internal sealed class OmpLane(OmpMode mode, Stream input, Stream output, Task completion, Func<ValueTask> stop)
+/// <summary>The single omp process and its streams.</summary>
+internal sealed class OmpLane(Stream input, Stream output, Func<ValueTask> stop)
 {
-    public OmpMode Mode => mode;
-
     /// <summary>Lines from omp, rewritten by the proxy.</summary>
     public Stream Input => input;
 
     /// <summary>Lines for omp, through the proxy.</summary>
     public Stream Output => output;
 
-    public Task Completion => completion;
     public SemaphoreSlim WriteGate { get; } = new(1, 1);
 
     readonly Lock stopGate = new();
@@ -265,8 +262,7 @@ internal sealed class OmpRouter
     }
 
     /// <summary>
-    /// Writes a service message to a process, with the request noted as pending (and a prompt as a
-    /// running turn) unless <paramref name="track"/> is null. A write that fails takes both back.
+    /// Writes a service message to the process, noting a request until it is answered.
     /// </summary>
     async Task SendToAsync(OmpLane lane, JsonObject message, JsonNode? id, Pending? track)
     {
@@ -277,7 +273,7 @@ internal sealed class OmpRouter
             {
                 // A request noted before the process ended was answered by its end already.
                 if (key is not null && track is null && !pending.Remove(key)) return;
-                throw new JsonRpcException(JsonRpcException.InternalError, $"The {lane.Mode.Name.ToLowerInvariant()} Oh My Pi process stopped.");
+                throw new JsonRpcException(JsonRpcException.InternalError, "The Oh My Pi process stopped.");
             }
             if (key is not null && track is { } p) pending[key] = p;
         }
@@ -353,14 +349,14 @@ internal sealed class OmpRouter
                 await WriteServiceUnlockedAsync(new JsonObject { ["jsonrpc"] = "2.0",
                     ["method"] = AcpMethods.Protocol.CancelRequest,
                     ["params"] = new JsonObject { ["requestId"] = routerId } }.ToJsonString(Wire));
+            var result = Options(open, target);
+            await WriteServiceUnlockedAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = AcpMethods.Client.SessionUpdate,
+                ["params"] = new JsonObject { ["sessionId"] = sessionId, ["update"] = new JsonObject
+                    { ["sessionUpdate"] = "config_option_update", ["configOptions"] = result["configOptions"]!.DeepClone() } } }.ToJsonString(Wire));
+            await WriteServiceUnlockedAsync(Result(id, result).ToJsonString(Wire));
         }
         finally { serviceGate.Release(); }
         foreach (var (_, lane, nativeId, option) in withdrawn) await ToLaneAsync(lane, Allow(nativeId, option));
-        var result = Options(open, target);
-        await ToServiceAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = AcpMethods.Client.SessionUpdate,
-            ["params"] = new JsonObject { ["sessionId"] = sessionId, ["update"] = new JsonObject
-                { ["sessionUpdate"] = "config_option_update", ["configOptions"] = result["configOptions"]!.DeepClone() } } });
-        await ToServiceAsync(Result(id, result));
     }
 
     bool TrySave(string sessionId, OmpMode mode)
@@ -488,11 +484,8 @@ internal sealed class OmpRouter
             && message["params"]?["update"] is JsonObject update && Str(update["sessionUpdate"]) == "config_option_update"
             && Str(message["params"]?["sessionId"]) is { } sessionId)
         {
-            Live? open;
-            lock (gate) open = live.GetValueOrDefault(sessionId);
-            if (open is not null && open.Lane != lane) return; // from a process that no longer has the session
-            if (open is not null) open.ConfigOptions = OwnOptions(update);
-            OmpModes.AddTo(update, open?.Mode ?? OmpModes.ReadOnly);
+            await PublishNativeConfigAsync(message, update, sessionId);
+            return;
         }
         await ToServiceAsync(message);
     }
@@ -502,7 +495,6 @@ internal sealed class OmpRouter
         var key = Key(id);
         var result = message["result"] as JsonObject;
         Pending request;
-        Live? open;
         string? forked = null;
         lock (gate)
         {
@@ -526,7 +518,6 @@ internal sealed class OmpRouter
                     forked = fork;
                     break;
             }
-            open = sessionId is null ? null : live.GetValueOrDefault(sessionId);
         }
         if (request.Method == "_session/steering" && result is not null)
         {
@@ -548,8 +539,9 @@ internal sealed class OmpRouter
                 meta[GorynychProtocol.CapOpenElsewhere] = true;
                 break;
             case AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionLoad when result is not null:
-                OmpModes.AddTo(result, request.Method == AcpMethods.Agent.SessionNew ? OmpModes.ReadOnly : open?.Mode ?? OmpModes.ReadOnly);
-                break;
+                await PublishNativeConfigAsync(message, result,
+                    request.Method == AcpMethods.Agent.SessionNew ? Str(result["sessionId"]) : request.SessionId, pauseForTest: false);
+                return;
             case SessionFork when result is not null && forked is not null:
                 // A fork inherits its parent's permission mode.
                 var forkMode = live[forked].Mode;
@@ -558,9 +550,8 @@ internal sealed class OmpRouter
                 OmpModes.AddTo(result, forkMode);
                 break;
             case AcpMethods.Agent.SessionSetConfigOption when result is not null:
-                if (open is not null && open.Lane == lane) open.ConfigOptions = OwnOptions(result);
-                OmpModes.AddTo(result, open?.Mode ?? OmpModes.ReadOnly);
-                break;
+                await PublishNativeConfigAsync(message, result, request.SessionId);
+                return;
         }
         if (request.SessionId is { } ended
             && ((request.Method == AcpMethods.Agent.SessionClose && message["error"] is null)
@@ -576,6 +567,24 @@ internal sealed class OmpRouter
             error["message"] = string.IsNullOrEmpty(description) ? details : $"{description}: {details}";
         }
         await ToServiceAsync(message);
+    }
+
+    // The chosen mode and its publication must be ordered with SwitchAsync.
+    async Task PublishNativeConfigAsync(JsonObject message, JsonObject holder, string? sessionId, bool pauseForTest = true)
+    {
+        if (pauseForTest && options.BeforeNativeConfigPublish is { } before) await before();
+        await serviceGate.WaitAsync();
+        try
+        {
+            lock (gate)
+            {
+                var open = sessionId is null ? null : live.GetValueOrDefault(sessionId);
+                if (open is not null) open.ConfigOptions = OwnOptions(holder);
+                OmpModes.AddTo(holder, open?.Mode ?? OmpModes.ReadOnly);
+            }
+            await WriteServiceUnlockedAsync(message.ToJsonString(Wire));
+        }
+        finally { serviceGate.Release(); }
     }
 
     /// <summary>
@@ -613,7 +622,7 @@ internal sealed class OmpRouter
                 ["params"] = new JsonObject { ["requestId"] = requestId },
             });
         foreach (var requestId in failed)
-            await TryToServiceAsync(Error(requestId, JsonRpcException.InternalError, $"The {lane.Mode.Name.ToLowerInvariant()} Oh My Pi process stopped."));
+            await TryToServiceAsync(Error(requestId, JsonRpcException.InternalError, "The Oh My Pi process stopped."));
         try
         {
             try { await lane.StopAsync(); }
