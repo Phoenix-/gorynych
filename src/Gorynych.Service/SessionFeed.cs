@@ -1832,7 +1832,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         try
         {
-            if (method == AcpMethods.Client.SessionUpdate && @params?["update"] is JsonObject update &&
+            if (!client.IsV2 && method == AcpMethods.Client.SessionUpdate && @params?["update"] is JsonObject update &&
                 (!client.TakesTerminalOutput || update["_meta"] is JsonObject meta && meta.ContainsKey(TerminalProjection)))
             {
                 @params = @params.DeepClone();
@@ -2153,6 +2153,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             JournalUpdateFormat.TurnState(row) is { } companion &&
             !await SendV2UpdateAsync(client, companion))
             return false;
+        foreach (var terminal in V2ClientProjection.Terminals(row))
+            if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target))) return false;
         var update = V2ClientProjection.Update(row, history);
         if (update is null) return true;
         if (update["content"] is JsonArray content && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update")
