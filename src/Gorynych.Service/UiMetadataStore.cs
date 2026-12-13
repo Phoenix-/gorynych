@@ -7,8 +7,11 @@ namespace Gorynych.Service;
 internal sealed class UiMetadataStore
 {
     readonly string path;
+    readonly SqliteUiMetadataBackend? sqlite;
+    internal SqliteUiMetadataBackend? SqliteForTests => sqlite;
     readonly Lock gate = new();
-    JsonObject state;
+    JsonObject stateValue = new();
+    JsonObject state { get { sqlite?.EnsureCertain(); return stateValue; } set => stateValue = value; }
     string? migrationError;
     internal string? MigrationError => migrationError;
     internal bool MigratedLegacyOnOpen { get; private set; }
@@ -18,10 +21,17 @@ internal sealed class UiMetadataStore
     const int MaxField = 1024;
     const string Group = GorynychProtocol.MetaGroup;
 
-    internal UiMetadataStore(string path, Action<string, string>? writeFile = null)
+    internal UiMetadataStore(string path, Action<string, string>? writeFile = null, string? sqliteDatabase = null)
     {
         this.path = path + ".v2";
         if (writeFile is not null) WriteFile = writeFile;
+        if (sqliteDatabase is not null)
+        {
+            sqlite = new SqliteUiMetadataBackend(sqliteDatabase);
+            state = sqlite.Load();
+            _ = Sessions(state); _ = Groups(state);
+            return;
+        }
         var source = File.Exists(this.path) ? this.path : path;
         state = File.Exists(source) ? JsonNode.Parse(File.ReadAllText(source))?.AsObject() ?? throw new FormatException("Empty UI metadata") : new JsonObject();
         state["sessions"] ??= new JsonObject();
@@ -249,7 +259,8 @@ internal sealed class UiMetadataStore
     {
         var text = next.ToJsonString();
         if (text.Length > MaxDocument) throw new ArgumentException("UI metadata too large");
-        WriteFile(path, text);
+        if (sqlite is null) WriteFile(path, text);
+        else sqlite.Save(state, next);
         state = next;
     }
 

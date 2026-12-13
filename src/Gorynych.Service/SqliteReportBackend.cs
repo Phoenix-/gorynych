@@ -1,0 +1,135 @@
+using System.Security.Cryptography;
+using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
+
+namespace Gorynych.Service;
+
+// ReportStore's existing cross-process lease surrounds each read/modify/write operation.
+// Bodies and capture spools stay on disk; only their index and ID allocator move here.
+internal sealed class SqliteReportBackend(string path, int bodyLimit, long totalLimit, int recordLimit, int pinnedLimit)
+{
+    string? writeId;
+    JsonArray baseline = [];
+    bool uncertain;
+    internal Action? BeforeCommitForTests { get; set; }
+    internal string? Revision => writeId;
+
+    void EnsureCertain()
+    {
+        if (uncertain) throw new IOException("Report index commit outcome is unknown; restart to recover");
+    }
+
+    internal JsonArray Load()
+    {
+        EnsureCertain();
+        using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: true);
+        using var state = db.CreateCommand(); state.Transaction = tx;
+        state.CommandText = "SELECT body_limit,total_limit,record_limit,pinned_limit,write_id FROM report_state WHERE id=1";
+        using var reader = state.ExecuteReader();
+        if (reader.Read())
+        {
+            if (reader.GetInt32(0) != bodyLimit || reader.GetInt64(1) != totalLimit || reader.GetInt32(2) != recordLimit || reader.GetInt32(3) != pinnedLimit)
+                throw new InvalidDataException("Report store limits differ from its persisted configuration");
+            writeId = reader.GetString(4);
+        }
+        else writeId = null;
+        reader.Close();
+        var entries = new JsonArray(); using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = "SELECT payload_json FROM reports ORDER BY report_id";
+        using var rows = cmd.ExecuteReader(); while (rows.Read()) entries.Add(JsonNode.Parse(rows.GetString(0)));
+        rows.Close(); tx.Commit(); baseline = entries.DeepClone().AsArray(); return entries;
+    }
+
+    internal (string? Prefix, long? Next) Sequence()
+    {
+        EnsureCertain(); using var db = StorageDatabase.Open(path); using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id_prefix,next_id FROM report_state WHERE id=1";
+        using var row = cmd.ExecuteReader();
+        return row.Read() ? (row.IsDBNull(0) ? null : row.GetString(0), row.IsDBNull(1) ? null : row.GetInt64(1)) : (null, null);
+    }
+
+    internal string AllocateId()
+    {
+        EnsureCertain(); using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
+        CheckVersion(db, tx);
+        using var lookup = db.CreateCommand(); lookup.Transaction = tx;
+        lookup.CommandText = "SELECT id_prefix,next_id FROM report_state WHERE id=1";
+        using var row = lookup.ExecuteReader();
+        string prefix; long next;
+        if (row.Read() && !row.IsDBNull(0)) { prefix = row.GetString(0); next = row.GetInt64(1); }
+        else { prefix = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant(); next = 1; }
+        row.Close();
+        if (prefix.Length != 16 || !prefix.All(Uri.IsHexDigit) || next < 1 || next == long.MaxValue)
+            throw new InvalidDataException("Invalid or exhausted report ID sequence");
+        var candidate = Guid.NewGuid().ToString("N");
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "INSERT INTO report_state VALUES(1,$body,$total,$records,$pinned,$prefix,$next,$write) ON CONFLICT(id) DO UPDATE SET id_prefix=excluded.id_prefix,next_id=excluded.next_id,write_id=excluded.write_id";
+            cmd.Parameters.AddWithValue("$body", bodyLimit); cmd.Parameters.AddWithValue("$total", totalLimit);
+            cmd.Parameters.AddWithValue("$records", recordLimit); cmd.Parameters.AddWithValue("$pinned", pinnedLimit);
+            cmd.Parameters.AddWithValue("$prefix", prefix); cmd.Parameters.AddWithValue("$next", next + 1); cmd.Parameters.AddWithValue("$write", candidate);
+            cmd.ExecuteNonQuery();
+        }
+        Commit(db, tx, candidate);
+        return prefix + next.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    internal void Save(JsonArray entries)
+    {
+        EnsureCertain(); using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
+        CheckVersion(db, tx);
+        var before = baseline.OfType<JsonObject>().ToDictionary(row => (string)row["id"]!, StringComparer.Ordinal);
+        var after = entries.OfType<JsonObject>().ToDictionary(row => (string)row["id"]!, StringComparer.Ordinal);
+        foreach (var id in before.Keys.Except(after.Keys, StringComparer.Ordinal))
+        {
+            using var del = db.CreateCommand(); del.Transaction = tx; del.CommandText = "DELETE FROM reports WHERE report_id=$id";
+            del.Parameters.AddWithValue("$id", id); del.ExecuteNonQuery();
+        }
+        foreach (var (id, value) in after)
+        {
+            if (before.TryGetValue(id, out var old) && JsonNode.DeepEquals(old, value)) continue;
+            using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+            cmd.CommandText = "INSERT INTO reports VALUES($id,$turn,$child,$parent,$status,$ack,$lease,$created,$json) ON CONFLICT(report_id) DO UPDATE SET turn_key=excluded.turn_key,child_id=excluded.child_id,parent_id=excluded.parent_id,status=excluded.status,producer_ack=excluded.producer_ack,lease_slot=excluded.lease_slot,created=excluded.created,payload_json=excluded.payload_json";
+            cmd.Parameters.AddWithValue("$id", id); cmd.Parameters.AddWithValue("$turn", (string)value["identity"]!["turnKey"]!);
+            cmd.Parameters.AddWithValue("$child", (string)value["identity"]!["child"]!); cmd.Parameters.AddWithValue("$parent", (object?)(string?)value["identity"]?["parent"] ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$status", (string)value["status"]!); cmd.Parameters.AddWithValue("$ack", (bool?)value["producerAck"] == true ? 1 : 0);
+            cmd.Parameters.AddWithValue("$lease", (int)value["leaseSlot"]!); cmd.Parameters.AddWithValue("$created", (long)value["created"]!);
+            cmd.Parameters.AddWithValue("$json", value.ToJsonString()); cmd.ExecuteNonQuery();
+        }
+        var candidate = Guid.NewGuid().ToString("N");
+        using (var state = db.CreateCommand())
+        {
+            state.Transaction = tx;
+            state.CommandText = "INSERT INTO report_state(id,body_limit,total_limit,record_limit,pinned_limit,write_id) VALUES(1,$body,$total,$records,$pinned,$write) ON CONFLICT(id) DO UPDATE SET write_id=excluded.write_id";
+            state.Parameters.AddWithValue("$body", bodyLimit); state.Parameters.AddWithValue("$total", totalLimit);
+            state.Parameters.AddWithValue("$records", recordLimit); state.Parameters.AddWithValue("$pinned", pinnedLimit);
+            state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
+        }
+        BeforeCommitForTests?.Invoke(); Commit(db, tx, candidate); baseline = entries.DeepClone().AsArray();
+    }
+
+    void CheckVersion(SqliteConnection db, SqliteTransaction tx)
+    {
+        if ((StorageDatabase.Scalar(db, "SELECT write_id FROM report_state WHERE id=1", tx) as string) != writeId)
+            throw new InvalidOperationException("Report index changed outside this store's lease");
+    }
+
+    void Commit(SqliteConnection db, SqliteTransaction tx, string candidate)
+    {
+        try { tx.Commit(); writeId = candidate; }
+        catch
+        {
+            uncertain = true;
+            try
+            {
+                tx.Dispose(); db.Dispose(); using var fresh = StorageDatabase.Open(path);
+                var observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM report_state WHERE id=1") as string;
+                if (observed == candidate) { writeId = candidate; uncertain = false; return; }
+                if (observed == writeId) uncertain = false;
+            }
+            catch { }
+            throw;
+        }
+    }
+}

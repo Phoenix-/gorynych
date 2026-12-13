@@ -32,6 +32,7 @@ internal sealed partial class MailboxStore
 
     void AddSqliteBatch(JsonObject row)
     {
+        if (row["readCheck"] is JsonObject) sqliteReadChecks.Add((long)row["sequence"]!, (string)row["id"]!);
         if ((string?)row["unreadBatch"] is { } unread && IsPending(row))
         {
             var unreadKey = ((string)row["recipient"]!, unread);
@@ -46,6 +47,7 @@ internal sealed partial class MailboxStore
 
     void RemoveSqliteBatch(JsonObject row)
     {
+        if (row["readCheck"] is JsonObject) sqliteReadChecks.Remove((long)row["sequence"]!);
         if ((string?)row["unreadBatch"] is { } unread && IsPending(row))
         {
             var unreadKey = ((string)row["recipient"]!, unread);

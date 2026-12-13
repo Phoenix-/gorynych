@@ -32,6 +32,19 @@ internal static class SqliteSmoke
         var retained = MailboxStorage.Open(mailboxDirectory).Find("message");
         if ((string?)retained?["text"] != "Привет, 世界 🌍" || (bool?)retained?["delivered"] != true)
             throw new InvalidDataException("SQLite mailbox round-trip failed");
+        var reportDirectory = path + ".reports";
+        var reports = new ReportStore(reportDirectory, sqliteDatabase: path);
+        var reportId = reports.Reserve(new ReportIdentity("smoke", "child", "parent", ReportCause.Native)).ReportId;
+        using (var capture = reports.OpenCapture(reportId))
+        {
+            capture.Append("SQLite report"); capture.Seal("ended"); reports.Commit(reportId, capture);
+        }
+        if (new ReportStore(reportDirectory, sqliteDatabase: path).Read(reportId, "parent").Text != "SQLite report")
+            throw new InvalidDataException("SQLite report round-trip failed");
+        var ui = new UiMetadataStore(path + ".ui", sqliteDatabase: path);
+        ui.Set("smoke", "group", "Group");
+        if (new UiMetadataStore(path + ".ui", sqliteDatabase: path).List("smoke").Count != 1)
+            throw new InvalidDataException("SQLite UI round-trip failed");
         Console.WriteLine($"SQLite {StorageDatabase.Scalar(db, "SELECT sqlite_version()")} WAL OK");
         return 0;
     }

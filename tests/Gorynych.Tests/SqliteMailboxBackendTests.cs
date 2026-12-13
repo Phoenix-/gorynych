@@ -6,6 +6,24 @@ namespace Gorynych.Tests;
 public sealed class SqliteMailboxBackendTests
 {
     [TestMethod]
+    public void ReadCheckIndexTracksCommitFailureSettlementAndRestart()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var box = new MailboxStore(path, sqliteDatabase: db);
+        box.Accept("one", "a", "b", "first", delivery: "steer");
+        var batch = box.SteerCandidates("b"); Assert.IsTrue(box.ClaimSteerBatch(batch));
+        box.MarkSteerBatchDelivered(batch, "b", new("prompt", "host", "position"));
+        box = new MailboxStore(path, sqliteDatabase: db);
+        Assert.AreEqual("one", (string?)box.PendingSteerReadChecks().Single()["id"]);
+        box.SqliteForTests!.BeforeCommitForTests = () => throw new IOException("fault");
+        Assert.ThrowsExactly<IOException>(() => box.SettleSteerReadCheck("b", "one", false));
+        Assert.AreEqual(1, box.PendingSteerReadChecks().Count);
+        box.SqliteForTests.BeforeCommitForTests = null;
+        box.SettleSteerReadCheck("b", "one", false);
+        Assert.AreEqual(0, box.PendingSteerReadChecks().Count);
+        Assert.AreEqual(0, new MailboxStore(path, sqliteDatabase: db).PendingSteerReadChecks().Count);
+    }
+    [TestMethod]
     [DataRow("before")]
     [DataRow("after")]
     public async Task ProcessExitDuringImportIsRecovered(string phase)
