@@ -45,6 +45,14 @@ internal static class SqliteSmoke
         ui.Set("smoke", "group", "Group");
         if (new UiMetadataStore(path + ".ui", sqliteDatabase: path).List("smoke").Count != 1)
             throw new InvalidDataException("SQLite UI round-trip failed");
+        var cutover = path + ".cutover"; Directory.CreateDirectory(cutover);
+        var legacyUi = new UiMetadataStore(Path.Combine(cutover, "ui-metadata.json")); legacyUi.Set("smoke", "group", "Group");
+        if (UiMetadataStorage.Open(cutover).List("smoke").Count != 1) throw new InvalidDataException("SQLite UI import failed");
+        var legacyReports = new ReportStore(Path.Combine(cutover, "reports"));
+        var legacyId = legacyReports.Reserve(new ReportIdentity("cutover", "child", "parent", ReportCause.Native)).ReportId;
+        var imported = ReportStorage.Open(cutover, new SessionStore(Path.Combine(cutover, "sessions.json")),
+            ["smoke"], (_, _) => false, _ => "current", previousClean: true);
+        if (imported.GetReport(legacyId).Status != "reserved") throw new InvalidDataException("SQLite report import failed");
         Console.WriteLine($"SQLite {StorageDatabase.Scalar(db, "SELECT sqlite_version()")} WAL OK");
         return 0;
     }

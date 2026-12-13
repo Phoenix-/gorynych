@@ -75,7 +75,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
         return prefix + next.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    internal void Save(JsonArray entries)
+    internal void Save(JsonArray entries, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
         EnsureCertain(); using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
         CheckVersion(db, tx);
@@ -106,7 +106,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
             state.Parameters.AddWithValue("$records", recordLimit); state.Parameters.AddWithValue("$pinned", pinnedLimit);
             state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
         }
-        BeforeCommitForTests?.Invoke(); Commit(db, tx, candidate); baseline = entries.DeepClone().AsArray();
+        beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke(); Commit(db, tx, candidate); baseline = entries.DeepClone().AsArray();
     }
 
     void CheckVersion(SqliteConnection db, SqliteTransaction tx)

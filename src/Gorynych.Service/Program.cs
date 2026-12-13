@@ -279,6 +279,10 @@ await using var conductor = new Conductor(new ConductorOptions
         (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
         adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn, previousSessionsExitClean),
     MailboxStoreFactory = () => MailboxStorage.Open(dataDirectory, log: ServiceLog.Warn),
+    UiMetadataStoreFactory = () => UiMetadataStorage.Open(dataDirectory, ServiceLog.Warn),
+    ReportStoreFactory = sessions => ReportStorage.Open(dataDirectory, sessions, CommandLine.AdapterNames,
+        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
+        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, previousSessionsExitClean, ServiceLog.Warn),
     SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,
     DefaultAgent = options.DefaultAgent,
@@ -472,7 +476,7 @@ static async Task<int> HostCommand(CommandLine line)
             ?? throw new IOException("no conductor on the host pipe");
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
-        ReportStore = new ReportStore(Path.Combine(data, "reports")),
+        ReportStore = new ReportStore(Path.Combine(data, "reports"), autoDatabase: Path.Combine(data, "gorynych.db")),
         NativeReportSession = id => SessionStorage.ReadForHost(data, id),
         PeerTerminal = options.PeerTurnReplies,
         });

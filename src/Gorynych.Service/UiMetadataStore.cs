@@ -64,6 +64,32 @@ internal sealed class UiMetadataStore
     }
 
     sealed class MigrationLimitException(string message) : Exception(message);
+    internal static JsonObject PrepareImport(byte[]? bytes, bool v2)
+    {
+        JsonObject doc;
+        if (bytes is null) doc = new JsonObject();
+        else
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+            doc = JsonNode.Parse(reader.ReadToEnd())?.AsObject() ?? throw new InvalidDataException("Invalid UI metadata");
+            ValidateImportNodes(doc);
+        }
+        doc["sessions"] ??= new JsonObject(); _ = doc["sessions"]!.AsObject();
+        if (v2) { if ((int?)doc["version"] != 2) throw new InvalidDataException("Invalid UI metadata version"); }
+        else Migrate(doc);
+        _ = Groups(doc);
+        foreach (var (_, value) in Sessions(doc))
+            if (value is JsonObject attrs && attrs.ToJsonString().Length > MaxAttributes)
+                throw new InvalidDataException("UI metadata session attributes exceed 64 KiB");
+        if (doc.ToJsonString().Length > MaxDocument) throw new InvalidDataException("UI metadata exceeds 16 MiB");
+        return doc;
+    }
+    static void ValidateImportNodes(JsonNode? node)
+    {
+        if (node is JsonObject obj) foreach (var (_, value) in obj) ValidateImportNodes(value);
+        else if (node is JsonArray array) foreach (var value in array) ValidateImportNodes(value);
+    }
     void RequireWritable() { if (migrationError is not null) throw new InvalidOperationException(migrationError); }
 
     static string Field(JsonNode? value, string name)

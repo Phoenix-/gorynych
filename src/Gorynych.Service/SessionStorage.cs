@@ -24,22 +24,30 @@ internal static class SessionStorage
             return new SessionStore(source, SqliteSessionBackend.Import(db, source));
 
         var legacy = new SessionStore(source);
+        if (!CanCutOver(legacy, adapters, hostIsAlive, currentSlot, previousClean, "sessions", log)) return legacy;
+        return new SessionStore(source, SqliteSessionBackend.Import(db, source));
+    }
+
+    internal static bool CanCutOver(SessionStore sessions, IEnumerable<string> adapters,
+        Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot,
+        bool previousClean, string domain, Action<string>? log = null)
+    {
         if (!previousClean)
         {
-            log?.Invoke("sessions: previous exit was not clean; sessions stay on JSON until a clean restart");
-            return legacy;
+            log?.Invoke($"{domain}: previous exit was not clean; {domain} stay on JSON until a clean restart");
+            return false;
         }
         var known = adapters.ToHashSet(StringComparer.Ordinal);
         var candidates = known.Select(adapter => (Adapter: adapter, Slot: ""))
-            .Concat(legacy.All().Where(record => record.HostOf is not null || record.HostSlot is not null)
+            .Concat(sessions.All().Where(record => record.HostOf is not null || record.HostSlot is not null)
                 .Select(record => (Adapter: record.Agent, Slot: record.HostSlot ?? "")))
             .Distinct();
         foreach (var (adapter, slot) in candidates)
         {
             if (!known.Contains(adapter))
             {
-                log?.Invoke($"sessions: SQLite migration deferred: cannot verify host for unknown adapter {adapter}; restart when it is resolved");
-                return legacy;
+                log?.Invoke($"{domain}: SQLite migration deferred: cannot verify host for unknown adapter {adapter}; restart when it is resolved");
+                return false;
             }
             var current = currentSlot(adapter);
             if (current is not null && (slot == current || slot.StartsWith(current + ".", StringComparison.Ordinal))) continue;
@@ -47,14 +55,14 @@ internal static class SessionStorage
             try { alive = hostIsAlive(adapter, slot); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
             {
-                log?.Invoke($"sessions: SQLite migration deferred: could not check host {adapter} slot '{slot}' ({error.Message}); restart when it is resolved");
-                return legacy;
+                log?.Invoke($"{domain}: SQLite migration deferred: could not check host {adapter} slot '{slot}' ({error.Message}); restart when it is resolved");
+                return false;
             }
             if (!alive) continue;
-            log?.Invoke($"sessions: SQLite migration deferred: old host {adapter} slot '{slot}' is still alive; restart the service when it is idle");
-            return legacy;
+            log?.Invoke($"{domain}: SQLite migration deferred: old host {adapter} slot '{slot}' is still alive; restart the service when it is idle");
+            return false;
         }
-        return new SessionStore(source, SqliteSessionBackend.Import(db, source));
+        return true;
     }
 
     internal static bool ConsumeCleanMarker(string directory)

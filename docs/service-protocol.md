@@ -863,9 +863,10 @@ deleted parent produces a durable failed disposition while the child retains rea
 ambiguous handoff remains uncertain and is not blindly replayed. Receipt-capable running headless
 Claude also supports live delivery as described below. See
 [Queued report outbox](#queued-report-outbox-iteration-2-c3a).
-The shared report manifest remains the authority across service and host processes. Each store
-compares the complete locked file text before reusing its parsed cache; successful writes and
-failed publications invalidate that cache. Takeover scans one inventory snapshot, rechecks
+The report index in `gorynych.db` is shared by service and host processes. Report bodies and
+capture spools remain files, with the existing producer leases and staged publication. On
+cutover the service imports `reports.json` and `id-sequence.json` together, once older hosts
+and producer leases are gone; until then the JSON manifest remains authoritative. Takeover scans one inventory snapshot, rechecks
 recovery candidates, and refreshes the snapshot if the manifest changed before computing host
 replay cursors. The service logs manifest lock waits or holds of at least one second and host
 takeovers of at least five seconds.
@@ -2241,22 +2242,14 @@ An alias for a deleted legacy group is retained as a tombstone; a legacy `set` c
 reuse that project/ID pair. Choose a new ID, or use the service-wide interface.
 
 Removing a group atomically clears memberships from all sessions, including drafts and
-archived sessions, without changing unrelated attributes. The service migrates the old
-`ui-metadata.json` into `ui-metadata.json.v2` in one atomic replacement, leaving the old
-file untouched. Colliding IDs are remapped to short available IDs, memberships and legacy aliases follow the
-remapping, instance IDs are retained, and initial order is deterministic by name, project,
-and ID. The v2 catalog, aliases and attributes share one document. Rollback to an older
-service reads the untouched legacy file and therefore does not include subsequent v2
-changes. When `.v2` exists it always wins, regardless of timestamps; legacy edits made
-after a downgrade are not merged on upgrade. Stop the service and preserve both files
-before rollback; removing `.v2` permits a fresh migration from the legacy file, discarding
-the v2-only changes. Write failure leaves
-the prior in-memory state and emits no change notice. Individual attribute objects are
-limited to 64 KiB, fields to 1024 characters, and the v2 document to 16 MiB; an oversized
-migration fails without replacing the legacy file. On migration size failure the service
-logs the error and keeps serving sessions; group methods and attribute mutations return
-the error, while reads omit unavailable group memberships. Fix the data or limits and
-restart to retry migration.
+archived sessions, without changing unrelated attributes. The catalog, aliases and attributes
+are stored together in `gorynych.db`. On first startup, `.v2` takes precedence over the old
+`ui-metadata.json`; a v1 source is converted using the existing collision and membership
+rules. The source files become `*.migrated` backups after the import transaction. A failed
+or invalid import stops startup without replacing the source. Downgrade after cutover is
+unsupported; the migrated files are manual backups. Write failure leaves the prior in-memory
+state and emits no change notice. Individual attribute objects are limited to 64 KiB, fields
+to 1024 characters, and the imported document to 16 MiB.
 
 
 ### Host report capture (iteration 2, B1)

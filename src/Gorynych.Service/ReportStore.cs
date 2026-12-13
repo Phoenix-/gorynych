@@ -73,7 +73,8 @@ internal sealed partial class ReportStore
     static readonly UTF8Encoding Utf8 = new(false, true);
     readonly string directory;
     readonly string manifest;
-    readonly SqliteReportBackend? sqlite;
+    SqliteReportBackend? sqlite;
+    readonly string? autoDatabase;
     internal SqliteReportBackend? SqliteForTests => sqlite;
     readonly int bodyLimit, recordLimit, pinnedLimit;
     readonly long totalLimit;
@@ -86,7 +87,7 @@ internal sealed partial class ReportStore
     internal Action<string, string> WriteManifest { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
 
     internal ReportStore(string directory, int bodyLimit = DefaultBodyLimit, long totalLimit = DefaultTotalLimit,
-        int recordLimit = DefaultRecordLimit, int pinnedLimit = DefaultPinnedLimit, string? sqliteDatabase = null)
+        int recordLimit = DefaultRecordLimit, int pinnedLimit = DefaultPinnedLimit, string? sqliteDatabase = null, string? autoDatabase = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bodyLimit);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(totalLimit);
@@ -96,6 +97,7 @@ internal sealed partial class ReportStore
         this.bodyLimit = bodyLimit; this.totalLimit = totalLimit; this.recordLimit = recordLimit; this.pinnedLimit = pinnedLimit;
         Directory.CreateDirectory(this.directory);
         manifest = Path.Combine(this.directory, "reports.json");
+        this.autoDatabase = autoDatabase;
         if (sqliteDatabase is not null) sqlite = new SqliteReportBackend(sqliteDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
     }
 
@@ -107,6 +109,12 @@ internal sealed partial class ReportStore
         try
         {
             var fileLock = SharedFileLock.Acquire(manifest);
+            try
+            {
+                if (sqlite is null && autoDatabase is not null && DomainImport.HasMarker(autoDatabase, "reports"))
+                    sqlite = new SqliteReportBackend(autoDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
+            }
+            catch { fileLock.Dispose(); throw; }
             return new ManifestLease(this, fileLock, operation, started);
         }
         catch
@@ -274,6 +282,8 @@ internal sealed partial class ReportStore
         cachedManifestText = text; cachedEntries = entries.DeepClone().AsArray();
         return entries;
     }
+    // The caller holds reports.json's shared file lock throughout import.
+    internal JsonArray ReadLegacyForImport() => Load();
     void Save(JsonArray entries)
     {
         var json = new JsonObject { ["version"] = 1, ["bodyLimit"] = bodyLimit, ["totalLimit"] = totalLimit,

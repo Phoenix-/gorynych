@@ -47,7 +47,7 @@ internal sealed class SqliteUiMetadataBackend(string path)
         return result;
     }
 
-    internal void Save(JsonObject before, JsonObject after)
+    internal void Save(JsonObject before, JsonObject after, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
         if (uncertain) throw new IOException("UI metadata commit outcome is unknown; restart to recover");
         var candidate = Guid.NewGuid().ToString("N");
@@ -68,7 +68,7 @@ internal sealed class SqliteUiMetadataBackend(string path)
             cmd.Transaction = tx; cmd.CommandText = "INSERT INTO ui_state VALUES(1,$json,$write) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,write_id=excluded.write_id";
             cmd.Parameters.AddWithValue("$json", header.ToJsonString()); cmd.Parameters.AddWithValue("$write", candidate); cmd.ExecuteNonQuery();
         }
-        BeforeCommitForTests?.Invoke();
+        beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke();
         try { tx.Commit(); writeId = candidate; }
         catch
         {
