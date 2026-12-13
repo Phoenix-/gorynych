@@ -19,7 +19,6 @@ public sealed class WakeTests
     const string Resume = AcpMethods.Agent.SessionResume;
     const string Prompt = AcpMethods.Agent.SessionPrompt;
     const string Close = AcpMethods.Agent.SessionClose;
-    const string Opinion = "_gorynych/opinion";
     const string Note = GorynychProtocol.MethodNote;
 
     static Conductor Conductor(params IAgentAdapter[] adapters) => new(new ConductorOptions
@@ -48,10 +47,6 @@ public sealed class WakeTests
 
     static Task CloseAsync(TestClient client, string sessionId) =>
         client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = sessionId });
-
-    static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync("_gorynych/opinion",
-            new JsonObject { ["sessionId"] = target, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
 
     /// <summary>
     /// A session one client made and prompted, then left: with <c>session/close</c>

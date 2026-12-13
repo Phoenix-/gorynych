@@ -93,7 +93,7 @@ flowchart LR
   end
   bridge["bridge<br/>Gorynych.Service acp --agent claude|kimi|codex"]
   subgraph service["Gorynych service (one per user and machine)"]
-    conductor["conductor<br/>sessions, journal, overlay,<br/>opinion router, idle unload"]
+    conductor["conductor<br/>sessions, journal, overlay,<br/>mailbox, idle unload"]
     claudeA["Claude adapter<br/>(in process)"]
     kimiA["Kimi adapter"]
     codexA["Codex adapter<br/>(in process)"]
@@ -160,7 +160,6 @@ file in `~/.claude` or in the project changes.
 | Approvals and questions | `--permission-prompt-tool=stdio` | `can_use_tool` control requests, answered `allow` or `deny`; `AskUserQuestion` exists only with this host |
 | Permission mode, model, effort | `--permission-mode`, `--model`, `--effort`; `set_permission_mode`, `set_model`, `apply_flag_settings` while running | the selectors |
 | Messages from other agents and the person | user messages on stdin | a message joins a running turn after its current tool, or starts one |
-| Authorization for opinions | `--append-system-prompt` | answer opinion requests with `reply`, take no actions for other agents |
 | Title | the `rename_session` control request | Claude's own `custom-title` |
 | Folder trust | Claude's own flag, read only, else the person's answer | `-p` asks nothing itself and would run a folder's project hooks and MCP servers |
 | Authentication | Claude Code's native configuration and failures | no account checks or login/billing policy in Gorynych; native failures reach the client |
@@ -174,7 +173,6 @@ file in `~/.claude` or in the project changes.
 | Approvals and questions | the `PermissionRequest` hook in the same settings | `allow` or `deny`; an `AskUserQuestion` answer through `updatedInput.answers` |
 | Permission mode | `--permission-mode default` | otherwise a global `defaultMode: auto` decides by itself and the approval never reaches the hook |
 | Messages from other agents | `--mcp-config` plus `--dangerously-load-development-channels server:gorynych` | a channel delivers messages into the live session. Claude shows a notice at every such launch that needs Enter; Gorynych confirms it only after the person agreed once ([adapters.md](adapters.md#consent-to-development-channels)) |
-| Authorization for opinions | `--append-system-prompt` | answer opinion requests with the channel's `reply` tool, take no actions for other agents |
 | The person's own prompts | bracketed paste into the PTY, then Enter, after `Stop` | a real user turn; no drafts left in the composer |
 | Keeping the conversation | `--session-id <uuid>` at the first launch, `--resume` later | `--resume` does not restore `--settings` or `--mcp-config`, so every launch passes them again |
 
@@ -457,13 +455,8 @@ Details: [service-protocol.md](service-protocol.md#unloading-idle-sessions).
 
 ## Agents outside Gorynych
 
-An agent the person runs outside Gorynych (Claude Code in a terminal or Claude Desktop, Codex,
-Kimi Code) can list Gorynych's sessions, read what they said and ask one for its opinion,
-through a small stdio MCP server, `gorynych-outside` (`src/Gorynych.Outside`), that the person
-registers in that agent. The answer comes back in the same tool call; an outside agent cannot
-prompt, spawn, archive or reply, and no Gorynych session can ask it anything. The server hides
-its tools from sessions running inside Gorynych. **Done**; setup in
-[external-clients.md](external-clients.md#agents-outside-gorynych).
+An agent outside Gorynych can list and read sessions, send and receive messages, and read
+its reports through the `gorynych-outside` MCP server. See [external-clients.md](external-clients.md#agents-outside-gorynych).
 
 It is a separate executable because hosts keep MCP servers running for hours, and Windows
 cannot overwrite a running exe: the service could not be updated while an outside agent was open.
@@ -681,9 +674,9 @@ a restart onto a new executable, or with other adapter options, makes the runnin
   session in a second host, and the old one was stopped mid-turn.
 
 **Safe management** (**done** 15 November 2026). `Gorynych.Service stop` enters maintenance in
-the conductor before it enumerates work, so a prompt, opinion, spawn or load cannot slip in after
+the conductor before it enumerates work, so a prompt, message, spawn or load cannot slip in after
 the check. It refuses (or waits, up to a timeout) while a turn, a queued prompt, an approval, an
-opinion, a spawn, a load or an agent's own turn runs; it never cancels one, and a timeout calls the
+message, a spawn, a load or an agent's own turn runs; it never cancels one, and a timeout calls the
 stop off. A successful stop unloads idle sessions and stops the adapters' hosts; `stop --all`
 also exits the service and leaves `maintenance.json`, which keeps bridges from restarting it.
 `start` restores availability explicitly. `status --tree`/`--json` reports owned processes,
@@ -1017,14 +1010,11 @@ findings are in [research/probes](../research/probes/README.md).
 | --- | --- | --- |
 | 1. Feed and approvals through hooks | http hooks through `--settings`; a C# listener answers `PermissionRequest` | The prompt, tool calls and results, the answer text and `Stop` arrived. A Write went through on `allow` from the hook, and the hook answered `AskUserQuestion` itself. `SessionStart` did not arrive over http |
 | 2. A channel without authorization | an own stdio MCP channel; messages while idle and while working | While idle a message starts a new turn at once; while working it is delivered right after the current tool result. Claude did the first request and refused the next two as third-party input |
-| 3. A channel with authorization, and an own ConPTY host | `--append-system-prompt` allows opinions and forbids actions; the C# host presses Enter and pastes text | Claude answered one agent's opinion request through `reply` with the right `message_id` and finished the person's task; it refused another agent's request to create a file and told the person. A paste through the PTY arrived as an ordinary user turn 0.4 s later |
 
 Smaller findings that still hold:
 
 - `server:<name>` finds a server from `--mcp-config`, so no `.mcp.json` in the project is needed.
 - Claude turns on bracketed paste (`ESC[?2004h`); multi-line text arrives in one piece.
-- `reply` is a deferred tool: Claude first loads it through ToolSearch, and the call asks for
-  permission (the adapter's `PermissionRequest` hook now allows it without asking).
 - Before `initialize`, Claude tries the newer MCP method `server/discover`; refusing it breaks
   nothing.
 
@@ -1037,8 +1027,6 @@ Open:
 
 - Claude native subagent nested-history recovery and process-exit observability beyond the headless stream.
 - Text between tool calls in a long turn: whether all of it comes through `MessageDisplay`.
-- The opinion authorization in the system prompt was checked with Haiku only, not with Opus or
-  Sonnet.
 - Renaming Claude sessions from the GUI. Automatic discovery of those started outside Gorynych is left out
   ([Sessions](#sessions-catalog-titles-archive)).
 

@@ -49,7 +49,7 @@ user's own login and hands its stdio to the service. Observed with Kimi Code 2.4
   The service answers Kimi's approval of `spawn_session` itself, since it asks the person
   itself where needed ([service-protocol.md](service-protocol.md#child-sessions)). Kimi does not
   know `_gorynych/note`, so a child's report reaches a Kimi parent as a marked turn. A Kimi
-  session that is not loaded is resumed for an opinion request or a report and unloaded again
+  session that is not loaded is resumed for a message or a report and unloaded again
   after the service's idle time ([adapter-contract.md](adapter-contract.md#61-waking-a-session-and-closing-it-again)).
 - **Archive: not mirrored.** Kimi Code 2.5.2 has a native archive (`"archived"` in a
   session's `state.json`, `kimi session list --archived`, set from Kimi's own UI), but
@@ -81,7 +81,7 @@ user's own login and hands its stdio to the service. Observed with Kimi Code 2.4
     call imported it again as rewritten. Verified live since: such a session opened twice is
     kept as it is.
 - Verified live on 7 November 2026 after logging in: first prompt, a Write approval, the
-  title, replay through the service journal, and `ask_agent` to a Claude session. Before
+  title and replay through the service journal. Before
   the login every turn failed with `-32000 Authentication required: 403`, which the service
   relays to the client unchanged.
 
@@ -387,14 +387,6 @@ They run without asking the person, in every mode ([service-protocol.md](service
 - No hook is registered. A PreToolUse hook's allow would not override deny rules either
   (Claude Code's permissions page: "PreToolUse hook decisions don't bypass permission rules"),
   and nothing needs one.
-- Checked live in `claude -p` 2.1.302 (`haiku`, `sonnet` for auto) with a stdio MCP server named
-  `gorynych`: with the per-launch allow rule, `ask_agent` ran unasked in `default`,
-  `acceptEdits` and `auto`, while `plan` and a project ask rule still went to `can_use_tool`; a
-  project deny rule took the tool out of Claude's list, with the allow rule or with a hook's
-  allow alike. Without the rule, `default` asked through `can_use_tool`. Through the adapter
-  (live test, 9 November 2026, `haiku`): `ask_agent` ran with no question in Ask and in auto,
-  and not at all in a folder whose `.claude/settings.json` denies it.
-
 #### Titles
 
 Headless Claude writes no generated `ai-title`, so the service asks the adapter for one when the
@@ -588,7 +580,7 @@ that notice for the person, so it asks first:
   restart the service, which reads it once at its start.
 - Allowed: Claude starts with the channel, and the adapter confirms the notice on each launch.
   Declined: Claude starts without the channel and without its part of
-  `--append-system-prompt`, as with `--no-channel`; opinion requests and reports go in as
+  `--append-system-prompt`, as with `--no-channel`; reports go in as
   service turns ([adapter-contract.md](adapter-contract.md#61-waking-a-session-and-closing-it-again)).
 - A question left unanswered (the client answers `cancelled`, or no client can take it) runs
   that launch without the channel, keeps nothing and asks again at a later launch. Like

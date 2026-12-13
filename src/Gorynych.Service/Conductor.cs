@@ -4065,7 +4065,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// The prompt ID of a turn the service starts itself (an opinion request, a report, a spawned
+    /// The prompt ID of a turn the service starts itself (a mailbox message, a report, a spawned
     /// session's first prompt), so that its end is marked as a client's prompt's is: its user message
     /// and its <c>session/prompt</c> carry it, and <see cref="MarkPromptEndAsync"/> marks the end with it.
     /// A client that shows turns (the AHP face) so has an end for every turn it saw begin.
@@ -4111,7 +4111,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var feed = use.Feed;
         if (!client.IsV2) feed.Attach(client);
         if (cancelled()) return Cancelled();
-        // One turn at a time: an opinion request delivered as a turn waits for this one, and
+        // One turn at a time: a mailbox message delivered as a turn waits for this one, and
         // this one for it.
         // With hosts, a restart does not wait for the turn before this prompt, which lives on in its
         // host: the wait ends, and the prompt goes to the next service, as one that got here first.
@@ -4551,7 +4551,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// in its agent after its idle timer (<see cref="StartIdle"/>), like one a client left without
     /// closing it (<see cref="LetGo"/>), and, as ACP asks of a close, a running turn a client's
     /// prompt started (any client's: this is the last one) is cancelled with <c>session/cancel</c>.
-    /// A service turn (an opinion request, a report), a spawned session's first turn and a turn
+    /// A service turn (a message or report), a spawned session's first turn and a turn
     /// the agent runs on its own go on: a client's close stops no work it did not start.
     /// </summary>
     internal async Task<JsonNode?> CloseAsync(ClientConnection client, string sessionId, CancellationToken ct)
@@ -4666,7 +4666,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Resolves a session for an operation that uses it (load, resume, prompt, opinion, a
+    /// Resolves a session for an operation that uses it (load, resume, prompt, a
     /// forwarded request) and registers the operation, so a draft is never discarded and a session
     /// never unloaded under it. While a discard, deletion or unload of the session is under way
     /// this waits for its outcome; a session that is gone by then is not found.
@@ -5888,10 +5888,9 @@ public sealed partial class Conductor : IAsyncDisposable
     const int ReportLimit = 2000;
 
     /// <summary>
-    /// After a turn of a spawned session (its first one, or one a client prompted; not opinion
-    /// or report turns): unless its spawn said otherwise, tells its parent in the background
+    /// After a turn of a spawned session (its first one, or one a client prompted; not report turns): unless its spawn said otherwise, tells its parent in the background
     /// that the turn ended, with the child's ID, title and final message. A report to an archived
-    /// parent is dropped (logged): it would start a turn there.
+    /// parent remains pending until restore.
     /// </summary>
     void ReportTurnEnd(string childId, string outcome, string finalMessage)
     {

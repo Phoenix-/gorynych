@@ -53,12 +53,12 @@ public sealed class AssignmentDiagnosticsTests
             try
             {
                 using var http = new HttpClient();
-                var mcpRead = await PeersServer.CallAsync(http, managedRoute, agent.Tokens[parent], null, "read_assignment",
+                var mcpRead = await PeersServer.CallAsync(managedRoute, agent.Tokens[parent], "read_assignment",
                     new JsonObject { ["source"] = "delegation", ["assignment_id"] = "a" }, CancellationToken.None).WaitAsync(Wait);
                 Assert.AreEqual(false, (bool?)mcpRead["isError"]);
                 var body = JsonNode.Parse((string)mcpRead["content"]![0]!["text"]!)!;
                 Assert.AreEqual("no_correlated_execution", (string?)body["diagnostic"]!["reasonCode"]);
-                var denied = await PeersServer.CallAsync(http, managedRoute, agent.Tokens[outsider], null, "read_assignment",
+                var denied = await PeersServer.CallAsync(managedRoute, agent.Tokens[outsider], "read_assignment",
                     new JsonObject { ["source"] = "delegation", ["assignment_id"] = "a" }, CancellationToken.None).WaitAsync(Wait);
                 Assert.AreEqual(true, (bool?)denied["isError"]);
             }
@@ -418,7 +418,7 @@ public sealed class AssignmentDiagnosticsTests
                 try
                 {
                     using var http = new HttpClient();
-                    var mcp = await PeersServer.CallAsync(http, managed, token!, null, "read_assignment",
+                    var mcp = await PeersServer.CallAsync(managed, token!, "read_assignment",
                         new JsonObject { ["source"] = "delegation", ["assignment_id"] = "early-e2e" }, CancellationToken.None).WaitAsync(Wait);
                     Assert.AreEqual(false, (bool?)mcp["isError"]);
                     var body = JsonNode.Parse((string)mcp["content"]![0]!["text"]!)!;
@@ -431,7 +431,7 @@ public sealed class AssignmentDiagnosticsTests
                         await LinkHarness.Until(() => service.Feed(child).EarlyIdleStateForTests.Revoked, "published proof revoked during history import").WaitAsync(Wait);
                     }
                     finally { service.Feed(child).EndHistoryImport(historyRoute); }
-                    var after = await PeersServer.CallAsync(http, managed, token!, null, "read_assignment",
+                    var after = await PeersServer.CallAsync(managed, token!, "read_assignment",
                         new JsonObject { ["source"] = "delegation", ["assignment_id"] = "early-e2e" }, CancellationToken.None).WaitAsync(Wait);
                     var afterBody = JsonNode.Parse((string)after["content"]![0]!["text"]!)!;
                     Assert.AreEqual("unknown", (string?)afterBody["diagnostic"]!["foregroundIdle"]);

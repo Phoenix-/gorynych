@@ -45,7 +45,7 @@ public sealed class SessionRecord
 
 
     /// <summary>
-    /// Made by <c>session/new</c> and not prompted yet (nor asked for an opinion). Clients such
+    /// Made by <c>session/new</c> and not prompted yet. Clients such
     /// as Zed create sessions eagerly, so the service deletes a draft when it is closed or its
     /// clients leave, and sweeps drafts left over from an earlier run at start.
     /// </summary>

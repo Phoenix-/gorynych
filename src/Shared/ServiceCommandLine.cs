@@ -200,7 +200,7 @@ internal sealed class CommandLine
         Add(root, "update", ["--pipe", "--data", "--install"], ["--dry-run"], true);
         Add(root, "restart", ["--pipe", "--timeout"], ["--no-wait", "--force"]);
         Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name));
-        Add(root, "peers", ["--pipe", "--token", "--channel-url", "--reply-url", "--agents"], ["--peer-turn-replies"]);
+        Add(root, "peers", ["--pipe", "--token", "--channel-url", "--agents"], ["--peer-turn-replies"]);
         var ahp = Add(root, "ahp", [], []);
         Add(ahp, "address", ["--pipe"], []);
         var task = Add(root, "task", [], []);

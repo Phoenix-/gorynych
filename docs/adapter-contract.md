@@ -268,7 +268,7 @@ it is; after an adapter restart, or a `session/close`, it is not.
   end the turn with an ACP `stopReason`.
 - A prompt for a session that is loaded but whose agent is not running MUST start the agent
   and run the turn (Claude after a resume).
-- The service sends one turn at a time per session: a prompt, an opinion turn or a report turn
+- The service sends one turn at a time per session: a prompt, a mailbox message or a report turn
   waits for the running one. The adapter need not queue.
 - `session/cancel` MUST stop the running turn, which then ends with `cancelled`.
 - The adapter MUST NOT echo the client's own prompt as `user_message_chunk` (ACP does not);
@@ -297,7 +297,7 @@ field names the message that each `agent_message_chunk`, `agent_thought_chunk` a
   the service as it publishes it. Consecutive chunks of one kind are one message, as a client
   would infer without IDs, and any other part of the turn (a chunk of another kind or with its
   own ID, a tool call, a plan) ends it; a title or usage update does not.
-- Messages the service writes itself (the client's prompt, an opinion request or a report
+- Messages the service writes itself (the client's prompt, a message or a report
   asked as a turn, a spawned session's first prompt) get the service's IDs, one per message.
   Every `session/prompt` the service sends carries that ID in `_meta["gorynych/messageId"]`. An
   adapter whose harness can keep a client's ID with the message SHOULD store it there, so
@@ -553,7 +553,7 @@ DSH speaks ACP, and its adapter is a thin proxy.
 | … on Linux and macOS | runs there (not tried yet); only the deny rule would hide it | runs on Windows only (ConPTY) | not hidden: the parent walk is Windows only yet, so every caller counts as outside | hidden: turned off per thread | not hidden, as for Kimi | not hidden by the Windows-only parent walk; not tried |
 | Commands ([§5](#5-prompts-and-turns)) | none sent | none sent | after the `session/new` answer, and twice on each `session/load` and `session/resume` (before the replay, after the answer) | none sent | none seen (new and prompts in the recorded 0.2.2-rc.1 traffic) | native ACP updates |
 | Message IDs ([§5](#5-prompts-and-turns)) | answers: the API's `msg_…`; live notes: the `uuid` the adapter wrote them with; texts Claude gives no ID: a new UUID | answers: `MessageDisplay`'s `message_id`; typed and channel messages: the hook's `prompt_id` (the transcript's `promptId`), a new UUID for a channel message within a turn; texts Claude gives no ID: a new UUID | none sent by 2.5.2: the service assigns them | item IDs (`msg_…`, `rs_…`, UUIDv7 user messages); the service's prompt ID kept as `clientUserMessageId` | DSH's on answers; thoughts as `<id>:thought` | native IDs in history and updates |
-| Live-note path ([§6.4](#64-the-live-note-path)) | user messages on stdin, `reply` routed by `--reply-url`; `-32600` while not running | the development channel; `-32600` while not running | none (`-32601`) | none (`-32601`); `turn/steer` could carry notes into a running turn later | none (`-32601`) | none |
+| Live report notes | user messages on stdin | the development channel | none | none | none | none |
 | Turns of its own marked ([§7](#7-closing-and-unloading)) | yes: from the first update of a turn the client did not start (a live note's, or one Claude began itself) to its `result` or the exit | yes: channel and terminal turns, from `UserPromptSubmit` to `Stop` or exit | none to mark: Kimi runs no turn of its own | none: one writer, so the adapter's process drives every turn | none marked: autonomous work after a cancel falls back to idle since the last update | not established for autonomous background work |
 | Approvals ([§8](#8-approvals-and-forms)) | `can_use_tool` control requests; Allow / Deny only; the gorynych tools allowed by a per-launch rule and pre-allowed; in Full access nothing asks; `bypassPermissions` marked `gorynych/fullAccess` | the PermissionRequest hook; Allow / Deny only; the gorynych tools allowed by a per-launch rule and pre-allowed | Kimi's own `session/request_permission`; the service pre-allows the gorynych tools | command, file change, permissions and MCP tool approvals; no option that writes `~/.codex`; the gorynych tools run unasked (`default_tools_approval_mode: "approve"`); `full-access` marked | sandbox escalations only: a shell escalation refused by the proxy, a file write asks the person; in full access nothing asks; MCP tools unasked; `full-access` marked | native permission gate for bash and destructive edits; full access marked; user policies preserved |
 | Forms | `AskUserQuestion` as `elicitation/create`, through `can_use_tool`; MCP elicitations declined | `AskUserQuestion` as `elicitation/create`; MCP elicitations shown only in the terminal | none seen | `item/tool/requestUserInput` and MCP form elicitations as `elicitation/create`; URL elicitations declined | none (no ask tool, no elicitation in the acp profile) | other approval forms and ask tools are relayed |

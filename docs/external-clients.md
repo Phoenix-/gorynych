@@ -460,11 +460,10 @@ approval, and their sessions appeared in the service's list.
 
 New discovery uses the [pull mailbox](messaging.md#outside-agents): `send_message`,
 `reply_message` and `receive_messages`, alongside list/read. Outside agents explicitly
-receive incoming messages and may long-poll. The `ask_agent` examples and old approval
-observations below describe retained legacy compatibility.
+receive incoming messages and may long-poll.
 
 An agent outside Gorynych, such as Claude Code in Claude Desktop or in a terminal, Codex, or
-Kimi Code, can list Gorynych's sessions, read what they said and ask one for its opinion
+Kimi Code, can list Gorynych's sessions, read what they said and send messages
 through the `gorynych-outside` MCP server
 ([service-protocol.md](service-protocol.md#agents-outside-gorynych)). Gorynych never registers
 it by itself: each command below changes the agent's own configuration, and the user runs it.
@@ -495,16 +494,8 @@ Code (an entry in `~/.kimi-code/mcp.json`), and how to undo each, are in
   TUI command, `/mcp-config`, that edits that file. Neither has been tried with Kimi Code 2.5.2.
 - Keep the name `gorynych-outside`: the Claude adapter's deny rule matches it. Any other name
   still works, and the server still hides itself inside Gorynych.
-- Optional: allow `mcp__gorynych-outside__list_sessions`, `mcp__gorynych-outside__read_session`
-  and `mcp__gorynych-outside__ask_agent` in the agent's own permission settings, so they run
-  without asking, as the gorynych tools do inside Gorynych. Gorynych adds no approval of its own
-  for an agent outside it, so the host's approval is the only gate: leave `ask_agent` out to
-  approve each question yourself.
-- Timeouts (Claude Code): a question waits as long as the asked session needs, and Gorynych
-  keeps the call alive with progress notifications. Leave `MCP_TOOL_TIMEOUT` (about 28 hours
-  by default) and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` (30 minutes for stdio servers) as they
-  are. A lower `MCP_TOOL_TIMEOUT`, or a per-server `timeout`, cuts long questions off,
-  because progress does not extend it.
+- The outside host controls approval for its MCP tools. Messages return on durable acceptance;
+  the outside agent receives later replies through `receive_messages`.
 - To try it without changing any configuration, give the server to one run of Claude with
   `--mcp-config` (a file with `{"mcpServers": {"gorynych-outside": {"type": "stdio", "command": "<path to Gorynych.Outside.exe>"}}}`).
 

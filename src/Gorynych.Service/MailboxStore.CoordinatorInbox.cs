@@ -120,7 +120,7 @@ internal sealed partial class MailboxStore
                 (string?)current["generation"] != generation || (string?)current["child"] != child ||
                 (string?)current["parent"] != parent) return false;
             var issue = fallbackAllowed && (bool?)current["coordinatorImplicitNoticeOptOut"] != true && !supervision && StillNeedsOutcome(current) && current["coordinatorNotice"] is null &&
-                (bool?)current["coordinatorFallbackIssued"] != true && current["completionReminder"] is null;
+                (bool?)current["coordinatorFallbackIssued"] != true;
             var upgradesLegacyMarker = supervision && routeEpoch is not null && (long?)current["coordinatorRouteEpoch"] is null;
             if (!issue && !upgradesLegacyMarker && (bool?)current["coordinatorInitialTurnSettled"] == true) return false;
             var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
@@ -145,7 +145,7 @@ internal sealed partial class MailboxStore
             return assignments.Where(p => p.Value is JsonObject item && (bool?)item["coordinatorLifecycle"] == true &&
                     ((bool?)item["coordinatorInitialTurnSettled"] == true || includeReportOnly && (bool?)item["coordinatorReportObserved"] == true) &&
                     (bool?)item["coordinatorFallbackIssued"] != true && (bool?)item["coordinatorImplicitNoticeOptOut"] != true &&
-                    item["completionReminder"] is null && StillNeedsOutcome(item))
+                    StillNeedsOutcome(item))
                 .Select(p => { var item = p.Value!.DeepClone().AsObject(); item["assignmentId"] = p.Key; return item; }).ToArray();
     }
 

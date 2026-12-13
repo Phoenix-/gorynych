@@ -91,7 +91,7 @@ public sealed partial class DshLiveTests
             await using var client = await TestClient.ConnectAsync(conductor);
             client.Approve = r => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome
             {
-                OptionId = r.ToolCall.Title?.StartsWith("Ask ", StringComparison.Ordinal) == true
+                OptionId = r.ToolCall.Title?.StartsWith("Send message to ", StringComparison.Ordinal) == true
                     ? "decline"
                     : r.Options.First(o => o.Kind == PermissionOptionKind.AllowOnce).OptionId,
             });
@@ -132,24 +132,24 @@ public sealed partial class DshLiveTests
             StringAssert.Contains(listed["content"]?.ToJsonString(), target, "the list came from the service");
             Assert.AreEqual(0, client.Approvals.Count, "list_agents asks nobody");
 
-            // 2. ask_agent from DSH (read-only, not full access) to the echo session (not either): nobody is asked.
-            await PromptAsync($"Call the tool mcp__gorynych__ask_agent once with session_id \"{target}\" and question \"ping\". Then reply in one short sentence with what the tool returned.");
-            Assert.AreEqual(0, client.Approvals.Count, "ask_agent asks nobody");
-            lock (echo.Prompts) Assert.AreEqual(2, echo.Prompts.Count, "the echo session got the question");
-            var answered = Calls("mcp__gorynych__ask_agent").Select(c => client.Snapshot().Last(u => (string?)u["toolCallId"] == (string?)c["toolCallId"])).Single();
+            // 2. send_message from DSH (read-only, not full access) to the echo session (not either): nobody is asked.
+            await PromptAsync($"Call the tool mcp__gorynych__send_message once with session_id \"{target}\" and text \"ping\". Then reply in one short sentence with what the tool returned.");
+            Assert.AreEqual(0, client.Approvals.Count, "send_message asks nobody");
+            await LinkHarness.Until(() => { lock (echo.Prompts) return echo.Prompts.Count == 2; }, "the echo session received the message");
+            var answered = Calls("mcp__gorynych__send_message").Select(c => client.Snapshot().Last(u => (string?)u["toolCallId"] == (string?)c["toolCallId"])).Single();
             Assert.AreEqual("completed", (string?)answered["status"]);
-            StringAssert.Contains(answered["content"]?.ToJsonString(), "pong", "the answer came back");
+            StringAssert.Contains(answered["content"]?.ToJsonString(), "accepted", "the message was accepted");
 
             // 2b. The echo session goes into full access: the service asks the person first, who declines.
             await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
                 new JsonObject { ["sessionId"] = target, ["configId"] = "mode", ["value"] = "full" });
-            await PromptAsync($"Call the tool mcp__gorynych__ask_agent once with session_id \"{target}\" and question \"ping again\". Then reply in one short sentence with what the tool returned.");
-            var ask = client.Approvals.SingleOrDefault(a => a.ToolCall.Title?.StartsWith("Ask session_id", StringComparison.Ordinal) == true);
+            await PromptAsync($"Call the tool mcp__gorynych__send_message once with session_id \"{target}\" and text \"ping again\". Then reply in one short sentence with what the tool returned.");
+            var ask = client.Approvals.SingleOrDefault(a => a.ToolCall.Title?.StartsWith("Send message to session_id", StringComparison.Ordinal) == true);
             Assert.IsNotNull(ask, "the person was asked before a question into full access");
             Assert.AreEqual(id, ask.SessionId, "asked on the asking session");
             lock (echo.Prompts) Assert.AreEqual(2, echo.Prompts.Count, "the declined question reached no one");
-            var refused = Calls("mcp__gorynych__ask_agent").Select(c => client.Snapshot().Last(u => (string?)u["toolCallId"] == (string?)c["toolCallId"])).Last();
-            StringAssert.Contains(refused["content"]?.ToJsonString(), "declined to let this session ask", "DSH was told why");
+            var refused = Calls("mcp__gorynych__send_message").Select(c => client.Snapshot().Last(u => (string?)u["toolCallId"] == (string?)c["toolCallId"])).Last();
+            StringAssert.Contains(refused["content"]?.ToJsonString(), "declined to send", "DSH was told why");
 
             // 3. The shell cannot write, and its escalation is refused without asking.
             var asked = client.Approvals.Count;

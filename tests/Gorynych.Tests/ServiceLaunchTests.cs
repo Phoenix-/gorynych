@@ -240,7 +240,7 @@ public sealed class ServiceLaunchTests
         Assert.AreEqual(("task", "install"), (install.Command, install.Action));
         CollectionAssert.AreEqual(new[] { "--pipe", "p", "--data", "d", "--no-peers" }, ServiceSettings.FromCommandLine(install).Arguments());
         Assert.AreEqual("uninstall", CommandLine.Parse(["task", "uninstall", "--pipe", "p"]).Action);
-        Assert.AreEqual("t", CommandLine.Parse(["peers", "--pipe", "p", "--token", "t", "--reply-url", "u"]).Value("--token"));
+        Assert.AreEqual("t", CommandLine.Parse(["peers", "--pipe", "p", "--token", "t", "--channel-url", "u"]).Value("--token"));
         Assert.AreEqual("p", CommandLine.Parse(["shutdown", "--pipe", "p"]).Value("--pipe"));
         Assert.AreEqual("-x", CommandLine.Parse(["--claude-model", "-x"]).Value("--claude-model"), "a value may start with one dash");
 

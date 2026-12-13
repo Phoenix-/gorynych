@@ -303,6 +303,7 @@ internal sealed class OutsideService(Conductor conductor)
     /// </summary>
     static string Label(JsonObject? meta, string body)
     {
+        if (meta?[GorynychProtocol.MetaMailboxMessage] is not null) return " \u00b7 message";
         if (meta?[GorynychProtocol.MetaOutside] is not null) return " · opinion request · from outside";
         if (meta?[GorynychProtocol.MetaOpinion] is not null) return " · opinion request";
         var named = meta?[GorynychProtocol.MetaSender] is not null;

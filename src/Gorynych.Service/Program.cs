@@ -35,9 +35,9 @@ if (testIsolation && !TestIsolation.Allows(line))
 
 switch (line.Command)
 {
-    // The gorynych MCP server agents start over stdio: peer tools, reply, and Claude's channel (TUI) or reply route (headless).
+    // The gorynych MCP server agents start over stdio: peer tools and Claude's TUI channel.
     case "peers":
-        return await PeersServer.RunAsync(line.Value("--pipe"), line.Value("--token"), line.Value("--channel-url"), line.Value("--reply-url"), line.Flag("--peer-turn-replies"), line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries));
+        return await PeersServer.RunAsync(line.Value("--pipe"), line.Value("--token"), line.Value("--channel-url"), line.Flag("--peer-turn-replies"), line.Value("--agents")?.Split(',', StringSplitOptions.TrimEntries));
     case "peer":
         return line.Action is null
             ? await PeerCommand.BridgeAsync(line)
@@ -340,11 +340,11 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
         Channels = options.ClaudeChannels switch { ClaudeChannelsSetting.Accept => ChannelConsent.Accept, ClaudeChannelsSetting.Decline => ChannelConsent.Decline, _ => ChannelConsent.Ask },
         AutoTitle = true,
         HostedPromptObservation = hosted,
-        HostedPeerTerminal = hosted && options.HostedPeerTurnReplies,
+        HostedPeerTerminal = hosted && options.PeerTurnReplies,
         Log = ServiceLog.Info,
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
-    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && options.HostedPeerTurnReplies }),
+    new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && options.PeerTurnReplies }),
     UpstreamAcpAdapter(options, dataDirectory, "claude-acp"),
     UpstreamAcpAdapter(options, dataDirectory, "codex-acp"),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = options.OmpExecutable, Instructions = options.NoPeers ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
@@ -447,7 +447,7 @@ static async Task<int> HostCommand(CommandLine line)
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
         NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
-        PeerTerminal = options.HostedPeerTurnReplies,
+        PeerTerminal = options.PeerTurnReplies,
         });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
         $"build {build} (read in {buildTook.TotalMilliseconds:0} ms)");

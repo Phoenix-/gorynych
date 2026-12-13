@@ -257,37 +257,6 @@ public sealed class SessionLifecycleTests
         Assert.IsNotNull(conductor.Store.Get("kimi-old-used"));
     }
 
-    [TestMethod]
-    public async Task ADraftThatAnsweredThroughItsChannel_IsKept()
-    {
-        var answerer = new ScriptedAdapter("claude", async (agent, req, ct) =>
-        {
-            switch (req.Method)
-            {
-                case AcpMethods.Agent.Initialize: return ScriptedAgent.Init();
-                case AcpMethods.Agent.SessionNew: return AcpJson.ToNode(new NewSessionResponse { SessionId = "answering" });
-                case AcpMethods.Agent.SessionList: return AcpJson.ToNode(new ListSessionsResponse { Sessions = [] });
-                case "_gorynych/opinion":
-                    // As Claude's hooks report a channel message and the answer.
-                    await agent.Update("answering", new SessionUpdateUserMessageChunk { Content = new TextContent { Text = "<channel>SQLite?</channel>" } });
-                    await agent.Update("answering", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "SQLite." } });
-                    return new JsonObject { ["text"] = "SQLite." };
-                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
-            }
-        });
-        await using var conductor = TestDirs.Conductor(TestDirs.New(), answerer);
-        var zed = await TestClient.ConnectAsync(conductor, "zed");
-        var draft = await NewAsync(zed);
-
-        var reply = await zed.Rpc.SendRequestAsync("_gorynych/opinion", new JsonObject { ["sessionId"] = draft, ["text"] = "SQLite?" });
-
-        Assert.AreEqual("SQLite.", (string?)reply!["text"]);
-        await LeaveAsync(conductor, zed);
-        Assert.IsFalse(conductor.Store.Get(draft)!.Draft);
-        await using var other = await TestClient.ConnectAsync(conductor, "other");
-        CollectionAssert.AreEqual(new[] { draft }, await PeersAsync(other), "it has history, so other agents can ask it");
-    }
-
     // ---------------------------------------------------------------- session/delete
 
     [TestMethod]
@@ -807,11 +776,6 @@ sealed class LifecycleAgent
                     return WithModes([], sessionId!);
                 case AcpMethods.Agent.SessionClose:
                     return new JsonObject();
-                case "_gorynych/opinion" when HasChannel:
-                    if (!Running) throw new JsonRpcException(JsonRpcException.InvalidRequest, "The Claude session is not running; prompt it first.");
-                    lock (Opinions) Opinions.Add(req.Params!.DeepClone().AsObject());
-                    if (HoldOpinions is { } hold) await hold.Task;
-                    return new JsonObject { ["text"] = Answer ?? "" };
                 case GorynychProtocol.MethodNote when HasChannel:
                     if (!Running) throw new JsonRpcException(JsonRpcException.InvalidRequest, "The Claude session is not running.");
                     lock (Notes) Notes.Add(req.Params!.DeepClone().AsObject());
@@ -933,13 +897,7 @@ sealed class LifecycleAgent
     /// <summary>The <c>_gorynych/note</c> params received.</summary>
     public List<JsonObject> Notes { get; } = [];
 
-    /// <summary>The <c>_gorynych/opinion</c> params received through the channel (with <see cref="HasChannel"/>).</summary>
-    public List<JsonObject> Opinions { get; } = [];
-
-    /// <summary>While set, a request through the channel is answered only once this completes.</summary>
-    public TaskCompletionSource? HoldOpinions { get; set; }
-
-    /// <summary>False refuses notes and opinions as the Claude adapter does while Claude's process is not running.</summary>
+    /// <summary>False refuses notes as the Claude adapter does while Claude's process is not running.</summary>
     public bool Running { get; set; } = true;
 
     /// <summary>The text a turn answers with after <see cref="BeforePrompt"/>; null answers with none.</summary>

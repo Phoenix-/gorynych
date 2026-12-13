@@ -15,10 +15,10 @@ public sealed class PeersMailboxTests
         using var http = new HttpClient(); var called = false;
         var route = new PeersServer.ServiceRoute(_ => { called = true; throw new InvalidOperationException("must not dispatch"); }, "test");
         var args = new JsonObject { ["message_id"] = Guid.NewGuid().ToString("N"), ["text"] = "" };
-        var legacy = await PeersServer.CallAsync(http, route, "token", null, "reply_message", args, CancellationToken.None);
+        var legacy = await PeersServer.CallAsync(route, "token", "reply_message", args, CancellationToken.None);
         Assert.AreEqual("message_id and text are required", (string?)legacy["content"]?[0]?["text"]);
         Assert.IsNull(legacy["structuredContent"]);
-        var enabled = await PeersServer.CallAsync(http, route, "token", null, "reply_message", args, CancellationToken.None, peerTurnReplies: true);
+        var enabled = await PeersServer.CallAsync(route, "token", "reply_message", args, CancellationToken.None, peerTurnReplies: true);
         Assert.IsTrue((bool?)enabled["isError"] == true);
         Assert.IsTrue(JsonNode.DeepEquals(enabled["structuredContent"], JsonNode.Parse((string)enabled["content"]![0]!["text"]!)));
         Assert.IsFalse(called);
@@ -58,7 +58,7 @@ public sealed class PeersMailboxTests
             Assert.AreEqual(JsonRpcException.MethodNotFound, error.Code);
         }
         using var http = new HttpClient(new FailHttp());
-        var ask = await PeersServer.CallAsync(http, null, null, null, "ask_agent", new JsonObject(), CancellationToken.None);
+        var ask = await PeersServer.CallAsync(null, null, "ask_agent", new JsonObject(), CancellationToken.None);
         Assert.AreEqual(true, (bool?)ask["isError"]);
     }
 
@@ -71,7 +71,7 @@ public sealed class PeersMailboxTests
             return Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "m1", ["status"] = "accepted", ["machine"] = "work" });
         });
         using var http = new HttpClient(new FailHttp());
-        var response = await PeersServer.CallAsync(http, route, "token", null, "send_message",
+        var response = await PeersServer.CallAsync(route, "token", "send_message",
             new JsonObject { ["session_id"] = "session", ["text"] = "hello", ["machine"] = "work" }, CancellationToken.None);
         var receipt = JsonNode.Parse((string)response["content"]![0]!["text"]!);
         Assert.AreEqual("work", (string?)receipt?["machine"]);
@@ -89,12 +89,12 @@ public sealed class PeersMailboxTests
             return Task.FromResult<JsonNode?>(new JsonObject { ["status"] = "held", ["cancelRequested"] = true });
         });
         using var http = new HttpClient(new FailHttp());
-        var response = await PeersServer.CallAsync(http, route, "token", null, "stop_session",
+        var response = await PeersServer.CallAsync(route, "token", "stop_session",
             new JsonObject { ["session_id"] = "child", ["reason"] = "wrong direction" }, CancellationToken.None);
         Assert.AreEqual(false, (bool?)response["isError"]);
         var result = JsonNode.Parse((string)response["content"]![0]!["text"]!);
         Assert.AreEqual(true, (bool?)result?["cancelRequested"]);
-        var outside = await PeersServer.CallAsync(http, null, null, null, "stop_session",
+        var outside = await PeersServer.CallAsync(null, null, "stop_session",
             new JsonObject { ["session_id"] = "child" }, CancellationToken.None);
         Assert.AreEqual(true, (bool?)outside["isError"]);
         StringAssert.Contains((string)outside["content"]![0]!["text"]!, "only stop your own immediate child");
@@ -124,7 +124,7 @@ public sealed class PeersMailboxTests
         var route = Route((_, _, _) => Task.FromResult<JsonNode?>(new JsonObject
         { ["messageId"] = "accepted-id", ["status"] = "held", ["heldBy"] = "user", ["delivery"] = "queue" }));
         using var http = new HttpClient(new FailHttp());
-        var result = await PeersServer.CallAsync(http, route, "token", null, tool,
+        var result = await PeersServer.CallAsync(route, "token", tool,
             new JsonObject { [field] = "target", ["text"] = "hello" }, CancellationToken.None);
         Assert.AreEqual(false, (bool?)result["isError"]);
         var receipt = JsonNode.Parse((string)result["content"]![0]!["text"]!)!;
@@ -147,7 +147,7 @@ public sealed class PeersMailboxTests
             return receipt;
         });
         using var http = new HttpClient(new FailHttp());
-        var result = await PeersServer.CallAsync(http, route, "token", "http://unused", tool,
+        var result = await PeersServer.CallAsync(route, "token", tool,
             new JsonObject { [input] = "target", ["text"] = "hello" }, CancellationToken.None);
         Assert.AreEqual(false, (bool?)result["isError"]);
         var receipt = JsonNode.Parse((string)result["content"]![0]!["text"]!)!;
@@ -169,11 +169,11 @@ public sealed class PeersMailboxTests
     {
         var route = Route(async (_, _, server) => { await server.DisposeAsync(); return null; }, seconds: 0.1);
         using var http = new HttpClient(new FailHttp());
-        var result = await PeersServer.CallAsync(http, route, "token", null, "send_message",
+        var result = await PeersServer.CallAsync(route, "token", "send_message",
             new JsonObject { ["session_id"] = "target", ["text"] = "hello" }, CancellationToken.None);
         Assert.AreEqual(true, (bool?)result["isError"]);
         StringAssert.Contains((string)result["content"]![0]!["text"]!, "Acceptance is unknown for request");
-        var invalid = await PeersServer.CallAsync(http, route, "token", null, "reply_message", new JsonObject { ["text"] = "x" }, CancellationToken.None);
+        var invalid = await PeersServer.CallAsync(route, "token", "reply_message", new JsonObject { ["text"] = "x" }, CancellationToken.None);
         Assert.AreEqual(true, (bool?)invalid["isError"]);
         StringAssert.Contains((string)invalid["content"]![0]!["text"]!, "message_id and text are required");
     }
@@ -189,14 +189,14 @@ public sealed class PeersMailboxTests
             attempting.TrySetResult();
             throw new IOException("offline");
         }, "test") { RestartWait = TimeSpan.FromSeconds(30), RetryDelay = TimeSpan.FromSeconds(10) };
-        var pending = PeersServer.CallAsync(http, offline, "token", null, "send_message",
+        var pending = PeersServer.CallAsync(offline, "token", "send_message",
             new JsonObject { ["session_id"] = "target", ["text"] = "hello" }, stop.Token);
         await attempting.Task.WaitAsync(TimeSpan.FromSeconds(2));
         stop.Cancel();
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await pending);
 
         var bad = Route((_, _, _) => Task.FromResult<JsonNode?>(new JsonObject { ["status"] = "accepted" }));
-        var result = await PeersServer.CallAsync(http, bad, "token", null, "send_message",
+        var result = await PeersServer.CallAsync(bad, "token", "send_message",
             new JsonObject { ["session_id"] = "target", ["text"] = "hello" }, CancellationToken.None);
         Assert.AreEqual(true, (bool?)result["isError"]);
         StringAssert.Contains((string)result["content"]![0]!["text"]!, "invalid receipt");
@@ -206,7 +206,7 @@ public sealed class PeersMailboxTests
     public async Task LegacyReplyIsNotAvailableEvenWithAChannel()
     {
         using var http = new HttpClient(new FailHttp());
-        var result = await PeersServer.CallAsync(http, null, null, "http://legacy/channel", "reply",
+        var result = await PeersServer.CallAsync(null, null, "reply",
             new JsonObject { ["message_id"] = "legacy-id", ["text"] = "answer" }, CancellationToken.None);
         Assert.AreEqual(true, (bool?)result["isError"]);
     }

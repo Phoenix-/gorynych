@@ -151,7 +151,7 @@ public sealed class UpstreamV2PeerTurnTests
             await using var peer = await TestClient.ConnectAsync(service, agent: Name);
             var route = new PeersServer.ServiceRoute(_ => Task.FromResult(peer.Rpc), "fixture");
             using var http = new HttpClient();
-            var mcp = await PeersServer.CallAsync(http, route, service.Store.Get(recipient)!.PeerToken, null, "reply_message",
+            var mcp = await PeersServer.CallAsync(route, service.Store.Get(recipient)!.PeerToken, "reply_message",
                 new JsonObject { ["message_id"] = id, ["text"] = "explicit answer" }, ct, peerTurnReplies: true);
             return JsonNode.Parse((string)mcp["content"]![0]!["text"]!);
         };

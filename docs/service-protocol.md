@@ -164,11 +164,11 @@ Omitting the flag keeps both on v1. The setting belongs to each selected adapter
 `--claude-channels` (TUI only) answers up front whether Claude may run with development
 channels, which the service otherwise asks the person once
 ([adapters.md](adapters.md#consent-to-development-channels)). `--no-channel` turns Claude's
-live-note path off for either transport, so other agents' questions reach Claude as turns; for
+live-note path off for either transport, so reports reach Claude as turns; for
 the TUI it is the same as `decline`.
 The same executable is
 also the `gorynych` MCP server agents start over stdio:
-`peers [--pipe … --token …] [--channel-url … | --reply-url …]` (see Opinions below), the stdio bridge
+`peers [--pipe ... --token ...] [--channel-url ...]`, the stdio bridge
 for external ACP clients: `acp --agent claude|kimi|codex|dsh` (see [external-clients.md](external-clients.md)),
 `status [--pipe …] [--data …] [--tree] [--json]`, which shows the service, its adapter hosts,
 owned harness processes and descendants, live sessions, turns and blockers, and still reports the
@@ -223,7 +223,7 @@ client ([adapter-contract.md](adapter-contract.md#2-initialize)).
 | `session/new` | Picks the adapter from `_meta["gorynych/agent"]` (else the connection's agent, else `--default-agent`, else the first), adds the peers MCP server to `mcpServers` and, for an adapter that accepts `systemPrompt` in `append` mode, the peer instructions in that field (Claude ACP receives its vendor SDK preset instead) (see [What agents are told](#what-agents-are-told)), forwards, then applies a client's explicit `_meta["gorynych/configOptions"]` and Gorynych's per-agent defaults for the rest, model first, replacing the answer's `configOptions` with what the agent confirmed ([Default session configuration](#default-session-configuration)); records the session as a draft (with the `gorynych/ahpUri` an AHP client gave it), attaches the client, and once its answer is written sends it the current list of commands (below). A client's own `systemPrompt` is refused with `-32602`, here and on `session/load` and `session/resume`: the service does not advertise the capability. The result `_meta` says whether the session's agent steers, `gorynych/steering` ([steering.md](steering.md#the-service)). |
 | `session/load` | Opens the session in the agent, catching the journal up with the agent's own history first ([History made outside Gorynych](#history-made-outside-gorynych); a session the journal has never seen is imported so), replays the service journal as `session/update`, then the current list of commands (below), then attaches the client. Returns the session state (below), with the link's state in `_meta` ([The resumable link](#the-resumable-link)) and whether the session's agent steers (`gorynych/steering`). |
 | `session/resume` | Opens the session in the agent and attaches the client, without replay, after sending it the current list of commands (below). With `_meta["gorynych/replayFrom"]` it first sends what the journal has after a position ([The resumable link](#the-resumable-link)). Returns the session state (below), with the link's state in `_meta` and whether the session's agent steers (`gorynych/steering`). |
-| `session/prompt` | Waits for the session's running turn (one turn at a time, opinion turns included), journals the prompt as `user_message_chunk` with a `messageId` of the service's (shown to the session's other clients), sets the first prompt as a provisional title, forwards. The turn is not cancelled when the client disconnects; stopping it is `session/cancel`. A prompt with `_meta["gorynych/promptId"]` leaves the mark of its end in the journal; during a restart a prompt is refused, not started ([The resumable link](#the-resumable-link)). |
+| `session/prompt` | Waits for the session's running turn (one turn at a time), journals the prompt as `user_message_chunk` with a `messageId` of the service's (shown to the session's other clients), sets the first prompt as a provisional title, forwards. The turn is not cancelled when the client disconnects; stopping it is `session/cancel`. A prompt with `_meta["gorynych/promptId"]` leaves the mark of its end in the journal; during a restart a prompt is refused, not started ([The resumable link](#the-resumable-link)). |
 | `session/cancel` | Forwarded to the agent. A cancel that arrives while its prompt is still on the way (the session being reopened, say) ends that prompt with `cancelled` before it reaches the agent; otherwise prompt and cancel pass one per-session gate, so the agent always sees the cancel after the prompt it stops. |
 | `session/close` | Detaches the client. When no other client has the session open, a draft is discarded (see below); any other session has a running turn that a client's prompt started cancelled, as ACP asks of a close (a service turn and a turn of the agent's own go on), and is unloaded from its agent once it has been idle for `--unload-after` minutes ([Unloading idle sessions](#unloading-idle-sessions)). A client that disconnects without it lets go of its sessions all the same, but cancels nothing. |
 | `session/delete` | Closes the session in its agent if it is open, then deletes it there if the agent can (`sessionCapabilities.delete`); otherwise the overlay keeps a tombstone. Drops the journal. A session only the agent knows is found through its list; an unknown or already deleted session succeeds. |
@@ -265,7 +265,7 @@ started (it cannot take the session, say).
 **Message IDs.** Every `agent_message_chunk`, `agent_thought_chunk` and `user_message_chunk`
 a client gets carries ACP's `messageId`, the same on all chunks of one message. An agent's own
 IDs pass unchanged (Claude's, [adapters.md](adapters.md#claude-code)); messages the service
-writes (the client's prompt as other clients see it, opinion requests, reports, a spawned
+writes (the client's prompt as other clients see it, messages, reports, a spawned
 session's first prompt) get the service's IDs; and a chunk that comes without one (Kimi sends
 none) gets one as the service publishes it: consecutive chunks of one kind are one message,
 and any other part of a turn (a chunk of another kind or with its own ID, a tool call, a plan)
@@ -321,7 +321,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/ahpUri` | `session/new` params `_meta`, client → service; the `session/new` result's `_meta`; `SessionInfo._meta` in `session/list` | the AHP URI (`ahp-session:/<id>`, one path segment, at most 512 characters) an AHP client chose for the session it creates through the [AHP face](ahp-face.md#identifiers); kept in the overlay, so every list names the session so, after a restart too. Anything else is not kept |
 | `gorynych/configOptions` | `session/new` params `_meta`, client → service | an object of native config option IDs to string values to set on the new session, for example `{"model": "[\"deepseek-official\",\"deepseek-flash\"]"}`. Explicit choices beat Gorynych's per-agent defaults; only model and model-related options (ACP categories `model`, `model_config` and `thought_level`) are accepted, and a permission mode fails, since modes use the request's own `mode` surface ([Default session configuration](#default-session-configuration)) |
 | `gorynych/requiredConfigOptions` | `session/new` params `_meta`, service → adapter | the config option IDs the service is about to set. An adapter whose options arrive asynchronously (Claude's model catalog) may wait for an already running fetch, but must not start a model call for it, before it answers `session/new` ([Default session configuration](#default-session-configuration)) |
-| `gorynych/origin` | `user_message_chunk._meta`; with `native`, the `_meta` of any update | where a user message came from when the client did not send it: `peer` (an opinion request delivered as a turn), `channel` (one that reached Claude through its channel, TUI), `live` (one written into a running headless Claude on its input), `spawn` (a spawned session's first prompt), `report` (a child's report delivered as a turn) or `terminal`; `native` on every update the journal took from the agent's own history, made outside Gorynych; `notice` on an entry the service wrote into the journal itself ([History made outside Gorynych](#history-made-outside-gorynych)) |
+| `gorynych/origin` | `user_message_chunk._meta`; with `native`, the `_meta` of any update | where a user message came from when the client did not send it: `peer` (a mailbox message delivered as a turn), `channel` (one that reached Claude through its channel, TUI), `live` (one written into a running headless Claude on its input), `spawn` (a spawned session's first prompt), `report` (a child's report delivered as a turn) or `terminal`; `native` on every update the journal took from the agent's own history, made outside Gorynych; `notice` on an entry the service wrote into the journal itself ([History made outside Gorynych](#history-made-outside-gorynych)) |
 | `gorynych/notice` | `_meta` of a `user_message_chunk` with `gorynych/origin: "notice"` | what the service's entry says: `historyRewritten` |
 | `gorynych/replayFrom` | an adapter's `agentCapabilities._meta`; `session/resume` params `_meta`, service → adapter and client → service | in capabilities, `true`: the adapter replays its own history after a mark. On a resume, where to replay from: `{"type": "gorynych/after", "mark": "<mark>"}` or `{"type": "start"}` ([History made outside Gorynych](#history-made-outside-gorynych)); from a client, the mark is a journal position ([The resumable link](#the-resumable-link)) |
 | `gorynych/link` | the service's `agentCapabilities._meta`; a client's `initialize` params `_meta` | the version of the resumable link, `1`. From the service: it takes everything in [The resumable link](#the-resumable-link). From a client: it is on the link, so it may come back for its sessions, drafts too |
@@ -334,7 +334,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/position` | `_meta` of every `session/update` the service journals; `session/load` and `session/resume` result `_meta` | the update's position in the session's journal, an opaque string; in a result, the position the client is at once the answer is written |
 | `gorynych/turn` | `session/load` and `session/resume` result `_meta` | `running` while a turn of the session runs or a client's prompt waits for one, else `idle` |
 | `gorynych/prompts` | `session/load` and `session/resume` result `_meta` | the `gorynych/promptId`s of the session's prompts still in progress |
-| `gorynych/promptId` | `session/prompt` params `_meta`, client → service; the `_meta` of the prompt's `user_message_chunk`; the mark of its end | the ID a client on the link gives its prompt; a prompt without one gets `prompt-<uuid>`, the service's own, also in the prompt the agent gets; for a turn the service starts itself (an opinion request, a report, a spawned session's first prompt delivered as a turn), `service-<messageId>`; so every turn's end is marked |
+| `gorynych/promptId` | `session/prompt` params `_meta`, client → service; the `_meta` of the prompt's `user_message_chunk`; the mark of its end | the ID a client on the link gives its prompt; a prompt without one gets `prompt-<uuid>`, the service's own, also in the prompt the agent gets; for a turn the service starts itself (a message, a report, a spawned session's first prompt delivered as a turn), `service-<messageId>`; so every turn's end is marked |
 | `gorynych/requests` | a client's `initialize` params `_meta` | `false`: the client takes no agent → client request (approval, form); the service routes none to it (the AHP face took none in its [step 1](ahp-face.md#step-1-reading); from step 2 it takes them) |
 | `gorynych/stopReason` | the `_meta` of the mark that ends a prompt's turn (`gorynych/agentTurn: "ended"` with `gorynych/promptId`) | the turn's ACP stop reason |
 | `gorynych/backgroundWork` | adapter `session_info_update._meta` | live array of background tasks or null for unknown; see [session activity](session-activity.md) |
@@ -350,9 +350,8 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/replay` | `session/resume` result `_meta`, adapter → service | what was replayed: `{"from": "mark" \| "start", "mark": "<new mark>"}` |
 | `gorynych/historyMark` | `session/prompt` result `_meta`; the `_meta` of the update that ends a turn of the agent's own (`gorynych/agentTurn: "ended"`) | the adapter's opaque mark of how far into its own history the journal now goes |
 | `gorynych/sender` | `user_message_chunk._meta` | who asked, for example `peer_claude`, `parent_claude` for a spawn, `child_kimi` for a report, `outside_claude-code` for an agent outside Gorynych (`outside_<client name>`): a label for GUIs only; the text the agent gets names the session by its ID instead (see [What agents are told](#what-agents-are-told)) |
-| `gorynych/outside` | `_meta` of `_gorynych/mcp_message`, and of the opinion request an agent outside Gorynych asked | the host: `client` (MCP `clientInfo`), `folder`, `hostSessionId` (see [Agents outside Gorynych](#agents-outside-gorynych)) |
-| `gorynych/fromSessionId` | `user_message_chunk._meta` of an opinion request or a report delivered as a turn | the session that asked, or the child that reports |
-| `gorynych/opinion` | `_meta` of the request message and of every update of its turn | the request's `message_id`, so a GUI can show the exchange apart from the user's own turns |
+| `gorynych/outside` | `_meta` of `_gorynych/mcp_message` | the host: `client` (MCP `clientInfo`), `folder`, `hostSessionId` (see [Agents outside Gorynych](#agents-outside-gorynych)) |
+| `gorynych/fromSessionId` | `user_message_chunk._meta` of a message or a report delivered as a turn | the session that sent the message, or the child that reports |
 | `gorynych/reclaim` | next to `gorynych/askId` | `true`: the answer to that question, not the question again; a question the service does not know, or that another session asked, fails with `data: {"gorynych/askLost": true}`; one still being answered is waited for |
 | `gorynych/messageId` | `session/prompt` params `_meta`, service → adapter | the `messageId` the service journals the prompt's text under, for a harness that keeps it with the message (Codex) |
 | `gorynych/setTitle` | an adapter's `agentCapabilities._meta` | `true`: the adapter takes `_gorynych/set_title {sessionId, title}` → `{}`, and the service writes a `spawn_session` name or a rename natively ([Child sessions](#child-sessions)); Codex and headless Claude |
@@ -387,10 +386,10 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/peerToken` | `_meta` of peer message, assignment, spawn and archive methods | which session's `gorynych` MCP server is calling |
 | `_gorynych/host_hello` | notification, host → conductor, the first message on the host pipe, `{token, hostId, adapter, link, pid, version, slot?, build?, options?}` | an [adapter host](#adapter-hosts) proves itself and says what it runs: which host of its adapter it is (`slot`), and its generation (`build`, `options`; [Updating adapters](#updating-adapters)) |
 | `gorynych/host` | `initialize` result `_meta`, host → conductor | `{hostId, link, reattached}`: the host, its link version, and whether it answers from its agent's first `initialize` (it came back) |
-| `_gorynych/host_state` | method, conductor → host, `{}` → `{sessions, sessionStates, turns: [{sessionId, turn, promptId?}], asks: [{sessionId, askId, opinion?, from?}], buffered, requests, seq}`; notification, host → conductor, `{sessionStates}` | what a host that came back has; `sessionStates` maps open session IDs to their latest ACP `configOptions`, `modes`, and `models`; the notification restores these after replay |
+| `_gorynych/host_state` | method, conductor → host, `{}` → `{sessions, sessionStates, turns: [{sessionId, turn, promptId?}], buffered, requests, seq}`; notification, host → conductor, `{sessionStates}` | what a host that came back has; `sessionStates` maps open session IDs to their latest ACP `configOptions`, `modes`, and `models`; the notification restores these after replay |
 | `_gorynych/host_replay` | method, conductor → host, `{after: {"<sessionId>": n}}` → `{replayed, trimmed}` | sends the session updates and accepted-steer records it kept after each session's cursor, and its open questions, then makes this conductor its own |
 | `_gorynych/host_stop` | method, conductor → host, `{}` → `{}` | the service shuts down: the host stops its agents and exits |
-| `_gorynych/turn_ended` | notification, host → conductor, `{sessionId, turn, promptId?, askId?, opinion?, from?, result \| error}` | how a prompt ended, sent before its answer, numbered like an update; the conductor marks the turn's end from it, and answers the question of an opinion turn an earlier service started |
+| `_gorynych/turn_ended` | notification, host → conductor, `{sessionId, turn, promptId?, result \| error}` | how a prompt ended, sent before its answer, numbered like an update; the conductor marks the turn's end from it |
 | `_gorynych/ask_answered` | notification, host → conductor, `{sessionId, askId, from?, result \| error}` | the agent's answer to a question it took by its own way in (Claude's channel), sent before the answer, numbered like an update: the next service gives it to the asker that comes back |
 | `_gorynych/steer_accepted` | notification, host → conductor, `{sessionId, messageId, promptId?, origin, prompt, outcome}` | an accepted `_session/steering` result, numbered and kept in the host's existing replay buffer before its answer: the next conductor journals it once, before the owning turn's end marker ([Adapter hosts](#adapter-hosts)) |
 | `gorynych/hostSeq` | `_meta` of a session's update, of `_gorynych/turn_ended` and of `_gorynych/steer_accepted`, host → conductor; kept in the journal for an update or an accepted steer | `"<hostId>/<n>"`: its place in its host's stream. A session's cursor is the newest its journal has from that host; never sent to clients |
@@ -856,7 +855,7 @@ longer exists.
 Unless the spawn said `report: false`, eligible child turns create an immutable result and a
 durable pending delivery to the intended parent. This is a per-turn result, not assignment
 completion. The queued report contains a bounded preview, report ID and `read_report` guidance;
-the parent may use `send_message` for further already-authorized work or ordinary discussion. Opinion and report-only turns do not report recursively.
+the parent may use `send_message` for further already-authorized work or ordinary discussion. Report-only turns do not report recursively.
 
 Queued reports use durable attempt identity before
 native handoff. An archived parent remains pending without being woken; restore retries it. A
@@ -1120,60 +1119,12 @@ GUI can use it too.
     ([adapter-contract.md](adapter-contract.md#61-waking-a-session-and-closing-it-again)).
   - An agent that cannot load such a session yields no updates, with `total: 0`.
 
-How `read_session` shows it to the agent:
+`read_session` renders messages oldest first, with their origin and tool calls. Mailbox
+messages are labelled as messages; reports and spawned tasks retain their own labels.
+Channel transport tags are stripped from displayed content. Tool calls show their status;
+message text is retained whole, while other inputs may be truncated. Historical journal
+metadata remains readable.
 
-```
-session_id <id> (<agent>, "<title>") · status saved · messages 31–40 of 40, oldest first
-── user
-<text>
-── agent
-<text>
-   · tool: <title> · completed
-   · tool: <title> · failed
-── user · opinion request
-[Opinion request · from session_id … · message_id mk7q2-2]
-…
-── agent
-   · tool: reply (gorynych) · completed · message_id mk7q2-2: <the answer, whole>
-<text>
-(turn in progress)
-Older messages: call read_session with session_id "<id>" and before "<cursor>".
-```
-
-A turn of Claude's that a report started, as `read_session` shows it (its hooks report the tool
-call first):
-
-```
-── user · report
-[Report · from session_id <child> (kimi, "<title>") · your child session · its turn ended]
-<the child's final message>
-── agent
-   · tool: ask_agent (gorynych) · completed · session_id <child>: <the question>
-Checking with that session as well.
-```
-
-- **Labels.** `── user` is a prompt the person typed (in a client or in Claude's terminal). A
-  message the service put there names its origin: `── user · opinion request`, `· report`,
-  `· spawned task` or `· opinion request · from outside`. Its own text carries the header with the sending
-  session's ID. The label comes from the message's `_meta`: `gorynych/outside`,
-  `gorynych/opinion`, `gorynych/origin`. A message through Claude's channel carries its
-  request's keys as one in a turn does, and a report is the channel's only other message; only
-  a channel message journaled before it carried them is told by the `kind` in its channel tag,
-  the first line. A message through the channel is shown without that tag
-  (`<channel source="gorynych" …>` … `</channel>`), which says how it travelled.
-- **The agent's turn.** Tool calls and thoughts are the agent's: a tool call right after a user
-  message opens a `── agent` block, which the agent's text then continues without a second
-  header (Claude's order); a thought opens `── agent thinking`, which appears only with
-  `thoughts` (Kimi's order: thinking, tool calls, then `── agent` and its text). With `thoughts`
-  and none on the page (Claude records none), the header ends with `· no thoughts recorded`.
-- **Tool lines.** `   · tool: <tool> (<server>) · <status>`: an MCP name `mcp__<server>__<tool>`
-  (Kimi's titles) reads as Claude's titles do; a tool call without a status reads `pending`.
-  Historical records may also contain removed `ask_agent` and `reply` calls. A `gorynych` tool adds what it said: `ask_agent` `· session_id <id>: <question>`,
-  `reply` `· message_id <id>: <answer>`, `spawn_session` `· <agent>: <task>`,
-  `archive_session` and `restore_session` `· session_id <id>`. The question and the answer
-  come whole, each further line of theirs indented by five spaces under the tool line; the task
-  is on one line, cut at a word with `… (+<n> characters)`. Without input (Kimi may give none)
-  the line ends at the status.
 - **Budget.** At most `limit` messages and about 20,000 characters, filled from the newest
   backwards. A message that does not fit in what is left is cut in the middle with
   `[… <n> characters cut …]` and is the oldest shown, unless less than 500 characters are left
@@ -1405,7 +1356,7 @@ ACP clients ignore notifications they do not know, so stock clients are unaffect
 client whose agent scope covers the session (all clients for an unscoped connection), and
 reflects what `session/list` shows:
 
-- `added`: a session appears: spawned, a draft's first prompt (or an opinion it answered),
+- `added`: a session appears: spawned, a draft's first prompt,
   or a session the service finds in an agent's own list for the first time;
 - `updated`: a listed session's title, parent or archive flag changed (announced at once), its
   `gorynych/openElsewhere` changed (another app took it or let it go: announced as its adapter
@@ -1527,7 +1478,7 @@ way because a request or an update to it failed first, and any detach that leave
 session with no client starts its idle timer. `session/close` from the last client does what
 ACP asks of a close for the work a client started: a running turn that a client's prompt
 started (any client's: no other one has the session open) is cancelled (`session/cancel` to
-the agent). A service turn (an opinion request, a report), a spawned session's first turn and a
+the agent). A service turn (a message or report), a spawned session's first turn and a
 turn of the agent's own go on, since a client's close stops no work it did not start. The
 unload waits for the idle time either way; a cancel that does not reach the agent is logged and
 changes nothing else. With two clients on a session, one that goes leaves the session with the
@@ -1550,12 +1501,12 @@ to the service or inspecting authentication. See [install.md](install.md#doctor)
 service does the safety part; the command only waits and reports.
 
 - **The barrier first.** The service enters maintenance for the named adapters before it looks at
-  their work, so a prompt, opinion, spawn, load or forwarded request that arrives in between is
+  their work, so a prompt, message, spawn, load or forwarded request that arrives in between is
   refused with `gorynych/stopped` (and `gorynych/stopping` while the stop drains). There is no
   check-then-act race in which new work starts after the check.
 - **What counts as active work.** A running turn of the person's, another client's or the service's;
   a queued prompt (one waiting behind a turn); an agent's own turn; an approval or form waiting for
-  an answer; an opinion, report, spawn, load, read or other registered operation; a steer in
+  an answer; a message, report, spawn, load, read or other registered operation; a steer in
   flight; and a turn adopted from a host. A stopped adapter's own work is never silently cancelled.
 - **Wait or refuse.** Without `--wait` the service refuses at once if any of that is active and
   lists it. With `--wait` it waits up to `--timeout` (5 minutes when omitted; `30s`, `5m`, `1h`,
@@ -1605,8 +1556,7 @@ service does the safety part; the command only waits and reports.
 ACP clients may create sessions before the person types anything: Zed sends `session/new`
 whenever a thread view opens and quits without `session/close`
 ([external-clients.md](external-clients.md)). A session made by `session/new` is a **draft**
-until its first `session/prompt` or an opinion it answers (as a turn, or through Claude's
-channel). Ending a draft is written to `sessions.json` before anything reaches the agent; if
+until its first `session/prompt` or mailbox message. Ending a draftchannel). Ending a draft is written to `sessions.json` before anything reaches the agent; if
 that write fails the prompt is refused, because a draft left in the file is swept at the next
 start.
 
@@ -1735,7 +1685,7 @@ draft.
   fallback's prompt answers `startedNewTurn`). If the replay does not show it, the link answers
   uncertainty and **does not send it again**: absence from a bounded journal proves nothing. An
   accepted steer is never re-sent because its answer was lost.
-- **The service's own turns are marked too.** An opinion request, a report and a spawned
+- **The service's own turns are marked too.** A message, a report and a spawned
   session's first prompt delivered as a turn carry a prompt ID of the service's own,
   `service-<messageId>`, on their `user_message_chunk` and their `session/prompt`, and their end is
   marked with it as a client's prompt's is (also by the next service, from the host's
@@ -2436,8 +2386,7 @@ settlement and explicit receipt ACK. Unresolved entries remain pinned, including
 close, and full capacity refuses a new note before input write. Once an old resolved tombstone is
 evicted or the adapter process is lost, its adapter status can be `unknown`; the host's durable
 claim still prevents duplicate native input. The live host retains adapter memory across conductor
-reconnect and stores host-tracked facts in the bounded shared report manifest. Existing opinion
-and legacy note behavior remains unchanged.
+reconnect and stores host-tracked facts in the bounded shared report manifest. Existing report note behavior remains unchanged.
 
 
 ### Queued report outbox (iteration 2, C3a)

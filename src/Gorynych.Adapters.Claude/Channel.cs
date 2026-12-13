@@ -1,13 +1,12 @@
 using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Gorynych.Acp;
 
 namespace Gorynych.Adapters.Claude;
 
 /// <summary>The Claude development channel for live report notes.</summary>
-internal sealed partial class ChannelHost(IReadOnlyList<string> serverCommand)
+internal sealed class ChannelHost(IReadOnlyList<string> serverCommand)
 {
 
     public const string ServerName = "gorynych";
@@ -62,14 +61,12 @@ internal sealed partial class ChannelHost(IReadOnlyList<string> serverCommand)
     /// channel added to the <c>gorynych</c> peers server (or a channel-only one when the
     /// service gave none).
     /// </summary>
-    /// <param name="live">True for the TUI's development channel (<c>--channel-url</c>: the server declares the
-    /// channel and long-polls); false for a headless session, whose live notes go in on stdin, so the
-    /// server only routes <c>reply</c> here (<c>--reply-url</c>).</param>
     public JsonObject McpConfig(string sessionId, string token, IEnumerable<McpServer> sessionServers, bool live = true)
     {
         var config = McpServers.Config(sessionServers);
         var servers = config["mcpServers"]!.AsObject();
-        var channelArgs = new[] { live ? "--channel-url" : "--reply-url", $"{BaseUrl}/channel/{sessionId}/{token}" };
+        if (!live) return config;
+        var channelArgs = new[] { "--channel-url", $"{BaseUrl}/channel/{sessionId}/{token}" };
         if (servers[ServerName] is JsonObject peers && (string?)peers["type"] == "stdio")
         {
             foreach (var a in channelArgs) peers["args"]!.AsArray().Add((JsonNode)a);
@@ -107,29 +104,14 @@ internal sealed partial class ChannelHost(IReadOnlyList<string> serverCommand)
             pushed.TryRemove(old, out _);
     }
 
-    /// <summary>
-    /// The <c>_meta</c> for a channel message Claude reports as a prompt (<c>UserPromptSubmit</c>), so
-    /// the journal carries the same keys as for a request asked in a turn: who sent it
-    /// (<c>gorynych/sender</c>, <c>gorynych/fromSessionId</c>, <c>gorynych/outside</c>) and, for a
-    /// request, <c>gorynych/opinion</c>. A request is found by the <c>message_id</c> in the channel
-    /// tag, a note by its text; null for a message this host did not push.
-    /// </summary>
+    /// <summary>Returns retained metadata for a channel note reported as a prompt.</summary>
     public JsonObject? MetaFor(string sessionId, string prompt)
     {
-        var tag = prompt.TrimStart();
-        var end = tag.IndexOf('>');
-        if (end > 0 && MessageIdAttribute().Match(tag[..end]) is { Success: true } m
-            && pushed.TryGetValue(m.Groups[1].Value, out var asked) && asked.SessionId == sessionId
-            && pushed.TryRemove(m.Groups[1].Value, out _))
-            return asked.Meta.DeepClone().AsObject();
         foreach (var (key, note) in pushed.Where(p => p.Value.SessionId == sessionId && prompt.Contains(p.Value.Content, StringComparison.Ordinal))
                      .OrderBy(p => p.Value.Order).ToList())
             if (pushed.TryRemove(key, out _)) return note.Meta.DeepClone().AsObject();
         return null;
     }
-
-    [GeneratedRegex("message_id=\"([^\"]*)\"")]
-    private static partial Regex MessageIdAttribute();
 
     /// <summary>Long poll from the channel server: the next messages, or none after a while.</summary>
     public async Task<JsonNode> NextAsync(string sessionId, CancellationToken ct)

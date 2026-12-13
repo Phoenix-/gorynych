@@ -153,7 +153,7 @@ public static class GorynychProtocol
     public const string MetaMailboxMessage = "gorynych/mailboxMessage";
     public const string MetaOutsideMailbox = "gorynych/outsideMailbox";
 
-    /// <summary>The opinion request a message or update belongs to (its <c>message_id</c>).</summary>
+    /// <summary>Historical journal key for a removed synchronous opinion request.</summary>
     public const string MetaOpinion = "gorynych/opinion";
 
     /// <summary>The sessions a peer can ask: <c>{token}</c> → <c>{sessions: [...]}</c>.</summary>
@@ -289,7 +289,7 @@ public static class GorynychProtocol
 
     /// <summary>
     /// The agent outside Gorynych behind a <c>_gorynych/mcp_message</c>: <c>{client, folder,
-    /// hostSessionId}</c>; also in the <c>_meta</c> of the opinion request it asked.
+    /// hostSessionId}</c>.
     /// </summary>
     public const string MetaOutside = "gorynych/outside";
 

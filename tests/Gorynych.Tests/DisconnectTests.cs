@@ -74,10 +74,6 @@ public sealed class DisconnectTests
         client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
             new JsonObject { ["sessionId"] = sessionId, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
 
-    static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync("_gorynych/opinion",
-            new JsonObject { ["sessionId"] = target, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
-
     static Task CloseSessionAsync(TestClient client, string sessionId) =>
         client.Rpc.SendRequestAsync(Close, new JsonObject { ["sessionId"] = sessionId });
 

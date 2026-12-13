@@ -8,24 +8,14 @@ using Gorynych.Service;
 
 namespace Gorynych.Tests;
 
-/// <summary>Agents asking each other for opinions through the peers MCP server the service hands out.</summary>
+/// <summary>Peer discovery and tool descriptions.</summary>
 [TestClass]
 public sealed class PeersTests
 {
-    static string ServiceExe()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Gorynych.slnx")))
-                return Directory.EnumerateFiles(Path.Combine(dir.FullName, "src", "Gorynych.Service", "bin"), TestDirs.Exe("Gorynych.Service"), SearchOption.AllDirectories)
-                    .OrderByDescending(File.GetLastWriteTimeUtc).First();
-        throw new InvalidOperationException("repository root not found");
-    }
-
-    /// <summary>"asker" records the MCP servers it is given; "answerer" answers opinions.</summary>
-    static (ScriptedAdapter Asker, ScriptedAdapter Answerer, List<JsonObject> Servers, List<JsonObject> Opinions) Agents()
+    /// <summary>"asker" records the MCP servers it is given; "answerer" supplies another session.</summary>
+    static (ScriptedAdapter Asker, ScriptedAdapter Answerer, List<JsonObject> Servers) Agents()
     {
         var servers = new List<JsonObject>();
-        var opinions = new List<JsonObject>();
         var asker = new ScriptedAdapter("asker", (agent, req, ct) => Task.FromResult(req.Method switch
         {
             AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
@@ -37,7 +27,7 @@ public sealed class PeersTests
         var answerer = new ScriptedAdapter("answerer", (agent, req, ct) => Task.FromResult(req.Method switch
         {
             AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
-            // The first is the session asked for opinions; later ones are spawned.
+            // The first is the peer session; later ones are spawned.
             AcpMethods.Agent.SessionNew => WithMode(AcpJson.ToNode(new NewSessionResponse
             {
                 SessionId = Interlocked.Increment(ref created) == 1 ? "answering" : $"child-{created}",
@@ -45,10 +35,9 @@ public sealed class PeersTests
             AcpMethods.Agent.SessionSetConfigOption => WithMode(new JsonObject(), (string)req.Params!["value"]!),
             AcpMethods.Agent.SessionList => AcpJson.ToNode(new ListSessionsResponse { Sessions = [] }),
             AcpMethods.Agent.SessionPrompt => AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn }),
-            "_gorynych/opinion" => RecordOpinion(opinions, req),
             _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
         }));
-        return (asker, answerer, servers, opinions);
+        return (asker, answerer, servers);
 
         static JsonObject WithMode(JsonObject response, string current)
         {
@@ -67,11 +56,6 @@ public sealed class PeersTests
             return result;
         }
 
-        static JsonNode? RecordOpinion(List<JsonObject> into, JsonRpcRequest req)
-        {
-            lock (into) into.Add(req.Params!.DeepClone().AsObject());
-            return new JsonObject { ["text"] = "SQLite, for one user." };
-        }
     }
 
     static NewSessionRequest New(string agent) => new()
@@ -92,7 +76,7 @@ public sealed class PeersTests
     [TestMethod]
     public async Task Service_GivesEachSessionThePeerServer_AndKnowsWhoAsks()
     {
-        var (asker, answerer, servers, opinions) = Agents();
+        var (asker, answerer, servers) = Agents();
         await using var conductor = new Conductor(new ConductorOptions
         {
             DataDirectory = TestDirs.New(),
@@ -204,42 +188,6 @@ public sealed class PeersTests
             CollectionAssert.AreEqual(new[] { "session_id" }, tools[tool]["inputSchema"]!["required"]!.AsArray().Select(r => (string?)r).ToArray());
         }
     }
-
-
-    /// <summary>
-    /// A service of the test's own for the peers server's requests: each connection is the next one,
-    /// as after a restart, and <paramref name="answer"/> gets its number with each request.
-    /// </summary>
-    static PeersServer.ServiceRoute Route(Func<int, JsonRpcRequest, JsonRpcConnection, Task<JsonNode?>> answer, double waitSeconds = 5)
-    {
-        var connections = 0;
-        return new PeersServer.ServiceRoute(_ =>
-        {
-            var n = Interlocked.Increment(ref connections);
-            var link = new DuplexLink();
-            var service = new JsonRpcConnection(link.AgentEnd.Input, link.AgentEnd.Output, $"service-{n}");
-            service.RequestHandler = (req, _) => answer(n, req, service);
-            service.Start();
-            var client = new JsonRpcConnection(link.ClientEnd.Input, link.ClientEnd.Output, "peers->service");
-            client.Start();
-            return Task.FromResult(client);
-        }, "test-pipe") { RestartWait = TimeSpan.FromSeconds(waitSeconds), RetryDelay = TimeSpan.FromMilliseconds(50) };
-    }
-
-    static async Task<(string Text, bool Error)> Ask(PeersServer.ServiceRoute route, string tool = "ask_agent")
-    {
-        using var http = new HttpClient();
-        var args = tool == "ask_agent"
-            ? new JsonObject { ["session_id"] = "s-42", ["question"] = "SQLite?" }
-            : new JsonObject { ["agent"] = "kimi", ["prompt"] = "Write the tests" };
-        var result = await PeersServer.CallAsync(http, route, "token", null, tool, args, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
-        return ((string)result["content"]![0]!["text"]!, (bool)result["isError"]!);
-    }
-
-    static JsonRpcException Restarting() => new(JsonRpcException.InternalError, "The Gorynych service is restarting; send it again in a moment.",
-        new JsonObject { [GorynychProtocol.MetaRestarting] = true, [GorynychProtocol.MetaRestart] = 1 });
-
-
 
 
 }

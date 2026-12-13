@@ -13,7 +13,6 @@ using Gorynych.Acp.JsonRpc;
 //     prompt <sessionId> [--idempotency-key <key>] [--insert-only] <prompt…>
 //     config <sessionId> [<configId> id|boolean <value>]
 //     load <sessionId> [--follow]          replay the history, then optionally keep watching
-//     opinion --to <sessionId> [--sender <name>] <question…>
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 var options = Options.Parse(args);
 if (options.Command is null)

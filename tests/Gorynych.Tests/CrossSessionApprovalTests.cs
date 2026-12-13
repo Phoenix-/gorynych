@@ -47,15 +47,6 @@ public sealed class CrossSessionApprovalTests
         client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
             new JsonObject { ["sessionId"] = sessionId, ["configId"] = "mode", ["value"] = mode });
 
-    /// <summary><c>_gorynych/opinion</c> as the peers server sends it for <c>ask_agent</c>.</summary>
-    static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync("_gorynych/opinion", new JsonObject
-        {
-            ["sessionId"] = target,
-            ["text"] = "Is it done?",
-            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token },
-        });
-
     /// <summary><c>_gorynych/archive</c> as the peers server sends it for <c>archive_session</c> and <c>restore_session</c>.</summary>
     static Task<JsonNode?> ArchiveAsync(TestClient client, string token, string target, bool archived) =>
         client.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject
@@ -84,7 +75,6 @@ public sealed class CrossSessionApprovalTests
 
     static string Mode(bool full) => full ? "full" : "ask";
 
-    // ---------------------------------------------------------------- ask_agent: the matrix
 
     /// <summary>
     /// Every pairing of the asking and the asked session's modes, the asked one loaded or not. A

@@ -627,7 +627,7 @@ internal sealed partial class HeadlessSession : IClaudeSession
     // ---------------------------------------------------------------- live notes
 
     /// <summary>
-    /// Writes a message for the service (an opinion request or a report) into the running Claude:
+    /// Writes a report note for the service into the running Claude:
     /// it joins a running turn after the current tool, or starts a turn of Claude's own. When
     /// Claude replays it, its <paramref name="meta"/> goes on the user message, with
     /// <c>gorynych/origin: "live"</c>. Not running: <c>-32600</c>, so the service asks in a turn.

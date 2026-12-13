@@ -294,7 +294,7 @@ into a fresh state without `serverSeq`; only live actions are numbered.
 
 - A `user_message_chunk` with a new `messageId` begins a turn: `chat/turnStarted` with the turn's
   ID, the message's text, and the update's `gorynych/origin`, `gorynych/sender`,
-  `gorynych/fromSessionId` and `gorynych/opinion` in the message's `_meta`. AHP cannot add to a
+  `gorynych/fromSessionId` and mailbox metadata in the message's `_meta`. AHP cannot add to a
   message once its turn started, so the face holds the chunks of one message until another kind
   of update comes, the replay ends, or 100 ms pass. Non-text blocks are left out of the message
   in step 1.
@@ -376,7 +376,7 @@ Small additions to the ACP side, each in [service-protocol.md](service-protocol.
 
 - **Step 1** (built). `gorynych/requests: false` in a client's `initialize` `_meta`: the conductor
   routes no agent → client request (approval, form) to that client. And the end mark for service
-  turns too (an opinion, a report, a spawn's first prompt delivered as a turn): each gets a prompt ID
+  turns too (a message, a report, a spawn's first prompt delivered as a turn): each gets a prompt ID
   of the service's own, `service-<messageId>`, on its user message and its prompt, and its end is
   marked with it as a client's prompt's is; one that goes on in a host a restart leaves running is
   marked by the next service, from the host's report. A client's prompt without an ID gets one of

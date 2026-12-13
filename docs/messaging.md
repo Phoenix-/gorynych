@@ -144,7 +144,7 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 **Status:** specified 2026-12-08; stages 1 and 2 are built. The durable hold gates
 mailbox turns, steering and child report delivery. On a client prompt, eligible held
 mail is steered as a same-sender batch where supported, otherwise delivered through the ordinary queue after the turn.
-Legacy synchronous opinion requests wait for the user to resume the session. Held send and reply
+Held send and reply
 receipts identify the user or parent hold; senders with waiting mail get one queued service notice per hold.
 Notice obligations survive restart and retry if mailbox capacity or storage is unavailable.
 For a machine sender, an original return route pruned after its 24-hour retention cannot

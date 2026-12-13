@@ -45,7 +45,7 @@ public sealed class CodexPeerEndToEndTests
         {
             var route = new PeersServer.ServiceRoute(async _ => (await TestClient.ConnectAsync(service)).Rpc, "fixture");
             using var http = new HttpClient();
-            return (JsonObject)await PeersServer.CallAsync(http, route, service.Store.Get(session)!.PeerToken, null, "reply_message",
+            return (JsonObject)await PeersServer.CallAsync(route, service.Store.Get(session)!.PeerToken, "reply_message",
                 new JsonObject { ["message_id"] = id, ["text"] = scenario == "refused" ? "" : "explicit answer" }, CancellationToken.None, peerTurnReplies: true);
         };
         var body = scenario == "explicit" ? "peer-live-reply" : scenario == "refused" ? "peer-live-reply-refused" : scenario == "empty" ? "peer-empty" : "ordinary";

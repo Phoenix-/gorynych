@@ -111,7 +111,6 @@ public sealed class ServiceSettingsTests
         Assert.IsNull(defaults.Ahp.Port);
         Assert.AreEqual(OperatingSystem.IsWindows() || OperatingSystem.IsLinux(), defaults.RunHosts);
         Assert.IsTrue(defaults.PeerTurnReplies);
-        Assert.IsTrue(defaults.HostedPeerTurnReplies);
         Assert.IsEmpty(defaults.UpstreamAcpV2);
         Assert.IsEmpty(defaults.PersistentServiceArguments());
 

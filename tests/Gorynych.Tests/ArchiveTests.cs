@@ -57,10 +57,6 @@ public sealed class ArchiveTests
 
     static string[] Ids(ListSessionsResponse list) => list.Sessions.Select(s => s.SessionId).ToArray();
 
-    static Task<JsonNode?> AskAsync(TestClient client, string token, string target) =>
-        client.Rpc.SendRequestAsync("_gorynych/opinion",
-            new JsonObject { ["sessionId"] = target, ["text"] = "Done?", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
-
     static Task<JsonNode?> SpawnAsync(TestClient client, string token, string agent, string prompt) =>
         client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn, new JsonObject
         {

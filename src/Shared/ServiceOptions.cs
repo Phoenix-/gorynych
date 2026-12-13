@@ -66,8 +66,6 @@ internal sealed record ServiceOptions
 
     internal IReadOnlyList<(string Name, string? Value)> ExplicitOptions { get; init; } = [];
 
-    internal bool HostedPeerTurnReplies => PeerTurnReplies;
-
     internal string? UpstreamExecutable(string adapter) =>
         adapter == "claude-acp" ? ClaudeAcpExecutable : CodexAcpExecutable;
 

@@ -256,6 +256,17 @@ public sealed class OutsideTests
     }
 
     [TestMethod]
+    public void ReadSessionLabelsMailboxMessagesWithoutCallingThemOpinions()
+    {
+        var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "peer", [GorynychProtocol.MetaMailboxMessage] = "message-1" };
+        var page = SessionReader.Read([User("hello", "u1", meta)], null, 20, false);
+        var record = new SessionRecord { SessionId = "s1", Agent = "kimi" };
+        var text = OutsideService.ReadSessionText(new Conductor.SessionRead(record, Live: false, page, InProgress: false, Trimmed: false), newest: true);
+        StringAssert.Contains(text, "\u00b7 message\nhello");
+        Assert.IsFalse(text.Contains("opinion", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public void ReadSession_LabelsWhereEachUserMessageCameFrom()
     {
         static JsonObject Origin(string origin) => new() { [GorynychProtocol.MetaOrigin] = origin };

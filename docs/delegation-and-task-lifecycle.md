@@ -68,15 +68,18 @@ their complexity:
 - Explicit `delegate_task`: 31 calls against 2,257 `send_message` calls. A message to an
   immediate child now continues its assignment.
 
-The completion owner, group observation, automatic pilot, completion claims and their private
-host bridge have been removed. Report-note and peer-turn delivery retain their independent
+On 13 December 2026 the completion owner, group observation, automatic pilot, completion
+claims and their private host bridge were removed. Report-note and peer-turn delivery retain their independent
 handoff protections. Old `completion-host-ledger.json` and `completion-auto-pilot-*` files are
 left on disk unused, as is `reply-reminders.json`. Old mailbox completion claims, receipts,
-streams and reply waits are ignored;
-messages and assignments remain available. Continuation and reply-wait APIs and internals have
-been removed; older report identities remain readable. The legacy synchronous messaging methods and their internal recovery are removed. The background-task registration method and listing have been
-removed, while session activity remains available.
-See [messaging](messaging.md) and [report storage](report-storage.md) for delivery details.
+streams and reply waits are ignored; messages and assignments remain available. Continuation
+and reply-wait APIs and internals were removed; older report identities remain readable. Legacy
+synchronous messaging and its internal recovery, and background-task registration and listing,
+were removed. Session activity remains available.
+The retired settings keys ignored on load are `peerTurnReplies`, `completionAuto`,
+`completionProject`, `completionGroup`, `completionInstance`, `completionObserveProject`,
+`completionObserveGroup` and `completionObserveInstance`. See [messaging](messaging.md)
+and [report storage](report-storage.md) for delivery details.
 
 ## Peer-turn results
 

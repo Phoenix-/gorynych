@@ -1003,7 +1003,7 @@ sealed partial class CodexAgent : IAsyncDisposable
             case GorynychProtocol.MethodGenerateTitle:
                 return StartTitleGeneration(request);
             default:
-                // No live-note path (_gorynych/opinion, _gorynych/note): the service asks in a turn.
+                // No live-note path (_gorynych/note): the service delivers a report in a turn.
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
         }
     }

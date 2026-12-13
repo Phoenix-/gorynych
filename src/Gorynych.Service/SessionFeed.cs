@@ -517,7 +517,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <summary>One resume or load of the session in its agent at a time.</summary>
     public SemaphoreSlim OpenGate { get; } = new(1, 1);
 
-    /// <summary>One prompt turn at a time: the user's turns and opinion requests delivered as turns.</summary>
+    /// <summary>One prompt turn at a time: the user's turns and mailbox messages delivered as turns.</summary>
     public SemaphoreSlim TurnGate { get; } = new(1, 1);
 
     readonly Lock promptCancelGate = new();
@@ -558,7 +558,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>
     /// True while the turn that holds <see cref="TurnGate"/> is a client's prompt; false for a
-    /// service turn (an opinion request, a report) and a spawned session's first turn. A client's
+    /// service turn (a message or report) and a spawned session's first turn. A client's
     /// <c>session/close</c> cancels only a client's turn.
     /// </summary>
     public bool ClientTurn
