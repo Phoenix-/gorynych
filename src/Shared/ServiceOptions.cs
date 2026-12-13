@@ -40,13 +40,6 @@ internal sealed record ServiceOptions
     public bool NoChannel { get; set; }
     public bool NoPeers { get; set; }
     public bool PeerTurnReplies { get; set; } = true;
-    public bool CompletionAuto { get; set; }
-    public string? CompletionProject { get; set; }
-    public string? CompletionGroup { get; set; }
-    public string? CompletionInstance { get; set; }
-    public string? CompletionObserveProject { get; set; }
-    public string? CompletionObserveGroup { get; set; }
-    public string? CompletionObserveInstance { get; set; }
 
     // Configuration stores scalar values as text. These properties retain the file's wire shapes
     // for the generated binder; callers use the typed members below.
@@ -65,13 +58,6 @@ internal sealed record ServiceOptions
         _ => OperatingSystem.IsWindows() || OperatingSystem.IsLinux(),
     };
 
-    internal (string Project, string Group, string Instance)? CompletionScope =>
-        Scope(CompletionProject, CompletionGroup, CompletionInstance);
-    internal (string Project, string Group, string Instance)? CompletionObservationScope =>
-        Scope(CompletionObserveProject, CompletionObserveGroup, CompletionObserveInstance);
-    static (string, string, string)? Scope(string? project, string? group, string? instance) =>
-        project is not null && group is not null && instance is not null ? (project, group, instance) : null;
-
     internal static void ValidateOfferedAgent(string? defaultAgent, string[]? offered)
     {
         if (defaultAgent is { } agent && (!CommandLine.AdapterNames.Contains(agent) || offered is not null && !offered.Contains(agent)))
@@ -80,8 +66,7 @@ internal sealed record ServiceOptions
 
     internal IReadOnlyList<(string Name, string? Value)> ExplicitOptions { get; init; } = [];
 
-    // A conductor defaults to replies, but an older conductor may start a host without the flag.
-    internal bool HostedPeerTurnReplies => PeerTurnReplies && ExplicitOptions.Any(x => x.Name == "--peer-turn-replies");
+    internal bool HostedPeerTurnReplies => PeerTurnReplies;
 
     internal string? UpstreamExecutable(string adapter) =>
         adapter == "claude-acp" ? ClaudeAcpExecutable : CodexAcpExecutable;
@@ -105,9 +90,8 @@ internal sealed record ServiceOptions
     {
         var args = new List<string>();
         var upstreamV2 = UpstreamAcpV2.Contains(adapter);
-        // Emit the default or disabled value so the host computes the same generation.
-        if (adapter is "claude" or "codex" || adapter == "claude-acp" && upstreamV2)
-            args.Add(PeerTurnReplies ? "--peer-turn-replies" : "--no-peer-turn-replies");
+        if (!PeerTurnReplies && (adapter is "claude" or "codex" || adapter == "claude-acp" && upstreamV2))
+            args.Add("--no-peer-turn-replies");
         switch (adapter)
         {
             case "claude":

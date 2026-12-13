@@ -89,7 +89,7 @@ internal sealed partial class MailboxStore
             if ((string?)row["peerTurn"]?["settlementPin"] != reportId) return false;
             var copy = entries.DeepClone().AsArray(); var target = copy.OfType<JsonObject>().First(e => PeerTurnMatches(e, turn));
             target["peerTurn"]!.AsObject().Remove("settlementPin"); target["peerTurn"]!["retentionAck"] = reportId;
-            Save(copy, next, completionClaimId: "peer-retention:" + reportId); return true;
+            Save(copy, next, recoveryWriteId: "peer-retention:" + reportId); return true;
         }
     }
 
@@ -120,7 +120,7 @@ internal sealed partial class MailboxStore
             state["state"] = "outcome_unknown"; state["outcome"] = outcome; state["unknownReason"] = reason;
             state["reportId"] = reportId; state["settlementPin"] = reportId; state["mailboxIncarnation"] = incarnation;
             if (witnessedAcceptedId is not null) state["witnessedAcceptedId"] = witnessedAcceptedId;
-            Save(copy, next, completionClaimId: "peer-unknown:" + reportId, newPeerMailboxIncarnation: incarnation);
+            Save(copy, next, recoveryWriteId: "peer-unknown:" + reportId, newPeerMailboxIncarnation: incarnation);
             return state.DeepClone().AsObject();
         }
     }
@@ -208,7 +208,7 @@ internal sealed partial class MailboxStore
                     ["peerAutoReply"] = true, ["approvedFullAccess"] = false, ["delivered"] = false });
                 state["state"] = "automatic_reply_accepted"; state["automaticReplyId"] = replyId;
             }
-            Save(copy, sequence, trimmed, completionClaimId: "peer-settlement:" + turn.MessageId, newPeerMailboxIncarnation: incarnation);
+            Save(copy, sequence, trimmed, recoveryWriteId: "peer-settlement:" + turn.MessageId, newPeerMailboxIncarnation: incarnation);
             var result = state.DeepClone().AsObject();
             if ((string?)state["state"] == "automatic_reply_attempted")
             {

@@ -23,15 +23,9 @@ public sealed class ConductorOptions
     internal Func<Task>? BeforeStoppingAgentsForTests { get; init; }
     public string? DefaultAgent { get; init; }
     public IReadOnlyCollection<string>? OfferedAgents { get; init; }
-    internal (string Project, string Group, string Instance)? CompletionConfiguration { get; init; }
-    internal bool CompletionAuto { get; init; }
     internal bool TestPeerTurnRouting { get; init; }
     internal bool PeerTurnReplies { get; init; }
     internal Func<bool>? DeferPeerAdmissionForTests { get; init; }
-    internal TimeSpan CompletionAutoSweepInterval { get; init; } = TimeSpan.FromSeconds(15);
-    internal (string Project, string Group, string Instance)? CompletionObservationConfiguration { get; init; }
-    internal string? TestCompletionLedgerPath { get; init; }
-    internal TimeSpan? TestCompletionObservationTimeout { get; init; }
 
     /// <summary>
     /// Per-agent choices for new sessions, from <c>session-defaults.json</c> in the data folder.
@@ -170,17 +164,6 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly Dictionary<string, AgentHost> agents = new(StringComparer.Ordinal);
     readonly SessionStore store;
     readonly UiMetadataStore uiMetadata;
-    readonly (string Project, string Group, string Instance)? completionScope;
-    readonly (string Project, string Group, string Instance)? completionObservationScope;
-    internal bool CompletionScopeIsCurrent
-    {
-        get
-        {
-            if (completionScope is not { } scope) return false;
-            try { return uiMetadata.GroupForInstance(scope.Instance) is not null; }
-            catch (Exception e) when (e is InvalidOperationException or ArgumentException or System.Text.Json.JsonException) { return false; }
-        }
-    }
     internal UiMetadataStore UiMetadata => uiMetadata;
     readonly SemaphoreSlim uiMetadataGate = new(1, 1);
     const string AttributesKey = GorynychProtocol.MetaAttributes;
@@ -279,18 +262,6 @@ public sealed partial class Conductor : IAsyncDisposable
         foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
             recoveredHeldSpawns.TryAdd(r.SessionId, 0);
         uiMetadata = new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
-        if (options.CompletionConfiguration is { } configured &&
-            !string.IsNullOrWhiteSpace(configured.Project) && configured.Project.Length <= 512 &&
-            !string.IsNullOrWhiteSpace(configured.Group) && configured.Group.Length <= 256 &&
-            Guid.TryParseExact(configured.Instance, "N", out _) && configured.Instance == configured.Instance.ToLowerInvariant())
-            completionScope = configured;
-        if (options.CompletionObservationConfiguration is { } observed &&
-            !string.IsNullOrWhiteSpace(observed.Project) && observed.Project.Length <= 512 &&
-            !string.IsNullOrWhiteSpace(observed.Group) && observed.Group.Length <= 256 &&
-            Guid.TryParseExact(observed.Instance, "N", out _) && observed.Instance == observed.Instance.ToLowerInvariant())
-            completionObservationScope = observed;
-        if (options.CompletionConfiguration is not null && !CompletionScopeIsCurrent)
-            ServiceLog.Warn("completion reminder: configured group instance is unavailable; disabled");
         reminderPolicy = ReplyReminderPolicy.Load(Path.Combine(options.DataDirectory, "reply-reminders.json"), out reminderPolicyStatus);
         startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
         foreach (var a in adapters) agents[a.Name] = new AgentHost(a, this);
@@ -318,7 +289,6 @@ public sealed partial class Conductor : IAsyncDisposable
         machinePeers.Start();
         ReconcileSpawnParentNotices();
         StartReminderSweep();
-        StartCompletionAutoSweep();
         Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
         foreach (var session in recoveredHeldSpawns.Keys)
             if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
@@ -663,7 +633,6 @@ public sealed partial class Conductor : IAsyncDisposable
         if (removed.ContainsKey(sessionId) || store.Get(sessionId) is not { Deleted: false } record
             || !agents.TryGetValue(record.Agent, out var host)) return Move.Stay;
         if (host.RouteOf(sessionId) is not { Current: false } stale) return Move.Done;
-        if (await HoldCompletionForCleanupAsync(sessionId, ct)) return Move.Stay;
         var feed = Feed(sessionId);
         if (!OpensElsewhere(stale, feed)) return Move.Stay;
         if (!stale.CanClose) return await TryStopWholeAsync(host, stale, holdingTurn ? sessionId : null);
@@ -723,9 +692,6 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <param name="turnHeldFor">The session whose turn the caller holds, for a prompt in it.</param>
     internal async Task<Move> TryStopWholeAsync(AgentHost host, HostLink link, string? turnHeldFor)
     {
-        // Check all sessions before marking the host stopping; no session gate is held across status RPC.
-        foreach (var session in host.SessionsOf(link))
-            if (await HoldCompletionForCleanupAsync(session, cleanupStop.Token)) return Move.Stay;
         // Another stop of it is on its way, or it is gone: the session stays where it is open now.
         if (!host.BeginStop(link)) return turnHeldFor is not null && host.RouteOf(turnHeldFor) != link ? Move.Done : Move.Stay;
         var held = new List<(SessionFeed Feed, bool Turn)>();
@@ -2523,7 +2489,7 @@ public sealed partial class Conductor : IAsyncDisposable
             throw new JsonRpcException(JsonRpcException.InternalError, migrationError);
         static string Required(JsonNode? p, string key) => p?[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrEmpty(s)
             ? s : throw new JsonRpcException(JsonRpcException.InvalidParams, $"{key} is required");
-        var held = false; var fenced = false; var applied = false;
+        var held = false;
         await uiMetadataGate.WaitAsync(ct); held = true;
         try
         {
@@ -2555,24 +2521,6 @@ public sealed partial class Conductor : IAsyncDisposable
             if (client.ServiceGroups && method == GorynychProtocol.MethodAttributesPatch &&
                 parameters?["patch"]?[GorynychProtocol.MetaGroup] is JsonObject modernGroup && modernGroup.ContainsKey("projectKey"))
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "Service group reference must contain only groupId");
-            var targetGroup = method == GorynychProtocol.MethodGroupsDelete ? (string?)parameters?["groupId"] :
-                method == GorynychProtocol.MethodAttributesPatch ? (string?)parameters?["patch"]?[GorynychProtocol.MetaGroup]?["groupId"] : null;
-            var targetInstance = targetGroup is null ? null : uiMetadata.InstanceForGroup(targetGroup);
-            var pending = BeginCompletionMembershipMutation(method, parameters, out fenced);
-            string? verdict = null;
-            if (fenced && pending is not null)
-            {
-                uiMetadataGate.Release(); held = false;
-                if (BeforeCompletionPolicyAbortForTests is { } barrier) await barrier().WaitAsync(ct);
-                verdict = await AbortCompletionPolicyAsync(pending.Owner, pending.AssignmentId, pending.Assignee,
-                    pending.Generation, pending.AttemptId, ct);
-                await uiMetadataGate.WaitAsync(ct); held = true;
-            }
-            if (fenced) ConfirmCompletionMembershipMutation(pending, verdict);
-            if (legacySession is not null && !JsonNode.DeepEquals(legacyMembershipBefore, uiMetadata.Get(legacySession)[GorynychProtocol.MetaGroup]))
-                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Membership changed during mutation; retry");
-            if (targetGroup is not null && uiMetadata.InstanceForGroup(targetGroup) != targetInstance)
-                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Group changed during mutation; retry");
             switch (method)
             {
                 case GorynychProtocol.MethodAttributesGet:
@@ -2586,7 +2534,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     patch = patch.DeepClone().AsObject();
                     var attributes = uiMetadata.Patch(id, patch);
                     await PublishAttributesAsync(record, attributes);
-                    applied = true; return new JsonObject { ["attributes"] = AttributesFor(client, attributes) };
+                    return new JsonObject { ["attributes"] = AttributesFor(client, attributes) };
                 }
                 case GorynychProtocol.MethodGroupsList:
                     return new JsonObject { ["groups"] = client.ServiceGroups ? uiMetadata.List("") : uiMetadata.LegacyList(Required(parameters, "projectKey")) };
@@ -2607,13 +2555,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     var project = client.ServiceGroups ? "" : Required(parameters, "projectKey");
                     var requested = Required(parameters, "groupId");
                     var idToDelete = requested;
-                    if (idToDelete is null) { applied = true; return new JsonObject(); }
+                    if (idToDelete is null) { return new JsonObject(); }
                     var projects = uiMetadata.LegacyProjectsFor(idToDelete);
                     var affected = uiMetadata.Delete(project, idToDelete, out var changed);
                     foreach (var id in affected)
                         if (store.Get(id) is { Deleted: false } record) await PublishAttributesAsync(record, uiMetadata.Get(id));
                     if (changed) NotifyGroups(projects);
-                    applied = true; return new JsonObject();
+                    return new JsonObject();
                 }
                 case GorynychProtocol.MethodGroupsMove:
                 {
@@ -2632,7 +2580,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
         }
         catch (ArgumentException e) { throw new JsonRpcException(JsonRpcException.InvalidParams, e.Message); }
-        finally { if (held) uiMetadataGate.Release(); if (fenced) EndCompletionMembershipMutation(applied); }
+        finally { if (held) uiMetadataGate.Release(); }
     }
 
     void NotifyGroups(IEnumerable<string> projects)
@@ -4493,10 +4441,6 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         var modeChange = request.Method is AcpMethods.Agent.SessionSetConfigOption or AcpMethods.Agent.SessionSetMode;
         var settingsChange = modeChange || request.Method == "session/set_model";
-        var pilot = modeChange ? await BeginCompletionParticipantPolicyAsync(sessionId, ct) : default;
-        var pilotApplied = false;
-        try
-        {
         using var use = await UseAsync(sessionId, ct);
         if (settingsChange && use.Record.Agent is ("claude-acp" or "codex-acp") && BeforeUpstreamSettingForTests is { } beforeSetting)
             await beforeSetting();
@@ -4515,7 +4459,6 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         try
         {
-            if (pilot.Fenced) ConfirmCompletionMembershipMutation(pilot.Saved, pilot.Verdict);
             if (configV2)
             {
                 var setting = V2ClientProjection.ConfigChange(request.Params!.AsObject(), use.Feed.State(), out var method);
@@ -4566,13 +4509,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (options.AcpV2) await use.Feed.PublishV2ConfigurationAsync();
                     break;
             }
-            pilotApplied = true;
             return configV2 ? V2ClientProjection.SessionResult(use.Feed.State()) : response;
         }
         finally { if (settingsChange) use.Feed.ReminderModeGate.Release(); }
-        }
-        finally { if (pilot.Fenced) EndCompletionMembershipMutation(pilotApplied); }
     }
+
+    internal Task CancelSessionAsync(string sessionId, JsonNode? parameters) =>
+        ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, sessionId, "client");
 
     internal async Task ForwardNotificationAsync(string method, JsonNode? @params, string sessionId, string cancelOrigin = "service")
     {
@@ -4702,7 +4645,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
             throw BackgroundCloseUnavailable();
         feed.CancelV2Prompts();
-        try { await CompletionUserCancelAsync(sessionId, new JsonObject { ["sessionId"] = sessionId }, "service"); }
+        try { await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }, sessionId, "service"); }
         catch (IOException) when (store.Get(sessionId) is not { } current || HostOf(current).RouteOf(sessionId) is null)
         {
             // The loss path supplies the final state if the connection closed while cancelling.
@@ -4822,7 +4765,6 @@ public sealed partial class Conductor : IAsyncDisposable
         if (record.SwitchedOpenPending || feed.Users > 0 || feed.Clients().Length > 0 ||
             feed.TurnRunning || feed.PendingRequests > 0 || feed.Asking > 0 || feed.HasBackgroundWork || feed.HasSteeringInFlight)
             return Blocked();
-        if (await HoldCompletionForCleanupAsync(record.SessionId, ct)) return Blocked();
         var old = HostOf(record);
         // Settle a recorded host only when it is confirmed gone. A live but disconnected
         // host must reattach before ownership can be transferred.
@@ -6081,7 +6023,6 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task UnloadIfIdleAsync(SessionFeed feed, long timer)
     {
         var sessionId = feed.SessionId;
-        if (await HoldCompletionForCleanupAsync(sessionId, cleanupStop.Token)) return;
         await feed.LifeGate.WaitAsync(cleanupStop.Token);
         try
         {
@@ -6117,7 +6058,6 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         try
         {
-            if (await HoldCompletionForCleanupAsync(feed.SessionId, cleanupStop.Token)) return;
             await feed.LifeGate.WaitAsync(cleanupStop.Token);
             try
             {
@@ -6142,16 +6082,8 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feeds.TryGetValue(sessionId, out var feed) && feed.HasBackgroundWork) return;
         if (store.Get(sessionId) is not { } record || !agents.TryGetValue(record.Agent, out var host)) return;
         if (host.RouteOf(sessionId) is not { CanClose: true } on) return;
-        lock (completionPilotGate)
-        {
-            if (CompletionPendingOnRoute(sessionId, on, out _) || !completionAutoClosing.Add(sessionId)) return;
-        }
-        try
-        {
-            await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token);
-            ServiceLog.Info($"{record.Agent} {sessionId}: unloaded from its agent, {why(host)}");
-        }
-        finally { lock (completionPilotGate) completionAutoClosing.Remove(sessionId); }
+        await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token);
+        ServiceLog.Info($"{record.Agent} {sessionId}: unloaded from its agent, {why(host)}");
     }
 
     /// <summary>The line before a spawned session's task: the words that follow are the parent's.</summary>
@@ -6207,10 +6139,6 @@ public sealed partial class Conductor : IAsyncDisposable
         string? from = null;
         if ((string?)request.Params?["_meta"]?[GorynychProtocol.MetaPeerToken] is { } token)
             from = peerTokens.TryGetValue(token, out var sid) ? sid : throw new JsonRpcException(JsonRpcException.InvalidRequest, "Unknown peer token");
-        var pilot = await BeginCompletionParticipantPolicyAsync(target, ct);
-        var pilotApplied = false;
-        try
-        {
         SessionUse use;
         try
         {
@@ -6229,7 +6157,6 @@ public sealed partial class Conductor : IAsyncDisposable
             await archiveGate.WaitAsync(ct);
             try
             {
-                if (pilot.Fenced) ConfirmCompletionMembershipMutation(pilot.Saved, pilot.Verdict);
                 record = store.Get(target) is { Deleted: false } now ? now : throw NotFound(target);
                 changed = record.Archived != archived;
                 if (changed)
@@ -6253,10 +6180,8 @@ public sealed partial class Conductor : IAsyncDisposable
             if (changed && !archived) { QueueReportDeliveries(target); QueueMailbox(target); }
             var result = new JsonObject();
             if (from is not null) result["text"] = ArchiveText(record, archived, changed, self: from == target);
-            pilotApplied = true; return result;
+            return result;
         }
-        }
-        finally { if (pilot.Fenced) EndCompletionMembershipMutation(pilotApplied); }
     }
 
     /// <summary>What <c>archive_session</c> and <c>restore_session</c> tell the agent: which session, and what it means now.</summary>
@@ -7607,7 +7532,6 @@ public sealed partial class Conductor : IAsyncDisposable
         lock (restartGate) cleanupStop.Cancel();
         Volatile.Read(ref reclaimSweep)?.Dispose();
         reminderTimer?.Dispose();
-        completionAutoTimer?.Dispose();
         try { await Task.WhenAll(autoTitleTasks.Keys).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) { ServiceLog.Warn($"generated titles at exit: {e.Message}"); }
         try { await Task.WhenAll(cleanups.Keys).WaitAsync(TimeSpan.FromSeconds(5)); }

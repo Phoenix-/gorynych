@@ -60,7 +60,7 @@ internal sealed partial class MailboxStore
             if (assignments.Any(p => p.Value?["completionReminder"] is not null))
                 throw new InvalidOperationException("Legacy completion claim prevents stream initialization");
             var stream = Guid.NewGuid().ToString("N");
-            Save(entries.DeepClone().AsArray(), next, completionClaimId: "__completion_stream__",
+            Save(entries.DeepClone().AsArray(), next, recoveryWriteId: "__completion_stream__",
                 newCompletionStream: stream, newCompletionNext: 0);
             return stream;
         }
@@ -138,7 +138,7 @@ internal sealed partial class MailboxStore
             copy[id]!["completionReminder"] = new System.Text.Json.Nodes.JsonObject
                 { ["attemptId"] = attemptId, ["assignmentRevision"] = revision, ["disposition"] = "handoff_started",
                     ["binding"] = binding.ToJson(), ["stream"] = stream, ["number"] = number };
-            Save(entries.DeepClone().AsArray(), next, assigned: copy, completionClaimId: id, completionClaimStarted: true, receipts: reserved,
+            Save(entries.DeepClone().AsArray(), next, assigned: copy, recoveryWriteId: id, completionClaimStarted: true, receipts: reserved,
                 newCompletionStream: stream, newCompletionNext: number);
             return new(true, new(attemptId, revision, "handoff_started", stream, number));
         }
@@ -244,7 +244,7 @@ internal sealed partial class MailboxStore
                 SetCoordinatorNotice(id, updated, ++sequence, "reminder_ended");
             var receipts = completionReceipts.DeepClone().AsObject(); var key = CompletionReceiptKey(generation, attemptId);
             if ((string?)receipts[key]?["state"] == "reserved") receipts.Remove(key);
-            Save(entries.DeepClone().AsArray(), sequence, assigned: copy, completionClaimId: id, receipts: receipts);
+            Save(entries.DeepClone().AsArray(), sequence, assigned: copy, recoveryWriteId: id, receipts: receipts);
             return true;
         }
     }
@@ -274,7 +274,7 @@ internal sealed partial class MailboxStore
                 SetCoordinatorNotice(id, updated, ++sequence, "reminder_unavailable");
             var receipts = completionReceipts.DeepClone().AsObject(); receipts[key]!["state"] = "unacked";
             receipts[key]!["event"] = "handoff_unknown_at_closure";
-            Save(entries.DeepClone().AsArray(), sequence, assigned: copy, completionClaimId: id, receipts: receipts);
+            Save(entries.DeepClone().AsArray(), sequence, assigned: copy, recoveryWriteId: id, receipts: receipts);
             return true;
         }
     }
@@ -329,7 +329,7 @@ internal sealed partial class MailboxStore
             {
                 assigned = assignments.DeepClone().AsObject(); assigned[id]!["completionReminder"]!["ownerReceiptAcked"] = true;
             }
-            Save(entries.DeepClone().AsArray(), next, assigned: assigned, completionClaimId: id, receipts: receipts);
+            Save(entries.DeepClone().AsArray(), next, assigned: assigned, recoveryWriteId: id, receipts: receipts);
             return true;
         }
     }

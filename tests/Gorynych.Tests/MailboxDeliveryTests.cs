@@ -217,7 +217,7 @@ public sealed class MailboxDeliveryTests
         service.Store.WriteFile = (_, _, _) => { Interlocked.Increment(ref failures); throw new IOException("injected stop write failure"); };
         try
         {
-            await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+            await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
             Assert.IsTrue(Volatile.Read(ref failures) > 0);
             Assert.IsNotNull(service.Store.Get(target.Id)?.Hold);
             Assert.AreEqual(1, service.Store.Get(target.Id)?.HoldNoticeBacklog?.Count);
@@ -249,7 +249,7 @@ public sealed class MailboxDeliveryTests
         Assert.AreEqual(1, a.Prompts.Count(p => p.Contains("user stopped")));
         Assert.AreEqual(1, b.Prompts.Count(p => p.Contains("user stopped")));
         var firstHold = service.Store.Get(target.Id)!.Hold!;
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         var repeatedHold = service.Store.Get(target.Id)!.Hold!;
         Assert.AreEqual(firstHold.Since, repeatedHold.Since); Assert.AreEqual(firstHold.Sequence, repeatedHold.Sequence);
         await Task.Delay(200);
@@ -431,7 +431,7 @@ public sealed class MailboxDeliveryTests
         await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
         var feed = service.Feed(target.Id);
         await feed.ForwardGate.WaitAsync();
-        var cancel = service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        var cancel = service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
         try
@@ -460,7 +460,7 @@ public sealed class MailboxDeliveryTests
         service.BeforeMailboxTurnGateForTests = id => { if (id == "held-late") queueRelease.Wait(TimeSpan.FromSeconds(15)); };
         service.BeforeSteerDispatchForTests = async () => { worker.TrySetResult(); await release.Task; };
         target.Prompt = async (_, _, text) => { if (text == "later") { later.TrySetResult(); await finishLater.Task; } };
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         await Send(client, sender, target.Id, "held mail", "held-late", delivery: "queue");
         var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
@@ -499,7 +499,7 @@ public sealed class MailboxDeliveryTests
             if (text == "resume") { resumeEntered.TrySetResult(); await finishResume.Task; }
             if (text == "later") { laterEntered.TrySetResult(); await finishLater.Task; }
         };
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         await Send(client, sender, target.Id, "held mail", "registered-late", delivery: "queue");
         var resume = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
@@ -598,7 +598,7 @@ public sealed class MailboxDeliveryTests
         var sender = new Peer("alpha"); var target = new Peer("beta");
         await using var service = Create(TestDirs.New(), sender, target);
         await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
-        await service.CompletionUserCancelAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
+        await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
         await Send(client, sender, target.Id, "waiting mail", "release-write-mail", delivery: "queue");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

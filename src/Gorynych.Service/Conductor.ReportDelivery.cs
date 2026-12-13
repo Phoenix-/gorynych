@@ -298,17 +298,7 @@ public sealed partial class Conductor
         }
     }
 
-    bool CanAutoSuperviseCoordinator(string parent, string child, string? originalHost = null, string? originalGeneration = null)
-    {
-        return options.CompletionAuto && CompletionScopeIsCurrent && completionScope is { } scope &&
-            uiMetadata.MemberOfInstance(parent, scope.Instance) &&
-            uiMetadata.MemberOfInstance(child, scope.Instance) &&
-            store.Get(child) is { Deleted: false, Archived: false, Agent: "claude" } &&
-            agents.TryGetValue("claude", out var host) && host.RouteOf(child) is { Current: true, HostId: not null, Generation.Key: not null } route && !route.Rpc.IsClosed &&
-            (originalHost is null || route.HostId == originalHost && route.Generation.Key == originalGeneration) &&
-            route.Info.Meta?[GorynychProtocol.CapHostCompletionGuarded] is JsonValue value &&
-            value.TryGetValue<bool>(out var supported) && supported;
-    }
+    bool CanAutoSuperviseCoordinator(string parent, string child, string? originalHost = null, string? originalGeneration = null) => false;
 
     // Only exact, acknowledged lifecycle delegation captures replace a report wake.
     // Recording the assignment reference first makes a crash before report disposition retryable.

@@ -19,7 +19,7 @@ internal sealed partial class MailboxStore
     readonly Lock gate = new();
     bool publicationUncertain;
     byte[]? committedDigest, recoveryBefore, recoveryAfter;
-    string? recoveryClaimId;
+    string? recoveryWriteId;
     bool recoveryClaimStarted;
     JsonArray entries;
     JsonObject machineReceipts = new();
@@ -140,7 +140,7 @@ internal sealed partial class MailboxStore
             if (replyTo is not null && (string?)waits?[replyTo]?["replyId"] == requestId) { item["coordinatorReply"] = true; item["delivery"] = "queue"; item["forcedQueue"] = true; item["queueReason"] = queueReason == "hold" ? "hold" : "forced"; }
             var admitted = delegation && spawnAssignment is null ? AdmitAssignment(requestId, sender, recipient, text, (string)item["assignmentGeneration"]!, coordinatorLifecycle) : null;
             Save(replacement, next + 1, trimmed, waits, admitted,
-                completionClaimId: peerAcceptance ? "peer-accept:" + requestId : null);
+                recoveryWriteId: peerAcceptance ? "peer-accept:" + requestId : null);
             return item.DeepClone().AsObject();
         }
     }
@@ -264,7 +264,7 @@ internal sealed partial class MailboxStore
             var sequence = next; var trimmed = trimmedThrough;
             var senders = AddHoldNotices(copy, ledger, recipient, hold, targets, ref sequence, ref trimmed);
             if (senders.Length == 0) return [];
-            Save(copy, sequence, trimmed, completionClaimId: "hold-notice:" + holdId, newHoldNoticeLedger: ledger);
+            Save(copy, sequence, trimmed, recoveryWriteId: "hold-notice:" + holdId, newHoldNoticeLedger: ledger);
             return senders;
         }
     }
@@ -532,7 +532,7 @@ internal sealed partial class MailboxStore
             item["started"] = true;
             var updated = WithAssignmentDelivery(id, "started");
             Save(copy, next, waits: WithWaitDelivery(item, "handoff_started"), assigned: updated,
-                completionClaimId: peerTurn is null ? null : "peer-turn:" + id);
+                recoveryWriteId: peerTurn is null ? null : "peer-turn:" + id);
             return true;
         }
     }
@@ -595,7 +595,7 @@ internal sealed partial class MailboxStore
     }
 
     void Save(JsonArray replacement, long sequence, long? trimmed = null, JsonObject? waits = null, JsonObject? assigned = null,
-        string? completionClaimId = null, bool completionClaimStarted = false, JsonObject? receipts = null,
+        string? recoveryWriteId = null, bool completionClaimStarted = false, JsonObject? receipts = null,
         string? newCompletionStream = null, long? newCompletionNext = null, string? newPeerMailboxIncarnation = null,
         JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
@@ -615,11 +615,11 @@ internal sealed partial class MailboxStore
         // incrementally to avoid another mailbox-sized byte array or a persistent DOM clone.
         var json = root.ToJsonString(); var candidateDigest = Utf8Digest(json);
         try { WriteFile(path, json); }
-        catch when (completionClaimId is not null)
+        catch when (recoveryWriteId is not null)
         {
             publicationUncertain = true;
             recoveryBefore = committedDigest; recoveryAfter = candidateDigest;
-            recoveryClaimId = completionClaimId; recoveryClaimStarted = completionClaimStarted;
+            this.recoveryWriteId = recoveryWriteId; recoveryClaimStarted = completionClaimStarted;
             ReconcileCompletionPublicationLocked();
             throw;
         }
@@ -706,11 +706,11 @@ internal sealed partial class MailboxStore
                 if (completionStream is not null && (!Guid.TryParseExact(completionStream, "N", out _) || completionNext < 0))
                     throw new InvalidDataException("Invalid completion stream");
                 // An error after the claim write cannot grant a dispatch, and its delivery is unknown.
-                if (recoveryClaimStarted && assignments[recoveryClaimId!]?["completionReminder"] is JsonObject claim &&
+                if (recoveryClaimStarted && assignments[recoveryWriteId!]?["completionReminder"] is JsonObject claim &&
                     (string?)claim["disposition"] == "handoff_started") claim["disposition"] = "uncertain";
             }
             else return false;
-            publicationUncertain = false; recoveryBefore = null; recoveryAfter = null; recoveryClaimId = null;
+            publicationUncertain = false; recoveryBefore = null; recoveryAfter = null; recoveryWriteId = null;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)

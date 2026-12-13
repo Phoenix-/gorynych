@@ -80,7 +80,7 @@ internal sealed partial class MailboxStore
                 ["approvedFullAccess"] = false, ["machineOrigin"] = holdNotice ? null : origin.DeepClone(), ["delivery"] = "queue" });
             receipts[ReceiptKey(peer, key)] = new JsonObject { ["machine"] = peer, ["fingerprint"] = MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice),
                 ["messageId"] = messageId, ["acceptedAt"] = now.ToString("O"), ["holdNotice"] = holdNotice ? true : null };
-            Save(replacement, next + 1, trimmed, completionClaimId: "machine-accept:" + messageId, newMachineReceipts: receipts);
+            Save(replacement, next + 1, trimmed, recoveryWriteId: "machine-accept:" + messageId, newMachineReceipts: receipts);
             return messageId;
         }
     }
@@ -105,7 +105,7 @@ internal sealed partial class MailboxStore
             var route = new JsonObject { ["machine"] = machine, ["sender"] = sender, ["target"] = target,
                 ["origin"] = origin.DeepClone(), ["fingerprint"] = fingerprint, ["createdAt"] = now.ToString("O") };
             routes[id] = route;
-            Save(entries.DeepClone().AsArray(), next, completionClaimId: "machine-route:" + id, newMachineOutbounds: routes);
+            Save(entries.DeepClone().AsArray(), next, recoveryWriteId: "machine-route:" + id, newMachineOutbounds: routes);
             return route.DeepClone().AsObject();
         }
     }
@@ -124,7 +124,7 @@ internal sealed partial class MailboxStore
             if (receipts.OfType<JsonObject>().Any(r => (string?)r["id"] == acceptedId)) return;
             if (receipts.Count >= 16) state["acceptanceOverflow"] = true;
             else receipts.Add((JsonNode)new JsonObject { ["id"] = acceptedId, ["sequence"] = next + 1 });
-            Save(copy, next + 1, completionClaimId: "machine-reply:" + acceptedId);
+            Save(copy, next + 1, recoveryWriteId: "machine-reply:" + acceptedId);
         }
     }
 
@@ -141,7 +141,7 @@ internal sealed partial class MailboxStore
             }
             if (machineOutbounds.Count >= 10000) throw new InvalidOperationException("Machine return-route storage is full");
             var copy = machineOutbounds.DeepClone().AsObject(); copy[acceptedId] = route.DeepClone();
-            Save(entries.DeepClone().AsArray(), next, completionClaimId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
+            Save(entries.DeepClone().AsArray(), next, recoveryWriteId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
         }
     }
 }

@@ -102,23 +102,21 @@ Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--defaul
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
 [--claude-channels ask|accept|decline] [--omp-executable <path>] [--claude-acp-executable <path>]
 [--codex-acp-executable <path>] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
-[--ahp off|on|<port>] [--no-channel] [--no-peers] [--peer-turn-replies] [--no-peer-turn-replies]
-[--completion-project <key>] [--completion-group <id>] [--completion-instance <uuid>]
-[--completion-observe-project <key>] [--completion-observe-group <id>]
-[--completion-observe-instance <uuid>] [--completion-auto] [--console]`.
+[--ahp off|on|<port>] [--no-channel] [--no-peers] [--no-peer-turn-replies] [--console]`.
 
 Service options may be set in `<data>/settings.json`, a JSON object with camelCase keys corresponding
 to the flags. `pipe`, `data` and `console` remain command-line only. The optional `$schema` key can
 reference [the schema](https://raw.githubusercontent.com/Phoenix-/gorynych/main/docs/schemas/service-settings.schema.json).
 `agents` is an array of names; `upstreamAcpV2` is a boolean or an array of upstream adapter names;
 `unloadAfter` is a number of minutes; `ahp` is `"off"`, `"on"` or an integer port. `acpV2`,
-`noChannel`, `noPeers`, `peerTurnReplies` and `completionAuto` are booleans. Other keys are strings,
+`noChannel` and `noPeers` are booleans. Other keys are strings,
 including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `hosts`, the
-`completion*` scopes and the executable overrides. The schema lists all keys and allowed values.
+executable overrides. The schema lists all keys and allowed values.
 Explicit command-line options override file values and built-in defaults. Detached management
 starters replay remembered arguments as explicit options. The service binds these values to its
 shared [typed options](service-options.md).
-A missing file leaves defaults unchanged. Unknown keys, wrong types, malformed JSON and invalid
+A missing file leaves defaults unchanged. Removed completion keys and `peerTurnReplies` in older
+files are ignored. Unknown keys, wrong types, malformed JSON and invalid
 values stop startup with exit code 2 and a diagnostic on stderr naming the file and, where available,
 the key. Before a detached launch, the starter checks the file against the service arguments and
 reports errors without waiting for the pipe. After an update rollback, the restored build checks its
@@ -2533,7 +2531,7 @@ most a pause while a session opens in its new host
 - `options`: the service options of its adapter (Claude: `--claude-model`, `--claude-transport`,
   `--claude-channels`, `--no-channel`; DSH: `--no-peers`; each upstream ACP adapter:
   its executable override and its own ACP v2 selection). Claude, Codex and Claude ACP in v2 also
-  receive the effective peer turn replies flag, `--peer-turn-replies` or `--no-peer-turn-replies`.
+  receive `--no-peer-turn-replies` when peer turn replies are disabled.
 - The hello carries both, and `slot`: which host of its adapter it is. The adapter-wide host of a
   generation has as slot a short fingerprint of the generation (12 hex digits of a SHA-256 of
   both); a Claude session's host has that fingerprint, a dot and a random part. Each host holds a
@@ -3064,156 +3062,3 @@ Before returning `open_without_recorded_continuation`, the service re-reads the 
 A matching native Codex idle received before `turn/completed` may be retained as an ephemeral observation. The hosted adapter and the host negotiate private support during initialization; each authenticated conductor connection separately advertises and receives host support. Direct adapters and older peers leave it disabled. The adapter's `_gorynych/codex_provisional_idle` confirmation commits under the JSON-RPC write gate after synchronous witness validation; later invalidating ingress queues matching revocation on the same stream. The host validates the exact successful prompt and native history mark and forwards only to the admitted supporting conductor, without buffering or replay. The conductor requires exact delivered, journaled successful delegation terminal and the same route/activity fence. Matching revocation is honored even during history import; confirmation during import is ignored. Reattachment, route change, native EOF and later activity discard the proof. This is an observation at an ordered commit point, not a guarantee about future activity or authority to wake.
 
 Early-idle confirmation is passive evidence as of its ordered guarded publication point. A matching revocation received before or after terminal publication prevents that evidence from being used; the consumer does not infer a result from the private frame alone. This checkpoint uses internal test opt-ins only and is not production negotiation.
-
-
-### Completion reminder notices (legacy internals)
-
-The managed completion tools are no longer advertised. The service methods and guarded handoff remain for compatibility and report delivery pending separate review.
-
-The service advertises `gorynych/completionNotices` in ACP capabilities. A managed
-session may call `_gorynych/list_completion_notices` with an optional `cursor` and
-`limit` (1–100), and `_gorynych/ack_completion_notice` with the exact `assignmentId`,
-`assignee`, `generation`, original `revision`, and `attemptId` from a notice. Both
-require the existing peer token; the owner is resolved by the service and caller-supplied
-identity fields are rejected. A notice says that
-the handoff was unknown when closed, not that no input was sent. Acknowledging it does
-not complete the assignment or grant another attempt.
-
-Peer tokens establish session identity within the service, not human identity or OS
-isolation from other processes running as the same user.
-
-The manual completion reminder is off by default. A service launch may select exactly
-one group instance with all three options `--completion-project <key> --completion-group
-<id> --completion-instance <uuid>`. Creating a group provisions its immutable `instanceId`;
-setting an existing legacy group provisions one. Read the ID from `_gorynych/groups/list`
-and copy it into the launch options. The ID is not a credential. Omitted, incomplete,
-invalid, deleted or stale scope leaves reminder dispatch disabled. Deleting and recreating
-a group changes the instance and does not transfer consent. The service persists the
-explicit launch arguments for the existing restart/start mechanism.
-The project and group options remain required for compatibility, but the current group
-is resolved by immutable `instanceId`, including when migration remapped its old group ID.
-Existing durable claims retain their original serialized binding for host status, abort,
-ACK and reconciliation. Membership and delete fences compare the current instance,
-not the old project/ID pair.
-
-For a hosted service on the same machine, first obtain the exact `instanceId` using the
-existing groups list, then request a graceful `Gorynych.Service.exe restart --pipe <pipe>`.
-After the old service has exited, launch the same build with the same data directory and
-pipe, `--hosts on`, and all three completion options. Hosted turns remain in their hosts
-across a compatible service restart. To disable, repeat the graceful restart and launch
-without the three options. Ensure no other bridge or launcher races that explicit launch
-with older arguments, and check `agentCapabilities._meta["gorynych/completionOwnerTrigger"]`
-afterward. These commands do not install or update the service.
-
-The legacy service method `_gorynych/request_completion_reminder` accepts an assignment ID and exact generation; the service
-derives the caller from its peer token and requires the durable assignment owner and
-current group membership. A confirmed pre-commit abort records `not_sent`; an already
-committed handoff establishes order without changing the assignment outcome. An unresolved
-abort blocks the affected mutation with a retryable error. Pending attempts remain fenced
-by their saved binding even when the launch scope changes or is omitted. An uncertain
-response does not authorize another input.
-
-After an exact durable host ACK or adapter-origin pre-commit abort, a separate private
-retire releases the adapter receipt and its indexes. The host retains the row until it
-durably records retire; a repeated retire whose receipt is absent establishes only capacity
-release, never no-input or permission to resend. The adapter invalidates the matching
-witness under its state lock before retiring an aborted attempt. The host admission
-watermark rejects delayed submits after compaction; restoring an old data-directory backup
-is outside that guarantee. The legacy recovery method is owner-scoped and available
-without opt-in. On the exact current original producer route it pulls status and can record
-an exact ACK, retire the adapter receipt and settle the durable handoff. An unresolved
-result with `nativeTaken: true` means the native process echoed the input; it does not mean
-the assignment was completed or the terminal result is known. After exact original producer
-exit is proved, recovery instead rereads the ledger and settles an exact ACK or abort, or
-closes uncertain evidence with an owner notice. Disconnect is not exit proof. Recovery never
-sends input or completes the assignment. An exact pending attempt can use its authenticated
-original host route for status, ACK and retire even when that host has an older build. This
-does not authorize submit on the stale host. Automatic migration and idle unload first try
-bounded status-only reconciliation and retain that exact route while its receipt is unresolved;
-other sessions may still move. Explicit cancellation, close and maintenance retain their
-normal policy fences.
-
-For a Linux completion handoff the private durable producer identity uses the kernel
-boot ID and the process start ticks from `/proc/<pid>/stat`, scoped to the process ID.
-Both the conductor and host must be able to read the same procfs identity. If either
-cannot, or the identities differ, the guarded path is unavailable. Windows continues
-to use the process creation time. A wall-clock timestamp from an older Linux build is
-not comparable to a kernel identity: a live PID with such a legacy record cannot be
-declared exited merely from a different clock-derived timestamp. An authenticated admitted session route with the same host ID and generation is conservatively
-held against automatic cleanup while such a legacy claim is pending. This veto is not proof
-of producer identity and cannot authorize status, abort, settlement or a resend; a live
-legacy producer remains unresolved without exact evidence.
-This does not alter the public process-start timestamp or authorize a retry.
-
-### Group completion observation pilot
-
-A separate, default-off observation scope may be selected at service launch with
-`--completion-observe-project <key> --completion-observe-group <id>
---completion-observe-instance <uuid>`. Obtain the existing immutable `instanceId`
-from `_gorynych/groups/list`. All three options are required; the instance selects the
-current service-wide group, even after its old group ID was remapped. They do not enable
-the manual reminder or any scheduler. A deleted and
-recreated group has a different instance and requires an explicit new launch scope.
-
-The managed observation tool was removed; the legacy ACP endpoint remains pending separate review.
-
-Each bounded page returns identity, revision, outcome/delivery and continuation states,
-sanitized session activity and a `decision` and `reason`. It omits prompt and report
-text, native payload and credentials. Current supported positive evidence is an exact
-hosted Claude delegation with a same-process settled prompt and complete empty
-background observation. Unknown route, native state, busy/pending input, unsafe mode,
-unsettled prior handoff, or unavailable correlation defer. Durable reply/child waits,
-blocked and terminal outcomes keep their own reasons. Each host pull has a two-second
-bound, and a page has at most sixteen rows. The pulls are sequential: at most 32 seconds
-of RPC timeout per page, plus local processing and transport overhead. For a live team,
-start with `limit: 4` (at most 8 seconds of RPC timeout per page); cancel the request
-if the inspection window ends. A pass performs no claim, native input, assignment update,
-session opening or notification.
-
-For a bounded manual sample, have the coordinator call the tool, page to completion,
-and repeat a small explicitly chosen number of times only while observation is wanted.
-Compare `waiting_reply`, `waiting_child`, `waiting_background`, `explicit_blocked`,
-`recipient_busy_or_pending`, `background_active_or_unconfirmed`,
-`claude_evidence_unknown`, and `evidence_or_assignment_changed` with the separate
-`sessionActivity.state` and `sessionActivity.background` values. For example,
-`requires_action` is session-level intervention evidence, not proof that this assignment
-requires user action. A background value of `unknown` is not an empty inventory. A
-`shadow_candidate` remains a snapshot for review, not an instruction to send.
-
-A candidate is an advisory observation at separately sampled store and route boundaries,
-not permission to dispatch or proof of future idleness. The assignment and relevant
-evidence are rechecked after the host pull; a concurrent change can still occur after
-the last check. Restart or stream replacement can discard ephemeral evidence and turn a
-candidate into a defer. The pass reports only current coordinator-visible assignments;
-paging is ordered by source and assignment ID and is not a transactional snapshot.
-
-### Automatic completion pilot
-
-The automatic completion pilot is off by default and is separate from observation.
-An operator may opt in with `--completion-auto` together with all three existing
-`--completion-project`, `--completion-group` and `--completion-instance` service
-launch options. They select one current immutable group instance; an absent, invalid,
-deleted or recreated scope does not enable a different group. Launch without
-`--completion-auto` to disable automatic attempts. The existing service restart
-persists service arguments; disabling requires a launch without this flag.
-
-A non-overlapping sweep uses the service clock every 15 seconds. It examines a bounded
-page of retained open, delivered delegation assignments, advancing a cursor across
-pages. At most one admitted or uncertain handoff is attempted per sweep. Both owner
-and assignee must be current active members of the selected group. At least 60 seconds
-must have elapsed since the assignee's last observed activity, and the existing live
-hosted Claude observation, mode, route, input, background, continuation and authority
-guards must all pass. The selected generation and revision are rechecked before the
-durable claim. The attempt shares the same claim, guarded dispatch and settlement as
-the authenticated manual request; it neither completes the assignment nor opens a
-session to obtain evidence.
-
-An unresolved earlier handoff defers automatic dispatch, including after restart.
-When exactly one known pending handoff belongs to the selected group instance, a
-sweep reconciles it with its original authenticated host route using a
-three-second RPC budget. The sweep checks the existing receipt, acknowledges and
-retires it when confirmed, and records settlement. It sends no new input. New
-attempts are considered on later ticks. A missing route, a different producer, an
-unconfirmed receipt or a pending handoff from a different group keeps dispatch
-deferred. The owner-only `recover_completion_reminder` operation remains
-available when automatic mode is disabled and for confirmed producer loss.

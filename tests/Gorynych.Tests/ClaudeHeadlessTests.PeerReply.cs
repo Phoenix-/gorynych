@@ -158,7 +158,7 @@ public sealed partial class ClaudeHeadlessTests
         var pipe = "peer-launch-" + Guid.NewGuid().ToString("N");
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "--data", data, "--pipe", pipe, "--hosts", "on", "--no-channel" }) start.ArgumentList.Add(arg);
-        start.ArgumentList.Add(enabled ? "--peer-turn-replies" : "--no-peer-turn-replies");
+        if (!enabled) start.ArgumentList.Add("--no-peer-turn-replies");
         using var process = Process.Start(start)!;
         await using var stream = new System.IO.Pipes.NamedPipeClientStream(".", pipe, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
         await stream.ConnectAsync(15000);
@@ -166,7 +166,7 @@ public sealed partial class ClaudeHeadlessTests
         try
         {
             await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject() });
-            Assert.AreEqual(enabled, RememberedServiceOptions.Read(data).Contains("--peer-turn-replies"));
+            Assert.AreEqual(!enabled, RememberedServiceOptions.Read(data).Contains("--no-peer-turn-replies"));
         }
         finally { await rpc.SendRequestAsync(GorynychProtocol.MethodShutdown, new JsonObject()); await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
         Assert.AreEqual(0, process.ExitCode);

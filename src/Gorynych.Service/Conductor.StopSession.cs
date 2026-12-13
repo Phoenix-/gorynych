@@ -79,7 +79,6 @@ public sealed partial class Conductor
             { persisted = false; ServiceLog.Warn($"{target}: parent hold could not be saved: {e.Message}"); QueueHoldNotices(target); }
         }
         finally { feed.ForwardGate.Release(); }
-        await CompletionAfterCancelAsync(target);
         var result = new JsonObject { ["session_id"] = target, ["status"] = status, ["heldBy"] = "parent",
             ["turnRunning"] = running, ["cancelRequested"] = requested, ["holdPersisted"] = persisted };
         if (cancelError is not null) result["cancelError"] = cancelError;
