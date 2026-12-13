@@ -151,7 +151,7 @@ internal sealed partial class ServiceJsonContext : JsonSerializerContext;
 
 /// <summary>
 /// The service's overlay of sessions: which adapter owns each one, plus the fields the
-/// harness cannot store (for Kimi, a title). Persisted as one small JSON file.
+/// harness cannot store (for Kimi, a title). Uses SQLite after migration, or JSON while deferred.
 /// </summary>
 public sealed partial class SessionStore
 {
@@ -352,11 +352,10 @@ public sealed partial class SessionStore
     }
 
     /// <summary>
-    /// Stamps activity on a session. Streaming produces many updates a second, so a stamp tries
-    /// to write the file at most once per <see cref="TouchSaveInterval"/> after the last attempt
-    /// ended (successful or not), and only once: the next write carries it anyway, and its caller,
-    /// an agent's update on its way in, must not wait out <see cref="AtomicFile"/>'s retries while the
-    /// file is held. Ignores unknown, removed and deleted sessions: an update that arrives before its
+    /// Stamps activity on a session. Streaming produces many updates a second, so writes are coalesced
+    /// at most once per <see cref="TouchSaveInterval"/> after the last attempt ended. SQLite writes
+    /// run in the background; the JSON fallback uses one attempt without file-replacement retries.
+    /// Ignores unknown, removed and deleted sessions: an update that arrives before its
     /// session is recorded must not record it.
     /// </summary>
     public void Touch(string sessionId)
