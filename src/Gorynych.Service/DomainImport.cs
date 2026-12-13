@@ -1,3 +1,4 @@
+using Gorynych.Acp;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
@@ -34,7 +35,7 @@ internal static class DomainImport
             sources.Add((JsonNode)new JsonObject { ["name"] = Path.GetFileName(paths[i]),
                 ["sha256"] = bytes[i] is { } data ? Convert.ToHexString(SHA256.HashData(data)) : null });
         }
-        return sources.ToJsonString();
+        return sources.ToJsonString(AcpJson.TextOptions);
     }
 
     internal static void Mark(SqliteConnection db, SqliteTransaction tx, string domain, string snapshot)

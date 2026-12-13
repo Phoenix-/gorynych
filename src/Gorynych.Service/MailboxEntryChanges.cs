@@ -14,6 +14,11 @@ internal sealed class MailboxEntryChanges(JsonArray entries, int? liveCount = nu
     internal IReadOnlyDictionary<string, JsonObject> Changed => changed;
     internal IReadOnlySet<string> Removed => removed;
     internal IReadOnlyList<JsonObject> Added => added;
+    internal void DiscardUnchanged()
+    {
+        foreach (var (id, row) in changed)
+            if (JsonNode.DeepEquals(entries[positions![id]], row)) changed.Remove(id);
+    }
     internal int Count => legacy ? entries.Count : (liveCount ?? entries.Count) - removed.Count + added.Count;
     internal JsonArray LegacyArray => legacy ? entries : throw new InvalidOperationException("Not a JSON mailbox snapshot");
 

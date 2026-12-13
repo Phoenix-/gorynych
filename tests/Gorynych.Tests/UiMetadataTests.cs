@@ -10,6 +10,32 @@ namespace Gorynych.Tests;
 public sealed class UiMetadataTests
 {
     [TestMethod]
+    public void SqliteUiStoreSkipsAnUnchangedAttributePatch()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
+        var store = new UiMetadataStore(path, sqliteDatabase: db);
+        var patch = new JsonObject { ["label"] = "\u041c\u0435\u0442\u043a\u0430" };
+        store.Patch("s", patch);
+        store.SqliteForTests!.BeforeCommitForTests = () => Assert.Fail("An identical patch must not commit");
+        Assert.IsTrue(JsonNode.DeepEquals(patch, store.Patch("s", patch)));
+        using var connection = StorageDatabase.Open(db);
+        StringAssert.Contains((string)StorageDatabase.Scalar(connection, "SELECT payload_json FROM ui_sessions WHERE session_id='s'")!, (string)patch["label"]!);
+    }
+
+    [TestMethod]
+    public void StaleSqliteUiStoreCannotSkipAnUnchangedAttributePatch()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
+        var first = new UiMetadataStore(path, sqliteDatabase: db);
+        var old = new JsonObject { ["label"] = "old" };
+        first.Patch("s", old);
+        var stale = new UiMetadataStore(path, sqliteDatabase: db);
+        first.Patch("s", new JsonObject { ["label"] = "new" });
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.Patch("s", old));
+        Assert.AreEqual("new", (string?)new UiMetadataStore(path, sqliteDatabase: db).Get("s")["label"]);
+    }
+    [TestMethod]
     public void SqliteUiStoreRejectsStaleWriterAndKeepsGroupDeletionAtomic()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");

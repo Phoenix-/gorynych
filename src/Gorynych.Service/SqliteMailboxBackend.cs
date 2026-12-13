@@ -1,3 +1,4 @@
+using Gorynych.Acp;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
@@ -153,7 +154,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
         foreach (var (id, row) in now)
         {
             if (old.TryGetValue(id, out var previous) && JsonNode.DeepEquals(previous, row)) continue;
-            var json = row.ToJsonString(); using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+            var json = row.ToJsonString(AcpJson.TextOptions); using var cmd = db.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = "INSERT INTO mailbox_entries VALUES($seq,$id,$sender,$recipient,$delivered,$bytes,$json,$now,$terminal) ON CONFLICT(message_id) DO UPDATE SET sequence=excluded.sequence,sender=excluded.sender,recipient=excluded.recipient,delivered=excluded.delivered,logical_bytes=excluded.logical_bytes,payload_json=excluded.payload_json,terminal_at=CASE WHEN excluded.terminal_at IS NULL THEN NULL ELSE coalesce(mailbox_entries.terminal_at,excluded.terminal_at) END";
             cmd.Parameters.AddWithValue("$seq", (long)row["sequence"]!); cmd.Parameters.AddWithValue("$id", id);
             cmd.Parameters.AddWithValue("$sender", (string)row["sender"]!); cmd.Parameters.AddWithValue("$recipient", (string)row["recipient"]!);
@@ -182,7 +183,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
             cmd.Parameters.AddWithValue("$id", id);
             foreach (var field in new[] { "parent", "child", "generation", "status", "delivery", "fingerprint" }) cmd.Parameters.AddWithValue("$" + field, (object?)(string?)row[field] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$revision", (object?)(long?)row["revision"] ?? DBNull.Value); cmd.Parameters.AddWithValue("$sequence", (object?)(long?)row["sequence"] ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$json", payload.ToJsonString()); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$json", payload.ToJsonString(AcpJson.TextOptions)); cmd.ExecuteNonQuery();
             DeleteOperations(db, tx, id);
             if (operations is null) continue;
             foreach (var (op, receipt) in operations)
@@ -192,7 +193,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
                 insert.Parameters.AddWithValue("$id", id); insert.Parameters.AddWithValue("$op", op);
                 insert.Parameters.AddWithValue("$generation", (object?)(string?)receipt?["generation"] ?? DBNull.Value);
                 insert.Parameters.AddWithValue("$revision", (long?)receipt?["expectedRevision"] ?? throw new InvalidDataException("Assignment operation has no revision"));
-                insert.Parameters.AddWithValue("$json", receipt!.ToJsonString()); insert.ExecuteNonQuery();
+                insert.Parameters.AddWithValue("$json", receipt!.ToJsonString(AcpJson.TextOptions)); insert.ExecuteNonQuery();
             }
         }
     }
@@ -214,7 +215,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
             cmd.CommandText = table == "hold_notice_ledger"
                 ? $"INSERT INTO {table}(key,payload_json) VALUES($key,$json) ON CONFLICT(key) DO UPDATE SET payload_json=excluded.payload_json"
                 : $"INSERT INTO {table}(key,peer,payload_json) VALUES($key,$peer,$json) ON CONFLICT(key) DO UPDATE SET peer=excluded.peer,payload_json=excluded.payload_json";
-            cmd.Parameters.AddWithValue("$key", key); cmd.Parameters.AddWithValue("$json", value?.ToJsonString() ?? "null");
+            cmd.Parameters.AddWithValue("$key", key); cmd.Parameters.AddWithValue("$json", value?.ToJsonString(AcpJson.TextOptions) ?? "null");
             if (table != "hold_notice_ledger") cmd.Parameters.AddWithValue("$peer", (object?)(string?)value?["machine"] ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }

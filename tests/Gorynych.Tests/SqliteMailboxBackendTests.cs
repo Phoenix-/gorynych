@@ -1,3 +1,4 @@
+using System.Text;
 using Gorynych.Service;
 
 namespace Gorynych.Tests;
@@ -5,6 +6,39 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class SqliteMailboxBackendTests
 {
+    [TestMethod]
+    public void WritesUnescapedCyrillicAndKeepsExistingEscapedRowsReadable()
+    {
+        const string message = "\u041f\u0440\u0438\u0432\u0435\u0442";
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var box = new MailboxStore(path, sqliteDatabase: db);
+        var old = box.Accept("old", "a", "b", message);
+        var escaped = old.ToJsonString();
+        StringAssert.Contains(escaped, @"\u041F");
+        using (var connection = StorageDatabase.Open(db))
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "UPDATE mailbox_entries SET payload_json=$json,logical_bytes=$bytes WHERE message_id='old'";
+            command.Parameters.AddWithValue("$json", escaped);
+            command.Parameters.AddWithValue("$bytes", Encoding.UTF8.GetByteCount(escaped));
+            command.ExecuteNonQuery();
+        }
+
+        box = new MailboxStore(path, sqliteDatabase: db);
+        var oldRow = box.Find("old")!;
+        Assert.AreEqual(message, (string?)oldRow["text"]);
+        box.SqliteForTests!.BeforeCommitForTests = () => Assert.Fail("Releasing an unclaimed message must not commit");
+        box.ReleaseSteerBatch([oldRow]);
+        box.SqliteForTests.BeforeCommitForTests = null;
+        box.Accept("new", "a", "b", message);
+
+        using var check = StorageDatabase.Open(db);
+        Assert.AreEqual(escaped, StorageDatabase.Scalar(check, "SELECT payload_json FROM mailbox_entries WHERE message_id='old'"));
+        var raw = (string)StorageDatabase.Scalar(check, "SELECT payload_json FROM mailbox_entries WHERE message_id='new'")!;
+        StringAssert.Contains(raw, message);
+        Assert.AreEqual((long)Encoding.UTF8.GetByteCount(raw), StorageDatabase.Scalar(check, "SELECT logical_bytes FROM mailbox_entries WHERE message_id='new'"));
+        Assert.AreEqual(message, (string?)new MailboxStore(path, sqliteDatabase: db).Find("new")!["text"]);
+    }
     [TestMethod]
     public void ReadCheckIndexTracksCommitFailureSettlementAndRestart()
     {
@@ -347,5 +381,18 @@ public sealed class SqliteMailboxBackendTests
         Assert.AreEqual("kept", (string?)reopened.Find("first")!["text"]);
         Assert.IsNull(reopened.Find("second"));
         Assert.IsFalse(File.Exists(path));
+    }
+
+    [TestMethod]
+    public void StaleMailboxCannotSkipAnUnchangedDelta()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var first = new MailboxStore(path, sqliteDatabase: db);
+        var message = first.Accept("first", "a", "b", "message");
+        var stale = new MailboxStore(path, sqliteDatabase: db);
+        first.MarkDelivered("first", "b");
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.ReleaseSteerBatch([message]));
+        Assert.IsTrue((bool?)new MailboxStore(path, sqliteDatabase: db).Find("first")!["delivered"]);
     }
 }

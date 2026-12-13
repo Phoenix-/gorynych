@@ -8,6 +8,37 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void IdenticalUpdateRetriesAnUnwrittenSessionChange(bool sqlite)
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        var backend = sqlite ? SqliteSessionBackend.Import(Path.Combine(dir, "gorynych.db"), path) : null;
+        SessionStore Open() => backend is null ? new SessionStore(path) : new SessionStore(path, backend);
+        var store = Open();
+        store.Update("s", "kimi", record => record.Title = "old");
+        var write = store.WriteFile;
+        store.WriteFile = (_, _, _) => throw new IOException("injected failure");
+        store.Update("s", "kimi", record => record.Title = "new");
+        Assert.AreEqual("new", store.Get("s")!.Title);
+        Assert.AreEqual("old", Open().Get("s")!.Title);
+
+        store.WriteFile = write;
+        store.Update("s", "kimi", record => record.Title = "new");
+        Assert.AreEqual("new", Open().Get("s")!.Title);
+    }
+    [TestMethod]
+    public void SourceGeneratedSessionRecordsUseRelaxedSqliteJson()
+    {
+        const string title = "\u0421\u0435\u0441\u0441\u0438\u044f";
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
+        var backend = SqliteSessionBackend.Import(db, path);
+        new SessionStore(path, backend).Update("s", "kimi", record => record.Title = title, durable: true);
+        using var connection = StorageDatabase.Open(db);
+        StringAssert.Contains((string)StorageDatabase.Scalar(connection, "SELECT record_json FROM sessions WHERE session_id='s'")!, title);
+        Assert.AreEqual(title, backend.ReadAll("s").Single().Title);
+    }
+    [TestMethod]
     public void SessionImportRechecksMarkerAfterPreparingOutsideWriteTransaction()
     {
         var dir = TestDirs.New(); var source = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");

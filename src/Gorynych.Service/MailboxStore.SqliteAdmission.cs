@@ -1,3 +1,4 @@
+using Gorynych.Acp;
 using System.Text.Json.Nodes;
 
 namespace Gorynych.Service;
@@ -237,6 +238,9 @@ internal sealed partial class MailboxStore
         string? newPeerMailboxIncarnation = null, MailboxMapChanges? newMachineReceipts = null,
         MailboxMapChanges? newMachineOutbounds = null, MailboxMapChanges? newHoldNoticeLedger = null)
     {
+        sqlite!.EnsureCertain();
+        // An unchanged row still uses its on-disk size, which may include legacy escapes.
+        changes.DiscardUnchanged();
         ApplySqliteRetention(changes, ref trimmed);
         var beforeRows = new JsonArray(); var afterRows = new JsonArray();
         foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
@@ -251,7 +255,8 @@ internal sealed partial class MailboxStore
         var peer = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
         var after = SqliteSnapshot(afterRows, sequence, trimmed, assignmentDelta?.After ?? empty, receiptDelta?.After ?? empty,
             outboundDelta?.After ?? empty, holdDelta?.After ?? empty, peer);
-        sqlite!.Save(before, after);
+        if (JsonNode.DeepEquals(before, after) && sqlite.IsCurrent()) return;
+        sqlite.Save(before, after);
         try
         {
             var touchedReceipts = newMachineReceipts?.TouchedKeys.ToArray() ?? [];
@@ -273,7 +278,7 @@ internal sealed partial class MailboxStore
             foreach (var row in changes.Changed.Values.Concat(changes.Added))
             {
                 var id = (string)row["id"]!;
-                var size = System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString());
+                var size = System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString(AcpJson.TextOptions));
                 var oldTerminal = sqliteAccounting.TryGetValue(id, out var previous) ? previous.Terminal : null;
                 var terminal = PeerTurnEvictable(row) ? oldTerminal ?? clock.GetUtcNow() : (DateTimeOffset?)null;
                 sqliteAccounting[id] = (size, terminal); sqliteLogicalBytes += size;
@@ -338,7 +343,7 @@ internal sealed partial class MailboxStore
         if (!enforceBounds && changes.Added.Count == 0) return;
         long bytes = sqliteLogicalBytes;
         foreach (var id in changes.Removed.Concat(changes.Changed.Keys)) bytes -= sqliteAccounting[id].Bytes;
-        foreach (var row in changes.Changed.Values.Concat(changes.Added)) bytes += System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString());
+        foreach (var row in changes.Changed.Values.Concat(changes.Added)) bytes += System.Text.Encoding.UTF8.GetByteCount(row.ToJsonString(AcpJson.TextOptions));
         while (changes.Count > capacity || bytes > sqliteByteCapacity)
         {
             var evict = FirstSqliteEvictable(changes);
@@ -349,7 +354,7 @@ internal sealed partial class MailboxStore
             }
             var id = (string)evict["id"]!;
             bytes -= changes.Changed.ContainsKey(id) || changes.Added.Contains(evict)
-                ? System.Text.Encoding.UTF8.GetByteCount(evict.ToJsonString()) : sqliteAccounting[id].Bytes;
+                ? System.Text.Encoding.UTF8.GetByteCount(evict.ToJsonString(AcpJson.TextOptions)) : sqliteAccounting[id].Bytes;
             trimmed = Math.Max(trimmed, (long)evict["sequence"]!); changes.Remove(evict);
         }
     }

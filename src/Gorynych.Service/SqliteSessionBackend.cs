@@ -1,3 +1,4 @@
+using Gorynych.Acp;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -240,7 +241,7 @@ internal sealed class SqliteSessionBackend(string path)
             cmd.Parameters.AddWithValue("$draft", record.Draft ? 1 : 0);
             cmd.Parameters.AddWithValue("$deleted", record.Deleted ? 1 : 0);
             cmd.Parameters.AddWithValue("$archived", record.Archived ? 1 : 0);
-            cmd.Parameters.AddWithValue("$json", json.ToJsonString());
+            cmd.Parameters.AddWithValue("$json", json.ToJsonString(AcpJson.TextOptions));
             cmd.ExecuteNonQuery();
         }
         var state = record.SpawnAssignment;
@@ -276,7 +277,7 @@ internal sealed class SqliteSessionBackend(string path)
             cmd.Parameters.AddWithValue("$status", (object?)(string?)state["status"] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$delivery", (object?)(string?)state["delivery"] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$revision", (object?)(long?)state["revision"] ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$payload", payload.ToJsonString()); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$payload", payload.ToJsonString(AcpJson.TextOptions)); cmd.ExecuteNonQuery();
         }
         var prior = new HashSet<string>(StringComparer.Ordinal);
         using (var cmd = db.CreateCommand())
@@ -301,7 +302,7 @@ internal sealed class SqliteSessionBackend(string path)
             cmd.Parameters.AddWithValue("$id", id); cmd.Parameters.AddWithValue("$op", key);
             cmd.Parameters.AddWithValue("$generation", (object?)(string?)receipt["generation"] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$revision", (long?)receipt["expectedRevision"] ?? throw new InvalidDataException("Receipt revision is missing"));
-            cmd.Parameters.AddWithValue("$json", receipt.ToJsonString()); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$json", receipt.ToJsonString(AcpJson.TextOptions)); cmd.ExecuteNonQuery();
         }
         foreach (var key in prior)
         {

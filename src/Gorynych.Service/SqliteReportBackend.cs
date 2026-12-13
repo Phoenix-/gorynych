@@ -1,3 +1,4 @@
+using Gorynych.Acp;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
@@ -105,7 +106,7 @@ internal sealed class SqliteReportBackend(string path, int bodyLimit, long total
         foreach (var (id, value) in after)
         {
             if (before.TryGetValue(id, out var old) && JsonNode.DeepEquals(old, value)) { next.Add(old.DeepClone()); continue; }
-            var json = value.ToJsonString(); next.Add(JsonNode.Parse(json));
+            var json = value.ToJsonString(AcpJson.TextOptions); next.Add(JsonNode.Parse(json));
             using var cmd = db.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = "INSERT INTO reports VALUES($id,$turn,$child,$parent,$status,$ack,$lease,$created,$json) ON CONFLICT(report_id) DO UPDATE SET turn_key=excluded.turn_key,child_id=excluded.child_id,parent_id=excluded.parent_id,status=excluded.status,producer_ack=excluded.producer_ack,lease_slot=excluded.lease_slot,created=excluded.created,payload_json=excluded.payload_json";
             cmd.Parameters.AddWithValue("$id", id); cmd.Parameters.AddWithValue("$turn", (string)value["identity"]!["turnKey"]!);
