@@ -8,6 +8,44 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    public async Task NativeSnapshotReplacementReachesLiveAndReplayAsReplacement()
+    {
+        var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = Session },
+            _ => new JsonObject(),
+        }));
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() });
+        var updates = new UpstreamV2Updates();
+        foreach (var json in new[] {
+            """{"sessionUpdate":"terminal_update","terminalId":"t"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"Run"}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t","output":{"data":"YWJj"}}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t","output":{"data":"eHl6"}}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t","exitStatus":{"exitCode":0}}"""
+        })
+            if (updates.Convert(JsonNode.Parse(json)!.AsObject()) is { } row)
+                await service.Feed(Session).PublishAsync(row, null, () => { });
+        await LinkHarness.Until(() => client.Rows.Any(row => row["exitStatus"] is not null), "terminal exited");
+        Check(client.Rows.ToArray());
+        await using var replay = await ConnectAsync(service, 2);
+        await replay.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session, ["replayFrom"] = new JsonObject { ["type"] = "start" } });
+        Check(replay.Rows.ToArray());
+
+        static void Check(JsonObject[] rows)
+        {
+            var chunks = rows.Where(row => (string?)row["sessionUpdate"] == "terminal_output_chunk").ToArray();
+            Assert.HasCount(1, chunks);
+            Assert.AreEqual("YWJj", (string?)chunks[0]["data"]);
+            var replacement = rows.Single(row => row["output"] is not null);
+            Assert.AreEqual("terminal_update", (string?)replacement["sessionUpdate"]);
+            Assert.AreEqual("eHl6", (string?)replacement["output"]?["data"]);
+        }
+    }
+    [TestMethod]
     public async Task TerminalExtensionIsProjectedLiveAndOnReplay()
     {
         var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch

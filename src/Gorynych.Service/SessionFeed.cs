@@ -1224,6 +1224,16 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (toolTitles) return toolTitles.GetValueOrDefault(toolCallId)?.DeepClone().AsObject();
     }
 
+    internal string? ClaudeToolName(string toolCallId)
+    {
+        var known = (string?)ToolIdentity(toolCallId)?["_meta"]?["claudeCode"]?["toolName"];
+        if (known is not null) return known;
+        return Journal.ReadAll().OfType<JsonObject>().Reverse()
+            .Where(row => (string?)row["toolCallId"] == toolCallId)
+            .Select(row => (string?)row["_meta"]?["claudeCode"]?["toolName"])
+            .FirstOrDefault(name => name is not null);
+    }
+
     void RememberToolTitle(JsonObject update)
     {
         if ((string?)update["sessionUpdate"] is not ("tool_call" or "tool_call_update")
@@ -1241,7 +1251,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (update.ContainsKey("rawInput"))
                 saved["rawInput"] = update["rawInput"] is JsonObject input
                     ? new JsonObject { ["server"] = IdentityValue(input["server"]), ["tool"] = IdentityValue(input["tool"]) } : null;
-            if (update["_meta"] is JsonObject meta && meta.ContainsKey("claudeCode"))
+            if (update["_meta"] is JsonObject meta && meta["claudeCode"] is JsonObject code && code.ContainsKey("toolName"))
                 saved["_meta"] = new JsonObject { ["claudeCode"] = meta["claudeCode"] is JsonObject claude
                     ? new JsonObject { ["toolName"] = IdentityValue(claude["toolName"]) } : null };
         }

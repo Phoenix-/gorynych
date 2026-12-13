@@ -428,7 +428,7 @@ internal sealed class UpstreamV2Updates
             terminals[id] = terminal = new DisplayTerminal();
         }
 
-        var (output, delta, exited, infoChanged) = terminal.Observe(row);
+        var (output, delta, exited, infoChanged, replace) = terminal.Observe(row);
         // Claude names display terminals after their tool call. Until the tool is
         // announced, save the terminal data for the real announcement.
         var tool = terminalOwners.GetValueOrDefault(id) ?? id;
@@ -436,7 +436,7 @@ internal sealed class UpstreamV2Updates
             return null;
 
         var update = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = tool };
-        terminal.Publish(id, update, output, delta, exited, infoChanged);
+        terminal.Publish(id, update, output, delta, exited, infoChanged, replace);
         return update;
     }
 
@@ -460,7 +460,7 @@ internal sealed class UpstreamV2Updates
 
         JsonObject OutputSnapshot(string id) => new() { ["terminal_id"] = id, ["data"] = text };
 
-        public (string? Output, bool Delta, bool Exited, bool InfoChanged) Observe(JsonObject row)
+        public (string? Output, bool Delta, bool Exited, bool InfoChanged, bool Replace) Observe(JsonObject row)
         {
             var nextCwd = UpdateMetadata.Text(row["cwd"]);
             var nextCommand = UpdateMetadata.Text(row["command"]);
@@ -469,13 +469,15 @@ internal sealed class UpstreamV2Updates
             command = nextCommand ?? command;
             string? output = null;
             var delta = false;
+            var replace = false;
             if (UpdateMetadata.Text(row["output"]?["data"]) is { } snapshot && Decode(snapshot) is { } decoded)
             {
                 var bounded = decoded.Length <= DisplayLimit ? decoded : decoded[..DisplayLimit];
                 // v1 terminals append output. If v2 repeats a snapshot, send only
                 // the suffix that has not already been displayed.
                 var previous = text ?? "";
-                output = bounded.StartsWith(previous, StringComparison.Ordinal) ? bounded[previous.Length..] : bounded;
+                replace = !bounded.StartsWith(previous, StringComparison.Ordinal);
+                output = replace ? bounded : bounded[previous.Length..];
                 text = bounded;
             }
             else if (UpdateMetadata.Text(row["data"]) is { } chunk && Decode(chunk) is { } decodedChunk)
@@ -494,10 +496,10 @@ internal sealed class UpstreamV2Updates
                 exited = !JsonNode.DeepEquals(exit, next);
                 exit = next;
             }
-            return (output is { Length: > 0 } ? output : null, delta, exited, infoChanged);
+            return (output is { Length: > 0 } || replace ? output : null, delta, exited, infoChanged, replace);
         }
 
-        public void Publish(string id, JsonObject tool, string? output = null, bool delta = false, bool exited = false, bool infoChanged = false)
+        public void Publish(string id, JsonObject tool, string? output = null, bool delta = false, bool exited = false, bool infoChanged = false, bool replace = false)
         {
             var meta = tool["_meta"] as JsonObject;
             if (meta is null) tool["_meta"] = meta = [];
@@ -511,13 +513,13 @@ internal sealed class UpstreamV2Updates
                 if (!Announced) exited = exit is not null;
                 Announced = true;
             }
-            if (wasAnnounced && text is not null && (delta || output != text))
+            if (wasAnnounced && text is not null && (replace || delta || output != text))
             {
                 // A plain client needs the full snapshot. A terminal-aware client
                 // receives only the new text in the original snapshot or delta form.
                 meta[SessionFeed.TerminalProjection] = output is null ? null : new JsonObject
                 {
-                    ["data"] = output, ["delta"] = delta,
+                    ["data"] = output, ["delta"] = delta, ["replace"] = replace,
                 };
             }
             if (text is not null)

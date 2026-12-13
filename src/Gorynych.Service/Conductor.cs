@@ -2194,7 +2194,10 @@ public sealed partial class Conductor : IAsyncDisposable
                         return await FormFallback.AskAsync(client, outgoing, fallbackFormId ??= SessionFeed.NewMessageId(), ct);
                     var parameters = outgoing.Params?.DeepClone();
                     if (host.Name == "claude-acp" && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject upstreamCall)
-                        UpstreamClaudeTerminal.Normalize(upstreamCall, store.Get(sessionId)?.Cwd, permission: true);
+                    {
+                        var toolId = (string?)upstreamCall["toolCallId"];
+                        UpstreamClaudeTerminal.Normalize(upstreamCall, store.Get(sessionId)?.Cwd, toolId is null ? null : feed.ClaudeToolName(toolId));
+                    }
                     if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                         SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
                     var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct, foregroundCandidate: root is null);

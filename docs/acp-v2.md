@@ -253,7 +253,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      The v1 terminal extension is projected to standard `terminal_update` and
      `terminal_output_chunk` events on live delivery, replay and catch-up. Terminal
      references stay in tool content; native v2 snapshots use their retained incremental
-     projection so output is not appended twice.
+     projection so output is not appended twice; a native replacement snapshot is sent
+     as authoritative `terminal_update.output` rather than an appended chunk.
      `session/resume` supports a state-only open or `replayFrom: {type:"start"}` and
      `replay_complete`. The bridge forwards the version. Use `gorynych-test --acp-v2`
      to exercise the preview. The v2 initialize response advertises the same

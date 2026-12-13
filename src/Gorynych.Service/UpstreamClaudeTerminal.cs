@@ -4,13 +4,13 @@ namespace Gorynych.Service;
 
 internal static class UpstreamClaudeTerminal
 {
-    internal static void Normalize(JsonObject tool, string? cwd, bool permission = false)
+    internal static void Normalize(JsonObject tool, string? cwd, string? knownToolName = null)
     {
         var meta = tool["_meta"] as JsonObject;
-        var name = (string?)meta?["claudeCode"]?["toolName"];
+        var name = (string?)meta?["claudeCode"]?["toolName"] ?? knownToolName;
         var input = tool["rawInput"] as JsonObject;
         var command = (string?)input?["command"];
-        if ((!permission && name is not ("Bash" or "PowerShell")) || command is null) return;
+        if (name is not ("Bash" or "PowerShell") || command is null) return;
         var description = (string?)meta?["jetbrains"]?["air"]?["commandTitle"];
         if (description is not null) tool["title"] = description;
         if (meta is null) tool["_meta"] = meta = new JsonObject();

@@ -110,6 +110,7 @@ internal static class V2ClientProjection
     internal static IEnumerable<JsonObject> Terminals(JsonObject model)
     {
         if (UpdateMetadata.Text(model["sessionUpdate"]) != "tool_call_update") yield break;
+        var replacement = (bool?)model["_meta"]?[SessionFeed.TerminalProjection]?["replace"] == true;
         var row = model.DeepClone().AsObject();
         SessionFeed.ProjectTerminalOutput(row, takesTerminalOutput: true);
         var meta = row["_meta"] as JsonObject;
@@ -131,8 +132,12 @@ internal static class V2ClientProjection
         foreach (var key in new[] { "terminal_output", "terminal_output_delta" })
             if (meta?[key] is JsonObject output && UpdateMetadata.Text(output["terminal_id"]) is { Length: > 0 } id &&
                 UpdateMetadata.Text(output["data"]) is { } data)
-                yield return new JsonObject { ["sessionUpdate"] = "terminal_output_chunk", ["terminalId"] = id,
-                    ["data"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(data)) };
+            {
+                var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(data));
+                yield return replacement
+                    ? new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = id, ["output"] = new JsonObject { ["data"] = encoded } }
+                    : new JsonObject { ["sessionUpdate"] = "terminal_output_chunk", ["terminalId"] = id, ["data"] = encoded };
+            }
         if (meta?["terminal_exit"] is JsonObject exit && UpdateMetadata.Text(exit["terminal_id"]) is { Length: > 0 } exitId)
         {
             var status = new JsonObject();
