@@ -25,6 +25,13 @@ internal static class SqliteSmoke
         store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "op", "completed", "done", generation: generation);
         var reread = new SessionStore(source, backend).FindSpawnAssignment("assignment", "parent");
         if ((string?)reread?["status"] != "completed") throw new InvalidDataException("SQLite session round-trip failed");
+        var mailboxDirectory = path + ".mailbox"; Directory.CreateDirectory(mailboxDirectory);
+        var mailbox = MailboxStorage.Open(mailboxDirectory);
+        mailbox.Accept("message", "sender", "recipient", "Привет, 世界 🌍");
+        mailbox.MarkDelivered("message", "recipient");
+        var retained = MailboxStorage.Open(mailboxDirectory).Find("message");
+        if ((string?)retained?["text"] != "Привет, 世界 🌍" || (bool?)retained?["delivered"] != true)
+            throw new InvalidDataException("SQLite mailbox round-trip failed");
         Console.WriteLine($"SQLite {StorageDatabase.Scalar(db, "SELECT sqlite_version()")} WAL OK");
         return 0;
     }
