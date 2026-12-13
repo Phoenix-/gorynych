@@ -86,10 +86,12 @@ internal static class StorageDatabase
                     CREATE TABLE mailbox_entries (
                         sequence INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
                         sender TEXT NOT NULL, recipient TEXT NOT NULL, delivered INTEGER NOT NULL,
-                        logical_bytes INTEGER NOT NULL, payload_json TEXT NOT NULL
+                        logical_bytes INTEGER NOT NULL, payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL, terminal_at TEXT
                     );
                     CREATE INDEX mailbox_recipient_sequence ON mailbox_entries(recipient, sequence);
                     CREATE INDEX mailbox_pending ON mailbox_entries(recipient, delivered, sequence);
+                    CREATE INDEX mailbox_terminal_age ON mailbox_entries(terminal_at, sequence) WHERE terminal_at IS NOT NULL;
                     CREATE TABLE mailbox_assignments (
                         assignment_id TEXT PRIMARY KEY, parent_id TEXT, child_id TEXT,
                         generation TEXT, status TEXT, delivery TEXT, revision INTEGER, sequence INTEGER,

@@ -7,7 +7,8 @@ internal sealed partial class MailboxStore
 {
     int assignmentCapacity;
     internal int AssignmentCapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); lock (gate) assignmentCapacity = value; } }
-    JsonObject assignments = new();
+    JsonObject assignmentState = new();
+    JsonObject assignments { get { sqlite?.EnsureCertain(); return assignmentState; } set => assignmentState = value; }
     const int AssignmentOperationLimit = 64;
 
     JsonObject AdmitAssignment(string id, string parent, string child, string text, string generation, bool coordinatorLifecycle)
@@ -122,7 +123,7 @@ internal sealed partial class MailboxStore
                 item.Remove("coordinatorNotice");
             else
                 RemoveUnstartedCoordinatorEscalation(item);
-            var entriesCopy = entries.DeepClone().AsArray();
+            var entriesCopy = CloneEntries();
             if (outcome == "cancelled" && (string?)item["delivery"] == "queued")
             {
                 var entry = entriesCopy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id);

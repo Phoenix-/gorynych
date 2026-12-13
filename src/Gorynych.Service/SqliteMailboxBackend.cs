@@ -6,12 +6,20 @@ namespace Gorynych.Service;
 
 // The conductor owns mailbox writes. The write identity detects stale snapshots and resolves
 // an uncertain COMMIT on a fresh connection without publishing an uncommitted in-memory state.
-internal sealed class SqliteMailboxBackend(string path)
+internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = null)
 {
+    readonly TimeProvider clock = clock ?? TimeProvider.System;
     string? writeId;
     bool uncertain;
     internal Action? BeforeCommitForTests { get; set; }
     internal Action? AfterCommitForTests { get; set; }
+    internal Func<string?>? ReadCommitIdentityForTests { get; set; }
+
+    internal void EnsureCertain()
+    {
+        if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
+    }
+    internal void Invalidate() => uncertain = true;
 
     internal JsonObject Load()
     {
@@ -68,6 +76,16 @@ internal sealed class SqliteMailboxBackend(string path)
         return (StorageDatabase.Scalar(db, "SELECT write_id FROM mailbox_state WHERE id=1") as string) == writeId;
     }
 
+    internal Dictionary<string, (long Bytes, DateTimeOffset? Terminal)> ReadAccounting()
+    {
+        using var db = StorageDatabase.Open(path); using var command = db.CreateCommand();
+        command.CommandText = "SELECT message_id,logical_bytes,terminal_at FROM mailbox_entries";
+        var result = new Dictionary<string, (long, DateTimeOffset?)>(StringComparer.Ordinal);
+        using var reader = command.ExecuteReader();
+        while (reader.Read()) result.Add(reader.GetString(0), (reader.GetInt64(1), reader.IsDBNull(2) ? null : DateTimeOffset.Parse(reader.GetString(2), System.Globalization.CultureInfo.InvariantCulture)));
+        return result;
+    }
+
     internal void Save(JsonObject before, JsonObject after, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
         if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
@@ -76,7 +94,7 @@ internal sealed class SqliteMailboxBackend(string path)
         using var tx = db.BeginTransaction(deferred: false);
         var current = StorageDatabase.Scalar(db, "SELECT write_id FROM mailbox_state WHERE id=1", tx) as string;
         if (current != writeId) throw new InvalidOperationException("Mailbox state changed outside this store; restart to reload");
-        SyncEntries(db, tx, before["entries"]!.AsArray(), after["entries"]!.AsArray());
+        SyncEntries(db, tx, before["entries"]!.AsArray(), after["entries"]!.AsArray(), clock.GetUtcNow());
         SyncAssignments(db, tx, before["assignments"]!.AsObject(), after["assignments"]!.AsObject());
         SyncMap(db, tx, "machine_receipts", before["machineReceipts"]!.AsObject(), after["machineReceipts"]!.AsObject());
         SyncMap(db, tx, "machine_outbounds", before["machineOutbounds"]!.AsObject(), after["machineOutbounds"]!.AsObject());
@@ -98,8 +116,13 @@ internal sealed class SqliteMailboxBackend(string path)
             tx.Dispose(); db.Dispose();
             try
             {
-                using var fresh = StorageDatabase.Open(path);
-                var observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM mailbox_state WHERE id=1") as string;
+                string? observed;
+                if (ReadCommitIdentityForTests is not null) observed = ReadCommitIdentityForTests();
+                else
+                {
+                    using var fresh = StorageDatabase.Open(path);
+                    observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM mailbox_state WHERE id=1") as string;
+                }
                 if (observed == candidate) { writeId = candidate; return; }
                 if (observed != writeId) uncertain = true;
             }
@@ -108,7 +131,7 @@ internal sealed class SqliteMailboxBackend(string path)
         }
     }
 
-    static void SyncEntries(SqliteConnection db, SqliteTransaction tx, JsonArray before, JsonArray after)
+    static void SyncEntries(SqliteConnection db, SqliteTransaction tx, JsonArray before, JsonArray after, DateTimeOffset nowUtc)
     {
         var old = before.OfType<JsonObject>().ToDictionary(e => (string)e["id"]!, StringComparer.Ordinal);
         var now = after.OfType<JsonObject>().ToDictionary(e => (string)e["id"]!, StringComparer.Ordinal);
@@ -117,11 +140,14 @@ internal sealed class SqliteMailboxBackend(string path)
         {
             if (old.TryGetValue(id, out var previous) && JsonNode.DeepEquals(previous, row)) continue;
             var json = row.ToJsonString(); using var cmd = db.CreateCommand(); cmd.Transaction = tx;
-            cmd.CommandText = "INSERT INTO mailbox_entries VALUES($seq,$id,$sender,$recipient,$delivered,$bytes,$json) ON CONFLICT(message_id) DO UPDATE SET sequence=excluded.sequence,sender=excluded.sender,recipient=excluded.recipient,delivered=excluded.delivered,logical_bytes=excluded.logical_bytes,payload_json=excluded.payload_json";
+            cmd.CommandText = "INSERT INTO mailbox_entries VALUES($seq,$id,$sender,$recipient,$delivered,$bytes,$json,$now,$terminal) ON CONFLICT(message_id) DO UPDATE SET sequence=excluded.sequence,sender=excluded.sender,recipient=excluded.recipient,delivered=excluded.delivered,logical_bytes=excluded.logical_bytes,payload_json=excluded.payload_json,terminal_at=CASE WHEN excluded.terminal_at IS NULL THEN NULL ELSE coalesce(mailbox_entries.terminal_at,excluded.terminal_at) END";
             cmd.Parameters.AddWithValue("$seq", (long)row["sequence"]!); cmd.Parameters.AddWithValue("$id", id);
             cmd.Parameters.AddWithValue("$sender", (string)row["sender"]!); cmd.Parameters.AddWithValue("$recipient", (string)row["recipient"]!);
             cmd.Parameters.AddWithValue("$delivered", (bool?)row["delivered"] == true ? 1 : 0);
-            cmd.Parameters.AddWithValue("$bytes", Encoding.UTF8.GetByteCount(json)); cmd.Parameters.AddWithValue("$json", json); cmd.ExecuteNonQuery();
+            cmd.Parameters.AddWithValue("$bytes", Encoding.UTF8.GetByteCount(json)); cmd.Parameters.AddWithValue("$json", json);
+            cmd.Parameters.AddWithValue("$now", nowUtc.ToUniversalTime().ToString("O"));
+            cmd.Parameters.AddWithValue("$terminal", (bool?)row["delivered"] == true ? nowUtc.ToUniversalTime().ToString("O") : DBNull.Value);
+            cmd.ExecuteNonQuery();
         }
     }
 

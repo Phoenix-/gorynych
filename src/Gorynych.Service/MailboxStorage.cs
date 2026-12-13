@@ -27,7 +27,7 @@ internal static class MailboxStorage
             if (bytes is not null) Validate(bytes);
             var legacy = new MailboxStore(source, clock: clock, legacyBytes: bytes, providedLegacyBytes: true);
             var snapshot = legacy.SnapshotForImport();
-            var backend = new SqliteMailboxBackend(database); var empty = backend.Load();
+            var backend = new SqliteMailboxBackend(database, clock); var empty = backend.Load();
             if ((long)empty["next"]! != 0 || empty["entries"]!.AsArray().Count != 0 || empty["assignments"]!.AsObject().Count != 0 ||
                 empty["machineReceipts"]!.AsObject().Count != 0 || empty["machineOutbounds"]!.AsObject().Count != 0 || empty["holdNoticeLedger"]!.AsObject().Count != 0)
                 throw new InvalidDataException("Mailbox data exists without an import marker");

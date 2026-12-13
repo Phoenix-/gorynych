@@ -6,6 +6,96 @@ namespace Gorynych.Tests;
 public sealed class SqliteMailboxBackendTests
 {
     [TestMethod]
+    public void LogicalByteLimitEvictsOnlyTerminalAndRefusesPending()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var store = new MailboxStore(path, sqliteDatabase: db) { SqliteByteCapacityForTests = 650 };
+        store.Accept("first", "a", "b", new string('x', 400));
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("blocked", "a", "b", new string('x', 400)));
+        Assert.IsNotNull(store.Find("first"));
+        store.MarkDelivered("first", "b");
+        store.Accept("second", "a", "b", new string('x', 400));
+        Assert.IsNull(store.Find("first")); Assert.IsNotNull(store.Find("second"));
+        Assert.AreEqual(1L, store.TrimmedThrough);
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.Accept("third", "a", "b", new string('x', 400)));
+        var reopened = new MailboxStore(path, sqliteDatabase: db);
+        Assert.IsNull(reopened.Find("first")); Assert.IsNotNull(reopened.Find("second"));
+    }
+
+    [TestMethod]
+    public void AgeEvictionPreservesPendingEntriesAcrossRestart()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db"); var clock = new ManualTime();
+        var store = new MailboxStore(path, clock: clock, sqliteDatabase: db);
+        store.Accept("old", "a", "b", "terminal"); store.MarkDelivered("old", "b");
+        store.Accept("pending", "a", "b", "still pending");
+        clock.Advance(TimeSpan.FromDays(91));
+        store = new MailboxStore(path, clock: clock, sqliteDatabase: db);
+        store.PruneSqliteHistory();
+        Assert.IsNull(store.Find("old")); Assert.IsNotNull(store.Find("pending"));
+        Assert.AreEqual(1L, store.TrimmedThrough);
+        var reopened = new MailboxStore(path, clock: clock, sqliteDatabase: db);
+        Assert.IsNull(reopened.Find("old")); Assert.IsNotNull(reopened.Find("pending"));
+    }
+
+    [TestMethod]
+    public void AgeEvictionDoesNotDiscardPinnedReadCheck()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db"); var clock = new ManualTime();
+        var store = new MailboxStore(path, clock: clock, sqliteDatabase: db);
+        store.Accept("steer", "a", "b", "message", delivery: "steer");
+        var batch = store.SteerCandidates("b"); Assert.IsTrue(store.ClaimSteerBatch(batch));
+        store.MarkSteerBatchDelivered(batch, "b", new("prompt", "host", "position"));
+        clock.Advance(TimeSpan.FromDays(91));
+        store = new MailboxStore(path, clock: clock, sqliteDatabase: db);
+        store.Accept("new", "a", "b", "new");
+        Assert.IsNotNull(store.Find("steer")); Assert.AreEqual(1, store.PendingSteerReadChecks().Count);
+    }
+
+    [TestMethod]
+    public void MeasureRetainedMailboxWritesWhenRequested()
+    {
+        var resultPath = Environment.GetEnvironmentVariable("GORYNYCH_MAILBOX_BENCH");
+        if (resultPath is null) return;
+        var jsonDir = TestDirs.New(); var sqliteDir = TestDirs.New();
+        var rows = new System.Text.Json.Nodes.JsonArray();
+        for (var i = 0; i < 5000; i++) rows.Add((System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject
+        {
+            ["id"] = "old-" + i, ["sequence"] = i + 1, ["sender"] = "a", ["recipient"] = "b",
+            ["text"] = new string('x', 500), ["delivered"] = true
+        });
+        var snapshot = new System.Text.Json.Nodes.JsonObject { ["next"] = 5000, ["entries"] = rows };
+        var input = snapshot.ToJsonString();
+        File.WriteAllText(Path.Combine(jsonDir, "mailbox.json"), input);
+        File.WriteAllText(Path.Combine(sqliteDir, "mailbox.json"), input);
+        var json = new MailboxStore(Path.Combine(jsonDir, "mailbox.json"));
+        var sql = MailboxStorage.Open(sqliteDir);
+        static double Run(MailboxStore store)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            for (var i = 0; i < 20; i++) { var id = "new-" + i; store.Accept(id, "a", "b", "message"); store.MarkDelivered(id, "b"); }
+            return watch.Elapsed.TotalMilliseconds / 20;
+        }
+        var jsonMs = Run(json); var sqliteMs = Run(sql);
+        File.WriteAllText(resultPath, $"5000 entries, 500-character payload, 20 accept+delivered pairs: JSON {jsonMs:F2} ms/pair, SQLite {sqliteMs:F2} ms/pair");
+    }
+
+    [TestMethod]
+    public void EntryChangesCopyOnlyEditedRowsBeforePublication()
+    {
+        var first = new System.Text.Json.Nodes.JsonObject { ["id"] = "one", ["text"] = "before" };
+        var second = new System.Text.Json.Nodes.JsonObject { ["id"] = "two", ["text"] = "untouched" };
+        var rows = new System.Text.Json.Nodes.JsonArray(first, second);
+        var changes = new MailboxEntryChanges(rows);
+        var copy = changes.Edit(first); copy["text"] = "after";
+        Assert.AreEqual("before", (string?)first["text"]);
+        Assert.AreSame(second, changes.Single(row => (string?)row["id"] == "two"));
+        Assert.AreEqual("after", (string?)changes.Single(row => (string?)row["id"] == "one")["text"]);
+        changes.Remove(second);
+        Assert.AreEqual(1, changes.Count); Assert.AreEqual(2, rows.Count);
+    }
+
+    [TestMethod]
     public void ImportRecoversAfterCommitBeforeRename()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json");
@@ -64,11 +154,28 @@ public sealed class SqliteMailboxBackendTests
         Assert.ThrowsExactly<IOException>(() => store.Accept("before", "a", "b", "rolled back"));
         Assert.IsNull(store.Find("before"));
         Assert.IsNull(new MailboxStore(path, sqliteDatabase: db).Find("before"));
+        Assert.ThrowsExactly<IOException>(() => store.MarkDelivered("first", "b"));
+        Assert.AreEqual(false, (bool?)store.Find("first")!["delivered"]);
+        Assert.AreEqual(false, (bool?)new MailboxStore(path, sqliteDatabase: db).Find("first")!["delivered"]);
         store.SqliteForTests.BeforeCommitForTests = null;
         store.SqliteForTests.AfterCommitForTests = () => throw new IOException("response lost");
         store.Accept("after", "a", "b", "committed");
         Assert.AreEqual("committed", (string?)store.Find("after")!["text"]);
         Assert.AreEqual("committed", (string?)new MailboxStore(path, sqliteDatabase: db).Find("after")!["text"]);
+    }
+
+    [TestMethod]
+    public void UnknownCommitPreventsReadsUntilRestart()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var store = new MailboxStore(path, sqliteDatabase: db);
+        store.SqliteForTests!.AfterCommitForTests = () => throw new IOException("commit response lost");
+        store.SqliteForTests.ReadCommitIdentityForTests = () => throw new IOException("database unavailable");
+        Assert.ThrowsExactly<IOException>(() => store.Accept("one", "a", "b", "committed"));
+        Assert.ThrowsExactly<IOException>(() => store.Find("one"));
+        Assert.ThrowsExactly<IOException>(() => store.TryRetry("one", "a", "b", "committed", false));
+        Assert.ThrowsExactly<IOException>(() => _ = store.LastSequence);
+        Assert.AreEqual("committed", (string?)new MailboxStore(path, sqliteDatabase: db).Find("one")!["text"]);
     }
 
     [TestMethod]
