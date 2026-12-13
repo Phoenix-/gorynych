@@ -40,6 +40,7 @@ jobs:
             MSYS_NO_PATHCONV=1 lib.exe /nologo /OUT:sqlite.lib sqlite.obj
             echo "SQLITE_STATIC_LIBRARY=$GITHUB_WORKSPACE/sqlite.lib" >> "$GITHUB_ENV"
           else
+            if [[ "$RUNNER_OS" == macOS ]]; then export MACOSX_DEPLOYMENT_TARGET=12.0; fi
             cc -O2 -fPIC -DSQLITE_THREADSAFE=1 -c sqlite-source/sqlite3.c -o sqlite.o
             ar rcs libsqlite.a sqlite.o
             echo "SQLITE_STATIC_LIBRARY=$GITHUB_WORKSPACE/libsqlite.a" >> "$GITHUB_ENV"
