@@ -49,6 +49,8 @@ internal static class StorageDatabase
                 using var transaction = db.BeginTransaction(deferred: false);
                 var version = Convert.ToInt32(Scalar(db, "PRAGMA user_version", transaction));
                 if (version > SchemaVersion || version < 0) throw new InvalidDataException($"Unsupported SQLite schema version {version}");
+                // Operations also hold delegation receipts in a later migration; their owner is
+                // selected by source, so no single-table foreign key applies here.
                 if (version < 2) Execute(db, """
                     CREATE TABLE sessions (
                         session_id TEXT PRIMARY KEY, agent TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -65,8 +67,7 @@ internal static class StorageDatabase
                     CREATE TABLE assignment_operations (
                         source TEXT NOT NULL, assignment_id TEXT NOT NULL, operation_id TEXT NOT NULL,
                         generation TEXT, expected_revision INTEGER NOT NULL, receipt_json TEXT NOT NULL,
-                        PRIMARY KEY(source, assignment_id, operation_id),
-                        FOREIGN KEY(assignment_id) REFERENCES spawn_assignments(assignment_id)
+                        PRIMARY KEY(source, assignment_id, operation_id)
                     );
                     CREATE INDEX assignment_operations_revision ON assignment_operations(source, assignment_id, expected_revision, operation_id);
                     CREATE TABLE storage_imports (
