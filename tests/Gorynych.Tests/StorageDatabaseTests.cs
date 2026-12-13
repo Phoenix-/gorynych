@@ -6,6 +6,43 @@ namespace Gorynych.Tests;
 public sealed class StorageDatabaseTests
 {
     [TestMethod]
+    public void AddsReaderMetadataToExistingVersionTwoDatabase()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using (var db = StorageDatabase.Open(path))
+        {
+            StorageDatabase.Execute(db, "INSERT INTO sessions VALUES('s','kimi','2026','2026',NULL,0,0,0,'{}'); DROP TABLE storage_schema");
+        }
+        using var upgraded = StorageDatabase.Open(path);
+        Assert.AreEqual(2L, StorageDatabase.Scalar(upgraded, "PRAGMA user_version"));
+        Assert.AreEqual(2L, StorageDatabase.Scalar(upgraded, "SELECT min_reader_version FROM storage_schema WHERE id=1"));
+        Assert.AreEqual(1L, StorageDatabase.Scalar(upgraded, "SELECT count(*) FROM sessions WHERE session_id='s'"));
+    }
+
+    [TestMethod]
+    public void NewerAdditiveSchemaIsAcceptedButRaisedOrMissingMinimumIsRefused()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using (var db = StorageDatabase.Open(path))
+        {
+            StorageDatabase.Execute(db, "CREATE TABLE future_additive(value TEXT); PRAGMA user_version=3");
+        }
+        using (var oldReader = StorageDatabase.Open(path))
+        {
+            Assert.AreEqual(3L, StorageDatabase.Scalar(oldReader, "PRAGMA user_version"));
+            Assert.AreEqual(2L, StorageDatabase.Scalar(oldReader, "SELECT min_reader_version FROM storage_schema WHERE id=1"));
+            Assert.AreEqual(0L, StorageDatabase.Scalar(oldReader, "SELECT count(*) FROM sessions"));
+            StorageDatabase.Execute(oldReader, "UPDATE storage_schema SET min_reader_version=3 WHERE id=1");
+        }
+        Assert.ThrowsExactly<InvalidDataException>(() => StorageDatabase.Open(path));
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            db.Open(); StorageDatabase.Execute(db, "DROP TABLE storage_schema");
+        }
+        Assert.ThrowsExactly<InvalidDataException>(() => StorageDatabase.Open(path));
+    }
+
+    [TestMethod]
     public void OpensWalAndPersistsTransactions()
     {
         var dir = Path.Combine(Path.GetTempPath(), "gorynych-sqlite-" + Guid.NewGuid().ToString("N"));
@@ -31,7 +68,7 @@ public sealed class StorageDatabaseTests
             using (var db = StorageDatabase.Open(path))
             {
                 Assert.AreEqual("Привет, 世界 🌍", StorageDatabase.Scalar(db, "SELECT value FROM sample"));
-                StorageDatabase.Execute(db, "PRAGMA user_version=999");
+                StorageDatabase.Execute(db, "UPDATE storage_schema SET min_reader_version=999 WHERE id=1; PRAGMA user_version=999");
                 Assert.AreEqual("delete", StorageDatabase.Scalar(db, "PRAGMA journal_mode=DELETE"));
             }
             Assert.ThrowsExactly<InvalidDataException>(() => StorageDatabase.Open(path));
