@@ -40,7 +40,7 @@ internal sealed partial class MailboxStore
                 ((string?)pending["outcome"] != expectedOutcome || (string?)pending["summary"] != expectedSummary)) return false;
             var copy = assignments.DeepClone().AsObject(); var item = copy[id]!.AsObject();
             var notice = AssignmentNotice(item, generation, revision)!; var sequence = next; var trimmed = trimmedThrough;
-            var messages = CloneEntries();
+            var messages = PrepareEntryChanges();
             if (disposition == "notice")
             {
                 var keyInput = id + "\n" + generation + (revision is null ? "" : "\n" + revision.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));

@@ -23,6 +23,20 @@ public sealed class SqliteMailboxBackendTests
     }
 
     [TestMethod]
+    public void MachineAdmissionHonorsLogicalByteLimit()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
+        var store = new MailboxStore(path, sqliteDatabase: db) { SqliteByteCapacityForTests = 800 };
+        var origin = new System.Text.Json.Nodes.JsonObject { ["sessionId"] = "s", ["agent"] = "fake", ["machine"] = "peer" };
+        var first = store.AcceptMachine("peer", "one", "b", new string('x', 400), origin);
+        Assert.ThrowsExactly<InvalidOperationException>(() => store.AcceptMachine("peer", "two", "b", new string('x', 400), origin));
+        Assert.IsNotNull(store.Find(first));
+        store.MarkDelivered(first, "b");
+        var second = store.AcceptMachine("peer", "two", "b", new string('x', 400), origin);
+        Assert.IsNull(store.Find(first)); Assert.IsNotNull(store.Find(second));
+    }
+
+    [TestMethod]
     public void AgeEvictionPreservesPendingEntriesAcrossRestart()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db"); var clock = new ManualTime();

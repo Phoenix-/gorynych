@@ -87,7 +87,7 @@ internal sealed partial class MailboxStore
             }
             else if (advance && item["coordinatorNotice"] is JsonObject notice && IsPending(notice) && (bool?)notice["started"] != true &&
                 item["outcomeReportId"] is null) notice["reportId"] = reportId;
-            Save(CloneEntries(), sequence, assigned: copy);
+            Save(PrepareEntryChanges(), sequence, assigned: copy);
             return true;
         }
     }
@@ -105,7 +105,7 @@ internal sealed partial class MailboxStore
                 item["coordinatorNotice"] is not null || !StillNeedsOutcome(item)) return false;
             var copy = assignments.DeepClone().AsObject(); var updated = copy[id]!.AsObject();
             SetCoordinatorNotice(id, updated, next + 1, "report_only"); updated["coordinatorFallbackIssued"] = true;
-            Save(CloneEntries(), next + 1, assigned: copy); return true;
+            Save(PrepareEntryChanges(), next + 1, assigned: copy); return true;
         }
     }
 
@@ -133,7 +133,7 @@ internal sealed partial class MailboxStore
                 SetCoordinatorNotice(id, item, ++sequence, "unsupervised");
                 item["coordinatorFallbackIssued"] = true;
             }
-            Save(CloneEntries(), sequence, assigned: copy);
+            Save(PrepareEntryChanges(), sequence, assigned: copy);
             return issue;
         }
     }
@@ -169,7 +169,7 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             var starting = disposition == "handoff_started";
-            var entryCopy = CloneEntries();
+            var entryCopy = PrepareEntryChanges();
             var assignmentCopy = assignments.DeepClone().AsObject();
             var changed = false;
             foreach (var expected in batch)
@@ -186,6 +186,7 @@ internal sealed partial class MailboxStore
                     continue; // an in-flight notice can be superseded by a newer assignment outcome
                 }
 
+                if (!IsCoordinatorNotice(expected)) item = entryCopy.Edit(item);
                 item[starting ? "started" : "delivered"] = true;
                 if (IsCoordinatorNotice(item)) item["delivery"] = disposition;
                 changed = true;
@@ -206,7 +207,7 @@ internal sealed partial class MailboxStore
             notice["error"] = reason.Length <= 1024 ? reason : reason[..1024];
             notice["delivery"] = uncertain && (bool?)notice["started"] == true ? "uncertain" : "failed";
             notice["delivered"] = true;
-            Save(CloneEntries(), next, assigned: copy);
+            Save(PrepareEntryChanges(), next, assigned: copy);
         }
     }
 }

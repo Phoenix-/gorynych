@@ -95,7 +95,7 @@ internal sealed partial class MailboxStore
                 (string?)row["peerTurn"]?["mailboxIncarnation"] != incarnation || (string?)row["peerTurn"]?["state"] == "started") return false;
             if (row["peerTurn"]?["settlementPin"] is null) return (string?)row["peerTurn"]?["retentionAck"] == reportId;
             if ((string?)row["peerTurn"]?["settlementPin"] != reportId) return false;
-            var copy = CloneEntries(); var target = copy.OfType<JsonObject>().First(e => PeerTurnMatches(e, turn));
+            var copy = PrepareEntryChanges(); var target = copy.Edit(copy.First(e => PeerTurnMatches(e, turn)));
             target["peerTurn"]!.AsObject().Remove("settlementPin"); target["peerTurn"]!["retentionAck"] = reportId;
             Save(copy, next, recoveryWriteId: "peer-retention:" + reportId); return true;
         }
@@ -123,7 +123,7 @@ internal sealed partial class MailboxStore
                     throw new InvalidOperationException("Unknown peer terminal conflicts with retained disposition");
                 return prior.DeepClone().AsObject();
             }
-            var copy = CloneEntries(); var target = copy.OfType<JsonObject>().First(e => PeerTurnMatches(e, turn));
+            var copy = PrepareEntryChanges(); var target = copy.Edit(copy.First(e => PeerTurnMatches(e, turn)));
             var state = target["peerTurn"]!.AsObject(); var incarnation = peerMailboxIncarnation ?? Guid.NewGuid().ToString("N");
             state["state"] = "outcome_unknown"; state["outcome"] = outcome; state["unknownReason"] = reason;
             state["reportId"] = reportId; state["settlementPin"] = reportId; state["mailboxIncarnation"] = incarnation;
@@ -166,8 +166,8 @@ internal sealed partial class MailboxStore
                     throw new InvalidOperationException("Peer turn settlement conflicts with the retained terminal");
                 return prior.DeepClone().AsObject();
             }
-            var copy = CloneEntries();
-            var initial = copy.OfType<JsonObject>().First(e => PeerTurnMatches(e, turn));
+            var copy = PrepareEntryChanges();
+            var initial = copy.Edit(copy.First(e => PeerTurnMatches(e, turn)));
             var state = initial["peerTurn"]!.AsObject(); state["outcome"] = outcome;
             var incarnation = reportId is null ? null : peerMailboxIncarnation ?? Guid.NewGuid().ToString("N");
             if (reportId is not null) { state["reportId"] = reportId; state["settlementPin"] = reportId; state["mailboxIncarnation"] = incarnation; }

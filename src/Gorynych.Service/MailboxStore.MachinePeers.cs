@@ -62,7 +62,7 @@ internal sealed partial class MailboxStore
                     receipts.Remove(pair.Key);
             if (receipts.Count(p => string.Equals((string?)p.Value?["machine"], peer, StringComparison.OrdinalIgnoreCase)) >= machineReceiptCapacity)
                 throw new InvalidOperationException("Machine peer deduplication store is full");
-            var replacement = CloneEntries();
+            var replacement = PrepareEntryChanges();
             var trimmed = trimmedThrough;
             while (replacement.Count >= capacity)
             {
@@ -105,7 +105,7 @@ internal sealed partial class MailboxStore
             var route = new JsonObject { ["machine"] = machine, ["sender"] = sender, ["target"] = target,
                 ["origin"] = origin.DeepClone(), ["fingerprint"] = fingerprint, ["createdAt"] = now.ToString("O") };
             routes[id] = route;
-            Save(CloneEntries(), next, recoveryWriteId: "machine-route:" + id, newMachineOutbounds: routes);
+            Save(PrepareEntryChanges(), next, recoveryWriteId: "machine-route:" + id, newMachineOutbounds: routes);
             return route.DeepClone().AsObject();
         }
     }
@@ -116,8 +116,8 @@ internal sealed partial class MailboxStore
         {
             var original = entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender);
             if (original?["machineOrigin"] is null || original["peerTurn"] is not JsonObject peer || (string?)peer["state"] != "started") return;
-            var copy = CloneEntries();
-            var target = copy.OfType<JsonObject>().First(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender);
+            var copy = PrepareEntryChanges();
+            var target = copy.Edit(copy.OfType<JsonObject>().First(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender));
             var state = target["peerTurn"]!.AsObject();
             var receipts = state["acceptanceReceipts"] as JsonArray;
             if (receipts is null) state["acceptanceReceipts"] = receipts = new JsonArray();
@@ -141,7 +141,7 @@ internal sealed partial class MailboxStore
             }
             if (machineOutbounds.Count >= 10000) throw new InvalidOperationException("Machine return-route storage is full");
             var copy = machineOutbounds.DeepClone().AsObject(); copy[acceptedId] = route.DeepClone();
-            Save(CloneEntries(), next, recoveryWriteId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
+            Save(PrepareEntryChanges(), next, recoveryWriteId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
         }
     }
 }

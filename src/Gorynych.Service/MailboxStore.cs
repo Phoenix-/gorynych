@@ -279,7 +279,7 @@ internal sealed partial class MailboxStore
         var holdId = HoldNoticeKey(recipient, hold);
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             var ledger = holdNoticeLedger.DeepClone().AsObject();
             if (ledger[holdId] is JsonValue)
             {
@@ -300,7 +300,7 @@ internal sealed partial class MailboxStore
         }
     }
 
-    string[] AddHoldNotices(JsonArray copy, JsonObject ledger, string recipient, SessionHold hold, JsonArray targets, ref long sequence, ref long trimmed)
+    string[] AddHoldNotices(MailboxEntryChanges copy, JsonObject ledger, string recipient, SessionHold hold, JsonArray targets, ref long sequence, ref long trimmed)
     {
         var holdId = HoldNoticeKey(recipient, hold);
         if (ledger[holdId] is JsonValue) return []; // pre-upgrade completed obligation
@@ -343,7 +343,7 @@ internal sealed partial class MailboxStore
             var id = HoldNoticeKey(recipient, hold);
             if (!holdNoticeLedger.ContainsKey(id)) return;
             var ledger = holdNoticeLedger.DeepClone().AsObject(); ledger.Remove(id);
-            Save(CloneEntries(), next, newHoldNoticeLedger: ledger);
+            Save(PrepareEntryChanges(), next, newHoldNoticeLedger: ledger);
         }
     }
 
@@ -354,7 +354,7 @@ internal sealed partial class MailboxStore
         {
             var ledger = holdNoticeLedger.DeepClone().AsObject();
             foreach (var key in ledger.Select(p => p.Key).Where(key => !keep.Contains(key)).ToArray()) ledger.Remove(key);
-            if (ledger.Count != holdNoticeLedger.Count) Save(CloneEntries(), next, newHoldNoticeLedger: ledger);
+            if (ledger.Count != holdNoticeLedger.Count) Save(PrepareEntryChanges(), next, newHoldNoticeLedger: ledger);
         }
     }
 
@@ -370,12 +370,13 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             var batchId = (string)batch[^1]["id"]!;
             foreach (var expected in batch)
             {
                 var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"]);
                 if (row is null || !JsonNode.DeepEquals(row, expected) || (bool?)row["started"] == true || (bool?)row["delivered"] == true) return false;
+                row = copy.Edit(row);
                 row["started"] = true;
                 row["steerBatch"] = batchId;
             }
@@ -388,11 +389,11 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             foreach (var expected in batch)
             {
                 var row = copy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == (string?)expected["id"] && (long?)e["sequence"] == (long?)expected["sequence"]);
-                if (row is not null && (bool?)row["delivered"] != true) { row.Remove("started"); row.Remove("steerBatch"); row.Remove("steerHandoff"); }
+                if (row is not null && (bool?)row["delivered"] != true) { row = copy.Edit(row); row.Remove("started"); row.Remove("steerBatch"); row.Remove("steerHandoff"); }
             }
             Save(copy, next);
         }
@@ -402,11 +403,11 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             var batch = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && (bool?)e["started"] == true && (bool?)e["delivered"] != true).ToArray();
             if (batch.Length == 0) return;
-            foreach (var row in batch) row["steerHandoff"] = true;
+            foreach (var row in batch) copy.Edit(row)["steerHandoff"] = true;
             Save(copy, next);
         }
     }
@@ -429,7 +430,7 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             var assigned = assignments.DeepClone().AsObject();
             foreach (var expected in batch)
             {
@@ -438,6 +439,7 @@ internal sealed partial class MailboxStore
                 if (row is null || (bool?)row["started"] != true ||
                     ((bool?)row["delivered"] == true && !(reason is not null && row["readCheck"] is JsonObject)))
                     throw new InvalidOperationException("Steered batch changed during handoff");
+                row = copy.Edit(row);
                 row["delivered"] = true;
                 if (reason is not null) row.Remove("readCheck");
                 if (readCheck is not null)
@@ -476,11 +478,11 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             var rows = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && (bool?)e["readCheck"]?["awaitingResponse"] == true).ToArray();
             if (rows.Length == 0) throw new InvalidOperationException("Steered batch has no pending response to confirm");
-            foreach (var row in rows) row["readCheck"]!["awaitingResponse"] = false;
+            foreach (var row in rows) copy.Edit(row)["readCheck"]!["awaitingResponse"] = false;
             Save(copy, next);
         }
     }
@@ -497,12 +499,13 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var copy = CloneEntries();
+            var copy = PrepareEntryChanges();
             var rows = copy.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && e["readCheck"] is JsonObject).ToArray();
             if (rows.Length == 0) return;
-            foreach (var row in rows)
+            foreach (var original in rows)
             {
+                var row = copy.Edit(original);
                 row.Remove("readCheck");
                 if (agentStepAfter != false) continue;
                 row["delivered"] = false;
@@ -525,9 +528,9 @@ internal sealed partial class MailboxStore
         {
             if (!entries.OfType<JsonObject>().Any(e => (string?)e["recipient"] == recipient &&
                 (long)e["sequence"]! <= through && (bool?)e["delivered"] != true)) return;
-            var replacement = CloneEntries();
+            var replacement = PrepareEntryChanges();
             foreach (var item in replacement.OfType<JsonObject>().Where(e => (string?)e["recipient"] == recipient && (long)e["sequence"]! <= through))
-                item["delivered"] = true;
+                replacement.Edit(item)["delivered"] = true;
             Save(replacement, next);
         }
     }
@@ -629,36 +632,7 @@ internal sealed partial class MailboxStore
         string? recoveryWriteId = null, string? newPeerMailboxIncarnation = null,
         JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
-        if (sqlite is not null)
-        {
-            var before = SqliteSnapshot(entries, next, trimmedThrough, assignments, machineReceipts, machineOutbounds, holdNoticeLedger, peerMailboxIncarnation);
-            var peer = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
-            var after = SqliteSnapshot(replacement, sequence, trimmed ?? trimmedThrough, assigned ?? assignments,
-                newMachineReceipts ?? machineReceipts, newMachineOutbounds ?? machineOutbounds, newHoldNoticeLedger ?? holdNoticeLedger, peer);
-            sqlite.Save(before, after);
-            try { sqliteAccounting = sqlite.ReadAccounting(); sqliteLogicalBytes = sqliteAccounting.Values.Sum(item => item.Bytes); }
-            catch { sqlite.Invalidate(); throw; }
-            entries = replacement;
-            sqlitePositions.Clear();
-            sqliteEvictable.Clear();
-            sqliteTerminalAge.Clear();
-            for (var i = 0; i < entries.Count; i++)
-                if (entries[i] is JsonObject entry)
-                {
-                    var id = (string)entry["id"]!; sqlitePositions.Add(id, i);
-                    if (PeerTurnEvictable(entry))
-                    {
-                        var rowSequence = (long)entry["sequence"]!; sqliteEvictable.Add(rowSequence, id);
-                        if (sqliteAccounting[id].Terminal is { } terminal) sqliteTerminalAge.Add((terminal.UtcTicks, rowSequence, id));
-                    }
-                }
-            if (assigned is not null) assignments = assigned;
-            if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
-            if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
-            if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
-            peerMailboxIncarnation = peer; next = sequence; trimmedThrough = trimmed ?? trimmedThrough;
-            return;
-        }
+        if (sqlite is not null) throw new InvalidOperationException("SQLite mailbox writes require entry deltas");
         if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain; reconcile before writing");
         var root = new JsonObject { ["next"] = sequence, ["entries"] = replacement, ["trimmedThrough"] = trimmed ?? trimmedThrough };
         if (assigned is not null || assignments.Count > 0) root["assignments"] = assigned ?? assignments.DeepClone();
@@ -705,12 +679,22 @@ internal sealed partial class MailboxStore
             machineReceipts, machineOutbounds, holdNoticeLedger, peerMailboxIncarnation);
     }
 
-    JsonArray CloneEntries()
+    JsonArray CloneEntries() => entries.DeepClone().AsArray(); // JSON fallback only
+
+    MailboxEntryChanges PrepareEntryChanges() => sqlite is null
+        ? new MailboxEntryChanges(entries.DeepClone().AsArray(), legacy: true)
+        : new MailboxEntryChanges(entries, sqlitePositions.Count);
+
+    void Save(MailboxEntryChanges changes, long sequence, long? trimmed = null, JsonObject? assigned = null,
+        string? recoveryWriteId = null, string? newPeerMailboxIncarnation = null,
+        JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
-        if (sqlite is null) return entries.DeepClone().AsArray();
-        var result = new JsonArray();
-        foreach (var row in entries.OfType<JsonObject>()) result.Add(row.DeepClone());
-        return result;
+        if (sqlite is null)
+            Save(changes.LegacyArray, sequence, trimmed, assigned, recoveryWriteId, newPeerMailboxIncarnation,
+                newMachineReceipts, newMachineOutbounds, newHoldNoticeLedger);
+        else
+            SaveSqliteChanges(changes, sequence, trimmed ?? trimmedThrough, assigned, newPeerMailboxIncarnation,
+                newMachineReceipts, newMachineOutbounds, newHoldNoticeLedger);
     }
 
     static byte[] Utf8Digest(string text)

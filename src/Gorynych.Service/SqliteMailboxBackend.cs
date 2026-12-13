@@ -19,7 +19,6 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
     {
         if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
     }
-    internal void Invalidate() => uncertain = true;
 
     internal JsonObject Load()
     {

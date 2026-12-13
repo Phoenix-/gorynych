@@ -123,11 +123,12 @@ internal sealed partial class MailboxStore
                 item.Remove("coordinatorNotice");
             else
                 RemoveUnstartedCoordinatorEscalation(item);
-            var entriesCopy = CloneEntries();
+            var entriesCopy = PrepareEntryChanges();
             if (outcome == "cancelled" && (string?)item["delivery"] == "queued")
             {
                 var entry = entriesCopy.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id);
                 if (entry is null || (bool?)entry["started"] == true) throw new InvalidOperationException("Assignment delivery state is inconsistent");
+                entry = entriesCopy.Edit(entry);
                 entry["delivered"] = true; entry["suppressed"] = true; item["delivery"] = "suppressed";
             }
             var result = AssignmentView(id, item);

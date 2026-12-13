@@ -126,7 +126,9 @@ internal sealed partial class MailboxStore
         return item.DeepClone().AsObject();
     }
 
-    void SaveSqliteChanges(MailboxEntryChanges changes, long sequence, long trimmed, JsonObject? assigned = null)
+    void SaveSqliteChanges(MailboxEntryChanges changes, long sequence, long trimmed, JsonObject? assigned = null,
+        string? newPeerMailboxIncarnation = null, JsonObject? newMachineReceipts = null,
+        JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
         ApplySqliteRetention(changes, ref trimmed);
         var beforeRows = new JsonArray(); var afterRows = new JsonArray();
@@ -135,8 +137,12 @@ internal sealed partial class MailboxStore
         foreach (var row in changes.Changed.Values.Concat(changes.Added)) afterRows.Add(row.DeepClone());
         // Unchanged maps are omitted from this delta; the backend leaves their rows untouched.
         var empty = new JsonObject();
-        var before = SqliteSnapshot(beforeRows, next, trimmedThrough, assigned is null ? empty : assignments, empty, empty, empty, peerMailboxIncarnation);
-        var after = SqliteSnapshot(afterRows, sequence, trimmed, assigned ?? empty, empty, empty, empty, peerMailboxIncarnation);
+        var before = SqliteSnapshot(beforeRows, next, trimmedThrough, assigned is null ? empty : assignments,
+            newMachineReceipts is null ? empty : machineReceipts, newMachineOutbounds is null ? empty : machineOutbounds,
+            newHoldNoticeLedger is null ? empty : holdNoticeLedger, peerMailboxIncarnation);
+        var peer = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
+        var after = SqliteSnapshot(afterRows, sequence, trimmed, assigned ?? empty, newMachineReceipts ?? empty,
+            newMachineOutbounds ?? empty, newHoldNoticeLedger ?? empty, peer);
         sqlite!.Save(before, after);
         foreach (var id in changes.Removed.Concat(changes.Changed.Keys))
             if (entries[sqlitePositions[id]] is JsonObject old && PeerTurnEvictable(old) && sqliteAccounting[id].Terminal is { } terminal)
@@ -165,6 +171,10 @@ internal sealed partial class MailboxStore
                 if (sqliteAccounting[id].Terminal is { } terminal) sqliteTerminalAge.Add((terminal.UtcTicks, rowSequence, id));
             }
         if (assigned is not null) assignments = assigned;
+        if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
+        if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
+        if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
+        peerMailboxIncarnation = peer;
         next = sequence; trimmedThrough = trimmed;
         // Bound tombstones without cloning entries; the occasional scan is amortized over evictions.
         if (entries.Count > sqlitePositions.Count * 2 + 1024)
