@@ -1,0 +1,57 @@
+name: SQLite AOT probe
+on:
+  push:
+    branches: [terra/sqlite-aot-probe]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+        mode: [system, amalgamation]
+    runs-on: ${{ matrix.platform.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@v5
+        if: matrix.mode == 'amalgamation'
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.mode == 'amalgamation' && runner.os == 'Windows'
+      - name: Build SQLite amalgamation
+        if: matrix.mode == 'amalgamation'
+        shell: bash
+        run: |
+          python tools/Gorynych.SqliteProbe/download-sqlite.py
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS_NO_PATHCONV=1 cl.exe /nologo /c /O2 /DSQLITE_THREADSAFE=1 /Fosqlite.obj sqlite-source/sqlite3.c
+            MSYS_NO_PATHCONV=1 lib.exe /nologo /OUT:sqlite.lib sqlite.obj
+            echo "SQLITE_STATIC_LIBRARY=$GITHUB_WORKSPACE/sqlite.lib" >> "$GITHUB_ENV"
+          else
+            if [[ "$RUNNER_OS" == macOS ]]; then export MACOSX_DEPLOYMENT_TARGET=12.0; fi
+            cc -O2 -fPIC -DSQLITE_THREADSAFE=1 -c sqlite-source/sqlite3.c -o sqlite.o
+            ar rcs libsqlite.a sqlite.o
+            echo "SQLITE_STATIC_LIBRARY=$GITHUB_WORKSPACE/libsqlite.a" >> "$GITHUB_ENV"
+          fi
+      - name: Publish
+        shell: bash
+        run: dotnet publish tools/Gorynych.SqliteProbe -c Release -r ${{ matrix.platform.rid }} -p:SqliteMode=${{ matrix.mode }} -p:SqliteStaticLibrary="$SQLITE_STATIC_LIBRARY" -o out
+      - name: Run and report files
+        shell: bash
+        run: |
+          ls -l out
+          if [[ "$RUNNER_OS" == Windows ]]; then out/Gorynych.SqliteProbe.exe; else out/Gorynych.SqliteProbe; fi
+
+

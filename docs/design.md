@@ -267,6 +267,8 @@ The full list is in [service-protocol.md](service-protocol.md#extensions).
 ## Sessions: catalog, titles, archive
 
 Titles and archive live in the harness when it has them; otherwise in the service's overlay.
+The planned SQLite migration of the overlay and other service state is specified in
+[storage.md](storage.md).
 
 | Harness | List | Title | Archive |
 | --- | --- | --- | --- |
