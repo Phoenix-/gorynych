@@ -28,7 +28,11 @@ public sealed class ReportStoreTests
         var first = new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db);
         var second = new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db);
         var ids = new System.Collections.Concurrent.ConcurrentBag<string>();
-        Parallel.For(0, 20, i => ids.Add((i % 2 == 0 ? first : second).Reserve(Identity("turn-" + i)).ReportId));
+        var writers = new[] { first, second }.Select((store, writer) => Task.Factory.StartNew(() =>
+        {
+            for (int i = 0; i < 10; i++) ids.Add(store.Reserve(Identity($"turn-{writer}-{i}")).ReportId);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        Task.WaitAll(writers);
         Assert.AreEqual(20, ids.Distinct(StringComparer.Ordinal).Count());
         Assert.AreEqual(20, new ReportStore(directory, bodyLimit: 1024, totalLimit: 8 * 1024 * 1024, sqliteDatabase: db).Inventory(limit: 100).Items.Count);
     }
