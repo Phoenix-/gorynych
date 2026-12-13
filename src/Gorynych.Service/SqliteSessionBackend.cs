@@ -141,7 +141,7 @@ internal sealed class SqliteSessionBackend(string path)
             ops.Parameters.AddWithValue("$id", id);
             using var rows = ops.ExecuteReader();
             while (rows.Read()) operations.Add(rows.GetString(0), JsonNode.Parse(rows.GetString(1)));
-            payload["operations"] = operations;
+            if (payload["operations"] is JsonObject) payload["operations"] = operations;
             record.SpawnAssignment = payload;
         }
         tx.Commit();
@@ -237,8 +237,10 @@ internal sealed class SqliteSessionBackend(string path)
         if (existing is not null && existing != id) DeleteAssignment(db, tx, existing);
         if (state is null) return;
         if (string.IsNullOrWhiteSpace(id)) throw new InvalidDataException("Spawn assignment has no identity");
-        var operations = state["operations"]?.AsObject() ?? throw new InvalidDataException("Spawn assignment has no operation receipts");
-        var payload = state.DeepClone().AsObject(); payload.Remove("operations");
+        var operations = state["operations"] as JsonObject ?? new JsonObject();
+        var payload = state.DeepClone().AsObject();
+        // An empty object marks the normalized map. Older snapshots may omit it entirely.
+        if (state["operations"] is JsonObject) payload["operations"] = new JsonObject();
         using (var cmd = db.CreateCommand())
         {
             cmd.Transaction = tx;

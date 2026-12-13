@@ -8,6 +8,31 @@ namespace Gorynych.Tests;
 public sealed class SqliteSessionBackendTests
 {
     [TestMethod]
+    public void DuplicateSessionIdsRollBackImportAndKeepSource()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
+        const string input = """[{"sessionId":"s","agent":"kimi"},{"sessionId":"s","agent":"codex"}]""";
+        File.WriteAllText(path, input);
+        Assert.ThrowsExactly<InvalidDataException>(() => SqliteSessionBackend.Import(db, path));
+        Assert.IsFalse(SqliteSessionBackend.HasImportMarker(db));
+        Assert.AreEqual(input, File.ReadAllText(path));
+        Assert.IsFalse(File.Exists(path + ".migrated"));
+        Assert.AreEqual(0, new SqliteSessionBackend(db).ReadAll().Count);
+    }
+
+    [TestMethod]
+    public void ImportsLegacyAssignmentWithoutAnOperationsMap()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        File.WriteAllText(path, """[{"sessionId":"child","agent":"kimi","spawnAssignment":{"assignmentId":"task","continuation":"obsolete"}}]""");
+        var backend = SqliteSessionBackend.Import(Path.Combine(dir, "gorynych.db"), path);
+        var assignment = backend.ReadAll().Single().SpawnAssignment!;
+        Assert.AreEqual("task", (string?)assignment["assignmentId"]);
+        Assert.IsFalse(assignment.ContainsKey("operations"));
+        Assert.IsFalse(assignment.ContainsKey("continuation"));
+    }
+
+    [TestMethod]
     public void ImportsUtf8BomAndPreservesOriginalBackupBytes()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
