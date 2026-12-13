@@ -29,8 +29,14 @@ public sealed class StorageDatabaseTests
             {
                 Assert.AreEqual("Привет, 世界 🌍", StorageDatabase.Scalar(db, "SELECT value FROM sample"));
                 StorageDatabase.Execute(db, "PRAGMA user_version=999");
+                Assert.AreEqual("delete", StorageDatabase.Scalar(db, "PRAGMA journal_mode=DELETE"));
             }
             Assert.ThrowsExactly<InvalidDataException>(() => StorageDatabase.Open(path));
+            using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False"))
+            {
+                db.Open();
+                Assert.AreEqual("delete", StorageDatabase.Scalar(db, "PRAGMA journal_mode"));
+            }
             if (!OperatingSystem.IsWindows())
                 Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
         }

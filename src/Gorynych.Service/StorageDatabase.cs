@@ -33,6 +33,10 @@ internal static class StorageDatabase
         {
             db.Open();
             Execute(db, "PRAGMA busy_timeout=5000");
+            // Do not change journal mode on a database owned by a newer binary.
+            var existingVersion = Convert.ToInt32(Scalar(db, "PRAGMA user_version"));
+            if (existingVersion > SchemaVersion || existingVersion < 0)
+                throw new InvalidDataException($"Unsupported SQLite schema version {existingVersion}");
             if (!string.Equals(Scalar(db, "PRAGMA journal_mode=WAL") as string, "wal", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("SQLite WAL mode is unavailable");
             Execute(db, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
