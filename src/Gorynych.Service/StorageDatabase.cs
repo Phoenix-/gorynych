@@ -2,10 +2,9 @@ using Microsoft.Data.Sqlite;
 
 namespace Gorynych.Service;
 
-// SQLite is not wired to the live stores until the session cutover is implemented.
 internal static class StorageDatabase
 {
-    internal const int SchemaVersion = 2;
+    internal const int SchemaVersion = 3;
     static readonly Lazy<bool> Provider = new(() =>
     {
         SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
@@ -78,6 +77,30 @@ internal static class StorageDatabase
                 if (version <= SchemaVersion) Execute(db, """
                     CREATE TABLE IF NOT EXISTS storage_schema (id INTEGER PRIMARY KEY CHECK(id=1), min_reader_version INTEGER NOT NULL);
                     INSERT OR IGNORE INTO storage_schema(id,min_reader_version) VALUES(1,2);
+                    """, transaction);
+                if (version < 3) Execute(db, """
+                    CREATE TABLE mailbox_state (
+                        id INTEGER PRIMARY KEY CHECK(id=1), next_sequence INTEGER NOT NULL,
+                        trimmed_through INTEGER NOT NULL, peer_incarnation TEXT, write_id TEXT NOT NULL
+                    );
+                    CREATE TABLE mailbox_entries (
+                        sequence INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
+                        sender TEXT NOT NULL, recipient TEXT NOT NULL, delivered INTEGER NOT NULL,
+                        logical_bytes INTEGER NOT NULL, payload_json TEXT NOT NULL
+                    );
+                    CREATE INDEX mailbox_recipient_sequence ON mailbox_entries(recipient, sequence);
+                    CREATE INDEX mailbox_pending ON mailbox_entries(recipient, delivered, sequence);
+                    CREATE TABLE mailbox_assignments (
+                        assignment_id TEXT PRIMARY KEY, parent_id TEXT, child_id TEXT,
+                        generation TEXT, status TEXT, delivery TEXT, revision INTEGER, sequence INTEGER,
+                        fingerprint TEXT, payload_json TEXT NOT NULL
+                    );
+                    CREATE INDEX mailbox_assignment_parent ON mailbox_assignments(parent_id, status, sequence);
+                    CREATE INDEX mailbox_assignment_child ON mailbox_assignments(child_id, status, sequence);
+                    CREATE TABLE machine_receipts (key TEXT PRIMARY KEY, peer TEXT, payload_json TEXT NOT NULL);
+                    CREATE TABLE machine_outbounds (key TEXT PRIMARY KEY, peer TEXT, payload_json TEXT NOT NULL);
+                    CREATE TABLE hold_notice_ledger (key TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+                    PRAGMA user_version=3;
                     """, transaction);
                 transaction.Commit();
             }

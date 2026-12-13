@@ -6,6 +6,7 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class MailboxAssignmentTests
 {
+    static MailboxStore Open(string path, bool sqlite) => new(path, sqliteDatabase: sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null);
     [TestMethod]
     public void AdmissionIsAtomicAndRetrySurvivesEvictionAndRestart()
     {
@@ -29,9 +30,11 @@ public sealed class MailboxAssignmentTests
     }
 
     [TestMethod]
-    public void IndependentTransitionsReceiptsAndClaimsSurviveRestart()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void IndependentTransitionsReceiptsAndClaimsSurviveRestart(bool sqlite)
     {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var store = new MailboxStore(path);
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var store = Open(path, sqlite);
         store.Accept("one", "parent", "child", "work 1", delegation: true);
         store.Accept("two", "parent", "child", "work 2", delegation: true);
         Assert.IsNull(store.FindAssignment("one", "intruder"));
@@ -40,7 +43,7 @@ public sealed class MailboxAssignmentTests
         var blocked = store.TransitionAssignment("one", "child", 1, "block", "blocked", "waiting", generation: (string)store.FindAssignment("one", "child")!["generation"]!);
         Assert.AreEqual(2L, (long)blocked["revision"]!);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("one", "child", 1, "stale", "failed", "failure", generation: (string)store.FindAssignment("one", "child")!["generation"]!));
-        store = new MailboxStore(path);
+        store = Open(path, sqlite);
         Assert.AreEqual(2L, (long)store.TransitionAssignment("one", "child", 1, "block", "blocked", "waiting", generation: (string)store.FindAssignment("one", "child")!["generation"]!)["revision"]!);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("one", "child", 1, "block", "blocked", "different", generation: (string)store.FindAssignment("one", "child")!["generation"]!));
         store.TransitionAssignment("one", "child", 2, "resume", "open", "", generation: (string)store.FindAssignment("one", "child")!["generation"]!);
@@ -51,16 +54,18 @@ public sealed class MailboxAssignmentTests
         Assert.IsTrue(store.TryMarkStarted("two", "child"));
         store.TransitionAssignment("two", "parent", 1, "cancel2", "cancelled", "withdrawn", generation: (string)store.FindAssignment("two", "parent")!["generation"]!);
         store.MarkFailed("two", "child", "lost response", uncertain: true);
-        store = new MailboxStore(path);
+        store = Open(path, sqlite);
         var two = store.FindAssignment("two", "child")!;
         Assert.AreEqual("cancelled", (string?)two["status"]); Assert.AreEqual("uncertain", (string?)two["delivery"]);
         Assert.ThrowsExactly<InvalidOperationException>(() => store.TransitionAssignment("two", "child", 2, "late", "completed", "done", generation: (string)store.FindAssignment("two", "child")!["generation"]!));
     }
 
     [TestMethod]
-    public void ParentCanCompleteAndRetry()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ParentCanCompleteAndRetry(bool sqlite)
     {
-        var store = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var store = Open(Path.Combine(TestDirs.New(), "mailbox.json"), sqlite);
         store.Accept("task", "parent", "child", "work", delegation: true);
         var generation = (string)store.FindAssignment("task", "parent")!["generation"]!;
         Assert.AreEqual("completed", (string?)store.TransitionAssignment("task", "parent", 1, "op", "completed", "done", generation: generation)["status"]);

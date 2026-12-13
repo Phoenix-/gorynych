@@ -256,15 +256,18 @@ public sealed class MachineMessageTests
     }
 
     [TestMethod]
-    public void MachineReceiptSurvivesMessageEvictionAndRejectsChangedPayload()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void MachineReceiptSurvivesMessageEvictionAndRejectsChangedPayload(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
         var origin = new JsonObject { ["sessionId"] = "s", ["agent"] = "fake", ["title"] = "A", ["machine"] = "work" };
-        var store = new MailboxStore(path, capacity: 1);
+        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
+        var store = new MailboxStore(path, capacity: 1, sqliteDatabase: db);
         var id = store.AcceptMachine("work", "key", "target", "text", origin);
         store.MarkDelivered(id, "target");
         store.Accept("next", "other", "target", "other text");
-        var reopened = new MailboxStore(path, capacity: 1);
+        var reopened = new MailboxStore(path, capacity: 1, sqliteDatabase: db);
         Assert.AreEqual(id, reopened.AcceptMachine("work", "key", "target", "text", origin));
         Assert.ThrowsExactly<InvalidOperationException>(() => reopened.AcceptMachine("work", "key", "target", "changed", origin));
         var escalatedOrigin = origin.DeepClone().AsObject(); escalatedOrigin["fullAccess"] = true;

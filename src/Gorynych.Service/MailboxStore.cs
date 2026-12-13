@@ -13,6 +13,8 @@ internal sealed partial class MailboxStore
 {
     internal const int MaxTextLength = 32000;
     readonly string path;
+    readonly SqliteMailboxBackend? sqlite;
+    internal SqliteMailboxBackend? SqliteForTests => sqlite;
     int capacity;
     internal int CapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); lock (gate) capacity = value; } }
     readonly TimeProvider clock;
@@ -28,17 +30,23 @@ internal sealed partial class MailboxStore
     string? peerMailboxIncarnation;
     internal Action<string, string> WriteFile { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
 
-    internal MailboxStore(string path, int capacity = 5000, TimeProvider? clock = null, int assignmentCapacity = 1000)
+    internal MailboxStore(string path, int capacity = 5000, TimeProvider? clock = null, int assignmentCapacity = 1000, string? sqliteDatabase = null)
     {
         this.path = path;
         this.clock = clock ?? TimeProvider.System;
         this.capacity = capacity > 0 ? capacity : throw new ArgumentOutOfRangeException(nameof(capacity));
         this.assignmentCapacity = assignmentCapacity > 0 ? assignmentCapacity : throw new ArgumentOutOfRangeException(nameof(assignmentCapacity));
-        if (File.Exists(path))
+        sqlite = sqliteDatabase is null ? null : new SqliteMailboxBackend(sqliteDatabase);
+        if (sqlite is not null || File.Exists(path))
         {
-            var bytes = File.ReadAllBytes(path);
-            committedDigest = SHA256.HashData(bytes);
-            var root = ParseSnapshot(bytes) ?? throw new InvalidDataException("Invalid mailbox state");
+            JsonObject root;
+            if (sqlite is not null) root = sqlite.Load();
+            else
+            {
+                var bytes = File.ReadAllBytes(path);
+                committedDigest = SHA256.HashData(bytes);
+                root = ParseSnapshot(bytes) ?? throw new InvalidDataException("Invalid mailbox state");
+            }
             entries = root["entries"]?.AsArray() ?? throw new InvalidDataException("Missing mailbox entries");
             next = (long?)root["next"] ?? throw new InvalidDataException("Missing mailbox sequence");
             trimmedThrough = (long?)root["trimmedThrough"] ?? 0;
@@ -579,6 +587,21 @@ internal sealed partial class MailboxStore
         string? recoveryWriteId = null, string? newPeerMailboxIncarnation = null,
         JsonObject? newMachineReceipts = null, JsonObject? newMachineOutbounds = null, JsonObject? newHoldNoticeLedger = null)
     {
+        if (sqlite is not null)
+        {
+            var before = SqliteSnapshot(entries, next, trimmedThrough, assignments, machineReceipts, machineOutbounds, holdNoticeLedger, peerMailboxIncarnation);
+            var peer = newPeerMailboxIncarnation ?? peerMailboxIncarnation;
+            var after = SqliteSnapshot(replacement, sequence, trimmed ?? trimmedThrough, assigned ?? assignments,
+                newMachineReceipts ?? machineReceipts, newMachineOutbounds ?? machineOutbounds, newHoldNoticeLedger ?? holdNoticeLedger, peer);
+            sqlite.Save(before, after);
+            entries = replacement;
+            if (assigned is not null) assignments = assigned;
+            if (newMachineReceipts is not null) machineReceipts = newMachineReceipts;
+            if (newMachineOutbounds is not null) machineOutbounds = newMachineOutbounds;
+            if (newHoldNoticeLedger is not null) holdNoticeLedger = newHoldNoticeLedger;
+            peerMailboxIncarnation = peer; next = sequence; trimmedThrough = trimmed ?? trimmedThrough;
+            return;
+        }
         if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain; reconcile before writing");
         var root = new JsonObject { ["next"] = sequence, ["entries"] = replacement, ["trimmedThrough"] = trimmed ?? trimmedThrough };
         if (assigned is not null || assignments.Count > 0) root["assignments"] = assigned ?? assignments.DeepClone();
@@ -608,6 +631,15 @@ internal sealed partial class MailboxStore
         next = sequence;
         trimmedThrough = trimmed ?? trimmedThrough;
     }
+
+    static JsonObject SqliteSnapshot(JsonArray rows, long sequence, long trimmed, JsonObject assigned,
+        JsonObject receipts, JsonObject outbounds, JsonObject ledger, string? incarnation) => new()
+    {
+        ["next"] = sequence, ["trimmedThrough"] = trimmed, ["peerMailboxIncarnation"] = incarnation,
+        ["entries"] = rows.DeepClone(), ["assignments"] = assigned.DeepClone(),
+        ["machineReceipts"] = receipts.DeepClone(), ["machineOutbounds"] = outbounds.DeepClone(),
+        ["holdNoticeLedger"] = ledger.DeepClone()
+    };
 
     static byte[] Utf8Digest(string text)
     {

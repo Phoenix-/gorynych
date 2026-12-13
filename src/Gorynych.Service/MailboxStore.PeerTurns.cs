@@ -68,19 +68,27 @@ internal sealed partial class MailboxStore
         lock (gate)
         {
             if (publicationUncertain && !ReconcilePublicationLocked()) return false;
-            if (peerMailboxIncarnation != incarnation || !Guid.TryParseExact(incarnation, "N", out _) ||
-                committedDigest is null || !File.Exists(path)) return false;
-            try
+            if (peerMailboxIncarnation != incarnation || !Guid.TryParseExact(incarnation, "N", out _)) return false;
+            if (sqlite is not null)
             {
-                var bytes = File.ReadAllBytes(path);
-                if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), committedDigest)) return false;
-                var disk = ParseSnapshot(bytes); if (disk is null) return false;
-                ValidateSnapshot(disk);
-                if ((string?)disk["peerMailboxIncarnation"] != incarnation || (long?)disk["next"] != next ||
-                    (long?)disk["trimmedThrough"] != trimmedThrough || disk["entries"] is not JsonArray) return false;
+                try { if (!sqlite.IsCurrent()) return false; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) { return false; }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
-            { return false; }
+            else
+            {
+                if (committedDigest is null || !File.Exists(path)) return false;
+                try
+                {
+                    var bytes = File.ReadAllBytes(path);
+                    if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), committedDigest)) return false;
+                    var disk = ParseSnapshot(bytes); if (disk is null) return false;
+                    ValidateSnapshot(disk);
+                    if ((string?)disk["peerMailboxIncarnation"] != incarnation || (long?)disk["next"] != next ||
+                        (long?)disk["trimmedThrough"] != trimmedThrough || disk["entries"] is not JsonArray) return false;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
+                { return false; }
+            }
             var row = entries.OfType<JsonObject>().FirstOrDefault(e => (long?)e["sequence"] == turn.Sequence);
             if (row is null) return trimmedThrough >= turn.Sequence && next >= turn.Sequence;
             if (!PeerTurnMatches(row, turn) || (string?)row["peerTurn"]?["reportId"] != reportId ||

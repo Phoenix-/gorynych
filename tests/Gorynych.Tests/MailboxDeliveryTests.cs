@@ -89,15 +89,18 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
-    public void HoldNoticeDeduplicationSurvivesMailboxRestart()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void HoldNoticeDeduplicationSurvivesMailboxRestart(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var mailbox = new MailboxStore(path);
+        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
+        var mailbox = new MailboxStore(path, sqliteDatabase: db);
         mailbox.Accept("one", "sender", "target", "one"); mailbox.Accept("two", "sender", "target", "two");
         var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
         CollectionAssert.AreEqual(new[] { "sender" }, mailbox.EnqueueHoldNotices("target", hold));
         Assert.AreEqual(0, mailbox.EnqueueHoldNotices("target", hold).Length);
-        var reopened = new MailboxStore(path);
+        var reopened = new MailboxStore(path, sqliteDatabase: db);
         Assert.AreEqual(0, reopened.EnqueueHoldNotices("target", hold).Length);
         Assert.AreEqual(1, reopened.Read("sender", 0, 100, pendingOnly: true).Count);
     }
