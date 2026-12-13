@@ -145,12 +145,13 @@ public sealed class ServiceState
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(List<SessionRecord>))]
+[JsonSerializable(typeof(SessionRecord))]
 [JsonSerializable(typeof(ServiceState))]
 internal sealed partial class ServiceJsonContext : JsonSerializerContext;
 
 /// <summary>
 /// The service's overlay of sessions: which adapter owns each one, plus the fields the
-/// harness cannot store (for Kimi, a title). Persisted as one small JSON file.
+/// harness cannot store (for Kimi, a title). Uses SQLite after migration, or JSON while deferred.
 /// </summary>
 public sealed partial class SessionStore
 {
@@ -162,6 +163,9 @@ public sealed partial class SessionStore
     readonly Lock writeGate = new(); // the file; its retries never hold the records' lock
     readonly Dictionary<string, SessionRecord> records = new(StringComparer.Ordinal);
     readonly HashSet<string> removed = new(StringComparer.Ordinal);
+    readonly SqliteSessionBackend? sqlite;
+    readonly Dictionary<string, long> sqliteDirty = new(StringComparer.Ordinal);
+    bool sqliteTouchQueued;
     long changes;     // in-memory changes so far (under gate)
     long written;     // the change count the file holds (under writeGate)
     long lastAttempt; // when a write was last tried, and again when it ended (under gate)
@@ -170,7 +174,8 @@ public sealed partial class SessionStore
     internal Func<long> Ticks { get; init; } = static () => Environment.TickCount64;
 
     /// <summary>For tests: writes the file (its path, the content, whether to retry), in place of <see cref="AtomicFile"/>.</summary>
-    internal Action<string, string, bool> WriteFile { get; set; } = static (path, json, retry) => AtomicFile.WriteAllText(path, json, retry: retry);
+    static readonly Action<string, string, bool> DefaultWriteFile = static (path, json, retry) => AtomicFile.WriteAllText(path, json, retry: retry);
+    internal Action<string, string, bool> WriteFile { get; set; } = DefaultWriteFile;
 
     public SessionStore(string path)
     {
@@ -189,6 +194,13 @@ public sealed partial class SessionStore
         {
             ServiceLog.Warn($"sessions file unreadable, starting empty: {e.Message}");
         }
+    }
+
+    internal SessionStore(string path, SqliteSessionBackend backend)
+    {
+        this.path = path;
+        sqlite = backend;
+        foreach (var record in backend.ReadAll()) records.Add(record.SessionId, record);
     }
 
     /// <summary>
@@ -210,12 +222,12 @@ public sealed partial class SessionStore
 
     public SessionRecord? Get(string sessionId)
     {
-        lock (gate) return records.TryGetValue(sessionId, out var r) ? Clone(r) : null;
+        lock (gate) { sqlite?.EnsureCertain(); return records.TryGetValue(sessionId, out var r) ? Clone(r) : null; }
     }
 
     public List<SessionRecord> All()
     {
-        lock (gate) return records.Values.Select(Clone).ToList();
+        lock (gate) { sqlite?.EnsureCertain(); return records.Values.Select(Clone).ToList(); }
     }
 
     internal void CompleteHoldNotice(string sessionId, string noticeId)
@@ -223,6 +235,7 @@ public sealed partial class SessionStore
         lock (writeGate)
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(sessionId, out var current) || current.HoldNoticeBacklog is null) return;
             var candidate = Clone(current);
             var entry = candidate.HoldNoticeBacklog!.OfType<JsonObject>().FirstOrDefault(n => (string?)n["id"] == noticeId);
@@ -239,7 +252,7 @@ public sealed partial class SessionStore
     /// </summary>
     public void Inspect(string sessionId, Action<SessionRecord?> look)
     {
-        lock (gate) look(records.TryGetValue(sessionId, out var r) ? Clone(r) : null);
+        lock (gate) { sqlite?.EnsureCertain(); look(records.TryGetValue(sessionId, out var r) ? Clone(r) : null); }
     }
 
     /// <summary>
@@ -251,13 +264,15 @@ public sealed partial class SessionStore
     public SessionRecord? Update(string sessionId, string agent, Action<SessionRecord> change, bool durable = false)
     {
         SessionRecord result;
-        (string Json, long Version) snapshot;
+        SessionSnapshot snapshot;
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             var before = records.TryGetValue(sessionId, out var existing) ? Clone(existing) : null;
             if (GetOrCreate(sessionId, agent) is not { } r) return null;
             change(r);
             result = Clone(r);
+            MarkSqliteDirty(sessionId);
             snapshot = Snapshot();
             Changed?.Invoke(before, Clone(r));
         }
@@ -267,14 +282,16 @@ public sealed partial class SessionStore
 
     internal void SaveUpstreamConfig(string sessionId, string agent, Dictionary<string, string> choices)
     {
-        (string Json, long Version) snapshot;
+        SessionSnapshot snapshot;
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(sessionId, out var r) || r.Deleted || r.Agent != agent) return;
             if (r.UpstreamConfigChoices is { } old && old.Count == choices.Count &&
                 choices.All(p => old.TryGetValue(p.Key, out var value) && value == p.Value)) return;
             var before = Clone(r);
             r.UpstreamConfigChoices = new(choices, StringComparer.Ordinal);
+            MarkSqliteDirty(sessionId);
             snapshot = Snapshot();
             Changed?.Invoke(before, Clone(r));
         }
@@ -288,6 +305,7 @@ public sealed partial class SessionStore
         lock (writeGate)
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(sessionId, out var current) || current.Deleted)
                 throw new InvalidOperationException("Spawn session no longer exists");
             if (current.SpawnAssignmentId is not null)
@@ -316,10 +334,14 @@ public sealed partial class SessionStore
                 candidate.SpawnAssignment["initialApproved"] = initialApproved;
             }
             candidate.Draft = false;
-            var snapshot = records.Values.Select(r => r.SessionId == sessionId ? candidate : evicted is not null && r.SessionId == evicted.SessionId ? evicted : r)
-                .OrderBy(r => r.CreatedAt).ToList();
-            var json = JsonSerializer.Serialize(snapshot, ServiceJsonContext.Default.ListSessionRecord);
-            WriteFile(path, json, true);
+            if (sqlite is not null) WriteSqliteCandidates(evicted is null ? [candidate] : [candidate, evicted]);
+            else
+            {
+                var snapshot = records.Values.Select(r => r.SessionId == sessionId ? candidate : evicted is not null && r.SessionId == evicted.SessionId ? evicted : r)
+                    .OrderBy(r => r.CreatedAt).ToList();
+                var json = JsonSerializer.Serialize(snapshot, ServiceJsonContext.Default.ListSessionRecord);
+                WriteFile(path, json, true);
+            }
             var before = Clone(current);
             if (evicted is not null) records[evicted.SessionId] = evicted;
             records[sessionId] = candidate;
@@ -330,24 +352,37 @@ public sealed partial class SessionStore
     }
 
     /// <summary>
-    /// Stamps activity on a session. Streaming produces many updates a second, so a stamp tries
-    /// to write the file at most once per <see cref="TouchSaveInterval"/> after the last attempt
-    /// ended (successful or not), and only once: the next write carries it anyway, and its caller,
-    /// an agent's update on its way in, must not wait out <see cref="AtomicFile"/>'s retries while the
-    /// file is held. Ignores unknown, removed and deleted sessions: an update that arrives before its
+    /// Stamps activity on a session. Streaming produces many updates a second, so writes are coalesced
+    /// at most once per <see cref="TouchSaveInterval"/> after the last attempt ended. SQLite writes
+    /// run in the background; the JSON fallback uses one attempt without file-replacement retries.
+    /// Ignores unknown, removed and deleted sessions: an update that arrives before its
     /// session is recorded must not record it.
     /// </summary>
     public void Touch(string sessionId)
     {
-        (string Json, long Version) snapshot;
+        SessionSnapshot snapshot;
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(sessionId, out var r) || r.Deleted) return;
             r.UpdatedAt = DateTimeOffset.UtcNow;
             changes++;
+            MarkSqliteDirty(sessionId, counted: true);
             if (r.Listed) Active?.Invoke(r.SessionId, r.Agent);
             if (Ticks() - lastAttempt < TouchSaveInterval.TotalMilliseconds) return;
+            if (sqlite is not null && sqliteTouchQueued) return;
             snapshot = Snapshot(counted: true);
+            if (sqlite is not null) sqliteTouchQueued = true;
+        }
+        if (sqlite is not null)
+        {
+            _ = Task.Run(() =>
+            {
+                try { Write(snapshot, durable: false, retry: false); }
+                catch (IOException error) { ServiceLog.Warn($"sessions activity write failed: {error.Message}"); }
+                finally { lock (gate) sqliteTouchQueued = false; }
+            });
+            return;
         }
         Write(snapshot, durable: false, retry: false);
     }
@@ -355,9 +390,10 @@ public sealed partial class SessionStore
     /// <summary>Removes the record; later updates of the same session in this run are ignored.</summary>
     public void Remove(string sessionId)
     {
-        (string Json, long Version) snapshot;
+        SessionSnapshot snapshot;
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             removed.Add(sessionId);
             if (!records.TryGetValue(sessionId, out var gone)) return;
             var before = Clone(gone);
@@ -368,6 +404,7 @@ public sealed partial class SessionStore
                 if ((string?)gone.SpawnAssignment["delivery"] == "queued") gone.SpawnAssignment["delivery"] = "not_started";
             }
             else records.Remove(sessionId);
+            MarkSqliteDirty(sessionId);
             snapshot = Snapshot();
             Removed?.Invoke(before);
         }
@@ -375,15 +412,20 @@ public sealed partial class SessionStore
     }
 
     /// <summary>Writes pending changes, such as a recent <see cref="Touch"/>.</summary>
-    public void Flush()
+    public void Flush() => FlushCore(durable: false);
+
+    internal void FlushDurable() => FlushCore(durable: true);
+
+    void FlushCore(bool durable)
     {
-        (string Json, long Version) snapshot;
+        SessionSnapshot snapshot;
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (changes <= Volatile.Read(ref written)) return;
             snapshot = Snapshot(counted: true);
         }
-        Write(snapshot, durable: false);
+        Write(snapshot, durable);
     }
 
     SessionRecord? GetOrCreate(string sessionId, string agent)
@@ -395,11 +437,21 @@ public sealed partial class SessionStore
     }
 
     /// <summary>The file's content as of now, numbered by the in-memory change count. Called under <c>gate</c>.</summary>
-    (string Json, long Version) Snapshot(bool counted = false)
+    sealed record SessionSnapshot(string? Json, long Version, Dictionary<string, SessionRecord?>? Rows);
+
+    void MarkSqliteDirty(string id, bool counted = false)
+    {
+        if (sqlite is not null) sqliteDirty[id] = counted ? changes : changes + 1;
+    }
+
+    SessionSnapshot Snapshot(bool counted = false)
     {
         if (!counted) changes++;
         lastAttempt = Ticks();
-        return (JsonSerializer.Serialize(records.Values.OrderBy(r => r.CreatedAt).ToList(), ServiceJsonContext.Default.ListSessionRecord), changes);
+        if (sqlite is not null)
+            return new(null, changes, sqliteDirty.Keys.ToDictionary(id => id,
+                id => records.TryGetValue(id, out var r) ? Clone(r) : null, StringComparer.Ordinal));
+        return new(JsonSerializer.Serialize(records.Values.OrderBy(r => r.CreatedAt).ToList(), ServiceJsonContext.Default.ListSessionRecord), changes, null);
     }
 
     /// <summary>
@@ -407,18 +459,28 @@ public sealed partial class SessionStore
     /// <see cref="AtomicFile"/>'s retries (or its one attempt, without <paramref name="retry"/>) is
     /// logged and left for the next write, or thrown when durable.
     /// </summary>
-    void Write((string Json, long Version) snapshot, bool durable, bool retry = true)
+    void Write(SessionSnapshot snapshot, bool durable, bool retry = true)
     {
         lock (writeGate)
         {
             if (written >= snapshot.Version) return;
             try
             {
-                WriteFile(path, snapshot.Json, retry);
+                if (sqlite is not null)
+                {
+                    var rows = snapshot.Rows!;
+                    if (WriteFile != DefaultWriteFile) WriteFile(path, "", retry);
+                    sqlite.Write(rows.Values.OfType<SessionRecord>(), rows.Where(p => p.Value is null).Select(p => p.Key));
+                    lock (gate)
+                        foreach (var id in rows.Keys)
+                            if (sqliteDirty.TryGetValue(id, out var revision) && revision <= snapshot.Version) sqliteDirty.Remove(id);
+                }
+                else WriteFile(path, snapshot.Json!, retry);
                 Volatile.Write(ref written, snapshot.Version);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
+                sqlite?.EnsureCertain();
                 if (durable) throw new IOException($"The sessions file could not be saved: {e.Message}", e);
                 ServiceLog.Warn($"sessions file not saved, will retry with the next change: {e.Message}");
             }
@@ -429,6 +491,17 @@ public sealed partial class SessionStore
                 lock (gate) lastAttempt = Ticks();
             }
         }
+    }
+
+    // Both gates are held. Preserve pending best-effort writes along with the durable candidates.
+    void WriteSqliteCandidates(IEnumerable<SessionRecord> candidates)
+    {
+        var rows = sqliteDirty.Keys.ToDictionary(id => id,
+            id => records.TryGetValue(id, out var r) ? Clone(r) : null, StringComparer.Ordinal);
+        foreach (var candidate in candidates) rows[candidate.SessionId] = candidate;
+        if (WriteFile != DefaultWriteFile) WriteFile(path, "", true);
+        sqlite!.Write(rows.Values.OfType<SessionRecord>(), rows.Where(p => p.Value is null).Select(p => p.Key));
+        sqliteDirty.Clear();
     }
 
     static SessionRecord Clone(SessionRecord r) => new()

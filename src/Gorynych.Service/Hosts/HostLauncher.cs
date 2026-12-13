@@ -125,7 +125,14 @@ public static class HostNames
     public static NamedWaitHandleOptions MutexOptions => new() { CurrentUserOnly = true, CurrentSessionOnly = false };
 
     /// <summary>Whether a host of the adapter holds its mutex: it runs.</summary>
-    public static bool IsHeld(string servicePipe, string adapter, string slot, string dataDirectory)
+    public static bool IsHeld(string servicePipe, string adapter, string slot, string dataDirectory) =>
+        IsHeldCore(servicePipe, adapter, slot, dataDirectory, strict: false);
+
+    // Migration must not interpret an unavailable legacy mutex namespace as an absent host.
+    internal static bool IsHeldForMigration(string servicePipe, string adapter, string slot, string dataDirectory) =>
+        IsHeldCore(servicePipe, adapter, slot, dataDirectory, strict: true);
+
+    static bool IsHeldCore(string servicePipe, string adapter, string slot, string dataDirectory, bool strict)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -137,15 +144,19 @@ public static class HostNames
         {
             if (!System.Threading.Mutex.TryOpenExisting(Mutex(servicePipe, adapter, slot), MutexOptions, out var legacy)) return false;
             legacy.Dispose(); return true;
-        });
+        }, strict);
     }
 
-    internal static bool IsHeldUnix(string servicePipe, string adapter, string slot, string dataDirectory, Func<bool> legacyProbe)
+    internal static bool IsHeldUnix(string servicePipe, string adapter, string slot, string dataDirectory, Func<bool> legacyProbe, bool strict = false)
     {
         using (var candidate = UnixFileLock.Acquire(dataDirectory, UnixFileLock.HostKey(adapter, slot), TimeSpan.Zero))
             if (candidate is null) return true;
         try { return legacyProbe(); }
-        catch (Exception) { return false; } // An unavailable legacy namespace is treated as not found.
+        catch (Exception error)
+        {
+            if (strict) throw new IOException("Legacy host mutex probe failed", error);
+            return false; // Other callers treat an unavailable legacy namespace as not found.
+        }
     }
 
     /// <summary>The token file in the service's data folder, which only the user can read.</summary>

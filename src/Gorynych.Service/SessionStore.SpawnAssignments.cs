@@ -27,6 +27,7 @@ public sealed partial class SessionStore
     {
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             var state = records.Values.Select(r => r.SpawnAssignment).FirstOrDefault(a => (string?)a?["assignmentId"] == id);
             if (state is null || ((string?)state["parent"] != participant && (string?)state["child"] != participant)) return null;
             return SpawnView(state);
@@ -39,6 +40,7 @@ public sealed partial class SessionStore
         lock (writeGate)
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(child, out var current) || current.SpawnAssignment is null)
                 throw new InvalidOperationException("Spawn assignment not found");
             var candidate = Clone(current); var (changed, result) = change(candidate, candidate.SpawnAssignment!);
@@ -51,8 +53,12 @@ public sealed partial class SessionStore
     // Both caller locks are held: no eviction or identity replacement can interleave.
     void CommitSpawnChange(string child, SessionRecord current, SessionRecord candidate)
     {
-        var snapshot = records.Values.Select(r => r.SessionId == child ? candidate : r).OrderBy(r => r.CreatedAt).ToList();
-        WriteFile(path, JsonSerializer.Serialize(snapshot, ServiceJsonContext.Default.ListSessionRecord), true);
+        if (sqlite is not null) WriteSqliteCandidates([candidate]);
+        else
+        {
+            var snapshot = records.Values.Select(r => r.SessionId == child ? candidate : r).OrderBy(r => r.CreatedAt).ToList();
+            WriteFile(path, JsonSerializer.Serialize(snapshot, ServiceJsonContext.Default.ListSessionRecord), true);
+        }
         records[child] = candidate; written = ++changes;
         Changed?.Invoke(Clone(current), Clone(candidate));
     }
@@ -126,6 +132,7 @@ public sealed partial class SessionStore
     {
         lock (writeGate) lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(child, out var record) || record.Deleted || record.ParentSessionId != parent ||
                 record.SpawnAssignment is not JsonObject state || (string?)state["assignmentId"] != id ||
                 (sequence is not null && sequence <= ((long?)state["cancelledAtSequence"] ?? 0)) ||
@@ -168,6 +175,7 @@ public sealed partial class SessionStore
         lock (writeGate)
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(child, out var current) || current.SpawnAssignment is not { } existing ||
                 (string?)existing["promptId"] != promptId ||
                 (provenReportId is not null && (string?)existing["reportId"] != provenReportId)) return false;
@@ -267,39 +275,44 @@ public sealed partial class SessionStore
         lock (writeGate)
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             var changeset = records.Values.Where(r => ((string?)r.SpawnAssignment?["delivery"] is "queued" or "started") &&
                 !((r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue)).ToArray();
             if (changeset.Length == 0) return;
             var copies = changeset.ToDictionary(r => r.SessionId, Clone, StringComparer.Ordinal);
             foreach (var c in copies.Values)
                 c.SpawnAssignment!["delivery"] = (string?)c.SpawnAssignment["delivery"] == "queued" ? "not_started" : "uncertain";
-            var snapshot = records.Values.Select(r => copies.TryGetValue(r.SessionId, out var copy) ? copy : r).OrderBy(r => r.CreatedAt).ToList();
-            WriteFile(path, JsonSerializer.Serialize(snapshot, ServiceJsonContext.Default.ListSessionRecord), true);
+            if (sqlite is not null) WriteSqliteCandidates(copies.Values);
+            else
+            {
+                var snapshot = records.Values.Select(r => copies.TryGetValue(r.SessionId, out var copy) ? copy : r).OrderBy(r => r.CreatedAt).ToList();
+                WriteFile(path, JsonSerializer.Serialize(snapshot, ServiceJsonContext.Default.ListSessionRecord), true);
+            }
             foreach (var (id, candidate) in copies) records[id] = candidate;
             written = ++changes;
         }
     }
     internal JsonObject[] SpawnAssignmentViews(string participant)
     {
-        lock (gate) return records.Values.Select(r => r.SpawnAssignment).Where(a => a is not null &&
+        lock (gate) { sqlite?.EnsureCertain(); return records.Values.Select(r => r.SpawnAssignment).Where(a => a is not null &&
                 ((string?)a["parent"] == participant || (string?)a["child"] == participant))
-            .Select(a => SpawnView(a!)).ToArray();
+            .Select(a => SpawnView(a!)).ToArray(); }
     }
 
     internal string? SpawnOperationGeneration(string child, string id, string actor, string operationId)
     {
-        lock (gate)
+        lock (gate) { sqlite?.EnsureCertain();
             return records.TryGetValue(child, out var record) && record.SpawnAssignment is JsonObject item &&
                 (string?)item["assignmentId"] == id && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
-                ? (string?)item["operations"]?[operationId]?["generation"] ?? (string?)item["operations"]?[operationId]?["result"]?["generation"] : null;
+                ? (string?)item["operations"]?[operationId]?["generation"] ?? (string?)item["operations"]?[operationId]?["result"]?["generation"] : null; }
     }
 
     internal long? SpawnOperationRevision(string child, string id, string actor, string operationId)
     {
-        lock (gate)
+        lock (gate) { sqlite?.EnsureCertain();
             return records.TryGetValue(child, out var record) && record.SpawnAssignment is JsonObject item &&
                 (string?)item["assignmentId"] == id && ((string?)item["parent"] == actor || (string?)item["child"] == actor)
-                ? (long?)item["operations"]?[operationId]?["expectedRevision"] : null;
+                ? (long?)item["operations"]?[operationId]?["expectedRevision"] : null; }
     }
 
     internal JsonObject? RetrySpawnTransition(string child, string id, string actor, long revision,
@@ -307,6 +320,7 @@ public sealed partial class SessionStore
     {
         lock (gate)
         {
+            sqlite?.EnsureCertain();
             if (!records.TryGetValue(child, out var record) || record.SpawnAssignment is not JsonObject state ||
                 (string?)state["assignmentId"] != id ||
                 (outcome == "cancelled" ? (string?)state["parent"] != actor : outcome == "completed" ? (string?)state["parent"] != actor && (string?)state["child"] != actor : (string?)state["child"] != actor))

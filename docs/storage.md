@@ -1,6 +1,6 @@
 # Service storage: SQLite migration
 
-Status: planned. Move the service session overlay, mailbox, report index and UI metadata to one SQLite database, with a live cutover per domain. The [Native AOT probe](../research/sqlite-aot-probe.md) tested SQLite 3.55.0 on Windows x64, Linux x64 and macOS arm64; service storage has not moved yet.
+Status: sessions in progress; mailbox, report index and UI metadata planned. Move these domains to one SQLite database, with a live cutover per domain. The [Native AOT probe](../research/sqlite-aot-probe.md) tested SQLite 3.55.0 on Windows x64, Linux x64 and macOS arm64.
 
 The observed mailbox.json is 4.8 MB / 1,734 entries on one machine and 14 MB on the other, with 3–4 whole-file rewrites per message. sessions.json has 570 records; 69% of its bytes are spawn operations. Journals occupy 730 MB; their storage is a separate task.
 
@@ -12,7 +12,7 @@ An MSBuild target in the service project compiles the source for the target RID 
 
 Managed builds and `dotnet test` use the same source and flags to build a shared `e_sqlite3`. Copy it transitively to service, host and test outputs in the native loader's expected name and RID layout. Explicit provider initialization uses this library. Native AOT links the static library; neither path silently uses system SQLite or another bundled SQLite. Test managed service and host startup as well as Native AOT on all three platforms.
 
-Compile with `SQLITE_THREADSAFE=1` for serialized SQLite, and `SQLITE_DEFAULT_SYNCHRONOUS=2` and `SQLITE_DEFAULT_WAL_SYNCHRONOUS=2` for FULL defaults. Also set FULL on each connection. In the sessions PR, test `SQLITE_OMIT_LOAD_EXTENSION`: retain it only if the managed provider and Native AOT link and run cleanly, including any `sqlite3_enable_load_extension` reference. Do not set `SQLITE_OMIT_DEPRECATED`. Keep WAL, foreign keys and compile-option diagnostics; leave page size and automatic checkpoint defaults unchanged. See [SQLite compile options](https://www.sqlite.org/compile.html) and [.NET Native AOT interop](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/interop).
+Compile with `SQLITE_THREADSAFE=1` for serialized SQLite, and `SQLITE_DEFAULT_SYNCHRONOUS=2` and `SQLITE_DEFAULT_WAL_SYNCHRONOUS=2` for FULL defaults. Also set FULL on each connection. Do not set `SQLITE_OMIT_LOAD_EXTENSION`: the managed provider references SQLite extension-loading exports, and retaining those exports avoids a Native AOT link or runtime incompatibility. Extension loading is not enabled by the service. Do not set `SQLITE_OMIT_DEPRECATED`. Keep WAL, foreign keys and compile-option diagnostics; leave page size and automatic checkpoint defaults unchanged. See [SQLite compile options](https://www.sqlite.org/compile.html) and [.NET Native AOT interop](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/interop).
 
 ## Database and processes
 
@@ -59,7 +59,7 @@ Do not age-prune session overlays. Keep archived records, deleted tombstones, se
 
 ## Per-domain cutover
 
-Each PR moves one domain live. For that domain, use the data-folder startup lock and a migration barrier shared with host startup, validate its authoritative JSON, import all of its files and a per-domain completion marker in **one transaction**, then rename the source files to `*.migrated`. Other domains keep using their current stores. The separate JSON files have no cross-domain atomicity today; preserve existing cross-domain ordering and recovery while either side remains JSON.
+Each PR moves one domain live. For that domain, use the data-folder startup lock, validate its authoritative JSON, import all of its files and a per-domain completion marker in **one transaction**, then rename the source files to `*.migrated`. Other domains keep using their current stores. The separate JSON files have no cross-domain atomicity today; preserve existing cross-domain ordering and recovery while either side remains JSON.
 
 Import sessions from `sessions.json`; mailbox from `mailbox.json`; reports from both `reports/reports.json` and `reports/id-sequence.json`; UI metadata from `ui-metadata.json.v2` if present, otherwise `ui-metadata.json`, applying the existing v1-to-v2 algorithm and limits. Retain bodies, captures and journal sidecars in place. Preserve IDs, counters, incarnations, receipts, pending work, aliases and supported unknown fields. Invalid, duplicate or unsupported input fails that domain's import with a diagnostic; do not replace it with empty state.
 
@@ -69,12 +69,12 @@ Gate each cutover on the actual old-host access paths:
 
 | Domain | Old host access and gate |
 |---|---|
-| Sessions | `Program.cs` supplies `NativeReportSession`, which opens `sessions.json` through `SessionStore`; `AdapterHost` uses it for native report capture. Wait until old-generation hosts for the data folder have exited. |
+| Sessions | Old `NativeReportSession` reads `sessions.json`; `AdapterHost` uses it for native report capture. Check the `HostOf`/`HostSlot` candidates in session records and each adapter's pre-slot empty slot. Defer while an old-generation candidate is alive. |
 | Reports | `Program.cs` supplies a `ReportStore` to each `AdapterHost`, which reserves and updates reports and native receipts and writes capture/body files. Wait until old-generation hosts have exited and producer leases are released. |
 | Mailbox | Old hosts do not open `mailbox.json`; the conductor owns it and agents use the peers service. No host-file gate. |
 | UI metadata | Old hosts do not open `ui-metadata.json` or `.v2`; the conductor owns it. No host-file gate. |
 
-For a gated, not-yet-imported domain, if any relevant old-generation host is alive or its status is unknown, defer that domain's cutover for this start, log an actionable diagnostic and keep serving it through the existing JSON backend. Apply the same gate to a new host still using that JSON backend unless it can safely switch on the marker. The barrier must prevent a JSON-using host from starting between the check and commit. Never kill a host; the user can restart when idle. New binaries check the generation fence before opening a migrated domain; old binaries do not honor it, so they must have exited before that domain migrates.
+For sessions, consume `sessions.clean` before using hosts. Write it atomically with private permissions only after a clean shutdown durably flushes the session overlay. A missing marker defers cutover for this start; the next clean shutdown permits another attempt. Also probe each recorded host slot and the empty legacy slot per adapter. An alive old-generation candidate defers cutover for this start and logs its adapter and slot; retry on the next start. Never kill a host. A stale host not recorded and not reattached before a later clean shutdown is not discoverable by this gate. Changing `--pipe` for a data folder while hosts are alive is unsupported: those hosts remain on the old pipe and the current-pipe gate cannot see them. New hosts check the committed import marker on each session read and retry if a read straddles cutover. Old binaries do not honor the marker, so the gate must precede import.
 
 Both backends sit behind one store interface. The existing JSON backend is retained unchanged only as fallback for a domain not yet imported; it receives no new features or fixes. A migrated domain always uses SQLite and never writes its old JSON. Remove all JSON fallback backends in one cleanup PR after all domains have cut over on both machines; keep importers for upgrades from older installations.
 

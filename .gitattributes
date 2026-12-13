@@ -2,3 +2,5 @@
 *.sh text eol=lf
 *.g.cs text eol=lf linguist-generated=true
 schema/** -diff linguist-vendored=true
+third_party/sqlite/sqlite3.c -text -diff linguist-vendored=true
+third_party/sqlite/sqlite3.h -text -diff linguist-vendored=true

@@ -1,0 +1,96 @@
+using Microsoft.Data.Sqlite;
+
+namespace Gorynych.Service;
+
+// SQLite is not wired to the live stores until the session cutover is implemented.
+internal static class StorageDatabase
+{
+    internal const int SchemaVersion = 2;
+    static readonly Lazy<bool> Provider = new(() =>
+    {
+        SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
+        return true;
+    });
+
+    internal static SqliteConnection Open(string path)
+    {
+        _ = Provider.Value;
+        // SQLite derives WAL and shared-memory file permissions from the database file.
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                using var created = new FileStream(path, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.ReadWrite,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                });
+            }
+            catch (IOException) when (File.Exists(path)) { }
+        }
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        try
+        {
+            db.Open();
+            Execute(db, "PRAGMA busy_timeout=5000");
+            // Do not change journal mode on a database owned by a newer binary.
+            var existingVersion = Convert.ToInt32(Scalar(db, "PRAGMA user_version"));
+            if (existingVersion > SchemaVersion || existingVersion < 0)
+                throw new InvalidDataException($"Unsupported SQLite schema version {existingVersion}");
+            if (!string.Equals(Scalar(db, "PRAGMA journal_mode=WAL") as string, "wal", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("SQLite WAL mode is unavailable");
+            Execute(db, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
+            if (Convert.ToInt64(Scalar(db, "PRAGMA synchronous")) != 2 ||
+                Convert.ToInt64(Scalar(db, "PRAGMA foreign_keys")) != 1 ||
+                Convert.ToInt64(Scalar(db, "PRAGMA busy_timeout")) != 5000)
+                throw new InvalidOperationException("SQLite connection settings were not applied");
+            if (existingVersion < SchemaVersion)
+            {
+                using var transaction = db.BeginTransaction(deferred: false);
+                var version = Convert.ToInt32(Scalar(db, "PRAGMA user_version", transaction));
+                if (version > SchemaVersion || version < 0) throw new InvalidDataException($"Unsupported SQLite schema version {version}");
+                // Operations also hold delegation receipts in a later migration; their owner is
+                // selected by source, so no single-table foreign key applies here.
+                if (version < 2) Execute(db, """
+                    CREATE TABLE sessions (
+                        session_id TEXT PRIMARY KEY, agent TEXT NOT NULL, created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL, parent_id TEXT, draft INTEGER NOT NULL,
+                        deleted INTEGER NOT NULL, archived INTEGER NOT NULL, record_json TEXT NOT NULL
+                    );
+                    CREATE INDEX sessions_list ON sessions(deleted, draft, archived, updated_at, session_id);
+                    CREATE INDEX sessions_parent ON sessions(parent_id);
+                    CREATE TABLE spawn_assignments (
+                        assignment_id TEXT PRIMARY KEY, child_id TEXT NOT NULL UNIQUE,
+                        parent_id TEXT, generation TEXT, status TEXT, delivery TEXT, revision INTEGER,
+                        payload_json TEXT NOT NULL, FOREIGN KEY(child_id) REFERENCES sessions(session_id)
+                    );
+                    CREATE TABLE assignment_operations (
+                        source TEXT NOT NULL, assignment_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+                        generation TEXT, expected_revision INTEGER NOT NULL, receipt_json TEXT NOT NULL,
+                        PRIMARY KEY(source, assignment_id, operation_id)
+                    );
+                    CREATE INDEX assignment_operations_revision ON assignment_operations(source, assignment_id, expected_revision, operation_id);
+                    CREATE TABLE storage_imports (
+                        domain TEXT PRIMARY KEY, source_name TEXT, source_sha256 TEXT, generation TEXT NOT NULL
+                    );
+                    CREATE TABLE sessions_commit_marker (id INTEGER PRIMARY KEY CHECK(id=1), write_id TEXT NOT NULL);
+                    PRAGMA user_version=2;
+                    """, transaction);
+                transaction.Commit();
+            }
+            return db;
+        }
+        catch { db.Dispose(); throw; }
+    }
+
+    internal static object? Scalar(SqliteConnection db, string sql, SqliteTransaction? transaction = null)
+    {
+        using var command = db.CreateCommand(); command.CommandText = sql; command.Transaction = transaction;
+        return command.ExecuteScalar();
+    }
+    internal static void Execute(SqliteConnection db, string sql, SqliteTransaction? transaction = null)
+    {
+        using var command = db.CreateCommand(); command.CommandText = sql; command.Transaction = transaction;
+        command.ExecuteNonQuery();
+    }
+}

@@ -9,6 +9,13 @@ using Gorynych.Adapters.Kimi;
 using Gorynych.Management;
 using Gorynych.Service;
 
+if (args is ["--internal-sqlite-smoke", var sqlitePath]) return SqliteSmoke.Run(sqlitePath);
+if (args is ["--internal-session-import-exit", var importDirectory])
+{
+    SqliteSessionBackend.Import(Path.Combine(importDirectory, "gorynych.db"), Path.Combine(importDirectory, "sessions.json"), () => Environment.Exit(73));
+    return 1;
+}
+
 // Consume the test runner guard at this process boundary. Hosts, bridges and agents
 // started by the service inherit its normal environment.
 var testIsolation = Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") == "1";
@@ -200,6 +207,14 @@ if (!owned)
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
     return 3;
 }
+bool previousSessionsExitClean;
+try { previousSessionsExitClean = SessionStorage.ConsumeCleanMarker(dataDirectory); }
+catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+{
+    ServiceLog.Error($"sessions: could not consume the clean-shutdown marker: {error.Message}");
+    Console.Error.WriteLine($"gorynych: could not consume the sessions clean-shutdown marker: {error.Message}");
+    return 2;
+}
 if (!OperatingSystem.IsWindows())
 {
     // Do not unlink a live service or host socket, even when it uses a different data folder.
@@ -253,6 +268,10 @@ await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
+    SessionStoreFactory = () => SessionStorage.Open(dataDirectory, CommandLine.AdapterNames,
+        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
+        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn, previousSessionsExitClean),
+    SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,
     DefaultAgent = options.DefaultAgent,
     OfferedAgents = options.Agents,
@@ -446,7 +465,7 @@ static async Task<int> HostCommand(CommandLine line)
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         ReportStore = new ReportStore(Path.Combine(data, "reports")),
-        NativeReportSession = id => new SessionStore(Path.Combine(data, "sessions.json")).Get(id),
+        NativeReportSession = id => SessionStorage.ReadForHost(data, id),
         PeerTerminal = options.PeerTurnReplies,
         });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +

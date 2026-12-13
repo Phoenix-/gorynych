@@ -4,7 +4,7 @@ using System.Security.Principal;
 namespace Gorynych.Service;
 
 /// <summary>
-/// The service's data folder holds every session's journal, the peer tokens in <c>sessions.json</c>,
+/// The service's data folder holds every session's journal, the peer tokens in the session overlay,
 /// the host token and the logs: it is its user's alone. Under <c>%LOCALAPPDATA%</c> it inherits what
 /// the user profile grants others, such as <c>CodexSandboxUsers: ReadAndExecute</c>, which Codex's
 /// Windows sandbox adds so that the commands it runs can read the profile. So at each start the service

@@ -9,11 +9,14 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.16" />
+    <PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.1.11" />
     <!-- The AHP face (docs/ahp-face.md): Microsoft's types and reducers, pinned, and Kestrel's WebSockets. -->
     <PackageReference Include="Microsoft.VisualStudioCode.AgentHostProtocol" Version="1.0.0" />
     <PackageReference Include="Microsoft.VisualStudioCode.AgentHostProtocol.Abstractions" Version="1.0.0" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
+  <Import Project="SqliteNative.targets" />
   <ItemGroup>
     <ProjectReference Include="..\Gorynych.Acp\Gorynych.Acp.csproj" />
     <ProjectReference Include="..\Gorynych.Adapters.Kimi\Gorynych.Adapters.Kimi.csproj" />

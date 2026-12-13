@@ -421,6 +421,13 @@ public sealed class SessionLifecycleTests
 
     // ---------------------------------------------------------------- the overlay file
 
+    static SessionStore OverlayStore(string path, bool sqlite)
+    {
+        if (!sqlite) return new SessionStore(path);
+        var db = Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db");
+        return new SessionStore(path, SqliteSessionBackend.Import(db, path));
+    }
+
     [TestMethod]
     public void Store_RetriesAWriteWhileTheFileIsHeld()
     {
@@ -462,19 +469,21 @@ public sealed class SessionLifecycleTests
     }
 
     [TestMethod]
-    public void Store_WritesActivityStampsAtMostOnceASecond_AndFlushesTheRest()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Store_WritesActivityStampsAtMostOnceASecond_AndFlushesTheRest(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");
-        var store = new SessionStore(path);
+        var store = OverlayStore(path, sqlite);
         store.Update("a", "kimi", r => r.Title = "t");
         Thread.Sleep(20);
         store.Touch("a");
         var stamped = store.Get("a")!.UpdatedAt;
-        Assert.AreNotEqual(stamped, new SessionStore(path).Get("a")!.UpdatedAt, "a stamp right after a write waits");
+        Assert.AreNotEqual(stamped, OverlayStore(path, sqlite).Get("a")!.UpdatedAt, "a stamp right after a write waits");
 
         store.Flush();
 
-        Assert.AreEqual(stamped, new SessionStore(path).Get("a")!.UpdatedAt);
+        Assert.AreEqual(stamped, OverlayStore(path, sqlite).Get("a")!.UpdatedAt);
     }
 
     /// <summary>
@@ -519,10 +528,12 @@ public sealed class SessionLifecycleTests
     }
 
     [TestMethod]
-    public void Store_IgnoresUpdatesOfARemovedSession()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Store_IgnoresUpdatesOfARemovedSession(bool sqlite)
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");
-        var store = new SessionStore(path);
+        var store = OverlayStore(path, sqlite);
         store.Update("a", "kimi", r => r.Title = "t");
         store.Remove("a");
 
@@ -530,7 +541,7 @@ public sealed class SessionLifecycleTests
         Assert.IsNull(store.Update("a", "kimi", r => r.Title = "late"));
 
         Assert.IsNull(store.Get("a"));
-        Assert.IsNull(new SessionStore(path).Get("a"));
+        Assert.IsNull(OverlayStore(path, sqlite).Get("a"));
     }
 
     // ---------------------------------------------------------------- Zed's rules for forms and approvals
