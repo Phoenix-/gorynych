@@ -156,6 +156,48 @@ public sealed class SqliteSessionBackendTests
     }
 
     [TestMethod]
+    public void DuplicateAssignmentIdsRollBackImportAndKeepSource()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
+        const string input = """[{"sessionId":"one","agent":"kimi","spawnAssignment":{"assignmentId":"same","status":"first"}},{"sessionId":"two","agent":"kimi","spawnAssignment":{"assignmentId":"same","status":"second"}}]""";
+        File.WriteAllText(path, input);
+        Assert.ThrowsExactly<InvalidDataException>(() => SqliteSessionBackend.Import(db, path));
+        Assert.IsFalse(SqliteSessionBackend.HasImportMarker(db));
+        Assert.AreEqual(input, File.ReadAllText(path));
+        Assert.IsFalse(File.Exists(path + ".migrated"));
+        Assert.AreEqual(0, new SqliteSessionBackend(db).ReadAll().Count);
+    }
+
+    [TestMethod]
+    public void MalformedSourceDoesNotImportAndIsLogged()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json"); var db = Path.Combine(dir, "gorynych.db");
+        const string input = "[{\"sessionId\":";
+        File.WriteAllText(path, input);
+        var logs = new List<string>();
+        Assert.Throws<JsonException>(() => SessionStorage.Open(dir, ["kimi"], (_, _) => false, _ => "current", logs.Add, previousClean: true));
+        Assert.IsTrue(logs.Any(line => line.Contains("could not open or migrate storage", StringComparison.Ordinal)));
+        Assert.IsFalse(SqliteSessionBackend.HasImportMarker(db));
+        Assert.AreEqual(input, File.ReadAllText(path));
+        Assert.IsFalse(File.Exists(path + ".migrated"));
+        Assert.AreEqual(0, new SqliteSessionBackend(db).ReadAll().Count);
+    }
+
+    [TestMethod]
+    public void UnknownHostProbeDefersMigration()
+    {
+        var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");
+        new SessionStore(path).Update("s", "kimi", r => r.Title = "kept", durable: true);
+        var logs = new List<string>();
+        var store = SessionStorage.Open(dir, ["kimi"], (_, _) => throw new IOException("probe unavailable"), _ => "current", logs.Add, previousClean: true);
+        Assert.AreEqual("kept", store.Get("s")!.Title);
+        Assert.IsTrue(logs.Any(line => line.Contains("could not check host", StringComparison.Ordinal)));
+        Assert.IsTrue(File.Exists(path));
+        Assert.IsFalse(File.Exists(path + ".migrated"));
+        Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
+    }
+
+    [TestMethod]
     public void ImportsLegacyAssignmentWithoutAnOperationsMap()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "sessions.json");

@@ -69,6 +69,21 @@ public class UnixFileLockTests
     }
 
     [TestMethod]
+    public void MigrationHostProbePreservesUnknownResult()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var data = TestDirs.New();
+        bool Broken() => throw new InvalidOperationException("legacy probe unavailable");
+        Assert.IsFalse(HostNames.IsHeldUnix("pipe", "kimi", "a1", data, Broken));
+        var error = Assert.ThrowsExactly<IOException>(() => HostNames.IsHeldUnix("pipe", "kimi", "a1", data, Broken, strict: true));
+        Assert.IsInstanceOfType<InvalidOperationException>(error.InnerException);
+        var logs = new List<string>();
+        _ = SessionStorage.Open(data, ["kimi"], (a, s) => HostNames.IsHeldUnix("pipe", a, s, data, Broken, strict: true), _ => "current", logs.Add, previousClean: true);
+        Assert.IsTrue(logs.Any(line => line.Contains("could not check host", StringComparison.Ordinal)));
+        Assert.IsFalse(File.Exists(Path.Combine(data, "gorynych.db")));
+    }
+
+    [TestMethod]
     public void ExistingSocketIsDistinguishedFromFilesAndDirectories()
     {
         if (OperatingSystem.IsWindows()) return;

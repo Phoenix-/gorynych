@@ -269,7 +269,7 @@ await using var conductor = new Conductor(new ConductorOptions
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
     SessionStoreFactory = () => SessionStorage.Open(dataDirectory, CommandLine.AdapterNames,
-        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeld(pipeName, adapter, slot, dataDirectory),
+        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
         adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn, previousSessionsExitClean),
     SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,

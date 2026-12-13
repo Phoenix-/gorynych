@@ -61,12 +61,22 @@ internal sealed class SqliteSessionBackend(string path)
                     var records = JsonSerializer.Deserialize(text, ServiceJsonContext.Default.ListSessionRecord)
                         ?? throw new InvalidDataException("Invalid sessions document");
                     var ids = new HashSet<string>(StringComparer.Ordinal);
+                    var assignmentIds = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var record in records)
                     {
                         if (record is null || string.IsNullOrEmpty(record.SessionId) || !ids.Add(record.SessionId))
                             throw new InvalidDataException("Invalid or duplicate session ID");
+                        if (record.SpawnAssignment is { } assignment)
+                        {
+                            var id = (string?)assignment["assignmentId"];
+                            if (string.IsNullOrWhiteSpace(id) || !assignmentIds.Add(id))
+                                throw new InvalidDataException("Invalid or duplicate spawn assignment ID");
+                        }
+                    }
+                    foreach (var record in records)
+                    {
                         record.SpawnAssignment?.Remove("continuation");
-                        Put(db, transaction, record);
+                        Put(db, transaction, record, importing: true);
                     }
                 }
                 using var insert = db.CreateCommand(); insert.Transaction = transaction;
@@ -200,7 +210,7 @@ internal sealed class SqliteSessionBackend(string path)
         }
     }
 
-    internal static void Put(SqliteConnection db, SqliteTransaction tx, SessionRecord record)
+    internal static void Put(SqliteConnection db, SqliteTransaction tx, SessionRecord record, bool importing = false)
     {
         var json = JsonSerializer.SerializeToNode(record, ServiceJsonContext.Default.SessionRecord)!.AsObject();
         json.Remove("spawnAssignment");
@@ -210,10 +220,11 @@ internal sealed class SqliteSessionBackend(string path)
             cmd.CommandText = """
                 INSERT INTO sessions(session_id,agent,created_at,updated_at,parent_id,draft,deleted,archived,record_json)
                 VALUES ($id,$agent,$created,$updated,$parent,$draft,$deleted,$archived,$json)
+                """ + (importing ? "" : "\n" + """
                 ON CONFLICT(session_id) DO UPDATE SET agent=excluded.agent,created_at=excluded.created_at,
                     updated_at=excluded.updated_at,parent_id=excluded.parent_id,draft=excluded.draft,
                     deleted=excluded.deleted,archived=excluded.archived,record_json=excluded.record_json
-                """;
+                """);
             cmd.Parameters.AddWithValue("$id", record.SessionId);
             cmd.Parameters.AddWithValue("$agent", record.Agent);
             cmd.Parameters.AddWithValue("$created", record.CreatedAt.ToUniversalTime().ToString("O"));
@@ -247,10 +258,11 @@ internal sealed class SqliteSessionBackend(string path)
             cmd.CommandText = """
                 INSERT INTO spawn_assignments(assignment_id,child_id,parent_id,generation,status,delivery,revision,payload_json)
                 VALUES($id,$child,$parent,$generation,$status,$delivery,$revision,$payload)
+                """ + (importing ? "" : "\n" + """
                 ON CONFLICT(assignment_id) DO UPDATE SET child_id=excluded.child_id,parent_id=excluded.parent_id,
                   generation=excluded.generation,status=excluded.status,delivery=excluded.delivery,
                   revision=excluded.revision,payload_json=excluded.payload_json
-                """;
+                """);
             cmd.Parameters.AddWithValue("$id", id); cmd.Parameters.AddWithValue("$child", record.SessionId);
             cmd.Parameters.AddWithValue("$parent", (object?)(string?)state["parent"] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$generation", (object?)(string?)state["generation"] ?? DBNull.Value);
@@ -274,10 +286,11 @@ internal sealed class SqliteSessionBackend(string path)
             cmd.CommandText = """
                 INSERT INTO assignment_operations(source,assignment_id,operation_id,generation,expected_revision,receipt_json)
                 VALUES('spawn',$id,$op,$generation,$revision,$json)
+                """ + (importing ? "" : "\n" + """
                 ON CONFLICT(source,assignment_id,operation_id) DO UPDATE SET generation=excluded.generation,
                     expected_revision=excluded.expected_revision,receipt_json=excluded.receipt_json
                 WHERE receipt_json != excluded.receipt_json OR generation IS NOT excluded.generation
-                """;
+                """);
             cmd.Parameters.AddWithValue("$id", id); cmd.Parameters.AddWithValue("$op", key);
             cmd.Parameters.AddWithValue("$generation", (object?)(string?)receipt["generation"] ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$revision", (long?)receipt["expectedRevision"] ?? throw new InvalidDataException("Receipt revision is missing"));
