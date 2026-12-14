@@ -467,15 +467,19 @@ synchronous opinion and reply methods have been removed.
 
 - The adapter SHOULD send `session_info_update` with `title` when its harness titles a session,
   and SHOULD list the title in `session/list`. The harness's title is the source of truth.
-- The service shows the first prompt as a provisional title until the harness sends one. A name
-  given to `spawn_session` stays in the overlay and wins over the harness's titles.
-- An adapter whose harness can set a native title MAY take `_gorynych/set_title {sessionId,
-  title}` → `{}` and advertise it with `agentCapabilities._meta["gorynych/setTitle"]: true`
-  (ACP has no method for it). The service then writes explicit names natively: a
-  `spawn_session` name, and later a rename. It never writes the provisional title, since the
-  harness shows a nameless session by its first message anyway. Codex has `thread/name/set`;
-  headless Claude has the `rename_session` control request; the TUI's `/rename` would need the
-  terminal. (Codex, Claude headless)
+- The service shows the first prompt as a provisional title until the harness sends one. A
+  `spawn_session` name stays in the overlay when no native setter succeeds. After a successful
+  standard native write, the stored response title is authoritative and later native titles win.
+- An agent may advertise ACP `session/set_title` in v1 `sessionCapabilities.title` or v2
+  `capabilities.session.title`. For an advertised setter the service sends `{sessionId, title}`
+  and takes the returned `{title}` as the stored name. It discards title updates before that
+  response, including the setter's echo and older automatic names; later native updates win.
+  A failed write keeps the spawn overlay. The currently pinned ACP schemas omit this capability;
+  the compatibility fields are kept separately from generated types.
+- A legacy adapter may instead advertise `agentCapabilities._meta["gorynych/setTitle"]: true`
+  and take `_gorynych/set_title {sessionId, title}` → `{}`. That path keeps the existing spawn
+  overlay behavior. The service never writes the provisional first-prompt title. The client
+  face does not yet expose an incoming GUI rename method.
 - An adapter whose harness can generate a title of its own for a session that still has only the
   provisional first-prompt title SHOULD advertise `agentCapabilities._meta["gorynych/autoTitle"]:
   true` and take `_gorynych/generate_title {sessionId, title, input, cwd}` → `{}`. The service asks
