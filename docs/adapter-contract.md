@@ -231,6 +231,16 @@ it is; after an adapter restart, or a `session/close`, it is not.
   `gorynych/sessionsChanged: true` in its `agentCapabilities._meta`, and only for a real change;
   the service passes it on to its clients. (Codex)
 - When an agent cannot safely read a held session without opening or forking it (Oh My Pi), the adapter may instead refuse `session/load` and `session/resume` with `-32600`, naming the holder and asking the person to close it there. It answers `_gorynych/open_elsewhere` so the conductor can name the holder to peers. This does not provide a read-only GUI open.
+- An upstream adapter can also refuse with a typed error instead of opening for reading. For
+  Claude ACP, the service adds AIR `sessionWriterGuard` to its existing client capabilities.
+  Codex ACP relies on its native writer lock. The service recognizes `-32600` with
+  `data.reason: "thread_active_writer"`, preserves the error data, and tells the person or peer
+  to close the session in the other app. These upstream adapters do not advertise a holder
+  lookup. If Claude closes its own session on a prompt or steer refusal, the service forgets
+  the refused connection's route so the next request can reopen the session. After closing a
+  session for an internal move to Claude ACP, the service may retry that open within five
+  seconds of the close on `thread_active_writer`. The closing SDK process can outlive its
+  close response. Ordinary opens have no retry window.
 - **A session it can show but not take** (held by another app, for any reason it cannot take a
   prompt now) the adapter SHOULD open for reading only, rather than refuse
   ([service-protocol.md](service-protocol.md#read-only-sessions)):

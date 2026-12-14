@@ -117,8 +117,14 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         if (request.Method == Initialize)
         {
             var v1 = request.ParamsAs<InitializeRequest>();
-            var air = v1.ClientCapabilities?.Meta;
-            var v2 = new V2.ClientCapabilities { Meta = air?.DeepClone().AsObject() };
+            var meta = v1.ClientCapabilities?.Meta?.DeepClone().AsObject();
+            // AIR is a v1 fallback. Codex treats session/delete as archive when the v2 client declares AIR.
+            if (meta?["jetbrains"] is JsonObject jetbrains)
+            {
+                jetbrains.Remove("air");
+                if (jetbrains.Count == 0) meta.Remove("jetbrains");
+            }
+            var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
                 v2.Elicitation = new V2.ElicitationCapabilities { Form = new V2.ElicitationFormCapabilities() };

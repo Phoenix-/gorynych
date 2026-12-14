@@ -157,6 +157,8 @@ its own since its surface differs.
 | F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | 🟡 held session named and refused; native load creates a continuation fork, so no read-only open |
 | F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |
 
+The upstream previews are scored separately in the [service preview matrix](#upstream-acp-previews-in-gorynych).
+
 ## 4. Summary
 
 | Harness | Status | Core | Peer | Parity | Level |
@@ -477,13 +479,30 @@ known turn- and session-scoped choices remain available.
 | F3 | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) |
 | F4 | ❔ | ❔ |
 | F5 | ❔ | ❔ |
-| F6 | ❔ | ❔ |
+| F6 | ❔ | ✅ v2 native delete (`thread/delete`), available since [2.14.0](https://github.com/agentclientprotocol/codex-acp/blob/v2.14.0/CHANGELOG.md). Live via the service on 2.15.0: the deleted thread disappeared from both active and archived lists. The previous v2 AIR declaration made `session/delete` archive the thread |
 | F7 | ❔ | ❔ |
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
 | F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | ✅ opt-in v2 snapshot: live terminal outlasts the prompt and clears on exit. V1 AIR mapped to known work, fake tested |
-| F11 | ❔ | ❔ |
+| F11 | 🟡 0.117.1: live ACP writer refusal for an SDK holder, named through the service in fake tests. Headless `claude -p` is not detected. No read-only open or list flag | 🟡 2.15.0: the native writer lock refuses the open. The service names another Codex client. No read-only open or list flag |
 | F12 | ❔ | ❔ |
+
+On Claude ACP 0.117.1, a busy v2 `session/prompt` steers natively. `steeringPriority` selects
+`next` at the next tool boundary, `later` while a permission or elicitation is open, and
+`now` only for interrupt commands. V1 `_session/steering` uses the same priority, so normal
+steers no longer abort generation. An idle v2 prompt starts a turn, and the v2 router exposes
+neither `_session/steering` nor `_meta.steering`. Gorynych keeps Claude ACP on v1 while
+[upstream PR #1682](https://github.com/agentclientprotocol/claude-agent-acp/pull/1682) for
+insert-only steering (`idleBehavior: "promptRequired"`) is open.
+
+In a live v1 probe of Claude Agent ACP 0.117.1, a second adapter process held the session
+through `session/load`. With `sessionWriterGuard` declared, the open returned `-32600`,
+`data.reason: "thread_active_writer"`, the session ID, and
+`data.held: {"entrypoint":"sdk-ts","status":"idle"}`. An interactive Claude Code terminal
+and the SDK write records in `~/.claude/sessions`. Headless `claude -p`, including the
+service's native headless Claude adapter, leaves no registry record for this guard to detect.
+The service paths for Claude v1 and Codex v2 are covered by fake upstream tests. The earlier
+standalone audit records the older versions and their original results.
 
 On v1 the service opts into AIR `asyncTasks` for both previews. The installed Claude ACP
 0.115.0 runtime emits AIR tasks for background Bash, workflows, and Monitor when the SDK

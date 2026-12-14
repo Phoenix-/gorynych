@@ -579,6 +579,9 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>How long the close of a session that moves may take before the move counts as failed.</summary>
     internal static TimeSpan MoveCloseTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    static readonly TimeSpan ClaudeMoveWriterGrace = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan ClaudeMoveWriterPoll = TimeSpan.FromMilliseconds(250);
+
     /// <summary>How often a turn that waits for its session to move tries again, besides when its agent's turn or question ends.</summary>
     internal static TimeSpan MoveRetry { get; set; } = TimeSpan.FromMilliseconds(500);
 
@@ -635,8 +638,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
                 if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token))
+                {
+                    if (host.Name == "claude-acp") feed.ClaudeMoveClosedAt = options.Time.GetTimestamp();
                     ServiceLog.Info($"{host.Name} {sessionId}: moved off host {on.HostId} ({on.Generation?.ToString() ?? "an earlier version"}); " +
                         "it opens in a host of the current generation at its next use");
+                }
                 else
                     ServiceLog.Warn($"{host.Name} {sessionId}: not moved off host {on.HostId}: its close failed there; it opens there again at its next use, " +
                         "and moves once a close succeeds or that host has exited");
@@ -3097,6 +3103,8 @@ public sealed partial class Conductor : IAsyncDisposable
         Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers)
     {
         var feed = Feed(record.SessionId);
+        var claudeMoveClosedAt = host.Name == "claude-acp" ? feed.ClaudeMoveClosedAt : null;
+        feed.ClaudeMoveClosedAt = null;
         JsonNode? opened;
         HistoryCatchUp.Replayed? replayed = null;
         string? newMark = null;
@@ -3126,7 +3134,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (host.ReplaysFrom && collect) feed.BeginReplay(feed.Journal.MaxEntries);
             try
             {
-                opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionResume, AcpJson.ToNode(resume), ct);
+                opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionResume, AcpJson.ToNode(resume), ct, claudeMoveClosedAt);
             }
             finally
             {
@@ -3158,7 +3166,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     {
                         SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId, resumeServers), SystemPrompt = SystemPromptFor(host),
                         Meta = PeerMetaFor(host, null),
-                    }), ct);
+                    }), ct, claudeMoveClosedAt);
             }
             finally
             {
@@ -3236,20 +3244,47 @@ public sealed partial class Conductor : IAsyncDisposable
         return opened as JsonObject;
     }
 
-    static async Task<JsonNode?> SendOpenRequestAsync(AgentHost host, JsonRpcConnection rpc, string method, JsonNode? parameters, CancellationToken ct)
+    async Task<JsonNode?> SendOpenRequestAsync(AgentHost host, JsonRpcConnection rpc, string method, JsonNode? parameters,
+        CancellationToken ct, long? claudeMoveClosedAt = null)
     {
         if (host.Name is not ("claude-acp" or "codex-acp")) return await rpc.SendRequestAsync(method, parameters, ct);
-        // Once handed to the adapter, keep the mode gate until the native open settles.
-        ct.ThrowIfCancellationRequested();
         try
         {
-            var pending = await rpc.StartRequestAsync(method, parameters, CancellationToken.None);
-            return await pending;
+            while (true)
+            {
+                // Once handed to the adapter, keep the mode gate until the native open settles.
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    // Each request envelope owns its params, so a retry needs its own copy.
+                    var attempt = claudeMoveClosedAt is null ? parameters : parameters?.DeepClone();
+                    var pending = await rpc.StartRequestAsync(method, attempt, CancellationToken.None);
+                    return await pending;
+                }
+                catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(host.Name, e) is { } holder)
+                {
+                    // Claude refuses before replay starts. After our own migration the old SDK process
+                    // can still be in the writer registry even though its host answered session/close.
+                    if (claudeMoveClosedAt is { } closedAt && options.Time.GetElapsedTime(closedAt) + ClaudeMoveWriterPoll < ClaudeMoveWriterGrace)
+                    {
+                        await Task.Delay(ClaudeMoveWriterPoll, options.Time, ct);
+                        if (options.Time.GetElapsedTime(closedAt) < ClaudeMoveWriterGrace) continue;
+                    }
+                    throw UpstreamWriterRefusal.Explain(e, holder);
+                }
+            }
         }
         finally
         {
             if (TextOf(parameters?["sessionId"]) is { } sessionId) host.EndAirImport(sessionId, rpc);
         }
+    }
+
+    static JsonRpcException WriterRefusedTurn(AgentHost host, string sessionId, JsonRpcConnection rpc, JsonRpcException error, string holder)
+    {
+        // Upon refusal Claude tears down its query. Only forget a route that still uses that connection.
+        if (host.Name == "claude-acp") host.MarkClosed(sessionId, expected: rpc);
+        return UpstreamWriterRefusal.Explain(error, holder);
     }
 
     /// <summary>
@@ -3862,6 +3897,10 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             result = await response;
         }
+        catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(host.Name, e) is { } holder)
+        {
+            throw WriterRefusedTurn(host, request.SessionId, rpc, e, holder);
+        }
         catch (JsonRpcException e) when (e.Code is JsonRpcException.InvalidRequest or JsonRpcException.InvalidParams or JsonRpcException.MethodNotFound)
         {
             if (e.ErrorData is JsonObject data &&
@@ -4278,7 +4317,14 @@ public sealed partial class Conductor : IAsyncDisposable
                     finally { feed.ForwardGate.Release(); }
                 }
             }
-            catch (JsonRpcException error) { ImportLocalReport(report, feed, null, error); await HandleReportResponseErrorAsync(report, error); throw; }
+            catch (JsonRpcException error)
+            {
+                ImportLocalReport(report, feed, null, error);
+                await HandleReportResponseErrorAsync(report, error);
+                if (UpstreamWriterRefusal.Holder(record.Agent, error) is { } holder)
+                    throw WriterRefusedTurn(HostOf(record), record.SessionId, rpc, error, holder);
+                throw;
+            }
             ImportLocalReport(report, feed, result);
             await RequireImportedAsync(report);
             feed.ConfirmIdle(rpc);
@@ -4759,6 +4805,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
                 if (!await CloseInAgentAsync(old, route.Rpc, record.SessionId, ct, timeout.Token)) return Blocked();
+                if (requested == "claude-acp") feed.ClaudeMoveClosedAt = options.Time.GetTimestamp();
             }
             finally { feed.OpenGate.Release(); }
         }
@@ -5828,6 +5875,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 ImportLocalReport(report, feed, null, error);
                 await HandleReportResponseErrorAsync(report, error);
+                if (UpstreamWriterRefusal.Holder(record.Agent, error) is { } holder)
+                    throw WriterRefusedTurn(HostOf(record), record.SessionId, rpc, error, holder);
                 throw;
             }
             try { lock (restartGate) if (!cleanupStop.IsCancellationRequested) store.RecordSpawnDelivery(record.SessionId, id, "delivered"); }

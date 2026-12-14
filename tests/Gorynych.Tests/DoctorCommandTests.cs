@@ -22,7 +22,7 @@ public sealed class DoctorCommandTests
         Task<string?> Probe(string name, string _, CancellationToken ct) => Task.FromResult<string?>(name switch
         {
             "claude" => "2.1.327 (Claude Code)", "codex" => "codex-cli 0.173.0", "node" => "v22.1.0",
-            "claude-agent-acp" => "0.115.0", "codex-acp" => "@agentclientprotocol/codex-acp 2.13.0",
+            "claude-agent-acp" => "0.115.0", "codex-acp" => "@agentclientprotocol/codex-acp 2.15.0",
             "kimi" => "2.8.1", "dsh" => "0.2.2-rc.5", "omp" => null, _ => null
         });
         var checks = await DoctorCommand.CheckAsync(Find, Probe);
