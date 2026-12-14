@@ -237,7 +237,10 @@ it is; after an adapter restart, or a `session/close`, it is not.
   `data.reason: "thread_active_writer"`, preserves the error data, and tells the person or peer
   to close the session in the other app. These upstream adapters do not advertise a holder
   lookup. If Claude closes its own session on a prompt or steer refusal, the service forgets
-  the refused connection's route so the next request can reopen the session.
+  the refused connection's route so the next request can reopen the session. After closing a
+  session for an internal move to Claude ACP, the service may retry that open within five
+  seconds of the close on `thread_active_writer`. The closing SDK process can outlive its
+  close response. Ordinary opens have no retry window.
 - **A session it can show but not take** (held by another app, for any reason it cannot take a
   prompt now) the adapter SHOULD open for reading only, rather than refuse
   ([service-protocol.md](service-protocol.md#read-only-sessions)):

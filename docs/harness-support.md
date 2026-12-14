@@ -484,7 +484,7 @@ known turn- and session-scoped choices remain available.
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
 | F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | ✅ opt-in v2 snapshot: live terminal outlasts the prompt and clears on exit. V1 AIR mapped to known work, fake tested |
-| F11 | 🟡 0.117.1: AIR writer guard refuses a held session and names the holder. No read-only open or list flag | 🟡 2.15.0: the native writer lock refuses the open. The service names another Codex client. No read-only open or list flag |
+| F11 | 🟡 0.117.1: live ACP writer refusal for an SDK holder, named through the service in fake tests. Headless `claude -p` is not detected. No read-only open or list flag | 🟡 2.15.0: the native writer lock refuses the open. The service names another Codex client. No read-only open or list flag |
 | F12 | ❔ | ❔ |
 
 On Claude ACP 0.117.1, a busy v2 `session/prompt` steers natively. `steeringPriority` selects
@@ -495,8 +495,14 @@ neither `_session/steering` nor `_meta.steering`. Gorynych keeps Claude ACP on v
 [upstream PR #1682](https://github.com/agentclientprotocol/claude-agent-acp/pull/1682) for
 insert-only steering (`idleBehavior: "promptRequired"`) is open.
 
-The F11 service path is covered by fake upstream tests on v1 for Claude and v2 for Codex.
-The earlier standalone audit above records the older versions and their original results.
+In a live v1 probe of Claude Agent ACP 0.117.1, a second adapter process held the session
+through `session/load`. With `sessionWriterGuard` declared, the open returned `-32600`,
+`data.reason: "thread_active_writer"`, the session ID, and
+`data.held: {"entrypoint":"sdk-ts","status":"idle"}`. An interactive Claude Code terminal
+and the SDK write records in `~/.claude/sessions`. Headless `claude -p`, including the
+service's native headless Claude adapter, leaves no registry record for this guard to detect.
+The service paths for Claude v1 and Codex v2 are covered by fake upstream tests. The earlier
+standalone audit records the older versions and their original results.
 
 On v1 the service opts into AIR `asyncTasks` for both previews. The installed Claude ACP
 0.115.0 runtime emits AIR tasks for background Bash, workflows, and Monitor when the SDK

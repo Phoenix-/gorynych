@@ -12,7 +12,7 @@ public sealed class UpstreamWriterGuardTests
     const string Session = "writer-guard-target";
     static readonly string Cwd = Path.GetTempPath();
 
-    sealed class Preview(string name, bool v2) : IAgentAdapter
+    sealed class Preview(string name, bool v2) : IAgentAdapter, IGenerationIdentity
     {
         public string Name => name;
         public string DisplayName => name;
@@ -21,7 +21,11 @@ public sealed class UpstreamWriterGuardTests
         public string? RefuseMethod;
         public JsonRpcException? Error;
         public int Opens;
+        public int Closes;
         public int AcceptedPrompts;
+        public int FirstOpensToRefuse;
+        public string? GenerationIdentity { get; set; }
+        public void RefreshGenerationIdentity() { }
 
         public async Task<AgentInstance> StartAsync(CancellationToken ct)
         {
@@ -33,7 +37,10 @@ public sealed class UpstreamWriterGuardTests
         async Task<JsonNode?> HandleAsync(ScriptedAgent agent, JsonRpcRequest request, CancellationToken ct)
         {
             if (request.Method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume)
-                Interlocked.Increment(ref Opens);
+            {
+                var attempt = Interlocked.Increment(ref Opens);
+                if (attempt <= FirstOpensToRefuse) throw Held(codex: false, entrypoint: "sdk-ts");
+            }
             if (request.Method == RefuseMethod && Error is { } refusal) throw refusal;
             switch (request.Method)
             {
@@ -52,6 +59,7 @@ public sealed class UpstreamWriterGuardTests
                     Interlocked.Increment(ref AcceptedPrompts);
                     return new JsonObject { ["stopReason"] = "end_turn" };
                 case AcpMethods.Agent.SessionClose:
+                    Interlocked.Increment(ref Closes);
                     return new JsonObject();
                 default:
                     throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
@@ -59,10 +67,10 @@ public sealed class UpstreamWriterGuardTests
         }
     }
 
-    static JsonRpcException Held(bool codex) => new(JsonRpcException.InvalidRequest, "Upstream writer refusal", codex
+    static JsonRpcException Held(bool codex, string entrypoint = "cli") => new(JsonRpcException.InvalidRequest, "Upstream writer refusal", codex
         ? new JsonObject { ["reason"] = "thread_active_writer", ["threadId"] = Session, ["details"] = "active writer" }
         : new JsonObject { ["reason"] = "thread_active_writer", ["sessionId"] = Session,
-            ["held"] = new JsonObject { ["entrypoint"] = "cli", ["status"] = "idle" } });
+            ["held"] = new JsonObject { ["entrypoint"] = entrypoint, ["status"] = "idle" } });
 
     static Task<JsonNode?> Load(TestClient client) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
         new JsonObject { ["sessionId"] = Session, ["cwd"] = Cwd });
@@ -175,6 +183,50 @@ public sealed class UpstreamWriterGuardTests
             (string?)service.ReplyMailbox.Find(messageId)?["error"]);
         Assert.IsFalse(service.Agents[preview.Name].IsLive(Session));
         Assert.AreEqual(0, preview.AcceptedPrompts);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task OnlyWriterRefusalIsRetriedWhenOpeningAfterAnInternalHostMove(bool lingeringWriter)
+    {
+        var old = new Preview("claude-acp", v2: false) { GenerationIdentity = "old" };
+        var next = new Preview(old.Name, v2: false);
+        var unrelated = new JsonRpcException(JsonRpcException.InvalidRequest, "Unrelated open failure", new JsonObject { ["reason"] = "other" });
+        if (lingeringWriter) next.FirstOpensToRefuse = 2;
+        else { next.Error = unrelated; next.RefuseMethod = AcpMethods.Agent.SessionLoad; }
+        var hosts = new InProcessHosts(_ => old.GenerationIdentity == "old" ? old : next)
+        {
+            Generations = true, Options = _ => [old.GenerationIdentity!],
+        };
+        await using var service = hosts.Conductor(TestDirs.New(), old);
+        hosts.Service = service;
+        service.Store.Update(Session, old.Name, r => r.Cwd = Cwd);
+        await using var gui = await TestClient.ConnectAsync(service, agent: old.Name);
+        await Load(gui);
+        var host = service.Agents[old.Name];
+        var before = host.RouteOf(Session);
+        Assert.IsNotNull(before);
+
+        old.GenerationIdentity = "new";
+        Assert.IsFalse(before.Current);
+        Assert.AreEqual(Conductor.Move.Done, await service.TryMoveAsync(Session, holdingTurn: false, CancellationToken.None));
+        Assert.AreEqual(1, old.Closes);
+        Assert.IsNull(host.RouteOf(Session));
+
+        if (lingeringWriter)
+        {
+            await Load(gui);
+            Assert.AreEqual(3, next.Opens);
+            Assert.IsTrue(host.RouteOf(Session)?.Current == true);
+            Assert.AreNotSame(before, host.RouteOf(Session));
+        }
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Load(gui));
+            Assert.AreEqual(unrelated.Message, error.Message);
+            Assert.AreEqual(1, next.Opens);
+        }
     }
 
     [TestMethod]
