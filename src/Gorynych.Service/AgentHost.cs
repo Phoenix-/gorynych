@@ -938,6 +938,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
 
     /// <summary>The adapter sets native titles (<c>_gorynych/set_title</c>).</summary>
     public bool CanSetTitle => Flag(GorynychProtocol.CapSetTitle);
+    internal bool CanSetStandardTitleOn(JsonRpcConnection rpc)
+    {
+        lock (linksGate) return links.FirstOrDefault(link => ReferenceEquals(link.Rpc, rpc))?.Info.AgentCapabilities?.SessionCapabilities?.Title is not null;
+    }
 
     /// <summary>The adapter generates a native title for a session whose title is still provisional (<c>_gorynych/generate_title</c>).</summary>
     public bool GeneratesTitle => Flag(GorynychProtocol.CapAutoTitle);

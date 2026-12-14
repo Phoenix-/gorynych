@@ -35,7 +35,7 @@ internal static class UpstreamV2Projection
         if (native["capabilities"]?["session"] is JsonObject session)
         {
             var features = new JsonObject { ["list"] = new JsonObject(), ["close"] = new JsonObject(), ["resume"] = new JsonObject() };
-            foreach (var name in new[] { "delete", "additionalDirectories", "systemPrompt" })
+            foreach (var name in new[] { "delete", "additionalDirectories", "systemPrompt", "title" })
                 if (session[name] is JsonObject capability) features[name] = capability.DeepClone();
             legacy["agentCapabilities"] = new JsonObject
             {

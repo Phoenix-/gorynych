@@ -67,6 +67,12 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
     readonly string peerStream = Guid.NewGuid().ToString("N");
     readonly SemaphoreSlim projectionGate = new(1, 1);
+    sealed class TitleResponseBoundary
+    {
+        public volatile bool Received;
+        public readonly TaskCompletionSource Written = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+    readonly ConcurrentDictionary<string, TitleResponseBoundary> titleResponses = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
     bool v2Steering;
@@ -155,6 +161,29 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
                     : await SendPromptAsync(sessionId, request, ct);
             }
             finally { PromptWritten(sessionId, request.Sequence); }
+        }
+        if (request.Method == "session/set_title" && sessionId is not null)
+        {
+            var boundary = new TitleResponseBoundary();
+            if (!titleResponses.TryAdd(sessionId, boundary))
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "A title write is already pending.");
+            void Release()
+            {
+                titleResponses.TryRemove(sessionId, out _);
+                boundary.Written.TrySetResult();
+            }
+            request.AfterResult(() => { Release(); return Task.CompletedTask; });
+            try
+            {
+                var titleResult = await upstream.StartRequestWithResultObserverAsync(request.Method, request.Params,
+                    _ => boundary.Received = true, ct);
+                return await titleResult;
+            }
+            catch
+            {
+                Release();
+                throw;
+            }
         }
         if (!IsV2) return await upstream.SendRequestAsync(request.Method, request.Params, ct);
         if (request.Method == GorynychProtocol.MethodSteering)
@@ -444,6 +473,10 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
 
     async Task ClientNotificationAsync(string method, JsonNode? args)
     {
+        if (method == Update && UpdateMetadata.Text(args?["sessionId"]) is { } titleSession &&
+            UpdateMetadata.Text(args?["update"]?["sessionUpdate"]) == "session_info_update" &&
+            args?["update"]?["title"] is not null && titleResponses.TryGetValue(titleSession, out var boundary) && boundary.Received)
+            await Task.WhenAny(boundary.Written.Task, local.Completion);
         if (!IsV2 || method != Update)
         {
             await local.SendNotificationAsync(method, args);

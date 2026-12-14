@@ -20,6 +20,46 @@ public sealed class UpstreamV2ConnectionTests
     static JsonObject Object(string json) => JsonNode.Parse(json)!.AsObject();
 
     [TestMethod]
+    public async Task NativeV2TitleCapabilityAndSetterAreProjected()
+    {
+        var (clientRpc, localRpc) = Link();
+        var (upstreamRpc, fakeRpc) = Link();
+        await using var client = clientRpc;
+        await using var local = localRpc;
+        await using var upstream = upstreamRpc;
+        await using var fake = fakeRpc;
+        var order = new ConcurrentQueue<string>();
+        var later = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.NotificationHandler = (_, args) =>
+        {
+            if ((string?)args?["update"]?["title"] == "Later") { order.Enqueue("update"); later.TrySetResult(); }
+            return Task.CompletedTask;
+        };
+        fake.RequestHandler = (req, _) =>
+        {
+            if (req.Method == "initialize") return Task.FromResult<JsonNode?>(Object("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{"title":{}}}}"""));
+            if (req.Method == "session/set_title")
+            {
+                Assert.AreEqual("Requested", (string?)req.Params?["title"]);
+                req.AfterResult(() => fake.SendNotificationAsync("session/update", Object("""{"sessionId":"one","update":{"sessionUpdate":"session_info_update","title":"Later"}}""")));
+                return Task.FromResult<JsonNode?>(Object("""{"title":"Normalized"}"""));
+            }
+            throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+        };
+        fake.Start();
+        new UpstreamV2Connection(local, upstream, "codex-acp").Start();
+        client.Start();
+        var init = await client.RequestAsync<InitializeRequest, InitializeResponse>("initialize",
+            new InitializeRequest { ProtocolVersion = 1, ClientInfo = new Implementation { Name = "test", Version = "1" } });
+        Assert.IsNotNull(init.AgentCapabilities?.SessionCapabilities?.Title);
+        var response = await client.StartRequestObservedAsync("session/set_title", Object("""{"sessionId":"one","title":"Requested"}"""), () => order.Enqueue("response"));
+        var result = await response;
+        Assert.AreEqual("Normalized", (string?)result?["title"]);
+        await later.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        CollectionAssert.AreEqual(new[] { "response", "update" }, order.ToArray());
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task MapsNativePromptPermissionCancelAndReplay(bool idleBeforeAcknowledgement)
