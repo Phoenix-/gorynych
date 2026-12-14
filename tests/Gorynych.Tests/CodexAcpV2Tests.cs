@@ -24,6 +24,54 @@ public sealed class CodexAcpV2Tests
         agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject { ["sessionId"] = session, ["update"] = update });
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task AirStaysOnV1AndV2ForwardsNativeDelete(bool fallback)
+    {
+        const string id = "codex-delete-probe";
+        var versions = new List<int>();
+        var deleted = false;
+        var native = new ScriptedAdapter(Name, (_, request, _) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize:
+                    var version = (int)request.Params!["protocolVersion"]!;
+                    versions.Add(version);
+                    Assert.AreEqual("asyncTasks", (string?)request.Params["clientCapabilities"]?["_meta"]?["jetbrains"]?["air"]?["capabilities"]?[0]);
+                    if (version == 1) return Task.FromResult(ScriptedAgent.Init(delete: true));
+                    Assert.IsNull(request.Params["capabilities"]?["_meta"]?["jetbrains"]?["air"]);
+                    if (fallback) throw new JsonRpcException(-32022, "Unsupported protocol version");
+                    var response = Initialize();
+                    response["capabilities"]!["session"]!["delete"] = new JsonObject();
+                    return Task.FromResult<JsonNode?>(response);
+                case AcpMethods.Agent.SessionDelete:
+                    Assert.AreEqual(id, (string?)request.Params?["sessionId"]);
+                    deleted = true;
+                    return Task.FromResult<JsonNode?>(new JsonObject());
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+        service.Store.Update(id, Name, record => record.Cwd = Path.GetTempPath());
+        await using var client = await TestClient.ConnectAsync(service, agent: Name);
+        if (fallback)
+        {
+            await service.Agents[Name].GetAsync(CancellationToken.None);
+            CollectionAssert.AreEqual(new[] { 2, 1 }, versions);
+            return;
+        }
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete, new JsonObject { ["sessionId"] = id });
+        CollectionAssert.AreEqual(new[] { 2 }, versions);
+        Assert.IsTrue(deleted, "the service sent session/delete to the native v2 adapter");
+        Assert.IsNull(service.Store.Get(id), "native deletion removes the record without a tombstone");
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     [Timeout(60000, CooperativeCancellation = true)]

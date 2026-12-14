@@ -479,7 +479,7 @@ known turn- and session-scoped choices remain available.
 | F3 | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) |
 | F4 | ❔ | ❔ |
 | F5 | ❔ | ❔ |
-| F6 | ❔ | ❔ |
+| F6 | ❔ | ✅ v2 native delete (`thread/delete`), available since [2.14.0](https://github.com/agentclientprotocol/codex-acp/blob/v2.14.0/CHANGELOG.md). Live via the service on 2.15.0: the deleted thread disappeared from both active and archived lists. The previous v2 AIR declaration made `session/delete` archive the thread |
 | F7 | ❔ | ❔ |
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |

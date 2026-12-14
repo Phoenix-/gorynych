@@ -109,7 +109,7 @@ public sealed class UpstreamWriterGuardTests
             .Select(cap => (string)cap!).ToArray();
         if (v2)
         {
-            CollectionAssert.AreEqual(new[] { "asyncTasks" }, AirCaps("capabilities"));
+            Assert.IsNull(preview.Initialize?["capabilities"]?["_meta"]?["jetbrains"]?["air"]);
             CollectionAssert.AreEqual(new[] { "asyncTasks" }, AirCaps("clientCapabilities"));
         }
         else CollectionAssert.AreEqual(new[] { "asyncTasks", "loadReplayEnd", "sessionWriterGuard" }, AirCaps("clientCapabilities"));
