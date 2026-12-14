@@ -218,6 +218,13 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly SemaphoreSlim autoTitleGate = new(4, 4); // bounded asks to adapters; generation itself is bounded there
     readonly SemaphoreSlim archiveGate = new(1, 1); // archive changes, so their session_info_updates keep the flag's order
 
+    sealed class PendingNativeTitle
+    {
+        public readonly List<JsonObject> Updates = [];
+    }
+    readonly Lock nativeTitleGate = new();
+    readonly Dictionary<string, PendingNativeTitle> pendingNativeTitles = new(StringComparer.Ordinal);
+
     long spawnCount;
 
     /// <summary>
@@ -1918,6 +1925,17 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 await feed.PublishCommandsAsync(update); // the session's state, not its history, nor activity
                 return;
+            }
+            if ((string?)update["sessionUpdate"] == "session_info_update" && update["title"] is JsonValue)
+            {
+                lock (nativeTitleGate)
+                {
+                    if (pendingNativeTitles.TryGetValue(sessionId, out var pending))
+                    {
+                        pending.Updates.Add(update.DeepClone().AsObject());
+                        return;
+                    }
+                }
             }
             KeepSpawnTitle(sessionId, update);
             // The end of a turn of the agent's own may carry the mark of its history (KeepMark).
@@ -5670,7 +5688,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.PublishAsync(info, except: null, () => { });
             // Listed from here: announced as added, with its parent and name in the one change.
             record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved());
-            if (title is not null && host.CanSetTitle) await SetNativeTitleAsync(host, rpc, id, title);
+            if (title is not null && (host.CanSetStandardTitleOn(rpc) || host.CanSetTitle)) await SetNativeTitleAsync(host, rpc, id, title);
         }
         catch
         {
@@ -5685,19 +5703,68 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Writes a name the service was given (a <c>spawn_session</c> title) as the session's native
-    /// title, for an adapter that can (<c>_gorynych/set_title</c>), so the harness's own apps show it
-    /// too. The overlay keeps it either way, so a failure is only logged.
+    /// Writes a spawn name natively. Prefer ACP's setter when advertised; retain the
+    /// legacy adapter method otherwise. A failure leaves the spawn overlay unchanged.
     /// </summary>
-    static async Task SetNativeTitleAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, string title)
+    async Task SetNativeTitleAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, string title)
     {
+        if (!host.CanSetStandardTitleOn(rpc))
+        {
+            try
+            {
+                await rpc.SendRequestAsync(GorynychProtocol.MethodSetTitle, new JsonObject { ["sessionId"] = sessionId, ["title"] = title });
+            }
+            catch (Exception e) when (e is JsonRpcException or IOException)
+            {
+                ServiceLog.Warn($"{host.Name} {sessionId}: the native title was not set: {e.Message}");
+            }
+            return;
+        }
+
+        var pending = new PendingNativeTitle();
+        lock (nativeTitleGate) pendingNativeTitles.Add(sessionId, pending);
         try
         {
-            await rpc.SendRequestAsync(GorynychProtocol.MethodSetTitle, new JsonObject { ["sessionId"] = sessionId, ["title"] = title });
+            // The observer runs on the RPC reader before it dispatches the next notification.
+            // Updates buffered before this response are older (or our own echo).
+            var response = await rpc.StartRequestWithResultObserverAsync("session/set_title",
+                new JsonObject { ["sessionId"] = sessionId, ["title"] = title }, _ =>
+                {
+                    lock (nativeTitleGate) pending.Updates.Clear();
+                });
+            var answer = await response;
+            var stored = (string?)answer?["title"];
+            if (string.IsNullOrEmpty(stored)) throw new JsonRpcException(JsonRpcException.InternalError, "The agent did not return the stored title.");
+            var feed = Feed(sessionId);
+            lock (nativeTitleGate)
+                store.Update(sessionId, host.Name, r => { r.Title = stored; r.TitleSource = "agent"; });
+            var initial = new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = stored };
+            if (!feed.IsRepeatedTitle(initial))
+                await feed.PublishAsync(initial, except: null, () => { });
+            while (true)
+            {
+                JsonObject update;
+                lock (nativeTitleGate)
+                {
+                    if (pending.Updates.Count == 0)
+                    {
+                        pendingNativeTitles.Remove(sessionId);
+                        break;
+                    }
+                    update = pending.Updates[0];
+                    pending.Updates.RemoveAt(0);
+                }
+                if (!feed.IsRepeatedTitle(update))
+                    await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update));
+            }
         }
         catch (Exception e) when (e is JsonRpcException or IOException)
         {
             ServiceLog.Warn($"{host.Name} {sessionId}: the native title was not set: {e.Message}");
+        }
+        finally
+        {
+            lock (nativeTitleGate) pendingNativeTitles.Remove(sessionId);
         }
     }
 

@@ -678,6 +678,12 @@ sealed class LifecycleAgent
             switch (req.Method)
             {
                 case AcpMethods.Agent.Initialize:
+                    if (ProtocolV2) return new JsonObject
+                    {
+                        ["protocolVersion"] = 2,
+                        ["info"] = new JsonObject { ["name"] = name, ["version"] = "2" },
+                        ["capabilities"] = new JsonObject { ["session"] = new JsonObject { ["title"] = StandardTitle ? new JsonObject() : null } },
+                    };
                     return AcpJson.ToNode(new InitializeResponse
                     {
                         ProtocolVersion = 1,
@@ -691,10 +697,12 @@ sealed class LifecycleAgent
                                 Close = new SessionCloseCapabilities(),
                                 Delete = canDelete ? new SessionDeleteCapabilities() : null,
                                 SystemPrompt = TakesSystemPrompt ? new SessionSystemPromptCapabilities() : null,
+                                Title = StandardTitle ? new JsonObject() : null,
                             },
                             Meta = new JsonObject
                             {
                                 [GorynychProtocol.CapOpenElsewhere] = TellsOpenElsewhere,
+                                [GorynychProtocol.CapSetTitle] = LegacyTitle,
                                 [GorynychProtocol.MetaSessionsChanged] = TellsListChanges,
                                 [GorynychProtocol.CapReplayFrom] = KeepsHistory,
                             },
@@ -740,6 +748,16 @@ sealed class LifecycleAgent
                         await agent.Update(sessionId!, new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = answer }, MessageId = KeepsHistory || UpstreamHistory ? turn + "-answer" : null });
                     // Its turn goes into its own history, the prompt under the service's ID as Codex keeps it.
                     if (turn is not null) Record(sessionId!, turn, text, (string?)req.Params?["_meta"]?[GorynychProtocol.MetaMessageId], Answer);
+                    if (ProtocolV2)
+                    {
+                        var msg = Guid.NewGuid().ToString();
+                        req.AfterResult(async () =>
+                        {
+                            await agent.Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = sessionId, ["update"] = new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = msg } });
+                            await agent.Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = sessionId, ["update"] = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = "end_turn" } });
+                        });
+                        return new JsonObject { ["messageId"] = msg };
+                    }
                     var prompted = AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn })!.AsObject();
                     if (KeepsHistory) prompted["_meta"] = new JsonObject { [GorynychProtocol.MetaHistoryMark] = turn };
                     return prompted;
@@ -785,6 +803,9 @@ sealed class LifecycleAgent
                 case AcpMethods.Agent.SessionSetConfigOption when ReportsModels && Equals((string?)req.Params?["configId"], "model"):
                     lock (ModelsChosen) ModelsChosen[sessionId!] = (string)req.Params!["value"]!;
                     return WithModes([], sessionId!);
+                case "session/set_title" when StandardTitle:
+                case GorynychProtocol.MethodSetTitle when LegacyTitle:
+                    return OnTitle is null ? new JsonObject() : await OnTitle(agent, req);
                 case AcpMethods.Agent.SessionClose:
                     return new JsonObject();
                 case GorynychProtocol.MethodNote when HasChannel:
@@ -803,6 +824,10 @@ sealed class LifecycleAgent
         });
     }
 
+    public bool ProtocolV2 { get; set; }
+    public bool StandardTitle { get; set; }
+    public bool LegacyTitle { get; set; }
+    public Func<ScriptedAgent, JsonRpcRequest, Task<JsonNode?>>? OnTitle { get; set; }
     public ScriptedAdapter Adapter { get; }
 
     /// <summary>The peer token each session got in its <c>gorynych</c> MCP server.</summary>

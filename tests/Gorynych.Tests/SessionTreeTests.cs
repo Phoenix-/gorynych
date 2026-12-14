@@ -70,6 +70,64 @@ public sealed class SessionTreeTests
         lock (agent.Prompts) return agent.Prompts.Where(p => p.SessionId == sessionId).Select(p => p.Text).ToArray();
     }
 
+    sealed class TitleProjectedAdapter(IAgentAdapter native) : IAgentAdapter
+    {
+        public string Name => native.Name;
+        public string DisplayName => native.DisplayName;
+        public async Task<AgentInstance> StartAsync(CancellationToken ct) => UpstreamV2Adapter.Project(await native.StartAsync(ct), Name);
+    }
+
+    [TestMethod]
+    [DataRow("echo", false)]
+    [DataRow("no-echo", false)]
+    [DataRow("auto", false)]
+    [DataRow("error", false)]
+    [DataRow("legacy", false)]
+    [DataRow("echo", true)]
+    [DataRow("no-echo", true)]
+    [DataRow("auto", true)]
+    [DataRow("error", true)]
+    public async Task SpawnNativeTitle_UsesResponseBoundary(string scenario, bool v2)
+    {
+        var parentAgent = new LifecycleAgent("claude", canDelete: false);
+        var childAgent = new LifecycleAgent("kimi", canDelete: true)
+        {
+            StandardTitle = scenario != "legacy", LegacyTitle = true, ProtocolV2 = v2,
+            OnTitle = async (agent, req) =>
+            {
+                var id = (string)req.Params!["sessionId"]!;
+                if (scenario == "legacy") return new JsonObject();
+                Assert.AreEqual("session/set_title", req.Method);
+                if (scenario is "echo" or "auto" or "error")
+                    await agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+                    {
+                        ["sessionId"] = id, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = scenario == "echo" ? "Normalized" : "Old auto" },
+                    });
+                if (scenario == "error") throw new JsonRpcException(JsonRpcException.InternalError, "setter failed");
+                return new JsonObject { ["title"] = "Normalized" };
+            },
+        };
+        await using var conductor = Conductor(null, parentAgent.Adapter, v2 ? new TitleProjectedAdapter(childAgent.Adapter) : childAgent.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate");
+        var child = (string)(await SpawnAsync(client, parentAgent.Tokens[parent], new JsonObject
+        {
+            ["agent"] = "kimi", ["prompt"] = "Work", ["title"] = "Requested", ["report"] = false,
+        }))!["sessionId"]!;
+        CollectionAssert.Contains(childAgent.CallsFor(child), scenario == "legacy" ? GorynychProtocol.MethodSetTitle : "session/set_title");
+        Assert.AreEqual(scenario is "legacy" or "error" ? "Requested" : "Normalized", conductor.Store.Get(child)!.Title);
+        await childAgent.Adapter.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+        {
+            ["sessionId"] = child, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = "Later native" },
+        });
+        if (scenario is "legacy" or "error")
+        {
+            await Task.Delay(100);
+            Assert.AreEqual("Requested", conductor.Store.Get(child)!.Title);
+        }
+        else await Until(() => conductor.Store.Get(child)!.Title == "Later native", "native rename after setter");
+    }
+
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task HeldSpawnWaitsForUserPrompt()

@@ -473,17 +473,17 @@ known turn- and session-scoped choices remain available.
 | P6 | ✅ live via service: messages became turns; `reply_message` reached the sender, then the turn report (P7 off) | ✅ live via service: messages became turns; `reply_message` reached the sender, then the turn report (P7 off) |
 | P7 | ❌ ordered, complete terminal barrier not established; negotiation stays off | ❌ notification handler failures are swallowed; negotiation stays off |
 | P8 | ❔ | ❔ |
-| P9 | ❔ | ❔ |
+| P9 | ✅ 0.117.1 v1: isolated conductor live probe adopted a later native `session/set_title` and listed it; `/rename` also observed in a direct probe | ✅ 2.15.0 v2: isolated conductor live probe adopted a later native `session/set_title` and listed it |
 | F1 | ✅ live in Zed (7 December 2026): a message sent during a turn steered it, as with our adapter | ✅ live in Zed (7 December 2026): a message sent during a turn steered it, as with our adapter |
 | F2 | ❔ | ❔ |
 | F3 | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) | ✅ live via service: a turn made with the native CLI while unloaded was imported once, in order, on the next wake (full replay aligned by ID) |
-| F4 | ❔ | ❔ |
-| F5 | ❔ | ❔ |
+| F4 | 🟡 spawn name through ACP `session/set_title`, confirmed in native and service lists in a v1 live probe; no incoming GUI rename | 🟡 spawn name through ACP `session/set_title`, confirmed in native and service lists in a v2 live probe; no incoming GUI rename |
+| F5 | 🟡 native generated title observed in earlier standalone live audit; a spawn name and later rename stayed stable in the live probe | 🟡 native generated title observed in earlier standalone live audit; a spawn name and later rename stayed stable in the live probe |
 | F6 | ❔ | ✅ v2 native delete (`thread/delete`), available since [2.14.0](https://github.com/agentclientprotocol/codex-acp/blob/v2.14.0/CHANGELOG.md). Live via the service on 2.15.0: the deleted thread disappeared from both active and archived lists. The previous v2 AIR declaration made `session/delete` archive the thread |
 | F7 | ❔ | ❔ |
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
-| F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | ✅ opt-in v2 snapshot: live terminal outlasts the prompt and clears on exit. V1 AIR mapped to known work, fake tested |
+| F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | ✅ codex-acp 2.15.0 v2: raw live snapshots list the terminal during the turn and after `end_turn`, then clear on exit. The service retains the hold from the upstream snapshot; its v2 client face filters display terminals and may omit `background`. V1 AIR is mapped to known work (fake tested) |
 | F11 | 🟡 0.117.1: live ACP writer refusal for an SDK holder, named through the service in fake tests. Headless `claude -p` is not detected. No read-only open or list flag | 🟡 2.15.0: the native writer lock refuses the open. The service names another Codex client. No read-only open or list flag |
 | F12 | ❔ | ❔ |
 
@@ -503,6 +503,17 @@ and the SDK write records in `~/.claude/sessions`. Headless `claude -p`, includi
 service's native headless Claude adapter, leaves no registry record for this guard to detect.
 The service paths for Claude v1 and Codex v2 are covered by fake upstream tests. The earlier
 standalone audit records the older versions and their original results.
+
+Spawn names use the standard ACP `session/set_title` when advertised. On 14 December 2026,
+an isolated test process running the branch's conductor with real Claude ACP 0.117.1 (v1,
+Haiku) and Codex ACP 2.15.0 (v2, `gpt-6-luna`) spawned named sessions. Both native and service
+lists showed the spawn name; a second `session/set_title` on the adapter connection changed both
+lists, and the changed name remained for 15 seconds. This does not force an automatic generation
+to remain in flight. Codex's probe was deleted through the service. Claude v1 AIR archived its
+probes on delete, so they were subsequently deleted through a separate ACP v2 connection; the
+native lists were empty afterwards. The installed service was not used. An incoming GUI rename
+operation is not implemented. Pinned ACP schemas v1.35.0 and v2.0.0-beta.5 omit the title
+capability, so compatibility partials supplement the generated types.
 
 On v1 the service opts into AIR `asyncTasks` for both previews. The installed Claude ACP
 0.115.0 runtime emits AIR tasks for background Bash, workflows, and Monitor when the SDK
