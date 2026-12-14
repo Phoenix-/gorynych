@@ -127,7 +127,7 @@ Claude Code 2.1.328 or newer.
 
 ```powershell
 npm.cmd install -g @agentclientprotocol/claude-agent-acp@0.117.1
-npm.cmd install -g @agentclientprotocol/codex-acp@2.13.0
+npm.cmd install -g @agentclientprotocol/codex-acp@2.15.0
 ```
 
 Kimi, DeepSeek Harness and Oh My Pi use their own installed harnesses instead of these two npm

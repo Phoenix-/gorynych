@@ -24,7 +24,7 @@ internal sealed class UpstreamAirTasks(string agent)
                 ["air"] = new JsonObject
                 {
                     ["version"] = 1,
-                    ["capabilities"] = agent == "claude-acp" ? new JsonArray("asyncTasks", "loadReplayEnd") : new JsonArray("asyncTasks"),
+                    ["capabilities"] = agent == "claude-acp" ? new JsonArray("asyncTasks", "loadReplayEnd", "sessionWriterGuard") : new JsonArray("asyncTasks"),
                 },
             },
         };

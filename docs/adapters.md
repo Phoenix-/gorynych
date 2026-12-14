@@ -1428,7 +1428,7 @@ carry `parentToolUseId` where available and must not be attributed to the parent
 `codex-acp` runs the upstream `codex-acp` executable from PATH, or from
 `--codex-acp-executable`, over stdio. It sets `CODEX_PATH` to the installed `codex` on PATH,
 so upstream does not choose its bundled executable. Startup warns, without refusing, when
-its bounded version check does not identify the checked version, 2.13.0.
+its bounded version check does not identify the checked version, 2.15.0.
 
 This is an early preview. The service removes persistent exec-policy, network-policy and
 MCP approval choices, while retaining known turn- and session-scoped choices. It recognizes

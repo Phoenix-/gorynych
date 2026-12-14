@@ -157,6 +157,8 @@ its own since its surface differs.
 | F11 | ❌ a double resume forks silently | ❌ | ✅ | ❔ | 🟡 refused while held, not read-only | 🟡 held session named and refused; native load creates a continuation fork, so no read-only open |
 | F12 | 🟡 not tried | ❌ ConPTY only | 🟡 hidden per thread; not tried | 🟡 not hidden off Windows | 🟡 not hidden off Windows | ❔ cross-platform live checks not done |
 
+The upstream previews are scored separately in the [service preview matrix](#upstream-acp-previews-in-gorynych).
+
 ## 4. Summary
 
 | Harness | Status | Core | Peer | Parity | Level |
@@ -482,8 +484,19 @@ known turn- and session-scoped choices remain available.
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
 | F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | ✅ opt-in v2 snapshot: live terminal outlasts the prompt and clears on exit. V1 AIR mapped to known work, fake tested |
-| F11 | ❔ | ❔ |
+| F11 | 🟡 0.117.1: AIR writer guard refuses a held session and names the holder. No read-only open or list flag | 🟡 2.15.0: the native writer lock refuses the open. The service names another Codex client. No read-only open or list flag |
 | F12 | ❔ | ❔ |
+
+On Claude ACP 0.117.1, a busy v2 `session/prompt` steers natively. `steeringPriority` selects
+`next` at the next tool boundary, `later` while a permission or elicitation is open, and
+`now` only for interrupt commands. V1 `_session/steering` uses the same priority, so normal
+steers no longer abort generation. An idle v2 prompt starts a turn, and the v2 router exposes
+neither `_session/steering` nor `_meta.steering`. Gorynych keeps Claude ACP on v1 while
+[upstream PR #1682](https://github.com/agentclientprotocol/claude-agent-acp/pull/1682) for
+insert-only steering (`idleBehavior: "promptRequired"`) is open.
+
+The F11 service path is covered by fake upstream tests on v1 for Claude and v2 for Codex.
+The earlier standalone audit above records the older versions and their original results.
 
 On v1 the service opts into AIR `asyncTasks` for both previews. The installed Claude ACP
 0.115.0 runtime emits AIR tasks for background Bash, workflows, and Monitor when the SDK

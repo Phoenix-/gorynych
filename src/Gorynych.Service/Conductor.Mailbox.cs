@@ -959,6 +959,8 @@ public sealed partial class Conductor
                 }
                 ImportLocalReport(report, feed, null, error);
                 await HandleReportResponseErrorAsync(report, error);
+                if (UpstreamWriterRefusal.Holder(use.Record.Agent, error) is { } holder)
+                    throw WriterRefusedTurn(HostOf(use.Record), recipient, rpc, error, holder);
                 throw error;
             }
             ImportLocalReport(report, feed, result);

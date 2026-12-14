@@ -785,11 +785,14 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         lock (linksGate) links.FirstOrDefault(l => l.Rpc == rpc)?.AirTasks?.EndImport(sessionId);
     }
 
-    public void MarkClosed(string sessionId)
+    public void MarkClosed(string sessionId) => MarkClosed(sessionId, expected: null);
+
+    internal void MarkClosed(string sessionId, JsonRpcConnection? expected)
     {
         lock (linksGate)
-            if (route.Remove(sessionId, out var link))
+            if (route.TryGetValue(sessionId, out var link) && (expected is null || link.Rpc == expected))
             {
+                route.Remove(sessionId);
                 conductor.InvalidateBackgroundEvidence(sessionId, link.Rpc);
                 link.Sessions.Remove(sessionId);
                 link.AirTasks?.Forget(sessionId);

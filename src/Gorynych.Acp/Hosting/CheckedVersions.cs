@@ -9,6 +9,6 @@ public static class CheckedVersions
     public static readonly string[] Dsh = ["0.2.2-rc.1", "0.2.2-rc.5"];
     public static readonly string[] Omp = ["19.3.0", "19.4.9"];
     public const string ClaudeAcp = "0.117.1";
-    public const string CodexAcp = "2.13.0";
+    public const string CodexAcp = "2.15.0";
     public const string ClaudeMinimum = "2.1.328";
 }

@@ -3246,10 +3246,21 @@ public sealed partial class Conductor : IAsyncDisposable
             var pending = await rpc.StartRequestAsync(method, parameters, CancellationToken.None);
             return await pending;
         }
+        catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(host.Name, e) is { } holder)
+        {
+            throw UpstreamWriterRefusal.Explain(e, holder);
+        }
         finally
         {
             if (TextOf(parameters?["sessionId"]) is { } sessionId) host.EndAirImport(sessionId, rpc);
         }
+    }
+
+    static JsonRpcException WriterRefusedTurn(AgentHost host, string sessionId, JsonRpcConnection rpc, JsonRpcException error, string holder)
+    {
+        // Upon refusal Claude tears down its query. Only forget a route that still uses that connection.
+        if (host.Name == "claude-acp") host.MarkClosed(sessionId, expected: rpc);
+        return UpstreamWriterRefusal.Explain(error, holder);
     }
 
     /// <summary>
@@ -3862,6 +3873,10 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             result = await response;
         }
+        catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(host.Name, e) is { } holder)
+        {
+            throw WriterRefusedTurn(host, request.SessionId, rpc, e, holder);
+        }
         catch (JsonRpcException e) when (e.Code is JsonRpcException.InvalidRequest or JsonRpcException.InvalidParams or JsonRpcException.MethodNotFound)
         {
             if (e.ErrorData is JsonObject data &&
@@ -4278,7 +4293,14 @@ public sealed partial class Conductor : IAsyncDisposable
                     finally { feed.ForwardGate.Release(); }
                 }
             }
-            catch (JsonRpcException error) { ImportLocalReport(report, feed, null, error); await HandleReportResponseErrorAsync(report, error); throw; }
+            catch (JsonRpcException error)
+            {
+                ImportLocalReport(report, feed, null, error);
+                await HandleReportResponseErrorAsync(report, error);
+                if (UpstreamWriterRefusal.Holder(record.Agent, error) is { } holder)
+                    throw WriterRefusedTurn(HostOf(record), record.SessionId, rpc, error, holder);
+                throw;
+            }
             ImportLocalReport(report, feed, result);
             await RequireImportedAsync(report);
             feed.ConfirmIdle(rpc);
@@ -5828,6 +5850,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 ImportLocalReport(report, feed, null, error);
                 await HandleReportResponseErrorAsync(report, error);
+                if (UpstreamWriterRefusal.Holder(record.Agent, error) is { } holder)
+                    throw WriterRefusedTurn(HostOf(record), record.SessionId, rpc, error, holder);
                 throw;
             }
             try { lock (restartGate) if (!cleanupStop.IsCancellationRequested) store.RecordSpawnDelivery(record.SessionId, id, "delivered"); }
