@@ -11,7 +11,7 @@ internal sealed partial class UpstreamV2Connection
     const string SessionReadMethod = "_session/read";
     static readonly TimeSpan ReadPoll = TimeSpan.FromSeconds(4);
     internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
-    static readonly TimeSpan ReadCancelGrace = TimeSpan.FromMilliseconds(250);
+    internal static readonly TimeSpan ReadCancelWait = TimeSpan.FromSeconds(1);
     readonly CancellationTokenSource readingStopped = new();
     readonly ConcurrentDictionary<string, ReadOnlyOpen> readers = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, ReadBatch> readStreams = new(StringComparer.Ordinal);
@@ -159,12 +159,16 @@ internal sealed partial class UpstreamV2Connection
 
         async Task<JsonNode?> OpenAsync()
         {
-            // Give the peer a chance to release its read before the native open.
-            // A stalled peer may still refuse the open, but cannot hold it here.
+            // The upstream can accept a native open before finishing the cancelled read.
+            // The two replays share the same session ID, so wait for the wire boundary.
             if (readStreams.TryGetValue(id, out var priorRead))
             {
-                try { await priorRead.Settled.Task.WaitAsync(ReadCancelGrace, ct); }
-                catch (TimeoutException) { }
+                try { await priorRead.Settled.Task.WaitAsync(ReadCancelWait, time, ct); }
+                catch (TimeoutException)
+                {
+                    throw new JsonRpcException(JsonRpcException.InvalidRequest,
+                        "The previous upstream history read is still cancelling. Reopen the session once it has finished.");
+                }
             }
             try
             {
@@ -207,6 +211,8 @@ internal sealed partial class UpstreamV2Connection
     async Task<JsonObject> CatchUpReaderAsync(ReadOnlyOpen reader, JsonObject parameters, CancellationToken ct)
     {
         if (readers.GetValueOrDefault(reader.Id) != reader) return new JsonObject();
+        if (writerHeld?.Invoke(reader.Id) != false)
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, "The upstream history writer has not been confirmed free.");
         var replayFrom = parameters["_meta"]?[GorynychProtocol.MetaReplayFrom] as JsonObject;
         var cursor = !reader.ReplayAtNextOpen && reader.ReleaseMark is { } mark &&
             UpdateMetadata.Text(replayFrom?["type"]) == GorynychProtocol.ReplayAfterMark &&
@@ -217,7 +223,11 @@ internal sealed partial class UpstreamV2Connection
             try { batch = await ReadAsync(reader, cursor, ct); }
             catch (JsonRpcException e) when (InvalidCursor(e)) { }
             // Some peers answer a cursor read with an unmarked full replay.
-            if (batch?.Cursor is null) cursor = null;
+            if (batch?.Cursor is null)
+            {
+                reader.ReplayAtNextOpen = true;
+                cursor = null;
+            }
         }
         if (cursor is null) batch = await ReadAsync(reader, cursor: null, ct);
         await PublishReadAsync(reader, batch!);

@@ -64,7 +64,8 @@ in the conductor: the conductor already speaks the read-only contract.
    (every few seconds; the quiet path is cheap) and send the new updates as live ones. Stage them
    until the read's response. Each read has a 15-second deadline. Closing or reopening the
    session cancels its pending poll with `$/cancel_request` without waiting on other sessions.
-   On `invalid_cursor`, stop following until either a reopen or the holder's release triggers
+   Reopen waits up to one second for the cancelled read's response to keep the two replays
+   separate. A person can retry once the read has settled. On `invalid_cursor`, stop following until either a reopen or the holder's release triggers
    a full read. Drop v2 `replay_complete` from what reaches the conductor and apply the trailing title.
 4. **Writable again.** The session stays read-only until its holder lets go. A holder probe that
    reads native state only, failing open:
@@ -77,6 +78,7 @@ in the conductor: the conductor already speaks the read-only contract.
    batch. The conductor calls `_gorynych/catch_up`, and the proxy reads from its matching cursor
    before the conductor publishes full interactivity to clients. The native cursor stays in the proxy.
    If a cursor expired, the proxy reads from the start and the conductor aligns the whole replay.
+   A failed catch-up leaves input disabled and the conductor retries while the same reader is open.
    The next turn retakes the session (`RetakeAsync`) through a native writable open.
    When the probe knows nothing (another OS or an unreadable or partial registry record),
    the session stays read-only and the person's next try retakes it: a prompt

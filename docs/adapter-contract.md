@@ -274,7 +274,8 @@ it is; after an adapter restart, or a `session/close`, it is not.
     `gorynych/catchUp: true`: replay the history after the mark as at a resume, before it answers
     `_meta["gorynych/replay"]`, without opening or taking the session (Codex: `thread/turns/list`).
     The service asks it when the session can be written to again, before it clears the flag, so the
-    other app's turns reach the client before its input comes back;
+    other app's turns reach the client before its input comes back. Failed catch-up leaves
+    the session read-only and the service retries while the same read-only route remains;
   - a session the agent itself holds is `"full"`.
 
   Fallback: an adapter that refuses the open names the holder and says to close it there (and no

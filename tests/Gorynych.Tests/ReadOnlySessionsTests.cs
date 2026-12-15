@@ -23,7 +23,9 @@ public sealed class ReadOnlySessionsTests
     const string Reason = "This Codex thread is open in Codex Desktop. Close it there to write here.";
 
     [TestMethod]
-    public async Task ReadOnlyOpenDefersSwitchedModelChoicesUntilTheAdapterCanWrite()
+    [DataRow(false, DisplayName = "Client open")]
+    [DataRow(true, DisplayName = "History import")]
+    public async Task ReadOnlyOpenDefersSwitchedModelChoicesUntilTheAdapterCanWrite(bool historyImport)
     {
         const string name = "test-driver";
         bool held = true;
@@ -67,13 +69,22 @@ public sealed class ReadOnlySessionsTests
         Task<JsonNode?> Open() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
             new JsonObject { ["sessionId"] = Thread, ["cwd"] = Cwd }).WaitAsync(Wait);
 
-        var opened = await Open();
-        Assert.AreEqual(GorynychProtocol.InteractivityReadOnly, Interactivity(opened?["_meta"]));
+        if (historyImport)
+        {
+            await client.Rpc.SendRequestAsync(GorynychProtocol.MethodRead, new JsonObject { ["sessionId"] = Thread }).WaitAsync(Wait);
+            Assert.IsTrue(service.Feed(Thread).OpenedReadOnly);
+            Assert.IsNotNull(service.Feed(Thread).ReadOnly);
+        }
+        else
+        {
+            var heldOpen = await Open();
+            Assert.AreEqual(GorynychProtocol.InteractivityReadOnly, Interactivity(heldOpen?["_meta"]));
+        }
         Assert.AreEqual(0, changes);
         Assert.IsTrue(service.Store.Get(Thread)!.SwitchedOpenPending);
 
         held = false;
-        opened = await Open();
+        var opened = await Open();
         Assert.AreEqual("chosen", (string?)opened?["configOptions"]?[0]?["currentValue"]);
         Assert.AreEqual(1, changes);
         Assert.IsFalse(service.Store.Get(Thread)!.SwitchedOpenPending);

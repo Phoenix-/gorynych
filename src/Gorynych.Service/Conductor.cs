@@ -1904,14 +1904,19 @@ public sealed partial class Conductor : IAsyncDisposable
             // Whether the session can be prompted now: its state, not its history, so it is not journaled.
             if (TextOf(update["sessionUpdate"]) == "session_info_update" && update["_meta"] is JsonObject said && said.ContainsKey(GorynychProtocol.MetaInteractivity))
             {
+                var route = host.RouteOf(feed.SessionId);
+                if (source is not null && route is not null && route.Rpc != source) return;
                 var state = ReadOnlyOf(said);
+                var wasReadOnly = feed.ReportedReadOnly is not null;
                 feed.ReportedReadOnly = state;
-                // Writable again: what the other app made meanwhile first, read off this handler, which
-                // the agent's replay must get through (WritableAgainAsync).
+                // The catch-up replay needs this handler, so run it in the background.
                 if (state is null && feed.OpenedReadOnly && host.CatchesUp)
                 {
-                    SetMark(feed, said[GorynychProtocol.MetaHistoryMark]);
-                    RunCleanup(() => WritableAgainAsync(host, feed));
+                    if (wasReadOnly && route is not null)
+                    {
+                        SetMark(feed, said[GorynychProtocol.MetaHistoryMark]);
+                        RunCleanup(() => WritableAgainAsync(host, feed, route.Rpc));
+                    }
                 }
                 else await SetInteractivityAsync(feed, state);
                 return;
@@ -3077,7 +3082,8 @@ public sealed partial class Conductor : IAsyncDisposable
     internal Func<Task>? AfterUpstreamSettingAppliedForTests { get; set; }
     internal Action<bool>? UpstreamSettingGateWaitForTests { get; set; }
 
-    async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct, List<McpServer>? resumeServers = null)
+    async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct,
+        List<McpServer>? resumeServers = null, bool forceLoad = false)
     {
         var feed = Feed(record.SessionId);
         // Callers hold OpenGate first. Client changes hold this same mode gate only after
@@ -3087,13 +3093,13 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var savedConfig = host.Name is ("claude-acp" or "codex-acp") &&
                 (host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed)) ? feed.State() : null;
-            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers);
+            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers, forceLoad);
         }
         finally { feed.ReminderModeGate.Release(); }
     }
 
     async Task<JsonObject?> OpenCoreAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig, CancellationToken ct,
-        List<McpServer>? resumeServers = null)
+        List<McpServer>? resumeServers, bool forceLoad)
     {
         Dictionary<string, string>? persisted;
         var feed = Feed(record.SessionId);
@@ -3110,7 +3116,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         try
         {
-            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers);
+            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers, forceLoad);
             lock (upstreamConfigGate)
             {
                 if (host.RouteOf(record.SessionId)?.Rpc == rpc && !feed.OpenedReadOnly)
@@ -3132,7 +3138,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonObject?> OpenCoreGuardedAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig,
-        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers)
+        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers, bool forceLoad)
     {
         var feed = Feed(record.SessionId);
         var claudeMoveClosedAt = host.Name == "claude-acp" ? feed.ClaudeMoveClosedAt : null;
@@ -3145,7 +3151,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // Upstream replay must be buffered even on first import: a failed load must not
         // leave its partial replay in the journal.
         var collect = upstream || feed.Journal.HasTurns;
-        if (host.CanResume && !upstream && (host.ReplaysFrom || !host.CanLoad))
+        if (!forceLoad && host.CanResume && !upstream && (host.ReplaysFrom || !host.CanLoad))
         {
             var mark = host.ReplaysFrom ? feed.Journal.NativeMark : null;
             var meta = new JsonObject();
@@ -3324,6 +3330,8 @@ public sealed partial class Conductor : IAsyncDisposable
         return UpstreamWriterRefusal.Explain(error, holder);
     }
 
+    internal static readonly TimeSpan WritableCatchUpRetry = TimeSpan.FromSeconds(4);
+
     /// <summary>
     /// A session its agent opened for reading only can be written to again: what the other app made
     /// meanwhile is read first, without taking the session (<c>_gorynych/catch_up</c>, after the
@@ -3332,32 +3340,40 @@ public sealed partial class Conductor : IAsyncDisposable
     /// the session's open gate, which a turn's own open waits for. The flag ends as the agent said
     /// last, should the session have been taken again meanwhile.
     /// </summary>
-    async Task WritableAgainAsync(AgentHost host, SessionFeed feed)
+    async Task WritableAgainAsync(AgentHost host, SessionFeed feed, JsonRpcConnection source)
     {
-        await feed.OpenGate.WaitAsync(cleanupStop.Token);
-        try
+        var ct = cleanupStop.Token;
+        bool NeedsCatchUp() => feed.ReportedReadOnly is null && feed.ReadOnly is not null && feed.OpenedReadOnly &&
+            !source.IsClosed && host.RouteOf(feed.SessionId)?.Rpc == source;
+
+        while (true)
         {
-            if (feed.ReportedReadOnly is null && feed.OpenedReadOnly && host.RouteOf(feed.SessionId) is { } on)
+            await feed.OpenGate.WaitAsync(ct);
+            try
             {
-                await CatchUpByReadingAsync(host, on.Rpc, feed, cleanupStop.Token);
-                // Older hosts do not mark live states during catch-up. Ask their adapter for
-                // its latest observations afterwards; newer hosts also safely refresh here.
-                if (host.Name is "codex" or "claude") await RefreshSubagentStatesAsync(host, on.Rpc, feed.SessionId);
+                if (!NeedsCatchUp()) return;
+                if (await CatchUpByReadingAsync(host, source, feed, ct))
+                {
+                    // Older hosts need a separate refresh of the current subagent observations.
+                    if (host.Name is "codex" or "claude") await RefreshSubagentStatesAsync(host, source, feed.SessionId);
+                    if (NeedsCatchUp()) await SetInteractivityAsync(feed, feed.ReportedReadOnly, source);
+                    return;
+                }
             }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                ServiceLog.Warn($"{host.Name} {feed.SessionId}: could not catch up before enabling input: {e.Message}");
+            }
+            finally
+            {
+                feed.OpenGate.Release();
+            }
+            await Task.Delay(WritableCatchUpRetry, options.Time, ct);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            ServiceLog.Warn($"{host.Name} {feed.SessionId}: what was made meanwhile could not be read; it comes with the next open: {e.Message}");
-        }
-        finally
-        {
-            feed.OpenGate.Release();
-        }
-        await SetInteractivityAsync(feed, feed.ReportedReadOnly);
     }
 
     /// <summary>The session's history after the journal's mark, read by its agent without taking it, caught up into the journal as at an open.</summary>
-    async Task CatchUpByReadingAsync(AgentHost host, JsonRpcConnection rpc, SessionFeed feed, CancellationToken ct)
+    async Task<bool> CatchUpByReadingAsync(AgentHost host, JsonRpcConnection rpc, SessionFeed feed, CancellationToken ct)
     {
         var mark = feed.Journal.NativeMark;
         var collect = feed.Journal.HasTurns;
@@ -3380,13 +3396,14 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (reply?["_meta"]?[GorynychProtocol.MetaReplay] is not JsonObject replay)
         {
-            ServiceLog.Warn($"{host.Name} {feed.SessionId}: its agent could not read what was made meanwhile; it comes with the next open");
-            return;
+            ServiceLog.Warn($"{host.Name} {feed.SessionId}: its agent could not read what was made meanwhile; the session remains read-only");
+            return false;
         }
         var how = mark is not null && TextOf(replay["from"]) == "mark" ? HistoryCatchUp.Replayed.AfterMark : HistoryCatchUp.Replayed.All;
         var newMark = TextOf(replay["mark"]);
-        if (collect) await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
-        else if (newMark is not null) SetMark(feed, newMark);
+        if (collect) return await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
+        if (newMark is not null) SetMark(feed, newMark);
+        return true;
     }
 
     /// <summary>Applies what the agent replayed of its own history to the journal, then keeps its new mark. Never fails the open.</summary>
@@ -6460,38 +6477,16 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             if (host.IsLive(record.SessionId) || use.Feed.Journal.HasTurns) return;
-            var guardConfig = host.Name is "claude-acp" or "codex-acp";
-            if (guardConfig) await use.Feed.ReminderModeGate.WaitAsync(ct);
+            var rpc = await host.OpenTargetAsync(record.SessionId, ct);
             try
             {
-                if (host.IsLive(record.SessionId) || use.Feed.Journal.HasTurns) return;
-                var rpc = await host.OpenTargetAsync(record.SessionId, ct);
-                try
-                {
-                    if (guardConfig)
-                    {
-                        await OpenCoreAsync(host, rpc, record, use.Feed.State(), ct);
-                        ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
-                        return;
-                    }
-                    var opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest
-                    {
-                        SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId), SystemPrompt = SystemPromptFor(host),
-                        Meta = PeerMetaFor(host, null),
-                    }), ct) as JsonObject;
-                    UpstreamAcp.MarkFullAccess(host.Name, opened);
-                    opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened, ct);
-                    host.MarkLive(record.SessionId, rpc);
-                    use.Feed.CaptureState(opened);
-                    CompleteSwitchedOpen(record);
-                    ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
-                }
-                finally
-                {
-                    host.DoneOpening(rpc);
-                }
+                await OpenAsync(host, rpc, record, ct, forceLoad: true);
+                ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
             }
-            finally { if (guardConfig) use.Feed.ReminderModeGate.Release(); }
+            finally
+            {
+                host.DoneOpening(rpc);
+            }
         }
         finally
         {
