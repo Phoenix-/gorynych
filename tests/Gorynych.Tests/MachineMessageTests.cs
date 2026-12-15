@@ -204,10 +204,15 @@ public sealed class MachineMessageTests
             StringAssert.Contains(full.Message, "Machine \"work\" cannot accept the message because its peer deduplication store is full.");
             work.ReplyMailbox.MachineReceiptCapacityForTests = 10000;
             await Wait(() => workPrompts.Count(p => p.Contains("dedupe")) == 1);
+            bool WorkSessionPublished() => home.PeerListAsync(null, false, CancellationToken.None).GetAwaiter().GetResult()
+                ["remoteMachines"]!.AsArray().Single(row => (string?)row?["machine"] == "work")!["sessions"]!.AsArray()
+                .Any(row => (string?)row?["session_id"] == "work-id");
             work.Store.Update("work-id", "fake", row => row.Archived = true);
             var archived = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("other", "blocked")));
             StringAssert.Contains(archived.Message, "archived or no longer exists");
+            await Wait(() => !WorkSessionPublished());
             work.Store.Update("work-id", "fake", row => row.Archived = false);
+            await Wait(WorkSessionPublished);
 
             // Prevent the dialer from reconnecting between observing the disconnect and sending.
             stop.Cancel(); await listener;
