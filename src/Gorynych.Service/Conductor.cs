@@ -2107,6 +2107,17 @@ public sealed partial class Conductor : IAsyncDisposable
                 r.TitleSource = "agent";
             });
         }
+        else if (host.Name is ("claude-acp" or "codex-acp") && TextOf(update["sessionUpdate"]) == "session_info_update" &&
+            update.TryGetPropertyValue("title", out var cleared) && cleared is null && store.Get(sessionId) is { TitleSource: "agent" })
+        {
+            store.Update(sessionId, host.Name, r =>
+            {
+                r.UpdatedAt = DateTimeOffset.UtcNow;
+                if (r.TitleSource != "agent") return;
+                r.Title = null;
+                r.TitleSource = null;
+            });
+        }
         else
         {
             store.Touch(sessionId);
@@ -3070,7 +3081,8 @@ public sealed partial class Conductor : IAsyncDisposable
         await feed.ReminderModeGate.WaitAsync(ct);
         try
         {
-            var savedConfig = host.Name is ("claude-acp" or "codex-acp") && host.RouteOf(record.SessionId) is null ? feed.State() : null;
+            var savedConfig = host.Name is ("claude-acp" or "codex-acp") &&
+                (host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed)) ? feed.State() : null;
             return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers);
         }
         finally { feed.ReminderModeGate.Release(); }
@@ -3097,8 +3109,8 @@ public sealed partial class Conductor : IAsyncDisposable
             var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers);
             lock (upstreamConfigGate)
             {
-                if (host.RouteOf(record.SessionId)?.Rpc == rpc)
-                    SaveUpstreamConfig(host.Name, record.SessionId, Feed(record.SessionId).State(), duringOpen: true);
+                if (host.RouteOf(record.SessionId)?.Rpc == rpc && !feed.OpenedReadOnly)
+                    SaveUpstreamConfig(host.Name, record.SessionId, feed.State(), duringOpen: true);
                 upstreamConfigOpening.Remove(record.SessionId);
             }
             return result;
@@ -3206,13 +3218,18 @@ public sealed partial class Conductor : IAsyncDisposable
         UpstreamAcp.MarkFullAccess(host.Name, opened);
         if (host.Name is ("claude-acp" or "codex-acp") && BeforeUpstreamConfigRestoreForTests is { } beforeRestore)
             await beforeRestore();
-        if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
-            opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened as JsonObject, ct);
-        else if (savedConfig?["configOptions"] is JsonArray { Count: > 0 } && host.RouteOf(record.SessionId) is null)
-            opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, savedConfig, opened as JsonObject, ct);
-        else if (upstream && persisted is { Count: > 0 } && host.RouteOf(record.SessionId) is null)
-            opened = await RestorePersistedUpstreamConfigAsync(host, rpc, record.SessionId, persisted, opened as JsonObject, ct);
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
+        if (!upstream || readOnly is null)
+        {
+            var restoreConfig = host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed);
+            if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
+                opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened as JsonObject, ct);
+            else if (savedConfig?["configOptions"] is JsonArray { Count: > 0 } && restoreConfig)
+                opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, savedConfig, opened as JsonObject, ct);
+            else if (upstream && persisted is { Count: > 0 } && restoreConfig)
+                opened = await RestorePersistedUpstreamConfigAsync(host, rpc, record.SessionId, persisted, opened as JsonObject, ct);
+            readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
+        }
         var taken = false;
         if (!host.ApplyOpenState(record.SessionId, rpc, () => feed.ApplyNativeOpen(rpc, readOnly is not null, () =>
         {
@@ -3256,7 +3273,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = options.DeepClone() },
                 except: null, () => { }, journal: false);
         await SetInteractivityAsync(feed, readOnly, rpc);
-        CompleteSwitchedOpen(record);
+        if (!upstream || readOnly is null) CompleteSwitchedOpen(record);
         return opened as JsonObject;
     }
 
@@ -3408,6 +3425,31 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
+    // A reattached native writer also sets OpenedReadOnly until its authority
+    // is checked. Only an observed read-only open defers configuration restore.
+    static bool UpstreamReadOnlyOpen(SessionFeed feed) => feed.OpenedReadOnly && feed.ReattachedOpenRoute is null;
+
+    // A client reopening a virtual upstream reader asks for a fresh history. This
+    // also restarts a stopped cursor after an invalidation, even before idle unload.
+    async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> OpenForClientAsync(SessionRecord record, CancellationToken ct,
+        List<McpServer>? resumeServers = null)
+    {
+        var (rpc, opened) = await EnsureLiveAsync(record, ct, resumeServers: resumeServers);
+        var feed = Feed(record.SessionId);
+        if (opened is not null || !UpstreamReadOnlyOpen(feed) || record.Agent is not ("claude-acp" or "codex-acp"))
+            return (rpc, opened);
+
+        await feed.OpenGate.WaitAsync(ct);
+        try
+        {
+            var host = HostOf(record);
+            if (UpstreamReadOnlyOpen(feed) && host.RouteOf(record.SessionId)?.Rpc == rpc)
+                opened = await OpenAsync(host, rpc, store.Get(record.SessionId) ?? record, ct, resumeServers);
+            return (rpc, opened);
+        }
+        finally { feed.OpenGate.Release(); }
+    }
+
     internal async Task<JsonNode?> LoadAsync(ClientConnection client, LoadSessionRequest request,
         Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
@@ -3422,7 +3464,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Opening it catches the journal up with the agent's own history first (OpenAsync); a
             // session the journal has never seen is imported so.
-            var (rpc, opened) = await EnsureLiveAsync(record, ct);
+            var (rpc, opened) = await OpenForClientAsync(record, ct);
             if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
                 afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
             else if (client.TakesSubagents && host.Name is "codex" or "claude")
@@ -3472,7 +3514,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var resumeServers = client.IsV2 ? request.McpServers : null;
-        var (rpc, opened) = await EnsureLiveAsync(use.Record, ct, resumeServers: resumeServers);
+        var (rpc, opened) = await OpenForClientAsync(use.Record, ct, resumeServers);
         // On reattach the watcher state and the native open authority are independent.
         // An explicit resume refreshes both before reporting interactivity to this client.
         if (ReferenceEquals(use.Feed.ReattachedOpenRoute, rpc) && use.Feed.TurnGate.Wait(0))

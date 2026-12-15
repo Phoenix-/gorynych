@@ -14,11 +14,24 @@ internal abstract record UpstreamAcpHandshake
 
     const int UnsupportedProtocolVersion = -32022;
 
+    // Cursors are a v1 extension outside our pinned types, advertised before the
+    // initialize reply says whether the peer offers sessionRead.
+    internal static JsonObject OfferReadCursors(JsonObject initialize)
+    {
+        if (initialize["clientCapabilities"] is not JsonObject capabilities)
+            initialize["clientCapabilities"] = capabilities = new JsonObject();
+        if (capabilities["session"] is not JsonObject session)
+            capabilities["session"] = session = new JsonObject();
+        session["cursors"] = new JsonObject();
+        return initialize;
+    }
+
     internal static async Task<UpstreamAcpHandshake> InitializeAsync(
-        JsonRpcConnection rpc, InitializeRequest v1, V2.ClientCapabilities? v2Capabilities, CancellationToken ct)
+        JsonRpcConnection rpc, InitializeRequest v1, V2.ClientCapabilities? v2Capabilities, CancellationToken ct, bool offerReadCursors = false)
     {
         var identity = v1.ClientInfo ?? throw new ArgumentException("ACP v2 requires client implementation info.", nameof(v1));
         var legacy = AcpJson.ToNode(v1)!.AsObject();
+        if (offerReadCursors) OfferReadCursors(legacy);
         var v2 = new V2.InitializeRequest
         {
             ProtocolVersion = V2.AcpMethods.ProtocolVersion,

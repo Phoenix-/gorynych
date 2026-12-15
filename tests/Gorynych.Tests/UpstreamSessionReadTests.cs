@@ -1,0 +1,257 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class UpstreamSessionReadTests
+{
+    const string Session = "external-writer";
+    static readonly string Cwd = Path.GetTempPath();
+
+    sealed class Preview(bool v2, ManualTime clock) : IAgentAdapter
+    {
+        public string Name => v2 ? "codex-acp" : "claude-acp";
+        public string DisplayName => Name;
+        public PromptCapabilities PromptCapabilities { get; } = new();
+        public volatile bool Held = true;
+        public int Opens, Reads, Probes, Prompts;
+        public readonly TaskCompletionSource DeltaStaged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource CommitDelta = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<AgentInstance> StartAsync(CancellationToken ct)
+        {
+            var adapter = new ScriptedAdapter(Name, HandleAsync);
+            return UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, clock, preferV2: v2,
+                holder: _ => { Interlocked.Increment(ref Probes); return Held; });
+        }
+
+        async Task<JsonNode?> HandleAsync(ScriptedAgent agent, JsonRpcRequest request, CancellationToken ct)
+        {
+            Task Update(JsonObject update) => agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate,
+                new JsonObject { ["sessionId"] = Session, ["update"] = update });
+
+            Task Text(string id, string text, string kind = "agent_message_chunk") => Update(new JsonObject
+            {
+                ["sessionUpdate"] = kind, ["messageId"] = id, ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+            });
+
+            async Task Complete(string? title)
+            {
+                await Update(new JsonObject { ["sessionUpdate"] = "cursor_update", ["cursorId"] = "ignored" });
+                if (v2) await Update(new JsonObject { ["sessionUpdate"] = "replay_complete" });
+                await Update(new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = title });
+            }
+
+            async Task Initial()
+            {
+                await Text("user", "original prompt", "user_message_chunk");
+                await Text("initial", "original reply");
+            }
+
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize:
+                    Assert.AreEqual(v2 ? 2 : 1, (int?)request.Params?["protocolVersion"]);
+                    Assert.IsInstanceOfType<JsonObject>(request.Params?["clientCapabilities"]?["session"]?["cursors"]);
+                    return JsonNode.Parse(v2
+                        ? """{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{"prompt":{},"resume":{},"close":{}}},"_meta":{"sessionRead":{"supported":true}}}"""
+                        : """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}},"_meta":{"sessionRead":{"supported":true,"filters":{"subagents":{}}}}}""");
+                case AcpMethods.Agent.SessionLoad:
+                case AcpMethods.Agent.SessionResume:
+                    Assert.AreEqual(v2 ? AcpMethods.Agent.SessionResume : AcpMethods.Agent.SessionLoad, request.Method);
+                    Interlocked.Increment(ref Opens);
+                    if (Held) throw new JsonRpcException(JsonRpcException.InvalidRequest, "active writer", new JsonObject
+                    {
+                        ["reason"] = "thread_active_writer", ["held"] = new JsonObject { ["entrypoint"] = "cli" },
+                    });
+                    await Initial();
+                    await Text("delta", "new reply");
+                    await Text("late", "latest reply");
+                    await Complete("renamed elsewhere");
+                    return new JsonObject();
+                case "_session/read":
+                    Assert.AreEqual(Cwd, (string?)request.Params?["cwd"]);
+                    Assert.AreEqual(v2 ? null : "status", (string?)request.Params?["filters"]?["subagents"]);
+                    var read = Interlocked.Increment(ref Reads);
+                    var from = request.Params!["replayFrom"]!;
+                    Assert.AreEqual(read is 1 or 5 ? "start" : "cursor", (string?)from["type"]);
+                    if (read == 1)
+                    {
+                        await Initial();
+                        await Complete("original name");
+                        return new JsonObject { ["cursorId"] = "one" };
+                    }
+                    if (read == 2)
+                    {
+                        Assert.AreEqual("one", (string?)from["cursorId"]);
+                        await Text("delta", "new reply");
+                        DeltaStaged.TrySetResult();
+                        await CommitDelta.Task.WaitAsync(ct);
+                        await Complete("original name");
+                        return new JsonObject { ["cursorId"] = "two" };
+                    }
+                    if (read == 3)
+                    {
+                        Assert.AreEqual("two", (string?)from["cursorId"]);
+                        await Complete(null);
+                        return new JsonObject { ["cursorId"] = "two" };
+                    }
+                    if (read == 4)
+                    {
+                        Assert.AreEqual("two", (string?)from["cursorId"]);
+                        await Text("bad", "failed read");
+                        throw new JsonRpcException(JsonRpcException.InvalidParams, "invalid", new JsonObject { ["reason"] = "invalid_cursor" });
+                    }
+                    if (read == 5)
+                    {
+                        await Initial();
+                        await Text("delta", "new reply");
+                        await Text("late", "latest reply");
+                        await Complete("renamed elsewhere");
+                        return new JsonObject { ["cursorId"] = "three" };
+                    }
+                    Assert.AreEqual("three", (string?)from["cursorId"]);
+                    await Complete("renamed elsewhere");
+                    return new JsonObject { ["cursorId"] = "three" };
+                case AcpMethods.Agent.SessionPrompt:
+                    Interlocked.Increment(ref Prompts);
+                    if (v2)
+                    {
+                        request.AfterResult(async () =>
+                        {
+                            await Update(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "running" });
+                            await Update(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = "end_turn" });
+                        });
+                        return new JsonObject { ["messageId"] = "mine" };
+                    }
+                    return new JsonObject { ["stopReason"] = "end_turn" };
+                case AcpMethods.Agent.SessionClose:
+                    return new JsonObject();
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void ClaudeRegistryReadsOnlyLiveMatchingRecordsAndSkipsItsOwnProcess()
+    {
+        if (!(OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()))
+            Assert.Inconclusive("Claude registry support is platform-specific");
+        var directory = TestDirs.New();
+        var now = DateTimeOffset.UtcNow;
+        var pid = Environment.ProcessId;
+        var file = Path.Combine(directory, $"{pid}.json");
+        var record = new JsonObject
+        {
+            ["pid"] = pid, ["sessionId"] = Session, ["startedAt"] = now.ToUnixTimeMilliseconds(),
+        };
+        var probe = new ClaudeSessionWriters(directory, ownAdapter: null);
+
+        File.WriteAllText(file, record.ToJsonString());
+        Assert.AreEqual(true, probe.IsHeld(Session, now));
+        Assert.AreEqual(false, new ClaudeSessionWriters(directory, pid).IsHeld(Session, now));
+        Assert.AreEqual(false, probe.IsHeld("a different session", now));
+
+        record["pidDomain"] = "a foreign domain";
+        File.WriteAllText(file, record.ToJsonString());
+        Assert.AreEqual(false, probe.IsHeld(Session, now));
+
+        record.Remove("pidDomain");
+        record["startedAt"] = now.AddDays(-2).ToUnixTimeMilliseconds();
+        File.WriteAllText(file, record.ToJsonString());
+        Assert.AreEqual(false, probe.IsHeld(Session, now));
+        Assert.AreEqual(record.ToJsonString(), File.ReadAllText(file));
+        Assert.IsNull(new ClaudeSessionWriters(Path.Combine(directory, "absent"), null).IsHeld(Session, now));
+    }
+
+    [TestMethod]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task HeldSessionFollowsCommittedReadsAndRetakesAfterRelease(bool v2, bool hosted)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = limit.Token;
+        var clock = new ManualTime();
+        var preview = new Preview(v2, clock);
+        var hosts = hosted ? new InProcessHosts(_ => preview) : null;
+        var directory = TestDirs.New();
+        await using var service = hosts?.Conductor(directory, preview) ?? TestDirs.Conductor(directory, preview);
+        if (hosts is not null) hosts.Service = service;
+
+        service.Store.Update(Session, preview.Name, row => row.Cwd = Cwd);
+        await using var client = await TestClient.ConnectAsync(service, agent: preview.Name);
+        Task<JsonNode?> Open() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+            new JsonObject { ["sessionId"] = Session, ["cwd"] = Cwd }, ct);
+
+        bool Received(string field, string expected)
+        {
+            lock (client.Updates)
+                return client.Updates.Any(update => (string?)(field switch
+                {
+                    "text" => update["content"]?["text"],
+                    GorynychProtocol.MetaInteractivity => update["_meta"]?[field],
+                    _ => update[field],
+                }) == expected);
+        }
+
+        async Task Poll()
+        {
+            await LinkHarness.Until(() => clock.Waiting > 0, "the reader is scheduled");
+            clock.Advance(TimeSpan.FromSeconds(4));
+        }
+
+        var opened = await Open();
+        Assert.AreEqual("read-only", (string?)opened?["_meta"]?[GorynychProtocol.MetaInteractivity]);
+        Assert.AreEqual(v2 ? "another Codex client" : "Claude Code in a terminal", (string?)opened?["_meta"]?[GorynychProtocol.MetaOpenElsewhere]);
+        await LinkHarness.Until(() => Received("text", "original reply"), "history replay from a held session");
+        Assert.IsFalse(Received("sessionUpdate", "cursor_update"));
+        Assert.IsFalse(Received("sessionUpdate", "replay_complete"));
+        Assert.AreEqual(0, preview.Prompts);
+
+        await Poll();
+        await preview.DeltaStaged.Task.WaitAsync(ct);
+        Assert.IsFalse(Received("text", "new reply"), "a read is staged until it succeeds");
+        preview.CommitDelta.TrySetResult();
+        await LinkHarness.Until(() => Received("text", "new reply"), "the committed poll delta");
+        await Poll();
+        await LinkHarness.Until(() =>
+        {
+            lock (client.Updates)
+                return client.Updates.Any(update => (string?)update["sessionUpdate"] == "session_info_update" &&
+                    update.TryGetPropertyValue("title", out var title) && title is null);
+        }, "title clear after an unchanged cursor");
+        await LinkHarness.Until(() => service.Store.Get(Session)?.Title is null, "the native title cleared in the list");
+        await Poll();
+        await LinkHarness.Until(() => preview.Probes == 4, "the invalid cursor was observed");
+        Assert.AreEqual(4, preview.Reads);
+        Assert.IsFalse(Received("text", "failed read"));
+        await Poll();
+        await LinkHarness.Until(() => preview.Probes == 5, "holder still monitored after an invalid cursor");
+        Assert.AreEqual(4, preview.Reads);
+
+        Assert.AreEqual("read-only", (string?)(await Open())?["_meta"]?[GorynychProtocol.MetaInteractivity]);
+        Assert.AreEqual(5, preview.Reads, "the same client can reopen and read from start");
+        await LinkHarness.Until(() => Received("text", "latest reply"), "the fresh read catches up");
+
+        preview.Held = false;
+        await Poll();
+        await LinkHarness.Until(() => Received(GorynychProtocol.MetaInteractivity, "full"), "release signaled by the holder probe");
+        Assert.AreEqual(2, preview.Opens, "release does not acquire the writer");
+        var turn = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
+        {
+            ["sessionId"] = Session, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "my turn" }),
+        }, ct);
+        Assert.AreEqual("end_turn", (string?)turn?["stopReason"]);
+        Assert.AreEqual(3, preview.Opens);
+        Assert.AreEqual(1, preview.Prompts);
+        var rows = service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().ToList();
+        Assert.HasCount(1, rows.Where(row => (string?)row["content"]?["text"] == "new reply"));
+        Assert.IsFalse(rows.Any(row => (string?)row["content"]?["text"] == "failed read"));
+    }
+}

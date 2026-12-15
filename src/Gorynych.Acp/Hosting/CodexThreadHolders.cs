@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-namespace Gorynych.Adapters.Codex;
+namespace Gorynych.Acp.Hosting;
 
 /// <summary>
 /// Which other Codex app holds a thread open (docs/adapters.md, "One writer"). Codex lets one
@@ -17,7 +17,7 @@ namespace Gorynych.Adapters.Codex;
 /// </summary>
 /// <param name="locksDirectory">Codex's <c>thread-writer-locks</c> folder; null knows nothing.</param>
 /// <param name="ownProcesses">Processes whose locks do not count, nor their descendants': this adapter's own app-server.</param>
-internal sealed partial class CodexThreadHolders(string? locksDirectory, Func<IReadOnlyCollection<int>> ownProcesses,
+public sealed partial class CodexThreadHolders(string? locksDirectory, Func<IReadOnlyCollection<int>> ownProcesses,
     Func<string?, bool>? isGorynychImage = null)
 {
     /// <summary><c>$CODEX_HOME/thread-writer-locks</c>, or <c>~/.codex/thread-writer-locks</c>.</summary>
@@ -50,25 +50,7 @@ internal sealed partial class CodexThreadHolders(string? locksDirectory, Func<IR
                 var path = Path.Combine(locksDirectory, id + ".lock");
                 if (locks is not null ? !locks.Contains(id) : !File.Exists(path)) continue;
                 if (Windows.ProcessesUsing(path) is not { } pids) continue;
-                foreach (var pid in pids)
-                {
-                    if (pid == Environment.ProcessId || own.Contains(pid)) continue;
-                    // A process that cannot be read (gone, its ID reused, elevated) is not taken for anything.
-                    if (Windows.Read(pid) is not { Image: { } image } process) continue;
-                    // A wrapper's child (a .cmd, a shim) holds the lock for the adapter's own app-server.
-                    if (Windows.DescendsFrom(pid, process, own)) continue;
-                    // The app-server of another adapter host of Gorynych's: another service's, or the one an
-                    // update leaves running while its sessions move.
-                    if (Windows.Ancestor(process, a => (isGorynychImage ?? IsGorynychImage)(a.Image)) is { } host)
-                    {
-                        held[id] = GorynychHost(host.Pid);
-                        break;
-                    }
-                    var parentImage = Windows.Parent(process)?.Image;
-                    if (Classify(pid, image, parentImage, localAppData) is not { } holder) continue;
-                    held[id] = holder;
-                    break;
-                }
+                if (Identify(pids, own, localAppData, out _) is { } holder) held[id] = holder;
             }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -81,10 +63,44 @@ internal sealed partial class CodexThreadHolders(string? locksDirectory, Func<IR
     /// <summary>The one thread's holder, or null when it is free or not known.</summary>
     public string? Find(string threadId) => Find([threadId]).GetValueOrDefault(threadId);
 
+    /// <summary>True when held, false when free, or null when the native lock cannot be inspected.</summary>
+    public bool? IsHeld(string id)
+    {
+        if (!OperatingSystem.IsWindows() || locksDirectory is null || !IsThreadId(id)) return null;
+        try
+        {
+            var path = Path.Combine(locksDirectory, id + ".lock");
+            _ = File.GetAttributes(path);
+            if (Windows.ProcessesUsing(path) is not { } pids) return null;
+            var holder = Identify(pids, ownProcesses(),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), out var unknown);
+            return holder is not null ? true : unknown ? null : false;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        { return null; }
+    }
+
+    string? Identify(IEnumerable<int> pids, IReadOnlyCollection<int> own, string localAppData, out bool unknown)
+    {
+        unknown = false;
+        foreach (var pid in pids)
+        {
+            if (pid == Environment.ProcessId || own.Contains(pid)) continue;
+            if (Windows.Read(pid) is not { Image: { } image } process) { unknown = true; continue; }
+            if (Windows.DescendsFrom(pid, process, own)) continue;
+            if (Windows.Ancestor(process, a => (isGorynychImage ?? IsGorynychImage)(a.Image)) is { } host)
+                return GorynychHost(host.Pid);
+            if (Classify(pid, image, Windows.Parent(process)?.Image, localAppData) is { } holder)
+                return holder;
+        }
+        return null;
+    }
+
     const string GorynychHostWords = "another Gorynych host of Codex";
 
     /// <summary>The holder named for the app-server of another Gorynych adapter host (<paramref name="hostPid"/>: that host's process).</summary>
-    internal static string GorynychHost(int hostPid) => $"{GorynychHostWords} (pid {hostPid})";
+    public static string GorynychHost(int hostPid) => $"{GorynychHostWords} (pid {hostPid})";
 
     /// <summary>Whether a holder (<see cref="Find(IEnumerable{string})"/>) is another Gorynych adapter host, which lets go of a thread as its session moves.</summary>
     public static bool IsGorynychHost(string holder) => holder.StartsWith(GorynychHostWords, StringComparison.Ordinal);

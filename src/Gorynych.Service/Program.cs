@@ -404,7 +404,7 @@ static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirec
 {
     var adapter = new UpstreamAdapter(name, options.UpstreamExecutable(name),
         Path.Combine(dataDirectory, name), ServiceLog.Info);
-    return options.UpstreamAcpV2.Contains(name) ? new UpstreamV2Adapter(adapter) : adapter;
+    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name));
 }
 
 static Gorynych.Service.Hosts.HostGeneration? Generation(ServiceOptions options, string adapter, string build, IEnumerable<IAgentAdapter> adapters)

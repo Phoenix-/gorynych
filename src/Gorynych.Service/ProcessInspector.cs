@@ -51,7 +51,7 @@ internal static class ProcessInspector
         }
     }
 
-    static Dictionary<int, int> Parents()
+    internal static Dictionary<int, int> Parents()
     {
         if (OperatingSystem.IsWindows()) return WindowsParents();
         if (OperatingSystem.IsLinux()) return LinuxParents();

@@ -1172,11 +1172,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// </summary>
     public bool IsRepeatedTitle(JsonObject update)
     {
-        if ((string?)update["sessionUpdate"] != "session_info_update" || (string?)update["title"] is not { } title) return false;
+        if ((string?)update["sessionUpdate"] != "session_info_update" || !update.ContainsKey("title")) return false;
         if (update.Count > 2 && !(update.Count == 3 && update.ContainsKey("updatedAt"))) return false;
         lock (clientsGate)
         {
-            if (title == lastTitle) return true;
+            var title = (string?)update["title"];
+            if (title is not null && title == lastTitle) return true;
             lastTitle = title;
             return false;
         }
