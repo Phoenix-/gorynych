@@ -174,6 +174,8 @@ public sealed class CoordinatorInboxTests
             releaseChild.TrySetResult();
             await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment("task", "owner")?["delivery"] == "delivered", "delegation delivered").WaitAsync(Wait);
             release.TrySetResult(); await running.WaitAsync(Wait); await delivered.Task.WaitAsync(Wait);
+            // The synthetic later task must be fully seeded before any child pump can see it.
+            await LinkHarness.Until(() => !service.MailboxRunningForTests("child"), "child mailbox idle").WaitAsync(Wait);
             // This notice arrives after the first exact batch is committed and must form a later batch.
             service.ReplyMailbox.Accept("later-task", "owner", "child", "later", delegation: true, coordinatorLifecycle: true);
             service.ReplyMailbox.MarkStarted("later-task", "child"); service.ReplyMailbox.MarkDelivered("later-task", "child");
@@ -181,7 +183,8 @@ public sealed class CoordinatorInboxTests
             service.ReplyMailbox.TransitionAssignment("later-task", "child", 1, "later-done", "completed", "later summary", generation: laterGeneration);
             service.QueueMailbox("owner"); finishFirstBatch.TrySetResult();
             await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue("owner", 8).Count == 0, "batch delivered").WaitAsync(Wait);
-            var texts = prompts.ToArray(); Assert.AreEqual(4, texts.Length);
+            var texts = prompts.ToArray();
+            Assert.AreEqual(4, texts.Length, string.Join("\n\n", texts));
             StringAssert.Contains(texts[1], "assignment_id task");
             StringAssert.Contains(texts[1], "exact outcome summary");
             StringAssert.Contains(texts[2], "message_id answer");

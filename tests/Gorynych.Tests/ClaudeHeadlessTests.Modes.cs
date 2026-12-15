@@ -89,21 +89,45 @@ public sealed partial class ClaudeHeadlessTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task WithNoCatalogKept_ItIsFetchedAtStart_WithoutAPromptOrAQuestion_AndReachesTheOpenSession()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task WithNoCatalogKept_ItIsFetchedAtStart_WithoutAPromptOrAQuestion_AndReachesTheOpenSession(bool fetchBeforeSession)
     {
         var dir = TestDirs.New();
         var started = DateTime.UtcNow.AddSeconds(-1);
         var log = new List<string>();
-        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, log)));
+        var allowFetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, log, catalogFetchStarted: () => allowFetch.Task)));
         await using var client = await TestClient.ConnectAsync(conductor);
 
-        var first = await NewRawAsync(client, dir); // starts the adapter, which fetches in the background
+        bool Fetched()
+        {
+            lock (log) return log.Any(l => l.Contains("fetched the model catalog", StringComparison.Ordinal));
+        }
 
-        await Until(() => File.Exists(CatalogFile(dir)) && OptionUpdates(client, first.SessionId).Length > 0);
+        if (fetchBeforeSession)
+        {
+            allowFetch.SetResult();
+            await conductor.Agents["claude"].GetAsync(CancellationToken.None);
+            await LinkHarness.Until(Fetched, "startup catalog fetched before session/new");
+        }
+
+        var first = await NewRawAsync(client, dir);
+        string[] selectors = ["mode", "model", "reasoning_effort"];
+        if (fetchBeforeSession)
+            CollectionAssert.AreEquivalent(selectors, Ids(first.ConfigOptions));
+        else
+        {
+            CollectionAssert.AreEqual(new[] { "mode" }, Ids(first.ConfigOptions));
+            allowFetch.SetResult();
+            await LinkHarness.Until(() => OptionUpdates(client, first.SessionId).Length > 0, "catalog update for the open session");
+            CollectionAssert.AreEquivalent(selectors, OptionUpdates(client, first.SessionId).Last()["configOptions"]!.AsArray()
+                .Select(o => (string)o!["id"]!).ToArray(), "the open session got its selectors without a prompt");
+        }
+
+        await LinkHarness.Until(Fetched, "startup catalog fetch completed");
         StringAssert.Contains(File.ReadAllText(CatalogFile(dir)), "claude-fake-2");
-        CollectionAssert.AreEquivalent(new[] { "mode", "model", "reasoning_effort" }, OptionUpdates(client, first.SessionId).Last()["configOptions"]!.AsArray()
-            .Select(o => (string)o!["id"]!).ToArray(), "the open session got its selectors without a prompt");
-        CollectionAssert.AreEquivalent(new[] { "mode", "model", "reasoning_effort" }, Ids((await NewRawAsync(client, dir)).ConfigOptions));
+        CollectionAssert.AreEquivalent(selectors, Ids((await NewRawAsync(client, dir)).ConfigOptions));
         Assert.AreEqual(0, client.Approvals.Count, "no folder-trust question: the fetch runs in the adapter's own folder");
         Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, first.SessionId + ".args.json")), "the session itself was not launched");
         var fetch = Directory.GetFiles(FakeRoot, "*.args.json").Where(f => File.GetLastWriteTimeUtc(f) >= started)
@@ -115,7 +139,6 @@ public sealed partial class ClaudeHeadlessTests
         Assert.AreEqual(true, (bool?)JsonNode.Parse(File.ReadAllText(fetch[fetch.IndexOf("--settings") + 1]))?["disableAllHooks"], "user hooks are disabled just for the catalog fetch");
         CollectionAssert.Contains(fetch, "--strict-mcp-config", "no MCP server of theirs");
         Assert.AreEqual("""{"mcpServers":{}}""", File.ReadAllText(fetch[fetch.IndexOf("--mcp-config") + 1]));
-        lock (log) Assert.IsTrue(log.Any(l => l.Contains("fetched the model catalog", StringComparison.Ordinal)));
     }
 
     [TestMethod]
