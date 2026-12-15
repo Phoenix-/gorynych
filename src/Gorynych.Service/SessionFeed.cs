@@ -1528,6 +1528,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         }
     }
 
+    int clientOpened;
+    internal bool MarkClientOpen() => Interlocked.Exchange(ref clientOpened, 1) == 0;
+
     /// <summary>
     /// Sends the journal to <paramref name="client"/>, then the current list of commands
     /// (<see cref="PublishCommandsAsync"/>), then attaches it, without losing updates in between.
@@ -1536,9 +1539,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// agent has sent none since the service started.
     /// </summary>
     /// <returns>The position the client is at: what it gets next follows it.</returns>
-    public async Task<long> ReplayAndAttachAsync(ClientConnection client, bool codex)
+    public async Task<long> ReplayAndAttachAsync(ClientConnection client, bool codex, SessionOpenTiming timing)
     {
-        await gate.WaitAsync();
+        using (timing.Measure(SessionOpenTiming.Phase.Queue)) await gate.WaitAsync();
+        using var phase = timing.Measure(SessionOpenTiming.Phase.Journal);
         try
         {
             var position = Journal.LastPosition;
@@ -1548,7 +1552,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             {
                 if (SessionJournal.IsCommands(update) && !SubagentRouting.IsPreview(update)) { journaled = update; continue; }
                 if (codex) RemoveLegacyCodexCommandLocation(update);
-                if (!await SendUpdateAsync(client, update)) return position;
+                if (!await SendUpdateAsync(client, update, countBytes: timing.CountFrame)) return position;
             }
             if ((commands?.DeepClone() ?? journaled) is { } list && !await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(list))) return position;
             Attach(client);
@@ -1567,16 +1571,19 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// attaches it, without losing updates in between.
     /// </summary>
     /// <returns>The position the client is at: what it gets next follows it.</returns>
-    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source, bool codex, CancellationToken ct)
+    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source,
+        bool codex, CancellationToken ct, SessionOpenTiming timing)
     {
-        await gate.WaitAsync(client.IsV2 ? ct : CancellationToken.None);
+        using (timing.Measure(SessionOpenTiming.Phase.Queue))
+            await gate.WaitAsync(client.IsV2 ? ct : CancellationToken.None);
+        using var phase = timing.Measure(SessionOpenTiming.Phase.Journal);
         try
         {
             var position = Journal.LastPosition;
             if (Retired) return position;
             if (client.IsV2)
             {
-                await ResumeV2UnderGateAsync(client, source, replay: after is not null, ct);
+                await ResumeV2UnderGateAsync(client, source, replay: after is not null, ct, timing.CountFrame);
                 return position;
             }
             if (client.TakesSubagents)
@@ -1587,13 +1594,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     var association = (JsonObject)update.DeepClone();
                     association.Remove("state");
                     association.Remove("capabilities");
-                    if (!await SendUpdateAsync(client, association)) return position;
+                    if (!await SendUpdateAsync(client, association, countBytes: timing.CountFrame)) return position;
                 }
             if (after is { } from)
                 foreach (var update in Journal.ReadAfter(from))
                 {
                     if (codex) RemoveLegacyCodexCommandLocation(update);
-                    if (!await SendUpdateAsync(client, update)) return position;
+                    if (!await SendUpdateAsync(client, update, countBytes: timing.CountFrame)) return position;
                 }
             if (commands?.DeepClone() is { } list && !await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(list))) return position;
             Attach(client);
@@ -1605,13 +1612,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         }
     }
 
-    async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay, CancellationToken ct)
+    async Task ResumeV2UnderGateAsync(ClientConnection client, JsonRpcConnection source, bool replay, CancellationToken ct, Action<int> countBytes)
     {
         var model = Journal.ReadModel();
         if (replay)
         {
             var replayed = new HashSet<string>();
-            if (!await ReplayV2HistoryAsync(client, model, replayed, ct)) return;
+            if (!await ReplayV2HistoryAsync(client, model, replayed, ct, countBytes)) return;
             foreach (var target in replayed)
                 if (!await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" }, target: target)) return;
             ct.ThrowIfCancellationRequested();
@@ -1619,7 +1626,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         }
         else
             foreach (var row in model.Where(row => SubagentRouting.Announcement(row) is not null))
-                if (!await SendV2UpdateAsync(client, row, history: true)) return;
+                if (!await SendV2UpdateAsync(client, row, history: true, countBytes: countBytes)) return;
 
         ct.ThrowIfCancellationRequested();
         foreach (var (update, observedFrom) in subagentStates.Values)
@@ -1858,7 +1865,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// Sends to one client. A client that is gone, or stops reading for <see cref="SendTimeout"/>,
     /// is detached and disconnected, so it cannot stall the agent that produced the update.
     /// </summary>
-    public async Task<bool> SendAsync(ClientConnection client, string method, JsonNode? @params)
+    public async Task<bool> SendAsync(ClientConnection client, string method, JsonNode? @params, Action<int>? countBytes = null)
     {
         try
         {
@@ -1868,7 +1875,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 @params = @params.DeepClone();
                 ProjectTerminalOutput((JsonObject)@params["update"]!, client.TakesTerminalOutput);
             }
-            await client.Rpc.SendNotificationAsync(method, @params).WaitAsync(SendTimeout);
+            await client.Rpc.SendNotificationAsync(method, @params, countBytes).WaitAsync(SendTimeout);
             return true;
         }
         catch (Exception e) when (e is IOException or OperationCanceledException or TimeoutException)
@@ -1958,7 +1965,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         finally { gate.Release(); }
     }
 
-    async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update, JsonObject? model = null, bool history = false)
+    async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update, JsonObject? model = null, bool history = false,
+        Action<int>? countBytes = null)
     {
         if (!client.ServiceGroups && update is JsonObject rowWithAttributes && rowWithAttributes["_meta"]?[GorynychProtocol.MetaAttributes] is JsonObject)
         {
@@ -1972,7 +1980,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (!history && !SubagentRouting.IsPreview(row) &&
                 UpdateMetadata.Text(row["sessionUpdate"]) is "current_mode_update" or "config_option_update")
                 return await SendV2UpdateAsync(client, V2ClientProjection.ConfigurationUpdate(State()));
-            return await SendV2UpdateAsync(client, model ?? new JournalUpdateFormat.Writer().Encode(row), history);
+            return await SendV2UpdateAsync(client, model ?? new JournalUpdateFormat.Writer().Encode(row), history, countBytes: countBytes);
         }
         if (SubagentRouting.IsPreview(update) && !client.TakesSubagents) return true;
         var target = SubagentRouting.SessionOf(update);
@@ -1981,7 +1989,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         if (!client.TakesSubagents && outgoing["content"] is JsonArray content)
             for (var index = content.Count - 1; index >= 0; index--)
                 if ((string?)content[index]?["type"] == "session") content.RemoveAt(index);
-        if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(outgoing))) return false;
+        if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(outgoing), countBytes)) return false;
         if (SubagentRouting.Announcement(update) is { } child)
             client.Subagents.Announce(target ?? SessionId, child, SessionId);
         return true;
@@ -2175,7 +2183,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false,
-        string? target = null)
+        string? target = null, Action<int>? countBytes = null)
     {
         target = SubagentRouting.SessionOf(row) ?? target ?? SessionId;
         if (target != SessionId && client.Subagents.RootOf(target) != SessionId) return true;
@@ -2184,7 +2192,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             !await SendV2UpdateAsync(client, companion))
             return false;
         foreach (var terminal in V2ClientProjection.Terminals(row))
-            if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target))) return false;
+            if (!await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target), countBytes)) return false;
         var update = V2ClientProjection.Update(row, history);
         if (update is null) return true;
         if (update["content"] is JsonArray content && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update")
@@ -2203,7 +2211,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             FilterV2Background(client, update);
             if (!client.RememberV2State(target, update) && update["stopReason"] is null && !snapshot) return true;
         }
-        var sent = await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update, target));
+        var sent = await SendAsync(client, AcpMethods.Client.SessionUpdate, Notification(update, target), countBytes);
         if (sent && SubagentRouting.Announcement(update) is { } child &&
             client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId) &&
             !history && !snapshot)

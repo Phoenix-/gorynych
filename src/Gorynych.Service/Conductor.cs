@@ -8,6 +8,7 @@ using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Management;
 using Gorynych.Service.Hosts;
+using OpenPhase = Gorynych.Service.SessionOpenTiming.Phase;
 
 namespace Gorynych.Service;
 
@@ -25,6 +26,7 @@ public sealed class ConductorOptions
     internal TimeSpan MachineRetryWindow { get; init; } = TimeSpan.FromSeconds(30);
     internal Func<Task>? MachineAcceptedForTests { get; init; }
     internal Action<string>? MachineResultLogForTests { get; init; }
+    internal Action<string>? SessionOpenLogForTests { get; init; }
     internal Func<Task>? BeforeStoppingAgentsForTests { get; init; }
     public string? DefaultAgent { get; init; }
     public IReadOnlyCollection<string>? OfferedAgents { get; init; }
@@ -3016,7 +3018,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// session, whose end starts its idle timer (<see cref="IdleFromNow"/>).
     /// </summary>
     /// <param name="holdingTurn">The caller holds the session's turn (<see cref="RpcForTurnAsync"/>): a session in a stale host moves now.</param>
-    internal async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> EnsureLiveAsync(SessionRecord record, CancellationToken ct, bool holdingTurn = false, List<McpServer>? resumeServers = null)
+    internal async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> EnsureLiveAsync(SessionRecord record, CancellationToken ct, bool holdingTurn = false, List<McpServer>? resumeServers = null, SessionOpenTiming? timing = null)
     {
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
@@ -3027,7 +3029,8 @@ public sealed partial class Conductor : IAsyncDisposable
         while (host.RouteOf(record.SessionId) is { Current: false } stale)
         {
             var quieter = feed.Quieter;
-            var move = await TryMoveAsync(record.SessionId, holdingTurn, ct);
+            Move move;
+            using (timing?.Measure(OpenPhase.Queue)) move = await TryMoveAsync(record.SessionId, holdingTurn, ct);
             if (move == Move.Done) break;
             if (move == Move.Stay || !holdingTurn)
             {
@@ -3035,29 +3038,30 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new JsonRpcException(JsonRpcException.InternalError, $"Session {record.SessionId} must finish opening after its driver changed; wait for its host to become available and try again.");
                 return (stale.Rpc, null);
             }
-            await Task.WhenAny(quieter, Task.Delay(MoveRetry, ct));
+            using (timing?.Measure(OpenPhase.Queue)) await Task.WhenAny(quieter, Task.Delay(MoveRetry, ct));
             ct.ThrowIfCancellationRequested();
         }
         if (host.RouteOf(record.SessionId) is { } on && store.Get(record.SessionId)?.SwitchedOpenPending != true) return (on.Rpc, null);
-        if (!wasOpen) await host.AwaitHostOfAsync(record, ct);
+        if (!wasOpen)
+            using (timing?.Measure(OpenPhase.Queue)) await host.AwaitHostOfAsync(record, ct);
         var gate = feed.OpenGate;
-        await gate.WaitAsync(ct);
+        using (timing?.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct);
         try
         {
             if (host.RouteOf(record.SessionId) is { } open)
                 return store.Get(record.SessionId)?.SwitchedOpenPending == true
-                    ? (open.Rpc, await OpenAsync(host, open.Rpc, record, ct, resumeServers)) : (open.Rpc, null);
-            var rpc = await host.OpenTargetAsync(record.SessionId, ct);
+                    ? (open.Rpc, await OpenAsync(host, open.Rpc, record, ct, resumeServers, timing: timing)) : (open.Rpc, null);
+            var rpc = await host.OpenTargetAsync(record.SessionId, ct, timing);
             // A host that came back with it open while this waited for a host: it is open there.
             if (host.RouteOf(record.SessionId) is { } came)
             {
                 host.DoneOpening(rpc);
                 return store.Get(record.SessionId)?.SwitchedOpenPending == true
-                    ? (came.Rpc, await OpenAsync(host, came.Rpc, record, ct, resumeServers)) : (came.Rpc, null);
+                    ? (came.Rpc, await OpenAsync(host, came.Rpc, record, ct, resumeServers, timing: timing)) : (came.Rpc, null);
             }
             try
             {
-                var opened = await OpenAsync(host, rpc, record, ct, resumeServers);
+                var opened = await OpenAsync(host, rpc, record, ct, resumeServers, timing: timing);
                 return (rpc, opened);
             }
             finally
@@ -3088,23 +3092,23 @@ public sealed partial class Conductor : IAsyncDisposable
     internal Action<bool>? UpstreamSettingGateWaitForTests { get; set; }
 
     async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct,
-        List<McpServer>? resumeServers = null, bool forceLoad = false)
+        List<McpServer>? resumeServers = null, bool forceLoad = false, SessionOpenTiming? timing = null)
     {
         var feed = Feed(record.SessionId);
         // Callers hold OpenGate first. Client changes hold this same mode gate only after
         // opening/retaking, so a newer selection cannot be overtaken by a restore.
-        await feed.ReminderModeGate.WaitAsync(ct);
+        using (timing?.Measure(OpenPhase.Queue)) await feed.ReminderModeGate.WaitAsync(ct);
         try
         {
             var savedConfig = host.Name is ("claude-acp" or "codex-acp") &&
                 (host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed)) ? feed.State() : null;
-            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers, forceLoad);
+            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers, forceLoad, timing);
         }
         finally { feed.ReminderModeGate.Release(); }
     }
 
     async Task<JsonObject?> OpenCoreAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig, CancellationToken ct,
-        List<McpServer>? resumeServers, bool forceLoad)
+        List<McpServer>? resumeServers, bool forceLoad, SessionOpenTiming? timing)
     {
         Dictionary<string, string>? persisted;
         var feed = Feed(record.SessionId);
@@ -3112,6 +3116,7 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonObject? previousState;
         bool previousModeUncertain;
         var opening = new UpstreamConfigOpen(rpc);
+        using (timing?.Measure(OpenPhase.Queue))
         lock (upstreamConfigGate)
         {
             previousState = upstream ? feed.State() : null;
@@ -3121,7 +3126,8 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         try
         {
-            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers, forceLoad);
+            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers, forceLoad, timing);
+            using (timing?.Measure(OpenPhase.Queue))
             lock (upstreamConfigGate)
             {
                 if (host.RouteOf(record.SessionId)?.Rpc == rpc && !feed.OpenedReadOnly)
@@ -3143,7 +3149,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonObject?> OpenCoreGuardedAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig,
-        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers, bool forceLoad)
+        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers, bool forceLoad, SessionOpenTiming? timing)
     {
         var feed = Feed(record.SessionId);
         var claudeMoveClosedAt = host.Name == "claude-acp" ? feed.ClaudeMoveClosedAt : null;
@@ -3177,7 +3183,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (host.ReplaysFrom && collect) feed.BeginReplay(feed.Journal.MaxEntries);
             try
             {
-                opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionResume, AcpJson.ToNode(resume), ct, claudeMoveClosedAt);
+                opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionResume, AcpJson.ToNode(resume), ct, claudeMoveClosedAt, timing);
             }
             finally
             {
@@ -3209,7 +3215,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     {
                         SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId, resumeServers), SystemPrompt = SystemPromptFor(host),
                         Meta = PeerMetaFor(host, null),
-                    }), ct, claudeMoveClosedAt);
+                    }), ct, claudeMoveClosedAt, timing);
             }
             finally
             {
@@ -3255,7 +3261,8 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (replayed is { } how && collect)
             {
-                await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
+                using (timing?.Measure(OpenPhase.CatchUp))
+                    await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
             }
             else if (newMark is not null) SetMark(feed, newMark); // imported as it came
         }
@@ -3292,8 +3299,9 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonNode?> SendOpenRequestAsync(AgentHost host, JsonRpcConnection rpc, string method, JsonNode? parameters,
-        CancellationToken ct, long? claudeMoveClosedAt = null)
+        CancellationToken ct, long? claudeMoveClosedAt, SessionOpenTiming? timing)
     {
+        using var phase = timing?.Measure(OpenPhase.UpstreamOpen);
         if (host.Name is not ("claude-acp" or "codex-acp")) return await rpc.SendRequestAsync(method, parameters, ct);
         try
         {
@@ -3465,32 +3473,42 @@ public sealed partial class Conductor : IAsyncDisposable
     // is checked. Only an observed read-only open defers configuration restore.
     static bool UpstreamReadOnlyOpen(SessionFeed feed) => feed.OpenedReadOnly && feed.ReattachedOpenRoute is null;
 
+    internal SessionOpenTiming? MeasureClientOpen(JsonRpcRequest request, bool v2)
+    {
+        if (request.Method is not (AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume or GorynychProtocol.MethodRead))
+            return null;
+        var timing = new SessionOpenTiming(request, v2, options.SessionOpenLogForTests);
+        request.ResponseCompleted = timing.Complete;
+        return timing;
+    }
+
     // A client reopening a virtual upstream reader asks for a fresh history. This
     // also restarts a stopped cursor after an invalidation, even before idle unload.
     async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> OpenForClientAsync(SessionRecord record, CancellationToken ct,
-        List<McpServer>? resumeServers = null)
+        SessionOpenTiming timing, List<McpServer>? resumeServers = null)
     {
-        var (rpc, opened) = await EnsureLiveAsync(record, ct, resumeServers: resumeServers);
+        var (rpc, opened) = await EnsureLiveAsync(record, ct, resumeServers: resumeServers, timing: timing);
+        timing.ObserveLive(HostOf(record).IsLive(record.SessionId));
         var feed = Feed(record.SessionId);
         if (opened is not null || !UpstreamReadOnlyOpen(feed) || record.Agent is not ("claude-acp" or "codex-acp"))
             return (rpc, opened);
 
-        await feed.OpenGate.WaitAsync(ct);
+        using (timing.Measure(OpenPhase.Queue)) await feed.OpenGate.WaitAsync(ct);
         try
         {
             var host = HostOf(record);
             if (UpstreamReadOnlyOpen(feed) && host.RouteOf(record.SessionId)?.Rpc == rpc)
-                opened = await OpenAsync(host, rpc, store.Get(record.SessionId) ?? record, ct, resumeServers);
+                opened = await OpenAsync(host, rpc, store.Get(record.SessionId) ?? record, ct, resumeServers, timing: timing);
             return (rpc, opened);
         }
         finally { feed.OpenGate.Release(); }
     }
 
     internal async Task<JsonNode?> LoadAsync(ClientConnection client, LoadSessionRequest request,
-        Action<Func<Task>> afterAnswer, CancellationToken ct)
+        Action<Func<Task>> afterAnswer, CancellationToken ct, SessionOpenTiming timing)
     {
         RefuseSystemPrompt(request.SystemPrompt);
-        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing);
         var record = use.Record;
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
@@ -3500,7 +3518,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Opening it catches the journal up with the agent's own history first (OpenAsync); a
             // session the journal has never seen is imported so.
-            var (rpc, opened) = await OpenForClientAsync(record, ct);
+            var (rpc, opened) = await OpenForClientAsync(record, ct, timing);
             if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
                 afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
             else if (client.TakesSubagents && host.Name is "codex" or "claude")
@@ -3513,9 +3531,10 @@ public sealed partial class Conductor : IAsyncDisposable
             if (store.Get(record.SessionId)?.SwitchedOpenPending == true || (feed.Journal.Count == 0 && host.CanLoad)) throw;
             // The history is still worth showing even if the agent cannot take the session now.
             ServiceLog.Warn($"{host.Name}: cannot reopen {record.SessionId}: {e.Message}");
+            timing.JournalFallback = true;
             response = [];
         }
-        var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex");
+        var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex", timing);
         await NoticeOnOpenAsync(feed, client);
         return WithLinkState(response, feed, position, host.SteersOn(host.RouteOf(record.SessionId)?.Rpc));
     }
@@ -3526,17 +3545,17 @@ public sealed partial class Conductor : IAsyncDisposable
     /// from <c>{"type": "start"}</c>; a plain resume replays nothing.
     /// </summary>
     internal async Task<JsonNode?> ResumeAsync(ClientConnection client, ResumeSessionRequest request,
-        Action<Func<Task>> afterAnswer, CancellationToken ct)
+        Action<Func<Task>> afterAnswer, CancellationToken ct, SessionOpenTiming timing)
     {
         RefuseSystemPrompt(request.SystemPrompt);
         var after = ReplayFrom(request.Meta?[GorynychProtocol.MetaReplayFrom]);
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
-        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing);
         // A replay on an already active connection must not interleave with live delivery
         // while the agent is being opened. The feed attaches again under its publication gate.
         var paused = client.IsV2 && after is not null && use.Feed.Detach(client, notify: false);
-        try { return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct); }
+        try { return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing); }
         catch
         {
             if (paused && !client.Rpc.IsClosed) use.Feed.Attach(client);
@@ -3545,12 +3564,12 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonNode?> ResumeUnderUseAsync(ClientConnection client, ResumeSessionRequest request, SessionUse use, long? after,
-        Action<Func<Task>> afterAnswer, CancellationToken ct)
+        Action<Func<Task>> afterAnswer, CancellationToken ct, SessionOpenTiming timing)
     {
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var resumeServers = client.IsV2 ? request.McpServers : null;
-        var (rpc, opened) = await OpenForClientAsync(use.Record, ct, resumeServers);
+        var (rpc, opened) = await OpenForClientAsync(use.Record, ct, timing, resumeServers);
         // On reattach the watcher state and the native open authority are independent.
         // An explicit resume refreshes both before reporting interactivity to this client.
         if (ReferenceEquals(use.Feed.ReattachedOpenRoute, rpc) && use.Feed.TurnGate.Wait(0))
@@ -3559,12 +3578,12 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (!use.Feed.AgentTurnRunning)
                 {
-                    await use.Feed.OpenGate.WaitAsync(ct);
+                    using (timing.Measure(OpenPhase.Queue)) await use.Feed.OpenGate.WaitAsync(ct);
                     try
                     {
                         if (ReferenceEquals(use.Feed.ReattachedOpenRoute, rpc) && host.RouteOf(request.SessionId) is { } current && current.Rpc == rpc)
                         {
-                            opened = await OpenAsync(host, rpc, store.Get(request.SessionId) ?? use.Record, ct, resumeServers);
+                            opened = await OpenAsync(host, rpc, store.Get(request.SessionId) ?? use.Record, ct, resumeServers, timing: timing);
                             use.Feed.ClearReattachedOpenRoute(rpc);
                         }
                     }
@@ -3573,7 +3592,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             finally { use.Feed.TurnGate.Release(); }
         }
-        var position = await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex", ct);
+        var position = await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex", ct, timing);
         if (client.TakesSubagents && host.Name is "codex" or "claude")
             afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, request.SessionId));
         await NoticeOnOpenAsync(use.Feed, client);
@@ -4823,16 +4842,19 @@ public sealed partial class Conductor : IAsyncDisposable
     /// this waits for its outcome; a session that is gone by then is not found.
     /// </summary>
     async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null,
-        bool preferCurrentOwnerIfBlocked = false)
+        bool preferCurrentOwnerIfBlocked = false, SessionOpenTiming? timing = null)
     {
-        await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
+        var found = await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
-        await feed.LifeGate.WaitAsync(ct);
+        timing?.Identify(feed, found.Agent);
+        using (timing?.Measure(OpenPhase.Queue)) await feed.LifeGate.WaitAsync(ct);
         try
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
-            record = await SwitchDriverAsync(record, feed, requestedAgent, ct, preferCurrentOwnerIfBlocked);
+            using (timing?.Measure(OpenPhase.Queue))
+                record = await SwitchDriverAsync(record, feed, requestedAgent, ct, preferCurrentOwnerIfBlocked);
+            if (timing is not null) timing.Agent = record.Agent;
             lock (maintenanceGate)
             {
                 if (IsStopping(record.Agent)) throw Unavailable(record.Agent);
@@ -4846,10 +4868,10 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
-    Task<SessionUse> UseClientSessionAsync(ClientConnection client, string sessionId, JsonObject? meta, CancellationToken ct)
+    Task<SessionUse> UseClientSessionAsync(ClientConnection client, string sessionId, JsonObject? meta, CancellationToken ct, SessionOpenTiming? timing = null)
     {
         var explicitAgent = (string?)meta?[GorynychProtocol.MetaAgent];
-        return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null);
+        return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null, timing: timing);
     }
 
     static readonly string[][] SharedNativeFamilies = [["claude", "claude-acp"], ["codex", "codex-acp"]];
@@ -6462,16 +6484,17 @@ public sealed partial class Conductor : IAsyncDisposable
     /// (learning that may start the in-process adapter, which starts no claude process).
     /// </summary>
     /// <exception cref="SessionReader.UnknownCursorException">The cursor names no message of the session.</exception>
-    internal async Task<SessionRead> ReadAsync(string sessionId, string? cursor, int limit, bool thoughts, int? budget, CancellationToken ct)
+    internal async Task<SessionRead> ReadAsync(string sessionId, string? cursor, int limit, bool thoughts, int? budget, CancellationToken ct, SessionOpenTiming? timing = null)
     {
-        using var use = await UseAsync(sessionId, ct); // its end starts the idle timer of a session loaded for this
+        using var use = await UseAsync(sessionId, ct, timing: timing); // its end starts the idle timer of a session loaded for this
         var feed = use.Feed;
         var host = HostOf(use.Record);
         if (!feed.Journal.HasTurns && !host.IsLive(sessionId))
         {
-            try { await LoadHistoryAsync(use, ct); }
+            try { await LoadHistoryAsync(use, ct, timing); }
             catch (Exception e) when (e is JsonRpcException or IOException) { throw new UnreadableException(use.Record, e); }
         }
+        using var journal = timing?.Measure(OpenPhase.Journal);
         var page = SessionReader.Read(feed.Journal.ReadAll().Where(u => !SubagentRouting.IsPreview(u)).ToList(), cursor, limit, thoughts, budget, use.Record.Agent);
         return new SessionRead(store.Get(sessionId) ?? use.Record, host.IsLive(sessionId), page, feed.TurnGate.CurrentCount == 0, feed.Journal.Trimmed);
     }
@@ -6481,22 +6504,29 @@ public sealed partial class Conductor : IAsyncDisposable
     /// is unloaded again after its idle timer, like a session woken for service turns. Does nothing
     /// when the agent cannot load sessions (Claude), or the session was loaded meanwhile.
     /// </summary>
-    async Task LoadHistoryAsync(SessionUse use, CancellationToken ct)
+    async Task LoadHistoryAsync(SessionUse use, CancellationToken ct, SessionOpenTiming? timing)
     {
         var record = use.Record;
         var host = HostOf(record);
-        await host.GetAsync(ct);
+        try { await host.GetAsync(ct, timing); }
+        catch
+        {
+            timing?.BeginImport(use.Feed);
+            throw;
+        }
         if (!host.CanLoad) return;
-        await host.AwaitHostOfAsync(record, ct);
-        await use.Feed.OpenGate.WaitAsync(ct);
+        timing?.BeginImport(use.Feed);
+        using (timing?.Measure(OpenPhase.Queue)) await host.AwaitHostOfAsync(record, ct);
+        using (timing?.Measure(OpenPhase.Queue)) await use.Feed.OpenGate.WaitAsync(ct);
         try
         {
+            timing?.ObserveLive(host.IsLive(record.SessionId));
             if (host.IsLive(record.SessionId) || use.Feed.Journal.HasTurns) return;
-            var rpc = await host.OpenTargetAsync(record.SessionId, ct);
+            var rpc = await host.OpenTargetAsync(record.SessionId, ct, timing);
             try
             {
-                await OpenAsync(host, rpc, record, ct, forceLoad: true);
-                ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
+                await OpenAsync(host, rpc, record, ct, forceLoad: true, timing: timing);
+                if (timing is null) ServiceLog.Info($"{host.Name}: loaded {record.SessionId} to read its history");
             }
             finally
             {
@@ -6510,7 +6540,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary><c>_gorynych/read {sessionId, cursor?, limit?, thoughts?}</c> → <c>{updates, nextCursor?, total, inProgress, trimmed}</c>.</summary>
-    internal async Task<JsonNode?> ReadMethodAsync(JsonRpcRequest request, CancellationToken ct)
+    internal async Task<JsonNode?> ReadMethodAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming timing)
     {
         var sessionId = (string?)request.Params?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "sessionId is required");
         var cursor = (string?)request.Params?["cursor"];
@@ -6519,7 +6549,7 @@ public sealed partial class Conductor : IAsyncDisposable
         SessionRead read;
         try
         {
-            read = await ReadAsync(sessionId, cursor, limit, thoughts, budget: null, ct);
+            read = await ReadAsync(sessionId, cursor, limit, thoughts, budget: null, ct, timing);
         }
         catch (SessionReader.UnknownCursorException e)
         {
@@ -6537,6 +6567,7 @@ public sealed partial class Conductor : IAsyncDisposable
             ["trimmed"] = read.Trimmed,
         };
         if (read.Page.NextCursor is { } next) result["nextCursor"] = next;
+        timing.PageReady(read.Page.Updates.Count);
         return result;
     }
 

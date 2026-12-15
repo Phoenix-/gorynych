@@ -168,17 +168,20 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     };
 
     /// <summary>The adapter-wide connection, for a list or what no session has open: started, or waited for.</summary>
-    public async Task<JsonRpcConnection> GetAsync(CancellationToken ct) => (await GeneralLinkAsync(ct)).Rpc;
+    public Task<JsonRpcConnection> GetAsync(CancellationToken ct) => GetAsync(ct, timing: null);
 
-    async Task<HostLink> GeneralLinkAsync(CancellationToken ct)
+    internal async Task<JsonRpcConnection> GetAsync(CancellationToken ct, SessionOpenTiming? timing) =>
+        (await GeneralLinkAsync(ct, timing)).Rpc;
+
+    async Task<HostLink> GeneralLinkAsync(CancellationToken ct, SessionOpenTiming? timing = null)
     {
         if (General is { } ready) return ready;
-        await startGate.WaitAsync(ct);
+        using (timing?.Measure(SessionOpenTiming.Phase.Queue)) await startGate.WaitAsync(ct);
         try
         {
             if (General is { } again) return again;
-            if (Hosts is { } hosts) return await HostedAsync(hosts, GeneralSlot, ct);
-            return await StartInProcessAsync(ct);
+            if (Hosts is { } hosts) return await HostedAsync(hosts, GeneralSlot, ct, timing);
+            using (timing?.Measure(SessionOpenTiming.Phase.HostStart)) return await StartInProcessAsync(ct);
         }
         finally
         {
@@ -260,9 +263,11 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     /// way, so the host is not stopped as empty, until <see cref="DoneOpening"/>.
     /// </summary>
     /// <param name="sessionId">The session that opens; null for a new one.</param>
-    internal async Task<JsonRpcConnection> OpenTargetAsync(string? sessionId, CancellationToken ct)
+    internal async Task<JsonRpcConnection> OpenTargetAsync(string? sessionId, CancellationToken ct, SessionOpenTiming? timing = null)
     {
-        if (sessionId is not null && await PinnedTargetAsync(sessionId, ct) is { } again) return again.Rpc;
+        if (sessionId is not null)
+            using (timing?.Measure(SessionOpenTiming.Phase.Queue))
+                if (await PinnedTargetAsync(sessionId, ct) is { } again) return again.Rpc;
         HostLink link;
         if (PerSession)
         {
@@ -270,7 +275,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             lock (linksGate) claimed.Add(slot); // its host counts the open from its attach on
             try
             {
-                link = await HostedAsync(Hosts!, slot, ct);
+                link = await HostedAsync(Hosts!, slot, ct, timing);
             }
             finally
             {
@@ -279,7 +284,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         }
         else
         {
-            link = await GeneralLinkAsync(ct);
+            link = await GeneralLinkAsync(ct, timing);
             lock (linksGate) link.Opening++;
         }
         return link.Rpc;
@@ -380,7 +385,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     /// The host of <paramref name="slot"/>: one that runs already is waited for (a host comes back to
     /// a new conductor on its own), else one is started.
     /// </summary>
-    async Task<HostLink> HostedAsync(IHostLauncher hosts, string slot, CancellationToken ct)
+    async Task<HostLink> HostedAsync(IHostLauncher hosts, string slot, CancellationToken ct, SessionOpenTiming? timing = null)
     {
         var waited = Stopwatch.StartNew();
         for (var attempt = 1; ; attempt++)
@@ -401,6 +406,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
                 arrival = waiting.Task;
             }
             var startedHere = !hosts.IsAlive(Name, slot);
+            using var phase = timing?.Measure(startedHere ? SessionOpenTiming.Phase.HostStart : SessionOpenTiming.Phase.Queue);
             if (startedHere) hosts.Launch(Name, slot);
             var gone = false;
             while (await Task.WhenAny(arrival, Task.Delay(HostCheckInterval, ct)) != arrival)

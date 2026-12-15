@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -13,6 +14,11 @@ public sealed record JsonRpcRequest(JsonNode Id, string Method, JsonNode? Params
     /// handler can tell whether a notification (such as <c>session/cancel</c>) came after it.
     /// </summary>
     public long Sequence { get; init; }
+
+    public long ReceivedAt { get; } = Stopwatch.GetTimestamp();
+
+    /// <summary>Observes the completed reply, including failures and the number of bytes flushed.</summary>
+    public Action<Exception?, int>? ResponseCompleted { get; set; }
 
     readonly List<Func<Task>> afterResult = [];
 
@@ -179,11 +185,11 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         return tcs.Task;
     }
 
-    public Task SendNotificationAsync(string method, JsonNode? @params)
+    public Task SendNotificationAsync(string method, JsonNode? @params, Action<int>? countBytes = null)
     {
         var message = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
         if (@params is not null) message["params"] = @params;
-        return WriteAsync(message);
+        return WriteAsync(message, countBytes);
     }
 
     /// <summary>
@@ -205,9 +211,10 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     /// service then asks another client), so a write that races <see cref="DisposeAsync"/> must not
     /// surface as a cancellation or a disposed object.
     /// </summary>
-    async Task WriteAsync(JsonObject message) => await WriteCoreAsync(message, null).ConfigureAwait(false);
+    async Task WriteAsync(JsonObject message, Action<int>? countBytes = null) =>
+        await WriteCoreAsync(message, null, countBytes).ConfigureAwait(false);
 
-    async Task<bool> WriteCoreAsync(JsonObject message, Func<bool>? commit)
+    async Task<bool> WriteCoreAsync(JsonObject message, Func<bool>? commit, Action<int>? countBytes = null)
     {
         var text = message.ToJsonString(WireOptions);
         var bytes = Encoding.UTF8.GetBytes(text);
@@ -239,6 +246,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         {
             writeGate.Release();
         }
+        countBytes?.Invoke(bytes.Length + NewLine.Length);
         Trace?.Invoke(">", text);
         return true;
     }
@@ -340,6 +348,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         using var owned = cts;
         JsonObject response;
         var succeeded = false;
+        Exception? failure = null;
         try
         {
             if (RequestHandler is null) throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
@@ -349,6 +358,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         }
         catch (Exception e)
         {
+            failure = e;
             var (code, text, data) = e switch
             {
                 JsonRpcException j => (j.Code, j.Message, j.ErrorData?.DeepClone()),
@@ -367,8 +377,13 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             incoming.TryRemove(key, out _);
         }
         var written = true;
-        try { await WriteAsync(response).ConfigureAwait(false); }
-        catch (Exception e) when (e is IOException or OperationCanceledException) { written = false; }
+        var observer = request.ResponseCompleted;
+        int responseBytes = 0;
+        try { await WriteAsync(response, observer is null ? null : bytes => responseBytes = bytes).ConfigureAwait(false); }
+        catch (Exception e) when (e is IOException or OperationCanceledException) { written = false; failure ??= e; }
+        if (observer is not null)
+            try { observer(failure, responseBytes); }
+            catch (Exception e) { Log?.Invoke($"{Name}: response observer for {request.Method}: {e}"); }
         if (RequestDone is { } done)
             try { done(request); }
             catch (Exception e) { Log?.Invoke($"{Name}: request {request.Method} when done: {e}"); }

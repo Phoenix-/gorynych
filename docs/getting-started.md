@@ -600,7 +600,13 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
 ## Troubleshooting
 
 Logs: Zed's `dev: open acp logs` shows the messages between Zed and the bridge. The service
-writes `%LOCALAPPDATA%\Gorynych\logs\service-<date>.log`.
+writes `%LOCALAPPDATA%\Gorynych\logs\service-<date>.log`. Each client session open, including a
+history read that imports a session, writes one timing line there. It reports elapsed seconds
+for gate and host waits, host startup, the adapter open and its replay, journal alignment, and
+replay to the client. Replay counts and bytes describe journal updates sent on the service
+connection. For a history import they describe the page in the reply and its wire size. The
+line also records when an open reuses a live session, is the first attempt for that session
+since service start, or ends with an error or cancellation.
 
 - **"claude was not found on PATH"**, likewise for `kimi`, `codex`, `dsh` and `node`. The service looks agents up
   on the `PATH` it inherited from whoever started it, usually Zed through the bridge. Install the
