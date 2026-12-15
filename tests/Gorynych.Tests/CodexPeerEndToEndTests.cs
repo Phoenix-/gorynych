@@ -8,6 +8,7 @@ using Gorynych.Service;
 namespace Gorynych.Tests;
 
 [TestClass]
+[DoNotParallelize]
 public sealed class CodexPeerEndToEndTests
 {
     [TestMethod]

@@ -339,7 +339,7 @@ public sealed partial class ClaudeHeadlessTests
             await rig.Send(report, NewReportId(), "another report");
             Assert.AreEqual("unknown", (string?)(await rig.Status(report, first))["state"], "resolved retention is bounded");
         }
-        await using (var rig = await NoteRig(globalLimit: 1, stallMs: 100))
+        await using (var rig = await NoteRig(globalLimit: 1))
         {
             var report = NewReportId(); var first = NewReportId();
             await rig.Send(report, first, "swallow global pin");

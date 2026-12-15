@@ -940,7 +940,8 @@ public sealed class SessionTreeTests
         for (var i = 0; i < 30; i++)
             await kimi.Adapter.Current!.Update(id, new SessionInfoUpdate { Title = $"Docs, take {i}" });
 
-        await Until(() => zed.ChangeLog().Count(l => l == $"updated {id}") >= 30, "every rename, well within the stuck client's 15 s");
+        await LinkHarness.Until(() => zed.ChangeLog().Count(l => l == $"updated {id}") >= 30,
+            "every rename before the stuck client times out", ms: 12_000);
         toService.Writer.Complete();
         await stuckServed.WaitAsync(TimeSpan.FromSeconds(5));
     }
@@ -1086,20 +1087,33 @@ public sealed class SessionTreeTests
         var kimi = new LifecycleAgent("kimi", canDelete: true);
         var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         kimi.BeforePrompt = _ => hold.Task;
-        await using var conductor = Conductor(TimeSpan.FromMilliseconds(1500), claude.Adapter, kimi.Adapter);
+        var time = new ManualTime();
+        var interval = TimeSpan.FromSeconds(10);
+        await using var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(),
+            ServiceId = "t",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
+            ActivityNoticeInterval = interval,
+            Time = time,
+        }, [claude.Adapter, kimi.Adapter]);
         await using var zed = await TestClient.ConnectAsync(conductor, "zed");
         var parent = await NewPromptedAsync(zed, "claude", "Coordinate the release");
         var child = (string)(await SpawnAsync(zed, claude.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "Fix the flaky test", ["title"] = "Flaky test" }))!["sessionId"]!;
         await Until(() => zed.ChangeLog().Contains($"added {child}") && Prompts(kimi, child).Length == 1, "the child and its first prompt");
 
         // The first prompt's activity right after "added" waits for the end of the interval.
-        await Task.Delay(300);
+        var beforeDelete = await NewPromptedAsync(zed, "claude", "Marker before deletion");
+        await Until(() => zed.ChangeLog().Contains($"added {beforeDelete}"), "the notice before deletion");
         Assert.IsFalse(zed.ChangeLog().Contains($"updated {child}"), string.Join(", ", zed.ChangeLog()));
 
         // Deleted before that notice is due: nothing follows "removed".
         await zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete, new JsonObject { ["sessionId"] = child });
         hold.SetResult();
-        await Task.Delay(1800);
+        await conductor.BackgroundTurnsIdleAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        time.Advance(interval);
+        var afterDelete = await NewPromptedAsync(zed, "claude", "Marker after deletion");
+        await Until(() => zed.ChangeLog().Contains($"added {afterDelete}"), "the notice after deletion");
         var mine = zed.ChangeLog().Where(l => l.EndsWith(" " + child, StringComparison.Ordinal)).ToArray();
         CollectionAssert.AreEqual(new[] { $"added {child}", $"removed {child}" }, mine, string.Join(", ", mine));
     }
