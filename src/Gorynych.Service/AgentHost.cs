@@ -539,7 +539,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request);
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
-        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc);
+        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId);
         var init = await rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, InitializeParams(), ct);
         var reattached = init.Meta?[GorynychProtocol.MetaHost]?["reattached"] is JsonValue r && r.TryGetValue<bool>(out var back) && back;
         JsonObject? report = null;
@@ -575,6 +575,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         var takeoverTime = System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            if (conductor.BeforeHostAdoptionForTests is { } beforeAdoption) await beforeAdoption(hello.HostId);
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
             var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
@@ -882,7 +883,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             }
             var waited = Stopwatch.StartNew();
             while (hosts.IsAlive(Name, s) && !arrival.IsCompleted && waited.Elapsed < AttachTimeout)
+            {
+                ct.ThrowIfCancellationRequested();
                 await Task.WhenAny(arrival, Task.Delay(HostCheckInterval, ct));
+            }
             ct.ThrowIfCancellationRequested();
             if (!arrival.IsCompleted && hosts.IsAlive(Name, s))
                 ServiceLog.Warn($"{Name} {record.SessionId}: the host from before ({SlotName(s)}) runs but did not come back within {AttachTimeout.TotalSeconds:0} s");

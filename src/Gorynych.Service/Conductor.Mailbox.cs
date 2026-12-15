@@ -81,7 +81,24 @@ public sealed partial class Conductor
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { ServiceLog.Warn($"hold notice ledger cleanup: {e.Message}"); }
         foreach (var record in records.Where(r => r.HoldNoticeBacklog is { Count: > 0 })) QueueHoldNotices(record.SessionId);
-        foreach (var recipient in mailbox.PendingRecipients()) QueueMailbox(recipient);
+        foreach (var recipient in mailbox.PendingRecipients())
+        {
+            var item = ReadManagedQueue(recipient, 1).FirstOrDefault();
+            if (item is not null && (bool?)item["started"] == true && item["steerBatch"] is null &&
+                !MailboxStore.IsCoordinatorItem(item) && item["assignmentOutcomeNotice"] is null &&
+                item["unreadBatch"] is null && store.Get(recipient) is { } owner)
+            {
+                var id = (string)item["id"]!;
+                var generation = (string?)item["assignmentGeneration"];
+                // Legacy ordinary message IDs can be reused after eviction, so their old
+                // prompt spelling cannot prove which sequence a delayed terminal belongs to.
+                var prompt = (string?)item["peerTurn"]?["promptId"] ?? (generation is null ? null :
+                    ServicePromptId("delegation-" + generation + "-" + id));
+                mailbox.PrepareMailboxRecovery(id, recipient, (long)item["sequence"]!, prompt, owner.HostOf,
+                    owner.HostOf is { } hostId ? Feed(recipient).HostCursor(hostId) : 0);
+            }
+            QueueMailbox(recipient);
+        }
         mailboxHistoryPruning = Task.Run(PruneMailboxHistoryAsync);
     }
 
@@ -652,7 +669,27 @@ public sealed partial class Conductor
                         continue;
                     }
                     if ((bool?)item["started"] == true)
+                    {
+                        if ((bool?)item["recoverHandoff"] == true && options.Hosts is not null && store.Get(recipient) is { } owner)
+                        {
+                            using var recoveryWait = CancellationTokenSource.CreateLinkedTokenSource(cleanupStop.Token);
+                            if (options.MailboxRecoveryWaitForTests is { } limit) recoveryWait.CancelAfter(limit);
+                            try { await HostOf(owner).AwaitHostOfAsync(owner, recoveryWait.Token); }
+                            catch (OperationCanceledException) when (!cleanupStop.IsCancellationRequested && recoveryWait.IsCancellationRequested) { }
+                            var current = mailbox.Find((string)item["id"]!);
+                            if ((bool?)current?["delivered"] == true) continue;
+                            var adopted = Feed(recipient).Adopted;
+                            if (adopted is not null && adopted.PromptId == (string?)current?["handoffIdentity"]?["promptId"] &&
+                                adopted.HostId == (string?)current?["handoffIdentity"]?["hostId"])
+                            {
+                                await Feed(recipient).TurnGate.WaitAsync(cleanupStop.Token);
+                                Feed(recipient).TurnGate.Release();
+                                current = mailbox.Find((string)item["id"]!);
+                                if ((bool?)current?["delivered"] == true) continue;
+                            }
+                        }
                         throw new IOException("Delivery was interrupted after handoff began; processing is uncertain. It was not replayed.");
+                    }
                     await DeliverMailboxTurnAsync(item, cleanupStop.Token);
                 }
                 catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested) { break; }
@@ -810,7 +847,7 @@ public sealed partial class Conductor
             // Request IDs are arbitrary bounded strings: a separate prefix prevents an
             // ordinary/legacy mailbox ID from spelling a generated delegation key.
             var messageId = unreadBatch is not null ? "mailbox-" + unreadBatch : batchCommit ? "inbox-" + (long)item["sequence"]! :
-                assignmentGeneration is null ? "mailbox-" + id : "delegation-" + assignmentGeneration + "-" + id;
+                assignmentGeneration is null ? "mailbox-" + (long)item["sequence"]! + "-" + id : "delegation-" + assignmentGeneration + "-" + id;
             var sequence = (long)item["sequence"]!;
             var peerEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !batchCommit && assignmentGeneration is null &&
                 (string?)item["delivery"] != "steer" &&
@@ -873,8 +910,10 @@ public sealed partial class Conductor
                 if (isDelegation && assignmentGeneration is not null)
                     assignmentRouteEpoch = HostOf(use.Record).OnCurrentRoute<long?>(recipient, rpc,
                         link => link.HostId is not null ? feed.AssignmentEvidenceEpoch : null, null);
+                var handoffHost = HostOf(use.Record).OnCurrentRoute<string?>(recipient, rpc, link => link.HostId, null);
                 bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch)
-                    : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute, onlyUnstarted: true);
+                    : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute, onlyUnstarted: true,
+                        promptId: promptId, hostId: handoffHost, hostCursor: handoffHost is null ? 0 : feed.HostCursor(handoffHost));
                 var claimed = unreadBatch is null && (bool?)item["spawnAssignment"] == true
                     ? store.ClaimSpawnContinuation(recipient, sender, (string)item["assignmentId"]!, assignmentGeneration!, Claim, sequence)
                     : Claim();

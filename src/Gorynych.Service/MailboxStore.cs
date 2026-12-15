@@ -518,16 +518,81 @@ internal sealed partial class MailboxStore
         if (!TryMarkStarted(id, recipient)) throw new InvalidOperationException("Assignment was cancelled before dispatch");
     }
 
-    internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null, bool onlyUnstarted = false)
+    internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null, bool onlyUnstarted = false,
+        string? promptId = null, string? hostId = null, long hostCursor = 0)
     {
         lock (gate)
         {
-            return TryMarkStartedSqlite(id, recipient, expectedSequence, peerTurn, onlyUnstarted);
+            return TryMarkStartedSqlite(id, recipient, expectedSequence, peerTurn, onlyUnstarted, promptId, hostId, hostCursor);
         }
     }
 
     internal void MarkDelivered(string id, string recipient)
         => SetFlag(id, recipient, "delivered");
+
+    // A recovered claim can be matched only against the exact host and prompt that
+    // were bound before handoff. Keep the binding even after an uncertain outcome.
+    internal void PrepareMailboxRecovery(string id, string recipient, long sequence, string? promptId, string? hostId, long hostCursor = 0)
+    {
+        lock (gate)
+        {
+            var row = SqliteEntry(id, recipient);
+            if (row is null || (long?)row["sequence"] != sequence || (bool?)row["started"] != true ||
+                (bool?)row["delivered"] == true || row["steerBatch"] is not null) return;
+            var changes = PrepareEntryChanges();
+            var copy = changes.Edit(row);
+            if (copy["handoffIdentity"] is null && promptId is not null && hostId is not null)
+                copy["handoffIdentity"] = new JsonObject { ["promptId"] = promptId, ["hostId"] = hostId, ["after"] = hostCursor };
+            copy["recoverHandoff"] = true;
+            SaveSqliteChanges(changes, next, trimmedThrough);
+        }
+    }
+
+    internal string? RecoveredMailboxSender(string recipient, string promptId, string hostId)
+    {
+        lock (gate)
+        {
+            var matches = entries.OfType<JsonObject>().Where(row => (string?)row["recipient"] == recipient &&
+                (bool?)row["recoverHandoff"] == true && (string?)row["handoffIdentity"]?["promptId"] == promptId &&
+                (string?)row["handoffIdentity"]?["hostId"] == hostId).ToArray();
+            return matches.Length == 1 ? (string?)matches[0]["sender"] : null;
+        }
+    }
+
+    internal bool SettleRecoveredMailbox(string recipient, string promptId, string hostId, long hostSequence, bool failed, string? notify = null)
+    {
+        lock (gate)
+        {
+            var matches = entries.OfType<JsonObject>().Where(row => (string?)row["recipient"] == recipient &&
+                (bool?)row["recoverHandoff"] == true && (string?)row["handoffIdentity"]?["promptId"] == promptId &&
+                (string?)row["handoffIdentity"]?["hostId"] == hostId && (bool?)row["started"] == true &&
+                (long?)row["handoffIdentity"]?["after"] is { } after && hostSequence > after &&
+                ((bool?)row["delivered"] != true || (bool?)row["handoffUncertain"] == true)).ToArray();
+            if (matches.Length != 1) return false;
+            var row = matches[0]; var changes = PrepareEntryChanges(); var copy = changes.Edit(row);
+            var wasPending = (bool?)row["delivered"] != true;
+            copy["delivered"] = true; copy.Remove("handoffUncertain"); copy.Remove("recoverHandoff");
+            copy.Remove("error");
+            if (failed) copy["error"] = "The correlated native turn failed.";
+            var sequence = next; var trimmed = trimmedThrough; var id = (string)row["id"]!;
+            if (failed && wasPending && notify is not null && notify == (string?)row["sender"])
+            {
+                var notice = "failure-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
+                if (!sqlitePositions.ContainsKey(notice))
+                {
+                    while (changes.Count >= capacity)
+                    {
+                        var evict = FirstSqliteEvictable(changes, id) ?? throw new InvalidOperationException("Mailbox storage is full of pending messages and unresolved turns");
+                        trimmed = Math.Max(trimmed, (long)evict["sequence"]!); changes.Remove(evict);
+                    }
+                    changes.Add(new JsonObject { ["id"] = notice, ["sequence"] = ++sequence, ["sender"] = "service", ["recipient"] = notify,
+                        ["text"] = $"Delivery notice for message_id {id} to {recipient}: The correlated native turn failed.\nThis is a service notice; no reply is required.", ["delivered"] = false });
+                }
+            }
+            SaveSqliteChanges(changes, sequence, trimmed, WithAssignmentDelivery(id, failed ? "failed" : "delivered"));
+            return true;
+        }
+    }
 
     internal bool MarkFailed(string id, string recipient, string reason, string? notify = null, bool uncertain = false, long? expectedSequence = null, bool cancelled = false)
     {
