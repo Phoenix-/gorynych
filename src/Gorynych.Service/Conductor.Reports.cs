@@ -20,7 +20,6 @@ public sealed partial class Conductor
         internal readonly string Child = child, Parent = parent, Key = "native:local:" + Guid.NewGuid().ToString("N");
         internal readonly string? Assignment = assignment, Generation = generation;
         internal readonly long MailboxSequence = mailboxSequence;
-        internal string? CancelOrigin;
         internal string? AssignmentOutcome, AssignmentSummary;
         internal long? AssignmentRevision;
         internal readonly Dictionary<string, string> ParentCalls = new(StringComparer.Ordinal);
@@ -84,23 +83,21 @@ public sealed partial class Conductor
 
     void CancelLocalNativeReport(string session, string origin)
     {
-        if (!localNativeReports.TryGetValue(session, out var report)) return;
-        lock (report) report.CancelOrigin = report.CancelOrigin is null || report.CancelOrigin == origin ? origin : "unknown";
+        if (feeds.TryGetValue(session, out var feed)) feed.RecordAgentTurnCancellation(origin);
     }
 
-    void EndLocalNativeReport(SessionFeed feed, bool interrupted, bool shutdown = false, bool failed = false, bool hosted = false)
+    void EndLocalNativeReport(SessionFeed feed, bool interrupted, string? cancelOrigin, bool shutdown = false, bool failed = false, bool hosted = false)
     {
-        lock (nativeParentNoticeGate) EndLocalNativeReportLocked(feed, interrupted, shutdown, failed, hosted);
+        lock (nativeParentNoticeGate) EndLocalNativeReportLocked(feed, interrupted, cancelOrigin, shutdown, failed, hosted);
         if (!shutdown) ReconcileSpawnParentNotices();
     }
 
-    void EndLocalNativeReportLocked(SessionFeed feed, bool interrupted, bool shutdown, bool failed, bool hosted)
+    void EndLocalNativeReportLocked(SessionFeed feed, bool interrupted, string? cancelOrigin, bool shutdown, bool failed, bool hosted)
     {
         if (!localNativeReports.TryRemove(feed.SessionId, out var report)) return;
         var text = feed.EndTurnText();
         if (text.Length > 0 && char.IsHighSurrogate(text[^1])) text = text[..^1];
-        string? origin;
-        lock (report) origin = report.CancelOrigin ?? (shutdown ? "service" : null);
+        var origin = cancelOrigin ?? (shutdown ? "service" : null);
         if (interrupted && hosted) return; // the adapter host publishes the interrupted capture
         if (interrupted && origin is null) return;
         if (!interrupted && (report.Assignment is null || report.Generation is null)) return;

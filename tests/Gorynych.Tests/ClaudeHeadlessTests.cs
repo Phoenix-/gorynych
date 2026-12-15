@@ -508,22 +508,50 @@ public sealed partial class ClaudeHeadlessTests
         var dir = TestDirs.New();
         var adapter = new ClaudeAdapter(Options(dir));
         var hosts = new InProcessHosts(_ => adapter);
-        await using var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
+        var mailbox = hosted ? null : new MailboxStore(Path.Combine(dir, "gorynych.db"));
+        await using var service = hosted ? hosts.Conductor(dir, adapter) :
+            new Conductor(new ConductorOptions { DataDirectory = dir, ServiceId = "test-service", MailboxStoreFactory = () => mailbox! }, [adapter]);
+        hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await NewAsync(client, dir);
         var child = await NewAsync(client, dir);
+        using var releaseCapture = new ManualResetEventSlim();
+        Task? blockCapture = null;
         try
         {
             await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
             await Until(() => service.Feed(child).HasBackgroundWork);
             service.Store.Update(parent, "claude", r => r.Archived = true);
             service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            if (mailbox is not null)
+            {
+                // Hold the assignment lookup so the native turn is running before report capture registers.
+                var gate = (Lock)typeof(MailboxStore).GetField("gate",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(mailbox)!;
+                var captureBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                blockCapture = Task.Run(() =>
+                {
+                    lock (gate)
+                    {
+                        captureBlocked.SetResult();
+                        releaseCapture.Wait();
+                    }
+                });
+                await captureBlocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
-            await Until(() => service.Feed(child).AgentTurnRunning);
+            await LinkHarness.Until(() => service.Feed(child).AgentTurnRunning, "native turn started");
             if (close)
                 await service.Agents["claude"].RouteOf(child)!.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = child });
             else
                 await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+            if (blockCapture is not null)
+            {
+                await LinkHarness.Until(() => File.Exists(Path.Combine(dir, "receipt-interrupt-output.jsonl")),
+                    "interrupt dispatched while report capture is waiting on the mailbox");
+                releaseCapture.Set();
+                await blockCapture;
+            }
             await Until(() => !service.Feed(child).AgentTurnRunning);
             await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(x => x.Identity.Cause == ReportCause.Native && x.Status != "reserved"), "published native turn report");
             var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
@@ -538,6 +566,8 @@ public sealed partial class ClaudeHeadlessTests
         }
         finally
         {
+            releaseCapture.Set();
+            if (blockCapture is not null) await blockCapture;
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
             File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
         }

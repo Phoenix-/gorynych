@@ -2039,10 +2039,10 @@ public sealed partial class Conductor : IAsyncDisposable
                         "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
             }
         }
-        else if (mark == "ended" && feed.EndAgentTurn())
+        else if (mark == "ended" && feed.EndAgentTurn(out var cancelOrigin))
         {
             var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
-            EndLocalNativeReport(feed, nativeOutcome == "cancelled", shutdown: Volatile.Read(ref disposed) != 0,
+            EndLocalNativeReport(feed, nativeOutcome == "cancelled", cancelOrigin, shutdown: Volatile.Read(ref disposed) != 0,
                 failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
             feed.TurnEnded();
             feed.ExitUse();
@@ -2079,7 +2079,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (options.AcpV2 && feed.Adopted is null)
                     Track(Task.Run(() => feed.PublishV2HostStoppedAsync(link.Rpc)));
             }
-            if (its && feed.EndAgentTurn())
+            if (its && feed.EndAgentTurn(out _))
             {
                 feed.TurnEnded();
                 feed.ExitUse();
@@ -6977,7 +6977,8 @@ public sealed partial class Conductor : IAsyncDisposable
             catch (Exception e) { ServiceLog.Warn($"{host.Name}: stop failed: {e.Message}"); }
         if (options.Hosts is null)
             foreach (var session in localNativeReports.Keys)
-                if (feeds.TryGetValue(session, out var feed)) EndLocalNativeReport(feed, interrupted: true, shutdown: true);
+                if (feeds.TryGetValue(session, out var feed))
+                    EndLocalNativeReport(feed, interrupted: true, cancelOrigin: feed.AgentTurnCancelOrigin, shutdown: true);
         // What each session took from its host, journaled or not, for the next service: the hosts'
         // connections are closed, so nothing more comes (SessionFeed.HostCursor).
         // For a restart, the turns that go on in the hosts too, so the next one can end those that no
