@@ -922,7 +922,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     /// <summary>The adapter advertises the shared steering extension at its top-level <c>initialize</c> <c>_meta</c>.</summary>
     public bool Steers => AcpSteering.Supports(Info);
 
-    internal bool PrefersUpstreamV2 => adapter is UpstreamV2Adapter;
+    internal bool PrefersUpstreamV2 => adapter is UpstreamV2Adapter { PrefersV2: true };
 
     internal bool IsUpstreamV2(JsonRpcConnection? rpc)
     {

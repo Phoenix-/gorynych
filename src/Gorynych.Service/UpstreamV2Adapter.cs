@@ -9,24 +9,31 @@ using V2 = Gorynych.Acp.V2;
 namespace Gorynych.Service;
 
 /// <summary>Keeps the native ACP connection inside the adapter lifetime, including conductor reattachment.</summary>
-internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter, IGenerationIdentity
+internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 = true) : IAgentAdapter, IGenerationIdentity
 {
     public string Name => adapter.Name;
+    internal bool PrefersV2 => preferV2;
     public string DisplayName => adapter.DisplayName;
     public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
     public string? GenerationIdentity => adapter.GenerationIdentity;
     public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-        Project(await adapter.StartAsync(ct), Name);
+        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2);
 
-    internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null)
+    internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
+        bool preferV2 = true, Func<string, bool?>? holder = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
         var local = new JsonRpcConnection(input, output, name + " compatibility");
         var upstream = new JsonRpcConnection(native.Input, native.Output, name + " upstream");
-        var connection = new UpstreamV2Connection(local, upstream, name, time);
+        var pid = native.NativeProcessId;
+        var clock = time ?? TimeProvider.System;
+        var claude = new ClaudeSessionWriters(ClaudeSessionWriters.DefaultDirectory(), pid);
+        var codex = new CodexThreadHolders(CodexThreadHolders.DefaultDirectory(), () => pid is { } own ? [own] : []);
+        holder ??= name == "claude-acp" ? id => claude.IsHeld(id, clock.GetUtcNow()) : codex.IsHeld;
+        var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder);
         connection.Start();
 
         var service = link.ClientEnd;
@@ -49,6 +56,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
 
         async Task CloseLocalAsync()
         {
+            connection.StopReading();
             try { await connection.FlushSteeringOnCloseAsync(); }
             finally { await local.DisposeAsync(); }
         }
@@ -56,7 +64,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter) : IAgentAdapter
 }
 
 /// <summary>Projects a negotiated ACP connection onto the host's v1 adapter contract.</summary>
-internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream, string name, TimeProvider? clock = null)
+internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream, string name,
+    TimeProvider? clock = null, bool preferV2 = true, Func<string, bool?>? writerHeld = null)
 {
     internal static string UninsertedMailboxReason(string sessionId) =>
         $"Not delivered: {sessionId} dropped pending input before taking the message (it was stopped or closed). Send it again if it still applies.";
@@ -91,7 +100,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
 
     public void Start()
     {
-        local.RequestHandler = AgentRequestAsync;
+        local.RequestHandler = RequestWithReadFallbackAsync;
         local.RequestArrived = request =>
         {
             if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
@@ -123,6 +132,13 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
         if (request.Method == Initialize)
         {
             var v1 = request.ParamsAs<InitializeRequest>();
+            if (!preferV2)
+            {
+                var response = await upstream.SendRequestAsync(Initialize,
+                    UpstreamAcpHandshake.OfferReadCursors(request.Params!.DeepClone().AsObject()), ct);
+                ReadCapabilities(response?["_meta"]);
+                return AdvertiseCatchUp(response);
+            }
             var meta = v1.ClientCapabilities?.Meta?.DeepClone().AsObject();
             // AIR is a v1 fallback. Codex treats session/delete as archive when the v2 client declares AIR.
             if (meta?["jetbrains"] is JsonObject jetbrains)
@@ -137,7 +153,13 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             var acceptsPeerTerminal = v1.Meta?[GorynychProtocol.CapPeerTerminalReceiver] is JsonValue receiver &&
                 receiver.TryGetValue<bool>(out var enabled) && enabled;
             v1.Meta?.Remove(GorynychProtocol.CapPeerTerminalReceiver);
-            var selected = await UpstreamAcpHandshake.InitializeAsync(upstream, v1, v2, ct);
+            var selected = await UpstreamAcpHandshake.InitializeAsync(upstream, v1, v2, ct, offerReadCursors: true);
+            ReadCapabilities(selected switch
+            {
+                UpstreamAcpHandshake.Version1 one => one.Response.Meta,
+                UpstreamAcpHandshake.Version2 two => two.Response.Meta,
+                _ => null,
+            });
             peerTerminal = name == "claude-acp" && acceptsPeerTerminal && selected is UpstreamAcpHandshake.Version2;
             var projected = selected switch
             {
@@ -148,7 +170,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
             Volatile.Write(ref handshake, selected);
             ServiceLog.Info($"{name}: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
-            return projected;
+            return AdvertiseCatchUp(projected);
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
@@ -162,7 +184,7 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
             }
             finally { PromptWritten(sessionId, request.Sequence); }
         }
-        if (request.Method == "session/set_title" && sessionId is not null)
+        if (preferV2 && request.Method == "session/set_title" && sessionId is not null)
         {
             var boundary = new TitleResponseBoundary();
             if (!titleResponses.TryAdd(sessionId, boundary))
@@ -472,6 +494,16 @@ internal sealed class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConne
     }
 
     async Task ClientNotificationAsync(string method, JsonNode? args)
+    {
+        if (method == Update && args is JsonObject notification)
+        {
+            if (StageReadUpdate(notification)) return;
+            if (UpdateMetadata.Text(notification["update"]?["sessionUpdate"]) == "cursor_update") return;
+        }
+        await ForwardNotificationAsync(method, args);
+    }
+
+    async Task ForwardNotificationAsync(string method, JsonNode? args)
     {
         if (method == Update && UpdateMetadata.Text(args?["sessionId"]) is { } titleSession &&
             UpdateMetadata.Text(args?["update"]?["sessionUpdate"]) == "session_info_update" &&

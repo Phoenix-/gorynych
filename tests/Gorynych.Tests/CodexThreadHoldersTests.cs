@@ -1,3 +1,4 @@
+using Gorynych.Acp.Hosting;
 using System.Diagnostics;
 using Gorynych.Adapters.Codex;
 
@@ -76,6 +77,9 @@ public sealed class CodexThreadHoldersTests
             Assert.AreEqual($"a terminal codex (pid {holder.Id})", found[Held], "a codex.exe that is neither Codex Desktop's nor VS Code's");
             Assert.AreEqual(found[Held], holders.Find(Held), "one thread alone looks the same");
             Assert.IsNull(holders.Find(Free));
+            Assert.AreEqual(true, holders.IsHeld(Held));
+            Assert.AreEqual(false, holders.IsHeld(Free));
+            Assert.AreEqual(false, holders.IsHeld(NoFile));
             CollectionAssert.AreEquivalent(new[] { Held + ".lock", Free + ".lock" }, Directory.GetFiles(dir).Select(Path.GetFileName).ToArray(), "nothing created");
             // Taking no lock: the holder still writes and the file can still be opened as Codex opens it.
             using (var again = new FileStream(Path.Combine(dir, Held + ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))

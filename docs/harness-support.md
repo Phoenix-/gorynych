@@ -484,7 +484,7 @@ known turn- and session-scoped choices remain available.
 | F8 | ❔ | ❔ |
 | F9 | ❔ | ❔ |
 | F10 | ✅ opt-in v2 snapshot: live Bash terminal appears after the prompt and clears on exit. V1 AIR mapped to known work, fake tested | ✅ codex-acp 2.15.0 v2: raw live snapshots list the terminal during the turn and after `end_turn`, then clear on exit. The service retains the hold from the upstream snapshot; its v2 client face filters display terminals and may omit `background`. V1 AIR is mapped to known work (fake tested) |
-| F11 | 🟡 0.117.1: live ACP writer refusal for an SDK holder, named through the service in fake tests. Headless `claude -p` is not detected. No read-only open or list flag | 🟡 2.15.0: the native writer lock refuses the open. The service names another Codex client. No read-only open or list flag |
+| F11 | 🟡 0.117.1 v1: held open falls back to cursor-based read-only replay. Release is detected through Claude's live registry. Headless `claude -p` has no registry record. Fake tests cover invalidation, and a live service probe verified follow and retake. | 🟡 2.15.0 v2: held open falls back to cursor-based read-only replay. Windows release detection uses the native writer lock. Fake tests cover invalidation, and a live service probe verified follow and retake. |
 | F12 | ❔ | ❔ |
 
 On Claude ACP 0.117.1, a busy v2 `session/prompt` steers natively. `steeringPriority` selects
@@ -501,8 +501,11 @@ through `session/load`. With `sessionWriterGuard` declared, the open returned `-
 `data.held: {"entrypoint":"sdk-ts","status":"idle"}`. An interactive Claude Code terminal
 and the SDK write records in `~/.claude/sessions`. Headless `claude -p`, including the
 service's native headless Claude adapter, leaves no registry record for this guard to detect.
-The service paths for Claude v1 and Codex v2 are covered by fake upstream tests. The earlier
-standalone audit records the older versions and their original results.
+The service paths for Claude v1 and Codex v2 are covered by fake upstream tests. In a separate
+live Windows probe, a second upstream ACP connection held each session. The service opened it
+read-only and replayed the initial turn, followed a new turn from the cursor, and signaled full
+interactivity after the holder closed. The next service prompt retook the writer. This probe
+used a wire client. The earlier standalone audit records the older versions and their results.
 
 Spawn names use the standard ACP `session/set_title` when advertised. On 14 December 2026,
 an isolated test process running the branch's conductor with real Claude ACP 0.117.1 (v1,

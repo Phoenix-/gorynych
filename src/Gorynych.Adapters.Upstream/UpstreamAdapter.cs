@@ -141,7 +141,7 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
             contained.Dispose();
             await Task.WhenAny(exited, Task.Delay(6000));
             process.Dispose();
-        });
+        }) { NativeProcessId = process.Id };
     }
 
     public static async Task<string?> ReadVersionAsync(string path, string cwd, CancellationToken ct)

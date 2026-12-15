@@ -212,9 +212,9 @@ it is; after an adapter restart, or a `session/close`, it is not.
   whole replay the same way (Kimi); with neither, the journal stays as it is. The service never
   asks for a session its adapter has loaded, and counts the session as loaded only once the
   catch-up is done.
-  The upstream Claude and Codex previews always use a buffered `session/load` and alignment;
-  timestamps cannot close the race with a concurrent outside turn. This costs a linear replay
-  per open until an upstream revision or cursor is available.
+  The upstream Claude and Codex previews use a buffered full replay and alignment on open
+  (`session/load` on v1, `session/resume` with `replayFrom: start` on v2). Read cursors follow
+  read-only opens. Writable opens still align a full replay.
 - Opening SHOULD be cheap and start no model call. It MAY start no process either (Claude
   only registers the session; its process starts with the next prompt).
 - Fallback without either: the session cannot be reopened after a restart, and using it fails
@@ -234,9 +234,18 @@ it is; after an adapter restart, or a `session/close`, it is not.
 - An upstream adapter can also refuse with a typed error instead of opening for reading. For
   Claude ACP, the service adds AIR `sessionWriterGuard` to its existing client capabilities.
   Codex ACP relies on its native writer lock. The service recognizes `-32600` with
-  `data.reason: "thread_active_writer"`, preserves the error data, and tells the person or peer
-  to close the session in the other app. These upstream adapters do not advertise a holder
-  lookup. If Claude closes its own session on a prompt or steer refusal, the service forgets
+  `data.reason: "thread_active_writer"`. When the upstream connection advertises `sessionRead`,
+  the proxy uses `_session/read` from the start and answers read-only with the holder and reason.
+  It offers v1 cursors on initialize and publishes each cursor batch only after a successful
+  read. An invalid cursor suspends history polling until the next open or holder release.
+  Each session polls independently, with a read deadline and cancellation on close or reopen.
+  On release, the proxy offers `gorynych/catchUp` using an opaque mark for its last published
+  batch. The conductor collects the final batch before publishing full interactivity. If the
+  cursor expired, the proxy replays from the start for the conductor to align. The next prompt
+  retakes through a native open.
+  A probe without enough information leaves the session read-only. Adapters without
+  `sessionRead` retain the typed refusal. Upstream list rows have no holder probe.
+  If Claude closes its own session on a prompt or steer refusal, the service forgets
   the refused connection's route so the next request can reopen the session. After closing a
   session for an internal move to Claude ACP, the service may retry that open within five
   seconds of the close on `thread_active_writer`. The closing SDK process can outlive its
@@ -265,7 +274,8 @@ it is; after an adapter restart, or a `session/close`, it is not.
     `gorynych/catchUp: true`: replay the history after the mark as at a resume, before it answers
     `_meta["gorynych/replay"]`, without opening or taking the session (Codex: `thread/turns/list`).
     The service asks it when the session can be written to again, before it clears the flag, so the
-    other app's turns reach the client before its input comes back;
+    other app's turns reach the client before its input comes back. Failed catch-up leaves
+    the session read-only and the service retries while the same read-only route remains;
   - a session the agent itself holds is `"full"`.
 
   Fallback: an adapter that refuses the open names the holder and says to close it there (and no

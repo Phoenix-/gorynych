@@ -29,6 +29,7 @@ public interface IGenerationIdentity
 /// <summary>A running agent: the ACP byte streams and a way to stop it.</summary>
 public sealed class AgentInstance(Stream input, Stream output, Task exited, Func<ValueTask> stop) : IAsyncDisposable
 {
+    public int? NativeProcessId { get; init; }
     /// <summary>Messages from the agent.</summary>
     public Stream Input { get; } = input;
 
