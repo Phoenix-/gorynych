@@ -273,12 +273,13 @@ internal sealed class ClientConnection
             throw new JsonRpcException(JsonRpcException.InvalidRequest, Conductor.StopSessionRule);
         if (PeerMachine is not null || request.Method.StartsWith("_gorynych/peer/", StringComparison.Ordinal))
             throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
+        var timing = conductor.MeasureClientOpen(request, IsV2);
         if (request.Params?["sessionId"] is JsonValue id && id.TryGetValue<string>(out var sessionId)
             && conductor.RootOfSubagent(sessionId) is not null)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "A native subagent is available through its parent session.");
         // Delete has the same request and response on both faces.
         if (IsV2 && request.Method.StartsWith("session/", StringComparison.Ordinal) && request.Method != AcpMethods.Agent.SessionDelete)
-            return await HandleV2SessionAsync(request, ct);
+            return await HandleV2SessionAsync(request, ct, timing);
         if (IsV2 && request.Method == GorynychProtocol.MethodCatchUp)
             throw new JsonRpcException(JsonRpcException.MethodNotFound, "Use session/resume with replayFrom.");
         switch (request.Method)
@@ -293,9 +294,9 @@ internal sealed class ClientConnection
             case AcpMethods.Agent.SessionNew:
                 return AcpJson.ToNode(await conductor.NewSessionAsync(this, request.ParamsAs<NewSessionRequest>(), request.AfterResult, ct));
             case AcpMethods.Agent.SessionLoad:
-                return await conductor.LoadAsync(this, request.ParamsAs<LoadSessionRequest>(), request.AfterResult, ct);
+                return await conductor.LoadAsync(this, request.ParamsAs<LoadSessionRequest>(), request.AfterResult, ct, timing!);
             case AcpMethods.Agent.SessionResume:
-                return await conductor.ResumeAsync(this, request.ParamsAs<ResumeSessionRequest>(), request.AfterResult, ct);
+                return await conductor.ResumeAsync(this, request.ParamsAs<ResumeSessionRequest>(), request.AfterResult, ct, timing!);
             case AcpMethods.Agent.SessionPrompt:
                 return await conductor.PromptAsync(this, request, ct);
             case GorynychProtocol.MethodSteering:
@@ -363,7 +364,7 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodArchive:
                 return await conductor.ArchiveAsync(request, ct);
             case GorynychProtocol.MethodRead:
-                return await conductor.ReadMethodAsync(request, ct);
+                return await conductor.ReadMethodAsync(request, ct, timing!);
             case GorynychProtocol.MethodMcpMessage:
                 return await conductor.Outside.HandleAsync(this, request, ct);
             case GorynychProtocol.MethodShutdown:
@@ -408,7 +409,7 @@ internal sealed class ClientConnection
             catch (Exception e) when (e is IOException or JsonRpcException) { ServiceLog.Warn($"{method} for {sid}: {e.Message}"); }
     }
 
-    async Task<JsonNode?> HandleV2SessionAsync(JsonRpcRequest request, CancellationToken ct)
+    async Task<JsonNode?> HandleV2SessionAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming? timing)
     {
         switch (request.Method)
         {
@@ -457,11 +458,11 @@ internal sealed class ClientConnection
                     resume.Meta[GorynychProtocol.MetaReplayFrom] = new JsonObject { ["type"] = "start" };
                 }
                 var resumeGate = V2Lifecycle(resume.SessionId);
-                await resumeGate.WaitAsync(ct);
+                using (timing?.Measure(SessionOpenTiming.Phase.Queue)) await resumeGate.WaitAsync(ct);
                 try
                 {
                     if (!held.ContainsKey(resume.SessionId)) ResetV2Requests(resume.SessionId);
-                    return V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct));
+                    return V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!));
                 }
                 finally { resumeGate.Release(); }
             case AcpMethods.Agent.SessionClose:

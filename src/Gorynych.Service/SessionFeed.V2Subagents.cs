@@ -50,7 +50,7 @@ internal sealed partial class SessionFeed
     }
 
     async Task<bool> ReplayV2HistoryAsync(ClientConnection client, IEnumerable<JsonObject> rows, HashSet<string> replayed,
-        CancellationToken ct)
+        CancellationToken ct, Action<int> countBytes)
     {
         var messages = new HashSet<(string Session, string Kind, string Id)>();
         foreach (var row in rows)
@@ -65,9 +65,9 @@ internal sealed partial class SessionFeed
                 messages.Add((target, kind[..^6], id)))
             {
                 var initial = new JsonObject { ["sessionUpdate"] = kind[..^6], ["messageId"] = id, ["content"] = new JsonArray() };
-                if (!await SendV2UpdateAsync(client, initial, history: true, target: target)) return false;
+                if (!await SendV2UpdateAsync(client, initial, history: true, target: target, countBytes: countBytes)) return false;
             }
-            if (!await SendV2UpdateAsync(client, row, history: true, target: target)) return false;
+            if (!await SendV2UpdateAsync(client, row, history: true, target: target, countBytes: countBytes)) return false;
             if (SubagentRouting.Announcement(row) is { } child && client.Subagents.RootOf(child) == SessionId)
                 replayed.Add(child);
         }
