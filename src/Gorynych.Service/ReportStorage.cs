@@ -15,7 +15,8 @@ internal static class ReportStorage
         try
         {
             var imported = DomainImport.ReadMarkers(db, SqliteReportBackend.TimeoutSeconds);
-            if (DomainImport.PendingHostGate(directory, imported) is { } domain)
+            var fresh = DomainImport.IsFresh(directory, imported);
+            if (!fresh && DomainImport.PendingHostGate(directory, imported) is { } domain)
                 SessionStorage.RequireCutover(readSessions(), adapters, hostIsAlive, currentSlot, previousClean, domain);
             using var manifestLock = SharedFileLock.Acquire(files[0]);
             if (imported.Contains("reports"))
@@ -50,16 +51,20 @@ internal static class ReportStorage
                     try { leases.Add(new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None)); }
                     catch (IOException) { throw SessionStorage.Deferred("reports", $"a producer lease is held ({Path.GetFileName(lease)}). Start the service again once the producer has exited"); }
                 }
-                var backend = new SqliteReportBackend(db, ReportStore.DefaultBodyLimit, ReportStore.DefaultTotalLimit,
-                    ReportStore.DefaultRecordLimit, ReportStore.DefaultPinnedLimit);
-                if (backend.Load().Count != 0 || backend.Revision is not null) throw new InvalidDataException("Report data exists without an import marker");
-                backend.Save(entries, (connection, tx) =>
+                if (fresh) DomainImport.InitializeFresh(directory, db, beforeCommit);
+                else
                 {
-                    using var command = connection.CreateCommand(); command.Transaction = tx;
-                    command.CommandText = "UPDATE report_state SET id_prefix=$prefix,next_id=$next WHERE id=1";
-                    command.Parameters.AddWithValue("$prefix", (object?)prefix ?? DBNull.Value); command.Parameters.AddWithValue("$next", (object?)next ?? DBNull.Value);
-                    command.ExecuteNonQuery(); DomainImport.Mark(connection, tx, "reports", snapshot); beforeCommit?.Invoke();
-                });
+                    var backend = new SqliteReportBackend(db, ReportStore.DefaultBodyLimit, ReportStore.DefaultTotalLimit,
+                        ReportStore.DefaultRecordLimit, ReportStore.DefaultPinnedLimit);
+                    if (backend.Load().Count != 0 || backend.Revision is not null) throw new InvalidDataException("Report data exists without an import marker");
+                    backend.Save(entries, (connection, tx) =>
+                    {
+                        using var command = connection.CreateCommand(); command.Transaction = tx;
+                        command.CommandText = "UPDATE report_state SET id_prefix=$prefix,next_id=$next WHERE id=1";
+                        command.Parameters.AddWithValue("$prefix", (object?)prefix ?? DBNull.Value); command.Parameters.AddWithValue("$next", (object?)next ?? DBNull.Value);
+                        command.ExecuteNonQuery(); DomainImport.Mark(connection, tx, "reports", snapshot); beforeCommit?.Invoke();
+                    });
+                }
             }
             finally { foreach (var lease in leases) lease.Dispose(); }
             afterCommit?.Invoke(); DomainImport.Finish(files, snapshot);

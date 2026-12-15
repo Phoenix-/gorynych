@@ -61,7 +61,7 @@ Do not age-prune session overlays. Keep archived records, deleted tombstones, se
 
 ## Per-domain cutover
 
-The service uses SQLite for all four domains. Under the startup lock, it imports a legacy domain and its completion marker in one transaction, then renames that domain's source files to `*.migrated`. A folder with no import markers or legacy sources or backups starts directly on SQLite. The service accepts clients only after all imports finish.
+The service uses SQLite for all four domains. Under the startup lock, it imports a legacy domain and its completion marker in one transaction, then renames that domain's source files to `*.migrated`. A folder with no import markers, legacy sources, or backups initializes all four empty markers in one transaction. If startup is interrupted, the next start sees either zero or all four markers. The service accepts clients only after all imports finish.
 
 Import sessions from `sessions.json`; mailbox from `mailbox.json`; reports from both `reports/reports.json` and `reports/id-sequence.json`; UI metadata from `ui-metadata.json.v2` if present, otherwise `ui-metadata.json`, applying the existing v1-to-v2 algorithm and limits. Retain bodies, captures and journal sidecars in place. Preserve IDs, counters, incarnations, receipts, pending work, aliases and supported unknown fields. Invalid, duplicate or unsupported input fails that domain's import with a diagnostic; do not replace it with empty state.
 

@@ -166,11 +166,14 @@ public sealed class ReportUiStorageTests
     }
 
     [TestMethod]
-    public async Task HostProducerLeaseDefersCutover()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task HostProducerLeaseDefersCutover(bool legacy)
     {
         var dir = TestDirs.New(); var reports = Path.Combine(dir, "reports"); Directory.CreateDirectory(reports);
         var db = Path.Combine(dir, "gorynych.db");
-        File.WriteAllText(Path.Combine(reports, "id-sequence.json"), """{"prefix":"0123456789abcdef","next":2}""");
+        if (legacy)
+            File.WriteAllText(Path.Combine(reports, "id-sequence.json"), """{"prefix":"0123456789abcdef","next":2}""");
         using var host = ReportHostProbe.Start("hold-report-producer-lease", Path.Combine(reports, "producer-slot-0000.lock"));
         Assert.AreEqual("held", await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)));
         var log = new List<string>(); Assert.ThrowsExactly<IOException>(() => OpenReports(dir, log: log.Add));
@@ -216,5 +219,61 @@ public sealed class ReportUiStorageTests
         Assert.IsTrue(File.Exists(Path.Combine(path, "reports.json")));
         Assert.AreEqual(id, OpenReports(dir).GetReport(id).ReportId);
         Assert.IsTrue(File.Exists(Path.Combine(path, "reports.json.migrated")));
+    }
+
+    [TestMethod]
+    [Timeout(120000, CooperativeCancellation = true)]
+    [DataRow("before")]
+    [DataRow("after")]
+    public async Task FreshStartupRecoversFromProcessExitWithoutCleanMarker(string point)
+    {
+        var dir = TestDirs.New();
+        DataFolder.Claim(dir);
+        var db = Path.Combine(dir, "gorynych.db");
+        var domains = new[] { "sessions", "mailbox", "reports", "ui-metadata" };
+        using (var probe = ReportHostProbe.Start("sqlite-report-import-exit", dir, point))
+        {
+            try
+            {
+                await probe.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.AreEqual(78, probe.ExitCode, await probe.StandardError.ReadToEndAsync());
+            }
+            finally
+            {
+                if (!probe.HasExited) { probe.Kill(); await probe.WaitForExitAsync(); }
+            }
+        }
+        CollectionAssert.AreEquivalent(point == "after" ? domains : [], DomainImport.ReadMarkers(db).ToArray());
+        Assert.IsFalse(SessionStorage.HasCleanMarker(dir));
+
+        var pipe = "fi" + Guid.NewGuid().ToString("N")[..16];
+        using var service = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", pipe, "--hosts", "off"])
+        { UseShellExecute = false, CreateNoWindow = true })!;
+        try
+        {
+            await using (var ready = await Gorynych.Acp.Hosting.ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(30)))
+                Assert.IsNotNull(ready, "service opened its pipe without a clean marker");
+            CollectionAssert.AreEquivalent(domains, DomainImport.ReadMarkers(db).ToArray());
+            Assert.AreEqual(0, await AcpBridge.ShutdownAsync(pipe));
+            await service.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.AreEqual(0, service.ExitCode);
+        }
+        finally
+        {
+            if (!service.HasExited) { service.Kill(); await service.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod]
+    public void FreshStartupRefusesExistingStateWithoutImportMarkers()
+    {
+        var dir = TestDirs.New();
+        var db = Path.Combine(dir, "gorynych.db");
+        _ = new MailboxStore(db).Accept("one", "sender", "recipient", "kept");
+        var error = Assert.ThrowsExactly<InvalidDataException>(() => OpenReports(dir, clean: false));
+        StringAssert.Contains(error.Message, "already contains SQLite state");
+        Assert.AreEqual(0, DomainImport.ReadMarkers(db).Count);
+        Assert.IsNotNull(new MailboxStore(db).Find("one"));
     }
 }
