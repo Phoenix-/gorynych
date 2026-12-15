@@ -137,7 +137,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 var response = await upstream.SendRequestAsync(Initialize,
                     UpstreamAcpHandshake.OfferReadCursors(request.Params!.DeepClone().AsObject()), ct);
                 ReadCapabilities(response?["_meta"]);
-                return response;
+                return AdvertiseCatchUp(response);
             }
             var meta = v1.ClientCapabilities?.Meta?.DeepClone().AsObject();
             // AIR is a v1 fallback. Codex treats session/delete as archive when the v2 client declares AIR.
@@ -170,7 +170,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
             Volatile.Write(ref handshake, selected);
             ServiceLog.Info($"{name}: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
-            return projected;
+            return AdvertiseCatchUp(projected);
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);

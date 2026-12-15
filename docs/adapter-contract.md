@@ -237,8 +237,10 @@ it is; after an adapter restart, or a `session/close`, it is not.
   `data.reason: "thread_active_writer"`. When the upstream connection advertises `sessionRead`,
   the proxy uses `_session/read` from the start and answers read-only with the holder and reason.
   It offers v1 cursors on initialize and publishes each cursor batch only after a successful
-  read. An invalid cursor suspends history polling until the next open. An observed holder's
-  release is published as full interactivity, and the next prompt retakes through a native open.
+  read. An invalid cursor suspends history polling until the next open. On an observed holder's
+  release, the proxy offers `gorynych/catchUp` using an opaque mark for its last published batch.
+  The conductor collects the final batch before publishing full interactivity. The next prompt
+  retakes through a native open.
   A probe without enough information leaves the session read-only. Adapters without
   `sessionRead` retain the typed refusal. Upstream list rows have no holder probe.
   If Claude closes its own session on a prompt or steer refusal, the service forgets

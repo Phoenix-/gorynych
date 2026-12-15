@@ -22,6 +22,63 @@ public sealed class ReadOnlySessionsTests
     const string Thread = "t-desk";
     const string Reason = "This Codex thread is open in Codex Desktop. Close it there to write here.";
 
+    [TestMethod]
+    public async Task ReadOnlyOpenDefersSwitchedModelChoicesUntilTheAdapterCanWrite()
+    {
+        const string name = "test-driver";
+        bool held = true;
+        int changes = 0;
+        JsonObject Options(string model) => JsonNode.Parse("""
+            {"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"MODEL",
+                "options":[{"value":"default","name":"Default"},{"value":"chosen","name":"Chosen"}]}]}
+            """.Replace("MODEL", model))!.AsObject();
+        var adapter = new ScriptedAdapter(name, (_, request, _) => Task.FromResult<JsonNode?>(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(resume: true, load: true),
+            AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume => held
+                ? new JsonObject
+                {
+                    ["_meta"] = new JsonObject
+                    {
+                        [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
+                    },
+                }
+                : Options("default"),
+            AcpMethods.Agent.SessionSetConfigOption => SetConfig(request),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method),
+        }));
+        JsonObject SetConfig(JsonRpcRequest request)
+        {
+            Assert.IsFalse(held);
+            Assert.AreEqual("model", (string?)request.Params?["configId"]);
+            Assert.AreEqual("chosen", (string?)request.Params?["value"]);
+            Interlocked.Increment(ref changes);
+            return Options("chosen");
+        }
+
+        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        service.Store.Update(Thread, name, row =>
+        {
+            row.Cwd = Cwd;
+            row.SwitchedOpenPending = true;
+            row.SwitchedModelChoices = new() { ["model"] = ["chosen"] };
+        });
+        await using var client = await TestClient.ConnectAsync(service, agent: name);
+        Task<JsonNode?> Open() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+            new JsonObject { ["sessionId"] = Thread, ["cwd"] = Cwd }).WaitAsync(Wait);
+
+        var opened = await Open();
+        Assert.AreEqual(GorynychProtocol.InteractivityReadOnly, Interactivity(opened?["_meta"]));
+        Assert.AreEqual(0, changes);
+        Assert.IsTrue(service.Store.Get(Thread)!.SwitchedOpenPending);
+
+        held = false;
+        opened = await Open();
+        Assert.AreEqual("chosen", (string?)opened?["configOptions"]?[0]?["currentValue"]);
+        Assert.AreEqual(1, changes);
+        Assert.IsFalse(service.Store.Get(Thread)!.SwitchedOpenPending);
+    }
+
     /// <summary>A Codex thread made in Codex Desktop, the service with the Codex adapter over a fake app-server, and who holds the thread.</summary>
     sealed class Rig : IAsyncDisposable
     {

@@ -70,9 +70,12 @@ in the conductor: the conductor already speaks the read-only contract.
    - Claude: Claude Code's live registry `<config>/sessions/<pid>.json`, with the liveness rules
      the adapter documents (pid alive, matching `procStart`, no foreign `pidDomain`), skipping
      the processes of our own adapter.
-   When the probe says free, stop polling and send `session_info_update` with
-   `gorynych/interactivity: "full"`; the next turn retakes the session (`RetakeAsync`), which
-   catches up and opens it for writing. When the probe knows nothing (another OS, unreadable
+   When the probe says free, stop polling and signal full interactivity. The proxy advertises
+   `gorynych/catchUp` and gives the conductor an opaque history mark for the last published
+   batch. The conductor calls `_gorynych/catch_up`, and the proxy reads from its matching cursor
+   before the conductor publishes full interactivity to clients. The native cursor stays in the proxy.
+   If a cursor expired, full history catch-up waits for the next open. The next turn retakes
+   the session (`RetakeAsync`) through a native writable open. When the probe knows nothing (another OS, unreadable
    registry), the session stays read-only and the person's next try retakes it: a prompt
    attempt is still possible from peers, and Zed users can reopen the thread.
 5. **List flag (optional).** With the same probe, mark held sessions in `session/list` with

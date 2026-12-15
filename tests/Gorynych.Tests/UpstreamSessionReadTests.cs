@@ -21,6 +21,8 @@ public sealed class UpstreamSessionReadTests
         public int Opens, Reads, Probes, Prompts;
         public readonly TaskCompletionSource DeltaStaged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource CommitDelta = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource FinalStaged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource CommitFinal = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task<AgentInstance> StartAsync(CancellationToken ct)
         {
@@ -79,6 +81,7 @@ public sealed class UpstreamSessionReadTests
                     await Cursor("inside-writable-replay");
                     await Text("delta", "new reply");
                     await Text("late", "latest reply");
+                    await Text("final", "final reply");
                     await Complete("renamed elsewhere");
                     return new JsonObject();
                 case "_session/read":
@@ -122,9 +125,13 @@ public sealed class UpstreamSessionReadTests
                         await Complete("renamed elsewhere");
                         return new JsonObject { ["cursorId"] = "three" };
                     }
+                    Assert.AreEqual(6, read, "release asks for one final batch");
                     Assert.AreEqual("three", (string?)from["cursorId"]);
+                    await Text("final", "final reply");
+                    FinalStaged.TrySetResult();
+                    await CommitFinal.Task.WaitAsync(ct);
                     await Complete("renamed elsewhere");
-                    return new JsonObject { ["cursorId"] = "three" };
+                    return new JsonObject { ["cursorId"] = "four" };
                 case AcpMethods.Agent.SessionPrompt:
                     Interlocked.Increment(ref Prompts);
                     if (v2)
@@ -219,6 +226,7 @@ public sealed class UpstreamSessionReadTests
         }
 
         var opened = await Open();
+        Assert.IsTrue(service.Agents[preview.Name].CatchesUp);
         Assert.AreEqual("read-only", (string?)opened?["_meta"]?[GorynychProtocol.MetaInteractivity]);
         Assert.AreEqual(preview.Name == "codex-acp" ? "another Codex client" : "Claude Code in a terminal",
             (string?)opened?["_meta"]?[GorynychProtocol.MetaOpenElsewhere]);
@@ -241,8 +249,7 @@ public sealed class UpstreamSessionReadTests
         }, "title clear after an unchanged cursor");
         await LinkHarness.Until(() => service.Store.Get(Session)?.Title is null, "the native title cleared in the list");
         await Poll();
-        await LinkHarness.Until(() => preview.Probes == 4, "the invalid cursor was observed");
-        Assert.AreEqual(4, preview.Reads);
+        await LinkHarness.Until(() => preview.Reads == 4 && clock.Waiting > 0, "the invalid cursor was observed");
         Assert.IsFalse(Received("text", "failed read"));
         await Poll();
         await LinkHarness.Until(() => preview.Probes == 5, "holder still monitored after an invalid cursor");
@@ -254,7 +261,18 @@ public sealed class UpstreamSessionReadTests
 
         preview.Held = false;
         await Poll();
-        await LinkHarness.Until(() => Received(GorynychProtocol.MetaInteractivity, "full"), "release signaled by the holder probe");
+        await preview.FinalStaged.Task.WaitAsync(ct);
+        Assert.IsFalse(Received("text", "final reply"), "the final read is staged until it succeeds");
+        Assert.IsFalse(Received(GorynychProtocol.MetaInteractivity, "full"), "release waits for catch-up");
+        preview.CommitFinal.TrySetResult();
+        await LinkHarness.Until(() => Received(GorynychProtocol.MetaInteractivity, "full"), "release signaled after catch-up");
+        lock (client.Updates)
+        {
+            var updates = client.Updates.ToList();
+            int final = updates.FindIndex(update => (string?)update["content"]?["text"] == "final reply");
+            int full = updates.FindIndex(update => (string?)update["_meta"]?[GorynychProtocol.MetaInteractivity] == "full");
+            Assert.IsTrue(final >= 0 && final < full, "the last external output is published before writable state");
+        }
         Assert.AreEqual(2, preview.Opens, "release does not acquire the writer");
         var turn = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
         {
@@ -267,6 +285,7 @@ public sealed class UpstreamSessionReadTests
         Assert.IsFalse(Received("sessionUpdate", "cursor_update"), "native load and live cursors stay inside the proxy");
         var rows = service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().ToList();
         Assert.HasCount(1, rows.Where(row => (string?)row["content"]?["text"] == "new reply"));
+        Assert.HasCount(1, rows.Where(row => (string?)row["content"]?["text"] == "final reply"));
         Assert.IsFalse(rows.Any(row => (string?)row["content"]?["text"] == "failed read"));
         Assert.IsFalse(rows.Any(row => (string?)row["sessionUpdate"] == "cursor_update"), "cursor frames do not enter journal alignment");
     }

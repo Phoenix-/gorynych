@@ -24,6 +24,7 @@ internal sealed partial class UpstreamV2Connection
         public string? Cursor { get; set; }
         public bool ReplayAtNextOpen { get; set; }
         public bool SeenHolder { get; set; }
+        public string? ReleaseMark { get; set; }
         public JsonObject? LastTitle { get; set; }
     }
 
@@ -54,6 +55,19 @@ internal sealed partial class UpstreamV2Connection
         statusRead = name == "claude-acp" && read["filters"] is JsonObject filters && filters["subagents"] is JsonObject;
     }
 
+    JsonNode? AdvertiseCatchUp(JsonNode? response)
+    {
+        if (sessionRead && response is JsonObject initialize)
+        {
+            if (initialize["agentCapabilities"] is not JsonObject capabilities)
+                initialize["agentCapabilities"] = capabilities = new JsonObject();
+            if (capabilities["_meta"] is not JsonObject meta)
+                capabilities["_meta"] = meta = new JsonObject();
+            meta[GorynychProtocol.CapCatchUp] = true;
+        }
+        return response;
+    }
+
     internal void StopReading() => readingStopped.Cancel();
 
     async Task<JsonNode?> RequestWithReadFallbackAsync(JsonRpcRequest request, CancellationToken ct)
@@ -61,6 +75,9 @@ internal sealed partial class UpstreamV2Connection
         if (request.Params is not JsonObject parameters ||
             UpdateMetadata.Text(parameters["sessionId"]) is not { } id)
             return await AgentRequestAsync(request, ct);
+
+        if (request.Method == GorynychProtocol.MethodCatchUp && sessionRead)
+            return await CatchUpReaderAsync(id, parameters, ct);
 
         if (request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
         {
@@ -105,6 +122,44 @@ internal sealed partial class UpstreamV2Connection
             };
         }
     }
+
+    async Task<JsonObject> CatchUpReaderAsync(string id, JsonObject parameters, CancellationToken ct)
+    {
+        await readGate.WaitAsync(ct);
+        try
+        {
+            if (!readers.TryGetValue(id, out var reader) || reader.ReplayAtNextOpen) return new JsonObject();
+            var replayFrom = parameters["_meta"]?[GorynychProtocol.MetaReplayFrom] as JsonObject;
+            var cursor = reader.ReleaseMark is { } mark &&
+                UpdateMetadata.Text(replayFrom?["type"]) == GorynychProtocol.ReplayAfterMark &&
+                UpdateMetadata.Text(replayFrom?["mark"]) == mark ? reader.Cursor : null;
+            var final = new ReadOnlyOpen(id, reader.Cwd) { Cursor = cursor, LastTitle = reader.LastTitle };
+            ReadBatch batch;
+            try { batch = await ReadAsync(final, ct); }
+            catch (JsonRpcException e) when (InvalidCursor(e))
+            {
+                reader.ReplayAtNextOpen = true;
+                return new JsonObject();
+            }
+            if (cursor is not null && final.ReplayAtNextOpen)
+            {
+                reader.ReplayAtNextOpen = true;
+                return new JsonObject();
+            }
+            await PublishReadAsync(final, batch);
+            reader.Cursor = final.Cursor;
+            reader.LastTitle = final.LastTitle;
+            reader.ReplayAtNextOpen = final.ReplayAtNextOpen;
+            var replay = new JsonObject { ["from"] = cursor is null ? "start" : "mark" };
+            if (reader.Cursor is not null) replay["mark"] = reader.ReleaseMark = Guid.NewGuid().ToString("N");
+            else reader.ReleaseMark = null;
+            return new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaReplay] = replay } };
+        }
+        finally { readGate.Release(); }
+    }
+
+    static bool InvalidCursor(JsonRpcException error) => error.Code == JsonRpcException.InvalidParams &&
+        error.ErrorData is JsonObject data && UpdateMetadata.Text(data["reason"]) == "invalid_cursor";
 
     async Task<bool> ForgetReaderAsync(string id, CancellationToken ct)
     {
@@ -190,6 +245,23 @@ internal sealed partial class UpstreamV2Connection
                 try
                 {
                     if (readers.GetValueOrDefault(reader.Id) != reader) return;
+                    var held = writerHeld?.Invoke(reader.Id);
+                    if (held == true) reader.SeenHolder = true;
+                    // A refusal can be more authoritative than a probe that never
+                    // identified the holder. A later absence alone cannot clear it.
+                    if (held == false && reader.SeenHolder)
+                    {
+                        var meta = new JsonObject { [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityFull };
+                        // This mark names the already published batch on this connection.
+                        // The native cursor remains in memory.
+                        if (reader.Cursor is not null && !reader.ReplayAtNextOpen)
+                            meta[GorynychProtocol.MetaHistoryMark] = reader.ReleaseMark = Guid.NewGuid().ToString("N");
+                        await SendUpdateAsync(reader.Id, new JsonObject
+                        {
+                            ["sessionUpdate"] = "session_info_update", ["_meta"] = meta,
+                        });
+                        return;
+                    }
                     if (!reader.ReplayAtNextOpen)
                     {
                         try
@@ -199,23 +271,11 @@ internal sealed partial class UpstreamV2Connection
                         }
                         catch (JsonRpcException e)
                         {
-                            if (e.Code == JsonRpcException.InvalidParams && e.ErrorData is JsonObject data &&
-                                UpdateMetadata.Text(data["reason"]) == "invalid_cursor")
+                            if (InvalidCursor(e))
                                 reader.ReplayAtNextOpen = true;
                             else ServiceLog.Warn($"{name} {reader.Id}: read poll failed: {e.Message}");
                         }
                     }
-                    var held = writerHeld?.Invoke(reader.Id);
-                    if (held == true) reader.SeenHolder = true;
-                    // A refusal can be more authoritative than a probe that never
-                    // identified the holder. A later absence alone cannot clear it.
-                    if (held != false || !reader.SeenHolder) continue;
-                    await SendUpdateAsync(reader.Id, new JsonObject
-                    {
-                        ["sessionUpdate"] = "session_info_update",
-                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityFull },
-                    });
-                    return;
                 }
                 finally { readGate.Release(); }
             }

@@ -1908,7 +1908,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.ReportedReadOnly = state;
                 // Writable again: what the other app made meanwhile first, read off this handler, which
                 // the agent's replay must get through (WritableAgainAsync).
-                if (state is null && feed.OpenedReadOnly && host.CatchesUp) RunCleanup(() => WritableAgainAsync(host, feed));
+                if (state is null && feed.OpenedReadOnly && host.CatchesUp)
+                {
+                    SetMark(feed, said[GorynychProtocol.MetaHistoryMark]);
+                    RunCleanup(() => WritableAgainAsync(host, feed));
+                }
                 else await SetInteractivityAsync(feed, state);
                 return;
             }
@@ -3219,7 +3223,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (host.Name is ("claude-acp" or "codex-acp") && BeforeUpstreamConfigRestoreForTests is { } beforeRestore)
             await beforeRestore();
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
-        if (!upstream || readOnly is null)
+        if (readOnly is null)
         {
             var restoreConfig = host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed);
             if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
@@ -3273,7 +3277,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = options.DeepClone() },
                 except: null, () => { }, journal: false);
         await SetInteractivityAsync(feed, readOnly, rpc);
-        if (!upstream || readOnly is null) CompleteSwitchedOpen(record);
+        if (readOnly is null) CompleteSwitchedOpen(record);
         return opened as JsonObject;
     }
 
