@@ -57,8 +57,10 @@ jobs:
         platform:
           - { os: windows-latest, rid: win-x64 }
           - { os: ubuntu-latest, rid: linux-x64 }
-          - { os: macos-latest, rid: osx-arm64 }
+          # GitHub often has no macOS arm64 runner for hours; a missing or failed macOS run does not fail CI.
+          - { os: macos-latest, rid: osx-arm64, optional: true }
     runs-on: ${{ matrix.platform.os }}
+    continue-on-error: ${{ matrix.platform.optional == true }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
