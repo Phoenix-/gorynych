@@ -250,8 +250,7 @@ try
     bool HostIsAlive(string adapter, string slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory);
     string? CurrentSlot(string adapter) => Generation(options, adapter, serviceBuild, adapters)?.Key;
 
-    SessionStorage.CheckLegacySessions(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
-    // Reports checks its host gate and acquires producer leases before any domain writes.
+    // Check the host gate for this data folder and acquire report producer leases before any domain writes.
     reports = ReportStorage.Open(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
     sessions = SessionStorage.Import(dataDirectory);
     mailbox = MailboxStorage.Open(dataDirectory);

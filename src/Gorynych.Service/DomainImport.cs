@@ -8,6 +8,41 @@ namespace Gorynych.Service;
 // The marker and domain rows commit together. Rename is retried only for the exact bytes imported.
 internal static class DomainImport
 {
+    static readonly (string Domain, string[] Sources)[] Domains =
+    [
+        ("reports", ["reports/reports.json", "reports/id-sequence.json"]),
+        ("sessions", ["sessions.json"]),
+        ("mailbox", ["mailbox.json"]),
+        ("ui-metadata", ["ui-metadata.json", "ui-metadata.json.v2"])
+    ];
+
+    internal static HashSet<string> ReadMarkers(string database, int timeoutSeconds = 5)
+    {
+        var markers = new HashSet<string>(StringComparer.Ordinal);
+        if (!File.Exists(database)) return markers;
+        using var db = StorageDatabase.OpenReadOnly(database, timeoutSeconds);
+        if (Convert.ToInt32(StorageDatabase.Scalar(db, "PRAGMA user_version")) < 2) return markers;
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT domain FROM storage_imports";
+        using var rows = cmd.ExecuteReader();
+        while (rows.Read()) markers.Add(rows.GetString(0));
+        return markers;
+    }
+
+    internal static string? PendingHostGate(string directory, IReadOnlySet<string> imported)
+    {
+        if (Domains.All(item => imported.Contains(item.Domain))) return null;
+        bool Exists(string source) => File.Exists(Path.Combine(directory, source));
+        if (imported.Count == 0 && !Domains.Any(item => item.Sources.Any(source => Exists(source) || Exists(source + ".migrated"))))
+            return null;
+
+        if (!imported.Contains("sessions") && Exists("sessions.json")) return "sessions";
+        foreach (var (domain, sources) in Domains)
+            if (!imported.Contains(domain) && (domain is "reports" or "sessions" || !sources.Any(Exists)))
+                return domain;
+        return null;
+    }
+
     internal static bool HasMarker(string database, string domain, int timeoutSeconds = 5)
     {
         if (!File.Exists(database)) return false;

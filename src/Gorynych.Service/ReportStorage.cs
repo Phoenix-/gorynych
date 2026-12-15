@@ -14,12 +14,11 @@ internal static class ReportStorage
         var files = new[] { Path.Combine(reports, "reports.json"), Path.Combine(reports, "id-sequence.json") };
         try
         {
-            var imported = DomainImport.HasMarker(db, "reports", SqliteReportBackend.TimeoutSeconds);
-            if (!imported && (files.Any(File.Exists) || File.Exists(Path.Combine(directory, "sessions.json")) ||
-                SqliteSessionBackend.HasImportMarker(db)))
-                SessionStorage.RequireCutover(readSessions(), adapters, hostIsAlive, currentSlot, previousClean, "reports");
+            var imported = DomainImport.ReadMarkers(db, SqliteReportBackend.TimeoutSeconds);
+            if (DomainImport.PendingHostGate(directory, imported) is { } domain)
+                SessionStorage.RequireCutover(readSessions(), adapters, hostIsAlive, currentSlot, previousClean, domain);
             using var manifestLock = SharedFileLock.Acquire(files[0]);
-            if (imported)
+            if (imported.Contains("reports"))
             {
                 DomainImport.Finish(files, DomainImport.Read(db, "reports", SqliteReportBackend.TimeoutSeconds)
                     ?? throw new InvalidDataException("Invalid reports import marker"));

@@ -61,7 +61,7 @@ Do not age-prune session overlays. Keep archived records, deleted tombstones, se
 
 ## Per-domain cutover
 
-The service uses SQLite for all four domains. Under the startup lock, it imports a legacy domain and its completion marker in one transaction, then renames that domain's source files to `*.migrated`. A fresh folder starts directly on SQLite. The service accepts clients only after all imports finish.
+The service uses SQLite for all four domains. Under the startup lock, it imports a legacy domain and its completion marker in one transaction, then renames that domain's source files to `*.migrated`. A folder with no import markers or legacy sources or backups starts directly on SQLite. The service accepts clients only after all imports finish.
 
 Import sessions from `sessions.json`; mailbox from `mailbox.json`; reports from both `reports/reports.json` and `reports/id-sequence.json`; UI metadata from `ui-metadata.json.v2` if present, otherwise `ui-metadata.json`, applying the existing v1-to-v2 algorithm and limits. Retain bodies, captures and journal sidecars in place. Preserve IDs, counters, incarnations, receipts, pending work, aliases and supported unknown fields. Invalid, duplicate or unsupported input fails that domain's import with a diagnostic; do not replace it with empty state.
 
@@ -76,7 +76,7 @@ Gate each cutover on the actual old-host access paths:
 | Mailbox | Old hosts do not open `mailbox.json`; the conductor owns it and agents use the peers service. No host-file gate. |
 | UI metadata | Old hosts do not open `ui-metadata.json` or `.v2`; the conductor owns it. No host-file gate. |
 
-For legacy sessions and reports, check `sessions.clean`, probe each recorded host slot and the empty legacy slot per adapter, and verify any report producer leases under the shared report lock. An existing session overlay requires the reports gate even when no legacy report index exists. A blocked gate exits before importing any domain or consuming the marker. If an old host or producer is still running, start the service again once it has exited. When the marker is missing after an unclean exit, start the previous service version and shut it down cleanly before retrying the upgrade. A shutdown writes the marker atomically with private permissions after flushing the session overlay, and startup consumes it before admitting hosts and clients.
+In an existing folder, check `sessions.clean` and probe each recorded host slot and the empty legacy slot per adapter before importing sessions or reports or marking any domain empty. Verify any report producer leases under the shared report lock. A blocked gate exits before importing any domain or consuming the marker. If an old host or producer is still running, start the service again once it has exited. When the marker is missing after an unclean exit, start the previous service version and shut it down cleanly before retrying the upgrade. A shutdown writes the marker atomically with private permissions after flushing the session overlay, and startup consumes it before admitting hosts and clients.
 
 A stale host absent from the session records and never reattached before a later clean shutdown is outside the gate's view. Changing `--pipe` while hosts are alive is unsupported because those hosts remain on the old pipe. New hosts start after the session and report import markers commit and use SQLite for all operations. The shared `reports.json.lock` continues to serialize index updates and body publication across processes.
 

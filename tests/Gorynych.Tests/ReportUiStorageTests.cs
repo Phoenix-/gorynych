@@ -59,6 +59,48 @@ public sealed class ReportUiStorageTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ServiceRefusesAnUncleanPartialCutoverWithoutSessionOrReportFiles()
+    {
+        var dir = TestDirs.New();
+        DataFolder.Claim(dir);
+        _ = MailboxStorage.Open(dir);
+        _ = UiMetadataStorage.Open(dir);
+        var db = Path.Combine(dir, "gorynych.db");
+        CollectionAssert.AreEquivalent(new[] { "mailbox", "ui-metadata" }, DomainImport.ReadMarkers(db).ToArray());
+        Assert.IsFalse(SessionStorage.HasCleanMarker(dir));
+
+        var pipe = "pc" + Guid.NewGuid().ToString("N")[..16];
+        using var service = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", pipe, "--hosts", "off"])
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true })!;
+        try
+        {
+            await service.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.AreEqual(2, service.ExitCode);
+            StringAssert.Contains(await service.StandardError.ReadToEndAsync(), "reports: SQLite migration deferred because the previous exit was not clean");
+        }
+        finally
+        {
+            if (!service.HasExited) { service.Kill(); await service.WaitForExitAsync(); }
+        }
+        CollectionAssert.AreEquivalent(new[] { "mailbox", "ui-metadata" }, DomainImport.ReadMarkers(db).ToArray());
+        Assert.IsFalse(Directory.Exists(Path.Combine(dir, "reports")));
+    }
+
+    [TestMethod]
+    [DataRow("mailbox.json")]
+    [DataRow("ui-metadata.json.v2.migrated")]
+    public void ReportsGateChecksEmptyLegacySlotsWhenAnotherDomainHasSources(string source)
+    {
+        var dir = TestDirs.New();
+        File.WriteAllText(Path.Combine(dir, source), "{}");
+        var error = Assert.ThrowsExactly<IOException>(() => OpenReports(dir, alive: (adapter, slot) => adapter == "fake" && slot == ""));
+        StringAssert.Contains(error.Message, "old host fake slot '' is still alive");
+        Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void UiImportHandlesLegacyAndV2Crash(bool v2)
