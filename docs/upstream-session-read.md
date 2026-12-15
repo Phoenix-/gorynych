@@ -47,8 +47,11 @@ Both adapters serve `_session/read` and advertise it as `_meta.sessionRead.suppo
 In the upstream adapter layer (`UpstreamAcp`/`UpstreamV2Adapter` and the host that runs them), not
 in the conductor: the conductor already speaks the read-only contract.
 
-1. **Capabilities.** Declare `clientCapabilities.session.cursors: {}` on the v1 half of the
-   handshake (only to adapters that advertise `sessionRead`). Note `sessionRead` per connection.
+1. **Capabilities.** Offer `clientCapabilities.session.cursors: {}` in the v1 initialize
+   request for `claude-acp` and `codex-acp`, including a v2 offer that can fall back to v1.
+   Enable `_session/read` only when the initialize reply advertises `sessionRead.supported`.
+   The proxy takes the read cursor from the response and drops `cursor_update` notifications
+   from reads, native load replay, and live turns before they reach the conductor.
 2. **Open.** When `session/load` / `session/resume` fails with `thread_active_writer` and the
    upstream advertises `sessionRead`, run `_session/read` with `replayFrom: start` instead, pass
    its updates through the same projection as a load's replay, and answer the open with

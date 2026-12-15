@@ -12,9 +12,9 @@ public sealed class UpstreamSessionReadTests
     const string Session = "external-writer";
     static readonly string Cwd = Path.GetTempPath();
 
-    sealed class Preview(bool v2, ManualTime clock) : IAgentAdapter
+    sealed class Preview(bool v2, ManualTime clock, bool v1Fallback = false) : IAgentAdapter
     {
-        public string Name => v2 ? "codex-acp" : "claude-acp";
+        public string Name => v2 || v1Fallback ? "codex-acp" : "claude-acp";
         public string DisplayName => Name;
         public PromptCapabilities PromptCapabilities { get; } = new();
         public volatile bool Held = true;
@@ -25,7 +25,7 @@ public sealed class UpstreamSessionReadTests
         public async Task<AgentInstance> StartAsync(CancellationToken ct)
         {
             var adapter = new ScriptedAdapter(Name, HandleAsync);
-            return UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, clock, preferV2: v2,
+            return UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, clock, preferV2: v2 || v1Fallback,
                 holder: _ => { Interlocked.Increment(ref Probes); return Held; });
         }
 
@@ -39,9 +39,14 @@ public sealed class UpstreamSessionReadTests
                 ["sessionUpdate"] = kind, ["messageId"] = id, ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
             });
 
+            Task Cursor(string cursor) => Update(new JsonObject
+            {
+                ["sessionUpdate"] = "cursor_update", ["cursorId"] = cursor, ["capabilities"] = new JsonObject { ["read"] = new JsonObject() },
+            });
+
             async Task Complete(string? title)
             {
-                await Update(new JsonObject { ["sessionUpdate"] = "cursor_update", ["cursorId"] = "ignored" });
+                await Cursor("replay-cursor");
                 if (v2) await Update(new JsonObject { ["sessionUpdate"] = "replay_complete" });
                 await Update(new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = title });
             }
@@ -55,8 +60,10 @@ public sealed class UpstreamSessionReadTests
             switch (request.Method)
             {
                 case AcpMethods.Agent.Initialize:
-                    Assert.AreEqual(v2 ? 2 : 1, (int?)request.Params?["protocolVersion"]);
                     Assert.IsInstanceOfType<JsonObject>(request.Params?["clientCapabilities"]?["session"]?["cursors"]);
+                    if (v1Fallback && (int?)request.Params?["protocolVersion"] == 2)
+                        throw new JsonRpcException(-32022, "V2 is unavailable");
+                    Assert.AreEqual(v2 ? 2 : 1, (int?)request.Params?["protocolVersion"]);
                     return JsonNode.Parse(v2
                         ? """{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{"prompt":{},"resume":{},"close":{}}},"_meta":{"sessionRead":{"supported":true}}}"""
                         : """{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}},"_meta":{"sessionRead":{"supported":true,"filters":{"subagents":{}}}}}""");
@@ -69,13 +76,14 @@ public sealed class UpstreamSessionReadTests
                         ["reason"] = "thread_active_writer", ["held"] = new JsonObject { ["entrypoint"] = "cli" },
                     });
                     await Initial();
+                    await Cursor("inside-writable-replay");
                     await Text("delta", "new reply");
                     await Text("late", "latest reply");
                     await Complete("renamed elsewhere");
                     return new JsonObject();
                 case "_session/read":
                     Assert.AreEqual(Cwd, (string?)request.Params?["cwd"]);
-                    Assert.AreEqual(v2 ? null : "status", (string?)request.Params?["filters"]?["subagents"]);
+                    Assert.AreEqual(Name == "claude-acp" ? "status" : null, (string?)request.Params?["filters"]?["subagents"]);
                     var read = Interlocked.Increment(ref Reads);
                     var from = request.Params!["replayFrom"]!;
                     Assert.AreEqual(read is 1 or 5 ? "start" : "cursor", (string?)from["type"]);
@@ -128,6 +136,9 @@ public sealed class UpstreamSessionReadTests
                         });
                         return new JsonObject { ["messageId"] = "mine" };
                     }
+                    await Cursor("live-before");
+                    await Text("our-reply", "reply from the retaken writer");
+                    await Cursor("live-after");
                     return new JsonObject { ["stopReason"] = "end_turn" };
                 case AcpMethods.Agent.SessionClose:
                     return new JsonObject();
@@ -170,15 +181,16 @@ public sealed class UpstreamSessionReadTests
     }
 
     [TestMethod]
-    [DataRow(false, true)]
-    [DataRow(true, false)]
-    [DataRow(true, true)]
-    public async Task HeldSessionFollowsCommittedReadsAndRetakesAfterRelease(bool v2, bool hosted)
+    [DataRow(false, true, false, DisplayName = "Claude v1")]
+    [DataRow(true, false, false, DisplayName = "Codex v2 in process")]
+    [DataRow(true, true, false, DisplayName = "Codex v2 hosted")]
+    [DataRow(false, true, true, DisplayName = "Codex v1 negotiation fallback")]
+    public async Task HeldSessionFollowsCommittedReadsAndRetakesAfterRelease(bool v2, bool hosted, bool v1Fallback)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = limit.Token;
         var clock = new ManualTime();
-        var preview = new Preview(v2, clock);
+        var preview = new Preview(v2, clock, v1Fallback);
         var hosts = hosted ? new InProcessHosts(_ => preview) : null;
         var directory = TestDirs.New();
         await using var service = hosts?.Conductor(directory, preview) ?? TestDirs.Conductor(directory, preview);
@@ -208,7 +220,8 @@ public sealed class UpstreamSessionReadTests
 
         var opened = await Open();
         Assert.AreEqual("read-only", (string?)opened?["_meta"]?[GorynychProtocol.MetaInteractivity]);
-        Assert.AreEqual(v2 ? "another Codex client" : "Claude Code in a terminal", (string?)opened?["_meta"]?[GorynychProtocol.MetaOpenElsewhere]);
+        Assert.AreEqual(preview.Name == "codex-acp" ? "another Codex client" : "Claude Code in a terminal",
+            (string?)opened?["_meta"]?[GorynychProtocol.MetaOpenElsewhere]);
         await LinkHarness.Until(() => Received("text", "original reply"), "history replay from a held session");
         Assert.IsFalse(Received("sessionUpdate", "cursor_update"));
         Assert.IsFalse(Received("sessionUpdate", "replay_complete"));
@@ -250,8 +263,11 @@ public sealed class UpstreamSessionReadTests
         Assert.AreEqual("end_turn", (string?)turn?["stopReason"]);
         Assert.AreEqual(3, preview.Opens);
         Assert.AreEqual(1, preview.Prompts);
+        if (!v2) await LinkHarness.Until(() => Received("text", "reply from the retaken writer"), "the live v1 reply");
+        Assert.IsFalse(Received("sessionUpdate", "cursor_update"), "native load and live cursors stay inside the proxy");
         var rows = service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().ToList();
         Assert.HasCount(1, rows.Where(row => (string?)row["content"]?["text"] == "new reply"));
         Assert.IsFalse(rows.Any(row => (string?)row["content"]?["text"] == "failed read"));
+        Assert.IsFalse(rows.Any(row => (string?)row["sessionUpdate"] == "cursor_update"), "cursor frames do not enter journal alignment");
     }
 }
