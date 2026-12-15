@@ -558,6 +558,7 @@ public sealed class ConductorReportRecoveryTests
     {
         var directory = TestDirs.New(); var agent = new TurnAgent("turns");
         var first = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "note-process" }, [agent]);
+        await first.BackgroundTurnsIdleAsync().WaitAsync(Wait);
         const string child = "probe-child", parent = "probe-parent";
         first.Store.Update(parent, "turns", r => { r.Archived = true; r.Draft = false; r.Cwd = Path.GetTempPath(); });
         first.Store.Update(child, "turns", r => { r.Draft = false; r.Cwd = Path.GetTempPath(); });
