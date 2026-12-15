@@ -56,6 +56,7 @@ public sealed class SessionOpenTimingTests
             else parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaReplayFrom] = start };
         }
 
+        var reading = method == GorynychProtocol.MethodRead;
         var feed = conductor.Feed(Session);
         await feed.OpenGate.WaitAsync();
         Task<JsonNode?> opening;
@@ -63,6 +64,8 @@ public sealed class SessionOpenTimingTests
         {
             opening = client.Rpc.SendRequestAsync(method, parameters.DeepClone());
             await LinkHarness.Until(() => feed.Users > 0, "client enters the open");
+            if (reading)
+                await LinkHarness.Until(() => conductor.Agents[adapter.Name].Running is not null, "import host started before the open gate wait");
             await Task.Delay(35);
             Assert.IsFalse(opening.IsCompleted);
         }
@@ -73,12 +76,12 @@ public sealed class SessionOpenTimingTests
         var line = lines.Single();
         StringAssert.StartsWith(line, "claude-acp recorded: opened in ");
         StringAssert.Contains(line, $"{method}{(v2 ? " v2" : "")};");
-        foreach (var phase in new[] { "queue", "host start", "upstream open", "catch-up" })
+        Assert.IsTrue(Seconds(line, "queue") >= (reading ? 0 : .02), line);
+        foreach (var phase in new[] { "host start", "upstream open", "catch-up" })
             Assert.IsTrue(Seconds(line, phase) >= .02, $"{phase} was measured: {line}");
         Assert.IsTrue(Seconds(line, "opened in") >= Seconds(line, "queue") + Seconds(line, "upstream open"));
         StringAssert.Contains(line, "first open since service start");
 
-        var reading = method == GorynychProtocol.MethodRead;
         var replay = frames.Where(frame =>
         {
             var rpc = JsonNode.Parse(frame);
