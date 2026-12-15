@@ -553,8 +553,8 @@ public sealed class HostUpdateTests
         await rig.UpdateAsync("build-1", _ => ["--claude-model", "opus"]); // the same build, another option
         Assert.AreEqual(0, await rig.HostOf("build-1").Run.WaitAsync(Wait), "the host with the old options goes once B moved");
         await Prompt(rig, b, "b2");
+        await LinkHarness.Until(() => rig.Turns.Links is [{ Current: true }], "the conductor detaches the exited host");
         var now = rig.Turns.Links.Single();
-        Assert.IsTrue(now.Current);
         CollectionAssert.AreEqual(new[] { "--claude-model", "opus" }, now.Generation!.Options.ToArray());
     }
 
@@ -593,7 +593,8 @@ public sealed class HostUpdateTests
         await Prompt(rig, b, "b2");
         await Prompt(rig, c, "c1");
         foreach (var sid in new[] { a, b, c }) Assert.AreEqual("build-3", rig.BuildOf(sid), sid);
-        Assert.IsTrue(rig.Turns.Links.All(l => l.Current && l.Generation!.Build == "build-3"));
+        await LinkHarness.Until(() => rig.Turns.Links.All(l => l.Current), "the conductor detaches both exited hosts");
+        Assert.IsTrue(rig.Turns.Links.All(l => l.Generation!.Build == "build-3"));
         Assert.AreEqual(1, rig.Hosts.Alive("turns").Length);
         HostTests.NoBreakSeen(rig.Zed);
     }
@@ -641,7 +642,7 @@ public sealed class HostUpdateTests
         await Prompt(rig, b, "b2");
         Assert.AreEqual("build-2", rig.BuildOf(a));
         Assert.AreEqual("build-2", rig.BuildOf(b));
-        Assert.IsTrue(rig.Turns.Links.All(l => l.Current));
+        await LinkHarness.Until(() => rig.Turns.Links.All(l => l.Current), "the conductor detaches the exited session hosts");
         Assert.AreEqual(3, rig.Turns.Links.Count(l => l.ForSession), "A, B and C, each in a host of its own");
         HostTests.NoBreakSeen(rig.Zed);
     }
