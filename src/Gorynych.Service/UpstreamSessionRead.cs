@@ -11,7 +11,6 @@ internal sealed partial class UpstreamV2Connection
     const string SessionReadMethod = "_session/read";
     static readonly TimeSpan ReadPoll = TimeSpan.FromSeconds(4);
     internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
-    internal static readonly TimeSpan ReadCancelWait = TimeSpan.FromSeconds(1);
     readonly CancellationTokenSource readingStopped = new();
     readonly ConcurrentDictionary<string, ReadOnlyOpen> readers = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, ReadBatch> readStreams = new(StringComparer.Ordinal);
@@ -163,11 +162,11 @@ internal sealed partial class UpstreamV2Connection
             // The two replays share the same session ID, so wait for the wire boundary.
             if (readStreams.TryGetValue(id, out var priorRead))
             {
-                try { await priorRead.Settled.Task.WaitAsync(ReadCancelWait, time, ct); }
+                try { await priorRead.Settled.Task.WaitAsync(ReadTimeout, time, ct); }
                 catch (TimeoutException)
                 {
-                    throw new JsonRpcException(JsonRpcException.InvalidRequest,
-                        "The previous upstream history read is still cancelling. Reopen the session once it has finished.");
+                    throw new JsonRpcException(JsonRpcException.InternalError,
+                        "The cancelled upstream history read did not finish before opening the session timed out.");
                 }
             }
             try

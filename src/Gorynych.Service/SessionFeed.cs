@@ -714,17 +714,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <summary>Sets <see cref="ReadOnly"/>; true when that changed it.</summary>
     public bool SetReadOnly(ReadOnlyState? state) => !Equals(Interlocked.Exchange(ref readOnly, state), state);
 
-    ReadOnlyState? reportedReadOnly;
+    public sealed record ReadOnlyRelease(JsonRpcConnection Source, string? Mark);
+    ReadOnlyRelease? pendingReadOnlyRelease;
 
-    /// <summary>
-    /// What its agent said last of whether the session is read-only, which <see cref="ReadOnly"/>
-    /// follows once what was made meanwhile is caught up (Conductor.WritableAgainAsync).
-    /// </summary>
-    public ReadOnlyState? ReportedReadOnly
+    /// <summary>A writer release that still needs catch-up, including one received before the host route is live.</summary>
+    public ReadOnlyRelease? PendingReadOnlyRelease
     {
-        get => Volatile.Read(ref reportedReadOnly);
-        set => Volatile.Write(ref reportedReadOnly, value);
+        get => Volatile.Read(ref pendingReadOnlyRelease);
+        set => Volatile.Write(ref pendingReadOnlyRelease, value);
     }
+
+    public void ClearReadOnlyRelease(ReadOnlyRelease release) =>
+        Interlocked.CompareExchange(ref pendingReadOnlyRelease, null, release);
 
     readonly Lock nativeOpenGate = new();
     JsonRpcConnection? reattachedOpenRoute;

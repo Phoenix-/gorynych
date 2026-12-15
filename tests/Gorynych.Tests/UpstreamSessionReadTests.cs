@@ -249,9 +249,10 @@ public sealed class UpstreamSessionReadTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task ReopenWaitsForTheCancelledReadBeforeAcceptingNativeReplay(bool v2)
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task ReopenWaitsForTheCancelledReadBeforeAcceptingNativeReplay(bool v2, bool peerHangs)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var clock = new ManualTime();
@@ -294,15 +295,25 @@ public sealed class UpstreamSessionReadTests
 
         var opening = link.OpenAsync(Session, limit.Token);
         await cancelled.Task.WaitAsync(limit.Token);
-        await LinkHarness.Until(() => clock.WaitingFor(UpstreamV2Connection.ReadCancelWait) > 0, "the open is waiting for the read");
-        clock.Advance(UpstreamV2Connection.ReadCancelWait);
-        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
-        Assert.AreEqual(JsonRpcException.InvalidRequest, error.Code);
+        await LinkHarness.Until(() =>
+            clock.WaitingFor(TimeSpan.FromSeconds(4)) > 0 && clock.WaitingFor(UpstreamV2Connection.ReadTimeout) > 0,
+            "the poll gave up its deadline and the open is waiting for the wire response");
+        var slowCancellation = TimeSpan.FromSeconds(2);
+        clock.Advance(slowCancellation);
+        Assert.IsFalse(opening.IsCompleted, "a slow cancellation leaves the original open waiting");
         Assert.AreEqual(1, opens, "the native open must not overtake the cancelled read");
+        if (peerHangs)
+        {
+            clock.Advance(UpstreamV2Connection.ReadTimeout - slowCancellation);
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
+            Assert.AreEqual(JsonRpcException.InternalError, error.Code);
+            Assert.AreEqual(1, opens, "the deadline also preserves the replay boundary");
+        }
 
         settle.TrySetResult();
         await lateFrameWritten.Task.WaitAsync(limit.Token);
-        await link.OpenAsync(Session, limit.Token);
+        if (peerHangs) await link.OpenAsync(Session, limit.Token);
+        else await opening;
         Assert.AreEqual(2, opens);
         Assert.IsTrue(link.Updates.Contains("native replay"));
         Assert.IsFalse(link.Updates.Contains("late cancelled replay"));
@@ -473,6 +484,69 @@ public sealed class UpstreamSessionReadTests
         File.WriteAllText(file, record.ToJsonString());
         Assert.AreEqual(false, probe.IsHeld(Session, now), "a later complete scan can confirm release");
         Assert.IsNull(new ClaudeSessionWriters(Path.Combine(directory, "absent"), null).IsHeld(Session, now));
+    }
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "Release during history alignment")]
+    [DataRow(true, DisplayName = "Release before applying the open response")]
+    public async Task ReleaseDuringFirstImportCatchesUpWhenTheRouteBecomesLive(bool beforeApply)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var clock = new ManualTime();
+        var preview = new Preview(v2: false, clock, v1Fallback: false, reopen: false, expireAtRelease: false, timeoutAtRelease: false);
+        var importing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishImport = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var imports = 0;
+        async Task HoldImportAsync()
+        {
+            importing.TrySetResult();
+            await finishImport.Task.WaitAsync(ct);
+        }
+
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(),
+            ServiceId = "test-service",
+            Time = clock,
+            CatchingUp = async _ =>
+            {
+                if (!beforeApply && Interlocked.Increment(ref imports) == 1) await HoldImportAsync();
+            },
+        }, [preview]);
+        if (beforeApply) service.BeforeUpstreamConfigRestoreForTests = HoldImportAsync;
+        service.Store.Update(Session, preview.Name, row => row.Cwd = Cwd);
+        await using var client = await TestClient.ConnectAsync(service, agent: preview.Name);
+
+        var opening = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+            new JsonObject { ["sessionId"] = Session, ["cwd"] = Cwd }, ct);
+        await importing.Task.WaitAsync(ct);
+        var feed = service.Feed(Session);
+        Assert.AreEqual(!beforeApply, feed.OpenedReadOnly);
+        Assert.IsNull(service.Agents[preview.Name].RouteOf(Session));
+
+        preview.Held = false;
+        await LinkHarness.Until(() => clock.WaitingFor(TimeSpan.FromSeconds(4)) > 0, "the reader is scheduled during import");
+        clock.Advance(TimeSpan.FromSeconds(4));
+        await LinkHarness.Until(() => feed.PendingReadOnlyRelease is not null, "release is recorded before the route is live");
+        Assert.AreEqual(1, preview.Reads);
+        Assert.IsNull(service.Agents[preview.Name].RouteOf(Session));
+
+        finishImport.TrySetResult();
+        var opened = await opening;
+        Assert.AreEqual("read-only", (string?)opened?["_meta"]?[GorynychProtocol.MetaInteractivity]);
+        await preview.DeltaStaged.Task.WaitAsync(ct);
+        Assert.IsNotNull(feed.ReadOnly);
+        preview.CommitDelta.TrySetResult();
+        await LinkHarness.Until(() => client.Snapshot().Any(update =>
+            (string?)update["_meta"]?[GorynychProtocol.MetaInteractivity] == "full"), "release is applied without another open");
+
+        var updates = client.Snapshot();
+        int reply = Array.FindIndex(updates, update => (string?)update["content"]?["text"] == "new reply");
+        int full = Array.FindIndex(updates, update => (string?)update["_meta"]?[GorynychProtocol.MetaInteractivity] == "full");
+        Assert.IsTrue(reply >= 0 && reply < full);
+        Assert.AreEqual(1, preview.Opens);
+        Assert.AreEqual(2, preview.Reads);
     }
 
     [TestMethod]

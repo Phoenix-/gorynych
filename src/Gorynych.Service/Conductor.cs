@@ -1907,18 +1907,23 @@ public sealed partial class Conductor : IAsyncDisposable
                 var route = host.RouteOf(feed.SessionId);
                 if (source is not null && route is not null && route.Rpc != source) return;
                 var state = ReadOnlyOf(said);
-                var wasReadOnly = feed.ReportedReadOnly is not null;
-                feed.ReportedReadOnly = state;
-                // The catch-up replay needs this handler, so run it in the background.
-                if (state is null && feed.OpenedReadOnly && host.CatchesUp)
+                if (state is null && host.CatchesUp && (feed.OpenedReadOnly || route is null) &&
+                    (source ?? route?.Rpc) is { } releaseSource)
                 {
-                    if (wasReadOnly && route is not null)
+                    var release = new SessionFeed.ReadOnlyRelease(releaseSource, TextOf(said[GorynychProtocol.MetaHistoryMark]));
+                    if (feed.PendingReadOnlyRelease != release)
                     {
-                        SetMark(feed, said[GorynychProtocol.MetaHistoryMark]);
-                        RunCleanup(() => WritableAgainAsync(host, feed, route.Rpc));
+                        // The open may still be aligning its replay. The catch-up waits on
+                        // OpenGate and checks the exact route before using the release mark.
+                        feed.PendingReadOnlyRelease = release;
+                        RunCleanup(() => WritableAgainAsync(host, feed, release));
                     }
                 }
-                else await SetInteractivityAsync(feed, state);
+                else
+                {
+                    feed.PendingReadOnlyRelease = null;
+                    await SetInteractivityAsync(feed, state);
+                }
                 return;
             }
             if (TextOf(update["sessionUpdate"]) is "config_option_update" or "current_mode_update")
@@ -3245,7 +3250,6 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             taken = feed.NeedsRetakeFor(rpc) && readOnly is null;
             feed.CaptureState(opened);
-            feed.ReportedReadOnly = readOnly;
         }))) throw new IOException("The session's host route changed while it was opening.");
         try
         {
@@ -3340,36 +3344,47 @@ public sealed partial class Conductor : IAsyncDisposable
     /// the session's open gate, which a turn's own open waits for. The flag ends as the agent said
     /// last, should the session have been taken again meanwhile.
     /// </summary>
-    async Task WritableAgainAsync(AgentHost host, SessionFeed feed, JsonRpcConnection source)
+    async Task WritableAgainAsync(AgentHost host, SessionFeed feed, SessionFeed.ReadOnlyRelease release)
     {
         var ct = cleanupStop.Token;
-        bool NeedsCatchUp() => feed.ReportedReadOnly is null && feed.ReadOnly is not null && feed.OpenedReadOnly &&
-            !source.IsClosed && host.RouteOf(feed.SessionId)?.Rpc == source;
+        var source = release.Source;
+        bool NeedsCatchUp() => ReferenceEquals(feed.PendingReadOnlyRelease, release) && feed.ReadOnly is not null &&
+            feed.OpenedReadOnly && host.RouteOf(feed.SessionId)?.Rpc == source;
 
-        while (true)
+        var firstAttempt = true;
+        try
         {
-            await feed.OpenGate.WaitAsync(ct);
-            try
+            while (true)
             {
-                if (!NeedsCatchUp()) return;
-                if (await CatchUpByReadingAsync(host, source, feed, ct))
+                await feed.OpenGate.WaitAsync(ct);
+                try
                 {
-                    // Older hosts need a separate refresh of the current subagent observations.
-                    if (host.Name is "codex" or "claude") await RefreshSubagentStatesAsync(host, source, feed.SessionId);
-                    if (NeedsCatchUp()) await SetInteractivityAsync(feed, feed.ReportedReadOnly, source);
-                    return;
+                    if (!NeedsCatchUp()) return;
+                    if (firstAttempt)
+                    {
+                        firstAttempt = false;
+                        SetMark(feed, release.Mark);
+                    }
+                    if (await CatchUpByReadingAsync(host, source, feed, ct))
+                    {
+                        // Older hosts need a separate refresh of the current subagent observations.
+                        if (host.Name is "codex" or "claude") await RefreshSubagentStatesAsync(host, source, feed.SessionId);
+                        if (NeedsCatchUp()) await SetInteractivityAsync(feed, null, source);
+                        return;
+                    }
                 }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    ServiceLog.Warn($"{host.Name} {feed.SessionId}: could not catch up before enabling input: {e.Message}");
+                }
+                finally
+                {
+                    feed.OpenGate.Release();
+                }
+                await Task.Delay(WritableCatchUpRetry, options.Time, ct);
             }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                ServiceLog.Warn($"{host.Name} {feed.SessionId}: could not catch up before enabling input: {e.Message}");
-            }
-            finally
-            {
-                feed.OpenGate.Release();
-            }
-            await Task.Delay(WritableCatchUpRetry, options.Time, ct);
         }
+        finally { feed.ClearReadOnlyRelease(release); }
     }
 
     /// <summary>The session's history after the journal's mark, read by its agent without taking it, caught up into the journal as at an open.</summary>
