@@ -304,10 +304,9 @@ public sealed class MailboxDeliveryTests
             }
             else
             {
-                await Task.Delay(200);
+                if (steers)
+                    await LinkHarness.Until(() => !target.Steers.IsEmpty, "host received the steer it will refuse").WaitAsync(Wait);
                 Assert.AreEqual(1, target.Prompts.Count);
-                if (!steers) Assert.IsTrue(target.Steers.IsEmpty);
-                else Assert.AreEqual(1, target.Steers.Count);
             }
         }
         finally { release.TrySetResult(); await prompt.WaitAsync(Wait); }
@@ -315,6 +314,7 @@ public sealed class MailboxDeliveryTests
         {
             await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held first")) && target.Prompts.Any(p => p.Contains("held second")), "queued fallback").WaitAsync(Wait);
             Assert.AreEqual(2, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback uses ordinary separate mailbox turns");
+            Assert.AreEqual(steers ? 1 : 0, target.Steers.Count);
         }
     }
 
