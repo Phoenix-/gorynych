@@ -70,6 +70,8 @@ public sealed class MachineMessageTests
             work.ReplyMailbox.EnqueueHoldNotices("work-id", new SessionHold { Owner = "user", Since = now.AddTicks(1), Sequence = 2 }, Target(original));
             work.QueueMailbox(sender);
             await Wait(() => homePrompts.Any(p => p.Contains("user stopped")));
+            await Wait(() => work.ReplyMailbox.Read(sender, 0, 10)
+                .Any(item => (string?)item["holdOriginal"] == original && (bool?)item["delivered"] == true));
             var notices = work.ReplyMailbox.Read(sender, 0, 10).Where(e => e["holdMachine"] is not null).ToArray();
             Assert.AreEqual(2, notices.Length);
             Assert.IsNotNull(notices[0]["error"]);
@@ -204,10 +206,15 @@ public sealed class MachineMessageTests
             StringAssert.Contains(full.Message, "Machine \"work\" cannot accept the message because its peer deduplication store is full.");
             work.ReplyMailbox.MachineReceiptCapacityForTests = 10000;
             await Wait(() => workPrompts.Count(p => p.Contains("dedupe")) == 1);
+            bool WorkSessionPublished() => home.PeerListAsync(null, false, CancellationToken.None).GetAwaiter().GetResult()
+                ["remoteMachines"]!.AsArray().Single(row => (string?)row?["machine"] == "work")!["sessions"]!.AsArray()
+                .Any(row => (string?)row?["session_id"] == "work-id");
             work.Store.Update("work-id", "fake", row => row.Archived = true);
             var archived = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("other", "blocked")));
             StringAssert.Contains(archived.Message, "archived or no longer exists");
+            await Wait(() => !WorkSessionPublished());
             work.Store.Update("work-id", "fake", row => row.Archived = false);
+            await Wait(WorkSessionPublished);
 
             // Prevent the dialer from reconnecting between observing the disconnect and sending.
             stop.Cancel(); await listener;
@@ -256,18 +263,16 @@ public sealed class MachineMessageTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void MachineReceiptSurvivesMessageEvictionAndRejectsChangedPayload(bool sqlite)
+    public void MachineReceiptSurvivesMessageEvictionAndRejectsChangedPayload()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
         var origin = new JsonObject { ["sessionId"] = "s", ["agent"] = "fake", ["title"] = "A", ["machine"] = "work" };
-        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
-        var store = new MailboxStore(path, capacity: 1, sqliteDatabase: db);
+        var db = Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db");
+        var store = new MailboxStore(db, capacity: 1);
         var id = store.AcceptMachine("work", "key", "target", "text", origin);
         store.MarkDelivered(id, "target");
         store.Accept("next", "other", "target", "other text");
-        var reopened = new MailboxStore(path, capacity: 1, sqliteDatabase: db);
+        var reopened = new MailboxStore(db, capacity: 1);
         Assert.AreEqual(id, reopened.AcceptMachine("work", "key", "target", "text", origin));
         Assert.ThrowsExactly<InvalidOperationException>(() => reopened.AcceptMachine("work", "key", "target", "changed", origin));
         var escalatedOrigin = origin.DeepClone().AsObject(); escalatedOrigin["fullAccess"] = true;
@@ -281,11 +286,12 @@ public sealed class MachineMessageTests
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
         var origin = new JsonObject { ["sessionId"] = "s", ["agent"] = "fake", ["title"] = "A", ["machine"] = "work" };
-        var store = new MailboxStore(path);
-        store.WriteFile = (file, json) => { File.WriteAllText(file, json); throw new IOException("lost acknowledgement"); };
-        Assert.ThrowsExactly<IOException>(() => store.AcceptMachine("work", "key", "target", "text", origin));
-        var reopened = new MailboxStore(path);
+        var store = new MailboxStore(TestDirs.StoragePath(path));
+        store.SqliteForTests.AfterCommitForTests = () => throw new IOException("lost acknowledgement");
+        var accepted = store.AcceptMachine("work", "key", "target", "text", origin);
+        var reopened = new MailboxStore(TestDirs.StoragePath(path));
         var retained = reopened.Read("target", 0, 100).Single();
+        Assert.AreEqual(accepted, (string?)retained["id"]);
         Assert.AreEqual((string?)retained["id"], reopened.AcceptMachine("work", "key", "target", "text", origin));
         Assert.AreEqual(1, reopened.Read("target", 0, 100).Count);
     }
@@ -293,7 +299,7 @@ public sealed class MachineMessageTests
     [TestMethod]
     public void EarlierMachineReceiptAcceptsRetryWithProposedId()
     {
-        var store = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var store = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));
         var origin = new JsonObject { ["sessionId"] = "s", ["agent"] = "fake", ["title"] = "A", ["machine"] = "work" };
         var key = Guid.NewGuid().ToString("N");
         var original = store.AcceptMachine("work", key, "target", "text", origin);
@@ -319,10 +325,9 @@ public sealed class MachineMessageTests
             await rpc.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(),
                 ["clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" }, ["_meta"] = new JsonObject { ["gorynych/peer"] = true, ["gorynych/machine"] = "home" } });
             var fired = 0;
-            work.ReplyMailbox.WriteFile = (path, json) =>
+            work.ReplyMailbox.SqliteForTests.AfterCommitForTests = () =>
             {
-                Gorynych.Acp.Hosting.AtomicFile.WriteAllText(path, json);
-                if (json.Contains("machineReceipts", StringComparison.Ordinal) && Interlocked.Exchange(ref fired, 1) == 0)
+                if (Interlocked.Exchange(ref fired, 1) == 0)
                     throw new IOException("published before acknowledgement");
             };
             var first = await rpc.SendRequestAsync("_gorynych/peer/send", Wire("reconciled-key", "reconciled message"));

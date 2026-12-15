@@ -66,7 +66,6 @@ internal sealed partial class MailboxStore
 
     string? FindMachineReceiptLocked(string peer, string key, string recipient, string text, JsonObject origin, string? inReplyTo = null, bool automatic = false, string? proposedId = null, bool holdNotice = false)
     {
-        if (publicationUncertain && !ReconcilePublicationLocked()) throw new InvalidOperationException("Mailbox publication is uncertain");
         if (machineReceipts[ReceiptKey(peer, key)] is not JsonObject receipt) return null;
         if ((bool?)receipt["holdNotice"] != true && DateTimeOffset.TryParse((string?)receipt["acceptedAt"], out var accepted) && clock.GetUtcNow() - accepted >= TimeSpan.FromHours(24)) return null;
         if ((string?)receipt["fingerprint"] != MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice) &&
@@ -89,16 +88,14 @@ internal sealed partial class MailboxStore
                 throw new InvalidOperationException("No matching outbound message for this reply");
             var now = clock.GetUtcNow();
             var receipts = PrepareMap(machineReceipts);
-            var expired = sqlite is null
-                ? receipts.Where(pair => pair.Value is JsonObject row && (bool?)row["holdNotice"] != true && DateTimeOffset.TryParse((string?)row["acceptedAt"], out var at) && now - at >= TimeSpan.FromHours(24)).Select(pair => pair.Key).ToArray()
-                : sqliteReceiptExpiry.TakeWhile(item => item.Ticks <= (now - TimeSpan.FromHours(24)).UtcTicks).Select(item => item.Key).ToArray();
-            var peerCount = sqlite is null ? 0 : sqliteReceiptPeers.GetValueOrDefault(peer);
+            var expired = sqliteReceiptExpiry.TakeWhile(item => item.Ticks <= (now - TimeSpan.FromHours(24)).UtcTicks).Select(item => item.Key).ToArray();
+            var peerCount = sqliteReceiptPeers.GetValueOrDefault(peer);
             foreach (var expiredKey in expired)
             {
-                if (sqlite is not null && string.Equals((string?)machineReceipts[expiredKey]?["machine"], peer, StringComparison.OrdinalIgnoreCase)) peerCount--;
+                if (string.Equals((string?)machineReceipts[expiredKey]?["machine"], peer, StringComparison.OrdinalIgnoreCase)) peerCount--;
                 receipts.Remove(expiredKey);
             }
-            if ((sqlite is null ? receipts.Count(p => string.Equals((string?)p.Value?["machine"], peer, StringComparison.OrdinalIgnoreCase)) : peerCount) >= machineReceiptCapacity)
+            if (peerCount >= machineReceiptCapacity)
                 throw new InvalidOperationException("Machine peer deduplication store is full");
             var replacement = PrepareEntryChanges();
             var trimmed = trimmedThrough;
@@ -109,10 +106,10 @@ internal sealed partial class MailboxStore
                 trimmed = Math.Max(trimmed, (long)evict["sequence"]!); replacement.Remove(evict);
             }
             var messageId = proposedId ?? Guid.NewGuid().ToString("N");
-            var retainedReceiptCount = sqlite is null ? 0 : sqliteReceiptMessageIds.GetValueOrDefault(messageId) -
+            var retainedReceiptCount = sqliteReceiptMessageIds.GetValueOrDefault(messageId) -
                 expired.Count(expiredKey => (string?)machineReceipts[expiredKey]?["messageId"] == messageId);
-            if (messageId.Length > 256 || (sqlite is null ? entries.OfType<JsonObject>().Any(e => (string?)e["id"] == messageId) : sqlitePositions.ContainsKey(messageId)) ||
-                (sqlite is null ? receipts.Any(p => (string?)p.Value?["messageId"] == messageId) : retainedReceiptCount > 0))
+            if (messageId.Length > 256 || sqlitePositions.ContainsKey(messageId) ||
+                retainedReceiptCount > 0)
                 throw new InvalidOperationException("Message ID is already used for another message");
             var sender = holdNotice ? "service" : "machine:" + MachineHash(peer.ToUpperInvariant() + "\0" + (string?)origin["sessionId"]);
             replacement.Add((JsonNode)new JsonObject { ["id"] = messageId, ["sequence"] = next + 1, ["sender"] = sender,
@@ -120,7 +117,7 @@ internal sealed partial class MailboxStore
                 ["approvedFullAccess"] = false, ["machineOrigin"] = holdNotice ? null : origin.DeepClone(), ["delivery"] = "queue" });
             receipts[ReceiptKey(peer, key)] = new JsonObject { ["machine"] = peer, ["fingerprint"] = MachineFingerprint(recipient, text, origin, inReplyTo, automatic, proposedId, holdNotice),
                 ["messageId"] = messageId, ["acceptedAt"] = now.ToString("O"), ["holdNotice"] = holdNotice ? true : null };
-            Save(replacement, next + 1, trimmed, recoveryWriteId: "machine-accept:" + messageId, newMachineReceipts: receipts);
+            Save(replacement, next + 1, trimmed, newMachineReceipts: receipts);
             return messageId;
         }
     }
@@ -139,15 +136,13 @@ internal sealed partial class MailboxStore
             }
             var routes = PrepareMap(machineOutbounds);
             var now = clock.GetUtcNow();
-            var expired = sqlite is null
-                ? routes.Where(pair => pair.Value is JsonObject row && DateTimeOffset.TryParse((string?)row["createdAt"], out var at) && now - at >= TimeSpan.FromHours(24)).Select(pair => pair.Key).ToArray()
-                : sqliteOutboundExpiry.TakeWhile(item => item.Ticks <= (now - TimeSpan.FromHours(24)).UtcTicks).Select(item => item.Key).ToArray();
+            var expired = sqliteOutboundExpiry.TakeWhile(item => item.Ticks <= (now - TimeSpan.FromHours(24)).UtcTicks).Select(item => item.Key).ToArray();
             foreach (var key in expired) routes.Remove(key);
             if (routes.Count >= 10000) throw new InvalidOperationException("Machine return-route storage is full");
             var route = new JsonObject { ["machine"] = machine, ["sender"] = sender, ["target"] = target,
                 ["origin"] = origin.DeepClone(), ["fingerprint"] = fingerprint, ["createdAt"] = now.ToString("O") };
             routes[id] = route;
-            Save(PrepareEntryChanges(), next, recoveryWriteId: "machine-route:" + id, newMachineOutbounds: routes);
+            Save(PrepareEntryChanges(), next, newMachineOutbounds: routes);
             return route.DeepClone().AsObject();
         }
     }
@@ -156,8 +151,7 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            var original = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == originalId && (string?)e["recipient"] == sender)
-                : SqliteEntry(originalId, sender);
+            var original = SqliteEntry(originalId, sender);
             if (original?["machineOrigin"] is null || original["peerTurn"] is not JsonObject peer || (string?)peer["state"] != "started") return;
             var copy = PrepareEntryChanges();
             var target = copy.Edit(copy.Find(originalId) ?? throw new InvalidOperationException("Unknown original message"));
@@ -167,7 +161,7 @@ internal sealed partial class MailboxStore
             if (receipts.OfType<JsonObject>().Any(r => (string?)r["id"] == acceptedId)) return;
             if (receipts.Count >= 16) state["acceptanceOverflow"] = true;
             else receipts.Add((JsonNode)new JsonObject { ["id"] = acceptedId, ["sequence"] = next + 1 });
-            Save(copy, next + 1, recoveryWriteId: "machine-reply:" + acceptedId);
+            Save(copy, next + 1);
         }
     }
 
@@ -184,7 +178,7 @@ internal sealed partial class MailboxStore
             }
             if (machineOutbounds.Count >= 10000) throw new InvalidOperationException("Machine return-route storage is full");
             var copy = PrepareMap(machineOutbounds); copy[acceptedId] = route.DeepClone();
-            Save(PrepareEntryChanges(), next, recoveryWriteId: "machine-alias:" + acceptedId, newMachineOutbounds: copy);
+            Save(PrepareEntryChanges(), next, newMachineOutbounds: copy);
         }
     }
 }

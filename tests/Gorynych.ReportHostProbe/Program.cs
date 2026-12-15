@@ -31,25 +31,22 @@ if (args is ["reserve-report", var reportDirectory])
 }
 if (args is ["sqlite-report-producer", var producerDirectory, var producerDb])
 {
-    var store = new ReportStore(producerDirectory, autoDatabase: producerDb);
+    var store = new ReportStore(producerDirectory, sqliteDatabase: producerDb);
     var id = store.Reserve(new ReportIdentity("other-process", "child", "parent", ReportCause.User)).ReportId;
     using var capture = store.OpenCapture(id);
     capture.Append("cross-process report"); Console.WriteLine(id); Console.Out.Flush();
     Console.ReadLine(); capture.Seal("ended"); store.Commit(id, capture); return;
 }
-if (args is ["sqlite-report-cutover", var cutoverDirectory, var cutoverDb])
+if (args is ["hold-report-producer-lease", var leasePath])
 {
-    var store = new ReportStore(cutoverDirectory, autoDatabase: cutoverDb);
-    var id = store.Reserve(new ReportIdentity("before-cutover", "child", "parent", ReportCause.User)).ReportId;
-    Console.WriteLine(id); Console.Out.Flush(); Console.ReadLine();
-    using var capture = store.OpenCapture(id); capture.Append("after cutover"); capture.Seal("ended"); store.Commit(id, capture);
-    Console.WriteLine("committed"); return;
+    using var lease = new FileStream(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    Console.WriteLine("held"); Console.Out.Flush(); Console.ReadLine();
+    return;
 }
 if (args is ["sqlite-report-import-exit", var importDirectory, var exitPoint])
 {
-    var sessions = new SessionStore(Path.Combine(importDirectory, "sessions.json"));
     Action crash = () => Environment.Exit(78);
-    ReportStorage.Open(importDirectory, sessions, ["fake"], (_, _) => false, _ => "current", true,
+    ReportStorage.Open(importDirectory, () => [], ["fake"], (_, _) => false, _ => "current", true,
         beforeCommit: exitPoint == "before" ? crash : null, afterCommit: exitPoint == "after" ? crash : null);
     return;
 }
@@ -81,7 +78,7 @@ if (args is [var hostMode, var pipe, var cwd, var executable, var ledgerPath, va
     {
         Adapter = "claude", Token = "0123456789abcdef0123456789abcdef-test", Slot = slot,
         Generation = new HostGeneration("build-1", []),
-        ReportStore = hostMode == "peer-host" ? new ReportStore(Path.Combine(ledgerPath, "reports")) : null,
+        ReportStore = hostMode == "peer-host" ? ReportStore.ForDataDirectory(ledgerPath) : null,
         PeerTerminal = hostMode == "peer-host" && !File.Exists(Path.Combine(cwd, "disable-peer-cap")),
         CaptureOpened = hostMode == "peer-host" && File.Exists(Path.Combine(cwd, "fail-peer-capture")) ? capture =>
         {
@@ -132,6 +129,7 @@ if (args is ["wait-for-exit"])
 }
 
 var data = args[0]; var hostId = args[1]; var session = args[2]; var promptId = args[3]; var mode = args[4];
+var reportStore = ReportStore.ForDataDirectory(Path.GetDirectoryName(data)!);
 if (mode is "note-settled" or "note-unsettled")
 {
     Console.WriteLine("READY");
@@ -157,7 +155,7 @@ if (mode is "note-settled" or "note-unsettled")
     var agent = new AgentInstance(wire.ClientEnd.Input, wire.ClientEnd.Output, fake.Completion, () => fake.DisposeAsync());
     var link = new DuplexLink(); var controller = new JsonRpcConnection(link.AgentEnd.Input, link.AgentEnd.Output, "note-controller"); controller.Start();
     var actualHost = new AdapterHost(agent, _ => Task.FromResult<(Stream, Stream)>((link.ClientEnd.Input, link.ClientEnd.Output)),
-        new AdapterHostOptions { Adapter = "probe", Token = "test", HostId = hostId, Generation = generation, ReportStore = new ReportStore(data) });
+        new AdapterHostOptions { Adapter = "probe", Token = "test", HostId = hostId, Generation = generation, ReportStore = reportStore });
     _ = actualHost.RunAsync();
     await controller.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1 });
     await controller.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = new JsonObject() });
@@ -194,7 +192,7 @@ var instance = new AgentInstance(nativeWire.ClientEnd.Input, nativeWire.ClientEn
 var serviceWire = new DuplexLink();
 var conductor = new JsonRpcConnection(serviceWire.AgentEnd.Input, serviceWire.AgentEnd.Output, "probe-conductor"); conductor.Start();
 var host = new AdapterHost(instance, _ => Task.FromResult<(Stream, Stream)>((serviceWire.ClientEnd.Input, serviceWire.ClientEnd.Output)),
-    new AdapterHostOptions { Adapter = "probe", Token = "test", HostId = hostId, ReportStore = new ReportStore(data),
+    new AdapterHostOptions { Adapter = "probe", Token = "test", HostId = hostId, ReportStore = reportStore,
         BeforeProducerEvidence = mode.StartsWith("gap-", StringComparison.Ordinal) ? () =>
         {
             Console.WriteLine("SEALED_NO_EVIDENCE");

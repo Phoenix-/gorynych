@@ -214,14 +214,6 @@ if (!owned)
     ServiceLog.Info($"another service already serves {pipeName}; exiting");
     return 3;
 }
-bool previousSessionsExitClean;
-try { previousSessionsExitClean = SessionStorage.ConsumeCleanMarker(dataDirectory); }
-catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-{
-    ServiceLog.Error($"sessions: could not consume the clean-shutdown marker: {error.Message}");
-    Console.Error.WriteLine($"gorynych: could not consume the sessions clean-shutdown marker: {error.Message}");
-    return 2;
-}
 if (!OperatingSystem.IsWindows())
 {
     // Do not unlink a live service or host socket, even when it uses a different data folder.
@@ -244,16 +236,41 @@ if (!OperatingSystem.IsWindows())
     }
 }
 
+var adapters = Adapters(options, dataDirectory);
+foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
+SessionStore sessions;
+ReportStore reports;
+MailboxStore mailbox;
+UiMetadataStore uiMetadata;
+try
+{
+    var previousClean = SessionStorage.HasCleanMarker(dataDirectory);
+    IReadOnlyList<SessionRecord>? migrationSessions = null;
+    IReadOnlyList<SessionRecord> ReadMigrationSessions() => migrationSessions ??= SessionStorage.ReadForMigration(dataDirectory);
+    bool HostIsAlive(string adapter, string slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory);
+    string? CurrentSlot(string adapter) => Generation(options, adapter, serviceBuild, adapters)?.Key;
+
+    // Check the host gate for this data folder and acquire report producer leases before any domain writes.
+    reports = ReportStorage.Open(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
+    sessions = SessionStorage.Import(dataDirectory);
+    mailbox = MailboxStorage.Open(dataDirectory);
+    uiMetadata = UiMetadataStorage.Open(dataDirectory);
+    SessionStorage.ConsumeCleanMarker(dataDirectory);
+}
+catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or
+    Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
+{
+    ServiceLog.Error($"service storage: {error.Message}");
+    Console.Error.WriteLine($"gorynych: {error.Message}");
+    return 2;
+}
+
 // Only the owner may record its arguments; a losing competing start must not replace them.
 RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
 
 var state = LoadState(Path.Combine(dataDirectory, "service.json"));
 ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId}, pipe {pipeName}, data {dataDirectory}, build {serviceBuild} (read in {buildTook.TotalMilliseconds:0} ms)");
-// Started without breaking away from a host's job (the stdio bridge, the outside server): say so.
 if (Gorynych.Outside.DetachedProcess.KillOnCloseJob() is { } job) ServiceLog.Warn($"service: {job}");
-
-var adapters = Adapters(options, dataDirectory);
-foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
 // What a management command stopped before this start stays stopped: a service restart or an
 // update must not bring a disabled adapter back on its own (see `Gorynych.Service start`).
 var managed = ManagementState.Read(dataDirectory);
@@ -275,14 +292,10 @@ await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
-    SessionStoreFactory = () => SessionStorage.Open(dataDirectory, CommandLine.AdapterNames,
-        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
-        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, ServiceLog.Warn, previousSessionsExitClean),
-    MailboxStoreFactory = () => MailboxStorage.Open(dataDirectory, log: ServiceLog.Warn),
-    UiMetadataStoreFactory = () => UiMetadataStorage.Open(dataDirectory, ServiceLog.Warn),
-    ReportStoreFactory = sessions => ReportStorage.Open(dataDirectory, sessions, CommandLine.AdapterNames,
-        (adapter, slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory),
-        adapter => Generation(options, adapter, serviceBuild, adapters)?.Key, previousSessionsExitClean, ServiceLog.Warn),
+    SessionStoreFactory = () => sessions,
+    MailboxStoreFactory = () => mailbox,
+    UiMetadataStoreFactory = () => uiMetadata,
+    ReportStoreFactory = () => reports,
     SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,
     DefaultAgent = options.DefaultAgent,
@@ -460,6 +473,12 @@ static async Task<int> HostCommand(CommandLine line)
         ServiceLog.Error($"host {adapterName}: no {Gorynych.Service.Hosts.HostNames.TokenPath(data)}; the service writes it before it starts a host");
         return 1;
     }
+    var database = Path.Combine(data, "gorynych.db");
+    if (!SqliteSessionBackend.HasImportMarker(database) || !DomainImport.HasMarker(database, "reports"))
+    {
+        ServiceLog.Error($"host {adapterName}: storage migration is incomplete. Start the service before adapter hosts");
+        return 2;
+    }
     AgentInstance agent;
     try
     {
@@ -476,7 +495,7 @@ static async Task<int> HostCommand(CommandLine line)
             ?? throw new IOException("no conductor on the host pipe");
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
-        ReportStore = new ReportStore(Path.Combine(data, "reports"), autoDatabase: Path.Combine(data, "gorynych.db")),
+        ReportStore = ReportStore.ForDataDirectory(data),
         NativeReportSession = id => SessionStorage.ReadForHost(data, id),
         PeerTerminal = options.PeerTurnReplies,
         });

@@ -71,9 +71,9 @@ public sealed class MailboxDeliveryTests
     public void QueueReasonSurvivesMailboxRestart()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var mailbox = new MailboxStore(path);
+        var mailbox = new MailboxStore(TestDirs.StoragePath(path));
         mailbox.Accept("reason-id", "sender", "target", "message", delivery: "queue", queueReason: "notSupported");
-        var reopened = new MailboxStore(path);
+        var reopened = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual("queue", (string?)reopened.Find("reason-id")?["delivery"]);
         Assert.AreEqual("notSupported", (string?)reopened.Find("reason-id")?["queueReason"]);
     }
@@ -81,7 +81,7 @@ public sealed class MailboxDeliveryTests
     [TestMethod]
     public void HeldCorrelatedReplyKeepsHoldReason()
     {
-        var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));
         mailbox.Accept("question", "sender", "target", "question");
         var receipt = mailbox.Accept("reply", "target", "sender", "answer", replyTo: "question", delivery: "queue", queueReason: "hold");
         Assert.AreEqual("queue", (string?)receipt["delivery"]);
@@ -89,18 +89,16 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void HoldNoticeDeduplicationSurvivesMailboxRestart(bool sqlite)
+    public void HoldNoticeDeduplicationSurvivesMailboxRestart()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
-        var mailbox = new MailboxStore(path, sqliteDatabase: db);
+        var db = Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db");
+        var mailbox = new MailboxStore(db);
         mailbox.Accept("one", "sender", "target", "one"); mailbox.Accept("two", "sender", "target", "two");
         var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
         CollectionAssert.AreEqual(new[] { "sender" }, mailbox.EnqueueHoldNotices("target", hold));
         Assert.AreEqual(0, mailbox.EnqueueHoldNotices("target", hold).Length);
-        var reopened = new MailboxStore(path, sqliteDatabase: db);
+        var reopened = new MailboxStore(db);
         Assert.AreEqual(0, reopened.EnqueueHoldNotices("target", hold).Length);
         Assert.AreEqual(1, reopened.Read("sender", 0, 100, pendingOnly: true).Count);
     }
@@ -109,12 +107,12 @@ public sealed class MailboxDeliveryTests
     public void ParentHoldNoticeIsDeduplicatedAndNamesParent()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var mailbox = new MailboxStore(path);
+        var mailbox = new MailboxStore(TestDirs.StoragePath(path));
         mailbox.Accept("one", "sender", "target", "one");
         mailbox.Accept("two", "sender", "target", "two");
         var hold = new SessionHold { Owner = "parent", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
         CollectionAssert.AreEqual(new[] { "sender" }, mailbox.EnqueueHoldNotices("target", hold));
-        var reopened = new MailboxStore(path);
+        var reopened = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual(0, reopened.EnqueueHoldNotices("target", hold).Length);
         var notice = reopened.Read("sender", 0, 100, pendingOnly: true).Single();
         StringAssert.Contains((string?)notice["text"], "parent stopped");
@@ -124,12 +122,12 @@ public sealed class MailboxDeliveryTests
     [TestMethod]
     public void HoldNoticePostWriteFaultDoesNotDuplicate()
     {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var mailbox = new MailboxStore(path);
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var mailbox = new MailboxStore(TestDirs.StoragePath(path));
         mailbox.Accept("one", "sender", "target", "one");
         var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = mailbox.LastSequence };
         var targets = mailbox.HoldNoticeTargets("target", hold.Sequence); var fail = true;
-        mailbox.WriteFile = (file, json) => { AtomicFile.WriteAllText(file, json); if (fail) { fail = false; throw new IOException("after publish"); } };
-        Assert.ThrowsExactly<IOException>(() => mailbox.EnqueueHoldNotices("target", hold, targets));
+        mailbox.SqliteForTests.AfterCommitForTests = () => { if (fail) { fail = false; throw new IOException("after commit"); } };
+        Assert.AreEqual(1, mailbox.EnqueueHoldNotices("target", hold, targets).Length);
         Assert.AreEqual(0, mailbox.EnqueueHoldNotices("target", hold, targets).Length);
         Assert.AreEqual(1, mailbox.Read("sender", 0, 100, pendingOnly: true).Count);
     }
@@ -137,7 +135,7 @@ public sealed class MailboxDeliveryTests
     [TestMethod]
     public void HoldNoticeDistinguishesClaimedAndHandedSteer()
     {
-        var mailbox = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));
         mailbox.Accept("one", "sender", "target", "one", delivery: "steer");
         var batch = mailbox.SteerCandidates("target"); Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
         Assert.AreEqual(1, mailbox.HoldNoticeTargets("target", mailbox.LastSequence).Count);
@@ -175,11 +173,7 @@ public sealed class MailboxDeliveryTests
             await New(client, sender, target);
             service.Store.Update(sender.Id, "alpha", r => r.Draft = false);
             service.ReplyMailbox.Accept("pending-restart-notice", sender.Id, target.Id, "waiting");
-            service.ReplyMailbox.WriteFile = (path, json) =>
-            {
-                if (json.Contains("holdNoticeLedger", StringComparison.Ordinal)) throw new IOException("injected notice write failure");
-                AtomicFile.WriteAllText(path, json);
-            };
+            service.ReplyMailbox.SqliteForTests.BeforeHoldNoticeCommitForTests = () => throw new IOException("injected notice write failure");
             await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
             await LinkHarness.Until(() => service.Store.Get(target.Id)?.HoldNoticeBacklog is { Count: 1 }, "notice obligation persisted").WaitAsync(Wait);
             await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
@@ -204,8 +198,8 @@ public sealed class MailboxDeliveryTests
         await using var service = Create(TestDirs.New(), sender, target);
         await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
         service.ReplyMailbox.Accept("pending-failed-stop", sender.Id, target.Id, "waiting");
-        var writer = service.Store.WriteFile; var failures = 0;
-        service.Store.WriteFile = (_, _, _) => { Interlocked.Increment(ref failures); throw new IOException("injected stop write failure"); };
+        var writer = service.Store.BeforeWriteForTests; var failures = 0;
+        service.Store.BeforeWriteForTests = _ => { Interlocked.Increment(ref failures); throw new IOException("injected stop write failure"); };
         try
         {
             await service.CancelSessionAsync(target.Id, new JsonObject { ["sessionId"] = target.Id });
@@ -214,7 +208,7 @@ public sealed class MailboxDeliveryTests
             Assert.AreEqual(1, service.Store.Get(target.Id)?.HoldNoticeBacklog?.Count);
             Assert.IsFalse(sender.Prompts.Any(p => p.Contains("user stopped")));
         }
-        finally { service.Store.WriteFile = writer; }
+        finally { service.Store.BeforeWriteForTests = writer; }
         await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] }).WaitAsync(Wait);
         await LinkHarness.Until(() => sender.Prompts.Any(p => p.Contains("user stopped")), "notice after successful release").WaitAsync(Wait);
@@ -310,10 +304,9 @@ public sealed class MailboxDeliveryTests
             }
             else
             {
-                await Task.Delay(200);
+                if (steers)
+                    await LinkHarness.Until(() => !target.Steers.IsEmpty, "host received the steer it will refuse").WaitAsync(Wait);
                 Assert.AreEqual(1, target.Prompts.Count);
-                if (!steers) Assert.IsTrue(target.Steers.IsEmpty);
-                else Assert.AreEqual(1, target.Steers.Count);
             }
         }
         finally { release.TrySetResult(); await prompt.WaitAsync(Wait); }
@@ -321,6 +314,7 @@ public sealed class MailboxDeliveryTests
         {
             await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("held first")) && target.Prompts.Any(p => p.Contains("held second")), "queued fallback").WaitAsync(Wait);
             Assert.AreEqual(2, target.Prompts.Count(p => p.Contains("held first") || p.Contains("held second")), "fallback uses ordinary separate mailbox turns");
+            Assert.AreEqual(steers ? 1 : 0, target.Steers.Count);
         }
     }
 
@@ -572,7 +566,7 @@ public sealed class MailboxDeliveryTests
         await LinkHarness.Until(() => service.Store.Get(target.Id)?.Hold is not null, "hold saved").WaitAsync(Wait);
         await Task.Delay(300);
         Assert.AreEqual(1, target.Prompts.Count);
-        var saved = new SessionStore(Path.Combine(directory, "sessions.json")).Get(target.Id)!.Hold!;
+        var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).Get(target.Id)!.Hold!;
         Assert.AreEqual("user", saved.Owner);
         Assert.IsTrue(saved.Sequence >= 3);
         target.Cancelled = false;
@@ -594,12 +588,12 @@ public sealed class MailboxDeliveryTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         target.Prompt = async (_, _, text) => { if (text == "resume") { entered.TrySetResult(); await release.Task.WaitAsync(Wait); } };
-        var writer = service.Store.WriteFile; var failed = 0;
-        service.Store.WriteFile = (path, json, retry) =>
+        var writer = service.Store.BeforeWriteForTests; var failed = 0;
+        service.Store.BeforeWriteForTests = rows =>
         {
-            if (!json.Contains("\"owner\": \"user\"", StringComparison.Ordinal) && Interlocked.Exchange(ref failed, 1) == 0)
+            if (rows.Any(row => row.SessionId == target.Id && row.Hold?.Owner != "user") && Interlocked.Exchange(ref failed, 1) == 0)
                 throw new IOException("injected release write failure");
-            writer(path, json, retry);
+            writer?.Invoke(rows);
         };
         var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = target.Id, Prompt = [new TextContent { Text = "resume" }] });
@@ -613,7 +607,7 @@ public sealed class MailboxDeliveryTests
             Assert.AreEqual(0, service.Feed(target.Id).TurnGate.CurrentCount);
             Assert.IsFalse(target.Prompts.Any(p => p.Contains("waiting mail")), "mail stays queued during the user turn");
         }
-        finally { service.Store.WriteFile = writer; release.TrySetResult(); }
+        finally { service.Store.BeforeWriteForTests = writer; release.TrySetResult(); }
         await prompt.WaitAsync(Wait);
         await LinkHarness.Until(() => target.Prompts.Any(p => p.Contains("waiting mail")), "mail delivered after user turn").WaitAsync(Wait);
     }
@@ -1537,7 +1531,7 @@ public sealed class MailboxDeliveryTests
                 await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
                     new PromptRequest { SessionId = p.Id, Prompt = [new TextContent { Text = "create native history" }] });
         }
-        var stored = new MailboxStore(Path.Combine(directory, "mailbox.json"));
+        var stored = new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json")));
         stored.Accept("pending", a.Id, b.Id, "recover me");
         stored.Accept("pending-delegation", a.Id, b.Id, "recover assignment", delegation: true);
         stored.Accept("uncertain", a.Id, b.Id, "do not duplicate me");
@@ -1586,7 +1580,7 @@ public sealed class MailboxDeliveryTests
         {
             await Send(client, a, b.Id, "held native processing", "handoff");
             await entered.Task.WaitAsync(Wait);
-            var saved = new MailboxStore(Path.Combine(directory, "mailbox.json")).Find("handoff")!;
+            var saved = new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json"))).Find("handoff")!;
             Assert.AreEqual(true, (bool?)saved["started"]);
             Assert.AreEqual(false, (bool?)saved["delivered"], "transport write must not erase restart uncertainty before adapter response");
         }
@@ -1605,7 +1599,7 @@ public sealed class MailboxDeliveryTests
             await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
                 new PromptRequest { SessionId = b.Id, Prompt = [new TextContent { Text = "create native history" }] });
         }
-        var stored = new MailboxStore(Path.Combine(directory, "mailbox.json"), 2);
+        var stored = new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json")), 2);
         const string outside = "outside:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         stored.Accept("original", outside, b.Id, "review");
         stored.MarkDelivered("original", b.Id);

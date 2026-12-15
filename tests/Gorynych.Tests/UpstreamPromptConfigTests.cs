@@ -44,14 +44,14 @@ public sealed class UpstreamPromptConfigTests
             });
             bool Persisted()
             {
-                try { return new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")?.UpstreamConfigChoices?.GetValueOrDefault("model") == "second"; }
+                try { return new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("fake")?.UpstreamConfigChoices?.GetValueOrDefault("model") == "second"; }
                 catch (IOException) { return false; }
             }
             await LinkHarness.Until(Persisted, "newer notification persisted");
             release.TrySetResult();
             await setting.WaitAsync(Wait);
             Assert.AreEqual("second", (string?)conductor.Feed("fake").State()["configOptions"]![0]!["currentValue"]);
-            Assert.AreEqual("second", new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")!.UpstreamConfigChoices!["model"]);
+            Assert.AreEqual("second", new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("fake")!.UpstreamConfigChoices!["model"]);
         }
         finally { release.TrySetResult(); }
     }
@@ -63,7 +63,7 @@ public sealed class UpstreamPromptConfigTests
     {
         var data = TestDirs.New();
         var cwd = Path.GetTempPath();
-        new SessionStore(Path.Combine(data, "sessions.json")).Update("fake", "codex-acp", r =>
+        new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Update("fake", "codex-acp", r =>
         {
             r.Cwd = cwd;
             r.UpstreamConfigChoices = new() { ["model"] = "chosen" };
@@ -105,7 +105,7 @@ public sealed class UpstreamPromptConfigTests
         Assert.IsNull(conductor.Feed("fake").State()["configOptions"], "the failed open's notification was rolled back");
         var opened = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, Request()).WaitAsync(Wait);
         Assert.AreEqual("chosen", (string?)opened!["configOptions"]![0]!["currentValue"]);
-        Assert.AreEqual("chosen", new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")!.UpstreamConfigChoices!["model"]);
+        Assert.AreEqual("chosen", new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("fake")!.UpstreamConfigChoices!["model"]);
     }
 
     [TestMethod]
@@ -177,13 +177,13 @@ public sealed class UpstreamPromptConfigTests
             });
             await LinkHarness.Until(() => first.Store.Get("fake")?.UpstreamConfigChoices?.GetValueOrDefault("effort") == "low", "latest config update persisted");
             await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = "fake", ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "hello" }) }).WaitAsync(Wait);
-            var saved = new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")!.UpstreamConfigChoices!;
+            var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("fake")!.UpstreamConfigChoices!;
             Assert.AreEqual("chosen", saved["model"]);
             Assert.AreEqual("low", saved["effort"]);
             Assert.IsFalse(saved.ContainsKey("mode"));
         }
         if (switched)
-            new SessionStore(Path.Combine(data, "sessions.json")).Update("fake", name, r =>
+            new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Update("fake", name, r =>
             {
                 r.SwitchedOpenPending = true;
                 r.SwitchedModelChoices = new() { ["model"] = ["default"], ["thought_level"] = ["default"] };
@@ -216,7 +216,7 @@ public sealed class UpstreamPromptConfigTests
             Assert.IsFalse(calls.Any(c => c.StartsWith("mode=")));
             if (name == "codex-acp" && !switched && !unavailable)
                 CollectionAssert.AreEqual(new[] { "model=chosen", "effort=low" }, calls.ToArray());
-            var saved = new SessionStore(Path.Combine(data, "sessions.json")).Get("fake")!.UpstreamConfigChoices!;
+            var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("fake")!.UpstreamConfigChoices!;
             Assert.AreEqual(switched || unavailable ? "default" : "chosen", saved["model"]);
         }
     }

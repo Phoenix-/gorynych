@@ -26,7 +26,7 @@ internal sealed partial class MailboxStore
 
     IEnumerable<JsonObject> PendingSqliteRows(string recipient)
     {
-        sqlite?.EnsureCertain();
+        sqlite.EnsureCertain();
         return sqlitePending.TryGetValue(recipient, out var queue)
             ? queue.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()) : [];
     }
@@ -69,14 +69,14 @@ internal sealed partial class MailboxStore
 
     IEnumerable<JsonObject> SqliteBatchRows(string recipient, string batch)
     {
-        sqlite?.EnsureCertain();
+        sqlite.EnsureCertain();
         return sqliteBatches.TryGetValue((recipient, batch), out var queue)
             ? queue.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()) : [];
     }
 
     IEnumerable<JsonObject> SqliteUnreadBatchRows(string recipient, string batch)
     {
-        sqlite?.EnsureCertain();
+        sqlite.EnsureCertain();
         return sqliteUnreadBatches.TryGetValue((recipient, batch), out var queue)
             ? queue.Values.Select(id => entries[sqlitePositions[id]]!.AsObject()) : [];
     }
@@ -116,9 +116,8 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            if (sqlite is null) return;
             sqlite.EnsureCertain();
-            var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var trimmed = trimmedThrough;
+            var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); var trimmed = trimmedThrough;
             ApplySqliteRetention(changes, ref trimmed, enforceBounds: true, allowOversized: true);
             if (changes.Removed.Count != 0) SaveSqliteChanges(changes, next, trimmed);
         }
@@ -126,7 +125,7 @@ internal sealed partial class MailboxStore
 
     JsonObject? SqliteEntry(string id, string recipient)
     {
-        sqlite?.EnsureCertain();
+        sqlite.EnsureCertain();
         return sqlitePositions.TryGetValue(id, out var index) && entries[index] is JsonObject row && (string?)row["recipient"] == recipient ? row : null;
     }
 
@@ -139,7 +138,7 @@ internal sealed partial class MailboxStore
         if (existing is null) throw new InvalidOperationException("Unknown message for recipient");
         if ((bool?)existing["delivered"] == true) return false;
         if ((bool?)existing["started"] == true) return !onlyUnstarted && (peerTurn is null || PeerTurnMatches(existing, peerTurn));
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var item = changes.Edit(existing);
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); var item = changes.Edit(existing);
         if (peerTurn is not null && !InitializePeerTurn(item, peerTurn)) return false;
         item["started"] = true;
         SaveSqliteChanges(changes, next, trimmedThrough, WithAssignmentDelivery(id, "started"));
@@ -150,7 +149,7 @@ internal sealed partial class MailboxStore
     {
         var existing = SqliteEntry(id, recipient) ?? throw new InvalidOperationException("Unknown message for recipient");
         if ((bool?)existing[flag] == true) return;
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); changes.Edit(existing)[flag] = true;
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); changes.Edit(existing)[flag] = true;
         SaveSqliteChanges(changes, next, trimmedThrough, WithAssignmentDelivery(id, flag == "started" ? "started" : "delivered"));
     }
 
@@ -160,7 +159,7 @@ internal sealed partial class MailboxStore
         if (expectedSequence is not null && (long?)existing?["sequence"] != expectedSequence) return false;
         if (existing is null) throw new InvalidOperationException("Unknown message for recipient");
         if ((string?)assignments[id]?["delivery"] == "suppressed") return false;
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var item = changes.Edit(existing);
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); var item = changes.Edit(existing);
         item["error"] = reason; if (cancelled) item["cancelled"] = true; item["delivered"] = true;
         var sequence = next; var trimmed = trimmedThrough;
         if (notify is not null)
@@ -194,7 +193,7 @@ internal sealed partial class MailboxStore
             if (original?.Recipient != sender || original?.Sender != recipient)
                 throw new InvalidOperationException("Reply does not belong to this recipient");
         }
-        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, positions: sqlitePositions); var trimmed = trimmedThrough;
+        var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); var trimmed = trimmedThrough;
         while (changes.Count >= capacity)
         {
             var evict = FirstSqliteEvictable(changes) ?? throw new InvalidOperationException("Mailbox storage is full of pending messages");
@@ -238,7 +237,7 @@ internal sealed partial class MailboxStore
         string? newPeerMailboxIncarnation = null, MailboxMapChanges? newMachineReceipts = null,
         MailboxMapChanges? newMachineOutbounds = null, MailboxMapChanges? newHoldNoticeLedger = null)
     {
-        sqlite!.EnsureCertain();
+        sqlite.EnsureCertain();
         // An unchanged row still uses its on-disk size, which may include legacy escapes.
         changes.DiscardUnchanged();
         ApplySqliteRetention(changes, ref trimmed);
@@ -359,9 +358,7 @@ internal sealed partial class MailboxStore
         }
     }
 
-    JsonObject? FindEvictable(MailboxEntryChanges changes, string? exceptId = null) => sqlite is null
-        ? changes.FirstOrDefault(row => PeerTurnEvictable(row) && (string?)row["id"] != exceptId)
-        : FirstSqliteEvictable(changes, exceptId);
+    JsonObject? FindEvictable(MailboxEntryChanges changes, string? exceptId = null) => FirstSqliteEvictable(changes, exceptId);
 
     JsonObject? FirstSqliteEvictable(MailboxEntryChanges changes, string? exceptId = null)
     {

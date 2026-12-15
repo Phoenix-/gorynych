@@ -159,15 +159,14 @@ public sealed class ConductorReportDeliveryTests
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         var id = Seed(service, child, parent, "answer");
-        service.ReportStorage.WriteManifest = (path, json) =>
-        {
+        service.ReportStorage.BeforePublishForTests = rows =>
+        { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
             if (json.Contains("\"status\":\"claimed\"", StringComparison.Ordinal)) throw new IOException("injected claim fault");
-            AtomicFile.WriteAllText(path, json);
         };
         service.QueueReportDeliveries();
         await UntilReport(service, id, item => item.DispositionReason?.Contains("IOException") == true, "claim fault visible");
         Assert.AreEqual(0, ReportPrompts(agent)); Assert.AreEqual("pending", service.ReportStorage.GetReport(id).Status);
-        service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        service.ReportStorage.BeforePublishForTests = null;
         service.QueueReportDeliveries();
         await UntilReport(service, id, item => item.Status == "completed", "retry succeeded");
         Assert.AreEqual(1, ReportPrompts(agent));
@@ -283,10 +282,9 @@ public sealed class ConductorReportDeliveryTests
         {
             service.QueueReportDeliveries();
             await Until(() => ReportPrompts(agent) == 1, "delivery started");
-            service.ReportStorage.WriteManifest = (path, json) =>
-            {
+            service.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"status\":\"completed\"", StringComparison.Ordinal)) throw new IOException("terminal publication fault");
-                AtomicFile.WriteAllText(path, json);
             };
             agent.Release();
             await UntilReport(service, id, x => x.Status == "uncertain", "failed publication remains uncertain");
@@ -295,7 +293,7 @@ public sealed class ConductorReportDeliveryTests
             var after = new JsonObject { [parent] = 0 };
             await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after.DeepClone() }).WaitAsync(Wait);
             Assert.AreEqual("uncertain", service.ReportStorage.GetReport(id).Status);
-            service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            service.ReportStorage.BeforePublishForTests = null;
             await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after.DeepClone() }).WaitAsync(Wait);
             await UntilReport(service, id, x => x.Status == "completed", "terminal replay settled delivery");
             Assert.AreEqual(1, ReportPrompts(agent)); Assert.AreEqual(1, HostTests.EndMarks(service, parent));
@@ -323,10 +321,9 @@ public sealed class ConductorReportDeliveryTests
             };
             var id = Seed(first, child, parent, "result", "later-cursor"); first.QueueReportDeliveries();
             await Until(() => ReportPrompts(agent) == 1, "delivery started");
-            first.ReportStorage.WriteManifest = (path, json) =>
-            {
+            first.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"status\":\"completed\"", StringComparison.Ordinal)) throw new IOException("terminal disposition fault");
-                AtomicFile.WriteAllText(path, json);
             };
             agent.Release();
             await UntilReport(first, id, x => x.Status == "uncertain", "terminal failure retained");
@@ -340,7 +337,7 @@ public sealed class ConductorReportDeliveryTests
             agent.During = (_, sid, _) => sid == parent ? releaseNewTurn.Task : Task.CompletedTask;
             _ = HostTests.Prompt(client, parent, "new parent work");
             await Until(() => agent.Prompts.Contains("new parent work"), "new parent turn started");
-            first.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            first.ReportStorage.BeforePublishForTests = null;
             await HostTests.RestartAsync(first); hosts.Service = null;
             await first.DisposeAsync(); await client.DisposeAsync(); firstDisposed = true; hosts.BreakAll();
             next = hosts.Conductor(directory, agent); hosts.Service = next;

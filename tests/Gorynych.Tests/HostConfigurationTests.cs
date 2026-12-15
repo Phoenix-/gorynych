@@ -94,14 +94,14 @@ public sealed class HostConfigurationTests
             ["update"] = new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = Options("k4") }
         });
         await LinkHarness.Until(() => (string?)host.Report()["sessionStates"]?[sid]?["configOptions"]?[0]?["currentValue"] == "k4", "offline snapshot");
-        Assert.AreEqual("k2", new SessionStore(Path.Combine(data, "sessions.json")).Get(sid)!.UpstreamConfigChoices!["model"]);
+        Assert.AreEqual("k2", new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get(sid)!.UpstreamConfigChoices!["model"]);
         await using var next = HostTests.Next(data, hosts, null, adapter);
         try
         {
             await using var again = await TestClient.ConnectAsync(next, agent: "codex-acp");
             await LinkHarness.Until(() => next.Agents["codex-acp"].RouteOf(sid) is not null, "surviving host accepted");
-            await LinkHarness.Until(() => new SessionStore(Path.Combine(data, "sessions.json")).Get(sid)?.UpstreamConfigChoices?.GetValueOrDefault("model") == "k4", "snapshot persisted");
-            var saved = new SessionStore(Path.Combine(data, "sessions.json")).Get(sid)!.UpstreamConfigChoices!;
+            await LinkHarness.Until(() => new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get(sid)?.UpstreamConfigChoices?.GetValueOrDefault("model") == "k4", "snapshot persisted");
+            var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get(sid)!.UpstreamConfigChoices!;
             Assert.IsFalse(saved.ContainsKey("mode"));
             lock (adapter.Methods)
             {

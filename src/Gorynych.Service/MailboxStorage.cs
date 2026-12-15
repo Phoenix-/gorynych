@@ -17,18 +17,15 @@ internal static class MailboxStorage
             if (marker.Found)
             {
                 FinishImport(source, marker.Hash);
-                return new MailboxStore(source, clock: clock, sqliteDatabase: database);
+                return new MailboxStore(database, clock: clock);
             }
             byte[]? bytes;
             try { bytes = File.ReadAllBytes(source); }
             catch (FileNotFoundException) { bytes = null; }
             if (File.Exists(source + ".migrated")) throw new IOException("Mailbox backup exists without an import marker");
             var hash = bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes));
-            if (bytes is not null) Validate(bytes);
-            var legacy = new MailboxStore(source, clock: clock, legacyBytes: bytes, providedLegacyBytes: true);
-            legacy.ValidateSqliteIndexesForImport();
-            var snapshot = legacy.SnapshotForImport();
             var backend = new SqliteMailboxBackend(database, clock); var empty = backend.Load();
+            var snapshot = bytes is null ? empty : MailboxStore.PrepareImport(database, Validate(bytes), clock);
             if ((long)empty["next"]! != 0 || empty["entries"]!.AsArray().Count != 0 || empty["assignments"]!.AsObject().Count != 0 ||
                 empty["machineReceipts"]!.AsObject().Count != 0 || empty["machineOutbounds"]!.AsObject().Count != 0 || empty["holdNoticeLedger"]!.AsObject().Count != 0)
                 throw new InvalidDataException("Mailbox data exists without an import marker");
@@ -43,7 +40,7 @@ internal static class MailboxStorage
             });
             afterCommit?.Invoke();
             FinishImport(source, hash);
-            return new MailboxStore(source, clock: clock, sqliteDatabase: database);
+            return new MailboxStore(database, clock: clock);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or SqliteException or InvalidOperationException or ArgumentException or FormatException)
         {
@@ -60,7 +57,7 @@ internal static class MailboxStorage
         return reader.Read() ? (true, reader.IsDBNull(0) ? null : reader.GetString(0)) : (false, null);
     }
 
-    static void Validate(byte[] bytes)
+    static JsonObject Validate(byte[] bytes)
     {
         using var stream = new MemoryStream(bytes, writable: false);
         using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
@@ -82,6 +79,7 @@ internal static class MailboxStorage
         }
         foreach (var name in new[] { "assignments", "machineReceipts", "machineOutbounds", "holdNoticeLedger" })
             if (root[name] is not null && root[name] is not JsonObject) throw new InvalidDataException($"Invalid mailbox {name}");
+        return root;
     }
 
     static void ValidateNodes(JsonNode? node)

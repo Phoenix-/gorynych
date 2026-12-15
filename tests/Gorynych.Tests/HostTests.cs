@@ -707,7 +707,7 @@ public sealed class HostTests
             await LinkHarness.Until(() => service.Agents["codex-acp"].RouteOf("s1")?.HostId == "new-host", "replacement route");
             bool Persisted()
             {
-                try { return new SessionStore(Path.Combine(data, "sessions.json")).Get("s1")?.UpstreamConfigChoices?.GetValueOrDefault("model") == "new"; }
+                try { return new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("s1")?.UpstreamConfigChoices?.GetValueOrDefault("model") == "new"; }
                 catch (IOException) { return false; }
             }
             await LinkHarness.Until(Persisted, "replacement snapshot persisted");
@@ -716,7 +716,7 @@ public sealed class HostTests
             Assert.AreEqual("new", (string?)feed.State()["configOptions"]![0]!["currentValue"]);
             Assert.AreEqual("full", (string?)feed.State()["configOptions"]![1]!["currentValue"]);
             Assert.IsFalse(feed.ReminderModeUncertain);
-            Assert.AreEqual("new", new SessionStore(Path.Combine(data, "sessions.json")).Get("s1")!.UpstreamConfigChoices!["model"]);
+            Assert.AreEqual("new", new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("s1")!.UpstreamConfigChoices!["model"]);
         }
         finally
         {

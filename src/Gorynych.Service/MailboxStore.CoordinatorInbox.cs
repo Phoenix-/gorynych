@@ -10,9 +10,6 @@ internal sealed partial class MailboxStore
 
     internal static bool IsCoordinatorItem(JsonObject item) => IsCoordinatorNotice(item);
 
-    IEnumerable<JsonObject> CoordinatorNotices(JsonObject? snapshot = null) => (snapshot ?? assignments)
-        .SelectMany(pair => new[] { pair.Value?["coordinatorPreviousNotice"], pair.Value?["coordinatorNotice"] }.OfType<JsonObject>());
-
     static JsonObject? NoticeForSequence(JsonObject? assignment, long? sequence) =>
         new[] { assignment?["coordinatorPreviousNotice"], assignment?["coordinatorNotice"] }
             .OfType<JsonObject>().FirstOrDefault(notice => (long?)notice["sequence"] == sequence);
@@ -22,15 +19,9 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            if (sqlite is not null)
-                return MergeMailboxRows(PendingSqliteRows(recipient), includeNotices ? CoordinatorSqliteRows(recipient) : [])
+            return MergeMailboxRows(PendingSqliteRows(recipient), includeNotices ? CoordinatorSqliteRows(recipient) : [])
                     .Where(item => includeNotices || item["assignmentOutcomeNotice"] is null)
                     .Take(limit).Select(item => item.DeepClone().AsObject()).ToArray();
-            return entries.OfType<JsonObject>().Concat(includeNotices ? CoordinatorNotices() : [])
-                .Where(item => (string?)item["recipient"] == recipient && IsPending(item) &&
-                    (includeNotices || item["assignmentOutcomeNotice"] is null))
-                .OrderBy(item => (long)item["sequence"]!).Take(limit)
-                .Select(item => item.DeepClone().AsObject()).ToArray();
         }
     }
 
@@ -48,7 +39,7 @@ internal sealed partial class MailboxStore
 
     internal JsonObject? PendingParentStopLift(string recipient, string parent, long after)
     {
-        lock (gate) return (sqlite is null ? entries.OfType<JsonObject>() : PendingSqliteRows(recipient)).FirstOrDefault(item =>
+        lock (gate) return PendingSqliteRows(recipient).FirstOrDefault(item =>
             (string?)item["recipient"] == recipient && (string?)item["sender"] == parent &&
             (long?)item["sequence"] > after && IsPending(item) &&
             ((bool?)item["parentMessage"] == true || (bool?)item["spawnAssignment"] == true) &&

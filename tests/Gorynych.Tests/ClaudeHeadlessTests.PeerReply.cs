@@ -110,14 +110,14 @@ public sealed partial class ClaudeHeadlessTests
             var sent = await mcp.SendRequestAsync("tools/call", new JsonObject { ["name"] = "send_message", ["arguments"] = new JsonObject { ["session_id"] = receiver, ["text"] = explicitReply ? "peer-real-reply-probe" : "ordinary peer message" } });
             var id = (string)JsonNode.Parse((string)sent!["content"]![0]!["text"]!)!["messageId"]!;
             JsonObject? source = null;
-            await LinkHarness.Until(() => { try { source = new MailboxStore(Path.Combine(data, "mailbox.json"), sqliteDatabase: Path.Combine(data, "gorynych.db")).Find(id); }
+            await LinkHarness.Until(() => { try { source = new MailboxStore(Path.Combine(data, "gorynych.db")).Find(id); }
                 catch (IOException) { return false; }
                 return enabled ? (string?)source?["peerTurn"]?["state"] == (explicitReply ? "explicit_reply_accepted" : "automatic_reply_accepted") && source?["peerTurn"]?["retentionAck"] is not null : (bool?)source?["delivered"] == true; },
                 "production launcher peer result").WaitAsync(TimeSpan.FromSeconds(40));
             Assert.AreEqual(enabled, source?["peerTurn"] is not null);
             if (enabled)
             {
-                var reports = new ReportStore(Path.Combine(data, "reports"));
+                var reports = ReportStore.ForDataDirectory(data);
                 ReportInfo? report = null;
                 await LinkHarness.Until(() => { try { report = reports.GetReport((string)source!["peerTurn"]!["retentionAck"]!); return report.PeerMailboxAck; } catch (IOException) { return false; } }, "report ACK").WaitAsync(TimeSpan.FromSeconds(15));
                 Assert.IsNotNull(report);
@@ -131,7 +131,7 @@ public sealed partial class ClaudeHeadlessTests
             {
                 var senderInputs = Path.Combine(FakeRoot, sender + ".inputs.jsonl");
                 await LinkHarness.Until(() => SafePeerInputCount(senderInputs) == 1, "exactly one fake sender input").WaitAsync(TimeSpan.FromSeconds(20));
-                await LinkHarness.Until(() => { try { var snapshot = new MailboxStore(Path.Combine(data, "mailbox.json"), sqliteDatabase: Path.Combine(data, "gorynych.db"));
+                await LinkHarness.Until(() => { try { var snapshot = new MailboxStore(Path.Combine(data, "gorynych.db"));
                     return snapshot.Read(sender, 0, 100, false).Count(e => (string?)e["replyTo"] == id) == 1; }
                     catch (IOException) { return false; } }, "exactly one durable reply").WaitAsync(TimeSpan.FromSeconds(15));
             }
@@ -604,12 +604,12 @@ public sealed partial class ClaudeHeadlessTests
             PeerServerCommand = [serviceExe, "peers", "--pipe", pipe, "--peer-turn-replies"] }, [adapter]);
         launcher.Service = service; using var stop = new CancellationTokenSource();
         var injected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var failRetained = failRetainedOnce ? 1 : 0; var writeManifest = service.ReportStorage.WriteManifest;
-        service.ReportStorage.WriteManifest = (path, json) =>
-        {
+        var failRetained = failRetainedOnce ? 1 : 0; var writeManifest = service.ReportStorage.BeforePublishForTests;
+        service.ReportStorage.BeforePublishForTests = rows =>
+        { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
             if (json.Contains("\"status\":\"retained\"", StringComparison.Ordinal) && Interlocked.Exchange(ref failRetained, 0) == 1)
             { injected.TrySetResult(); throw new IOException("fixture retained publication failure"); }
-            writeManifest(path, json);
+            writeManifest?.Invoke(rows);
         };
         var listener = PipeListener.RunAsync(service, pipe, stop.Token);
         await using var client = await TestClient.ConnectAsync(service);
@@ -720,7 +720,7 @@ public sealed partial class ClaudeHeadlessTests
                 ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = reply ? "peer-real-reply-probe" : "ordinary prompt" }),
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = peerRoute.PromptId, [GorynychProtocol.MetaReportId] = report } }).WaitAsync(TimeSpan.FromSeconds(40));
             Assert.AreEqual("end_turn", (string?)response?["stopReason"]);
-            var saved = new ReportStore(Path.Combine(data, "reports")).GetReport(report);
+            var saved = ReportStore.ForDataDirectory(data).GetReport(report);
             Assert.AreEqual("sealed", saved.ProducerEvidence); Assert.IsNotNull(saved.PeerEvidence);
             Assert.AreEqual(peerRoute.PromptId, saved.PeerEvidence.PromptId);
             if (reply)
@@ -789,8 +789,9 @@ public sealed partial class ClaudeHeadlessTests
         Assert.AreEqual(noReply ? null : "0123456789abcdef0123456789abcdef", saved.PeerEvidence.AcceptedMessageId);
         Assert.IsTrue(Guid.TryParseExact(saved.PeerEvidence.NativeUuid, "D", out _));
         Assert.IsFalse(string.IsNullOrWhiteSpace(saved.PeerEvidence.Stream));
-        var persisted = File.ReadAllText(Path.Combine(dir, "reports", "reports.json"));
-        StringAssert.Contains(persisted, "producerPeerEvidence");
+        var persisted = ReportStore.ForDataDirectory(dir).SqliteForTests.Load().OfType<JsonObject>()
+            .Single(row => (string?)row["id"] == saved.ReportId);
+        Assert.IsNotNull(persisted["producerPeerEvidence"]);
     }
 
     [TestMethod]

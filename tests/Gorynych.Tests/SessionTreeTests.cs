@@ -252,7 +252,7 @@ public sealed class SessionTreeTests
     public async Task RecoveredSpawnRetriesTemporaryOpenFailure(bool timeout)
     {
         var directory = TestDirs.New();
-        var records = new SessionStore(Path.Combine(directory, "sessions.json"));
+        var records = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json")));
         records.Update("parent", "kimi", r => { r.Cwd = Cwd; r.Draft = false; }, durable: true);
         records.Update("child", "kimi", r => { r.Cwd = Cwd; r.Draft = false; r.ParentSessionId = "parent"; }, durable: true);
         records.CommitSpawnAssignment("child", "spawn-retry", "recover the work");
@@ -282,10 +282,9 @@ public sealed class SessionTreeTests
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");
         var fail = false;
-        var store = new SessionStore(path) { WriteFile = (p, text, _) =>
+        var store = new SessionStore(TestDirs.StoragePath(path)) { BeforeWriteForTests = _ =>
         {
             if (fail) throw new IOException("disk unavailable");
-            File.WriteAllText(p, text);
         } };
         store.Update("child", "claude", r => { r.Draft = true; r.ParentSessionId = "parent"; });
         var notices = 0;
@@ -295,10 +294,10 @@ public sealed class SessionTreeTests
         Assert.IsNull(store.Get("child")!.SpawnAssignmentId);
         Assert.IsTrue(store.Get("child")!.Draft);
         Assert.AreEqual(0, notices);
-        Assert.IsNull(new SessionStore(path).Get("child")!.SpawnAssignmentId);
+        Assert.IsNull(new SessionStore(TestDirs.StoragePath(path)).Get("child")!.SpawnAssignmentId);
         fail = false;
         store.CommitSpawnAssignment("child", "assignment");
-        Assert.AreEqual("assignment", new SessionStore(path).Get("child")!.SpawnAssignmentId);
+        Assert.AreEqual("assignment", new SessionStore(TestDirs.StoragePath(path)).Get("child")!.SpawnAssignmentId);
     }
 
     [TestMethod]
@@ -310,14 +309,13 @@ public sealed class SessionTreeTests
         await using var client = await TestClient.ConnectAsync(conductor, "zed");
         var parent = await NewPromptedAsync(client, "claude", "Coordinate work");
         var attempted = false;
-        conductor.Store.WriteFile = (path, json, retry) =>
+        conductor.Store.BeforeWriteForTests = rows =>
         {
-            if (json.Contains("\"spawnAssignmentId\"", StringComparison.Ordinal))
+            if (rows.Any(row => row.SpawnAssignmentId is not null))
             {
                 attempted = true;
                 throw new IOException("injected assignment write failure");
             }
-            AtomicFile.WriteAllText(path, json, retry: retry);
         };
         var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => SpawnAsync(client, parentAgent.Tokens[parent],
             new JsonObject { ["agent"] = "kimi", ["prompt"] = "Implement the change" }));
@@ -325,7 +323,7 @@ public sealed class SessionTreeTests
         StringAssert.Contains(error.Message, "injected assignment write failure");
         Assert.AreEqual(0, childAgent.Prompts.Count);
         Assert.IsNull(conductor.Store.Get("kimi-1"));
-        Assert.IsNull(new SessionStore(Path.Combine((string)conductor.Status()["dataDirectory"]!, "sessions.json")).Get("kimi-1"));
+        Assert.IsNull(new SessionStore(TestDirs.StoragePath(Path.Combine((string)conductor.Status()["dataDirectory"]!, "sessions.json"))).Get("kimi-1"));
         Assert.IsFalse(client.Snapshot().Any(u => u["_meta"]?[GorynychProtocol.MetaAssignmentId] is not null));
     }
 
@@ -537,7 +535,7 @@ public sealed class SessionTreeTests
         conductor.BeforeSpawnAssignmentClaim = () => { claimEntered.Set(); if (!claimRelease.Wait(TimeSpan.FromSeconds(20))) throw new IOException("claim barrier timeout"); };
         childAgent.BeforeResume = async _ => { historyEntered.TrySetResult(); await historyRelease.Task; };
         Task<JsonNode?>? history = null;
-        var originalWriter = conductor.ReportStorage.WriteManifest;
+        var originalWriter = conductor.ReportStorage.BeforePublishForTests;
         var cleanupAttempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
@@ -547,17 +545,17 @@ public sealed class SessionTreeTests
             var rpc = conductor.Agents["kimi"].RouteOf(child)!.Rpc;
             history = rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = child, ["cwd"] = directory, ["mcpServers"] = new JsonArray() });
             await historyEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            if (failReportCleanup) conductor.ReportStorage.WriteManifest = (_, _) => { cleanupAttempted.TrySetResult(); throw new IOException("report cleanup fault"); };
+            if (failReportCleanup) conductor.ReportStorage.BeforePublishForTests = _ => { cleanupAttempted.TrySetResult(); throw new IOException("report cleanup fault"); };
             claimRelease.Set();
             await LinkHarness.Until(() => (string?)conductor.Store.FindSpawnAssignment(assignment, parent)?["delivery"] == "not_started", "host refusal recorded").WaitAsync(TimeSpan.FromSeconds(20));
             if (failReportCleanup) await cleanupAttempted.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            var saved = new SessionStore(Path.Combine(directory, "sessions.json")).FindSpawnAssignment(assignment, child)!;
+            var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).FindSpawnAssignment(assignment, child)!;
             Assert.AreEqual("open", (string?)saved["status"]);
             Assert.AreEqual((string?)saved["reportId"], (string?)saved["hostRefusalReportId"]);
             Assert.IsNotNull(saved["hostRefusalReportId"]);
             Assert.AreEqual(0, Prompts(childAgent, child).Length, "host refused before native prompt input");
         }
-        finally { conductor.ReportStorage.WriteManifest = originalWriter; claimRelease.Set(); historyRelease.TrySetResult(); }
+        finally { conductor.ReportStorage.BeforePublishForTests = originalWriter; claimRelease.Set(); historyRelease.TrySetResult(); }
         if (history is not null) await history.WaitAsync(TimeSpan.FromSeconds(20));
     }
 
@@ -576,7 +574,7 @@ public sealed class SessionTreeTests
         var spawned = await SpawnAsync(client, parentAgent.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "native error" });
         var child = (string)spawned!["sessionId"]!; var assignment = (string)spawned["assignmentId"]!;
         await LinkHarness.Until(() => (string?)conductor.Store.FindSpawnAssignment(assignment, parent)?["delivery"] == "failed", "native failure persisted").WaitAsync(TimeSpan.FromSeconds(20));
-        var saved = new SessionStore(Path.Combine(directory, "sessions.json")).FindSpawnAssignment(assignment, child)!;
+        var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).FindSpawnAssignment(assignment, child)!;
         Assert.IsNull(saved["hostRefusalReportId"]);
         Assert.AreEqual(1, Prompts(childAgent, child).Length, "native adapter received exactly one prompt");
     }
@@ -942,7 +940,8 @@ public sealed class SessionTreeTests
         for (var i = 0; i < 30; i++)
             await kimi.Adapter.Current!.Update(id, new SessionInfoUpdate { Title = $"Docs, take {i}" });
 
-        await Until(() => zed.ChangeLog().Count(l => l == $"updated {id}") >= 30, "every rename, well within the stuck client's 15 s");
+        await LinkHarness.Until(() => zed.ChangeLog().Count(l => l == $"updated {id}") >= 30,
+            "every rename before the stuck client times out", ms: 12_000);
         toService.Writer.Complete();
         await stuckServed.WaitAsync(TimeSpan.FromSeconds(5));
     }
@@ -1014,11 +1013,10 @@ public sealed class SessionTreeTests
             var spawned = await SpawnAsync(client, claude.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "initial" }).WaitAsync(TimeSpan.FromSeconds(10));
             var child = (string)spawned!["sessionId"]!;
             kimi.BeforeResume = _ => throw new JsonRpcException(JsonRpcException.InternalError, "failed before native dispatch");
-            first.ReportStorage.WriteManifest = (path, json) =>
-            {
+            first.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"status\":\"pending\"", StringComparison.Ordinal) && json.Contains("\"outcome\":\"not_started\"", StringComparison.Ordinal))
                     throw new IOException("injected result publication failure");
-                AtomicFile.WriteAllText(path, json);
             };
             await kimi.Adapter.Current!.Rpc.DisposeAsync();
             await Until(() => !first.Agents["kimi"].IsRunning && !first.Agents["kimi"].IsLive(child), "child adapter exited");
@@ -1089,20 +1087,33 @@ public sealed class SessionTreeTests
         var kimi = new LifecycleAgent("kimi", canDelete: true);
         var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         kimi.BeforePrompt = _ => hold.Task;
-        await using var conductor = Conductor(TimeSpan.FromMilliseconds(1500), claude.Adapter, kimi.Adapter);
+        var time = new ManualTime();
+        var interval = TimeSpan.FromSeconds(10);
+        await using var conductor = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(),
+            ServiceId = "t",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
+            ActivityNoticeInterval = interval,
+            Time = time,
+        }, [claude.Adapter, kimi.Adapter]);
         await using var zed = await TestClient.ConnectAsync(conductor, "zed");
         var parent = await NewPromptedAsync(zed, "claude", "Coordinate the release");
         var child = (string)(await SpawnAsync(zed, claude.Tokens[parent], new JsonObject { ["agent"] = "kimi", ["prompt"] = "Fix the flaky test", ["title"] = "Flaky test" }))!["sessionId"]!;
         await Until(() => zed.ChangeLog().Contains($"added {child}") && Prompts(kimi, child).Length == 1, "the child and its first prompt");
 
         // The first prompt's activity right after "added" waits for the end of the interval.
-        await Task.Delay(300);
+        var beforeDelete = await NewPromptedAsync(zed, "claude", "Marker before deletion");
+        await Until(() => zed.ChangeLog().Contains($"added {beforeDelete}"), "the notice before deletion");
         Assert.IsFalse(zed.ChangeLog().Contains($"updated {child}"), string.Join(", ", zed.ChangeLog()));
 
         // Deleted before that notice is due: nothing follows "removed".
         await zed.Rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete, new JsonObject { ["sessionId"] = child });
         hold.SetResult();
-        await Task.Delay(1800);
+        await conductor.BackgroundTurnsIdleAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        time.Advance(interval);
+        var afterDelete = await NewPromptedAsync(zed, "claude", "Marker after deletion");
+        await Until(() => zed.ChangeLog().Contains($"added {afterDelete}"), "the notice after deletion");
         var mine = zed.ChangeLog().Where(l => l.EndsWith(" " + child, StringComparison.Ordinal)).ToArray();
         CollectionAssert.AreEqual(new[] { $"added {child}", $"removed {child}" }, mine, string.Join(", ", mine));
     }

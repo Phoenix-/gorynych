@@ -63,7 +63,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
   run the task, or let a client in the user's session start the service.
 - Data: `%LOCALAPPDATA%\Gorynych` (`--data` overrides): `settings.json` (optional per-machine
   service options, separate from `session-defaults.json`), `service.json` (the persistent
-  service ID), `sessions.json` (the overlay), `journal/`, `claude/` (the Claude adapter's
+  service ID), `gorynych.db` (including the session overlay), `journal/`, `claude/` (the Claude adapter's
   session list and `channels.json`, the person's answer about development channels),
   `host.token` (what proves an [adapter host](#adapter-hosts) to the service), `logs/`
   (`service-<date>.log`, and `host-<adapter>-<date>.log` for each host), `maintenance.json` (the
@@ -866,8 +866,8 @@ Claude also supports live delivery as described below. See
 [Queued report outbox](#queued-report-outbox-iteration-2-c3a).
 The report index in `gorynych.db` is shared by service and host processes. Report bodies and
 capture spools remain files, with the existing producer leases and staged publication. On
-cutover the service imports `reports.json` and `id-sequence.json` together, once older hosts
-and producer leases are gone; until then the JSON manifest remains authoritative. Takeover scans one inventory snapshot, rechecks
+cutover the service imports `reports.json` and `id-sequence.json` together once older hosts
+have exited and producer leases are released. A blocked migration gate stops startup. Takeover scans one inventory snapshot, rechecks
 recovery candidates, and refreshes the snapshot if the manifest changed before computing host
 replay cursors. The service logs manifest lock waits or holds of at least one second and host
 takeovers of at least five seconds.
@@ -1558,7 +1558,7 @@ service does the safety part; the command only waits and reports.
 ACP clients may create sessions before the person types anything: Zed sends `session/new`
 whenever a thread view opens and quits without `session/close`
 ([external-clients.md](external-clients.md)). A session made by `session/new` is a **draft**
-until its first `session/prompt` or mailbox message. Ending a draftchannel). Ending a draft is written to `sessions.json` before anything reaches the agent; if
+until its first `session/prompt` or mailbox message. Ending a draft is committed to SQLite before anything reaches the agent. If
 that write fails the prompt is refused, because a draft left in the file is swept at the next
 start.
 
@@ -2181,10 +2181,9 @@ a title that never arrives leaves the provisional one.
 
 The service imports the former `sessions.json` in one SQLite transaction and renames it
 `sessions.json.migrated` after commit. A missing clean-shutdown marker or a surviving old host
-holding a candidate slot defers import until a later service start; the JSON store remains active
-in the meantime. The marker is consumed at startup and written only after the overlay was flushed
-on a clean shutdown. New hosts read the committed backend. [Storage](storage.md) describes the gate
-and recovery.
+holding a candidate slot prevents startup while the legacy overlay needs import. The service
+consumes the marker after import and writes it only after the overlay is flushed on a clean
+shutdown. New hosts read SQLite. [Storage](storage.md#per-domain-cutover) describes recovery.
 
 Session updates write affected records and assignment receipts in transactions. A failed ordinary
 write stays in memory for the next write; durable spawn changes commit before they are visible. A

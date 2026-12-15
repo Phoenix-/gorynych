@@ -1,79 +1,82 @@
 namespace Gorynych.Service;
 
-// Select once per conductor. New hosts choose from the durable marker on every read.
+// Only service startup imports legacy sessions. Hosts use the committed SQLite store.
 internal static class SessionStorage
 {
     internal static SessionStore Open(string directory, IEnumerable<string> adapters,
         Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot,
         Action<string>? log = null, bool previousClean = false)
     {
-        try { return OpenCore(directory, adapters, hostIsAlive, currentSlot, log, previousClean); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
+        try
+        {
+            CheckLegacySessions(directory, () => ReadForMigration(directory), adapters, hostIsAlive, currentSlot, previousClean);
+            return Import(directory);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
         {
             log?.Invoke($"sessions: could not open or migrate storage: {error.Message}; inspect the data folder before restarting");
             throw;
         }
     }
 
-    static SessionStore OpenCore(string directory, IEnumerable<string> adapters,
-        Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot, Action<string>? log, bool previousClean)
+    internal static void CheckLegacySessions(string directory, Func<IReadOnlyList<SessionRecord>> readSessions, IEnumerable<string> adapters,
+        Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot, bool previousClean)
     {
         var source = Path.Combine(directory, "sessions.json");
         var db = Path.Combine(directory, "gorynych.db");
-        if (SqliteSessionBackend.HasImportMarker(db))
-            return new SessionStore(source, SqliteSessionBackend.Import(db, source));
-
-        var legacy = new SessionStore(source);
-        if (!CanCutOver(legacy, adapters, hostIsAlive, currentSlot, previousClean, "sessions", log)) return legacy;
-        return new SessionStore(source, SqliteSessionBackend.Import(db, source));
+        if (File.Exists(source) && !SqliteSessionBackend.HasImportMarker(db))
+            RequireCutover(readSessions(), adapters, hostIsAlive, currentSlot, previousClean, "sessions");
     }
 
-    internal static bool CanCutOver(SessionStore sessions, IEnumerable<string> adapters,
+    internal static SessionStore Import(string directory) => new(SqliteSessionBackend.Import(
+        Path.Combine(directory, "gorynych.db"), Path.Combine(directory, "sessions.json")));
+
+    internal static IReadOnlyList<SessionRecord> ReadForMigration(string directory)
+    {
+        var db = Path.Combine(directory, "gorynych.db");
+        return SqliteSessionBackend.HasImportMarker(db)
+            ? new SqliteSessionBackend(db).ReadAll(readOnly: true)
+            : SqliteSessionBackend.PrepareImport(Path.Combine(directory, "sessions.json")).Records;
+    }
+
+    internal static void RequireCutover(IEnumerable<SessionRecord> sessions, IEnumerable<string> adapters,
         Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot,
-        bool previousClean, string domain, Action<string>? log = null)
+        bool previousClean, string domain)
     {
         if (!previousClean)
-        {
-            log?.Invoke($"{domain}: previous exit was not clean; {domain} stay on JSON until a clean restart");
-            return false;
-        }
+            throw Deferred(domain, "the previous exit was not clean. Start the previous service version and shut it down cleanly, then retry with this version");
         var known = adapters.ToHashSet(StringComparer.Ordinal);
         var candidates = known.Select(adapter => (Adapter: adapter, Slot: ""))
-            .Concat(sessions.All().Where(record => record.HostOf is not null || record.HostSlot is not null)
+            .Concat(sessions.Where(record => record.HostOf is not null || record.HostSlot is not null)
                 .Select(record => (Adapter: record.Agent, Slot: record.HostSlot ?? "")))
             .Distinct();
         foreach (var (adapter, slot) in candidates)
         {
             if (!known.Contains(adapter))
-            {
-                log?.Invoke($"{domain}: SQLite migration deferred: cannot verify host for unknown adapter {adapter}; restart when it is resolved");
-                return false;
-            }
+                throw Deferred(domain, $"cannot verify host for unknown adapter {adapter}. Resolve it and try starting the service again");
             var current = currentSlot(adapter);
             if (current is not null && (slot == current || slot.StartsWith(current + ".", StringComparison.Ordinal))) continue;
             bool alive;
             try { alive = hostIsAlive(adapter, slot); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
             {
-                log?.Invoke($"{domain}: SQLite migration deferred: could not check host {adapter} slot '{slot}' ({error.Message}); restart when it is resolved");
-                return false;
+                throw Deferred(domain, $"could not check host {adapter} slot '{slot}' ({error.Message}). Resolve it and try starting the service again");
             }
             if (!alive) continue;
-            log?.Invoke($"{domain}: SQLite migration deferred: old host {adapter} slot '{slot}' is still alive; restart the service when it is idle");
-            return false;
+            throw Deferred(domain, $"old host {adapter} slot '{slot}' is still alive. Start the service again once old hosts have exited");
         }
-        return true;
     }
 
-    internal static bool ConsumeCleanMarker(string directory)
+    internal static IOException Deferred(string domain, string reason) => new($"{domain}: SQLite migration deferred because {reason}");
+
+    internal static bool HasCleanMarker(string directory)
     {
         var path = Path.Combine(directory, "sessions.clean");
-        string value;
-        try { value = File.ReadAllText(path); }
+        try { return File.ReadAllText(path) == "1\n"; }
         catch (FileNotFoundException) { return false; }
-        File.Delete(path);
-        return value == "1\n";
     }
+
+    internal static void ConsumeCleanMarker(string directory) => File.Delete(Path.Combine(directory, "sessions.clean"));
 
     internal static void WriteCleanMarker(string directory)
     {
@@ -93,26 +96,10 @@ internal static class SessionStorage
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    internal static SessionRecord? ReadForHost(string directory, string sessionId, Action? afterFirstCheck = null,
-        Func<SessionRecord?>? readLegacyForTests = null)
+    internal static SessionRecord? ReadForHost(string directory, string sessionId)
     {
         var db = Path.Combine(directory, "gorynych.db");
-        if (SqliteSessionBackend.HasImportMarker(db)) return new SqliteSessionBackend(db).ReadAll(sessionId).SingleOrDefault();
-        afterFirstCheck?.Invoke();
-        SessionRecord? old;
-        try
-        {
-            old = readLegacyForTests is null
-                ? new SessionStore(Path.Combine(directory, "sessions.json")).Get(sessionId)
-                : readLegacyForTests();
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            // The file may have been renamed between File.Exists and File.ReadAllText.
-            if (SqliteSessionBackend.HasImportMarker(db)) return new SqliteSessionBackend(db).ReadAll(sessionId).SingleOrDefault();
-            throw;
-        }
-        // A new host can straddle cutover: retry from the committed DB if the JSON was renamed.
-        return SqliteSessionBackend.HasImportMarker(db) ? new SqliteSessionBackend(db).ReadAll(sessionId).SingleOrDefault() : old;
+        if (!SqliteSessionBackend.HasImportMarker(db)) throw new IOException("Sessions are not imported. Start the service before adapter hosts");
+        return new SqliteSessionBackend(db).ReadAll(sessionId, readOnly: true).SingleOrDefault();
     }
 }

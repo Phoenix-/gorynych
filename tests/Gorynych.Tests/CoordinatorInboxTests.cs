@@ -13,13 +13,11 @@ public sealed class CoordinatorInboxTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void BlockedNoticeIsDeduplicatedAndReopenSupersedesOnlyUnstarted(bool sqlite)
+    public void BlockedNoticeIsDeduplicatedAndReopenSupersedesOnlyUnstarted()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
-        var box = new MailboxStore(path, sqliteDatabase: db);
+        var db = Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db");
+        var box = new MailboxStore(db);
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
         JsonObject Change(long revision, string operation, string state, string text) =>
@@ -32,13 +30,13 @@ public sealed class CoordinatorInboxTests
         Change(2, "again", "blocked", "still waiting");
         Assert.AreEqual((long?)original["sequence"], (long?)box.ReadManagedQueue("owner", 8).Single()["sequence"]);
         Change(3, "reopen", "open", "");
-        Assert.AreEqual(0, new MailboxStore(path, sqliteDatabase: db).ReadManagedQueue("owner", 8).Count);
+        Assert.AreEqual(0, new MailboxStore(db).ReadManagedQueue("owner", 8).Count);
         Change(4, "block2", "blocked", "another obstacle");
         var second = box.ReadManagedQueue("owner", 8).Single();
         Assert.IsTrue((long)second["sequence"]! > (long)original["sequence"]!);
         Assert.IsTrue(box.TryStartCoordinatorBatch([second]));
         Change(5, "reopen2", "open", "");
-        box = new MailboxStore(path, sqliteDatabase: db);
+        box = new MailboxStore(db);
         Assert.IsFalse(box.TryStartCoordinatorBatch(box.ReadManagedQueue("owner", 8)));
         box.FailCoordinatorNotice(second, "lost", true);
         Assert.AreEqual("uncertain", (string?)box.FindAssignment("task", "owner")!["coordinatorNotice"]!["delivery"]);
@@ -51,7 +49,7 @@ public sealed class CoordinatorInboxTests
     [DataRow("completed")]
     public void TerminalTransitionSupersedesUnstartedBlockedNotice(string outcome)
     {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var box = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
         box.TransitionAssignment("task", "child", 1, "block", "blocked", "obstacle", generation: generation);
@@ -66,7 +64,7 @@ public sealed class CoordinatorInboxTests
     public void BatchClaimSurvivesRestartWithoutReplay()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var box = new MailboxStore(path);
+        var box = new MailboxStore(TestDirs.StoragePath(path));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
@@ -77,7 +75,7 @@ public sealed class CoordinatorInboxTests
         var batch = box.ReadManagedQueue("owner", 8);
         Assert.AreEqual(2, batch.Count);
         Assert.IsTrue(box.TryStartCoordinatorBatch(batch));
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         var retained = box.ReadManagedQueue("owner", 8);
         Assert.AreEqual(2, retained.Count);
         Assert.IsTrue(retained.All(item => (bool?)item["started"] == true));
@@ -92,7 +90,7 @@ public sealed class CoordinatorInboxTests
     public void InFlightFallbackDoesNotLoseLaterOutcome()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json");
-        var box = new MailboxStore(path);
+        var box = new MailboxStore(TestDirs.StoragePath(path));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
@@ -105,12 +103,12 @@ public sealed class CoordinatorInboxTests
         Assert.AreEqual("unsupervised", (string?)queued[0]["kind"]);
         Assert.AreEqual("outcome", (string?)queued[1]["kind"]);
         box.CompleteCoordinatorBatch([old]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         var later = box.ReadManagedQueue("owner", 8).Single();
         Assert.AreEqual("outcome", (string?)later["kind"]);
         Assert.IsTrue(box.TryStartCoordinatorBatch([later]));
         box.CompleteCoordinatorBatch([later]);
-        Assert.AreEqual(0, new MailboxStore(path).ReadManagedQueue("owner", 8).Count);
+        Assert.AreEqual(0, new MailboxStore(TestDirs.StoragePath(path)).ReadManagedQueue("owner", 8).Count);
     }
 
     [TestMethod]
@@ -253,7 +251,7 @@ public sealed class CoordinatorInboxTests
     public void ReverseReportAcknowledgementsKeepLatestAllocatedReportAndNotice()
     {
         var directory = TestDirs.New(); var path = Path.Combine(directory, "mailbox.json");
-        var box = new MailboxStore(path); var reports = new ReportStore(Path.Combine(directory, "reports"));
+        var box = new MailboxStore(TestDirs.StoragePath(path)); var reports = new ReportStore(Path.Combine(directory, "reports"));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var gen = (string)box.FindAssignment("task", "child")!["generation"]!;
@@ -272,7 +270,7 @@ public sealed class CoordinatorInboxTests
         box.TransitionAssignment("task", "child", 1, "done", "completed", "finished", generation: gen);
         Assert.IsTrue(box.RecordCoordinatorReport("task", gen, "child", "owner", resumed));
         Assert.IsTrue(box.RecordCoordinatorReport("task", gen, "child", "owner", initial));
-        box = new MailboxStore(path); var row = box.FindAssignment("task", "owner")!;
+        box = new MailboxStore(TestDirs.StoragePath(path)); var row = box.FindAssignment("task", "owner")!;
         Assert.AreEqual(resumed, (string?)row["latestReportId"]);
         Assert.AreEqual(true, (bool?)row["coordinatorReportObserved"], "older initial report fact is still recorded");
         Assert.AreEqual(resumed, (string?)box.ReadManagedQueue("owner", 8).Single()["reportId"]);
@@ -287,7 +285,7 @@ public sealed class CoordinatorInboxTests
     [DataRow(false)]
     public void ReportAckAndExactBoundaryCommute(bool ackFirst)
     {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(TestDirs.StoragePath(path));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var gen = (string)box.FindAssignment("task", "owner")!["generation"]!;
@@ -301,7 +299,7 @@ public sealed class CoordinatorInboxTests
             Boundary();
         }
         else { Boundary(); Ack(); }
-        box = new MailboxStore(path); var row = box.FindAssignment("task", "owner")!;
+        box = new MailboxStore(TestDirs.StoragePath(path)); var row = box.FindAssignment("task", "owner")!;
         Assert.AreEqual("report", (string?)row["latestReportId"]);
         Assert.AreEqual(42L, (long?)row["coordinatorRouteEpoch"]);
         Assert.AreEqual("host", (string?)row["coordinatorHostId"]);
@@ -311,7 +309,7 @@ public sealed class CoordinatorInboxTests
     [TestMethod]
     public void ExactBoundaryRepairsEarlierIncompleteMarker()
     {
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var box = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var gen = (string)box.FindAssignment("task", "owner")!["generation"]!;
@@ -327,12 +325,12 @@ public sealed class CoordinatorInboxTests
     [DataRow(true)]
     public void ReportWithoutBoundaryRecoveryNeverAuthorizesAuto(bool terminalNotEnded)
     {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(TestDirs.StoragePath(path));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var gen = (string)box.FindAssignment("task", "owner")!["generation"]!;
         Assert.IsTrue(box.RecordCoordinatorReport("task", gen, "child", "owner", "report", terminalNotEnded: terminalNotEnded));
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         if (!terminalNotEnded) Assert.IsTrue(box.RecoverCoordinatorReportWithoutBoundary("task", gen, "child", "owner"));
         Assert.AreEqual("report_only", (string?)box.ReadManagedQueue("owner", 8).Single()["kind"]);
 
@@ -341,18 +339,18 @@ public sealed class CoordinatorInboxTests
     [TestMethod]
     public void PreviouslySupervisedTurnCanBeRecoveredOnceAfterReopen()
     {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(TestDirs.StoragePath(path));
         box.Accept("task", "owner", "child", "work", delegation: true, coordinatorLifecycle: true);
         box.MarkStarted("task", "child"); box.MarkDelivered("task", "child");
         var generation = (string)box.FindAssignment("task", "owner")!["generation"]!;
         Assert.IsFalse(box.RecordCoordinatorInitialTurn("task", generation, "child", "owner", supervision: true));
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual(1, box.CoordinatorSupervisionInventory().Length);
         Assert.IsTrue(box.RecordCoordinatorInitialTurn("task", generation, "child", "owner", supervision: false));
         var notice = box.ReadManagedQueue("owner", 8).Single();
         Assert.AreEqual("unsupervised", (string?)notice["kind"]);
         Assert.IsTrue(box.TryStartCoordinatorBatch([notice])); box.CompleteCoordinatorBatch([notice]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.IsFalse(box.RecordCoordinatorInitialTurn("task", generation, "child", "owner", supervision: false));
         Assert.AreEqual(0, box.CoordinatorSupervisionInventory().Length);
         Assert.AreEqual(0, box.ReadManagedQueue("owner", 8).Count);

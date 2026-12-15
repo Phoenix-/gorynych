@@ -28,7 +28,7 @@ public sealed class AssignmentApiTests
             async Task<string> New() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = dir, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "kimi" } })).SessionId;
             parent = await New(); child = await New();
-            first.Store.Update(parent, "kimi", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+            first.Store.Update(parent, "kimi", r => { r.Draft = false; r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow }; });
             first.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; r.Draft = false; });
             if (source == "spawn") first.Store.CommitSpawnAssignment(child, "revision-task");
             else { first.ReplyMailbox.Accept("revision-task", parent, child, "work", delegation: true, coordinatorLifecycle: coordinator); first.ReplyMailbox.MarkStarted("revision-task", child); first.ReplyMailbox.MarkDelivered("revision-task", child); }
@@ -143,8 +143,8 @@ public sealed class AssignmentApiTests
             service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
             service.Store.CommitSpawnAssignment(child, "restart-task");
             generation = (string)service.Store.FindSpawnAssignment("restart-task", child)!["generation"]!;
-            var write = service.ReplyMailbox.WriteFile;
-            service.ReplyMailbox.WriteFile = (_, _) => throw new IOException("injected mailbox failure");
+            var write = service.ReplyMailbox.SqliteForTests.BeforeCommitForTests;
+            service.ReplyMailbox.SqliteForTests.BeforeCommitForTests = () => throw new IOException("injected mailbox failure");
             try
             {
                 await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject { ["source"] = "spawn",
@@ -153,7 +153,7 @@ public sealed class AssignmentApiTests
                     ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[child] } });
                 Assert.AreEqual("pending", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation + ":2"]?["state"]);
             }
-            finally { service.ReplyMailbox.WriteFile = write; }
+            finally { service.ReplyMailbox.SqliteForTests.BeforeCommitForTests = write; }
         }
         await service.DisposeAsync();
         var freshAgent = new LifecycleAgent("kimi", canDelete: true);
@@ -323,10 +323,10 @@ public sealed class AssignmentApiTests
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, staleGeneration));
         Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("shared-id", otherChild)!["status"]);
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(parent, good)));
-        var assignmentWriter = service.ReplyMailbox.WriteFile;
-        service.ReplyMailbox.WriteFile = (_, _) => throw new IOException("assignment write fault");
+        var assignmentWriter = service.ReplyMailbox.SqliteForTests.BeforeCommitForTests;
+        service.ReplyMailbox.SqliteForTests.BeforeCommitForTests = () => throw new IOException("assignment write fault");
         try { await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, good))); }
-        finally { service.ReplyMailbox.WriteFile = assignmentWriter; }
+        finally { service.ReplyMailbox.SqliteForTests.BeforeCommitForTests = assignmentWriter; }
         Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("shared-id", otherChild)!["status"]);
         var completed = await Call(GorynychProtocol.MethodUpdateAssignment, Update(otherChild, good));
         Assert.AreEqual("completed", (string?)completed!["status"]); Assert.AreEqual(good, (string?)completed["outcomeReportId"]);

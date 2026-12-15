@@ -306,10 +306,10 @@ remains the local trust boundary.
 
 ## Persistence and failure
 
-The conductor stores mailbox state in the data folder's `gorynych.db`. On first startup it
-imports `mailbox.json` in one transaction and renames the original to `mailbox.json.migrated`;
-an interrupted rename is finished on restart. Hosts do not open the mailbox file: they use
-the conductor's peers service. An invalid source or conflicting backup stops import with a diagnostic.
+The conductor stores mailbox state in the data folder's `gorynych.db`. It imports a legacy
+`mailbox.json` in one transaction and renames the original to `mailbox.json.migrated`.
+An interrupted rename is finished on restart. Hosts access the mailbox through the conductor's
+peers service. An invalid source or conflicting backup stops startup with a diagnostic.
 
 The mailbox retains at most 5000 entries, 32 MiB of logical UTF-8 entry data and 90 days of
 terminal history. Entries accept at most 32000 text characters. Admission and periodic cleanup

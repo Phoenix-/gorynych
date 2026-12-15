@@ -58,7 +58,7 @@ public sealed class StopSessionTests
         await cancelled.Task.WaitAsync(Wait);
         var hold = service.Store.Get(child)!.Hold!;
         Assert.AreEqual("parent", hold.Owner); Assert.AreEqual(parent, hold.Parent); Assert.AreEqual("wrong direction", hold.Reason);
-        var saved = new SessionStore(Path.Combine(directory, "sessions.json")).Get(child)!.Hold!;
+        var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).Get(child)!.Hold!;
         Assert.AreEqual(parent, saved.Parent); Assert.AreEqual(hold.Since, saved.Since); Assert.AreEqual(hold.Sequence, saved.Sequence);
         var after = service.Store.FindSpawnAssignment(assignmentId, parent)!;
         Assert.AreEqual((string?)before["status"], (string?)after["status"]);
@@ -201,8 +201,8 @@ public sealed class StopSessionTests
         var parent = await New(client, "kimi"); var child = await New(client, "kimi");
         service.Store.Update(child, "kimi", r => { r.Draft = false; r.ParentSessionId = parent; }, durable: true);
         await Stop(client, agent.Tokens[parent], child);
-        var write = service.Store.WriteFile;
-        service.Store.WriteFile = (_, _, _) => throw new IOException("injected hold write failure");
+        var write = service.Store.BeforeWriteForTests;
+        service.Store.BeforeWriteForTests = _ => throw new IOException("injected hold write failure");
         try
         {
             var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject {
@@ -211,7 +211,7 @@ public sealed class StopSessionTests
             Assert.AreEqual("accepted", (string?)result?["status"]);
             await LinkHarness.Until(() => { lock (agent.Prompts) return agent.Prompts.Any(p => p.SessionId == child && p.Text.Contains("resume despite failure")); }, "accepted message delivered").WaitAsync(Wait);
         }
-        finally { service.Store.WriteFile = write; }
+        finally { service.Store.BeforeWriteForTests = write; }
     }
 
     [TestMethod]
@@ -294,7 +294,7 @@ public sealed class StopSessionTests
         service.Store.Update(child, "kimi", r => { r.Draft = false; r.ParentSessionId = parent; }, durable: true);
         await Stop(client, agent.Tokens[parent], child);
         var persisted = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        agent.DuringPrompt = (_, _) => { persisted.TrySetResult(new SessionStore(Path.Combine(directory, "sessions.json")).Get(child)?.PendingStopLine); return Task.CompletedTask; };
+        agent.DuringPrompt = (_, _) => { persisted.TrySetResult(new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).Get(child)?.PendingStopLine); return Task.CompletedTask; };
         await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject {
             ["sessionId"] = child, ["text"] = "resume", ["_meta"] = new JsonObject {
                 [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent], [GorynychProtocol.MetaMessageRequestId] = "durable-clear" } });

@@ -71,19 +71,19 @@ public sealed class SteeringTests
         var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = sid, Prompt = [new TextContent { Text = "work" }],
                 Meta = new JsonObject { [GorynychProtocol.MetaPromptId] = "save-fault-turn" } });
-        var write = conductor.ReplyMailbox.WriteFile;
+        var write = conductor.ReplyMailbox.SqliteForTests.BeforeCommitForTests;
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
             await conductor.AcceptMailboxAsync("outside:sender", sid, "correction", "save-fault-mail", false, CancellationToken.None, requestedDelivery: "steer");
             await LinkHarness.Until(() => (bool?)conductor.ReplyMailbox.Find("save-fault-mail")?["readCheck"]?["awaitingResponse"] == false,
                 "steer confirmed").WaitAsync(TimeSpan.FromSeconds(10));
-            conductor.ReplyMailbox.WriteFile = (_, _) => throw new IOException("injected settlement failure");
+            conductor.ReplyMailbox.SqliteForTests.BeforeCommitForTests = () => throw new IOException("injected settlement failure");
             release.TrySetResult(); await prompt.WaitAsync(TimeSpan.FromSeconds(10));
             await LinkHarness.Until(() => conductor.Feed(sid).TurnGate.CurrentCount == 1, "turn gate released").WaitAsync(TimeSpan.FromSeconds(10));
             Assert.IsNotNull(conductor.ReplyMailbox.Find("save-fault-mail")?["readCheck"]);
         }
-        finally { conductor.ReplyMailbox.WriteFile = write; release.TrySetResult(); }
+        finally { conductor.ReplyMailbox.SqliteForTests.BeforeCommitForTests = write; release.TrySetResult(); }
     }
 
     [TestMethod]
@@ -180,7 +180,7 @@ public sealed class SteeringTests
     public async Task RestartClearsReadCheckWhenTurnCannotBeFound()
     {
         var data = TestDirs.New();
-        var mailbox = new MailboxStore(Path.Combine(data, "mailbox.json"));
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(data, "mailbox.json")));
         mailbox.Accept("orphaned", "alice", "missing-session", "text", delivery: "steer");
         var batch = mailbox.SteerCandidates("missing-session");
         Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
@@ -202,7 +202,7 @@ public sealed class SteeringTests
         journal.AppendMany([new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "turn" } },
             steered, new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject
             { [GorynychProtocol.MetaPromptId] = "turn", [GorynychProtocol.MetaAgentTurn] = "ended", [GorynychProtocol.MetaHostSeq] = "host/3" } }]);
-        var mailbox = new MailboxStore(Path.Combine(data, "mailbox.json"));
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(data, "mailbox.json")));
         mailbox.Accept("recovered", "service", recipient, "text", delivery: "steer");
         var batch = mailbox.SteerCandidates(recipient);
         Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
@@ -219,7 +219,7 @@ public sealed class SteeringTests
     public async Task RestartDoesNotReplaySteeredBatchWhoseResponseWasLost()
     {
         var data = TestDirs.New();
-        var mailbox = new MailboxStore(Path.Combine(data, "mailbox.json"));
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(data, "mailbox.json")));
         mailbox.Accept("one", "outside:alice", "missing-session", "first", delivery: "queue");
         mailbox.Accept("two", "outside:alice", "missing-session", "second", delivery: "steer");
         var batch = mailbox.SteerCandidates("missing-session");

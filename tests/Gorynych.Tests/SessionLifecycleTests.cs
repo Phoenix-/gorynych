@@ -168,7 +168,7 @@ public sealed class SessionLifecycleTests
     public async Task ADiscard_SkipsADraftThatAnOperationIsUsing()
     {
         var dir = TestDirs.New();
-        new SessionStore(Path.Combine(dir, "sessions.json")).Update("kimi-old", "kimi", r => { r.Cwd = Cwd; r.Draft = true; });
+        new SessionStore(TestDirs.StoragePath(Path.Combine(dir, "sessions.json"))).Update("kimi-old", "kimi", r => { r.Cwd = Cwd; r.Draft = true; });
         var kimi = new LifecycleAgent("kimi", canDelete: true, existing: ["kimi-old"]);
         var resuming = new TaskCompletionSource();
         var release = new TaskCompletionSource();
@@ -189,7 +189,6 @@ public sealed class SessionLifecycleTests
     }
 
     [TestMethod]
-    [OSCondition(OperatingSystems.Windows, IgnoreMessage = "fails a write by holding the file open, which only Windows refuses")]
     public async Task ADraftMarkThatCannotBeSaved_RefusesThePrompt_AndKeepsTheSession()
     {
         var kimi = new LifecycleAgent("kimi", canDelete: true);
@@ -198,10 +197,9 @@ public sealed class SessionLifecycleTests
         var zed = await TestClient.ConnectAsync(conductor, "zed");
         var draft = await NewAsync(zed);
 
-        JsonRpcException error;
-        // An antivirus scanner holds the sessions file through every retry.
-        using (new FileStream(Path.Combine(dir, "sessions.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
-            error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PromptAsync(zed, draft, "hello"));
+        conductor.Store.BeforeWriteForTests = _ => throw new IOException("injected draft write failure");
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PromptAsync(zed, draft, "hello"));
+        conductor.Store.BeforeWriteForTests = null;
 
         Assert.AreEqual(JsonRpcException.InternalError, error.Code);
         CollectionAssert.DoesNotContain(kimi.CallsFor(draft), "session/prompt", "nothing reached the agent");
@@ -215,7 +213,7 @@ public sealed class SessionLifecycleTests
     public async Task TheSweep_DeletesOnlyDraftsShownToBeEmpty()
     {
         var dir = TestDirs.New();
-        var earlier = new SessionStore(Path.Combine(dir, "sessions.json"));
+        var earlier = new SessionStore(TestDirs.StoragePath(Path.Combine(dir, "sessions.json")));
         foreach (var id in new[] { "kimi-with-turn", "kimi-titled", "kimi-unlisted", "kimi-empty" })
             earlier.Update(id, "kimi", r => { r.Cwd = Cwd; r.Draft = true; });
         earlier.Update("kimi-used", "kimi", r => { r.Cwd = Cwd; r.Title = "Used"; });
@@ -243,7 +241,7 @@ public sealed class SessionLifecycleTests
     public async Task DraftsLeftByAnEarlierRun_AreSweptAtStart()
     {
         var dir = TestDirs.New();
-        var earlier = new SessionStore(Path.Combine(dir, "sessions.json"));
+        var earlier = new SessionStore(TestDirs.StoragePath(Path.Combine(dir, "sessions.json")));
         earlier.Update("kimi-old-draft", "kimi", r => { r.Cwd = Cwd; r.Draft = true; });
         earlier.Update("kimi-old-used", "kimi", r => { r.Cwd = Cwd; r.Title = "Used"; });
         var kimi = new LifecycleAgent("kimi", canDelete: true, existing: ["kimi-old-draft", "kimi-old-used"]);
@@ -383,7 +381,7 @@ public sealed class SessionLifecycleTests
 
         CollectionAssert.AreEqual(new[] { "session/new", "session/prompt", "session/close", "session/delete" }, kimi.CallsFor(id));
         Assert.IsNull(conductor.Store.Get(id));
-        Assert.IsNull(new SessionStore(Path.Combine(dir, "sessions.json")).Get(id));
+        Assert.IsNull(new SessionStore(TestDirs.StoragePath(Path.Combine(dir, "sessions.json"))).Get(id));
         Assert.AreEqual(0, Directory.GetFiles(Path.Combine(dir, "journal")).Length, "no journal came back");
         Assert.AreEqual(0, (await ListAsync(zed)).Length);
         Assert.AreEqual(0, (await PeersAsync(zed)).Length);
@@ -421,119 +419,36 @@ public sealed class SessionLifecycleTests
 
     // ---------------------------------------------------------------- the overlay file
 
-    static SessionStore OverlayStore(string path, bool sqlite)
+    static SessionStore OverlayStore(string path)
     {
-        if (!sqlite) return new SessionStore(path);
         var db = Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db");
-        return new SessionStore(path, SqliteSessionBackend.Import(db, path));
+        return new SessionStore(SqliteSessionBackend.Import(db, path));
     }
 
-    [TestMethod]
-    public void Store_RetriesAWriteWhileTheFileIsHeld()
-    {
-        var path = Path.Combine(TestDirs.New(), "sessions.json");
-        var store = new SessionStore(path);
-        store.Update("a", "kimi", r => r.Title = "first");
-        // An antivirus scanner or the indexer opens the file for a moment without delete sharing.
-        var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        // Released by a thread of its own: a pool callback can come late in a busy parallel run,
-        // after the store's retries (about 0.4 s) are over.
-        var releaser = new Thread(() => { Thread.Sleep(120); held.Dispose(); }) { IsBackground = true };
-        releaser.Start();
 
-        store.Update("a", "kimi", r => r.Title = "second");
-
-        releaser.Join();
-        Assert.AreEqual("second", new SessionStore(path).Get("a")!.Title);
-    }
 
     [TestMethod]
-    [OSCondition(OperatingSystems.Windows, IgnoreMessage = "fails a write by holding the file open, which only Windows refuses")]
-    public void Store_KeepsAChangeItCouldNotWrite_AndWritesItWithTheNext()
+    public void Store_WritesActivityStampsAtMostOnceASecond_AndFlushesTheRest()
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");
-        var store = new SessionStore(path);
-        store.Update("a", "kimi", r => r.Title = "first");
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            store.Update("a", "kimi", r => r.Title = "second"); // every retry fails: logged, not thrown
-            Assert.ThrowsExactly<IOException>(() => store.Update("a", "kimi", r => r.Draft = false, durable: true));
-        }
-        Assert.AreEqual("first", new SessionStore(path).Get("a")!.Title);
-
-        store.Update("b", "kimi", r => r.Title = "other");
-
-        var reread = new SessionStore(path);
-        Assert.AreEqual("second", reread.Get("a")!.Title);
-        Assert.AreEqual("other", reread.Get("b")!.Title);
-    }
-
-    [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void Store_WritesActivityStampsAtMostOnceASecond_AndFlushesTheRest(bool sqlite)
-    {
-        var path = Path.Combine(TestDirs.New(), "sessions.json");
-        var store = OverlayStore(path, sqlite);
+        var store = OverlayStore(path);
         store.Update("a", "kimi", r => r.Title = "t");
         Thread.Sleep(20);
         store.Touch("a");
         var stamped = store.Get("a")!.UpdatedAt;
-        Assert.AreNotEqual(stamped, OverlayStore(path, sqlite).Get("a")!.UpdatedAt, "a stamp right after a write waits");
+        Assert.AreNotEqual(stamped, OverlayStore(path).Get("a")!.UpdatedAt, "a stamp right after a write waits");
 
         store.Flush();
 
-        Assert.AreEqual(stamped, OverlayStore(path, sqlite).Get("a")!.UpdatedAt);
+        Assert.AreEqual(stamped, OverlayStore(path).Get("a")!.UpdatedAt);
     }
 
-    /// <summary>
-    /// A stamp that cannot be written is not tried again by every stamp after it: the next try waits a
-    /// second from when the failed one ended, however long it took (on CI one took 1.3 s, and the next
-    /// stamp tried again at once). And a stamp makes one attempt, not AtomicFile's retries: its caller
-    /// is an agent's update on its way in, which must not wait some 400 ms for a file held for long.
-    /// </summary>
-    [TestMethod]
-    public void Store_BacksOffFromAFailedWrite_InsteadOfRetryingOnEveryStamp()
-    {
-        var path = Path.Combine(TestDirs.New(), "sessions.json");
-        long now = 0;
-        List<bool> attempts = []; // whether each write retried
-        // Each write moves the clock 1.5 s on, longer than a stamp's interval: a slow machine's write.
-        var store = new SessionStore(path)
-        {
-            Ticks = () => now,
-            WriteFile = (file, json, retry) =>
-            {
-                attempts.Add(retry);
-                now += 1500;
-                AtomicFile.WriteAllText(file, json, retry: retry);
-            },
-        };
-        store.Update("a", "kimi", r => r.Title = "t");
-        now += 1100;
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            store.Touch("a"); // tries once, and fails
-            CollectionAssert.AreEqual(new[] { true, false }, attempts, "an update retries; a stamp tries once");
-
-            for (var i = 0; i < 20; i++) store.Touch("a");
-            Assert.AreEqual(2, attempts.Count, "no stamp within a second of the failed write's end tries again");
-
-            now += 1000;
-            store.Touch("a");
-            Assert.AreEqual(3, attempts.Count, "a second after it, one does");
-        }
-        store.Flush();
-        Assert.AreEqual(store.Get("a")!.UpdatedAt, new SessionStore(path).Get("a")!.UpdatedAt, "the stamps reach the file with the next write");
-    }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void Store_IgnoresUpdatesOfARemovedSession(bool sqlite)
+    public void Store_IgnoresUpdatesOfARemovedSession()
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");
-        var store = OverlayStore(path, sqlite);
+        var store = OverlayStore(path);
         store.Update("a", "kimi", r => r.Title = "t");
         store.Remove("a");
 
@@ -541,7 +456,7 @@ public sealed class SessionLifecycleTests
         Assert.IsNull(store.Update("a", "kimi", r => r.Title = "late"));
 
         Assert.IsNull(store.Get("a"));
-        Assert.IsNull(OverlayStore(path, sqlite).Get("a"));
+        Assert.IsNull(OverlayStore(path).Get("a"));
     }
 
     // ---------------------------------------------------------------- Zed's rules for forms and approvals

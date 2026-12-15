@@ -15,7 +15,7 @@ public sealed class ConductorOptions
 {
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
     internal Func<MailboxStore>? MailboxStoreFactory { get; init; }
-    internal Func<SessionStore, ReportStore>? ReportStoreFactory { get; init; }
+    internal Func<ReportStore>? ReportStoreFactory { get; init; }
     internal Func<UiMetadataStore>? UiMetadataStoreFactory { get; init; }
     internal Action? SessionCleanExit { get; init; }
     internal JsonObject? ServiceSettings { get; init; }
@@ -244,11 +244,11 @@ public sealed partial class Conductor : IAsyncDisposable
         Directory.CreateDirectory(options.DataDirectory);
         journalDirectory = Path.Combine(options.DataDirectory, "journal");
         Directory.CreateDirectory(journalDirectory);
-        store = options.SessionStoreFactory?.Invoke() ?? new SessionStore(Path.Combine(options.DataDirectory, "sessions.json"));
+        store = options.SessionStoreFactory?.Invoke() ?? new SessionStore(Path.Combine(options.DataDirectory, "gorynych.db"));
         store.ReconcileSpawnAssignments();
         foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
             recoveredHeldSpawns.TryAdd(r.SessionId, 0);
-        uiMetadata = options.UiMetadataStoreFactory?.Invoke() ?? new UiMetadataStore(Path.Combine(options.DataDirectory, "ui-metadata.json"));
+        uiMetadata = options.UiMetadataStoreFactory?.Invoke() ?? new UiMetadataStore(Path.Combine(options.DataDirectory, "gorynych.db"));
         startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
         foreach (var a in adapters) agents[a.Name] = new AgentHost(a, this);
         OfferedAgents = options.OfferedAgents is null ? agents.Keys.ToArray() : agents.Keys.Where(options.OfferedAgents.Contains).ToArray();
@@ -269,7 +269,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 peerTokens[token] = r.SessionId;
                 sessionTokens[r.SessionId] = token;
             }
-        reports = options.ReportStoreFactory?.Invoke(store) ?? new ReportStore(Path.Combine(options.DataDirectory, "reports"));
+        reports = options.ReportStoreFactory?.Invoke() ?? ReportStore.ForDataDirectory(options.DataDirectory);
         InitializeMailbox();
         machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
@@ -2482,8 +2482,6 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal async Task<JsonNode> UiMetadataAsync(ClientConnection client, string method, JsonNode? parameters, CancellationToken ct)
     {
-        if (uiMetadata.MigrationError is { } migrationError && method is GorynychProtocol.MethodGroupsList or GorynychProtocol.MethodGroupsSet or GorynychProtocol.MethodGroupsDelete or GorynychProtocol.MethodGroupsMove or GorynychProtocol.MethodAttributesPatch)
-            throw new JsonRpcException(JsonRpcException.InternalError, migrationError);
         static string Required(JsonNode? p, string key) => p?[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrEmpty(s)
             ? s : throw new JsonRpcException(JsonRpcException.InvalidParams, $"{key} is required");
         var held = false;

@@ -63,6 +63,7 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void SqliteReportStoresSerializeReservationsAcrossInstances()
     {
         var directory = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
@@ -85,12 +86,10 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void LegacyReplyIdentityRemainsReadableAfterRestart(bool sqlite)
+    public void LegacyReplyIdentityRemainsReadableAfterRestart()
     {
         var directory = TestDirs.New();
-        var db = sqlite ? Path.Combine(TestDirs.New(), "gorynych.db") : null;
+        var db = Path.Combine(TestDirs.New(), "gorynych.db");
         var store = new ReportStore(directory, sqliteDatabase: db);
         var identity = new ReportIdentity("reply", "child", "parent", ReportCause.Reply,
             "prompt", "assignment", "message", AssignmentGeneration: Guid.NewGuid().ToString("N"),
@@ -104,12 +103,10 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void StoredOnlyPublicationIsAtomicAndSurvivesReopen(bool sqlite)
+    public void StoredOnlyPublicationIsAtomicAndSurvivesReopen()
     {
         var directory = TestDirs.New();
-        var db = sqlite ? Path.Combine(TestDirs.New(), "gorynych.db") : null;
+        var db = Path.Combine(TestDirs.New(), "gorynych.db");
         var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
         var id = store.Reserve(new ReportIdentity("native:one", "child", "parent", ReportCause.Native)).ReportId;
         using (var capture = Sealed(store, id, "still waiting"))
@@ -126,12 +123,10 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void SteeredMessagesPersistWithAdmissionAndCannotChangeAfterPublication(bool sqlite)
+    public void SteeredMessagesPersistWithAdmissionAndCannotChangeAfterPublication()
     {
         var directory = TestDirs.New();
-        var db = sqlite ? Path.Combine(TestDirs.New(), "gorynych.db") : null;
+        var db = Path.Combine(TestDirs.New(), "gorynych.db");
         var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, sqliteDatabase: db);
         var id = store.Reserve(Identity("steered")).ReportId;
         var messages = new[] { new ReportSteeredMessage("one", "alice"), new ReportSteeredMessage("two", "bob") };
@@ -186,12 +181,12 @@ public sealed class ReportStoreTests
         var two = second.Reserve(Identity("second")).ReportId;
         Assert.AreEqual(two, first.GetReport(two).ReportId);
         Assert.AreEqual(2, first.ManifestParseCount, "another store's write invalidates the cache");
-        var write = first.WriteManifest;
-        first.WriteManifest = (_, _) => throw new IOException("injected failure");
+        var write = first.BeforePublishForTests;
+        first.BeforePublishForTests = _ => throw new IOException("injected failure");
         Assert.ThrowsExactly<IOException>(() => first.RecordProducerEvidence(one, "host", "ended", null, null));
-        first.WriteManifest = write;
+        first.BeforePublishForTests = write;
         Assert.AreEqual("reserved", first.GetReport(one).Status, "failed mutations do not leak through the cache");
-        Assert.AreEqual(3, first.ManifestParseCount);
+        Assert.AreEqual(2, first.ManifestParseCount, "a failed transaction leaves the committed cache valid");
     }
     [TestMethod]
     public async Task ManifestCacheSeesWriteByAnotherProcess()
@@ -270,10 +265,10 @@ public sealed class ReportStoreTests
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordProducerEvidence(id, "foreign-host", "ended", null, null, proof));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordProducerEvidence(id, "original-host", "ended", null, null, proof with { PromptId = "foreign" }));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordProducerEvidence(id, "original-host", "ended", "contradiction", null, proof));
-        var write = store.WriteManifest;
-        store.WriteManifest = (_, _) => throw new IOException("injected before replace");
+        var write = store.BeforePublishForTests;
+        store.BeforePublishForTests = _ => throw new IOException("injected before replace");
         Assert.ThrowsExactly<IOException>(() => store.RecordProducerEvidence(id, "original-host", "ended", null, null, proof));
-        store.WriteManifest = write;
+        store.BeforePublishForTests = write;
         Assert.IsNull(new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024).GetReport(id).PeerEvidence);
         store.RecordProducerEvidence(id, "original-host", "ended", null, null, proof);
         store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
@@ -291,7 +286,7 @@ public sealed class ReportStoreTests
         var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         var receipt = store.Reserve(Identity("turn-1"));
         using var capture = Sealed(store, receipt.ReportId, "  result 😀\n");
-        store.WriteManifest = (_, _) => throw new IOException("injected manifest publication failure");
+        store.BeforePublishForTests = _ => throw new IOException("injected manifest publication failure");
         Assert.ThrowsExactly<IOException>(() => store.Commit(receipt.ReportId, capture));
         Assert.IsTrue(File.Exists(Path.Combine(directory, receipt.ReportId + ".body")), "body candidate exists but is not yet published");
         Assert.ThrowsExactly<InvalidOperationException>(() => store.Read(receipt.ReportId, "parent"));
@@ -363,7 +358,7 @@ public sealed class ReportStoreTests
         var restarted = new ReportStore(directory, bodyLimit: 65536, totalLimit: 4 * 1024 * 1024);
         using (var recovered = restarted.OpenCapture(id))
             Assert.AreEqual(id, restarted.Commit(id, recovered).ReportId);
-        restarted.WriteManifest = (_, _) => throw new IOException("disposition fault");
+        restarted.BeforePublishForTests = _ => throw new IOException("disposition fault");
         Assert.ThrowsExactly<IOException>(() => restarted.SetDisposition(id, "claimed"));
         var page = new ReportStore(directory, bodyLimit: 65536, totalLimit: 4 * 1024 * 1024).Read(id, "parent", limit: 16384);
         Assert.AreEqual("pending", page.Status);
@@ -413,7 +408,7 @@ public sealed class ReportStoreTests
         Parallel.Invoke(() => first = firstStore.Reserve(Identity("same-turn")), () => second = secondStore.Reserve(Identity("same-turn")));
         Assert.AreEqual(first!.ReportId, second!.ReportId);
         Assert.AreEqual(1, firstStore.List("parent").Items.Count);
-        firstStore.WriteManifest = (_, _) => throw new IOException("reservation publication fault");
+        firstStore.BeforePublishForTests = _ => throw new IOException("reservation publication fault");
         Assert.ThrowsExactly<IOException>(() => firstStore.Reserve(Identity("other-turn")));
         Assert.AreEqual(1, new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024).List("parent").Items.Count);
     }
@@ -441,7 +436,7 @@ public sealed class ReportStoreTests
         var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         var id = store.Reserve(Identity("ack-failure")).ReportId;
         using (var capture = Sealed(store, id, "recoverable")) store.Commit(id, capture);
-        store.WriteManifest = (_, _) => throw new IOException("ack publication failed");
+        store.BeforePublishForTests = _ => throw new IOException("ack publication failed");
         Assert.ThrowsExactly<IOException>(() => store.AcknowledgeProducer(id));
         var restarted = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         using (var capture = restarted.OpenCapture(id))
@@ -462,7 +457,7 @@ public sealed class ReportStoreTests
         using (var capture = store.OpenCapture(id))
             Assert.ThrowsExactly<IOException>(() => store.AbandonReservation(id, identity));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.AbandonReservation(id, identity with { Parent = "other" }));
-        store.WriteManifest = (_, _) => throw new IOException("fault");
+        store.BeforePublishForTests = _ => throw new IOException("fault");
         Assert.ThrowsExactly<IOException>(() => store.AbandonReservation(id, identity));
         var recovered = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, pinnedLimit: 1);
         Assert.AreEqual(id, recovered.Reserve(identity).ReportId);
@@ -581,8 +576,9 @@ public sealed class ReportStoreTests
         var second = restarted.Reserve(Identity("sequence-second")).ReportId;
         Assert.AreEqual(first[..16], second[..16]);
         Assert.AreNotEqual(first, second);
-        File.Delete(Path.Combine(directory, "id-sequence.json"));
         restarted.AbandonReservation(second, Identity("sequence-second"));
+        using (var db = StorageDatabase.Open(directory + ".db"))
+            StorageDatabase.Execute(db, "UPDATE report_state SET next_id=0");
         Assert.ThrowsExactly<InvalidDataException>(() => restarted.Reserve(Identity("sequence-third")));
     }
     [TestMethod]
@@ -828,10 +824,10 @@ public sealed class ReportStoreTests
         using var ca = store.OpenCapture(a); using var cb = store.OpenCapture(b);
         ca.Append(new string('a', 4096)); cb.Append(new string('b', 4096));
         ca.Seal("ended"); cb.Seal("ended");
-        store.WriteManifest = (_, _) => throw new IOException("manifest failed after body rename");
+        store.BeforePublishForTests = _ => throw new IOException("manifest failed after body rename");
         Assert.ThrowsExactly<IOException>(() => store.Commit(a, ca));
         Assert.IsTrue(File.Exists(Path.Combine(directory, a + ".body")));
-        store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        store.BeforePublishForTests = null;
         Assert.AreEqual("pending", store.Commit(b, cb).Status);
         Assert.AreEqual("pending", store.Commit(a, ca).Status);
         ca.Dispose(); cb.Dispose(); store.AcknowledgeProducer(a); store.AcknowledgeProducer(b);
@@ -844,11 +840,9 @@ public sealed class ReportStoreTests
         var directory = TestDirs.New();
         var store = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         store.Reserve(Identity("slot-a")); store.Reserve(Identity("slot-b"));
-        var manifest = Path.Combine(directory, "reports.json");
-        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
-        root["entries"]![1]!["leaseSlot"] = (int)root["entries"]![0]!["leaseSlot"]!;
-        File.WriteAllText(manifest, root.ToJsonString());
-        Assert.ThrowsExactly<InvalidDataException>(() => store.Recoverable());
+        using var db = StorageDatabase.Open(directory + ".db");
+        Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() => StorageDatabase.Execute(db, "UPDATE reports SET lease_slot=0"));
+        Assert.AreEqual(2, store.Recoverable().Items.Count);
     }
     [TestMethod]
     public void RepeatedAckDoesNotCompeteWithReusedProducerSlot()
@@ -933,17 +927,17 @@ public sealed class ReportStoreTests
         var id = store.Reserve(Identity("delivery-claim")).ReportId;
         using (var capture = Sealed(store, id, "immutable result")) store.Commit(id, capture);
         store.AcknowledgeProducer(id);
-        store.WriteManifest = (_, _) => throw new IOException("claim fault");
+        store.BeforePublishForTests = _ => throw new IOException("claim fault");
         Assert.ThrowsExactly<IOException>(() => store.ClaimDelivery(id, "parent", "host", "generation"));
         var reopened = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         Assert.AreEqual("pending", reopened.GetReport(id).Status); Assert.IsNull(reopened.GetReport(id).Delivery);
         Assert.ThrowsExactly<InvalidOperationException>(() => reopened.ClaimDelivery(id, "other", null, null));
         var claim = reopened.ClaimDelivery(id, "parent", new string('\u0001', 128), new string('\u0002', 256));
         Assert.AreEqual("claimed", reopened.GetReport(id).Status); Assert.AreEqual(claim, reopened.GetReport(id).Delivery);
-        reopened.WriteManifest = (_, _) => throw new IOException("dispatch marker fault");
+        reopened.BeforePublishForTests = _ => throw new IOException("dispatch marker fault");
         Assert.ThrowsExactly<IOException>(() => reopened.StartDelivery(id, claim.AttemptId));
         Assert.IsFalse(new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024).GetReport(id).Delivery!.DispatchStarted);
-        reopened.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        reopened.BeforePublishForTests = null;
         reopened.ReleaseUnstartedDelivery(id, claim.AttemptId, new string('\u0003', 512));
         var second = reopened.ClaimDelivery(id, "parent", "host", "generation");
         reopened.StartDelivery(id, second.AttemptId);

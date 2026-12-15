@@ -19,12 +19,7 @@ internal sealed class SqliteSessionBackend(string path)
         if (uncertain) throw new IOException("SQLite sessions commit outcome is uncertain; restart the service to recover");
     }
 
-    internal static bool HasImportMarker(string path)
-    {
-        if (!File.Exists(path)) return false;
-        using var db = StorageDatabase.Open(path);
-        return Convert.ToInt64(StorageDatabase.Scalar(db, "SELECT count(*) FROM storage_imports WHERE domain='sessions'")) != 0;
-    }
+    internal static bool HasImportMarker(string path) => DomainImport.HasMarker(path, "sessions");
 
     // Called with the conductor's migration/host gate held, before accepting requests.
     internal static SqliteSessionBackend Import(string database, string source, Action? afterCommit = null, Action? beforeCommit = null, Action? afterPrepare = null)
@@ -73,7 +68,7 @@ internal sealed class SqliteSessionBackend(string path)
         return new SqliteSessionBackend(database);
     }
 
-    static (string? Hash, List<SessionRecord> Records) PrepareImport(string source)
+    internal static (string? Hash, List<SessionRecord> Records) PrepareImport(string source)
     {
         byte[]? bytes;
         try { bytes = File.ReadAllBytes(source); } catch (FileNotFoundException) { bytes = null; }
@@ -127,9 +122,9 @@ internal sealed class SqliteSessionBackend(string path)
 
     static bool Matches(string path, string hash) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))) == hash;
 
-    internal List<SessionRecord> ReadAll(string? sessionId = null)
+    internal List<SessionRecord> ReadAll(string? sessionId = null, bool readOnly = false)
     {
-        using var db = StorageDatabase.Open(path);
+        using var db = readOnly ? StorageDatabase.OpenReadOnly(path) : StorageDatabase.Open(path);
         using var tx = db.BeginTransaction(deferred: true);
         var records = new List<SessionRecord>();
         using (var command = db.CreateCommand())

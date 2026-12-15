@@ -13,7 +13,7 @@ public sealed class PeerTurnStoreTests
 
     static (MailboxStore Box, PeerTurnIdentity Turn, string Path) Start()
     {
-        var path = System.IO.Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path);
+        var path = System.IO.Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(TestDirs.StoragePath(path));
         var item = box.Accept("trigger", "sender", "worker", "question");
         var turn = new PeerTurnIdentity("trigger", (long)item["sequence"]!, "sender", "worker", "prompt-1");
         Assert.IsTrue(box.TryMarkStarted("trigger", "worker", turn.Sequence, turn));
@@ -21,14 +21,12 @@ public sealed class PeerTurnStoreTests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    [DataRow(true, true)]
-    public void OutsideMailboxReceivesAutomaticReplyOrExactExplicitReply(bool explicitReply, bool sqlite)
+    [DataRow(false)]
+    [DataRow(true)]
+    public void OutsideMailboxReceivesAutomaticReplyOrExactExplicitReply(bool explicitReply)
     {
         var dir = TestDirs.New(); var path = System.IO.Path.Combine(dir, "mailbox.json");
-        var box = new MailboxStore(path, sqliteDatabase: sqlite ? System.IO.Path.Combine(dir, "gorynych.db") : null);
+        var box = new MailboxStore(System.IO.Path.Combine(dir, "gorynych.db"));
         var outside = "outside:" + Guid.NewGuid().ToString("N");
         var item = box.Accept("trigger", outside, "worker", "question");
         var turn = new PeerTurnIdentity("trigger", (long)item["sequence"]!, outside, "worker", "prompt");
@@ -76,7 +74,7 @@ public sealed class PeerTurnStoreTests
         box.Accept("ordinary", "worker", "sender", "extra");
         box.Accept("exact-reply", "worker", "sender", "explicit", replyTo: "trigger");
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "final", "exact-reply")["state"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "final", "exact-reply")["state"]);
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(x => (bool?)x["peerAutoReply"] == true));
     }
@@ -90,7 +88,7 @@ public sealed class PeerTurnStoreTests
         box.Accept("exact", "worker", "sender", "answer", replyTo: "trigger");
         Assert.AreEqual("unknown", (string?)Settle(box, turn with { PromptId = "other" }, "ended", "answer", "exact")["state"]);
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "answer", "exact")["state"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "answer", "exact")["state"]);
     }
 
@@ -103,7 +101,7 @@ public sealed class PeerTurnStoreTests
         if (explicitReply) box.Accept("explicit", "worker", "sender", "answer", replyTo: "trigger");
         var state = explicitReply ? "explicit_reply_accepted" : "ended_without_text";
         Assert.AreEqual(state, (string?)Settle(box, turn, "ended", null, explicitReply ? "explicit" : null)["state"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual(state, (string?)Settle(box, turn, "ended", "", explicitReply ? "explicit" : null)["state"]);
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(x => (bool?)x["peerAutoReply"] == true));
         box.CapacityForTests = explicitReply ? 2 : 1;
@@ -135,7 +133,7 @@ public sealed class PeerTurnStoreTests
         var result = Settle(box, turn, "ended", text, finalTextTruncated: true);
         var reply = box.Read("sender", 0, 20, false).Single(x => (string?)x["id"] == (string?)result["automaticReplyId"]);
         Assert.AreEqual(text + "\n\n[Response truncated.]", (string?)reply["text"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.IsTrue((bool?)Settle(box, turn, "ended", text, finalTextTruncated: true)["previewTruncated"]);
         Assert.ThrowsExactly<InvalidOperationException>(() => Settle(box, turn, "ended", text));
     }
@@ -143,7 +141,7 @@ public sealed class PeerTurnStoreTests
     [TestMethod]
     public void ReusedMessageIdRejectsOlderAcceptedReplySequence()
     {
-        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(path) { CapacityForTests = 2 };
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var box = new MailboxStore(TestDirs.StoragePath(path)) { CapacityForTests = 2 };
         var old = box.Accept("reused", "sender", "worker", "old");
         Assert.IsTrue(box.TryMarkStarted("reused", "worker")); box.MarkDelivered("reused", "worker");
         var oldReply = box.Accept("old-reply", "worker", "sender", "old answer", replyTo: "reused");
@@ -188,7 +186,7 @@ public sealed class PeerTurnStoreTests
         Assert.AreEqual("trigger", (string?)auto["replyTo"]); Assert.IsTrue((bool?)auto["peerAutoReply"]);
         var reverse = new PeerTurnIdentity(id, (long)auto["sequence"]!, "worker", "sender", "prompt-2");
         Assert.IsFalse(box.TryMarkStarted(id, "sender", reverse.Sequence, reverse));
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual(id, (string?)Settle(box, turn, "ended", "final answer")["automaticReplyId"]);
         Assert.ThrowsExactly<InvalidOperationException>(() => Settle(box, turn, "ended", "different answer"));
         Assert.ThrowsExactly<InvalidOperationException>(() => Settle(box, turn, "cancelled", null));
@@ -225,7 +223,7 @@ public sealed class PeerTurnStoreTests
         Assert.IsTrue(box.TryMarkStarted("explicit", "sender")); box.MarkDelivered("explicit", "sender");
         box.Accept("filler", "sender", "worker", "filler");
         Assert.IsFalse(box.Read("sender", 0, 20, false).Any(e => (string?)e["id"] == "explicit"));
-        box = new MailboxStore(path) { CapacityForTests = 2 };
+        box = new MailboxStore(TestDirs.StoragePath(path)) { CapacityForTests = 2 };
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "final", "explicit")["state"]);
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
     }
@@ -240,7 +238,7 @@ public sealed class PeerTurnStoreTests
             box.Accept(id, "worker", "sender", "answer", replyTo: "trigger");
             Assert.IsTrue(box.TryMarkStarted(id, "sender")); box.MarkDelivered(id, "sender");
         }
-        box = new MailboxStore(path) { CapacityForTests = 2 };
+        box = new MailboxStore(TestDirs.StoragePath(path)) { CapacityForTests = 2 };
         Assert.AreEqual("unknown", (string?)Settle(box, turn, "ended", "final", "explicit-0")["state"]);
         Assert.AreEqual("unknown", (string?)box.SettlePeerTurn(turn, "ended", "final")["state"]);
         Assert.AreEqual("automatic_reply_accepted", (string?)Settle(box, turn, "ended", "final")["state"]);
@@ -259,7 +257,7 @@ public sealed class PeerTurnStoreTests
             box.Accept(id, "worker", "sender", "answer", replyTo: "trigger");
             Assert.IsTrue(box.TryMarkStarted(id, "sender")); box.MarkDelivered(id, "sender");
         }
-        box = new MailboxStore(path) { CapacityForTests = 2 };
+        box = new MailboxStore(TestDirs.StoragePath(path)) { CapacityForTests = 2 };
         Assert.AreEqual(outcome, (string?)box.SettlePeerTurn(turn, outcome, null)["state"]);
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
     }
@@ -268,7 +266,7 @@ public sealed class PeerTurnStoreTests
     public void RetainedReportAckSurvivesExactMailboxSourceEvictionAndReopen()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "mailbox.json");
-        var box = new MailboxStore(path, capacity: 2); var row = box.Accept("trigger", "sender", "worker", "question");
+        var box = new MailboxStore(TestDirs.StoragePath(path), capacity: 2); var row = box.Accept("trigger", "sender", "worker", "question");
         var sequence = (long)row["sequence"]!;
         var turn = new PeerTurnIdentity("trigger", sequence, "sender", "worker", $"service-peer-{sequence}-trigger");
         Assert.IsTrue(box.TryMarkStarted("trigger", "worker", sequence, turn)); box.MarkDelivered("trigger", "worker");
@@ -284,12 +282,13 @@ public sealed class PeerTurnStoreTests
         reports.RetainPeerReport(id, turn, incarnation);
         Assert.ThrowsExactly<InvalidOperationException>(() => reports.Reserve(new ReportIdentity("other", "worker", "sender", ReportCause.Peer)));
         Assert.IsFalse(box.AcknowledgePeerRetained(turn, id, Guid.NewGuid().ToString("N")));
-        var canonical = File.ReadAllBytes(path); File.WriteAllText(path, "{invalid");
-        Assert.IsFalse(box.AcknowledgePeerRetained(turn, id, incarnation)); File.WriteAllBytes(path, canonical);
+        var stale = new MailboxStore(TestDirs.StoragePath(path));
+        box.MarkDelivered((string)settled["automaticReplyId"]!, "sender");
+        Assert.IsFalse(stale.AcknowledgePeerRetained(turn, id, incarnation));
         Assert.IsTrue(box.AcknowledgePeerRetained(turn, id, incarnation));
         box.Accept("pressure", "sender", "worker", "another");
         Assert.IsFalse(box.Read("worker", 0, 20, false).Any(e => (string?)e["id"] == "trigger"));
-        box = new MailboxStore(path, capacity: 2);
+        box = new MailboxStore(TestDirs.StoragePath(path), capacity: 2);
         Assert.IsTrue(box.AcknowledgePeerRetained(turn, id, incarnation), "same canonical incarnation and durable eviction prove prior release");
         reports = new ReportStore(reportPath, bodyLimit: 1024, totalLimit: 1024 * 1024, recordLimit: 1, pinnedLimit: 1);
         reports.AcknowledgePeerMailbox(id, turn, incarnation);
@@ -305,7 +304,7 @@ public sealed class PeerTurnStoreTests
         Assert.AreEqual("unknown", (string?)Settle(box, turn, "ended", "result", "missing", reportId: report)["state"]);
         var unknown = box.SettlePeerTerminalUnknown(turn, report, "ended", "accepted_unconfirmed", "missing");
         Assert.AreEqual("outcome_unknown", (string?)unknown["state"]); Assert.AreEqual(report, (string?)unknown["settlementPin"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual("outcome_unknown", (string?)Settle(box, turn, "ended", "result", "missing", reportId: report)["state"]);
         Assert.ThrowsExactly<InvalidOperationException>(() => box.SettlePeerTerminalUnknown(turn, report, "ended", "accepted_unconfirmed", "foreign"));
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
@@ -317,7 +316,7 @@ public sealed class PeerTurnStoreTests
         var (box, turn, path) = Start(); var report = Guid.NewGuid().ToString("N");
         var result = Settle(box, turn, "ended", "answer", reportId: report);
         Assert.AreEqual("automatic_reply_accepted", (string?)result["state"]);
-        box = new MailboxStore(path) { CapacityForTests = 2 };
+        box = new MailboxStore(TestDirs.StoragePath(path)) { CapacityForTests = 2 };
         Assert.AreEqual(report, (string?)Settle(box, turn, "ended", "answer", reportId: report)["settlementPin"]);
         CollectionAssert.AreEqual(new[] { new PeerSettlementPin(turn, report) }, box.PeerSettlementPins().ToArray());
         Assert.AreEqual(0, box.PeerSettlementPins(turn.Sequence).Count);
@@ -334,36 +333,36 @@ public sealed class PeerTurnStoreTests
         var (box, turn, path) = Start(); box.CapacityForTests = 1;
         Assert.ThrowsExactly<InvalidOperationException>(() => box.Accept("new", "sender", "worker", "new work"));
         Assert.AreEqual("deferred", (string?)Settle(box, turn, "ended", "answer")["state"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual("automatic_reply_accepted", (string?)Settle(box, turn, "ended", "answer")["state"]);
     }
 
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public void FailedSettlementReconcilesBeforeAndAfterReplacement(bool afterReplace)
+    public void FailedSettlementReconcilesBeforeAndAfterCommit(bool afterCommit)
     {
-        var (box, turn, path) = Start(); var writer = box.WriteFile;
-        box.WriteFile = (file, json) => { if (afterReplace) AtomicFile.WriteAllText(file, json); throw new IOException("injected"); };
-        Assert.ThrowsExactly<IOException>(() => Settle(box, turn, "ended", "answer"));
-        box.WriteFile = writer;
-        Assert.IsTrue(box.ReconcilePublication());
+        var (box, turn, path) = Start(); var writer = box.SqliteForTests.BeforeCommitForTests;
+        if (afterCommit) box.SqliteForTests.AfterCommitForTests = () => throw new IOException("injected");
+        else box.SqliteForTests.BeforeCommitForTests = () => throw new IOException("injected");
+        if (afterCommit) Assert.AreEqual("automatic_reply_accepted", (string?)Settle(box, turn, "ended", "answer")["state"]);
+        else Assert.ThrowsExactly<IOException>(() => Settle(box, turn, "ended", "answer"));
+        box.SqliteForTests.BeforeCommitForTests = writer;
+        box.SqliteForTests.AfterCommitForTests = null;
         var result = Settle(box, turn, "ended", "answer");
         Assert.AreEqual("automatic_reply_accepted", (string?)result["state"]);
-        box = new MailboxStore(path);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual(1, box.Read("sender", 0, 20, false).Count(x => (bool?)x["peerAutoReply"] == true));
     }
 
     [TestMethod]
-    public void AcceptedExplicitReplySettlementAfterAmbiguousReplaceStillSuppresses()
+    public void AcceptedExplicitReplySettlementAfterAmbiguousCommitStillSuppresses()
     {
         var (box, turn, path) = Start(); box.Accept("explicit", "worker", "sender", "answer", replyTo: "trigger");
-        var writer = box.WriteFile;
-        box.WriteFile = (file, json) => { AtomicFile.WriteAllText(file, json); throw new IOException("lost acknowledgement"); };
-        Assert.ThrowsExactly<IOException>(() => Settle(box, turn, "ended", "final", "explicit"));
-        box.WriteFile = writer; Assert.IsTrue(box.ReconcilePublication());
+        box.SqliteForTests.AfterCommitForTests = () => throw new IOException("lost acknowledgement");
         Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "final", "explicit")["state"]);
-        box = new MailboxStore(path);
+        Assert.AreEqual("explicit_reply_accepted", (string?)Settle(box, turn, "ended", "final", "explicit")["state"]);
+        box = new MailboxStore(TestDirs.StoragePath(path));
         Assert.AreEqual(0, box.Read("sender", 0, 20, false).Count(x => (bool?)x["peerAutoReply"] == true));
     }
 

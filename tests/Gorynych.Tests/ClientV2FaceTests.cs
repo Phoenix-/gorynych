@@ -32,8 +32,8 @@ public sealed partial class ClientV2FaceTests
         await using var client = await TestClient.ConnectAsync(service);
         await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
             new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [], Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "codex" } });
-        var writer = service.Store.WriteFile;
-        service.Store.WriteFile = (_, _, _) => { writeEntered.TrySetResult(); releaseWrite.Wait(TimeSpan.FromSeconds(15)); throw new IOException("injected hold write fault"); };
+        var writer = service.Store.BeforeWriteForTests;
+        service.Store.BeforeWriteForTests = _ => { writeEntered.TrySetResult(); releaseWrite.Wait(TimeSpan.FromSeconds(15)); throw new IOException("injected hold write fault"); };
         try
         {
             var stop = Task.Run(() => service.CancelSessionAsync(Session, new JsonObject { ["sessionId"] = Session }));
@@ -43,7 +43,7 @@ public sealed partial class ClientV2FaceTests
             releaseWrite.Set();
             await stop.WaitAsync(TimeSpan.FromSeconds(15));
         }
-        finally { releaseWrite.Set(); service.Store.WriteFile = writer; }
+        finally { releaseWrite.Set(); service.Store.BeforeWriteForTests = writer; }
     }
 
     [TestMethod]
@@ -835,7 +835,7 @@ public sealed partial class ClientV2FaceTests
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
         service.Store.Update("parent", "claude", record => record.Archived = true);
         service.Store.Update(Session, "claude", record => { record.ParentSessionId = "parent"; record.ReportToParent = true; });
-        service.ReportStorage.WriteManifest = (_, _) => throw new IOException("report reserve fault");
+        service.ReportStorage.BeforePublishForTests = _ => throw new IOException("report reserve fault");
 
         var ack = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("Retain the insertion"), ct);
         Assert.IsNotNull(ack?["messageId"]);

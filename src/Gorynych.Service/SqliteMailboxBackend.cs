@@ -13,6 +13,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
     string? writeId;
     bool uncertain;
     internal Action? BeforeCommitForTests { get; set; }
+    internal Action? BeforeHoldNoticeCommitForTests { get; set; }
     internal Action? AfterCommitForTests { get; set; }
     internal Func<string?>? ReadCommitIdentityForTests { get; set; }
 
@@ -122,6 +123,7 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
             state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
         }
         beforeCommit?.Invoke(db, tx);
+        if (BeforeHoldNoticeCommitForTests is { } inject && after["holdNoticeLedger"]!.AsObject().Count != 0) inject();
         BeforeCommitForTests?.Invoke();
         try { tx.Commit(); AfterCommitForTests?.Invoke(); writeId = candidate; }
         catch
