@@ -664,6 +664,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     int agentTurn;
     readonly Lock agentActivityGate = new();
+    string? agentTurnCancelOrigin;
+
+    // Kept through host shutdown for captures that received no end marker.
+    public string? AgentTurnCancelOrigin { get { lock (agentActivityGate) return agentTurnCancelOrigin; } }
+
+    /// <summary>Records cancellation on the current native turn, even while report capture is being registered.</summary>
+    public void RecordAgentTurnCancellation(string origin)
+    {
+        lock (agentActivityGate)
+            if (agentTurn != 0)
+                agentTurnCancelOrigin = agentTurnCancelOrigin is null || agentTurnCancelOrigin == origin ? origin : "unknown";
+    }
 
     /// <summary>
     /// Marks the start of a turn the agent runs that the service did not start; false when one was
@@ -678,6 +690,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             {
                 strictLoadedIdleRoute = null; strictIdleEligible = false; assignmentActivityFence++;
                 if (Interlocked.Exchange(ref agentTurn, 1) != 0) return false;
+                agentTurnCancelOrigin = null;
             }
             InvalidateConfirmedIdle();
             Activity.Begin();
@@ -686,10 +699,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     /// <summary>Marks the end of the agent's own turn; false when none was marked.</summary>
-    public bool EndAgentTurn()
+    public bool EndAgentTurn(out string? cancelOrigin)
     {
         lock (agentActivityGate)
         {
+            cancelOrigin = agentTurnCancelOrigin;
             if (Interlocked.Exchange(ref agentTurn, 0) != 1) return false;
             Activity.End();
             Quieted();
