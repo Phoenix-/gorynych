@@ -46,6 +46,19 @@ public sealed class ReportUiStorageTests
     }
 
     [TestMethod]
+    public void ReportsGateChecksThePreviousExitAfterSessionsCutOverEvenWithoutReportFiles()
+    {
+        var dir = TestDirs.New();
+        var db = Path.Combine(dir, "gorynych.db");
+        _ = SessionStorage.Import(dir);
+        Assert.ThrowsExactly<IOException>(() => OpenReports(dir, clean: false));
+        Assert.IsFalse(DomainImport.HasMarker(db, "reports"));
+        Assert.IsFalse(Directory.Exists(Path.Combine(dir, "reports")));
+        _ = OpenReports(dir);
+        Assert.IsTrue(DomainImport.HasMarker(db, "reports"));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void UiImportHandlesLegacyAndV2Crash(bool v2)

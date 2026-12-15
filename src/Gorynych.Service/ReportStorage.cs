@@ -15,12 +15,9 @@ internal static class ReportStorage
         try
         {
             var imported = DomainImport.HasMarker(db, "reports", SqliteReportBackend.TimeoutSeconds);
-            if (!imported)
-            {
-                var sessions = readSessions();
-                if (files.Any(File.Exists) || File.Exists(Path.Combine(directory, "sessions.json")) || sessions.Any(record => record.HostOf is not null || record.HostSlot is not null))
-                    SessionStorage.RequireCutover(sessions, adapters, hostIsAlive, currentSlot, previousClean, "reports");
-            }
+            if (!imported && (files.Any(File.Exists) || File.Exists(Path.Combine(directory, "sessions.json")) ||
+                SqliteSessionBackend.HasImportMarker(db)))
+                SessionStorage.RequireCutover(readSessions(), adapters, hostIsAlive, currentSlot, previousClean, "reports");
             using var manifestLock = SharedFileLock.Acquire(files[0]);
             if (imported)
             {
