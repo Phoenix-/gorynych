@@ -22,16 +22,16 @@ public sealed class ReportNoteStoreTests
             ["writeStarted"] = true, ["writeCompleted"] = true, ["taken"] = taken, ["cycleResult"] = result };
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordNoteReceipt(id, "parent", "host", "generation", Facts(1)));
         store.StartDelivery(id, claim.AttemptId);
-        store.WriteManifest = (_, _) => throw new IOException("host handoff fault");
+        store.BeforePublishForTests = _ => throw new IOException("host handoff fault");
         Assert.ThrowsExactly<IOException>(() => store.BeginHostNote(id, "parent", "host", "generation", claim.AttemptId, "note"));
-        store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        store.BeforePublishForTests = null;
         Assert.IsTrue(store.BeginHostNote(id, "parent", "host", "generation", claim.AttemptId, "note"));
         Assert.IsFalse(store.BeginHostNote(id, "parent", "host", "generation", claim.AttemptId, "note"));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.BeginHostNote(id, "parent", "host", "generation", claim.AttemptId, "different"));
         store.RecordNoteReceipt(id, "parent", "host", "generation", Facts(1));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordNoteReceipt(id, "other", "host", "generation", Facts(2)));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordNoteReceipt(id, "parent", "wrong", "generation", Facts(2)));
-        store.WriteManifest = (_, _) => throw new IOException("receipt write fault");
+        store.BeforePublishForTests = _ => throw new IOException("receipt write fault");
         Assert.ThrowsExactly<IOException>(() => store.RecordNoteReceipt(id, "parent", "host", "generation", Facts(2, true)));
         var reopened = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
         Assert.AreEqual(false, (bool?)reopened.ReadNoteReceipt(id, "parent", "host", "generation", claim.AttemptId)!["taken"]);
@@ -120,14 +120,14 @@ public sealed class ReportNoteStoreTests
         store.RecordNoteReceipt(id, "parent", "host", "generation", new JsonObject { ["reportId"] = id,
             ["attemptId"] = claim.AttemptId, ["nativeMessageId"] = Guid.NewGuid().ToString(), ["revision"] = 1L,
             ["writeStarted"] = true, ["taken"] = true, ["cycleResult"] = "ended" });
-        store.WriteManifest = (_, _) => throw new IOException("settlement fault");
+        store.BeforePublishForTests = _ => throw new IOException("settlement fault");
         Assert.ThrowsExactly<IOException>(() => store.TrySettleNoteReceipt(id, "parent", "host", "generation", claim.AttemptId, 1));
         var reopened = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
         Assert.AreEqual("claimed", reopened.GetReport(id).Status);
         Assert.IsTrue(reopened.TrySettleNoteReceipt(id, "parent", "host", "generation", claim.AttemptId, 1));
         Assert.AreEqual("completed", new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024).GetReport(id).Status);
         Assert.IsFalse(reopened.TrySettleNoteReceipt(id, "parent", "host", "generation", claim.AttemptId, 1));
-        reopened.WriteManifest = (_, _) => throw new IOException("ack fault");
+        reopened.BeforePublishForTests = _ => throw new IOException("ack fault");
         Assert.ThrowsExactly<IOException>(() => reopened.RecordNoteAcknowledged(id, "parent", "host", "generation", claim.AttemptId, 1));
         var afterFault = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
         Assert.IsTrue(afterFault.RecordNoteAcknowledged(id, "parent", "host", "generation", claim.AttemptId, 1));
@@ -178,7 +178,7 @@ public sealed class ReportNoteStoreTests
         var claim = store.ClaimDelivery(id, "parent", "host", "generation", "note", digest);
         store.StartDelivery(id, claim.AttemptId); store.BeginHostNote(id, "parent", "host", "generation", claim.AttemptId, "note");
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordNoteNoInput(id, "parent", "host", "generation", claim.AttemptId, new string('A', 64), "native_not_running"));
-        store.WriteManifest = (_, _) => throw new IOException("proof fault");
+        store.BeforePublishForTests = _ => throw new IOException("proof fault");
         Assert.ThrowsExactly<IOException>(() => store.RecordNoteNoInput(id, "parent", "host", "generation", claim.AttemptId, digest, "native_not_running"));
         var reopened = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
         reopened.RecordNoteNoInput(id, "parent", "host", "generation", claim.AttemptId, digest, "native_not_running");
@@ -296,7 +296,7 @@ public sealed class ReportNoteStoreTests
         Assert.IsFalse(store.RecordNoteLedgerNotRetained(id, "parent", "host", "gen", claim.AttemptId, uuid, 1));
         Assert.IsTrue(store.TrySettleNoteReceipt(id, "parent", "host", "gen", claim.AttemptId, 1));
         Assert.ThrowsExactly<InvalidOperationException>(() => store.RecordNoteLedgerNotRetained(id, "parent", "host", "gen", claim.AttemptId, Guid.NewGuid().ToString(), 1));
-        store.WriteManifest = (_, _) => throw new IOException("release fault");
+        store.BeforePublishForTests = _ => throw new IOException("release fault");
         Assert.ThrowsExactly<IOException>(() => store.RecordNoteLedgerNotRetained(id, "parent", "host", "gen", claim.AttemptId, uuid, 1));
         var reopened = new ReportStore(dir, bodyLimit: 1024, totalLimit: 1024 * 1024);
         Assert.IsTrue(reopened.NoteNeedsAck(id, "parent", "host", "gen", claim.AttemptId));

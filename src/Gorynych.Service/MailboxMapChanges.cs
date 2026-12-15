@@ -4,21 +4,18 @@ using System.Text.Json.Nodes;
 namespace Gorynych.Service;
 
 // Copy only map values that a mutation touches; publish the delta after commit.
-internal sealed class MailboxMapChanges(JsonObject original, bool legacy) : IEnumerable<KeyValuePair<string, JsonNode?>>
+internal sealed class MailboxMapChanges(JsonObject source) : IEnumerable<KeyValuePair<string, JsonNode?>>
 {
-    readonly JsonObject source = legacy ? original.DeepClone().AsObject() : original;
     readonly Dictionary<string, JsonNode?> changed = new(StringComparer.Ordinal);
     readonly HashSet<string> removed = new(StringComparer.Ordinal);
 
-    internal JsonObject LegacyObject => legacy ? source : throw new InvalidOperationException("Not a JSON mailbox snapshot");
-    internal int Count => legacy ? source.Count : source.Count - removed.Count + changed.Keys.Count(key => !source.ContainsKey(key));
+    internal int Count => source.Count - removed.Count + changed.Keys.Count(key => !source.ContainsKey(key));
     internal IEnumerable<string> TouchedKeys => removed.Concat(changed.Keys);
 
     internal JsonNode? this[string key]
     {
         get
         {
-            if (legacy) return source[key];
             if (removed.Contains(key)) return null;
             if (changed.TryGetValue(key, out var value)) return value;
             if (!source.TryGetPropertyValue(key, out var before)) return null;
@@ -26,15 +23,13 @@ internal sealed class MailboxMapChanges(JsonObject original, bool legacy) : IEnu
         }
         set
         {
-            if (legacy) { source[key] = value; return; }
             removed.Remove(key); changed[key] = value;
         }
     }
 
-    internal bool ContainsKey(string key) => legacy ? source.ContainsKey(key) : !removed.Contains(key) && (changed.ContainsKey(key) || source.ContainsKey(key));
+    internal bool ContainsKey(string key) => !removed.Contains(key) && (changed.ContainsKey(key) || source.ContainsKey(key));
     internal void Remove(string key)
     {
-        if (legacy) { source.Remove(key); return; }
         changed.Remove(key); if (source.ContainsKey(key)) removed.Add(key);
     }
 

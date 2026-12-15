@@ -9,6 +9,7 @@ namespace Gorynych.Service;
 public sealed partial class Conductor
 {
     MailboxStore mailbox = null!;
+    Task mailboxHistoryPruning = Task.CompletedTask;
     internal MailboxStore ReplyMailbox => mailbox;
     internal Action? BeforeMailboxMarkStarted { get; set; }
     internal Func<Task>? BeforeSteerAuthorityForTests { get; set; }
@@ -35,8 +36,7 @@ public sealed partial class Conductor
 
     void InitializeMailbox()
     {
-        mailbox = options.MailboxStoreFactory?.Invoke() ?? new MailboxStore(Path.Combine(options.DataDirectory, "mailbox.json"), clock: options.Time);
-        if (mailbox.IsSqlite) Track(Task.Run(PruneMailboxHistoryAsync));
+        mailbox = options.MailboxStoreFactory?.Invoke() ?? new MailboxStore(Path.Combine(options.DataDirectory, "gorynych.db"), clock: options.Time);
         foreach (var group in mailbox.PendingSteerReadChecks().GroupBy(e => (Recipient: (string)e["recipient"]!, Batch: (string)e["steerBatch"]!)))
         {
             var check = group.First()["readCheck"]!;
@@ -82,6 +82,7 @@ public sealed partial class Conductor
         { ServiceLog.Warn($"hold notice ledger cleanup: {e.Message}"); }
         foreach (var record in records.Where(r => r.HoldNoticeBacklog is { Count: > 0 })) QueueHoldNotices(record.SessionId);
         foreach (var recipient in mailbox.PendingRecipients()) QueueMailbox(recipient);
+        mailboxHistoryPruning = Task.Run(PruneMailboxHistoryAsync);
     }
 
     async Task PruneMailboxHistoryAsync()
@@ -93,7 +94,7 @@ public sealed partial class Conductor
                 try { mailbox.PruneSqliteHistory(); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
                 { ServiceLog.Warn($"mailbox retention: {error.Message}"); }
-                await Task.Delay(TimeSpan.FromHours(6), options.Time, cleanupStop.Token);
+                await Task.Delay(TimeSpan.FromHours(6), cleanupStop.Token);
             }
         }
         catch (OperationCanceledException) when (cleanupStop.IsCancellationRequested) { }
@@ -1122,7 +1123,7 @@ public sealed partial class Conductor
         lock (mailboxGate) workers = mailboxWorkers.Values.Concat(mailboxSteerWorkers.Values).ToArray();
         // A surviving host can keep a running turn across a conductor restart. Do not wait
         // for its result here or replay it. Closing the host link settles the local wait.
-        try { await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(2)); }
+        try { await Task.WhenAll(workers.Append(mailboxHistoryPruning)).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) { ServiceLog.Warn($"mailbox at exit: {e.Message}"); }
     }
 }

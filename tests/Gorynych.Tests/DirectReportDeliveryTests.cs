@@ -55,7 +55,7 @@ public sealed class DirectReportDeliveryTests
             ["reportId"] = spawn.ReportId, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
         var original = await Read(agent.Tokens[parent]); Assert.AreEqual(spawn.ReportId, (string?)original!["reportId"]);
         await Assert.ThrowsExactlyAsync<JsonRpcException>(async () => await Read(agent.Tokens[other]));
-        var reopened = new ReportStore(Path.Combine(directory, "reports"));
+        var reopened = ReportStore.ForDataDirectory(directory);
         Assert.AreEqual("pending", reopened.GetReport(spawn.ReportId).Status);
         Assert.AreEqual(parent, reopened.GetReport(spawn.ReportId).Identity.Parent);
         Assert.IsNotNull(reopened.Read(spawn.ReportId, parent).IncompleteReason);
@@ -154,16 +154,15 @@ public sealed class DirectReportDeliveryTests
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(parent, "turns", r => r.Archived = true);
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        service.ReportStorage.WriteManifest = (_, _) => throw new IOException("reserve fault");
+        service.ReportStorage.BeforePublishForTests = _ => throw new IOException("reserve fault");
         await Assert.ThrowsExactlyAsync<JsonRpcException>(async () => await HostTests.Prompt(client, child, "blocked").WaitAsync(Wait));
         Assert.IsFalse(agent.Prompts.Contains("blocked"));
-        service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        service.ReportStorage.BeforePublishForTests = null;
         agent.During = (_, _, _) =>
         {
-            service.ReportStorage.WriteManifest = (path, json) =>
-            {
+            service.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"status\":\"pending\"", StringComparison.Ordinal)) throw new IOException("result fault");
-                AtomicFile.WriteAllText(path, json);
             };
             return Task.CompletedTask;
         };
@@ -172,12 +171,12 @@ public sealed class DirectReportDeliveryTests
         Assert.AreEqual(1, agent.Prompts.Count(x => x == "one native call"));
         var info = service.ReportStorage.Recoverable().Items.Single(); Assert.AreEqual("reserved", info.Status); Assert.IsNull(info.Identity.HostId);
         Assert.AreEqual(1, (int?)service.Status()["_meta"]!["gorynych/reportRecovery"]!["unconfirmed"]);
-        var reopened = new ReportStore(Path.Combine((string)service.Status()["dataDirectory"]!, "reports"));
+        var reopened = ReportStore.ForDataDirectory((string)service.Status()["dataDirectory"]!);
         Assert.AreEqual("reserved", reopened.GetReport(info.ReportId).Status);
         await service.ReconcileReportInventoryAsync();
         Assert.AreEqual("reserved", service.ReportStorage.GetReport(info.ReportId).Status, "a live direct producer is not declared dead");
         Assert.AreEqual(1, agent.Prompts.Count(x => x == "one native call"));
-        service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        service.ReportStorage.BeforePublishForTests = null;
         service.ImportReport(info.ReportId);
         Assert.IsTrue(service.ReportStorage.GetReport(info.ReportId).ProducerAck);
         var result = service.ReportStorage.Read(info.ReportId, child);

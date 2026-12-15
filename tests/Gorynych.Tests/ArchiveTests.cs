@@ -114,7 +114,7 @@ public sealed class ArchiveTests
         CollectionAssert.AreEqual(new[] { archived }, Ids(await ListAsync(kimiOnly, includeArchived: true)));
 
         var dataDirectory = (string)conductor.Status()["dataDirectory"]!;
-        Assert.IsTrue(new SessionStore(Path.Combine(dataDirectory, "sessions.json")).Get(archived)!.Archived, "kept in the overlay on disk");
+        Assert.IsTrue(new SessionStore(TestDirs.StoragePath(Path.Combine(dataDirectory, "sessions.json"))).Get(archived)!.Archived, "kept in the overlay on disk");
     }
 
     [TestMethod]

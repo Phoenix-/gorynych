@@ -13,7 +13,7 @@ public sealed class UiMetadataTests
     public void SqliteUiStoreSkipsAnUnchangedAttributePatch()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
-        var store = new UiMetadataStore(path, sqliteDatabase: db);
+        var store = new UiMetadataStore(db);
         var patch = new JsonObject { ["label"] = "\u041c\u0435\u0442\u043a\u0430" };
         store.Patch("s", patch);
         store.SqliteForTests!.BeforeCommitForTests = () => Assert.Fail("An identical patch must not commit");
@@ -26,26 +26,26 @@ public sealed class UiMetadataTests
     public void StaleSqliteUiStoreCannotSkipAnUnchangedAttributePatch()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
-        var first = new UiMetadataStore(path, sqliteDatabase: db);
+        var first = new UiMetadataStore(db);
         var old = new JsonObject { ["label"] = "old" };
         first.Patch("s", old);
-        var stale = new UiMetadataStore(path, sqliteDatabase: db);
+        var stale = new UiMetadataStore(db);
         first.Patch("s", new JsonObject { ["label"] = "new" });
 
         Assert.ThrowsExactly<InvalidOperationException>(() => stale.Patch("s", old));
-        Assert.AreEqual("new", (string?)new UiMetadataStore(path, sqliteDatabase: db).Get("s")["label"]);
+        Assert.AreEqual("new", (string?)new UiMetadataStore(db).Get("s")["label"]);
     }
     [TestMethod]
     public void SqliteUiStoreRejectsStaleWriterAndKeepsGroupDeletionAtomic()
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui.json"); var db = Path.Combine(dir, "gorynych.db");
-        var first = new UiMetadataStore(path, sqliteDatabase: db);
+        var first = new UiMetadataStore(db);
         first.Set("p", "group", "Group");
         first.SetInitial("s", JsonNode.Parse("""{"gorynych/group":{"groupId":"group"}}""")!.AsObject());
-        var stale = new UiMetadataStore(path, sqliteDatabase: db);
+        var stale = new UiMetadataStore(db);
         first.Delete("p", "group", out var changed); Assert.IsTrue(changed);
         Assert.ThrowsExactly<InvalidOperationException>(() => stale.Patch("s", new JsonObject { ["label"] = "stale" }));
-        var reopened = new UiMetadataStore(path, sqliteDatabase: db);
+        var reopened = new UiMetadataStore(db);
         Assert.AreEqual(0, reopened.List("p").Count); Assert.IsNull(reopened.Get("s")["gorynych/group"]);
         Assert.IsNull(reopened.Get("s")["label"]);
     }
@@ -84,7 +84,8 @@ public sealed class UiMetadataTests
         var directory = TestDirs.New();
         File.WriteAllText(Path.Combine(directory, "ui-metadata.json"), """{"projects":{"a":{"same":"Alpha"},"b":{"same":"Beta"}},"sessions":{}}""");
         var agent = new LifecycleAgent("kimi", canDelete: true);
-        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "t", PeerServerCommand = ["svc", "peers"] }, [agent.Adapter]);
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "t", PeerServerCommand = ["svc", "peers"],
+            UiMetadataStoreFactory = () => UiMetadataStorage.Open(directory) }, [agent.Adapter]);
         await using var modern = await TestClient.ConnectAsync(conductor, agent: "kimi", serviceGroups: true);
         await using var legacy = await TestClient.ConnectAsync(conductor, agent: "kimi");
         Assert.AreEqual(true, (bool?)modern.Initialized!.AgentCapabilities!.Meta![GorynychProtocol.CapServiceGroups]);
@@ -123,28 +124,25 @@ public sealed class UiMetadataTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void Store_MergesDeletesAndPersistsAtomically(bool sqlite)
+    public void Store_MergesDeletesAndPersistsAtomically()
     {
         var path = Path.Combine(TestDirs.New(), "ui.json");
-        var db = sqlite ? Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db") : null;
-        var s = new UiMetadataStore(path, sqliteDatabase: db);
+        var db = Path.Combine(Path.GetDirectoryName(path)!, "gorynych.db");
+        var s = new UiMetadataStore(db);
         s.Set("a", "same", "One");
         s.Set("b", "other", "Two");
         s.SetInitial("draft", JsonNode.Parse("""{"gorynych/group":{"projectKey":"a","groupId":"same"},"nested":{"a":1,"b":2}}""")!.AsObject());
         s.Patch("draft", JsonNode.Parse("""{"nested":{"a":null,"c":[1,2]},"other":true}""")!.AsObject());
         s.SetInitial("archived", JsonNode.Parse("""{"gorynych/group":{"projectKey":"b","groupId":"other"}}""")!.AsObject());
-        var broken = new UiMetadataStore(path, sqliteDatabase: db);
-        if (sqlite) broken.SqliteForTests!.BeforeCommitForTests = () => throw new IOException("failed");
-        else broken.WriteFile = (_, _) => throw new IOException("failed");
+        var broken = new UiMetadataStore(db);
+        broken.SqliteForTests!.BeforeCommitForTests = () => throw new IOException("failed");
         Assert.ThrowsExactly<IOException>(() => broken.Delete("a", "same", out _));
         Assert.IsNotNull(broken.Get("draft")["gorynych/group"]);
         Assert.AreEqual(2, broken.List("a").Count);
         var affected = s.Delete("a", "same", out var changed);
         Assert.IsTrue(changed);
         CollectionAssert.AreEqual(new[] { "draft" }, affected);
-        var reopened = new UiMetadataStore(path, sqliteDatabase: db);
+        var reopened = new UiMetadataStore(db);
         Assert.AreEqual(1, reopened.List("a").Count);
         Assert.AreEqual(1, reopened.List("b").Count);
         Assert.IsNull(reopened.Get("draft")["gorynych/group"]);
@@ -157,7 +155,7 @@ public sealed class UiMetadataTests
     [TestMethod]
     public void Migration_PreservesLegacyFileAndInstancesAndIsIdempotent()
     {
-        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var path = Path.Combine(TestDirs.New(), "ui-metadata.json");
         var first = Guid.NewGuid().ToString("N"); var second = Guid.NewGuid().ToString("N");
         var old = new JsonObject {
             ["projects"] = JsonNode.Parse("""{"a":{"same":"Alpha","unique":"Zulu"},"b":{"same":"Beta"}}"""),
@@ -165,27 +163,25 @@ public sealed class UiMetadataTests
             ["sessions"] = JsonNode.Parse("""{"draft":{"gorynych/group":{"projectKey":"a","groupId":"same"}},"archived":{"gorynych/group":{"projectKey":"b","groupId":"same"}}}""")
         }.ToJsonString();
         File.WriteAllText(path, old);
-        var store = new UiMetadataStore(path);
+        var store = UiMetadataStorage.Open(Path.GetDirectoryName(path)!);
         var a = store.ResolveLegacyGroup("a", "same")!; var b = store.ResolveLegacyGroup("b", "same")!;
         Assert.AreEqual("same", a); Assert.AreNotEqual(a, b);
         Assert.AreEqual(first, store.EnsureGroupInstance("a", "same")); Assert.AreEqual(second, store.EnsureGroupInstance("b", "same"));
         Assert.AreEqual(a, (string?)store.Get("draft")["gorynych/group"]!["groupId"]);
         Assert.AreEqual(b, (string?)store.Get("archived")["gorynych/group"]!["groupId"]);
         Assert.AreEqual(1, store.Get("archived")["gorynych/group"]!.AsObject().Count);
-        Assert.AreEqual(old, File.ReadAllText(path));
-        var persisted = File.ReadAllText(path + ".v2");
-        File.WriteAllText(path, """{"projects":{"later":{"x":"Changed after downgrade"}},"sessions":{}}""");
-        var reopened = new UiMetadataStore(path); Assert.AreEqual(persisted, File.ReadAllText(path + ".v2"));
+        Assert.AreEqual(old, File.ReadAllText(path + ".migrated"));
+        var reopened = UiMetadataStorage.Open(Path.GetDirectoryName(path)!);
         Assert.IsNull(reopened.ResolveLegacyGroup("later", "x"));
         Assert.AreEqual(b, reopened.ResolveLegacyGroup("b", "same"));
         CollectionAssert.AreEqual(new[] { "Alpha", "Beta", "Zulu" }, reopened.List("").Select(x => (string)x!["name"]!).ToArray());
-        var beforeMove = File.ReadAllText(path + ".v2");
-        var broken = new UiMetadataStore(path) { WriteFile = (_, _) => throw new IOException("injected") };
+        var broken = new UiMetadataStore(TestDirs.StoragePath(path));
+        broken.SqliteForTests!.BeforeCommitForTests = () => throw new IOException("injected");
         Assert.ThrowsExactly<IOException>(() => broken.Move(b, "up"));
-        Assert.AreEqual(beforeMove, File.ReadAllText(path + ".v2"));
+        Assert.AreEqual("Alpha", (string?)new UiMetadataStore(TestDirs.StoragePath(path)).List("")[0]!["name"]);
         Assert.AreEqual("Alpha", (string?)broken.List("")[0]!["name"]);
         Assert.IsTrue(reopened.Move(b, "up")); Assert.IsFalse(reopened.Move(b, "up"));
-        Assert.AreEqual(b, (string?)new UiMetadataStore(path).List("")[0]!["groupId"]);
+        Assert.AreEqual(b, (string?)new UiMetadataStore(TestDirs.StoragePath(path)).List("")[0]!["groupId"]);
         reopened.Delete("", b, out _); reopened.Set("", b, "New");
         Assert.IsNull(reopened.ResolveLegacyGroup("b", "same"));
     }
@@ -193,39 +189,38 @@ public sealed class UiMetadataTests
     [TestMethod]
     public void Migration_FailedWritePreservesLegacyAndCanRetry()
     {
-        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var path = Path.Combine(TestDirs.New(), "ui-metadata.json");
         var old = """{"projects":{"p":{"g":"Group"}},"sessions":{}}""";
         File.WriteAllText(path, old);
-        Assert.ThrowsExactly<IOException>(() => new UiMetadataStore(path, (_, _) => throw new IOException("injected")));
-        Assert.AreEqual(old, File.ReadAllText(path)); Assert.IsFalse(File.Exists(path + ".v2"));
-        Assert.AreEqual("g", new UiMetadataStore(path).ResolveLegacyGroup("p", "g"));
+        var directory = Path.GetDirectoryName(path)!;
+        Assert.ThrowsExactly<IOException>(() => UiMetadataStorage.Open(directory, beforeCommit: () => throw new IOException("injected")));
+        Assert.AreEqual(old, File.ReadAllText(path)); Assert.IsFalse(File.Exists(path + ".migrated"));
+        Assert.AreEqual("g", UiMetadataStorage.Open(directory).ResolveLegacyGroup("p", "g"));
     }
 
     [TestMethod]
     public void Migration_NearLegacySizeLimit()
     {
-        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var path = Path.Combine(TestDirs.New(), "ui-metadata.json");
         var sessions = new JsonObject();
         for (int i = 0; i < 64; i++) sessions[i.ToString()] = new JsonObject { ["data"] = new string('x', 65000) };
         var old = new JsonObject { ["projects"] = JsonNode.Parse("""{"p":{"g":"Group"}}"""), ["sessions"] = sessions }.ToJsonString();
         Assert.IsTrue(old.Length < 4 * 1024 * 1024);
         File.WriteAllText(path, old);
-        var store = new UiMetadataStore(path);
+        var store = UiMetadataStorage.Open(Path.GetDirectoryName(path)!);
         Assert.AreEqual("g", store.ResolveLegacyGroup("p", "g"));
-        Assert.AreEqual(old, File.ReadAllText(path));
-        Assert.IsTrue(File.Exists(path + ".v2"));
+        Assert.AreEqual(old, File.ReadAllText(path + ".migrated"));
     }
 
     [TestMethod]
     public void Migration_CollisionKeepsNearLimitAttributesEditable()
     {
-        var path = Path.Combine(TestDirs.New(), "ui.json");
+        var path = Path.Combine(TestDirs.New(), "ui-metadata.json");
         var attrs = new JsonObject { ["gorynych/group"] = new JsonObject { ["projectKey"] = "b", ["groupId"] = "x" }, ["data"] = "" };
         attrs["data"] = new string('x', 64 * 1024 - attrs.ToJsonString().Length);
         Assert.AreEqual(64 * 1024, attrs.ToJsonString().Length);
         File.WriteAllText(path, new JsonObject { ["projects"] = JsonNode.Parse("""{"a":{"x":"A"},"b":{"x":"B"}}"""), ["sessions"] = new JsonObject { ["s"] = attrs } }.ToJsonString());
-        var store = new UiMetadataStore(path);
-        Assert.IsNull(store.MigrationError);
+        var store = UiMetadataStorage.Open(Path.GetDirectoryName(path)!);
         var mapped = store.ResolveLegacyGroup("b", "x")!;
         Assert.AreNotEqual("x", mapped); Assert.IsTrue(mapped.Length <= 2);
         Assert.IsTrue(store.Get("s").ToJsonString().Length <= 64 * 1024);
@@ -233,7 +228,7 @@ public sealed class UiMetadataTests
     }
 
     [TestMethod]
-    public async Task Migration_OversizedCatalogKeepsServiceAvailable()
+    public void Migration_OversizedCatalogPreservesTheLegacySource()
     {
         var directory = TestDirs.New(); var path = Path.Combine(directory, "ui-metadata.json");
         var groups = new JsonObject();
@@ -241,15 +236,9 @@ public sealed class UiMetadataTests
         var old = new JsonObject { ["projects"] = new JsonObject { ["p"] = groups }, ["sessions"] = new JsonObject() }.ToJsonString();
         Assert.IsTrue(old.Length < 4 * 1024 * 1024);
         File.WriteAllText(path, old);
-        var agent = new LifecycleAgent("kimi", canDelete: true);
-        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "t", PeerServerCommand = ["svc", "peers"] }, [agent.Adapter]);
-        Assert.IsNotNull(conductor.UiMetadata.MigrationError);
-        Assert.AreEqual(old, File.ReadAllText(path)); Assert.IsFalse(File.Exists(path + ".v2"));
-        await using var client = await TestClient.ConnectAsync(conductor, agent: "kimi", serviceGroups: true);
-        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodGroupsList, new JsonObject()));
-        StringAssert.Contains(error.Message, "migration failed");
-        var created = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
-        Assert.IsFalse(string.IsNullOrEmpty(created.SessionId));
+        Assert.ThrowsExactly<InvalidDataException>(() => UiMetadataStorage.Open(directory));
+        Assert.AreEqual(old, File.ReadAllText(path)); Assert.IsFalse(File.Exists(path + ".migrated"));
+        Assert.IsFalse(DomainImport.HasMarker(TestDirs.StoragePath(path), "ui-metadata"));
     }
 
     [TestMethod]
@@ -302,14 +291,14 @@ public sealed class UiMetadataTests
         var updatesBefore = a.Snapshot().Length;
         var changesBefore = a.ChangeLog().Length;
         int noticesBefore; lock (a.Notices) noticesBefore = a.Notices.Count;
-        conductor.UiMetadata.WriteFile = (_, _) => throw new IOException("injected");
+        conductor.UiMetadata.SqliteForTests.BeforeCommitForTests = () => throw new IOException("injected");
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => a.Rpc.SendRequestAsync("_gorynych/session_attributes/patch", new JsonObject { ["sessionId"] = id, ["patch"] = new JsonObject { ["x"] = 2 } }));
         var result = await a.Rpc.SendRequestAsync("_gorynych/session_attributes/get", new JsonObject { ["sessionId"] = id });
         Assert.AreEqual(1, (int)result!["attributes"]!["x"]!);
         Assert.AreEqual(updatesBefore, a.Snapshot().Length);
         Assert.AreEqual(changesBefore, a.ChangeLog().Length);
         lock (a.Notices) Assert.AreEqual(noticesBefore, a.Notices.Count);
-        conductor.UiMetadata.WriteFile = (_, _) => throw new UnauthorizedAccessException("injected");
+        conductor.UiMetadata.SqliteForTests.BeforeCommitForTests = () => throw new UnauthorizedAccessException("injected");
         await a.Rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete, new JsonObject { ["sessionId"] = id });
         Assert.IsNull(conductor.Store.Get(id));
     }

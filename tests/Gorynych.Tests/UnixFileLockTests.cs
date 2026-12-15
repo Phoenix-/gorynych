@@ -78,7 +78,9 @@ public class UnixFileLockTests
         var error = Assert.ThrowsExactly<IOException>(() => HostNames.IsHeldUnix("pipe", "kimi", "a1", data, Broken, strict: true));
         Assert.IsInstanceOfType<InvalidOperationException>(error.InnerException);
         var logs = new List<string>();
-        _ = SessionStorage.Open(data, ["kimi"], (a, s) => HostNames.IsHeldUnix("pipe", a, s, data, Broken, strict: true), _ => "current", logs.Add, previousClean: true);
+        LegacyStorageFixture.Sessions(Path.Combine(data, "sessions.json"));
+        Assert.ThrowsExactly<IOException>(() => SessionStorage.Open(data, ["kimi"],
+            (a, s) => HostNames.IsHeldUnix("pipe", a, s, data, Broken, strict: true), _ => "current", logs.Add, previousClean: true));
         Assert.IsTrue(logs.Any(line => line.Contains("could not check host", StringComparison.Ordinal)));
         Assert.IsFalse(File.Exists(Path.Combine(data, "gorynych.db")));
     }

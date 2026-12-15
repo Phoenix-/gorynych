@@ -59,10 +59,9 @@ internal static class ReportTerminalOutcome
 }
 
 /// <summary>
-/// Bounded report metadata and immutable bodies. The manifest is the publication boundary for
-/// a result and its outbox entry. A shared file lock protects metadata across processes; capture
-/// producers write their own journal independently. File flush/rename protects process restarts,
-/// not arbitrary power loss. Admission uses conservative per-capture reservation.
+/// Bounded report metadata and immutable bodies. The SQLite commit publishes a result and its
+/// outbox entry. A shared file lock coordinates index updates and body publication across processes.
+/// Capture producers write their own journals. Admission uses conservative per-capture reservation.
 /// </summary>
 internal sealed partial class ReportStore
 {
@@ -73,21 +72,22 @@ internal sealed partial class ReportStore
     static readonly UTF8Encoding Utf8 = new(false, true);
     readonly string directory;
     readonly string manifest;
-    SqliteReportBackend? sqlite;
-    readonly string? autoDatabase;
-    internal SqliteReportBackend? SqliteForTests => sqlite;
+    readonly SqliteReportBackend sqlite;
+    internal SqliteReportBackend SqliteForTests => sqlite;
     readonly int bodyLimit, recordLimit, pinnedLimit;
     readonly long totalLimit;
     readonly Lock gate = new();
-    string? cachedManifestText;
-    JsonArray? cachedEntries;
+    string? cachedRevision;
     internal int ManifestParseCount { get; private set; }
     internal Func<DateTimeOffset> Now { get; set; } = static () => DateTimeOffset.UtcNow;
     internal Action<string, string> WriteBodyStage { get; set; } = static (path, text) => File.WriteAllText(path, text, Utf8);
-    internal Action<string, string> WriteManifest { get; set; } = static (path, json) => AtomicFile.WriteAllText(path, json);
+    internal Action<JsonArray>? BeforePublishForTests { get; set; }
+
+    internal static ReportStore ForDataDirectory(string dataDirectory) =>
+        new(Path.Combine(dataDirectory, "reports"), sqliteDatabase: Path.Combine(dataDirectory, "gorynych.db"));
 
     internal ReportStore(string directory, int bodyLimit = DefaultBodyLimit, long totalLimit = DefaultTotalLimit,
-        int recordLimit = DefaultRecordLimit, int pinnedLimit = DefaultPinnedLimit, string? sqliteDatabase = null, string? autoDatabase = null)
+        int recordLimit = DefaultRecordLimit, int pinnedLimit = DefaultPinnedLimit, string? sqliteDatabase = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bodyLimit);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(totalLimit);
@@ -97,8 +97,7 @@ internal sealed partial class ReportStore
         this.bodyLimit = bodyLimit; this.totalLimit = totalLimit; this.recordLimit = recordLimit; this.pinnedLimit = pinnedLimit;
         Directory.CreateDirectory(this.directory);
         manifest = Path.Combine(this.directory, "reports.json");
-        this.autoDatabase = autoDatabase;
-        if (sqliteDatabase is not null) sqlite = new SqliteReportBackend(sqliteDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
+        sqlite = new SqliteReportBackend(sqliteDatabase ?? this.directory + ".db", bodyLimit, totalLimit, recordLimit, pinnedLimit);
     }
 
     // Include both the in-process gate and the cross-process file lock in wait time.
@@ -109,12 +108,6 @@ internal sealed partial class ReportStore
         try
         {
             var fileLock = SharedFileLock.Acquire(manifest);
-            try
-            {
-                if (sqlite is null && autoDatabase is not null && DomainImport.HasMarker(autoDatabase, "reports", SqliteReportBackend.TimeoutSeconds))
-                    sqlite = new SqliteReportBackend(autoDatabase, bodyLimit, totalLimit, recordLimit, pinnedLimit);
-            }
-            catch { fileLock.Dispose(); throw; }
             return new ManifestLease(this, fileLock, operation, started);
         }
         catch
@@ -257,47 +250,21 @@ internal sealed partial class ReportStore
         (long?)value["ledgerAbsentReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["ledgerAbsentReleasedRevision"] is not null ? "ledger_not_retained" : null);
     JsonArray Load()
     {
-        if (sqlite is not null)
-        {
-            var parsed = sqlite.ParseCount; var rows = sqlite.Load(); cachedManifestText = sqlite.Revision;
-            if (sqlite.ParseCount != parsed) ManifestParseCount++;
-            return rows;
-        }
-        if (!File.Exists(manifest)) { cachedManifestText = null; cachedEntries = null; return []; }
-        var text = File.ReadAllText(manifest);
-        if (cachedEntries is not null && text == cachedManifestText) return cachedEntries.DeepClone().AsArray();
-        ManifestParseCount++;
-        var root = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidDataException("Invalid reports manifest");
-        if ((int?)root["version"] != 1) throw new InvalidDataException("Unsupported reports manifest");
-        if ((int?)root["bodyLimit"] != bodyLimit || (long?)root["totalLimit"] != totalLimit ||
-            (int?)root["recordLimit"] != recordLimit || (int?)root["pinnedLimit"] != pinnedLimit)
-            throw new InvalidDataException("Report store limits differ from its persisted configuration");
-        var entries = root["entries"]?.DeepClone().AsArray() ?? throw new InvalidDataException("Missing reports entries");
-        var activeSlots = new HashSet<int>();
-        foreach (var item in entries.OfType<JsonObject>())
-        {
-            var slot = (int?)item["leaseSlot"];
-            if (slot is null || slot < 0 || slot >= pinnedLimit ||
-                ((bool?)item["producerAck"] != true && !activeSlots.Add(slot.Value)))
-                throw new InvalidDataException("Invalid or duplicate active producer lease slot");
-        }
-        cachedManifestText = text; cachedEntries = entries.DeepClone().AsArray();
-        return entries;
+        var parsed = sqlite.ParseCount;
+        var rows = sqlite.Load();
+        cachedRevision = sqlite.Revision;
+        if (sqlite.ParseCount != parsed) ManifestParseCount++;
+        return rows;
     }
-    // The caller holds reports.json's shared file lock throughout import.
-    internal JsonArray ReadLegacyForImport() => Load();
+
     void Save(JsonArray entries)
     {
-        var json = new JsonObject { ["version"] = 1, ["bodyLimit"] = bodyLimit, ["totalLimit"] = totalLimit,
-            ["recordLimit"] = recordLimit, ["pinnedLimit"] = pinnedLimit, ["entries"] = entries.DeepClone() }.ToJsonString();
-        var maxManifest = RootOverhead + entries.OfType<JsonObject>().Sum(EntryBudget);
-        if (Utf8.GetByteCount(json) > maxManifest) throw new InvalidOperationException("Report metadata exceeds its reserved bound");
+        var metadataBytes = entries.OfType<JsonObject>().Sum(row => (long)Utf8.GetByteCount(row.ToJsonString()));
+        if (metadataBytes > entries.OfType<JsonObject>().Sum(EntryBudget))
+            throw new InvalidOperationException("Report metadata exceeds its reserved bound");
         if (Used(entries) > totalLimit) throw new InvalidOperationException("Report storage has insufficient publication space");
-        try { if (sqlite is null) WriteManifest(manifest, json); else sqlite.Save(entries); }
-        catch { cachedManifestText = null; cachedEntries = null; throw; }
-        // Reparse the serialized representation: constructed JsonValue numbers do not have
-        // the same conversions as values read from disk.
-        cachedManifestText = null; cachedEntries = null;
+        BeforePublishForTests?.Invoke(entries);
+        sqlite.Save(entries);
     }
     static JsonObject Find(JsonArray entries, string id) => entries.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == id)
         ?? throw new KeyNotFoundException("Report not found or expired");
@@ -335,11 +302,11 @@ internal sealed partial class ReportStore
         long actual = sizes.Values.Sum();
         long dataHeadroom = items.Where(e => (bool?)e["producerAck"] != true)
             .Sum(e => Math.Max(0, DataBudget - Data((string)e["id"]!)));
-        long manifestBudget = checked(2 * (RootOverhead + items.Sum(EntryBudget)));
-        long actualManifests = Size("reports.json") + Size("reports.json.tmp");
-        long sequenceActual = Size("id-sequence.json") + Size("id-sequence.json.tmp");
-        return checked(actual + dataHeadroom + Math.Max(0, manifestBudget - actualManifests) + Math.Max(0, SequenceHeadroom - sequenceActual));
-    }    // The manifest is authoritative. Remove only files with a generated ID absent from it;
+        long indexBudget = checked(2 * (RootOverhead + items.Sum(EntryBudget)) + SequenceHeadroom);
+        return checked(actual + dataHeadroom + indexBudget);
+    }
+
+    // The index is authoritative. Remove only files with a generated ID absent from it;
     // a pending producer always has a reservation, so its capture cannot be collected here.
     void CleanupOrphans(JsonArray entries)
     {
@@ -347,7 +314,6 @@ internal sealed partial class ReportStore
         foreach (var file in Directory.EnumerateFiles(directory))
         {
             var name = Path.GetFileName(file);
-            if (name is "reports.json.tmp" or "id-sequence.json.tmp") { File.Delete(file); continue; }
             var suffix = name.EndsWith(".capture.compact", StringComparison.Ordinal) ? ".capture.compact" :
                 name.EndsWith(".body.stage", StringComparison.Ordinal) ? ".body.stage" :
                 name.EndsWith(".body.tmp", StringComparison.Ordinal) ? ".body.tmp" :
@@ -377,29 +343,8 @@ internal sealed partial class ReportStore
 
     // Persist allocation before making the reservation visible. Skipped numbers are harmless;
     // retaining this tiny counter prevents an evicted ID from ever aliasing a later report.
-    string AllocateId()
-    {
-        if (sqlite is not null) return sqlite.AllocateId();
-        var path = Path.Combine(directory, "id-sequence.json");
-        string prefix;
-        long next;
-        if (File.Exists(path))
-        {
-            var root = JsonNode.Parse(File.ReadAllText(path))?.AsObject() ?? throw new InvalidDataException("Invalid report ID sequence");
-            prefix = (string?)root["prefix"] ?? throw new InvalidDataException("Missing report ID prefix");
-            next = (long?)root["next"] ?? throw new InvalidDataException("Missing report ID sequence");
-            if (prefix.Length != 16 || !prefix.All(Uri.IsHexDigit) || next < 1) throw new InvalidDataException("Invalid report ID sequence");
-        }
-        else
-        {
-            if (File.Exists(manifest)) throw new InvalidDataException("Report ID sequence is missing");
-            prefix = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
-            next = 1;
-        }
-        if (next == long.MaxValue) throw new InvalidOperationException("Report ID sequence exhausted");
-        AtomicFile.WriteAllText(path, new JsonObject { ["prefix"] = prefix, ["next"] = next + 1 }.ToJsonString());
-        return prefix + next.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
-    }
+    string AllocateId() => sqlite.AllocateId();
+
     internal const string UnstartedSpawnReason = "The spawned session's initial native prompt was not started";
     internal ReportReceipt Reserve(ReportIdentity identity, string? unstartedError = null)
     {
@@ -792,7 +737,7 @@ internal sealed partial class ReportStore
             var entries = Load(); var item = Find(entries, id);
             if ((string?)item["status"] != "claimed" || (string?)item["delivery"]?["attemptId"] != attempt)
                 throw new InvalidOperationException("Delivery claim is not current");
-            if (sqlite is not null && (bool?)item["delivery"]!["dispatchStarted"] == true) return;
+            if ((bool?)item["delivery"]!["dispatchStarted"] == true) return;
             item["delivery"]!["dispatchStarted"] = true; Save(entries);
         }
     }
@@ -881,7 +826,7 @@ internal sealed partial class ReportStore
             if (!allowed) throw new InvalidOperationException("Invalid report disposition transition");
             if (previous == status && status is "completed" or "failed" or "retained" && (string?)item["reason"] != reason) throw new InvalidOperationException("A terminal disposition is immutable");
             if (previous == "uncertain" && status != previous && string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Resolving uncertainty requires evidence");
-            if (sqlite is not null && previous == status && (string?)item["reason"] == reason) return;
+            if (previous == status && (string?)item["reason"] == reason) return;
             item["status"] = status; item["reason"] = reason;
             if (status is "completed" or "failed" or "retained" && previous != status) item["terminalAt"] = Now().ToUnixTimeMilliseconds();
             Save(entries);
@@ -910,8 +855,8 @@ internal sealed partial class ReportStore
         using (AcquireManifest())
         {
             var entries = Load();
-            if (previous is not null && previous.Text == cachedManifestText) return previous;
-            return new ReportInventorySnapshot(cachedManifestText, entries.OfType<JsonObject>().Select(Info).OrderBy(i => i.ReportId, StringComparer.Ordinal).ToArray());
+            if (previous is not null && previous.Text == cachedRevision) return previous;
+            return new ReportInventorySnapshot(cachedRevision, entries.OfType<JsonObject>().Select(Info).OrderBy(i => i.ReportId, StringComparer.Ordinal).ToArray());
         }
     }
     internal ReportListPage Inventory(string? cursor = null, int limit = 50)
@@ -932,11 +877,7 @@ internal sealed partial class ReportStore
         {
             var parts = cursor.Split(':');
             if (parts.Length != 2 || parts[0] != scope || !Guid.TryParseExact(parts[1], "N", out _)) throw new ArgumentException("Invalid report list cursor");
-            var sequencePath = Path.Combine(directory, "id-sequence.json");
-            var sequence = sqlite is null && File.Exists(sequencePath) ? JsonNode.Parse(File.ReadAllText(sequencePath)) : null;
-            var (dbPrefix, dbNext) = sqlite?.Sequence() ?? (null, null);
-            var prefix = sqlite is null ? (string?)sequence?["prefix"] : dbPrefix;
-            var next = sqlite is null ? (long?)sequence?["next"] : dbNext;
+            var (prefix, next) = sqlite.Sequence();
             if (prefix is null || !parts[1].StartsWith(prefix, StringComparison.Ordinal) ||
                 !long.TryParse(parts[1].AsSpan(16), System.Globalization.NumberStyles.HexNumber,
                     System.Globalization.CultureInfo.InvariantCulture, out after) || after < 1 || next is null || after >= next)

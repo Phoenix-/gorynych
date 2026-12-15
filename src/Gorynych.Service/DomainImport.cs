@@ -11,7 +11,8 @@ internal static class DomainImport
     internal static bool HasMarker(string database, string domain, int timeoutSeconds = 5)
     {
         if (!File.Exists(database)) return false;
-        using var db = StorageDatabase.Open(database, timeoutSeconds); using var cmd = db.CreateCommand();
+        using var db = StorageDatabase.OpenReadOnly(database, timeoutSeconds); using var cmd = db.CreateCommand();
+        if (Convert.ToInt32(StorageDatabase.Scalar(db, "PRAGMA user_version")) < 2) return false;
         cmd.CommandText = "SELECT count(*) FROM storage_imports WHERE domain=$domain";
         cmd.Parameters.AddWithValue("$domain", domain);
         return Convert.ToInt64(cmd.ExecuteScalar()) != 0;

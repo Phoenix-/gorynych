@@ -86,7 +86,7 @@ public sealed class UpstreamV2HoldMailboxTests
             Assert.AreEqual(1, notices.Length);
             StringAssert.Contains((string)notices[0]["text"]!, "Not delivered: target was stopped by the user");
             StringAssert.Contains((string)notices[0]["text"]!, "Send it again after the session resumes");
-            var reopened = new MailboxStore(Path.Combine(directory, "mailbox.json"));
+            var reopened = new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json")));
             if (!full) Assert.AreEqual((string?)row!["error"], (string?)reopened.Find("mail-test")?["error"]);
             Assert.AreEqual(1, reopened.Read("outside:test", 0, 20).Count(e => (string?)e["sender"] == "service"));
         }

@@ -518,17 +518,16 @@ public sealed partial class ClaudeHeadlessTests
             var inputFile = Path.Combine(FakeRoot, parent + ".inputs.jsonl"); var beforeRefusal = TestDirs.FakeInputLines(inputFile).Length;
             var wrong = request.DeepClone().AsObject(); wrong["text"] = "different contents";
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, wrong));
-            store.WriteManifest = (path, json) =>
-            {
+            store.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"hostHandoffStarted\":true", StringComparison.Ordinal)) throw new IOException("host claim fault");
-                AtomicFile.WriteAllText(path, json);
             };
             try
             {
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request.DeepClone()));
                 Assert.ThrowsExactly<InvalidOperationException>(() => store.ReadNoteReceipt(report, parent, route.HostId!, route.Generation!.Key, claim.AttemptId));
             }
-            finally { store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json); }
+            finally { store.BeforePublishForTests = null; }
             Assert.AreEqual(beforeRefusal, TestDirs.FakeInputLines(inputFile).Length, "new invalid/failed claim caused no native input");
             var response = Receipt(await route.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNote, request));
             var uuid = (string)response["nativeMessageId"]!;
@@ -540,7 +539,7 @@ public sealed partial class ClaudeHeadlessTests
             FileStream? exclusiveManifest = null;
             await LinkHarness.Until(() =>
             {
-                try { exclusiveManifest = new FileStream(Path.Combine(dir, "reports", "reports.json"), FileMode.Open, FileAccess.Read, FileShare.None); return true; }
+                try { exclusiveManifest = new FileStream(Path.Combine(dir, "reports", "reports.json.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None); return true; }
                 catch (IOException) { return false; }
             }, "exclusive manifest fault acquired").WaitAsync(TimeSpan.FromSeconds(15));
             using (exclusiveManifest)
@@ -566,11 +565,10 @@ public sealed partial class ClaudeHeadlessTests
             var kept = next.ReportStorage.ReadNoteReceipt(report, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)!;
             Assert.AreEqual(uuid, (string?)kept["nativeMessageId"]); Assert.AreEqual(true, (bool?)kept["taken"]);
             var receiptFaults = 0;
-            store.WriteManifest = (path, json) =>
-            {
+            store.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"cycleResult\":\"ended\"", StringComparison.Ordinal))
                 { Interlocked.Increment(ref receiptFaults); throw new IOException("receipt publication fault"); }
-                AtomicFile.WriteAllText(path, json);
             };
             try
             {
@@ -580,7 +578,7 @@ public sealed partial class ClaudeHeadlessTests
                     "injected receipt fault and visible conductor health").WaitAsync(TimeSpan.FromSeconds(15));
                 Assert.IsNull(next.ReportStorage.ReadNoteReceipt(report, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["cycleResult"]);
             }
-            finally { store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json); }
+            finally { store.BeforePublishForTests = null; }
             var statusRequest = new JsonObject { ["sessionId"] = parent, ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = report, ["attemptId"] = claim.AttemptId } } };
             var refreshed = Receipt(await reattached.Rpc.SendRequestAsync(GorynychProtocol.MethodHostReportNoteStatus, statusRequest));
@@ -859,8 +857,7 @@ public sealed partial class ClaudeHeadlessTests
         store.AcknowledgeProducer(id); service.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => store.GetReport(id).Status == "completed", "queued fallback completed").WaitAsync(TimeSpan.FromSeconds(15));
         Assert.AreEqual("queued", store.GetReport(id).Delivery?.Route);
-        var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "reports", "reports.json")))!;
-        var entry = manifest["entries"]!.AsArray().Single(x => (string?)x?["id"] == id)!;
+        var entry = store.SqliteForTests!.Load().Single(x => (string?)x?["id"] == id)!;
         Assert.AreEqual("native_not_running", (string?)entry["delivery"]?["previousNoteProof"]?["reason"]);
         var input = Path.Combine(FakeRoot, parent + ".inputs.jsonl");
         await LinkHarness.Until(() => File.Exists(input) && TestDirs.FakeInputLines(input).Length == 1, "one native queued input").WaitAsync(TimeSpan.FromSeconds(15));
@@ -887,10 +884,9 @@ public sealed partial class ClaudeHeadlessTests
             store.StartDelivery(id, claim.AttemptId);
             // Publish only after the manual claim, so the background delivery worker cannot claim it first.
             store.AcknowledgeProducer(id);
-            store.WriteManifest = (path, json) =>
-            {
+            store.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"acknowledgedReceiptRevision\":", StringComparison.Ordinal)) throw new IOException("ACK publication fault");
-                AtomicFile.WriteAllText(path, json);
             };
             var request = new JsonObject { ["sessionId"] = parent, ["text"] = text, ["_meta"] = new JsonObject
                 { [GorynychProtocol.MetaReportNote] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } } };
@@ -899,7 +895,7 @@ public sealed partial class ClaudeHeadlessTests
             await LinkHarness.Until(() => store.GetReport(id).Status == "completed" && store.NoteNeedsAck(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId) &&
                 ((string?)first.Status()["_meta"]?["gorynych/reportRecovery"]?["lastFailure"]) is not null,
                 "settlement retained while ACK publication fails").WaitAsync(TimeSpan.FromSeconds(15));
-            store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            store.BeforePublishForTests = null;
             await HostTests.RestartAsync(first); hosts.Service = null; await first.DisposeAsync(); await client.DisposeAsync(); disposed = true; hosts.BreakAll();
             next = hosts.Conductor(dir, adapter); hosts.Service = next;
             await LinkHarness.Until(() => next.Agents["claude"].RouteOf(parent) is not null, "host reattached").WaitAsync(TimeSpan.FromSeconds(15));
@@ -910,7 +906,7 @@ public sealed partial class ClaudeHeadlessTests
         }
         finally
         {
-            first.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            first.ReportStorage.BeforePublishForTests = null;
             if (next is not null) await next.DisposeAsync();
             if (!disposed) { await client.DisposeAsync(); await first.DisposeAsync(); }
             hosts.BreakAll();
@@ -1004,11 +1000,10 @@ public sealed partial class ClaudeHeadlessTests
         var id = store.Reserve(new ReportIdentity("live-fault-" + boundary, "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("fault result"); capture.Seal("ended"); store.Commit(id, capture); }
         store.AcknowledgeProducer(id);
-        store.WriteManifest = (path, json) =>
-        {
+        store.BeforePublishForTests = rows =>
+        { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
             if (json.Contains("\"route\":\"note\"", StringComparison.Ordinal) &&
                 (boundary == "claim" || json.Contains("\"dispatchStarted\":true", StringComparison.Ordinal))) throw new IOException("live " + boundary + " fault");
-            AtomicFile.WriteAllText(path, json);
         };
         try
         {
@@ -1017,7 +1012,7 @@ public sealed partial class ClaudeHeadlessTests
                 "unstarted live fault visible").WaitAsync(TimeSpan.FromSeconds(15));
             Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length, "persistence fault preceded native note input");
         }
-        finally { store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json); }
+        finally { store.BeforePublishForTests = null; }
     }
 
 
@@ -1042,7 +1037,7 @@ public sealed partial class ClaudeHeadlessTests
         await LinkHarness.Until(() => (bool?)store.ReadNoteReceipt(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["taken"] == true,
             "native echo saved").WaitAsync(TimeSpan.FromSeconds(15));
         var receiptFaults = 0;
-        store.WriteManifest = (path, json) => { if (json.Contains("\"cycleResult\":\"ended\"", StringComparison.Ordinal)) { Interlocked.Increment(ref receiptFaults); throw new IOException("result receipt fault"); } AtomicFile.WriteAllText(path, json); };
+        store.BeforePublishForTests = rows => { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString(); if (json.Contains("\"cycleResult\":\"ended\"", StringComparison.Ordinal)) { Interlocked.Increment(ref receiptFaults); throw new IOException("result receipt fault"); } };
         try
         {
             File.WriteAllText(Path.Combine(dir, "release-report-result"), "");
@@ -1051,7 +1046,7 @@ public sealed partial class ClaudeHeadlessTests
                 "injected receipt fault and visible conductor health").WaitAsync(TimeSpan.FromSeconds(15));
             Assert.IsNull(store.ReadNoteReceipt(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId)?["cycleResult"]);
         }
-        finally { store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json); File.WriteAllText(Path.Combine(dir, "release-report-result"), ""); }
+        finally { store.BeforePublishForTests = null; File.WriteAllText(Path.Combine(dir, "release-report-result"), ""); }
         await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject());
         await LinkHarness.Until(() => store.GetReport(id).Status == "completed" && !store.NoteNeedsAck(id, parent, route.HostId!, route.Generation!.Key, claim.AttemptId),
             "status-triggered receipt and ACK recovery").WaitAsync(TimeSpan.FromSeconds(15));
@@ -1289,13 +1284,12 @@ public sealed partial class ClaudeHeadlessTests
                 finally { first.ReleaseReportDeliveryForTests(item.Id); }
             }
             var original = Prepare(0); var faultHits = 0;
-            store.WriteManifest = (path, json) =>
-            {
+            store.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 var root = JsonNode.Parse(json)!;
                 var item = root["entries"]!.AsArray().FirstOrDefault(x => (string?)x?["id"] == original.Id);
                 if (item?["delivery"]?["acknowledgedReceiptRevision"] is not null || item?["delivery"]?["ledgerAbsentReleasedRevision"] is not null)
                 { Interlocked.Increment(ref faultHits); throw new IOException("original ACK publication fault"); }
-                AtomicFile.WriteAllText(path, json);
             };
             var one = await SendPrepared(original);
             var uuid = (string)one["nativeMessageId"]!;
@@ -1315,7 +1309,7 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual("unknown", (string?)missing["state"], "bounded retired receipt was evicted");
             Assert.IsTrue(store.NoteNeedsAck(original.Id, parent, route.HostId!, route.Generation!.Key, original.Claim.AttemptId),
                 "ordinary unknown status is not ledger-release evidence");
-            store.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            store.BeforePublishForTests = null;
             await HostTests.RestartAsync(first); hosts.Service = null; await first.DisposeAsync(); await client.DisposeAsync(); disposed = true; hosts.BreakAll();
             next = hosts.Conductor(dir, adapter); hosts.Service = next;
             await LinkHarness.Until(() => next.Agents["claude"].RouteOf(parent) is not null, "host reattached").WaitAsync(TimeSpan.FromSeconds(15));
@@ -1327,7 +1321,7 @@ public sealed partial class ClaudeHeadlessTests
         }
         finally
         {
-            first.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            first.ReportStorage.BeforePublishForTests = null;
             if (next is not null) await next.DisposeAsync();
             if (!disposed) { await client.DisposeAsync(); await first.DisposeAsync(); }
             hosts.BreakAll();

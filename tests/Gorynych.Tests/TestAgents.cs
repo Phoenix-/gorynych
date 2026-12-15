@@ -238,6 +238,7 @@ sealed class TestClient : IAsyncDisposable
 
 static class TestDirs
 {
+    internal static string StoragePath(string legacyPath) => Path.Combine(Path.GetDirectoryName(legacyPath)!, "gorynych.db");
     // The fake process may append at the same time; never deny its writer access.
     public static string[] FakeInputLines(string path)
     {

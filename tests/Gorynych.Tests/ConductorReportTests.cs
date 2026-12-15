@@ -22,7 +22,7 @@ public sealed class ConductorReportTests
     }
     static bool MailboxHasError(string directory, string id)
     {
-        try { return (string?)new MailboxStore(Path.Combine(directory, "mailbox.json")).Find(id)?["error"] is not null; }
+        try { return (string?)new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json"))).Find(id)?["error"] is not null; }
         catch (IOException) { return false; } // atomic replacement may briefly hold the file on Windows
     }
     static Task<JsonNode?> Prompt(TestClient client, string child) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt,
@@ -85,16 +85,15 @@ public sealed class ConductorReportTests
         var (service, _, agent, client, _, child) = await Rig();
         await using (service) await using (client)
         {
-            agent.During = (_, _, _) => { service.ReportStorage.WriteManifest = (path, json) =>
-            {
+            agent.During = (_, _, _) => { service.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"status\":\"pending\"", StringComparison.Ordinal)) throw new IOException("manifest fault");
-                AtomicFile.WriteAllText(path, json);
             }; return Task.CompletedTask; };
             var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(async () => await Prompt(client, child).WaitAsync(Wait));
             StringAssert.Contains(error.Message, "durably imported");
             Assert.AreEqual(1, agent.Prompts.Count(p => p == "work"));
             Assert.AreEqual(0, HostTests.EndMarks(service, child));
-            service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            service.ReportStorage.BeforePublishForTests = null;
             var pending = service.ReportStorage.Recoverable().Items.Single();
             using (var capture = service.ReportStorage.OpenCapture(pending.ReportId))
             { Assert.IsTrue(capture.Snapshot().Sealed); Assert.AreEqual("ended", capture.Snapshot().Outcome); }
@@ -111,7 +110,7 @@ public sealed class ConductorReportTests
         var (service, _, agent, client, _, child) = await Rig();
         await using (service) await using (client)
         {
-            service.ReportStorage.WriteManifest = (_, _) => throw new IOException("capacity fault");
+            service.ReportStorage.BeforePublishForTests = _ => throw new IOException("capacity fault");
             var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(async () => await Prompt(client, child).WaitAsync(Wait));
             StringAssert.Contains(error.Message, "no native prompt was sent");
             Assert.IsFalse(agent.Prompts.Contains("work"));
@@ -167,10 +166,9 @@ public sealed class ConductorReportTests
         {
             agent.During = (_, _, _) =>
             {
-                service.ReportStorage.WriteManifest = (path, json) =>
-                {
+                service.ReportStorage.BeforePublishForTests = rows =>
+                { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                     if (json.Contains("\"producerAck\":true", StringComparison.Ordinal)) throw new IOException("ACK fault");
-                    AtomicFile.WriteAllText(path, json);
                 };
                 return Task.CompletedTask;
             };
@@ -179,7 +177,7 @@ public sealed class ConductorReportTests
             var info = service.ReportStorage.List(child).Items.Single();
             Assert.AreEqual("pending", info.Status); Assert.IsFalse(info.ProducerAck);
             Assert.AreEqual(0, HostTests.EndMarks(service, child));
-            service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            service.ReportStorage.BeforePublishForTests = null;
             await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => service.ImportReport(info.ReportId)))).WaitAsync(Wait);
             Assert.IsTrue(service.ReportStorage.GetReport(info.ReportId).ProducerAck);
             Assert.AreEqual(1, service.ReportStorage.List(child).Items.Count);
@@ -377,11 +375,10 @@ public sealed class ConductorReportTests
         {
             agent.During = (_, _, _) =>
             {
-                service.ReportStorage.WriteManifest = (path, json) =>
-                {
+                service.ReportStorage.BeforePublishForTests = rows =>
+                { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                     if ((!ackFault && json.Contains("\"status\":\"pending\"", StringComparison.Ordinal)) ||
                         (ackFault && json.Contains("\"producerAck\":true", StringComparison.Ordinal))) throw new IOException("persistent fault");
-                    AtomicFile.WriteAllText(path, json);
                 };
                 return Task.CompletedTask;
             };
@@ -398,7 +395,7 @@ public sealed class ConductorReportTests
                 Assert.AreEqual(0, HostTests.EndMarks(service, child));
                 Assert.IsFalse(service.ReportStorage.GetReport(info.ReportId).ProducerAck);
             }
-            service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            service.ReportStorage.BeforePublishForTests = null;
             await Replay(); await Replay();
             Assert.AreEqual(1, HostTests.EndMarks(service, child));
             Assert.IsTrue(service.ReportStorage.GetReport(info.ReportId).ProducerAck);
@@ -541,7 +538,7 @@ public sealed class ConductorReportTests
             Assert.AreEqual("observed legacy text", page.Text); Assert.IsNotNull(page.IncompleteReason);
             if (mode == "native-error") Assert.AreEqual("legacy native failure", page.Error); else Assert.IsNull(page.Error);
             await service.ReconcileReportInventoryAsync();
-            var reopened = new ReportStore(Path.Combine((string)service.Status()["dataDirectory"]!, "reports"));
+            var reopened = ReportStore.ForDataDirectory((string)service.Status()["dataDirectory"]!);
             var reread = reopened.Read(info.ReportId, child);
             Assert.AreEqual(page.Outcome, reread.Outcome); Assert.AreEqual(page.Error, reread.Error);
             Assert.AreEqual(page.Text, reread.Text); Assert.AreEqual(page.IncompleteReason, reread.IncompleteReason);

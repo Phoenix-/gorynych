@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
@@ -6,64 +6,22 @@ namespace Gorynych.Service;
 // One copy-on-write document keeps group deletion and attribute updates atomic.
 internal sealed class UiMetadataStore
 {
-    readonly string path;
-    readonly SqliteUiMetadataBackend? sqlite;
-    internal SqliteUiMetadataBackend? SqliteForTests => sqlite;
+    readonly SqliteUiMetadataBackend sqlite;
+    internal SqliteUiMetadataBackend SqliteForTests => sqlite;
     readonly Lock gate = new();
     JsonObject stateValue = new();
-    JsonObject state { get { sqlite?.EnsureCertain(); return stateValue; } set => stateValue = value; }
-    string? migrationError;
-    internal string? MigrationError => migrationError;
-    internal bool MigratedLegacyOnOpen { get; private set; }
-    internal Action<string, string> WriteFile { get; set; } = static (path, text) => AtomicFile.WriteAllText(path, text);
+    JsonObject state { get { sqlite.EnsureCertain(); return stateValue; } set => stateValue = value; }
     const int MaxDocument = 16 * 1024 * 1024;
     const int MaxAttributes = 64 * 1024;
     const int MaxField = 1024;
     const string Group = GorynychProtocol.MetaGroup;
 
-    internal UiMetadataStore(string path, Action<string, string>? writeFile = null, string? sqliteDatabase = null)
+    internal UiMetadataStore(string database)
     {
-        this.path = path + ".v2";
-        if (writeFile is not null) WriteFile = writeFile;
-        if (sqliteDatabase is not null)
-        {
-            sqlite = new SqliteUiMetadataBackend(sqliteDatabase);
-            state = sqlite.Load();
-            _ = Sessions(state); _ = Groups(state);
-            return;
-        }
-        var source = File.Exists(this.path) ? this.path : path;
-        state = File.Exists(source) ? JsonNode.Parse(File.ReadAllText(source))?.AsObject() ?? throw new FormatException("Empty UI metadata") : new JsonObject();
-        state["sessions"] ??= new JsonObject();
-        _ = state["sessions"]!.AsObject();
-        if (source == this.path)
-        {
-            if ((int?)state["version"] != 2) throw new InvalidDataException("Invalid UI metadata version");
-        }
-        else
-        {
-            try
-            {
-                var next = state.DeepClone().AsObject();
-                Migrate(next);
-                foreach (var (_, value) in Sessions(next))
-                    if (value is JsonObject attrs && attrs.ToJsonString().Length > MaxAttributes)
-                        throw new MigrationLimitException("migrated session attributes exceed 64 KiB");
-                if (next.ToJsonString().Length > MaxDocument) throw new MigrationLimitException("migrated document exceeds 16 MiB");
-                if (File.Exists(source)) { Commit(next); MigratedLegacyOnOpen = true; } else state = next;
-            }
-            catch (MigrationLimitException e)
-            {
-                migrationError = "UI metadata migration failed: " + e.Message + "; legacy file was preserved";
-                ServiceLog.Warn(migrationError);
-                state["groups"] = new JsonObject();
-                state["legacyGroups"] = new JsonObject();
-            }
-        }
-        _ = Groups(state);
+        sqlite = new SqliteUiMetadataBackend(database);
+        state = sqlite.Load();
+        _ = Sessions(state); _ = Groups(state);
     }
-
-    sealed class MigrationLimitException(string message) : Exception(message);
     internal static JsonObject PrepareImport(byte[]? bytes, bool v2)
     {
         JsonObject doc;
@@ -90,7 +48,6 @@ internal sealed class UiMetadataStore
         if (node is JsonObject obj) foreach (var (_, value) in obj) ValidateImportNodes(value);
         else if (node is JsonArray array) foreach (var value in array) ValidateImportNodes(value);
     }
-    void RequireWritable() { if (migrationError is not null) throw new InvalidOperationException(migrationError); }
 
     static string Field(JsonNode? value, string name)
     {
@@ -172,7 +129,6 @@ internal sealed class UiMetadataStore
 
     internal bool LegacySet(string project, string oldId, string name)
     {
-        RequireWritable();
         Field(JsonValue.Create(project), "projectKey"); Field(JsonValue.Create(oldId), "groupId"); Field(JsonValue.Create(name), "name");
         lock (gate)
         {
@@ -237,11 +193,10 @@ internal sealed class UiMetadataStore
         return result;
     }
     static JsonObject Attributes(JsonObject doc, string id) => Sessions(doc)[id] is JsonObject a ? a.DeepClone().AsObject() : new();
-    internal JsonObject Get(string id) { lock (gate) { var attrs = Attributes(state, id); if (migrationError is not null) attrs.Remove(Group); return attrs; } }
+    internal JsonObject Get(string id) { lock (gate) { var attrs = Attributes(state, id); return attrs; } }
 
     internal void Remove(string id)
     {
-        if (migrationError is not null) return;
         lock (gate)
         {
             if (!Sessions(state).ContainsKey(id)) return;
@@ -285,14 +240,12 @@ internal sealed class UiMetadataStore
     {
         var text = next.ToJsonString();
         if (text.Length > MaxDocument) throw new ArgumentException("UI metadata too large");
-        if (sqlite is null) WriteFile(path, text);
-        else sqlite.Save(state, next);
+        sqlite.Save(state, next);
         state = next;
     }
 
     internal JsonObject Patch(string id, JsonObject patch)
     {
-        RequireWritable();
         Field(JsonValue.Create(id), "sessionId");
         lock (gate)
         {
@@ -300,7 +253,7 @@ internal sealed class UiMetadataStore
             Merge(attrs, patch);
             ValidateGroup(state, attrs);
             if (attrs.ToJsonString().Length > MaxAttributes) throw new ArgumentException("Attributes too large");
-            if (sqlite is not null && JsonNode.DeepEquals(Sessions(state)[id], attrs) && sqlite.IsCurrent()) return attrs;
+            if (JsonNode.DeepEquals(Sessions(state)[id], attrs) && sqlite.IsCurrent()) return attrs;
             var next = state.DeepClone().AsObject();
             Sessions(next)[id] = attrs;
             Commit(next);
@@ -310,7 +263,6 @@ internal sealed class UiMetadataStore
 
     internal void SetInitial(string id, JsonObject attributes)
     {
-        RequireWritable();
         Field(JsonValue.Create(id), "sessionId");
         lock (gate)
         {
@@ -336,7 +288,6 @@ internal sealed class UiMetadataStore
 
     internal bool Set(string project, string id, string name)
     {
-        RequireWritable();
         Field(JsonValue.Create(id), "groupId"); Field(JsonValue.Create(name), "name");
         lock (gate)
         {
@@ -364,7 +315,6 @@ internal sealed class UiMetadataStore
 
     internal List<string> Delete(string project, string id, out bool changed)
     {
-        RequireWritable();
         Field(JsonValue.Create(id), "groupId");
         lock (gate)
         {
@@ -385,7 +335,6 @@ internal sealed class UiMetadataStore
 
     internal bool Move(string id, string direction)
     {
-        RequireWritable();
         Field(JsonValue.Create(id), "groupId");
         if (direction is not ("up" or "down")) throw new ArgumentException("Invalid direction");
         lock (gate)

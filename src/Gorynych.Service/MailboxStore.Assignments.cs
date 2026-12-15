@@ -8,7 +8,7 @@ internal sealed partial class MailboxStore
     int assignmentCapacity;
     internal int AssignmentCapacityForTests { set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); lock (gate) assignmentCapacity = value; } }
     JsonObject assignmentState = new();
-    JsonObject assignments { get { sqlite?.EnsureCertain(); return assignmentState; } set => assignmentState = value; }
+    JsonObject assignments { get { sqlite.EnsureCertain(); return assignmentState; } set => assignmentState = value; }
     const int AssignmentOperationLimit = 64;
 
     MailboxMapChanges AdmitAssignment(string id, string parent, string child, string text, string generation, bool coordinatorLifecycle)
@@ -16,13 +16,7 @@ internal sealed partial class MailboxStore
         var copy = PrepareMap(assignments);
         while (copy.Count >= assignmentCapacity)
         {
-            var victim = sqlite is not null ? sqliteAssignmentEligible.Where(p => copy.ContainsKey(p.Key)).Select(p => p.Key).FirstOrDefault()
-                : copy.Where(p => (string?)p.Value?["status"] is "completed" or "cancelled" or "failed" &&
-                    (string?)p.Value?["delivery"] is "delivered" or "failed" or "suppressed" &&
-                    (p.Value["coordinatorNotice"] is not JsonObject notice || !IsPending(notice)) &&
-                    (p.Value["coordinatorPreviousNotice"] is not JsonObject previous || !IsPending(previous)))
-                .OrderBy(p => (long)p.Value!["sequence"]!).ThenBy(p => p.Key, StringComparer.Ordinal)
-                .Select(p => p.Key).FirstOrDefault();
+            var victim = sqliteAssignmentEligible.Where(p => copy.ContainsKey(p.Key)).Select(p => p.Key).FirstOrDefault();
             if (victim is null) throw new InvalidOperationException("Assignment storage is full of active or unresolved assignments");
             copy.Remove(victim);
         }

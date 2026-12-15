@@ -112,7 +112,7 @@ public sealed class CodexPeerReplyWitnessTests
         rpc.Start();
         var session = (string)(await rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }))!["sessionId"]!;
         // Synthetic accepted mailbox record; this test does not claim an actual MCP exchange.
-        var box = new MailboxStore(Path.Combine(TestDirs.New(), "mailbox.json"));
+        var box = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));
         var source = box.Accept("request", "sender", session, "question");
         var turn = new PeerTurnIdentity("request", (long)source["sequence"]!, "sender", session, "exact-prompt");
         Assert.IsTrue(box.TryMarkStarted("request", session, turn.Sequence, turn)); box.MarkDelivered("request", session);

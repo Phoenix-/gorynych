@@ -7,7 +7,7 @@ public sealed class ReportUiStorageTests
 {
     static ReportStore OpenReports(string dir, bool clean = true, Func<string, string, bool>? alive = null,
         Action? before = null, Action? after = null, Action<string>? log = null) =>
-        ReportStorage.Open(dir, new SessionStore(Path.Combine(dir, "sessions.json")), ["fake"],
+        ReportStorage.Open(dir, () => [], ["fake"],
             alive ?? ((_, _) => false), _ => "current", clean, log, before, after);
 
     [TestMethod]
@@ -17,6 +17,7 @@ public sealed class ReportUiStorageTests
         var old = new ReportStore(path);
         var id = old.Reserve(new ReportIdentity("turn", "child", "parent", ReportCause.Native)).ReportId;
         using (var capture = old.OpenCapture(id)) { capture.Append("body"); capture.Seal("ended"); old.Commit(id, capture); }
+        LegacyStorageFixture.Reports(path, old);
         Assert.ThrowsExactly<IOException>(() => OpenReports(dir, before: () => throw new IOException("before")));
         Assert.IsTrue(File.Exists(Path.Combine(path, "reports.json")));
         Assert.ThrowsExactly<IOException>(() => OpenReports(dir, after: () => throw new IOException("after")));
@@ -32,9 +33,12 @@ public sealed class ReportUiStorageTests
     public void ReportsGateDefersOnUncleanAliveOrUnknownHost()
     {
         var dir = TestDirs.New(); var log = new List<string>();
-        _ = OpenReports(dir, clean: false, log: log.Add);
-        _ = OpenReports(dir, alive: (_, _) => true, log: log.Add);
-        _ = OpenReports(dir, alive: (_, _) => throw new IOException("unknown"), log: log.Add);
+        var path = Path.Combine(dir, "reports"); Directory.CreateDirectory(path);
+        File.WriteAllText(Path.Combine(path, "id-sequence.json"), """{"prefix":"0123456789abcdef","next":2}""");
+        Assert.ThrowsExactly<IOException>(() => OpenReports(dir, clean: false, log: log.Add));
+        Assert.ThrowsExactly<IOException>(() => OpenReports(dir, alive: (_, _) => true, log: log.Add));
+        Assert.ThrowsExactly<IOException>(() => OpenReports(dir, alive: (_, _) => throw new IOException("unknown"), log: log.Add));
+        Assert.IsFalse(File.Exists(Path.Combine(dir, "gorynych.db")));
         Assert.IsFalse(DomainImport.HasMarker(Path.Combine(dir, "gorynych.db"), "reports"));
         Assert.AreEqual(3, log.Count);
         _ = OpenReports(dir);
@@ -48,7 +52,10 @@ public sealed class ReportUiStorageTests
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "ui-metadata.json");
         File.WriteAllText(path, """{"projects":{"p":{"g":"Group"}},"sessions":{}}""");
-        if (v2) _ = new UiMetadataStore(path);
+        if (v2) File.WriteAllText(path + ".v2", """
+            {"version":2,"migrationAliasesCaptured":true,"sessions":{},"groups":{"g":{"name":"Group","instanceId":"id","order":0}},
+             "legacyGroups":{"p":{"g":{"groupId":"g","instanceId":"id","migration":true}}}}
+            """);
         Assert.ThrowsExactly<IOException>(() => UiMetadataStorage.Open(dir, beforeCommit: () => throw new IOException("before")));
         Assert.IsTrue(File.Exists(v2 ? path + ".v2" : path));
         Assert.ThrowsExactly<IOException>(() => UiMetadataStorage.Open(dir, afterCommit: () => throw new IOException("after")));
@@ -77,6 +84,7 @@ public sealed class ReportUiStorageTests
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "reports"); var old = new ReportStore(path);
         _ = old.Reserve(new ReportIdentity("duplicate", "child", "parent", ReportCause.Native));
+        LegacyStorageFixture.Reports(path, old);
         var manifest = Path.Combine(path, "reports.json");
         var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
         var entries = root["entries"]!.AsArray(); entries.Add(entries[0]!.DeepClone()); File.WriteAllText(manifest, root.ToJsonString());
@@ -90,6 +98,7 @@ public sealed class ReportUiStorageTests
     {
         var dir = TestDirs.New(); var path = Path.Combine(dir, "reports"); var old = new ReportStore(path);
         _ = old.Reserve(new ReportIdentity("partial", "child", "parent", ReportCause.Native));
+        LegacyStorageFixture.Reports(path, old);
         Assert.ThrowsExactly<IOException>(() => OpenReports(dir, after: () => throw new IOException("crash")));
         var manifest = Path.Combine(path, "reports.json"); var sequence = Path.Combine(path, "id-sequence.json");
         File.Move(manifest, manifest + ".migrated");
@@ -106,29 +115,31 @@ public sealed class ReportUiStorageTests
     {
         var dir = TestDirs.New(); var reports = Path.Combine(dir, "reports"); Directory.CreateDirectory(reports);
         var db = Path.Combine(dir, "gorynych.db");
-        using var host = ReportHostProbe.Start("sqlite-report-producer", reports, db);
-        var id = await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)); Assert.IsNotNull(id);
-        var log = new List<string>(); _ = OpenReports(dir, log: log.Add);
+        File.WriteAllText(Path.Combine(reports, "id-sequence.json"), """{"prefix":"0123456789abcdef","next":2}""");
+        using var host = ReportHostProbe.Start("hold-report-producer-lease", Path.Combine(reports, "producer-slot-0000.lock"));
+        Assert.AreEqual("held", await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+        var log = new List<string>(); Assert.ThrowsExactly<IOException>(() => OpenReports(dir, log: log.Add));
         Assert.IsFalse(DomainImport.HasMarker(db, "reports")); Assert.IsTrue(log.Any(x => x.Contains("producer lease")));
         await host.StandardInput.WriteLineAsync("finish"); await host.StandardInput.FlushAsync();
         await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.AreEqual(0, host.ExitCode, await host.StandardError.ReadToEndAsync());
-        Assert.AreEqual("cross-process report", OpenReports(dir).Read(id, "parent").Text);
+        _ = OpenReports(dir);
+        Assert.IsTrue(DomainImport.HasMarker(db, "reports"));
     }
 
     [TestMethod]
-    public async Task ExistingHostSwitchesToSqliteAfterCutover()
+    public async Task HostAndConductorPublishThroughOneSqliteIndex()
     {
         var dir = TestDirs.New(); var reports = Path.Combine(dir, "reports"); Directory.CreateDirectory(reports);
         var db = Path.Combine(dir, "gorynych.db");
-        using var host = ReportHostProbe.Start("sqlite-report-cutover", reports, db);
-        var id = await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)); Assert.IsNotNull(id);
         var conductor = OpenReports(dir); Assert.IsTrue(DomainImport.HasMarker(db, "reports"));
+        using var host = ReportHostProbe.Start("sqlite-report-producer", reports, db);
+        var id = await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)); Assert.IsNotNull(id);
+        Assert.AreEqual("reserved", conductor.GetReport(id).Status);
         await host.StandardInput.WriteLineAsync("continue"); await host.StandardInput.FlushAsync();
-        Assert.AreEqual("committed", await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30)));
         await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.AreEqual(0, host.ExitCode, await host.StandardError.ReadToEndAsync());
-        Assert.AreEqual("after cutover", conductor.Read(id, "parent").Text);
+        Assert.AreEqual("cross-process report", conductor.Read(id, "parent").Text);
         Assert.IsFalse(File.Exists(Path.Combine(reports, "reports.json")));
     }
 
@@ -140,6 +151,7 @@ public sealed class ReportUiStorageTests
         var dir = TestDirs.New(); var path = Path.Combine(dir, "reports");
         var legacy = new ReportStore(path);
         var id = legacy.Reserve(new ReportIdentity("crash", "child", "parent", ReportCause.Native)).ReportId;
+        LegacyStorageFixture.Reports(path, legacy);
         using (var host = ReportHostProbe.Start("sqlite-report-import-exit", dir, point))
         {
             await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));

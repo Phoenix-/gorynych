@@ -9,7 +9,7 @@ internal static class UiMetadataStorage
         try
         {
             var marker = DomainImport.Read(db, "ui-metadata");
-            if (marker is not null) { DomainImport.Finish(files, marker); return new UiMetadataStore(path, sqliteDatabase: db); }
+            if (marker is not null) { DomainImport.Finish(files, marker); return new UiMetadataStore(db); }
             var snapshot = DomainImport.Snapshot(files, out var bytes);
             var state = UiMetadataStore.PrepareImport(bytes[1] ?? bytes[0], bytes[1] is not null);
             var backend = new SqliteUiMetadataBackend(db); var empty = backend.Load();
@@ -19,7 +19,7 @@ internal static class UiMetadataStorage
                     throw new InvalidDataException("UI metadata exists without an import marker");
             backend.Save(empty, state, (connection, tx) => { DomainImport.Mark(connection, tx, "ui-metadata", snapshot); beforeCommit?.Invoke(); });
             afterCommit?.Invoke(); DomainImport.Finish(files, snapshot);
-            return new UiMetadataStore(path, sqliteDatabase: db);
+            return new UiMetadataStore(db);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
         {

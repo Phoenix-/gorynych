@@ -15,21 +15,20 @@ public sealed class ConductorReportRecoveryTests
     public async Task TakeoverUsesOneInventoryForManyReportsAndSessions()
     {
         var directory = TestDirs.New();
-        var reportDir = Path.Combine(directory, "reports");
-        var seed = new ReportStore(reportDir);
+        var seed = ReportStore.ForDataDirectory(directory);
         seed.Reserve(new ReportIdentity("seed", "absent", "parent", ReportCause.User, HostId: "other"));
-        var path = Path.Combine(reportDir, "reports.json");
-        var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
-        var entries = root["entries"]!.AsArray();
+        var backend = seed.SqliteForTests!;
+        var entries = backend.Load();
         var template = entries[0]!.DeepClone(); entries.Clear();
         var prefix = ((string)template["id"]!)[..16];
         for (var i = 1; i <= 2000; i++)
         {
             var entry = template.DeepClone(); entry["id"] = prefix + i.ToString("x16");
+            entry["identity"]!["turnKey"] = "seed-" + i;
             entry["producerAck"] = true; entry["status"] = "completed";
             entries.Add(entry);
         }
-        File.WriteAllText(path, root.ToJsonString());
+        backend.Save(entries, (db, tx) => StorageDatabase.Execute(db, "UPDATE report_state SET next_id=2001", tx));
         var agent = new TurnAgent("turns");
         var hosts = new InProcessHosts(_ => agent);
         await using var service = hosts.Conductor(directory, agent); hosts.Service = service;
@@ -185,8 +184,8 @@ public sealed class ConductorReportRecoveryTests
         var directory = TestDirs.New(); var agent = new TurnAgent("turns");
         // Seed the durable overlay and inspect the producer spool before any conductor can
         // start its asynchronous recovery inventory.
-        var sessions = new SessionStore(Path.Combine(directory, "sessions.json"));
-        var reports = new ReportStore(Path.Combine(directory, "reports"));
+        var sessions = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json")));
+        var reports = ReportStore.ForDataDirectory(directory);
         const string child = "probe-child", parent = "probe-parent", prompt = "probe-prompt";
         sessions.Update(parent, "turns", r => { r.Archived = true; r.Cwd = Path.GetTempPath(); });
         sessions.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; r.Cwd = Path.GetTempPath(); });
@@ -213,7 +212,7 @@ public sealed class ConductorReportRecoveryTests
             Assert.AreEqual(gap ? "SEALED_NO_EVIDENCE" : "EXITED", await process.StandardOutput.ReadLineAsync().WaitAsync(Wait));
             await process.WaitForExitAsync().WaitAsync(Wait);
             Assert.AreEqual(gap ? 42 : 0, process.ExitCode, await stderr);
-            var reopenedStore = new ReportStore(Path.Combine(directory, "reports"));
+            var reopenedStore = ReportStore.ForDataDirectory(directory);
             string? sealedText = null, sealedOutcome = null, sealedError = null;
             var sealedHasText = false;
             if (gap)
@@ -227,7 +226,7 @@ public sealed class ConductorReportRecoveryTests
             await LinkHarness.Until(() => service.ReportStorage.GetReport(id).ProducerAck &&
                 service.ReportStorage.GetReport(id).EndJournaled && HostTests.EndMarks(service, child) == 1,
                 "startup inventory imported, acknowledged and journaled the producer result").WaitAsync(Wait);
-            var recoveredStore = new ReportStore(Path.Combine(directory, "reports"));
+            var recoveredStore = ReportStore.ForDataDirectory(directory);
             var info = recoveredStore.GetReport(id); Assert.IsTrue(info.ProducerAck);
             var result = recoveredStore.Read(id, child);
             if (mode == "sealed") { Assert.AreEqual("process-output-😀", result.Text); Assert.IsNull(result.IncompleteReason); Assert.AreEqual("ended", result.Outcome); }
@@ -244,7 +243,7 @@ public sealed class ConductorReportRecoveryTests
                 if (mode == "gap-failed") StringAssert.Contains(result.Error!, "native failure at seal");
                 else Assert.IsNull(result.Error);
                 await service.ReconcileReportInventoryAsync(); service.ImportReport(id);
-                var repeated = new ReportStore(Path.Combine(directory, "reports")).Read(id, child);
+                var repeated = ReportStore.ForDataDirectory(directory).Read(id, child);
                 Assert.AreEqual(result.Text, repeated.Text); Assert.AreEqual(result.HasText, repeated.HasText);
                 Assert.AreEqual(result.Outcome, repeated.Outcome); Assert.AreEqual(result.Error, repeated.Error);
                 Assert.AreEqual(result.IncompleteReason, repeated.IncompleteReason); Assert.AreEqual(result.Status, repeated.Status);
@@ -282,10 +281,9 @@ public sealed class ConductorReportRecoveryTests
             };
         else agent.During = (_, _, _) =>
         {
-            first.ReportStorage.WriteManifest = (path, json) =>
-            {
+            first.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"producerAck\":true", StringComparison.Ordinal)) throw new IOException("ack fault");
-                AtomicFile.WriteAllText(path, json);
             };
             return Task.CompletedTask;
         };
@@ -314,10 +312,9 @@ public sealed class ConductorReportRecoveryTests
         first.Store.Update(parent, "turns", r => r.Archived = true);
         agent.During = (_, _, _) =>
         {
-            first.ReportStorage.WriteManifest = (path, json) =>
-            {
+            first.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"producerEvidence\":\"sealed\"", StringComparison.Ordinal)) throw new IOException("evidence write fault");
-                AtomicFile.WriteAllText(path, json);
             };
             return Task.CompletedTask;
         };
@@ -433,10 +430,9 @@ public sealed class ConductorReportRecoveryTests
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         agent.During = (_, _, _) =>
         {
-            service.ReportStorage.WriteManifest = (path, json) =>
-            {
+            service.ReportStorage.BeforePublishForTests = rows =>
+            { var json = new System.Text.Json.Nodes.JsonObject { ["entries"] = rows.DeepClone() }.ToJsonString();
                 if (json.Contains("\"endJournaled\":true", StringComparison.Ordinal)) throw new IOException("end evidence fault");
-                AtomicFile.WriteAllText(path, json);
             };
             return Task.CompletedTask;
         };
@@ -444,7 +440,7 @@ public sealed class ConductorReportRecoveryTests
         StringAssert.Contains(error.Message, "end evidence fault");
         var info = service.ReportStorage.List(child).Items.Single();
         Assert.IsTrue(info.ProducerAck); Assert.IsFalse(info.EndJournaled); Assert.AreEqual(1, HostTests.EndMarks(service, child));
-        service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+        service.ReportStorage.BeforePublishForTests = null;
         var rpc = service.Agents["turns"].RouteOf(child)!.Rpc;
         await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = new JsonObject { [child] = 0 } }).WaitAsync(Wait);
         Assert.IsTrue(service.ReportStorage.GetReport(info.ReportId).EndJournaled);

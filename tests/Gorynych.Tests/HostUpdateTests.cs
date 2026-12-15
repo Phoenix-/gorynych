@@ -194,7 +194,7 @@ public sealed class HostUpdateTests
         Assert.AreEqual("build-2", rig.BuildOf(a), "the prompt that waited behind the turn ran in the new host");
         Assert.AreEqual(0, await old.Run.WaitAsync(Wait), "the old host exits once it has no session");
         CollectionAssert.Contains(rig.Agent.EventsOf(a), "closed:0:" + a);
-        Assert.IsTrue(rig.Turns.Links.All(l => l.Current), "only hosts of the new build are left");
+        await LinkHarness.Until(() => rig.Turns.Links.All(l => l.Current), "the conductor detaches the exited host");
 
         // Nothing doubled or lost on the way, for Zed and in the journals.
         var text = rig.Zed.Text();

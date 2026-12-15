@@ -556,12 +556,12 @@ If the session was deleted or archived in Gorynych, adoption does not clear that
   each start, also to the commands Codex's sandbox runs, which can read the rest of your profile.
   - `gorynych.db`: the session overlay, mailbox, report index and UI metadata, including titles, parents and archive flags.
     SQLite may also create `gorynych.db-wal` and `gorynych.db-shm` while it is open.
-  - `sessions.json.migrated`: the pre-migration session overlay backup. If an old host is still
-    running, or the previous exit was not clean, the service uses `sessions.json` for that start and
-    retries migration on the next start. `sessions.clean` records a clean shutdown and is consumed at startup.
+  - `sessions.json.migrated`: the pre-migration session overlay backup. `sessions.clean` records
+    a clean shutdown. If an upgrade still needs to import legacy data and the migration gate
+    blocks it, startup prints the reason and exits. See [storage migration](storage.md#per-domain-cutover).
   - `mailbox.json.migrated`: the mailbox backup retained after its import into SQLite.
-    - `reports\`: report bodies, capture spools and the migrated index and sequence backups.
-    - `ui-metadata.json*.migrated`: UI catalog backups retained after import.
+  - `reports\`: report bodies, capture spools and the migrated index and sequence backups.
+  - `ui-metadata.json*.migrated`: UI catalog backups retained after import.
   - `session-defaults.json`: optional per-agent model-related defaults for new sessions
     ([above](#set-up-zed)); missing means none.
   - `settings.json`: optional per-machine service options, read at service start ([above](#set-up-zed)).

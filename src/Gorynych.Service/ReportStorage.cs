@@ -5,23 +5,31 @@ namespace Gorynych.Service;
 
 internal static class ReportStorage
 {
-    internal static ReportStore Open(string directory, SessionStore sessions, IEnumerable<string> adapters,
+    internal static ReportStore Open(string directory, Func<IReadOnlyList<SessionRecord>> readSessions, IEnumerable<string> adapters,
         Func<string, string, bool> hostIsAlive, Func<string, string?> currentSlot, bool previousClean,
         Action<string>? log = null, Action? beforeCommit = null, Action? afterCommit = null)
     {
-        var reports = Path.Combine(directory, "reports"); Directory.CreateDirectory(reports);
+        var reports = Path.Combine(directory, "reports");
         var db = Path.Combine(directory, "gorynych.db");
         var files = new[] { Path.Combine(reports, "reports.json"), Path.Combine(reports, "id-sequence.json") };
-        using var manifestLock = SharedFileLock.Acquire(files[0]);
         try
         {
-            var marker = DomainImport.Read(db, "reports", SqliteReportBackend.TimeoutSeconds);
-            if (marker is not null) { DomainImport.Finish(files, marker); return new ReportStore(reports, autoDatabase: db); }
-            if (!SessionStorage.CanCutOver(sessions, adapters, hostIsAlive, currentSlot, previousClean, "reports", log))
-                return new ReportStore(reports, autoDatabase: db);
+            var imported = DomainImport.HasMarker(db, "reports", SqliteReportBackend.TimeoutSeconds);
+            if (!imported)
+            {
+                var sessions = readSessions();
+                if (files.Any(File.Exists) || File.Exists(Path.Combine(directory, "sessions.json")) || sessions.Any(record => record.HostOf is not null || record.HostSlot is not null))
+                    SessionStorage.RequireCutover(sessions, adapters, hostIsAlive, currentSlot, previousClean, "reports");
+            }
+            using var manifestLock = SharedFileLock.Acquire(files[0]);
+            if (imported)
+            {
+                DomainImport.Finish(files, DomainImport.Read(db, "reports", SqliteReportBackend.TimeoutSeconds)
+                    ?? throw new InvalidDataException("Invalid reports import marker"));
+                return ReportStore.ForDataDirectory(directory);
+            }
             var snapshot = DomainImport.Snapshot(files, out var bytes);
-            if (bytes[0] is { } manifestBytes) ValidateManifest(manifestBytes);
-            var legacy = new ReportStore(reports); var entries = legacy.ReadLegacyForImport();
+            var entries = bytes[0] is { } manifestBytes ? ReadLegacyManifest(manifestBytes) : new JsonArray();
             if (bytes[0] is not null && bytes[1] is null) throw new InvalidDataException("Report ID sequence is missing");
             string? prefix = null; long? next = null;
             if (bytes[1] is { } sequenceBytes)
@@ -44,7 +52,7 @@ internal static class ReportStorage
                 foreach (var lease in Directory.EnumerateFiles(reports, "producer-slot-*.lock"))
                 {
                     try { leases.Add(new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None)); }
-                    catch (IOException) { log?.Invoke($"reports: SQLite migration deferred: producer lease is held ({Path.GetFileName(lease)}); restart when idle"); return legacy; }
+                    catch (IOException) { throw SessionStorage.Deferred("reports", $"a producer lease is held ({Path.GetFileName(lease)}). Start the service again once the producer has exited"); }
                 }
                 var backend = new SqliteReportBackend(db, ReportStore.DefaultBodyLimit, ReportStore.DefaultTotalLimit,
                     ReportStore.DefaultRecordLimit, ReportStore.DefaultPinnedLimit);
@@ -59,20 +67,25 @@ internal static class ReportStorage
             }
             finally { foreach (var lease in leases) lease.Dispose(); }
             afterCommit?.Invoke(); DomainImport.Finish(files, snapshot);
-            return new ReportStore(reports, autoDatabase: db);
+            return ReportStore.ForDataDirectory(directory);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
         {
             log?.Invoke($"reports: could not open or migrate storage: {error.Message}; inspect the data folder before restarting"); throw;
         }
     }
 
-    static void ValidateManifest(byte[] bytes)
+    static JsonArray ReadLegacyManifest(byte[] bytes)
     {
         var root = Parse(bytes)?.AsObject() ?? throw new InvalidDataException("Invalid reports manifest");
         ValidateNodes(root);
+        if ((int?)root["version"] != 1) throw new InvalidDataException("Unsupported reports manifest");
+        if ((int?)root["bodyLimit"] != ReportStore.DefaultBodyLimit || (long?)root["totalLimit"] != ReportStore.DefaultTotalLimit ||
+            (int?)root["recordLimit"] != ReportStore.DefaultRecordLimit || (int?)root["pinnedLimit"] != ReportStore.DefaultPinnedLimit)
+            throw new InvalidDataException("Report store limits differ from its persisted configuration");
         var entries = root["entries"]?.AsArray() ?? throw new InvalidDataException("Missing reports entries");
         var ids = new HashSet<string>(StringComparer.Ordinal); var turns = new HashSet<string>(StringComparer.Ordinal);
+        var activeSlots = new HashSet<int>();
         foreach (var node in entries)
         {
             var item = node as JsonObject ?? throw new InvalidDataException("Invalid report row");
@@ -80,7 +93,12 @@ internal static class ReportStorage
             if (id is null || !Guid.TryParseExact(id, "N", out _) || !ids.Add(id) || string.IsNullOrEmpty(turn) || !turns.Add(turn) ||
                 string.IsNullOrEmpty((string?)item["identity"]?["child"]) || string.IsNullOrEmpty((string?)item["status"]) || (long?)item["created"] is null)
                 throw new InvalidDataException("Invalid or duplicate report identity");
+            var slot = (int?)item["leaseSlot"];
+            if (slot is null or < 0 or >= ReportStore.DefaultPinnedLimit ||
+                ((bool?)item["producerAck"] != true && !activeSlots.Add(slot.Value)))
+                throw new InvalidDataException("Invalid or duplicate active producer lease slot");
         }
+        return entries;
     }
 
     static void ValidateNodes(JsonNode? node)

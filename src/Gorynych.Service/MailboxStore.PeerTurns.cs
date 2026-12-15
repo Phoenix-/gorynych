@@ -35,21 +35,6 @@ internal sealed partial class MailboxStore
     const int PeerAcceptanceReceiptLimit = 16;
     // The receipt proves only that this exact mailbox reply was accepted after the source
     // admission. It does not establish which native turn invoked the tool.
-    static bool RecordPeerAcceptance(JsonArray rows, string requestId, string sender, string recipient, string? replyTo, long sequence)
-    {
-        if (replyTo is null) return false;
-        var source = rows.OfType<JsonObject>().FirstOrDefault(e => (string?)e["id"] == replyTo &&
-            (string?)e["sender"] == recipient && (string?)e["recipient"] == sender &&
-            (long?)e["sequence"] < sequence && (string?)e["peerTurn"]?["state"] == "started");
-        if (source?["peerTurn"] is not JsonObject peer) return false;
-        var receipts = peer["acceptanceReceipts"] as JsonArray;
-        if (receipts is null) peer["acceptanceReceipts"] = receipts = new JsonArray();
-        if (receipts.Count >= PeerAcceptanceReceiptLimit) peer["acceptanceOverflow"] = true;
-        else receipts.Add((JsonNode)new JsonObject { ["id"] = requestId, ["sequence"] = sequence });
-        return true;
-    }
-
-    // Bounded restart inventory includes retained reports, which the normal pending-report scan skips.
     internal IReadOnlyList<PeerSettlementPin> PeerSettlementPins(long after = 0, int limit = 64)
     {
         if (after < 0 || limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
@@ -67,30 +52,10 @@ internal sealed partial class MailboxStore
     {
         lock (gate)
         {
-            if (publicationUncertain && !ReconcilePublicationLocked()) return false;
             if (peerMailboxIncarnation != incarnation || !Guid.TryParseExact(incarnation, "N", out _)) return false;
-            if (sqlite is not null)
-            {
-                try { if (!sqlite.IsCurrent()) return false; }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) { return false; }
-            }
-            else
-            {
-                if (committedDigest is null || !File.Exists(path)) return false;
-                try
-                {
-                    var bytes = File.ReadAllBytes(path);
-                    if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), committedDigest)) return false;
-                    var disk = ParseSnapshot(bytes); if (disk is null) return false;
-                    ValidateSnapshot(disk);
-                    if ((string?)disk["peerMailboxIncarnation"] != incarnation || (long?)disk["next"] != next ||
-                        (long?)disk["trimmedThrough"] != trimmedThrough || disk["entries"] is not JsonArray) return false;
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
-                { return false; }
-            }
-            var row = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => (long?)e["sequence"] == turn.Sequence)
-                : sqliteSequences.TryGetValue(turn.Sequence, out var retainedId) ? entries[sqlitePositions[retainedId]] as JsonObject : null;
+            try { if (!sqlite.IsCurrent()) return false; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) { return false; }
+            var row = sqliteSequences.TryGetValue(turn.Sequence, out var retainedId) ? entries[sqlitePositions[retainedId]] as JsonObject : null;
             if (row is null) return trimmedThrough >= turn.Sequence && next >= turn.Sequence;
             if (!PeerTurnMatches(row, turn) || (string?)row["peerTurn"]?["reportId"] != reportId ||
                 (string?)row["peerTurn"]?["mailboxIncarnation"] != incarnation || (string?)row["peerTurn"]?["state"] == "started") return false;
@@ -98,7 +63,7 @@ internal sealed partial class MailboxStore
             if ((string?)row["peerTurn"]?["settlementPin"] != reportId) return false;
             var copy = PrepareEntryChanges(); var target = copy.Edit(copy.Find(turn.MessageId)!);
             target["peerTurn"]!.AsObject().Remove("settlementPin"); target["peerTurn"]!["retentionAck"] = reportId;
-            Save(copy, next, recoveryWriteId: "peer-retention:" + reportId); return true;
+            Save(copy, next); return true;
         }
     }
 
@@ -113,8 +78,7 @@ internal sealed partial class MailboxStore
             throw new ArgumentException("Invalid unknown terminal identity");
         lock (gate)
         {
-            if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain");
-            var current = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => PeerTurnMatches(e, turn)) : SqliteEntry(turn.MessageId, turn.Recipient);
+            var current = SqliteEntry(turn.MessageId, turn.Recipient);
             if (current is not null && !PeerTurnMatches(current, turn)) current = null;
             if (current?["peerTurn"] is not JsonObject prior) return new JsonObject { ["state"] = "unknown" };
             if ((string?)prior["state"] != "started")
@@ -130,7 +94,7 @@ internal sealed partial class MailboxStore
             state["state"] = "outcome_unknown"; state["outcome"] = outcome; state["unknownReason"] = reason;
             state["reportId"] = reportId; state["settlementPin"] = reportId; state["mailboxIncarnation"] = incarnation;
             if (witnessedAcceptedId is not null) state["witnessedAcceptedId"] = witnessedAcceptedId;
-            Save(copy, next, recoveryWriteId: "peer-unknown:" + reportId, newPeerMailboxIncarnation: incarnation);
+            Save(copy, next, newPeerMailboxIncarnation: incarnation);
             return state.DeepClone().AsObject();
         }
     }
@@ -149,8 +113,7 @@ internal sealed partial class MailboxStore
             throw new ArgumentException("Invalid peer report ID");
         lock (gate)
         {
-            if (publicationUncertain) throw new InvalidOperationException("Mailbox publication is uncertain");
-            var current = sqlite is null ? entries.OfType<JsonObject>().FirstOrDefault(e => PeerTurnMatches(e, turn)) : SqliteEntry(turn.MessageId, turn.Recipient);
+            var current = SqliteEntry(turn.MessageId, turn.Recipient);
             if (current is not null && !PeerTurnMatches(current, turn)) current = null;
             if (current?["peerTurn"] is not JsonObject prior) return new JsonObject { ["state"] = "unknown" };
             var finalDigest = outcome == "ended" ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(finalText ?? ""))) : null;
@@ -218,7 +181,7 @@ internal sealed partial class MailboxStore
                     ["peerAutoReply"] = true, ["approvedFullAccess"] = false, ["delivered"] = false });
                 state["state"] = "automatic_reply_accepted"; state["automaticReplyId"] = replyId;
             }
-            Save(copy, sequence, trimmed, recoveryWriteId: "peer-settlement:" + turn.MessageId, newPeerMailboxIncarnation: incarnation);
+            Save(copy, sequence, trimmed, newPeerMailboxIncarnation: incarnation);
             var result = state.DeepClone().AsObject();
             if ((string?)state["state"] == "automatic_reply_attempted")
             {

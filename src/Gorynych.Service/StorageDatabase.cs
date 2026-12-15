@@ -11,6 +11,22 @@ internal static class StorageDatabase
         return true;
     });
 
+    internal static SqliteConnection OpenReadOnly(string path, int timeoutSeconds = 5)
+    {
+        _ = Provider.Value;
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = timeoutSeconds
+        }.ToString());
+        try
+        {
+            db.Open();
+            CheckVersion(db, Convert.ToInt32(Scalar(db, "PRAGMA user_version")));
+            return db;
+        }
+        catch { db.Dispose(); throw; }
+    }
+
     internal static SqliteConnection Open(string path, int timeoutSeconds = 5)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutSeconds);

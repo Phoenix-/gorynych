@@ -592,7 +592,7 @@ public sealed partial class ClaudeHeadlessTests
             service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
             await Until(() => service.Feed(child).AgentTurnRunning);
-            service.ReportStorage.WriteManifest = (_, _) => throw new IOException("native report fault");
+            service.ReportStorage.BeforePublishForTests = _ => throw new IOException("native report fault");
             await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
             await LinkHarness.Until(() => service.Feed(child).Journal.ReadAll().OfType<JsonObject>().Any(u =>
                 ((string?)u["_meta"]?[GorynychProtocol.MetaReportCapture]?["failure"])?.Contains("native report fault", StringComparison.Ordinal) == true),
@@ -600,7 +600,7 @@ public sealed partial class ClaudeHeadlessTests
         }
         finally
         {
-            service.ReportStorage.WriteManifest = (path, json) => AtomicFile.WriteAllText(path, json);
+            service.ReportStorage.BeforePublishForTests = null;
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
             File.WriteAllText(Path.Combine(dir, "release-self-output"), "");
         }
@@ -655,7 +655,7 @@ public sealed partial class ClaudeHeadlessTests
         {
             OrphanIdle = TimeSpan.FromMilliseconds(200), OrphanBusy = TimeSpan.FromSeconds(2),
             CancelGrace = TimeSpan.FromSeconds(2),
-            NativeReportSession = id => new SessionStore(Path.Combine(dir, "sessions.json")).Get(id),
+            NativeReportSession = id => new SessionStore(TestDirs.StoragePath(Path.Combine(dir, "sessions.json"))).Get(id),
         };
         var service = hosts.Conductor(dir, adapter); hosts.Service = service;
         string parent, child;
