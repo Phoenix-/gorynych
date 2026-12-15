@@ -65,6 +65,8 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - name: Managed SQLite test
+        env:
+          DOTNET_PROCESSOR_COUNT: ${{ runner.os == 'Windows' && '2' || '' }}
         run: dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~ReportUiStorageTests|FullyQualifiedName~ReportStoreTests|FullyQualifiedName~SqliteUiStoreRejectsStaleWriterAndKeepsGroupDeletionAtomic|FullyQualifiedName~Store_MergesDeletesAndPersistsAtomically|FullyQualifiedName~StorageDatabaseTests|FullyQualifiedName~SqliteSessionBackendTests|FullyQualifiedName~SpawnAssignmentStoreTests|FullyQualifiedName~SqliteMailboxBackendTests|FullyQualifiedName~MailboxStoreTests|FullyQualifiedName~MailboxAssignmentTests|FullyQualifiedName~MailboxDeliveryTests|FullyQualifiedName~BlockedNoticeIsDeduplicatedAndReopenSupersedesOnlyUnstarted|FullyQualifiedName~PeerTurnStoreTests|FullyQualifiedName~MachineReceiptSurvivesMessageEvictionAndRejectsChangedPayload|FullyQualifiedName~MigrationHostProbePreservesUnknownResult|FullyQualifiedName~Store_WritesActivityStampsAtMostOnceASecond|FullyQualifiedName~Store_IgnoresUpdatesOfARemovedSession'
       - name: Managed service SQLite smoke
         shell: pwsh
