@@ -98,6 +98,7 @@ public sealed class SqliteMailboxBackendTests
         var path = Path.Combine(dir, "mailbox.json"); var db = Path.Combine(dir, "gorynych.db");
         var pipe = "mb" + Guid.NewGuid().ToString("N")[..16];
         LegacyStorageFixture.Mailbox(path, "one", "sender", "outside:target", "Привет");
+        SessionStorage.WriteCleanMarker(dir);
         using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
             BridgeTests.ServiceExe(), ["serve", "--data", dir, "--pipe", pipe, "--hosts", "off"])
         { UseShellExecute = false, CreateNoWindow = true })!;
