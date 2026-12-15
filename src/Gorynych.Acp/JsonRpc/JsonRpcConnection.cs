@@ -67,7 +67,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     readonly Stream input;
     readonly Stream output;
     readonly SemaphoreSlim writeGate = new(1, 1);
-    sealed record PendingResponse(TaskCompletionSource<JsonNode?> Completion, Action<JsonNode?>? OnReceipt);
+    sealed record PendingResponse(TaskCompletionSource<JsonNode?> Completion, Action<JsonNode?>? OnReceipt, Action? OnSettled);
     readonly ConcurrentDictionary<long, PendingResponse> pending = new();
     readonly ConcurrentDictionary<string, CancellationTokenSource> incoming = new();
     readonly CancellationTokenSource lifetime = new();
@@ -146,19 +146,24 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     public Task<Task<JsonNode?>> StartRequestObservedAsync(string method, JsonNode? @params, Action? onReceipt, CancellationToken ct = default) =>
         StartRequestWithResultObserverAsync(method, @params, onReceipt is null ? null : _ => onReceipt(), ct);
 
-    /// <summary>Observes the result on the reader before it can dispatch later messages. The callback must be cheap and nonblocking.</summary>
+    /// <summary>
+    /// Observes a successful result on the reader before it can dispatch later messages.
+    /// The optional settlement observer sees success or error, even after local cancellation.
+    /// It can delimit a stream of notifications sent before the reply. Callbacks must be cheap and nonblocking.
+    /// </summary>
     public async Task<Task<JsonNode?>> StartRequestWithResultObserverAsync(string method, JsonNode? @params,
-        Action<JsonNode?>? onReceipt, CancellationToken ct = default)
+        Action<JsonNode?>? onReceipt, CancellationToken ct = default, Action? onSettled = null)
     {
         var id = Interlocked.Increment(ref nextId);
         var tcs = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        pending[id] = new PendingResponse(tcs, onReceipt);
+        pending[id] = new PendingResponse(tcs, onReceipt, onSettled);
         if (IsClosed) { pending.TryRemove(id, out _); throw new IOException($"{Name}: connection closed"); }
         var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
         if (@params is not null) message["params"] = @params;
         var registration = ct.Register(() =>
         {
-            if (pending.TryRemove(id, out var p) && p.Completion.TrySetCanceled(ct))
+            var waiting = onSettled is null ? pending.TryRemove(id, out _) : pending.ContainsKey(id);
+            if (waiting && tcs.TrySetCanceled(ct))
                 _ = SendNotificationAsync(CancelNotification, new JsonObject { ["requestId"] = id });
         });
         _ = tcs.Task.ContinueWith(_ => registration.Dispose(), TaskScheduler.Default);
@@ -310,6 +315,8 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         {
             if (!pending.TryRemove(key, out var pendingResponse)) return;
             var tcs = pendingResponse.Completion;
+            try { pendingResponse.OnSettled?.Invoke(); }
+            catch (Exception e) { Log?.Invoke($"{Name}: response settlement observer failed: {e}"); }
             if (message["error"] is JsonObject error)
             {
                 var code = error["code"] is JsonValue c && c.TryGetValue<int>(out var ci) ? ci : JsonRpcException.InternalError;

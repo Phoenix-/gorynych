@@ -58,12 +58,14 @@ in the conductor: the conductor already speaks the read-only contract.
    `gorynych/interactivity: "read-only"`, a reason for a person, and `gorynych/openElsewhere`
    from `UpstreamWriterRefusal.Holder`. Keep the returned cursor in memory for the session. Claude
    reads with `filters.subagents: "status"` where it is offered, as live subagents are not ours
-   to render in full on every poll. Without `sessionRead`, keep today's refusal.
+   to render in full on every poll. A failed reopen keeps the current reader and its cursor.
+   Without `sessionRead`, keep today's refusal.
 3. **Follow.** While a client has the session open read-only, poll `_session/read` with the cursor
    (every few seconds; the quiet path is cheap) and send the new updates as live ones. Stage them
-   until the read's response; on `invalid_cursor` stop following and mark the session for a full
-   catch-up at its next open (the conductor aligns a whole replay already). Drop v2
-   `replay_complete` from what reaches the conductor; apply the trailing title.
+   until the read's response. Each read has a 15-second deadline. Closing or reopening the
+   session cancels its pending poll with `$/cancel_request` without waiting on other sessions.
+   On `invalid_cursor`, stop following until either a reopen or the holder's release triggers
+   a full read. Drop v2 `replay_complete` from what reaches the conductor and apply the trailing title.
 4. **Writable again.** The session stays read-only until its holder lets go. A holder probe that
    reads native state only, failing open:
    - Codex: `CodexThreadHolders` (moved to a shared place) on `thread-writer-locks/<id>.lock`;
@@ -74,9 +76,10 @@ in the conductor: the conductor already speaks the read-only contract.
    `gorynych/catchUp` and gives the conductor an opaque history mark for the last published
    batch. The conductor calls `_gorynych/catch_up`, and the proxy reads from its matching cursor
    before the conductor publishes full interactivity to clients. The native cursor stays in the proxy.
-   If a cursor expired, full history catch-up waits for the next open. The next turn retakes
-   the session (`RetakeAsync`) through a native writable open. When the probe knows nothing (another OS, unreadable
-   registry), the session stays read-only and the person's next try retakes it: a prompt
+   If a cursor expired, the proxy reads from the start and the conductor aligns the whole replay.
+   The next turn retakes the session (`RetakeAsync`) through a native writable open.
+   When the probe knows nothing (another OS or an unreadable or partial registry record),
+   the session stays read-only and the person's next try retakes it: a prompt
    attempt is still possible from peers, and Zed users can reopen the thread.
 5. **List flag (optional).** With the same probe, mark held sessions in `session/list` with
    `gorynych/openElsewhere` and read-only interactivity.

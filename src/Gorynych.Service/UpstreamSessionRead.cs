@@ -10,10 +10,11 @@ internal sealed partial class UpstreamV2Connection
 {
     const string SessionReadMethod = "_session/read";
     static readonly TimeSpan ReadPoll = TimeSpan.FromSeconds(4);
+    internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
+    static readonly TimeSpan ReadCancelGrace = TimeSpan.FromMilliseconds(250);
     readonly CancellationTokenSource readingStopped = new();
-    readonly SemaphoreSlim readGate = new(1, 1);
     readonly ConcurrentDictionary<string, ReadOnlyOpen> readers = new(StringComparer.Ordinal);
-    ReadBatch? activeRead;
+    readonly ConcurrentDictionary<string, ReadBatch> readStreams = new(StringComparer.Ordinal);
     bool sessionRead;
     bool statusRead;
 
@@ -26,26 +27,85 @@ internal sealed partial class UpstreamV2Connection
         public bool SeenHolder { get; set; }
         public string? ReleaseMark { get; set; }
         public JsonObject? LastTitle { get; set; }
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        readonly Lock pollGate = new();
+        CancellationTokenSource? poll;
+        int controls;
+
+        public CancellationTokenSource? StartPoll()
+        {
+            lock (pollGate) return controls == 0 ? poll = new CancellationTokenSource() : null;
+        }
+
+        public void EndPoll()
+        {
+            lock (pollGate)
+            {
+                poll!.Dispose();
+                poll = null;
+            }
+        }
+
+        // A lifecycle request cancels an active poll before waiting for its session's gate.
+        public async Task<T> ControlAsync<T>(Func<Task<T>> action, CancellationToken ct)
+        {
+            lock (pollGate)
+            {
+                controls++;
+                poll?.Cancel();
+            }
+            try
+            {
+                await Gate.WaitAsync(ct);
+                try { return await action(); }
+                finally { Gate.Release(); }
+            }
+            finally
+            {
+                lock (pollGate) controls--;
+            }
+        }
     }
 
     sealed class ReadBatch(string root, SubagentRouting subagents)
     {
+        readonly Lock gate = new();
         readonly HashSet<string> children = new(StringComparer.Ordinal);
+        bool discard;
         public List<JsonObject> Updates { get; } = [];
+        public string? Cursor { get; set; }
+        public readonly TaskCompletionSource Settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public bool Stage(JsonObject notification)
+        public bool Stage(string id, JsonObject row, JsonObject notification)
         {
-            if (UpdateMetadata.Text(notification["sessionId"]) is not { } id ||
-                notification["update"] is not JsonObject row ||
-                id != root && !children.Contains(id) && subagents.RootOf(id) != root) return false;
-            if (SubagentRouting.Announcement(row) is { } child) children.Add(child);
-            if (UpdateMetadata.Text(row["sessionUpdate"]) != "cursor_update")
-                Updates.Add(notification);
-            return true;
+            lock (gate)
+            {
+                if (id != root && !children.Contains(id) && subagents.RootOf(id) != root) return false;
+                if (SubagentRouting.Announcement(row) is { } child) children.Add(child);
+                if (!discard && UpdateMetadata.Text(row["sessionUpdate"]) != "cursor_update") Updates.Add(notification);
+                return true;
+            }
+        }
+
+        public void Discard()
+        {
+            lock (gate)
+            {
+                discard = true;
+                Updates.Clear();
+            }
         }
 
         public bool HasHistory => Updates.Any(args => SessionJournal.IsTurnKind(
             UpdateMetadata.Text(args["update"]?["sessionUpdate"])));
+    }
+
+    bool StageReadUpdate(JsonObject notification)
+    {
+        if (UpdateMetadata.Text(notification["sessionId"]) is not { } id || notification["update"] is not JsonObject row)
+            return false;
+        if (readStreams.TryGetValue(id, out var direct) && direct.Stage(id, row, notification)) return true;
+        return readStreams.Values.Any(batch => batch.Stage(id, row, notification));
     }
 
     void ReadCapabilities(JsonNode? metadata)
@@ -76,136 +136,152 @@ internal sealed partial class UpstreamV2Connection
             UpdateMetadata.Text(parameters["sessionId"]) is not { } id)
             return await AgentRequestAsync(request, ct);
 
+        readers.TryGetValue(id, out var existing);
         if (request.Method == GorynychProtocol.MethodCatchUp && sessionRead)
-            return await CatchUpReaderAsync(id, parameters, ct);
+            return existing is null ? new JsonObject() :
+                await existing.ControlAsync(() => CatchUpReaderAsync(existing, parameters, ct), ct);
 
-        if (request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
-        {
-            if (await ForgetReaderAsync(id, ct) && request.Method == AcpMethods.Agent.SessionClose) return new JsonObject();
-            return await AgentRequestAsync(request, ct);
-        }
+        if (existing is not null && request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
+            return await existing.ControlAsync(CloseReaderAsync, ct);
 
         if (request.Method is not (AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume) || !sessionRead)
             return await AgentRequestAsync(request, ct);
 
-        await ForgetReaderAsync(id, ct);
-        try { return await AgentRequestAsync(request, ct); }
-        catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(name, e) is { } holder)
+        return existing is null ? await OpenAsync() : await existing.ControlAsync(OpenAsync, ct);
+
+        async Task<JsonNode?> CloseReaderAsync()
         {
-            var reader = new ReadOnlyOpen(id, UpdateMetadata.Text(parameters["cwd"]))
+            RetireReader(existing!);
+            if (IsV2) ForgetSession(id);
+            if (request.Method == AcpMethods.Agent.SessionClose) return new JsonObject();
+            return await AgentRequestAsync(request, ct);
+        }
+
+        async Task<JsonNode?> OpenAsync()
+        {
+            // Give the peer a chance to release its read before the native open.
+            // A stalled peer may still refuse the open, but cannot hold it here.
+            if (readStreams.TryGetValue(id, out var priorRead))
             {
-                SeenHolder = writerHeld?.Invoke(id) == true,
-            };
-            await readGate.WaitAsync(ct);
+                try { await priorRead.Settled.Task.WaitAsync(ReadCancelGrace, ct); }
+                catch (TimeoutException) { }
+            }
             try
             {
-                var batch = await ReadAsync(reader, ct);
+                var opened = await AgentRequestAsync(request, ct);
+                if (existing is not null) RetireReader(existing);
+                return opened;
+            }
+            catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(name, e) is { } holder)
+            {
+                var reader = new ReadOnlyOpen(id, UpdateMetadata.Text(parameters["cwd"]))
+                {
+                    SeenHolder = writerHeld?.Invoke(id) == true,
+                };
+                var batch = await ReadAsync(reader, cursor: null, ct);
                 if (IsV2) openSessions.TryAdd(id, 0);
                 await PublishReadAsync(reader, batch);
                 readers[id] = reader;
-            }
-            finally { readGate.Release(); }
 
-            request.AfterResult(() =>
-            {
-                _ = FollowAsync(reader);
-                return Task.CompletedTask;
-            });
-            return new JsonObject
-            {
-                ["_meta"] = new JsonObject
+                request.AfterResult(() =>
                 {
-                    [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
-                    [GorynychProtocol.MetaInteractivityReason] = $"This session is open in {holder}. Close it there before prompting here.",
-                    [GorynychProtocol.MetaOpenElsewhere] = holder,
-                },
-            };
+                    _ = FollowAsync(reader);
+                    return Task.CompletedTask;
+                });
+                return new JsonObject
+                {
+                    ["_meta"] = new JsonObject
+                    {
+                        [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
+                        [GorynychProtocol.MetaInteractivityReason] = $"This session is open in {holder}. Close it there before prompting here.",
+                        [GorynychProtocol.MetaOpenElsewhere] = holder,
+                    },
+                };
+            }
         }
     }
 
-    async Task<JsonObject> CatchUpReaderAsync(string id, JsonObject parameters, CancellationToken ct)
+    void RetireReader(ReadOnlyOpen reader) =>
+        readers.TryRemove(new KeyValuePair<string, ReadOnlyOpen>(reader.Id, reader));
+
+    async Task<JsonObject> CatchUpReaderAsync(ReadOnlyOpen reader, JsonObject parameters, CancellationToken ct)
     {
-        await readGate.WaitAsync(ct);
-        try
+        if (readers.GetValueOrDefault(reader.Id) != reader) return new JsonObject();
+        var replayFrom = parameters["_meta"]?[GorynychProtocol.MetaReplayFrom] as JsonObject;
+        var cursor = !reader.ReplayAtNextOpen && reader.ReleaseMark is { } mark &&
+            UpdateMetadata.Text(replayFrom?["type"]) == GorynychProtocol.ReplayAfterMark &&
+            UpdateMetadata.Text(replayFrom?["mark"]) == mark ? reader.Cursor : null;
+        ReadBatch? batch = null;
+        if (cursor is not null)
         {
-            if (!readers.TryGetValue(id, out var reader) || reader.ReplayAtNextOpen) return new JsonObject();
-            var replayFrom = parameters["_meta"]?[GorynychProtocol.MetaReplayFrom] as JsonObject;
-            var cursor = reader.ReleaseMark is { } mark &&
-                UpdateMetadata.Text(replayFrom?["type"]) == GorynychProtocol.ReplayAfterMark &&
-                UpdateMetadata.Text(replayFrom?["mark"]) == mark ? reader.Cursor : null;
-            var final = new ReadOnlyOpen(id, reader.Cwd) { Cursor = cursor, LastTitle = reader.LastTitle };
-            ReadBatch batch;
-            try { batch = await ReadAsync(final, ct); }
-            catch (JsonRpcException e) when (InvalidCursor(e))
-            {
-                reader.ReplayAtNextOpen = true;
-                return new JsonObject();
-            }
-            if (cursor is not null && final.ReplayAtNextOpen)
-            {
-                reader.ReplayAtNextOpen = true;
-                return new JsonObject();
-            }
-            await PublishReadAsync(final, batch);
-            reader.Cursor = final.Cursor;
-            reader.LastTitle = final.LastTitle;
-            reader.ReplayAtNextOpen = final.ReplayAtNextOpen;
-            var replay = new JsonObject { ["from"] = cursor is null ? "start" : "mark" };
-            if (reader.Cursor is not null) replay["mark"] = reader.ReleaseMark = Guid.NewGuid().ToString("N");
-            else reader.ReleaseMark = null;
-            return new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaReplay] = replay } };
+            try { batch = await ReadAsync(reader, cursor, ct); }
+            catch (JsonRpcException e) when (InvalidCursor(e)) { }
+            // Some peers answer a cursor read with an unmarked full replay.
+            if (batch?.Cursor is null) cursor = null;
         }
-        finally { readGate.Release(); }
+        if (cursor is null) batch = await ReadAsync(reader, cursor: null, ct);
+        await PublishReadAsync(reader, batch!);
+        var replay = new JsonObject { ["from"] = cursor is null ? "start" : "mark" };
+        reader.ReleaseMark = reader.Cursor is null ? null : Guid.NewGuid().ToString("N");
+        if (reader.ReleaseMark is { } next) replay["mark"] = next;
+        return new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaReplay] = replay } };
     }
 
     static bool InvalidCursor(JsonRpcException error) => error.Code == JsonRpcException.InvalidParams &&
         error.ErrorData is JsonObject data && UpdateMetadata.Text(data["reason"]) == "invalid_cursor";
 
-    async Task<bool> ForgetReaderAsync(string id, CancellationToken ct)
-    {
-        if (!readers.ContainsKey(id)) return false;
-        await readGate.WaitAsync(ct);
-        try
-        {
-            if (!readers.TryRemove(id, out _)) return false;
-            if (IsV2) ForgetSession(id);
-            return true;
-        }
-        finally { readGate.Release(); }
-    }
-
-    async Task<ReadBatch> ReadAsync(ReadOnlyOpen reader, CancellationToken ct)
+    async Task<ReadBatch> ReadAsync(ReadOnlyOpen reader, string? cursor, CancellationToken ct)
     {
         var parameters = new JsonObject
         {
             ["sessionId"] = reader.Id,
-            ["replayFrom"] = reader.Cursor is { } cursor
+            ["replayFrom"] = cursor is not null
                 ? new JsonObject { ["type"] = "cursor", ["cursorId"] = cursor }
                 : new JsonObject { ["type"] = "start" },
         };
         if (reader.Cwd is { } cwd) parameters["cwd"] = cwd;
         if (statusRead) parameters["filters"] = new JsonObject { ["subagents"] = "status" };
+        using var deadline = new CancellationTokenSource(ReadTimeout, time);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token, readingStopped.Token);
         var batch = new ReadBatch(reader.Id, subagents);
-        Volatile.Write(ref activeRead, batch);
+        var started = false;
         try
         {
-            // Keep staging until the peer settles the read. The input loop
-            // dispatches its notifications in wire order before the response.
-            ct.ThrowIfCancellationRequested();
-            var result = await upstream.SendRequestAsync(SessionReadMethod, parameters, CancellationToken.None);
-            ct.ThrowIfCancellationRequested();
+            cancel.Token.ThrowIfCancellationRequested();
+            // The peer does not label notifications with a request ID. Wait for the
+            // previous read's wire response before accepting another batch for this root.
+            while (!readStreams.TryAdd(reader.Id, batch))
+                if (readStreams.TryGetValue(reader.Id, out var prior))
+                    await prior.Settled.Task.WaitAsync(cancel.Token);
+            cancel.Token.ThrowIfCancellationRequested();
+            var pending = await upstream.StartRequestWithResultObserverAsync(SessionReadMethod, parameters,
+                onReceipt: null, cancel.Token, onSettled: Complete);
+            started = true;
+            var result = await pending;
+            cancel.Token.ThrowIfCancellationRequested();
             var nextCursor = UpdateMetadata.Text(result?["cursorId"]);
-            if (reader.Cursor is not null && string.IsNullOrEmpty(nextCursor))
-            {
-                // Older peers can answer a cursor read with a full replay.
-                reader.ReplayAtNextOpen = true;
-                return new ReadBatch(reader.Id, subagents);
-            }
-            reader.Cursor = string.IsNullOrEmpty(nextCursor) ? null : nextCursor;
-            if (reader.Cursor is null && batch.HasHistory) reader.ReplayAtNextOpen = true;
+            batch.Cursor = string.IsNullOrEmpty(nextCursor) ? null : nextCursor;
             return batch;
         }
-        finally { Volatile.Write(ref activeRead, null); }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            // The upstream may already have enqueued more frames when the cancel was sent.
+            // Keep consuming them until the wire response settles this read.
+            batch.Discard();
+            if (deadline.IsCancellationRequested && !ct.IsCancellationRequested && !readingStopped.IsCancellationRequested)
+                throw new JsonRpcException(JsonRpcException.InternalError, "Upstream session read timed out.");
+            throw;
+        }
+        finally
+        {
+            if (!started) Complete();
+        }
+
+        void Complete()
+        {
+            readStreams.TryRemove(new KeyValuePair<string, ReadBatch>(reader.Id, batch));
+            batch.Settled.TrySetResult();
+        }
     }
 
     async Task PublishReadAsync(ReadOnlyOpen reader, ReadBatch batch)
@@ -231,6 +307,8 @@ internal sealed partial class UpstreamV2Connection
             }
         }
         finally { root?.EndReplay(); }
+        reader.Cursor = batch.Cursor;
+        reader.ReplayAtNextOpen = reader.Cursor is null && batch.HasHistory;
     }
 
     async Task FollowAsync(ReadOnlyOpen reader)
@@ -241,45 +319,60 @@ internal sealed partial class UpstreamV2Connection
             while (true)
             {
                 await Task.Delay(ReadPoll, time, ct);
-                await readGate.WaitAsync(ct);
+                await reader.Gate.WaitAsync(ct);
                 try
                 {
                     if (readers.GetValueOrDefault(reader.Id) != reader) return;
-                    var held = writerHeld?.Invoke(reader.Id);
-                    if (held == true) reader.SeenHolder = true;
-                    // A refusal can be more authoritative than a probe that never
-                    // identified the holder. A later absence alone cannot clear it.
-                    if (held == false && reader.SeenHolder)
+                    if (reader.StartPoll() is not { } poll) continue;
+                    try
                     {
-                        var meta = new JsonObject { [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityFull };
-                        // This mark names the already published batch on this connection.
-                        // The native cursor remains in memory.
-                        if (reader.Cursor is not null && !reader.ReplayAtNextOpen)
-                            meta[GorynychProtocol.MetaHistoryMark] = reader.ReleaseMark = Guid.NewGuid().ToString("N");
-                        await SendUpdateAsync(reader.Id, new JsonObject
-                        {
-                            ["sessionUpdate"] = "session_info_update", ["_meta"] = meta,
-                        });
-                        return;
+                        if (await PollReaderAsync(reader, poll.Token)) return;
                     }
-                    if (!reader.ReplayAtNextOpen)
-                    {
-                        try
-                        {
-                            var batch = await ReadAsync(reader, ct);
-                            await PublishReadAsync(reader, batch);
-                        }
-                        catch (JsonRpcException e)
-                        {
-                            if (InvalidCursor(e))
-                                reader.ReplayAtNextOpen = true;
-                            else ServiceLog.Warn($"{name} {reader.Id}: read poll failed: {e.Message}");
-                        }
-                    }
+                    catch (OperationCanceledException) when (poll.IsCancellationRequested) { }
+                    finally { reader.EndPoll(); }
                 }
-                finally { readGate.Release(); }
+                finally { reader.Gate.Release(); }
             }
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException) { }
+    }
+
+    async Task<bool> PollReaderAsync(ReadOnlyOpen reader, CancellationToken ct)
+    {
+        var held = writerHeld?.Invoke(reader.Id);
+        if (held == true) reader.SeenHolder = true;
+        // A refusal can be more authoritative than a probe that never
+        // identified the holder. A later absence alone cannot clear it.
+        if (held == false && reader.SeenHolder)
+        {
+            var meta = new JsonObject { [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityFull };
+            // This mark names the already published batch on this connection.
+            // The native cursor remains in memory.
+            if (reader.Cursor is not null && !reader.ReplayAtNextOpen)
+                meta[GorynychProtocol.MetaHistoryMark] = reader.ReleaseMark = Guid.NewGuid().ToString("N");
+            await SendUpdateAsync(reader.Id, new JsonObject
+            {
+                ["sessionUpdate"] = "session_info_update", ["_meta"] = meta,
+            });
+            return true;
+        }
+        if (!reader.ReplayAtNextOpen)
+        {
+            try
+            {
+                var batch = await ReadAsync(reader, reader.Cursor, ct);
+                if (reader.Cursor is not null && batch.Cursor is null)
+                    reader.ReplayAtNextOpen = true;
+                else
+                    await PublishReadAsync(reader, batch);
+            }
+            catch (JsonRpcException e)
+            {
+                if (InvalidCursor(e))
+                    reader.ReplayAtNextOpen = true;
+                else ServiceLog.Warn($"{name} {reader.Id}: read poll failed: {e.Message}");
+            }
+        }
+        return false;
     }
 }

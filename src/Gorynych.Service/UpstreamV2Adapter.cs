@@ -497,7 +497,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     {
         if (method == Update && args is JsonObject notification)
         {
-            if (Volatile.Read(ref activeRead)?.Stage(notification) == true) return;
+            if (StageReadUpdate(notification)) return;
             if (UpdateMetadata.Text(notification["update"]?["sessionUpdate"]) == "cursor_update") return;
         }
         await ForwardNotificationAsync(method, args);

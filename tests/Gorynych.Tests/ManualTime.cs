@@ -26,6 +26,11 @@ sealed class ManualTime : TimeProvider
         get { lock (gate) return timers.Count; }
     }
 
+    public int WaitingFor(TimeSpan delay)
+    {
+        lock (gate) return timers.Count(timer => timer.Due == now + delay);
+    }
+
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var timer = new Timer(this, callback, state);

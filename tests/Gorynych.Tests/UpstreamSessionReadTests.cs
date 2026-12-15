@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -12,7 +13,7 @@ public sealed class UpstreamSessionReadTests
     const string Session = "external-writer";
     static readonly string Cwd = Path.GetTempPath();
 
-    sealed class Preview(bool v2, ManualTime clock, bool v1Fallback = false) : IAgentAdapter
+    sealed class Preview(bool v2, ManualTime clock, bool v1Fallback, bool reopen, bool expireAtRelease) : IAgentAdapter
     {
         public string Name => v2 || v1Fallback ? "codex-acp" : "claude-acp";
         public string DisplayName => Name;
@@ -89,7 +90,7 @@ public sealed class UpstreamSessionReadTests
                     Assert.AreEqual(Name == "claude-acp" ? "status" : null, (string?)request.Params?["filters"]?["subagents"]);
                     var read = Interlocked.Increment(ref Reads);
                     var from = request.Params!["replayFrom"]!;
-                    Assert.AreEqual(read is 1 or 5 ? "start" : "cursor", (string?)from["type"]);
+                    Assert.AreEqual(read is 1 or 5 or 7 ? "start" : "cursor", (string?)from["type"]);
                     if (read == 1)
                     {
                         await Initial();
@@ -117,16 +118,27 @@ public sealed class UpstreamSessionReadTests
                         await Text("bad", "failed read");
                         throw new JsonRpcException(JsonRpcException.InvalidParams, "invalid", new JsonObject { ["reason"] = "invalid_cursor" });
                     }
-                    if (read == 5)
+                    if (read is 5 or 7)
                     {
                         await Initial();
                         await Text("delta", "new reply");
                         await Text("late", "latest reply");
-                        await Complete("renamed elsewhere");
-                        return new JsonObject { ["cursorId"] = "three" };
+                        if (read == 5 && reopen)
+                        {
+                            await Complete("renamed elsewhere");
+                            return new JsonObject { ["cursorId"] = "three" };
+                        }
                     }
-                    Assert.AreEqual(6, read, "release asks for one final batch");
-                    Assert.AreEqual("three", (string?)from["cursorId"]);
+                    if (read == 6)
+                    {
+                        Assert.AreEqual("three", (string?)from["cursorId"]);
+                        if (expireAtRelease)
+                        {
+                            await Text("bad", "failed read");
+                            throw new JsonRpcException(JsonRpcException.InvalidParams, "invalid", new JsonObject { ["reason"] = "invalid_cursor" });
+                        }
+                    }
+                    Assert.AreEqual(!reopen ? 5 : expireAtRelease ? 7 : 6, read, "release asks for a final batch");
                     await Text("final", "final reply");
                     FinalStaged.TrySetResult();
                     await CommitFinal.Task.WaitAsync(ct);
@@ -153,6 +165,199 @@ public sealed class UpstreamSessionReadTests
                     throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
             }
         }
+    }
+
+    static JsonRpcException HeldRefusal() => new(JsonRpcException.InvalidRequest, "active writer",
+        new JsonObject { ["reason"] = "thread_active_writer", ["held"] = new JsonObject { ["entrypoint"] = "cli" } });
+
+    static Task ReplyAsync(ScriptedAgent agent, string id, string text) =>
+        agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+        {
+            ["sessionId"] = id,
+            ["update"] = new JsonObject
+            {
+                ["sessionUpdate"] = "agent_message_chunk",
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+            },
+        });
+
+    sealed class ReadLink(AgentInstance instance, JsonRpcConnection rpc) : IAsyncDisposable
+    {
+        public ConcurrentQueue<string> Updates { get; } = new();
+
+        public static async Task<ReadLink> ConnectAsync(ScriptedAdapter adapter, ManualTime clock, CancellationToken ct,
+            Func<string, bool?>? holder = null)
+        {
+            var instance = UpstreamV2Adapter.Project(await adapter.StartAsync(ct), adapter.Name, clock,
+                preferV2: false, holder: holder ?? (_ => true));
+            var rpc = new JsonRpcConnection(instance.Input, instance.Output, "read-only test");
+            var link = new ReadLink(instance, rpc);
+            try
+            {
+                rpc.NotificationHandler = (_, args) =>
+                {
+                    if ((string?)args?["update"]?["content"]?["text"] is { } text) link.Updates.Enqueue(text);
+                    return Task.CompletedTask;
+                };
+                rpc.Start();
+                await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["clientCapabilities"] = new JsonObject(),
+                }, ct);
+                return link;
+            }
+            catch
+            {
+                await link.DisposeAsync();
+                throw;
+            }
+        }
+
+        public Task<JsonNode?> OpenAsync(string id, CancellationToken ct) =>
+            rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = id, ["cwd"] = Cwd }, ct);
+
+        public Task<JsonNode?> CloseAsync(string id, CancellationToken ct) =>
+            rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id }, ct);
+
+        public async ValueTask DisposeAsync()
+        {
+            await rpc.DisposeAsync();
+            await instance.DisposeAsync();
+        }
+    }
+
+    static JsonObject ReadInitialization() =>
+        new() { ["protocolVersion"] = 1, ["_meta"] = new JsonObject { ["sessionRead"] = new JsonObject { ["supported"] = true } } };
+
+    [TestMethod]
+    [DataRow("close")]
+    [DataRow("reopen")]
+    [DataRow("deadline")]
+    public async Task ABlockedPollDoesNotBlockOtherSessionsAndSendsCancel(string release)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var clock = new ManualTime();
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowLateFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateFrameWritten = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        var adapter = new ScriptedAdapter("claude-acp", async (agent, request, ct) =>
+        {
+            if (request.Method == AcpMethods.Agent.Initialize) return ReadInitialization();
+            if (request.Method == AcpMethods.Agent.SessionLoad)
+            {
+                if (release == "reopen" && cancelled.Task.IsCompleted) return new JsonObject();
+                throw HeldRefusal();
+            }
+            Assert.AreEqual("_session/read", request.Method);
+            var id = (string)request.Params!["sessionId"]!;
+            if (id == "independent")
+            {
+                await ReplyAsync(agent, id, "independent history");
+                return new JsonObject { ["cursorId"] = "other" };
+            }
+            int read = Interlocked.Increment(ref reads);
+            if (read == 2)
+            {
+                await ReplyAsync(agent, id, "abandoned read");
+                using var registered = ct.Register(() => cancelled.TrySetResult());
+                staged.TrySetResult();
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+                catch (OperationCanceledException)
+                {
+                    if (release == "close") await allowLateFrame.Task.WaitAsync(limit.Token);
+                    await ReplyAsync(agent, id, "late abandoned read");
+                    lateFrameWritten.TrySetResult();
+                    throw;
+                }
+            }
+            if (read == 3)
+            {
+                Assert.AreEqual("first", (string?)request.Params?["replayFrom"]?["cursorId"]);
+                await ReplyAsync(agent, id, "retried from committed cursor");
+            }
+            return new JsonObject { ["cursorId"] = "first" };
+        });
+        await using var link = await ReadLink.ConnectAsync(adapter, clock, limit.Token);
+        await link.OpenAsync(Session, limit.Token);
+        await LinkHarness.Until(() => clock.Waiting > 0, "the first poll is scheduled");
+        clock.Advance(TimeSpan.FromSeconds(4));
+        await staged.Task.WaitAsync(limit.Token);
+
+        await link.OpenAsync("independent", limit.Token);
+        Assert.IsTrue(link.Updates.Contains("independent history"));
+        Assert.IsFalse(cancelled.Task.IsCompleted, "the other session did not cancel this read");
+        if (release == "close")
+        {
+            await link.CloseAsync(Session, limit.Token);
+            allowLateFrame.TrySetResult();
+        }
+        else if (release == "reopen")
+        {
+            var opened = await link.OpenAsync(Session, limit.Token);
+            Assert.IsNull(opened?["_meta"], "the new native open succeeded");
+        }
+        else
+            clock.Advance(UpstreamV2Connection.ReadTimeout);
+
+        await cancelled.Task.WaitAsync(limit.Token);
+        await lateFrameWritten.Task.WaitAsync(limit.Token);
+        Assert.IsFalse(link.Updates.Contains("abandoned read"));
+        if (release == "deadline")
+        {
+            // The other session's timer fired with the deadline. Wait for both polls to rearm.
+            await LinkHarness.Until(() => clock.WaitingFor(TimeSpan.FromSeconds(4)) >= 2, "both readers have scheduled their next poll");
+            clock.Advance(TimeSpan.FromSeconds(4));
+            await LinkHarness.Until(() => link.Updates.Contains("retried from committed cursor"), "the timed-out reader resumed");
+        }
+        else
+        {
+            // A second session's replay puts a response after the abandoned frames.
+            await link.OpenAsync("independent", limit.Token);
+        }
+        Assert.IsFalse(link.Updates.Contains("late abandoned read"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FailedReopenKeepsTheOldReaderAndItsCursor(bool failsInRead)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var clock = new ManualTime();
+        int opens = 0, reads = 0;
+        var adapter = new ScriptedAdapter("claude-acp", async (agent, request, _) =>
+        {
+            if (request.Method == AcpMethods.Agent.Initialize) return ReadInitialization();
+            if (request.Method == AcpMethods.Agent.SessionLoad)
+            {
+                if (Interlocked.Increment(ref opens) == 2 && !failsInRead)
+                    throw new JsonRpcException(JsonRpcException.InternalError, "native reopen failed");
+                throw HeldRefusal();
+            }
+            Assert.AreEqual("_session/read", request.Method);
+            int read = Interlocked.Increment(ref reads);
+            if (read == 1) return new JsonObject { ["cursorId"] = "old" };
+            if (failsInRead && read == 2)
+            {
+                Assert.AreEqual("start", (string?)request.Params?["replayFrom"]?["type"]);
+                await ReplyAsync(agent, Session, "failed reopen replay");
+                throw new JsonRpcException(JsonRpcException.InternalError, "fallback read failed");
+            }
+            Assert.AreEqual("old", (string?)request.Params?["replayFrom"]?["cursorId"]);
+            await ReplyAsync(agent, Session, "the old reader followed");
+            return new JsonObject { ["cursorId"] = "next" };
+        });
+        await using var link = await ReadLink.ConnectAsync(adapter, clock, limit.Token);
+        await link.OpenAsync(Session, limit.Token);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => link.OpenAsync(Session, limit.Token));
+
+        await LinkHarness.Until(() => clock.Waiting > 0, "old reader still scheduled");
+        clock.Advance(TimeSpan.FromSeconds(4));
+        await LinkHarness.Until(() => link.Updates.Contains("the old reader followed"), "the original cursor still follows");
+        Assert.IsFalse(link.Updates.Contains("failed reopen replay"));
     }
 
     [TestMethod]
@@ -184,20 +389,28 @@ public sealed class UpstreamSessionReadTests
         File.WriteAllText(file, record.ToJsonString());
         Assert.AreEqual(false, probe.IsHeld(Session, now));
         Assert.AreEqual(record.ToJsonString(), File.ReadAllText(file));
+
+        File.WriteAllText(file, """{"pid":""");
+        Assert.IsNull(probe.IsHeld(Session, now), "a partial registry record is unknown");
+        File.WriteAllText(file, record.ToJsonString());
+        Assert.AreEqual(false, probe.IsHeld(Session, now), "a later complete scan can confirm release");
         Assert.IsNull(new ClaudeSessionWriters(Path.Combine(directory, "absent"), null).IsHeld(Session, now));
     }
 
     [TestMethod]
-    [DataRow(false, true, false, DisplayName = "Claude v1")]
-    [DataRow(true, false, false, DisplayName = "Codex v2 in process")]
-    [DataRow(true, true, false, DisplayName = "Codex v2 hosted")]
-    [DataRow(false, true, true, DisplayName = "Codex v1 negotiation fallback")]
-    public async Task HeldSessionFollowsCommittedReadsAndRetakesAfterRelease(bool v2, bool hosted, bool v1Fallback)
+    [DataRow(false, true, false, true, false, DisplayName = "Claude v1")]
+    [DataRow(true, false, false, true, false, DisplayName = "Codex v2 in process")]
+    [DataRow(true, true, false, true, false, DisplayName = "Codex v2 hosted")]
+    [DataRow(false, true, true, true, false, DisplayName = "Codex v1 negotiation fallback")]
+    [DataRow(false, true, false, false, false, DisplayName = "Release after poll invalidates cursor")]
+    [DataRow(true, true, false, true, true, DisplayName = "Release read invalidates cursor")]
+    public async Task HeldSessionFollowsCommittedReadsAndRetakesAfterRelease(
+        bool v2, bool hosted, bool v1Fallback, bool reopen, bool expireAtRelease)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = limit.Token;
         var clock = new ManualTime();
-        var preview = new Preview(v2, clock, v1Fallback);
+        var preview = new Preview(v2, clock, v1Fallback, reopen, expireAtRelease);
         var hosts = hosted ? new InProcessHosts(_ => preview) : null;
         var directory = TestDirs.New();
         await using var service = hosts?.Conductor(directory, preview) ?? TestDirs.Conductor(directory, preview);
@@ -221,7 +434,7 @@ public sealed class UpstreamSessionReadTests
 
         async Task Poll()
         {
-            await LinkHarness.Until(() => clock.Waiting > 0, "the reader is scheduled");
+            await LinkHarness.Until(() => clock.WaitingFor(TimeSpan.FromSeconds(4)) > 0, "the reader is scheduled");
             clock.Advance(TimeSpan.FromSeconds(4));
         }
 
@@ -249,15 +462,19 @@ public sealed class UpstreamSessionReadTests
         }, "title clear after an unchanged cursor");
         await LinkHarness.Until(() => service.Store.Get(Session)?.Title is null, "the native title cleared in the list");
         await Poll();
-        await LinkHarness.Until(() => preview.Reads == 4 && clock.Waiting > 0, "the invalid cursor was observed");
+        await LinkHarness.Until(() => preview.Reads == 4 && clock.WaitingFor(TimeSpan.FromSeconds(4)) > 0,
+            "the invalid cursor was observed");
         Assert.IsFalse(Received("text", "failed read"));
         await Poll();
         await LinkHarness.Until(() => preview.Probes == 5, "holder still monitored after an invalid cursor");
         Assert.AreEqual(4, preview.Reads);
 
-        Assert.AreEqual("read-only", (string?)(await Open())?["_meta"]?[GorynychProtocol.MetaInteractivity]);
-        Assert.AreEqual(5, preview.Reads, "the same client can reopen and read from start");
-        await LinkHarness.Until(() => Received("text", "latest reply"), "the fresh read catches up");
+        if (reopen)
+        {
+            Assert.AreEqual("read-only", (string?)(await Open())?["_meta"]?[GorynychProtocol.MetaInteractivity]);
+            Assert.AreEqual(5, preview.Reads, "the same client can reopen and read from start");
+            await LinkHarness.Until(() => Received("text", "latest reply"), "the fresh read catches up");
+        }
 
         preview.Held = false;
         await Poll();
@@ -273,13 +490,14 @@ public sealed class UpstreamSessionReadTests
             int full = updates.FindIndex(update => (string?)update["_meta"]?[GorynychProtocol.MetaInteractivity] == "full");
             Assert.IsTrue(final >= 0 && final < full, "the last external output is published before writable state");
         }
-        Assert.AreEqual(2, preview.Opens, "release does not acquire the writer");
+        int opensBeforeRetake = reopen ? 2 : 1;
+        Assert.AreEqual(opensBeforeRetake, preview.Opens, "release does not acquire the writer");
         var turn = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
         {
             ["sessionId"] = Session, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "my turn" }),
         }, ct);
         Assert.AreEqual("end_turn", (string?)turn?["stopReason"]);
-        Assert.AreEqual(3, preview.Opens);
+        Assert.AreEqual(opensBeforeRetake + 1, preview.Opens);
         Assert.AreEqual(1, preview.Prompts);
         if (!v2) await LinkHarness.Until(() => Received("text", "reply from the retaken writer"), "the live v1 reply");
         Assert.IsFalse(Received("sessionUpdate", "cursor_update"), "native load and live cursors stay inside the proxy");

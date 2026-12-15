@@ -34,7 +34,12 @@ internal sealed class ClaudeSessionWriters(string directory, int? ownAdapter)
                     unknown = true;
                     continue;
                 }
-                if (record?["pid"] is not JsonValue id || !id.TryGetValue<int>(out var recordedPid) || recordedPid != pid ||
+                if (record is null)
+                {
+                    unknown = true;
+                    continue;
+                }
+                if (record["pid"] is not JsonValue id || !id.TryGetValue<int>(out var recordedPid) || recordedPid != pid ||
                     UpdateMetadata.Text(record["sessionId"]) != session) continue;
                 if (UpdateMetadata.Text(record["pidDomain"]) is { } domain && domain != PidDomain.Value)
                 {
