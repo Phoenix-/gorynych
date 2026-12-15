@@ -70,6 +70,8 @@ public sealed class MachineMessageTests
             work.ReplyMailbox.EnqueueHoldNotices("work-id", new SessionHold { Owner = "user", Since = now.AddTicks(1), Sequence = 2 }, Target(original));
             work.QueueMailbox(sender);
             await Wait(() => homePrompts.Any(p => p.Contains("user stopped")));
+            await Wait(() => work.ReplyMailbox.Read(sender, 0, 10)
+                .Any(item => (string?)item["holdOriginal"] == original && (bool?)item["delivered"] == true));
             var notices = work.ReplyMailbox.Read(sender, 0, 10).Where(e => e["holdMachine"] is not null).ToArray();
             Assert.AreEqual(2, notices.Length);
             Assert.IsNotNull(notices[0]["error"]);

@@ -63,6 +63,7 @@ public sealed class ReportStoreTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public void SqliteReportStoresSerializeReservationsAcrossInstances()
     {
         var directory = TestDirs.New(); var db = Path.Combine(TestDirs.New(), "gorynych.db");
