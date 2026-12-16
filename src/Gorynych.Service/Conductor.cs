@@ -139,6 +139,7 @@ public sealed class ConductorOptions
     internal Func<string, Task>? TakingHost { get; init; }
     internal Func<string, Task>? BeforeHostAdoptionForTests { get; init; }
     internal TimeSpan? MailboxRecoveryWaitForTests { get; init; }
+    internal Func<string, TimeSpan?>? MailboxRecoveryWaitForSessionForTests { get; init; }
 }
 
 /// <summary>

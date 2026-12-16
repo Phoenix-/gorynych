@@ -519,11 +519,11 @@ internal sealed partial class MailboxStore
     }
 
     internal bool TryMarkStarted(string id, string recipient, long? expectedSequence = null, PeerTurnIdentity? peerTurn = null, bool onlyUnstarted = false,
-        string? promptId = null, string? hostId = null, long hostCursor = 0)
+        string? promptId = null, string? hostId = null, long hostCursor = 0, string? reportId = null)
     {
         lock (gate)
         {
-            return TryMarkStartedSqlite(id, recipient, expectedSequence, peerTurn, onlyUnstarted, promptId, hostId, hostCursor);
+            return TryMarkStartedSqlite(id, recipient, expectedSequence, peerTurn, onlyUnstarted, promptId, hostId, hostCursor, reportId);
         }
     }
 
@@ -532,7 +532,7 @@ internal sealed partial class MailboxStore
 
     // A recovered claim can be matched only against the exact host and prompt that
     // were bound before handoff. Keep the binding even after an uncertain outcome.
-    internal void PrepareMailboxRecovery(string id, string recipient, long sequence, string? promptId, string? hostId, long hostCursor = 0)
+    internal void PrepareMailboxRecovery(string id, string recipient, long sequence)
     {
         lock (gate)
         {
@@ -541,10 +541,31 @@ internal sealed partial class MailboxStore
                 (bool?)row["delivered"] == true || row["steerBatch"] is not null) return;
             var changes = PrepareEntryChanges();
             var copy = changes.Edit(row);
-            if (copy["handoffIdentity"] is null && promptId is not null && hostId is not null)
-                copy["handoffIdentity"] = new JsonObject { ["promptId"] = promptId, ["hostId"] = hostId, ["after"] = hostCursor };
             copy["recoverHandoff"] = true;
             SaveSqliteChanges(changes, next, trimmedThrough);
+        }
+    }
+
+    internal bool SettleRecoveredMailboxFromReport(string reportId, ReportIdentity identity, bool failed, string? notify = null)
+    {
+        if (identity.HostId is null || identity.PromptId is null || identity.MessageId is null || identity.LegacyCapture) return false;
+        lock (gate)
+        {
+            var row = SqliteEntry(identity.MessageId, identity.Child);
+            if (row is null || (row["handoffIdentity"]?["reportId"] is JsonValue reportValue &&
+                    (!reportValue.TryGetValue<string>(out var boundReport) || boundReport != reportId)) ||
+                (string?)row["handoffIdentity"]?["promptId"] != identity.PromptId ||
+                (string?)row["handoffIdentity"]?["hostId"] != identity.HostId ||
+                (string?)row["assignmentGeneration"] != identity.AssignmentGeneration ||
+                (identity.AssignmentGeneration is { } generation
+                    ? identity.Cause != ReportCause.Delegation || identity.AssignmentId != (string?)row["assignmentId"] ||
+                      identity.PromptId != $"service-delegation-{generation}-{identity.MessageId}"
+                    : identity.Cause is not (ReportCause.Peer or ReportCause.Reply) ||
+                      identity.PeerRoute is null && identity.PromptId != $"service-mailbox-{(long)row["sequence"]!}-{identity.MessageId}") ||
+                (identity.PeerRoute is { } peer && ((long?)row["sequence"] != peer.Sequence ||
+                    peer.MessageId != identity.MessageId || peer.Recipient != identity.Child ||
+                    peer.Sender != (string?)row["sender"] || peer.PromptId != identity.PromptId))) return false;
+            return SettleRecoveredMailbox(identity.Child, identity.PromptId, identity.HostId, long.MaxValue, failed, notify);
         }
     }
 

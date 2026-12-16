@@ -330,10 +330,12 @@ host to reconnect, up to its bounded reconnect timeout. A single claim with the 
 prompt identity of an adopted turn remains started until its terminal arrives. If no correlated
 turn survives, delivery is reported as uncertain and is not blindly replayed. A later trusted
 terminal from the same host, newer than the handoff's host cursor and with the exact persisted
-prompt identity, supersedes uncertainty with
-the delivery disposition; it does not change the assignment outcome. A native error records a
-failed delivery, and a cancelled native turn is not proof of successful work. Legacy ordinary
-claims without a unique persisted prompt identity remain uncertain. A started steer batch still
+prompt identity, supersedes uncertainty with the delivery disposition; it does not change the
+assignment outcome. A sealed, confirmed producer report can also supersede uncertainty when its
+persisted message, host, prompt and assignment identities match exactly, as well as the report ID
+when the claim bound one; incomplete or unconfirmed reports do not. A native error records a failed
+delivery, and a cancelled native turn is not proof of successful work. Legacy claims
+without a persisted prompt identity remain uncertain. A started steer batch still
 needs its own steering acceptance evidence: the enclosing turn's end alone does not confirm it.
 An unconfirmed batch remains uncertain across restart. A failed delivery and
 its notice to the sender commit together; notices do not generate recursive failure notices.

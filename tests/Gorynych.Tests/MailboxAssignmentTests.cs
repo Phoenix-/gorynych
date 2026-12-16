@@ -9,13 +9,30 @@ public sealed class MailboxAssignmentTests
     static MailboxStore Open(string path, int capacity = 5000, int assignmentCapacity = 1000) => new(TestDirs.StoragePath(path), capacity, assignmentCapacity: assignmentCapacity);
 
     [TestMethod]
+    public void LegacyClaimDoesNotAcquireInferredIdentityOnRecovery()
+    {
+        var path = Path.Combine(TestDirs.New(), "mailbox.json"); var store = Open(path);
+        var row = store.Accept("legacy", "parent", "child", "work", delegation: true);
+        var sequence = (long)row["sequence"]!;
+        store.MarkStarted("legacy", "child");
+        store.PrepareMailboxRecovery("legacy", "child", sequence);
+        store = Open(path);
+        Assert.IsNull(store.Find("legacy")!["handoffIdentity"]);
+        Assert.IsTrue(store.MarkFailed("legacy", "child", "uncertain", uncertain: true, expectedSequence: sequence));
+        Assert.IsFalse(store.SettleRecoveredMailbox("child", "old-prompt", "old-host", 100, false));
+        Assert.AreEqual("uncertain", (string?)store.FindAssignment("legacy", "parent")!["delivery"]);
+    }
+
+    [TestMethod]
     public void RecoveredHandoffRequiresExactPersistedIdentityAndDoesNotCompleteAssignment()
     {
         var path = Path.Combine(TestDirs.New(), "mailbox.json"); var store = Open(path);
         var row = store.Accept("task", "parent", "child", "work", delegation: true);
         var sequence = (long)row["sequence"]!;
         Assert.IsTrue(store.TryMarkStarted("task", "child", sequence, onlyUnstarted: true, promptId: "prompt", hostId: "host", hostCursor: 10));
-        store.PrepareMailboxRecovery("task", "child", sequence, "other", "other-host");
+        store.PrepareMailboxRecovery("task", "child", sequence);
+        store = Open(path); // A second restart while the original handoff is still pending.
+        store.PrepareMailboxRecovery("task", "child", sequence);
         Assert.IsTrue(store.MarkFailed("task", "child", "uncertain", uncertain: true, expectedSequence: sequence));
         store = Open(path);
         Assert.IsFalse(store.SettleRecoveredMailbox("child", "prompt", "foreign", 11, false));
@@ -36,7 +53,7 @@ public sealed class MailboxAssignmentTests
         var row = store.Accept("task", "parent", "child", "work", delegation: true);
         var sequence = (long)row["sequence"]!;
         Assert.IsTrue(store.TryMarkStarted("task", "child", sequence, onlyUnstarted: true, promptId: "prompt", hostId: "host"));
-        store.PrepareMailboxRecovery("task", "child", sequence, null, null);
+        store.PrepareMailboxRecovery("task", "child", sequence);
         Assert.IsTrue(store.SettleRecoveredMailbox("child", "prompt", "host", 1, true, "parent"));
         Assert.AreEqual("failed", (string?)store.FindAssignment("task", "parent")!["delivery"]);
         Assert.AreEqual("open", (string?)store.FindAssignment("task", "parent")!["status"]);
