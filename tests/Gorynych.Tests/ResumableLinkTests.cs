@@ -1023,6 +1023,9 @@ public sealed class ResumableLinkTests
             var prompt = zed.PromptAsync(sid, "two");
             await LinkHarness.Until(() => zed.Heard().Contains("\"gorynych/restarting\":true"), "the refusal");
             zed.Current.Go();
+            // The wire tap sees the refusal before the link reads it. A later
+            // response on this connection proves the link processed the refusal.
+            await zed.Zed.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject()).WaitAsync(Wait);
             await restart.WaitAsync(Wait);
             await LinkHarness.Until(() => service.ShutdownRequested.IsCancellationRequested, "the exit");
             zed.Service = null;
