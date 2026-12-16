@@ -249,21 +249,46 @@ public sealed partial class AhpFaceTests
         rig.Kimi.ReportsModels = true;
         await using var vscode = await rig.ConnectAsync();
         var (_, chatUri, id) = await CreateAsync(rig, vscode, "kimi");
+        var conductorMethods = new List<string>();
+        var rpc = rig.Service.Feed(id).Clients().Single().Rpc;
+        rpc.Trace = (direction, frame) =>
+        {
+            if (direction != "<") return;
+            var message = JsonNode.Parse(frame);
+            if (message?["params"] is JsonObject parameters && (string?)parameters["sessionId"] == id &&
+                (string?)message["method"] is { } method)
+                lock (conductorMethods) conductorMethods.Add(method);
+        };
+
+        var settingModel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseModel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Kimi.OnSetConfig = async (option, _) =>
+        {
+            if (option == "model")
+            {
+                settingModel.TrySetResult();
+                await releaseModel.Task;
+            }
+            return false;
+        };
+
         bool Cancelled() { lock (rig.Kimi.Adapter.Methods) return rig.Kimi.Adapter.Methods.Contains(AcpMethods.Agent.SessionCancel); }
         rig.Kimi.DuringPrompt = (_, _) => LinkHarness.Until(Cancelled, "the cancel reached the agent");
+        try
+        {
+            await Send(vscode, chatUri, "t1", "Go big", new ModelSelection { Id = "large" });
+            await settingModel.Task.WaitAsync(Wait);
+            await vscode.Client.DispatchAsync(chatUri, new StateAction(new ChatTurnCancelledAction { TurnId = "t1", Duration = 0 }), null, CancellationToken.None);
+            await LinkHarness.Until(() => rig.Face.Settling(id), "the face accepted the cancel while setting the model");
+        }
+        finally { releaseModel.TrySetResult(); }
 
-        // The model is set first, a round trip: a cancel sent meanwhile must not overtake the prompt, or the
-        // conductor, which cancels only the prompts that came before a cancel, would run the prompt after it.
-        await Send(vscode, chatUri, "t1", "Go big", new ModelSelection { Id = "large" });
-        await vscode.Client.DispatchAsync(chatUri, new StateAction(new ChatTurnCancelledAction { TurnId = "t1", Duration = 0 }), null, CancellationToken.None);
-        await TurnEndedAsync(vscode, chatUri, "t1");
-        await LinkHarness.Until(() => !rig.Face.Settling(id), "the cancelled turn ended in its agent too");
-        string[] methods;
-        lock (rig.Kimi.Adapter.Methods) methods = [.. rig.Kimi.Adapter.Methods];
-        var prompt = Array.LastIndexOf(methods, AcpMethods.Agent.SessionPrompt);
-        var cancel = Array.LastIndexOf(methods, AcpMethods.Agent.SessionCancel);
-        Assert.IsTrue(cancel >= 0, string.Join(", ", methods));
-        Assert.IsTrue(prompt < cancel, $"a prompt the agent got came before the cancel: {string.Join(", ", methods)}");
+        // A prompt cancelled before handoff may never reach the agent. Check the
+        // order at the conductor and wait for the adapter to observe the cancel.
+        await LinkHarness.Until(() => Cancelled() && !rig.Face.Settling(id), "the cancel reached the agent and the turn settled");
+        lock (conductorMethods)
+            CollectionAssert.AreEqual(new[] { AcpMethods.Agent.SessionSetConfigOption, AcpMethods.Agent.SessionPrompt, AcpMethods.Agent.SessionCancel },
+                conductorMethods);
     }
 
     [TestMethod]
@@ -390,13 +415,36 @@ public sealed partial class AhpFaceTests
         await TurnEndedAsync(vscode, chatUri, "t1");
         await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Any(i => i.Resource == sessionUri), "listed once prompted");
 
-        await vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession", new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None).WaitAsync(Wait);
-        Assert.IsTrue(rig.Kimi.CallsFor(id).Contains(AcpMethods.Agent.SessionDelete), "deleted in its agent");
-        await LinkHarness.Until(() => vscode.Events().Any(e => e.Event is SubscriptionEventSessionRemoved removed && removed.Params.Session == sessionUri), "removed on the root");
-        Assert.IsFalse(vscode.ListAsync().Result.Items.Any(i => i.Resource == sessionUri));
-        var gone = await Assert.ThrowsExactlyAsync<AhpRpcException>(() => vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession",
-            new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None));
-        Assert.AreEqual(AhpErrorCodes.SessionNotFound, gone.Code);
+        var staleRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStale = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var freshRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Face.ListRead = async () =>
+        {
+            if (staleRead.TrySetResult()) await releaseStale.Task;
+            else { freshRead.TrySetResult(); await releaseFresh.Task; }
+        };
+        try
+        {
+            await rig.NewPromptedAsync("kimi", "Review another session");
+            await staleRead.Task.WaitAsync(Wait);
+            await vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession", new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None).WaitAsync(Wait);
+            Assert.IsTrue(rig.Kimi.CallsFor(id).Contains(AcpMethods.Agent.SessionDelete), "deleted in its agent");
+            await LinkHarness.Until(() => vscode.Events().Any(e => e.Event is SubscriptionEventSessionRemoved removed && removed.Params.Session == sessionUri), "removed on the root");
+            releaseStale.TrySetResult();
+            await freshRead.Task.WaitAsync(Wait);
+
+            Assert.IsFalse((await vscode.ListAsync()).Items.Any(i => i.Resource == sessionUri), "the pre-deletion list must not bring the session back");
+            var gone = await Assert.ThrowsExactlyAsync<AhpRpcException>(() => vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession",
+                new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None));
+            Assert.AreEqual(AhpErrorCodes.SessionNotFound, gone.Code);
+        }
+        finally
+        {
+            rig.Face.ListRead = null;
+            releaseStale.TrySetResult();
+            releaseFresh.TrySetResult();
+        }
     }
 
     [TestMethod]

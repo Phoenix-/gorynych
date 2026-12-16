@@ -114,7 +114,7 @@ public sealed class HostTests
         if (!endsWhileNone)
         {
             await LinkHarness.Until(() => next.Feed(sid).Adopted is not null, "the turn taken back");
-            await Task.Delay(200);
+            await LinkHarness.Until(() => JournalText(next, sid) == "started:one between ", "the disconnected update replayed");
             Assert.IsFalse(prompt.IsCompleted, "held open while its turn runs");
             agent.Release();
         }
