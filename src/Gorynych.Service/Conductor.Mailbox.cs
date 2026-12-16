@@ -20,6 +20,7 @@ public sealed partial class Conductor
     internal Action? BeforeSteerJournalCallbackForTests { get; set; }
     internal Action<string>? BeforeMailboxTurnGateForTests { get; set; }
     internal Func<Task>? AfterMailboxResponseForTests { get; set; }
+    internal Func<Task>? BeforeMailboxWorkerExitForTests { get; set; }
     internal Func<Task>? BeforeCoordinatorModeWaitForTests { get; set; }
     internal Action? BeforeCoordinatorArchiveWaitForTests { get; set; }
     readonly Lock mailboxGate = new();
@@ -649,7 +650,11 @@ public sealed partial class Conductor
                 JsonObject? item;
                 try { item = ReadManagedQueue(recipient, 1).FirstOrDefault(); }
                 finally { dispatchGate.Release(); }
-                if (item is null) break;
+                if (item is null)
+                {
+                    if (BeforeMailboxWorkerExitForTests is { } beforeExit) await beforeExit();
+                    break;
+                }
                 try
                 {
                     if ((bool?)item["started"] == true && (string?)item["steerBatch"] is { Length: > 0 } batchId)

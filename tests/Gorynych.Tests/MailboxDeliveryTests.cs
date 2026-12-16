@@ -1556,13 +1556,32 @@ public sealed class MailboxDeliveryTests
         await using var service = Create(TestDirs.New(), a, b);
         await using var client = await TestClient.ConnectAsync(service);
         await New(client, a, b);
-        var count = 0;
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        b.Prompt = (_, _, _) => { if (Interlocked.Increment(ref count) == 50) done.TrySetResult(); return Task.CompletedTask; };
-        for (var i = 0; i < 50; i++) await Send(client, a, b.Id, "message " + i, "turn-race-" + i);
-        await done.Task.WaitAsync(Wait);
-        Assert.AreEqual(50, count);
-        Assert.AreEqual(50, b.Prompts.Distinct().Count());
+        var queueEmpty = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.BeforeMailboxWorkerExitForTests = async () =>
+        {
+            if (queueEmpty.TrySetResult()) await releaseWorker.Task;
+        };
+        try
+        {
+            await Send(client, a, b.Id, "first message", "turn-race-first");
+            await queueEmpty.Task.WaitAsync(Wait);
+
+            // The first worker has seen an empty queue, but still owns the worker slot.
+            // Accepting the next message cannot schedule another worker until it leaves.
+            await Send(client, a, b.Id, "second message", "turn-race-second");
+            Assert.IsTrue(service.MailboxRunningForTests(b.Id));
+        }
+        finally { releaseWorker.TrySetResult(); }
+
+        await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("turn-race-second")?["delivered"] == true &&
+            !service.MailboxRunningForTests(b.Id), "both mailbox turns to finish");
+        Assert.IsNull(service.ReplyMailbox.Find("turn-race-first")?["error"]);
+        Assert.IsNull(service.ReplyMailbox.Find("turn-race-second")?["error"]);
+        var prompts = b.Prompts.ToArray();
+        Assert.AreEqual(2, prompts.Length);
+        StringAssert.Contains(prompts[0], "first message");
+        StringAssert.Contains(prompts[1], "second message");
     }
 
     [TestMethod]
