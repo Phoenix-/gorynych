@@ -684,6 +684,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// already marked, so a turn counts as one operation (<see cref="EnterUse"/>) however often
     /// its start is marked.
     /// </summary>
+    bool staleTurnStopRequested;
+    internal bool RequestStaleTurnStop()
+    {
+        lock (agentActivityGate)
+        {
+            if (agentTurn == 0 || staleTurnStopRequested) return false;
+            staleTurnStopRequested = true;
+            return true;
+        }
+    }
+
     public bool BeginAgentTurn()
     {
         lock (agentActivityGate)
@@ -692,6 +703,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             {
                 strictLoadedIdleRoute = null; strictIdleEligible = false; assignmentActivityFence++;
                 if (Interlocked.Exchange(ref agentTurn, 1) != 0) return false;
+                staleTurnStopRequested = false;
                 agentTurnCancelOrigin = null;
             }
             InvalidateConfirmedIdle();

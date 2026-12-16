@@ -432,9 +432,14 @@ synchronous opinion and reply methods have been removed.
   the `user_message_chunk` of the prompt), and `"ended"` on an update when it ends (Claude: a
   `session_info_update` after `Stop`, `StopFailure` or the process exiting). The service holds
   the session loaded in between. A start marked again before its end counts once; a missed end
-  keeps the session loaded until the agent's connection closes. Fallback without the marks: the
+  keeps the session loaded until the agent's connection closes, except for the Claude ACP
+  stale-host recovery described below. Fallback without the marks: the
   service unloads a session only once the idle time has passed since the agent's last update,
   so only a turn quiet for longer than that can be stopped.
+  For Claude ACP AIR autonomous turns, the host also stops the tracked task on `session/cancel`.
+  If the stop is refused, fails, or does not yield a terminal task update within ten seconds,
+  it records a cancelled end and logs the fallback. On a stale host, an otherwise idle Claude
+  ACP session with no updates for 30 minutes is stopped this way before it can move.
 - **Background work.** An adapter may send a live `session_info_update` with
   `_meta["gorynych/backgroundWork"]`: the complete ACP v2-style reference array
   described in [session-activity.md](session-activity.md), or null when unavailable.

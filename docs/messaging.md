@@ -156,6 +156,9 @@ outside senders; an inserted prompt stays in the cancelled turn. A machine-peer 
 failure notice. If the conductor restarts between sending the prompt and the refusal, its claim
 remains started and is reported as uncertain when the hold lifts. Both limits are follow-ups.
 Parent `stop_session` and its durable hold, parent-held receipts and lifting are built.
+For a Claude ACP autonomous turn, user and parent stops also ask the adapter to stop its AIR
+turn task. A refused, failed or silent stop is recorded as cancelled after at most ten seconds;
+the host logs the fallback. The hold remains in effect.
 The session retains the stop line until the next mailbox turn or a client prompt. Stage 3 remains future work.
 
 Why: a stopped session did not stay stopped. The mailbox starts the next queued message as soon

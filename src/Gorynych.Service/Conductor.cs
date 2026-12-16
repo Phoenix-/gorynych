@@ -491,7 +491,11 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>A session's host from before is gone for good (<see cref="AgentHost.AwaitHostOfAsync"/>): its turns there ended nowhere.</summary>
-    internal Task SettleGoneAsync(AgentHost host, SessionRecord record) => SettlePromptsAsync(host, record, [], keepHost: false);
+    internal async Task SettleGoneAsync(AgentHost host, SessionRecord record)
+    {
+        await SettlePromptsAsync(host, record, [], keepHost: false);
+        ClearAgentTurnNotice(record.SessionId);
+    }
 
     async Task SettlePromptsAsync(AgentHost host, SessionRecord record, HashSet<string> running, bool keepHost)
     {
@@ -596,6 +600,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     static readonly TimeSpan ClaudeMoveWriterGrace = TimeSpan.FromSeconds(5);
     static readonly TimeSpan ClaudeMoveWriterPoll = TimeSpan.FromMilliseconds(250);
+    internal static readonly TimeSpan StaleAgentTurnQuiet = TimeSpan.FromMinutes(30);
 
     /// <summary>How often a turn that waits for its session to move tries again, besides when its agent's turn or question ends.</summary>
     internal static TimeSpan MoveRetry { get; set; } = TimeSpan.FromMilliseconds(500);
@@ -638,7 +643,17 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (!feed.TurnGate.Wait(0)) return Move.Wait;
                 turnTaken = true;
             }
-            if (feed.AgentTurnRunning || feed.Asking > 0) return Move.Wait;
+            if (feed.AgentTurnRunning || feed.Asking > 0)
+            {
+                if (!holdingTurn && host.Name == "claude-acp" && feed.AgentTurnRunning && feed.Asking == 0 && feed.PendingRequests == 0 && !feed.HasBackgroundWork &&
+                    feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
+                    options.Time.GetUtcNow() - feed.LastActivity >= StaleAgentTurnQuiet && feed.RequestStaleTurnStop())
+                {
+                    await stale.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
+                    { ["sessionId"] = sessionId, ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = "service" } });
+                }
+                return Move.Wait;
+            }
             if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
             // Background work may outlive its foreground turn and an unavailable snapshot.
             // Keep using its old host until the work ends rather than blocking new prompts.
@@ -1776,6 +1791,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (!removed.ContainsKey(id) && store.Get(id) is { } record && record.Agent == host.Name && activity is JsonObject snapshot)
                     {
                         var restoredFeed = Feed(id);
+                        if (host.Name == "claude-acp")
+                        {
+                            if ((string?)snapshot["lastUpdate"] is { } lastUpdate && DateTimeOffset.TryParse(lastUpdate, out var observed))
+                                restoredFeed.Active(observed);
+                            else if (restoredFeed.LastActivity == DateTimeOffset.MinValue)
+                                restoredFeed.Active(options.Time.GetUtcNow());
+                        }
                         if (host.Name == "claude" && source is not null && snapshot.ContainsKey("backgroundEvidence"))
                             host.ObserveBackgroundEvidence(id, source, snapshot["backgroundEvidence"], restoredFeed);
                         if (snapshot["backgroundHeld"] is JsonValue held && held.TryGetValue<bool>(out var pinned) && pinned) restoredFeed.PinBackground();
@@ -1786,9 +1808,10 @@ public sealed partial class Conductor : IAsyncDisposable
                         if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
                         if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(host, restoredFeed, snapshot["backgroundKnown"]);
                         if (snapshot["agentTurn"] is JsonValue value && value.TryGetValue<bool>(out var active))
-                            AgentTurn(restoredFeed, new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = active ? "started" : "ended",
+                            if (AgentTurn(restoredFeed, new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = active ? "started" : "ended",
                                 [GorynychProtocol.MetaOrigin] = (string?)snapshot["agentTurnKind"] == "report" ? "report" : "unknown",
-                                [GorynychProtocol.MetaReportDelivery] = snapshot["agentReportDelivery"]?.DeepClone() } });
+                                [GorynychProtocol.MetaReportDelivery] = snapshot["agentReportDelivery"]?.DeepClone() } }))
+                                await AgentTurnGapNoticeAsync(restoredFeed);
                     }
             return;
         }
@@ -1876,6 +1899,11 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             // From a host: taken once, though a host that comes back sends what it kept again.
             if (update["_meta"]?[GorynychProtocol.MetaHostSeq] is JsonValue s && s.TryGetValue<string>(out var hostSeq) && !feed.TakeFromHost(hostSeq)) return;
+            if (host.Name == "claude-acp") feed.Active(options.Time.GetUtcNow()); // include consumed AIR activity
+            if ((bool?)update["_meta"]?["gorynych/airActivity"] == true)
+            {
+                return;
+            }
             var privateActivity = update["_meta"] as JsonObject;
             JsonNode? strictNode = null;
             var hasStrict = privateActivity?.Remove(GorynychProtocol.MetaCodexLoadedIdle, out strictNode) == true;
@@ -1894,6 +1922,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 return;
             }
             var activityTurnHandled = false;
+            var reportAgentTurnGap = false;
             if ((string?)update["sessionUpdate"] == "session_info_update" && update["_meta"] is JsonObject activityMeta && (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork) || activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)))
             {
                 if (host.Name == "claude" && source is not null && activityMeta.ContainsKey(GorynychProtocol.MetaHostBackgroundEvidence))
@@ -1910,7 +1939,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground, source); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
                 {
-                    AgentTurn(feed, update);
+                    reportAgentTurnGap = AgentTurn(feed, update);
                     activityTurnHandled = true;
                 }
                 activityMeta.Remove(GorynychProtocol.MetaHostBackgroundEvidence);
@@ -1922,6 +1951,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (update.All(pair => pair.Key is "sessionUpdate" or "_meta")
                     && activityMeta.All(pair => pair.Key is GorynychProtocol.MetaHostSeq or GorynychProtocol.MetaAgentTurn))
                 {
+                    if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
                     return;
                 }
             }
@@ -1963,9 +1993,13 @@ public sealed partial class Conductor : IAsyncDisposable
                         host.RouteOf(sessionId)?.Rpc == source ? feed : null);
             else feed.ApplyStateUpdate(update);
             ObserveNativeParentMessage(feed.SessionId, update);
-            feed.Active(options.Time.GetUtcNow()); // an agent that sends something is not idle (UnloadIfIdleAsync)
-            if (!activityTurnHandled) AgentTurn(feed, update);
-            if (feed.CollectReplay(update)) return; // the agent's history, replayed for a catch-up (OpenAsync)
+            if (host.Name != "claude-acp") feed.Active(options.Time.GetUtcNow());
+            if (!activityTurnHandled) reportAgentTurnGap = AgentTurn(feed, update);
+            if (feed.CollectReplay(update))
+            {
+                if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
+                return; // the agent's history, replayed for a catch-up (OpenAsync)
+            }
             if (SessionJournal.IsCommands(update))
             {
                 await feed.PublishCommandsAsync(update); // the session's state, not its history, nor activity
@@ -1990,6 +2024,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.CaptureTurnText(update);
                 await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update));
             }
+            if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
             SetMark(feed, mark);
             return;
         }
@@ -2049,8 +2084,9 @@ public sealed partial class Conductor : IAsyncDisposable
         { return false; }
     }
 
-    void AgentTurn(SessionFeed feed, JsonObject update)
+    bool AgentTurn(SessionFeed feed, JsonObject update)
     {
+        var reportGap = false;
         var mark = update["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaAgentTurn] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
         if (update["_meta"] is JsonObject reportMeta && reportMeta.Remove("gorynych/nativeReportFailure", out var failureNode) &&
             failureNode is JsonValue failure && failure.TryGetValue<string>(out var failureText))
@@ -2066,20 +2102,50 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (child.Agent is "claude" or "claude-acp" && (string?)update["_meta"]?[GorynychProtocol.MetaOrigin] is null) BeginLocalNativeReport(feed, child);
                 else if (child.Agent != "claude" || (bool?)HostOf(child).RouteOf(feed.SessionId)?.Info.Meta?["gorynych/nativeTurnReports"] != true)
-                    Track(Task.Run(() => ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(
-                        "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable."))));
+                    reportGap = true;
             }
         }
-        else if (mark == "ended" && feed.EndAgentTurn(out var cancelOrigin))
+        else if (mark == "ended")
         {
-            var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
-            EndLocalNativeReport(feed, nativeOutcome == "cancelled", cancelOrigin, shutdown: Volatile.Read(ref disposed) != 0,
-                failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
-            feed.TurnEnded();
-            feed.ExitUse();
-            IdleFromNow(feed.SessionId);
-            QueueReportDeliveries();
+            if (feed.EndAgentTurn(out var cancelOrigin))
+            {
+                var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
+                EndLocalNativeReport(feed, nativeOutcome == "cancelled", cancelOrigin, shutdown: Volatile.Read(ref disposed) != 0,
+                    failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
+                feed.TurnEnded();
+                feed.ExitUse();
+                IdleFromNow(feed.SessionId);
+                QueueReportDeliveries();
+            }
+            ClearAgentTurnNotice(feed.SessionId);
         }
+        return reportGap;
+    }
+
+    const string AgentTurnGap = "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable.";
+
+    void ClearAgentTurnNotice(string sessionId)
+    {
+        try
+        {
+            if (store.Get(sessionId) is { AgentTurnNoticed: true } record)
+                store.Update(sessionId, record.Agent, r => r.AgentTurnNoticed = false, durable: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { ServiceLog.Warn($"{sessionId}: agent turn notice marker could not be cleared: {e.Message}"); }
+    }
+
+    async Task AgentTurnGapNoticeAsync(SessionFeed feed)
+    {
+        try
+        {
+            if (store.Get(feed.SessionId) is not { } record || record.AgentTurnNoticed) return;
+            var meta = new JsonObject { [GorynychProtocol.MetaReportCapture] = new JsonObject { ["failure"] = AgentTurnGap } };
+            await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(), null, () => { });
+            store.Update(feed.SessionId, record.Agent, r => r.AgentTurnNoticed = true, durable: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { ServiceLog.Warn($"{feed.SessionId}: report persistence notice could not be journaled: {e.Message}"); }
     }
 
     /// <summary>
@@ -2115,6 +2181,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.TurnEnded();
                 feed.ExitUse();
             }
+            if (its) ClearAgentTurnNotice(feed.SessionId);
             if (feed.Adopted is { } still && link.HostId is not null && still.HostId == link.HostId &&
                 still.PromptId is { } heldPrompt && (HasRetainedProducer(feed.SessionId, heldPrompt, link.HostId) ||
                     store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true }))
