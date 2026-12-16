@@ -48,9 +48,9 @@ internal static class HistoryCatchUp
     public static Plan Make(IReadOnlyList<JsonNode> journal, IReadOnlyList<JsonObject> replay, Replayed replayed, string agent, bool dropped = false)
     {
         if (journal.Any(SubagentRouting.IsPreview)) journal = journal.Where(u => !SubagentRouting.IsPreview(u)).ToArray();
-        // Only a turn's parts are history; text the agent put into a user message itself (a
+        // Turn parts and compactions are history; text the agent put into a user message itself (a
         // leading system reminder, as Kimi adds one to each) was not typed and is cut off.
-        var history = replay.Where(u => !SubagentRouting.IsPreview(u) && SessionJournal.IsTurnKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
+        var history = replay.Where(u => !SubagentRouting.IsPreview(u) && IsHistoryKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
         var known = KnownKeys(journal);
         var parts = journal.OfType<JsonObject>().Where(e => SessionJournal.IsTurnKind((string?)e["sessionUpdate"]) && !IsNotice(e)).ToList();
         var lastAgent = parts.LastOrDefault(p => IsAgentPart(p) && AnchorId(p) is not null);
@@ -60,7 +60,7 @@ internal static class HistoryCatchUp
         if (parts.Count == 0) return Appending(history, native: false, trimmed: dropped, "imported"); // the first import is just that
         // A replay without a single turn says nothing about the journal's turns (an empty or
         // unreadable history, turns without items): the journal stays.
-        if (history.Count == 0) return new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept");
+        if (!history.Any(u => SessionJournal.IsTurnKind((string?)u["sessionUpdate"]))) return new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept");
         // Aligned with the journal (below), the history goes on from a part the journal has: what
         // the replay dropped came before it, so the journal has that already.
         // First by the ID of the journal's last part of a turn from the agent, from that part's
@@ -78,7 +78,7 @@ internal static class HistoryCatchUp
                     var theirs = history.Where(p => AnchorId(p) == key).ToList();
                     var (suffix, divergent) = MessageSuffix(mine, theirs);
                     var updates = replayed == Replayed.AfterMark
-                        ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
+                        ? WithoutPromptAgain(parts, history.Take(at).Where(u => !IsCompaction(u) && !known.Contains(KnownKey(u))).ToList()) : [];
                     foreach (var update in history.Skip(at))
                         if (AnchorId(update) == key)
                         {
@@ -110,7 +110,7 @@ internal static class HistoryCatchUp
                         {
                             if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
                         }
-                        else if ((string?)update["sessionUpdate"] != "user_message_chunk" && !known.Contains(KnownKey(update))) updates.Add(update);
+                        else if ((string?)update["sessionUpdate"] != "user_message_chunk" && !IsCompaction(update) && !known.Contains(KnownKey(update))) updates.Add(update);
                     updates.AddRange(history.Skip(from).Where(u => !known.Contains(KnownKey(u))));
                     return Appending(updates, native: true, trimmed: false,
                         why + (divergent ? "; message content diverged" : "; checked matching message"));
@@ -301,15 +301,21 @@ internal static class HistoryCatchUp
         // The journal's last user message got no answer in it yet (the service stopped in the turn): its answer is new.
         if (answer.Count == 0) return (theirs[u].End, why);
         var turnEnd = u + 1 < theirs.Count ? theirs[u + 1].Start : history.Count;
+        // A compaction after the matched answer belongs before the next prompt, not to the
+        // skipped turn prefix. Known IDs are filtered by the caller.
+        var lastAnswer = history.FindLastIndex(turnEnd - 1, turnEnd - theirs[u].End, IsAgentPart);
+        var afterAnswer = lastAnswer < 0 ? turnEnd : lastAnswer + 1;
+        var next = history.FindIndex(afterAnswer, turnEnd - afterAnswer, IsCompaction);
+        if (next < 0) next = turnEnd;
         // An agent that gives its messages IDs answered that turn with other messages and tool
         // calls: it was taken again, not the same turn. One that gives none (Kimi) replays its tool
         // calls under other IDs than it gave them live (probed with Kimi Code 2.5.2: "0:Read_0_…"
         // live, "1:Read_0_…" replayed), so they say nothing.
-        if (!history.Any(h => SessionJournal.IsChunkKind((string?)h["sessionUpdate"]) && h["messageId"] is not null)) return (turnEnd, why);
+        if (!history.Any(h => SessionJournal.IsChunkKind((string?)h["sessionUpdate"]) && h["messageId"] is not null)) return (next, why);
         var mineIds = answer.Select(AnchorId).OfType<string>().ToHashSet(StringComparer.Ordinal);
         var theirIds = history.Skip(theirs[u].End).Take(turnEnd - theirs[u].End).Where(IsAgentPart).Select(AnchorId).OfType<string>().ToList();
         if (theirIds.Count > 0 && !theirIds.Any(mineIds.Contains)) return (null, "the journal's last turn was answered differently in the history");
-        return (turnEnd, why);
+        return (next, why);
     }
 
     /// <summary>A message: consecutive chunks of one kind and one <c>messageId</c> (or none), as a client would read them.</summary>
@@ -353,6 +359,8 @@ internal static class HistoryCatchUp
     /// </summary>
     static string KnownKey(JsonNode? update)
     {
+        if (IsCompaction(update) && update?["compactionId"] is JsonValue c && c.TryGetValue<string>(out var compactionId))
+            return "compaction:" + compactionId;
         var id = AnchorId(update);
         if (id is null) return "";
         if (!id.StartsWith("tool:", StringComparison.Ordinal)) return id;
@@ -363,6 +371,11 @@ internal static class HistoryCatchUp
         if (output is null) { output = meta?["terminal_output_delta"]; kind = "terminal_output_delta"; }
         return output is null ? $"{id}:{state}" : $"{id}:{state}:{kind}:{output.ToJsonString()}";
     }
+
+    // Missing compactions before the alignment point are deliberately not appended: their
+    // original position is already in the journal and appending would put them out of order.
+    internal static bool IsHistoryKind(string? kind) => SessionJournal.IsTurnKind(kind) || kind is "compaction_update" or "compaction_summary_chunk";
+    static bool IsCompaction(JsonNode? update) => (string?)update?["sessionUpdate"] is "compaction_update" or "compaction_summary_chunk";
 
     static HashSet<string> KnownKeys(IReadOnlyList<JsonNode> journal)
     {

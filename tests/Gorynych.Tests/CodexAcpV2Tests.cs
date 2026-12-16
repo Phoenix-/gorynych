@@ -464,6 +464,38 @@ public sealed class CodexAcpV2Tests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostedV2LoadKeepsCompactionInHistoryOrder()
+    {
+        const string session = "codex-compaction";
+        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize": return Initialize();
+                case "session/resume":
+                    await Update(agent, session, Row("""{"sessionUpdate":"user_message_chunk","messageId":"u1","content":{"type":"text","text":"First"}}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Done"}}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"compaction_update","compactionId":"c1","status":"completed"}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"user_message_chunk","messageId":"u2","content":{"type":"text","text":"Next"}}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"Done"}}"""));
+                    await Update(agent, session, Row("""{"sessionUpdate":"replay_complete"}"""));
+                    return new JsonObject();
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+        service.Store.Update(session, Name, r => r.Cwd = Path.GetTempPath());
+        await using var client = await TestClient.ConnectAsync(service, agent: Name);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        var rows = service.Feed(session).Journal.ReadAll().Where(x => (string?)x["sessionUpdate"] is "user_message_chunk" or "agent_message_chunk" or "compaction_update").ToArray();
+        CollectionAssert.AreEqual(new[] { "user_message_chunk", "agent_message_chunk", "compaction_update", "user_message_chunk", "agent_message_chunk" }, rows.Select(x => (string)x["sessionUpdate"]!).ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
     public async Task HostedV2SendsCurrentStateAfterLoadAndResumeAnswers()
     {
         const string session = "codex-root";

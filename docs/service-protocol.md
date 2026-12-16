@@ -1161,7 +1161,8 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   `replayFrom` of ACP v2's draft
   [session-resume-replay](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/session-resume-replay.mdx);
   in ACP v1, whose `session/resume` replays nothing, it lives in `_meta`. Only the parts of
-  turns are taken aside meanwhile; a title, the commands or usage go through as usual. The
+  turns are taken aside meanwhile; a title, the commands or usage go through as usual. For an
+  upstream ACP load, the whole replay is collected, including compaction updates. The
   service keeps at most as many replayed updates as the journal holds, dropping the oldest.
   When the journal then misses what was dropped (it came right after the mark, or it is a
   first import), the journal is marked trimmed and the log says so; when the replay is aligned
@@ -1173,7 +1174,7 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
 - **After the mark**, the replay is appended to the journal and sent to the clients attached,
   every update with `_meta["gorynych/origin"]: "native"` and the agent's own `messageId` (a
   chunk without one gets one, as live). What the journal already has is skipped: a message by
-  its `messageId`, a tool call by its `toolCallId` and status (so the update that ends a call
+  its `messageId`, a compaction by its `compactionId`, a tool call by its `toolCallId` and status (so the update that ends a call
   the journal only started is not). A mark lost in a crash thus repeats nothing.
   - A journal that ends with a prompt still unanswered there (the service stopped in its turn,
     so the mark is from before it) does not get that prompt a second time: a replay whose first
@@ -1190,7 +1191,8 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
     last three in a row, else two, else the last alone (a compaction may keep only the end),
     where they occur once.
 
-  What follows is appended, as after a mark; a journal that ends with a prompt the agent
+  What follows is appended, as after a mark, with compactions in replay order. A missing compaction
+  before the alignment point is not appended at the end of the journal. A journal that ends with a prompt the agent
   answered after the service stopped gets that answer. A replay without a single turn changes
   nothing (an empty or unreadable history). A system reminder an agent put first into a user
   message (Kimi adds one to each) was not typed: it is cut off; one inside the text stays.
