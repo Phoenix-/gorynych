@@ -39,6 +39,11 @@ internal sealed class OmpPeerReceipt(string source)
         if (settled.Count >= 128) { incomplete = true; return; }
         settled[id] = snapshot;
         pending.Remove(id);
+        // omp reports a standalone --help as this non-executing command, with no MCP call.
+        if (status == "completed" && commands is [JsonObject { Count: 3 } help] &&
+            Text(help["tool"]) == "mcp__gorynych_reply_message" && Text(help["mode"]) == "help" &&
+            help["exitCode"] is JsonValue helpCode && helpCode.TryGetValue<int>(out var helpExit) && helpExit == 0)
+            return;
         foreach (var item in commands)
         {
             if (item is not JsonObject command) { incomplete = true; continue; }

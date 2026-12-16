@@ -60,6 +60,21 @@ public sealed class OmpPeerReceiptTests
     }
 
     [TestMethod]
+    public void CompletedStandaloneHelpDoesNotHideTheFollowingAcceptedReply()
+    {
+        var parser = new OmpPeerReceipt(Trigger);
+        var help = Row("completed", "{}");
+        help["toolCallId"] = "help";
+        help["rawOutput"]!["details"]!["toolCommands"] = new JsonArray(new JsonObject
+        { ["tool"] = "mcp__gorynych_reply_message", ["mode"] = "help", ["exitCode"] = 0 });
+        parser.Observe(help);
+        Assert.IsTrue(parser.TryGetAcceptedMessage(out var noReply));
+        Assert.IsNull(noReply);
+        parser.Observe(Row("completed", "{\"status\":\"accepted\",\"messageId\":\"" + Reply + "\"}"));
+        Assert.IsTrue(parser.TryGetAcceptedMessage(out var reply));
+        Assert.AreEqual(Reply, reply);
+    }
+    [TestMethod]
     public void FailedAndAmbiguousReceiptsDoNotProveCompletion()
     {
         foreach (var row in new[] { Row("failed", "{}", 1, true), Row("completed", "{}"), Row("completed", "{bad") })

@@ -121,7 +121,7 @@ Not a feature: **archive**. Gorynych's archive is its own overlay by design
 Claude TUI is Claude Code's fallback transport (`--claude-transport tui`), checked as a harness of
 its own since its surface differs.
 
-| ID | Claude headless | Claude TUI | Codex | Kimi | DSH | Oh My Pi 19.4.9 |
+| ID | Claude headless | Claude TUI | Codex | Kimi | DSH | Oh My Pi 19.7.0 |
 | --- | --- | --- | --- | --- | --- | --- |
 | C1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ per-launch flags and overlay |
 | C2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ native process-tree probe; shared MCP disabled |
@@ -141,7 +141,7 @@ its own since its surface differs.
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
 | P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
 | P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
-| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | 🟡 19.7.0+: turn-bound results fake tested; live service verification pending |
+| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ✅ 19.7.0+: live hosted automatic and explicit replies; refusal fails closed in fake tests |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | 🟡 live IDs differ from replay; each replay generates new IDs |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
@@ -166,14 +166,14 @@ The upstream previews are scored separately in the [service preview matrix](#ups
 | Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Codex | supported | 🟢 | 🟢 | 🟢 | Parity |
 | Claude Code (TUI fallback) | fallback | 🔴 C10 | 🔴 P7 | 🔴 F1 | — |
-| Oh My Pi 19.4.9 | preview | 🟡 C6 | 🔴 P7 | 🟡 F3, F11 | — |
+| Oh My Pi 19.7.0 | preview | 🟡 C6 | 🟢 | 🟡 F3, F11 | — |
 | Kimi Code 2.8.1 | frozen | 🟢 | 🔴 P1, P7 | 🔴 F1 | Core |
 | DeepSeek Harness | frozen | 🟡 C6 | 🔴 P7 | 🔴 F1, F3 | — |
 
 **Status** (decided 2 December 2026): *supported* harnesses get new work; *frozen* ones are still
 built, tested and runnable, but get none, and may be removed once Oh My Pi has proven itself:
 it fronts the same DeepSeek models and the user's other providers through one native ACP
-adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi is in *preview*: the adapter works (`--agent omp`) with a first live smoke; unchecked evidence is marked ❔ in the matrix, and P7 on 19.7.0+ awaits live service verification (see §6).
+adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi is in *preview*: the adapter works (`--agent omp`) with a first live smoke; unchecked evidence is marked ❔ in the matrix, and P7 is verified through the service on 19.7.0 (see §6).
 
 What would move each up:
 
@@ -326,7 +326,7 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
 | P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message`; re-checked on 19.4.9 via the installed service: a session resumed in a new omp process answered with `reply_message` |
-| P7 | 🟡 19.7.0+ negotiated for hosted peer turns: the prompt response follows its updates; the router checks terminal `rawOutput.details.toolCommands[]` receipts and fails closed on incomplete or ambiguous evidence. Fake hosted automatic and explicit reply tests pass; live service verification is pending. Older and unknown versions remain off |
+| P7 | ✅ 19.7.0+ negotiated for hosted peer turns: the prompt response follows its updates; the router checks terminal `rawOutput.details.toolCommands[]` receipts and fails closed on incomplete or ambiguous evidence. An isolated service with DeepSeek Flash delivered one automatic answer and one explicit `reply_message`, each exactly once; a standalone successful `--help` is ignored as non-executing. Refusal is covered by fake tests. Older and unknown versions remain off |
 | P8 | 🟡 19.4.9: live message IDs differ from replay; each replay generates new IDs. The adapter omits replay chunk IDs so the service can align by text |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
 | F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |
