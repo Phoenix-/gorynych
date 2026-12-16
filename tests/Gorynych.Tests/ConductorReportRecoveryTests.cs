@@ -565,6 +565,33 @@ public sealed class ConductorReportRecoveryTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostDiesWhileConductorAwayNextTurnGetsNotice()
+    {
+        var directory = TestDirs.New(); var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        var first = hosts.Conductor(directory, agent); hosts.Service = first;
+        await using var client = await TestClient.ConnectAsync(first);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        await agent.Current!.Update(child, new SessionInfoUpdate { Meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = "started" } });
+        await LinkHarness.Until(() => first.Store.Get(child)?.AgentTurnNoticed == true, "first notice saved").WaitAsync(Wait);
+        await HostTests.RestartAsync(first);
+        await HostTests.GoneAsync(first, null, hosts);
+        var dead = hosts["turns"];
+        await hosts.KillAsync("turns");
+        await dead.Run.WaitAsync(Wait);
+        await using var next = hosts.Conductor(directory, agent); hosts.Service = next;
+        await using var nextClient = await TestClient.ConnectAsync(next);
+        await HostTests.Prompt(nextClient, child, "continue").WaitAsync(Wait);
+        Assert.IsFalse(next.Store.Get(child)!.AgentTurnNoticed, "gone host clears the marker");
+        await agent.Current!.Update(child, new SessionInfoUpdate { Meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = "started" } });
+        await LinkHarness.Until(() => next.Feed(child).Journal.ReadAll().OfType<JsonObject>().Count(u =>
+            ((string?)u["_meta"]?[GorynychProtocol.MetaReportCapture]?["failure"])?.Contains("agent-initiated", StringComparison.Ordinal) == true) == 2,
+            "next notice saved").WaitAsync(Wait);
+        await agent.Current.Update(child, new SessionInfoUpdate { Meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = "ended" } });
+    }
+
+    [TestMethod]
     public async Task MarkerWriteFailureDoesNotInterruptAgentTurnEnd()
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);

@@ -491,7 +491,11 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>A session's host from before is gone for good (<see cref="AgentHost.AwaitHostOfAsync"/>): its turns there ended nowhere.</summary>
-    internal Task SettleGoneAsync(AgentHost host, SessionRecord record) => SettlePromptsAsync(host, record, [], keepHost: false);
+    internal async Task SettleGoneAsync(AgentHost host, SessionRecord record)
+    {
+        await SettlePromptsAsync(host, record, [], keepHost: false);
+        ClearAgentTurnNotice(record.SessionId);
+    }
 
     async Task SettlePromptsAsync(AgentHost host, SessionRecord record, HashSet<string> running, bool keepHost)
     {
@@ -2176,8 +2180,8 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 feed.TurnEnded();
                 feed.ExitUse();
-                ClearAgentTurnNotice(feed.SessionId);
             }
+            if (its) ClearAgentTurnNotice(feed.SessionId);
             if (feed.Adopted is { } still && link.HostId is not null && still.HostId == link.HostId &&
                 still.PromptId is { } heldPrompt && (HasRetainedProducer(feed.SessionId, heldPrompt, link.HostId) ||
                     store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true }))
