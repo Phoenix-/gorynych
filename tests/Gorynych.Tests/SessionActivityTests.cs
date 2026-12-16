@@ -291,6 +291,21 @@ public sealed class SessionActivityTests
     }
 
     [TestMethod]
+    public async Task ReplayByteCountIncludesEvictedUpdates()
+    {
+        var agent = new HeldAgent();
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), agent.Adapter);
+        var feed = conductor.Feed("replay-count");
+        feed.BeginReplay(1, all: true);
+        Assert.IsTrue(feed.CollectReplay(new JsonObject { ["sessionUpdate"] = "tool_call" }, 123));
+        Assert.IsTrue(feed.CollectReplay(new JsonObject { ["sessionUpdate"] = "tool_call" }, 456));
+        var replay = feed.EndReplay();
+        Assert.IsTrue(replay.Dropped);
+        Assert.AreEqual(1, replay.Updates.Count);
+        Assert.AreEqual(579L, feed.ReplayInputBytes);
+    }
+
+    [TestMethod]
     public async Task ReplayedTurnMetadataIsNotARealTimeBackgroundObservation()
     {
         var agent = new HeldAgent();

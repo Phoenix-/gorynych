@@ -1880,7 +1880,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     removedPrivate |= meta.Remove(GorynychProtocol.MetaSubagentLiveState);
                     if (removedPrivate && meta.Count == 0) update.Remove("_meta");
                 }
-                if (currentSnapshot || liveState || !feed.CollectReplay(update))
+                if (currentSnapshot || liveState || !feed.CollectReplay(update, source?.NotificationFrameBytes ?? 0))
                     await feed.PublishAsync(update, except: null, () => { }, journal: !currentSnapshot,
                         stateSource: source, historical: historical);
                 return;
@@ -1995,7 +1995,7 @@ public sealed partial class Conductor : IAsyncDisposable
             ObserveNativeParentMessage(feed.SessionId, update);
             if (host.Name != "claude-acp") feed.Active(options.Time.GetUtcNow());
             if (!activityTurnHandled) reportAgentTurnGap = AgentTurn(feed, update);
-            if (feed.CollectReplay(update))
+            if (feed.CollectReplay(update, source?.NotificationFrameBytes ?? 0))
             {
                 if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
                 return; // the agent's history, replayed for a catch-up (OpenAsync)
@@ -3316,6 +3316,7 @@ public sealed partial class Conductor : IAsyncDisposable
             finally
             {
                 if (collect) history = feed.EndReplay();
+                if (upstream) ServiceLog.Info($"{host.Name} {record.SessionId}: upstream replay {feed.ReplayInputBytes} bytes before trimming");
                 feed.EndHistoryImport(rpc);
             }
             replayed = HistoryCatchUp.Replayed.All;

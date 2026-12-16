@@ -131,6 +131,8 @@ public sealed class JsonRpcConnection : IAsyncDisposable
 
     /// <summary>The <see cref="JsonRpcRequest.Sequence"/> position of the notification being handled.</summary>
     public long NotificationSequence { get; private set; }
+    string? notificationFrame;
+    public int NotificationFrameBytes => notificationFrame is null ? 0 : Encoding.UTF8.GetByteCount(notificationFrame) + 1;
 
     /// <summary>Completes when the peer closes the stream or the connection is disposed.</summary>
     public Task Completion => closed.Task;
@@ -329,7 +331,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
                 try { message = JsonNode.Parse(line) as JsonObject; }
                 catch (JsonException) { Log?.Invoke($"{Name}: unparsable line: {Truncate(line)}"); continue; }
                 if (message is null) { Log?.Invoke($"{Name}: not a JSON-RPC object: {Truncate(line)}"); continue; }
-                await DispatchAsync(message).ConfigureAwait(false);
+                await DispatchAsync(message, line).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }
@@ -340,7 +342,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         }
     }
 
-    async Task DispatchAsync(JsonObject message)
+    async Task DispatchAsync(JsonObject message, string line)
     {
         var method = message["method"] is JsonValue m && m.TryGetValue<string>(out var s) ? s : null;
         var id = message["id"];
@@ -363,8 +365,10 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             }
             if (NotificationHandler is null) return;
             NotificationSequence = sequence;
+            notificationFrame = line;
             try { await NotificationHandler(method, @params).ConfigureAwait(false); }
             catch (Exception e) { Log?.Invoke($"{Name}: notification {method} failed: {e}"); }
+            finally { notificationFrame = null; }
             return;
         }
         id = id.DeepClone();
