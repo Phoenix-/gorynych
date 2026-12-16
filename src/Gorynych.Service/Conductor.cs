@@ -2101,28 +2101,41 @@ public sealed partial class Conductor : IAsyncDisposable
                     reportGap = true;
             }
         }
-        else if (mark == "ended" && feed.EndAgentTurn(out var cancelOrigin))
+        else if (mark == "ended")
         {
-            if (store.Get(feed.SessionId) is { } endedRecord && endedRecord.AgentTurnNoticed)
-                store.Update(feed.SessionId, endedRecord.Agent, r => r.AgentTurnNoticed = false, durable: true);
-            var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
-            EndLocalNativeReport(feed, nativeOutcome == "cancelled", cancelOrigin, shutdown: Volatile.Read(ref disposed) != 0,
-                failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
-            feed.TurnEnded();
-            feed.ExitUse();
-            IdleFromNow(feed.SessionId);
-            QueueReportDeliveries();
+            if (feed.EndAgentTurn(out var cancelOrigin))
+            {
+                var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
+                EndLocalNativeReport(feed, nativeOutcome == "cancelled", cancelOrigin, shutdown: Volatile.Read(ref disposed) != 0,
+                    failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
+                feed.TurnEnded();
+                feed.ExitUse();
+                IdleFromNow(feed.SessionId);
+                QueueReportDeliveries();
+            }
+            ClearAgentTurnNotice(feed.SessionId);
         }
         return reportGap;
     }
 
     const string AgentTurnGap = "An agent-initiated turn was observed outside a controlled prompt; full report capture and assignment correlation are unavailable.";
 
-    async Task AgentTurnGapNoticeAsync(SessionFeed feed)
+    void ClearAgentTurnNotice(string sessionId)
     {
-        if (store.Get(feed.SessionId) is not { } record || record.AgentTurnNoticed) return;
         try
         {
+            if (store.Get(sessionId) is { AgentTurnNoticed: true } record)
+                store.Update(sessionId, record.Agent, r => r.AgentTurnNoticed = false, durable: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { ServiceLog.Warn($"{sessionId}: agent turn notice marker could not be cleared: {e.Message}"); }
+    }
+
+    async Task AgentTurnGapNoticeAsync(SessionFeed feed)
+    {
+        try
+        {
+            if (store.Get(feed.SessionId) is not { } record || record.AgentTurnNoticed) return;
             var meta = new JsonObject { [GorynychProtocol.MetaReportCapture] = new JsonObject { ["failure"] = AgentTurnGap } };
             await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(), null, () => { });
             store.Update(feed.SessionId, record.Agent, r => r.AgentTurnNoticed = true, durable: true);
@@ -2161,10 +2174,9 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             if (its && feed.EndAgentTurn(out _))
             {
-                if (store.Get(feed.SessionId) is { AgentTurnNoticed: true } endedRecord)
-                    store.Update(feed.SessionId, endedRecord.Agent, r => r.AgentTurnNoticed = false, durable: true);
                 feed.TurnEnded();
                 feed.ExitUse();
+                ClearAgentTurnNotice(feed.SessionId);
             }
             if (feed.Adopted is { } still && link.HostId is not null && still.HostId == link.HostId &&
                 still.PromptId is { } heldPrompt && (HasRetainedProducer(feed.SessionId, heldPrompt, link.HostId) ||

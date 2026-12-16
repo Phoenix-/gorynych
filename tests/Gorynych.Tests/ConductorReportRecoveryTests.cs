@@ -541,6 +541,56 @@ public sealed class ConductorReportRecoveryTests
     }
 
     [TestMethod]
+    public async Task EndWhileConductorAwayClearsNoticeForNextTurn()
+    {
+        var directory = TestDirs.New(); var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        var first = hosts.Conductor(directory, agent); hosts.Service = first;
+        await using var client = await TestClient.ConnectAsync(first);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        async Task Mark(string value) => await agent.Current!.Update(child, new SessionInfoUpdate { Meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = value } });
+        await Mark("started");
+        await LinkHarness.Until(() => first.Store.Get(child)?.AgentTurnNoticed == true, "first notice saved").WaitAsync(Wait);
+        await HostTests.RestartAsync(first);
+        await HostTests.GoneAsync(first, null, hosts);
+        await Mark("ended");
+        await LinkHarness.Until(() => (bool?)hosts["turns"].Host.Report()["sessionActivities"]?[child]?["agentTurn"] == false, "host observed end").WaitAsync(Wait);
+        await using var next = hosts.Conductor(directory, agent); hosts.Service = next;
+        await LinkHarness.Until(() => next.Store.Get(child)?.AgentTurnNoticed == false, "end cleared marker").WaitAsync(Wait);
+        await Mark("started");
+        await LinkHarness.Until(() => next.Feed(child).Journal.ReadAll().OfType<JsonObject>().Count(u =>
+            ((string?)u["_meta"]?[GorynychProtocol.MetaReportCapture]?["failure"])?.Contains("agent-initiated", StringComparison.Ordinal) == true) == 2,
+            "next notice saved").WaitAsync(Wait);
+        await Mark("ended");
+    }
+
+    [TestMethod]
+    public async Task MarkerWriteFailureDoesNotInterruptAgentTurnEnd()
+    {
+        var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        await agent.Current!.Update(child, new SessionInfoUpdate { Meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = "started" } });
+        await LinkHarness.Until(() => service.Store.Get(child)?.AgentTurnNoticed == true, "notice saved").WaitAsync(Wait);
+        var failed = 0;
+        service.Store.BeforeWriteForTests = rows =>
+        {
+            if (rows.Any(r => r.SessionId == child && !r.AgentTurnNoticed))
+            { Interlocked.Increment(ref failed); throw new IOException("marker fault"); }
+        };
+        try
+        {
+            await agent.Current.Update(child, new SessionInfoUpdate { Meta = new JsonObject { [GorynychProtocol.MetaAgentTurn] = "ended" } });
+            await LinkHarness.Until(() => Volatile.Read(ref failed) > 0 && !service.Feed(child).AgentTurnRunning &&
+                service.Feed(child).Journal.ReadAll().Any(u => (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended"), "end persisted despite marker fault").WaitAsync(Wait);
+            Assert.AreEqual(0, service.Feed(child).Users);
+        }
+        finally { service.Store.BeforeWriteForTests = null; }
+    }
+
+    [TestMethod]
     public void OlderCleanupCannotReleaseANewerAdoptedTurn()
     {
         var feed = new SessionFeed("s", new SessionJournal(Path.Combine(TestDirs.New(), "journal"), 100));

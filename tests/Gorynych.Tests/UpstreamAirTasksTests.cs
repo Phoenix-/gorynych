@@ -199,6 +199,11 @@ public sealed class UpstreamAirTasksTests
         finally { gate.Release(); }
         await Task.Delay(500);
         Assert.IsTrue(service.Feed(Session).AgentTurnRunning);
+        lock (adapter.Methods)
+        {
+            Assert.AreEqual(0, adapter.Methods.Count(m => m == AcpMethods.Agent.SessionCancel), "stale cancel must not reach the replacement");
+            Assert.AreEqual(0, adapter.Methods.Count(m => m == "_session/async_task/stop"), "stale AIR stop must not reach the replacement");
+        }
         await Send(adapter.Current!, State(id, "stopped"));
     }
 
