@@ -12,21 +12,113 @@ public sealed class MailboxHostedRestartTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
-    [DataRow(false, false, DisplayName = "accepted message queued behind a surviving native turn")]
-    [DataRow(true, false, DisplayName = "mailbox turn already handed to a surviving host")]
-    [DataRow(false, true, DisplayName = "delegation retry across restart behind a surviving native turn")]
-    [DataRow(true, true, DisplayName = "cancelled delegation after claim across hosted restart")]
+    [DataRow(false, DisplayName = "one of two hosts reconnects across two restarts")]
+    [DataRow(true, DisplayName = "no host reconnects before the recovery bound")]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedRestart_PreservesTheQueue_AndNeverSilentlyReplaysAnUncertainHandoff(bool inFlight, bool delegation)
+    public async Task PartialHostReconnectLeavesOnlyMissingHostUncertain(bool blockAll)
+    {
+        var directory = TestDirs.New();
+        var firstAgent = new LifecycleAgent("claude", canDelete: false);
+        var secondAgent = new LifecycleAgent("kimi", canDelete: false);
+        var senderAgent = new LifecycleAgent("dsh", canDelete: false);
+        var hosts = new InProcessHosts(name => name == "claude" ? firstAgent.Adapter : name == "kimi" ? secondAgent.Adapter : senderAgent.Adapter);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blockMissing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? missingHost = null;
+        string? firstSession = null;
+        Conductor Next()
+        {
+            var service = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "partial-host-restart",
+                Hosts = hosts, HostToken = InProcessHosts.Token,
+                MailboxRecoveryWaitForSessionForTests = id => !blockAll && id == firstSession ? TimeSpan.FromSeconds(20) : TimeSpan.FromSeconds(5),
+                BeforeHostAdoptionForTests = id => id == missingHost ? blockMissing.Task : Task.CompletedTask },
+                [firstAgent.Adapter, secondAgent.Adapter, senderAgent.Adapter]);
+            hosts.Service = service;
+            return service;
+        }
+        var service = Next(); var client = await TestClient.ConnectAsync(service);
+        async Task<string> New(string agent)
+        {
+            var id = (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = directory, Meta = new JsonObject { [GorynychProtocol.MetaAgent] = agent } })).SessionId;
+            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = id, Prompt = [new TextContent { Text = "native history" }] });
+            return id;
+        }
+        try
+        {
+            var first = await New("claude"); firstSession = first; var second = await New("kimi"); var sender = await New("dsh");
+            var enteredFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var enteredSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            firstAgent.BeforePrompt = async id => { if (id == first) { enteredFirst.TrySetResult(); await releaseFirst.Task; } };
+            secondAgent.BeforePrompt = async id => { if (id == second) { enteredSecond.TrySetResult(); await releaseSecond.Task; } };
+            async Task Send(string target, string message) => _ = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage,
+                new JsonObject { ["sessionId"] = target, ["text"] = message, ["_meta"] = new JsonObject
+                { [GorynychProtocol.MetaPeerToken] = service.Store.Get(sender)!.PeerToken, [GorynychProtocol.MetaMessageRequestId] = message } });
+            await Send(first, "partial-first"); await Send(second, "partial-second");
+            await Task.WhenAll(enteredFirst.Task, enteredSecond.Task).WaitAsync(Wait);
+            missingHost = service.Agents["kimi"].RouteOf(second)!.HostId;
+            await HostTests.RestartAsync(service); await HostTests.GoneAsync(service, null, hosts);
+            if (blockAll) hosts.ConnectGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await client.DisposeAsync(); service = Next(); client = await TestClient.ConnectAsync(service);
+            if (blockAll)
+            {
+                await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("partial-first")?["handoffUncertain"] == true &&
+                    (bool?)service.ReplyMailbox.Find("partial-second")?["handoffUncertain"] == true,
+                    "neither host reconnected").WaitAsync(Wait);
+                lock (firstAgent.Prompts) Assert.AreEqual(1, firstAgent.Prompts.Count(p => p.Text.Contains("partial-first", StringComparison.Ordinal)));
+                lock (secondAgent.Prompts) Assert.AreEqual(1, secondAgent.Prompts.Count(p => p.Text.Contains("partial-second", StringComparison.Ordinal)));
+                return;
+            }
+            await LinkHarness.Until(() => service.Feed(first).Adopted is not null &&
+                (bool?)service.ReplyMailbox.Find("partial-second")?["handoffUncertain"] == true,
+                "one host adopted while the other timed out").WaitAsync(Wait);
+            Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find("partial-first")?["delivered"]);
+            // Restart again with the first adopted turn still waiting. The missing
+            // host is allowed to reconnect only after this conductor has stopped.
+            await HostTests.RestartAsync(service); hosts.Service = null; blockMissing.TrySetResult();
+            await HostTests.GoneAsync(service, null, hosts); await client.DisposeAsync();
+            missingHost = null; service = Next(); client = await TestClient.ConnectAsync(service);
+            await LinkHarness.Until(() => service.Feed(first).Adopted is not null,
+                "the first turn survives a second restart").WaitAsync(Wait);
+            releaseFirst.TrySetResult();
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("partial-first")?["delivered"] == true,
+                "surviving host settled its claim").WaitAsync(Wait);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find("partial-second")?["handoffUncertain"]);
+            lock (secondAgent.Prompts)
+                Assert.AreEqual(1, secondAgent.Prompts.Count(p => p.Text.Contains("partial-second", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            releaseFirst.TrySetResult(); releaseSecond.TrySetResult(); blockMissing.TrySetResult();
+            hosts.ConnectGate?.TrySetResult();
+            await client.DisposeAsync(); await service.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false, false, false, DisplayName = "accepted message queued behind a surviving native turn")]
+    [DataRow(true, false, false, DisplayName = "mailbox turn already handed to a surviving host")]
+    [DataRow(false, true, false, DisplayName = "delegation retry across restart behind a surviving native turn")]
+    [DataRow(true, true, false, DisplayName = "cancelled delegation after claim across hosted restart")]
+    [DataRow(true, true, true, DisplayName = "late terminal reconciles a timed out adoption")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task HostedRestart_PreservesTheQueue_AndNeverSilentlyReplaysAnUncertainHandoff(bool inFlight, bool delegation, bool timeout)
     {
         var directory = TestDirs.New();
         var recipient = new LifecycleAgent("claude", canDelete: false);
         var sender = new LifecycleAgent("kimi", canDelete: true);
         var hosts = new InProcessHosts(name => name == "claude" ? recipient.Adapter : sender.Adapter);
+        string? blockedHost = null;
+        var allowTakeover = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var takeoverBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Conductor Next()
         {
             var next = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "mailbox-restart",
-                Hosts = hosts, HostToken = InProcessHosts.Token, PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] },
+                Hosts = hosts, HostToken = InProcessHosts.Token, PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"],
+                BeforeHostAdoptionForTests = id => { if (id != blockedHost) return Task.CompletedTask; takeoverBlocked.TrySetResult(); return allowTakeover.Task; },
+                MailboxRecoveryWaitForTests = timeout ? TimeSpan.FromMilliseconds(500) : null },
                 [recipient.Adapter, sender.Adapter]);
             hosts.Service = next;
             return next;
@@ -90,6 +182,7 @@ public sealed class MailboxHostedRestartTests
                 }).WaitAsync(Wait);
                 Assert.AreEqual("accepted", (string?)queued!["status"]);
             }
+            if (timeout) { blockedHost = service.Agents["claude"].RouteOf(to)!.HostId; Assert.IsNotNull(blockedHost); }
             var restart = await HostTests.RestartAsync(service);
             Assert.AreEqual(true, (bool?)restart["restarted"]);
             await HostTests.GoneAsync(service, null, hosts);
@@ -97,6 +190,13 @@ public sealed class MailboxHostedRestartTests
             await client.DisposeAsync();
             service = Next();
             client = await TestClient.ConnectAsync(service);
+            if (timeout)
+            {
+                await takeoverBlocked.Task.WaitAsync(Wait);
+                await LinkHarness.Until(() => (string?)service.ReplyMailbox.FindAssignment(messageId, from)?["delivery"] == "uncertain",
+                    "timed out handoff is uncertain").WaitAsync(Wait);
+                allowTakeover.TrySetResult();
+            }
             await LinkHarness.Until(() => service.Feed(to).Adopted is not null,
                 "the new conductor adopts the turn still running in its surviving host");
 
@@ -107,19 +207,13 @@ public sealed class MailboxHostedRestartTests
                 Assert.AreEqual(messageId, (string?)retry["messageId"]);
             }
 
-            if (inFlight)
-                await LinkHarness.Until(() =>
-                {
-                    lock (sender.Prompts) return sender.Prompts.Any(p => p.SessionId == from &&
-                        p.Text.Contains("processing is uncertain", StringComparison.Ordinal));
-                }, "explicit uncertainty notice after hosted mailbox handoff");
             if (inFlight && delegation)
             {
                 var recovered = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment, new JsonObject
                 { ["source"] = "delegation", ["assignmentId"] = messageId,
                     ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(from)!.PeerToken } }).WaitAsync(Wait);
                 Assert.AreEqual("cancelled", (string?)recovered!["status"]);
-                Assert.AreEqual("uncertain", (string?)recovered["delivery"]);
+                Assert.AreEqual(timeout ? "uncertain" : "started", (string?)recovered["delivery"]);
             }
             hold.TrySetResult();
             if (!inFlight)
@@ -139,6 +233,7 @@ public sealed class MailboxHostedRestartTests
                 { ["source"] = "delegation", ["assignmentId"] = messageId,
                     ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(from)!.PeerToken } }).WaitAsync(Wait);
                 Assert.AreEqual("cancelled", (string?)late!["status"], "late turn/report cannot reopen the assignment");
+                Assert.AreEqual("delivered", (string?)late["delivery"]);
             }
             // Lifecycle-correlated delegation reports are retained instead of sending a
             // separate [Report] prompt. Other turns still deliver ordinary reports.
@@ -164,7 +259,7 @@ public sealed class MailboxHostedRestartTests
                     Assert.AreEqual("cancelled", (string?)service.ReplyMailbox.FindAssignment(messageId, from)!["status"]);
             }
             // Await native end marks, not the host's perpetual stale-generation sweep.
-            await LinkHarness.Until(() => HostTests.EndMarks(service, from) == (inFlight && !delegation ? 5 : 4),
+            await LinkHarness.Until(() => HostTests.EndMarks(service, from) == (inFlight && delegation && !timeout ? 3 : 4),
                 "ordinary reports and lifecycle or recovery notice completed in the parent");
             lock (recipient.Prompts)
             {
@@ -177,6 +272,7 @@ public sealed class MailboxHostedRestartTests
             Assert.AreEqual(4, HostTests.EndMarks(service, to), "each native turn ends exactly once across adoption");
             lock (sender.Prompts)
             {
+                Assert.AreEqual(timeout ? 1 : 0, sender.Prompts.Count(p => p.SessionId == from && p.Text.Contains("processing is uncertain", StringComparison.Ordinal)));
                 Assert.AreEqual(delegation ? 2 : 3, sender.Prompts.Count(p => p.SessionId == from && p.Text.StartsWith("[Report", StringComparison.Ordinal)),
                     "ordinary child turns report once; the exact delegation report is retained");
                 if (delegation)
@@ -188,6 +284,7 @@ public sealed class MailboxHostedRestartTests
         }
         finally
         {
+            allowTakeover.TrySetResult();
             hold.TrySetResult();
             await client.DisposeAsync();
             await service.DisposeAsync();

@@ -137,6 +137,9 @@ public sealed class ConductorOptions
 
     /// <summary>For tests: awaited, with the host's ID, when a host that connected is through its handshake, just before it is taken.</summary>
     internal Func<string, Task>? TakingHost { get; init; }
+    internal Func<string, Task>? BeforeHostAdoptionForTests { get; init; }
+    internal TimeSpan? MailboxRecoveryWaitForTests { get; init; }
+    internal Func<string, TimeSpan?>? MailboxRecoveryWaitForSessionForTests { get; init; }
 }
 
 /// <summary>
@@ -276,7 +279,8 @@ public sealed partial class Conductor : IAsyncDisposable
         machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
         ReconcileSpawnParentNotices();
-        Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
+        StartupReportRecovery = Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); });
+        Track(StartupReportRecovery);
         foreach (var session in recoveredHeldSpawns.Keys)
             if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
     }
@@ -291,6 +295,8 @@ public sealed partial class Conductor : IAsyncDisposable
     internal IHostLauncher? Hosts => options.Hosts;
 
     internal Func<string, Task>? TakingHost => options.TakingHost;
+    internal Task StartupReportRecovery { get; }
+    internal Func<string, Task>? BeforeHostAdoptionForTests => options.BeforeHostAdoptionForTests;
 
     internal HostGeneration? ExpectedGeneration(string adapter) => options.HostGeneration?.Invoke(adapter);
 
@@ -917,7 +923,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// whether this service sent the prompt and its answer follows, or an earlier one sent it and the
     /// answer was lost with it. A turn taken back from the host (<see cref="AdoptAsync"/>) is over.
     /// </summary>
-    async Task OnTurnEndedAsync(AgentHost host, JsonObject report, bool hostSeqTaken = false)
+    async Task OnTurnEndedAsync(AgentHost host, JsonObject report, bool hostSeqTaken = false, string? sourceHostId = null)
     {
         if ((string?)report["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         var feed = Feed(sessionId);
@@ -929,10 +935,32 @@ public sealed partial class Conductor : IAsyncDisposable
             // Report import also publishes its preview; it must wait for the journal callback.
             var deferredAdmission = admittedReports.Values.FirstOrDefault(a => a.Session == sessionId && a.PromptId == (string?)report["promptId"]);
             if (deferredAdmission is not null) Volatile.Write(ref deferredAdmission.TerminalDeferred, 1);
-            Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true); }));
+            Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true, sourceHostId); }));
             return;
         }
         if (!ImportTerminal(report, sessionId)) return; // no cursor or end mark before durable import and ACK
+        try
+        {
+            if (sourceHostId is not null && hostSeq is not null &&
+                SessionJournal.TryParseHostSeq(hostSeq, out var terminalHost, out var terminalSequence) && terminalHost == sourceHostId &&
+                ((string?)report["result"]?["stopReason"] is { Length: > 0 } ||
+                 report["error"] is JsonObject terminalError && terminalError["code"] is JsonValue errorCode &&
+                    errorCode.TryGetValue<int>(out _) && (string?)terminalError["message"] is { Length: > 0 }) &&
+                (string?)report["promptId"] is { } terminalPrompt)
+            {
+                var failed = report["error"] is not null;
+                var sender = failed ? mailbox.RecoveredMailboxSender(sessionId, terminalPrompt, sourceHostId) : null;
+                var notify = sender is not null && sender != "service" &&
+                    (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                if (mailbox.SettleRecoveredMailbox(sessionId, terminalPrompt, sourceHostId, terminalSequence, failed, notify) && notify is not null)
+                    QueueMailbox(notify);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ServiceLog.Warn($"{sessionId}: recovered mailbox terminal could not be saved: {e.Message}");
+            return; // Keep the host cursor for replay.
+        }
         try
         {
             lock (restartGate)
@@ -1718,7 +1746,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // ---------------------------------------------------------------- from agents
 
-    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null)
+    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null)
     {
         if (method == GorynychProtocol.MethodHostState)
         {
@@ -1790,7 +1818,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (method == GorynychProtocol.MethodTurnEnded)
         {
-            if (@params is JsonObject report) await OnTurnEndedAsync(host, report);
+            if (@params is JsonObject report) await OnTurnEndedAsync(host, report, sourceHostId: sourceHostId);
             return;
         }
         if (method == GorynychProtocol.MethodSteerAccepted)
@@ -1841,7 +1869,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 Track(Task.Run(async () =>
                 {
                     await feed.WaitForSteeringAsync();
-                    await OnAgentNotificationAsync(host, method, terminal, source);
+                    await OnAgentNotificationAsync(host, method, terminal, source, sourceHostId);
                 }));
                 return;
             }

@@ -12,6 +12,47 @@ public sealed class ConductorReportRecoveryTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
+    [DataRow("ended", "delivered")]
+    [DataRow("unknown", "uncertain")]
+    public async Task SealedCorrelatedReportReconcilesUncertainMailboxWithoutTerminalNotification(string outcome, string expectedDelivery)
+    {
+        var directory = TestDirs.New();
+        var sessions = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json")));
+        sessions.Update("parent", "turns", r => { r.Archived = true; r.Cwd = directory; });
+        sessions.Update("child", "turns", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; r.Cwd = directory; });
+        sessions.Flush();
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json")));
+        var row = mailbox.Accept("message", "parent", "child", "work", delegation: true);
+        var generation = (string)mailbox.FindAssignment("message", "parent")!["generation"]!;
+        var identity = new ReportIdentity("delegation:" + generation + ":message", "child", "parent", ReportCause.Delegation,
+            "service-delegation-" + generation + "-message", "message", "message", "host", AssignmentGeneration: generation);
+        var reports = ReportStore.ForDataDirectory(directory);
+        var reportId = reports.Reserve(identity).ReportId;
+        var sequence = (long)row["sequence"]!;
+        Assert.IsTrue(mailbox.TryMarkStarted("message", "child", sequence, onlyUnstarted: true,
+            promptId: identity.PromptId, hostId: identity.HostId, reportId: reportId));
+        mailbox.PrepareMailboxRecovery("message", "child", sequence);
+        Assert.IsTrue(mailbox.MarkFailed("message", "child", "uncertain", uncertain: true, expectedSequence: sequence));
+        Assert.IsFalse(mailbox.SettleRecoveredMailboxFromReport("foreign-report", identity, false));
+        Assert.IsFalse(mailbox.SettleRecoveredMailboxFromReport(reportId, identity with { HostId = "foreign-host" }, false));
+        Assert.IsFalse(mailbox.SettleRecoveredMailboxFromReport(reportId, identity with { AssignmentGeneration = "stale" }, false));
+        Assert.AreEqual("uncertain", (string?)mailbox.FindAssignment("message", "parent")!["delivery"]);
+        using (var capture = reports.OpenCapture(reportId))
+        {
+            capture.Append("result"); capture.Seal(outcome);
+            reports.RecordProducerEvidence(reportId, "host", outcome, null, null);
+            reports.Commit(reportId, capture);
+        }
+        reports.AcknowledgeProducer(reportId);
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "report-recovery" }, [new TurnAgent("turns")]);
+        await LinkHarness.Until(() => service.ReportStorage.GetReport(reportId).EndJournaled, "sealed report recovered").WaitAsync(Wait);
+        Assert.AreEqual(expectedDelivery, (string?)service.ReplyMailbox.FindAssignment("message", "parent")!["delivery"]);
+        Assert.AreEqual("open", (string?)service.ReplyMailbox.FindAssignment("message", "parent")!["status"]);
+        await service.ReconcileReportInventoryAsync();
+        Assert.AreEqual(1, HostTests.EndMarks(service, "child"));
+    }
+
+    [TestMethod]
     public async Task TakeoverUsesOneInventoryForManyReportsAndSessions()
     {
         var directory = TestDirs.New();

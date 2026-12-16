@@ -476,6 +476,23 @@ public sealed partial class Conductor
                         if (identity.PromptId is null) continue;
                         var result = reports.Read(item.ReportId, identity.Child);
                         var feed = Feed(identity.Child);
+                        var confirmed = reports.GetReport(item.ReportId);
+                        // Only the producer's sealed terminal is conclusive. A synthetic or
+                        // incomplete recovery may describe a useful report, but cannot prove
+                        // that the exact mailbox handoff completed.
+                        if (confirmed.ProducerAck && confirmed.ProducerEvidence == "sealed" &&
+                            result.IncompleteReason is null && result.CaptureConfidenceReason is null &&
+                            (result.Outcome is "ended" or "cancelled" or "failed" ||
+                             result.Outcome.StartsWith("stopped: ", StringComparison.Ordinal) && result.Outcome != "stopped: [reason truncated]"))
+                        {
+                            var failed = result.Outcome == "failed";
+                            var sender = failed && identity.HostId is not null
+                                ? mailbox.RecoveredMailboxSender(identity.Child, identity.PromptId, identity.HostId) : null;
+                            var notify = sender is not null && sender != "service" &&
+                                (sender.StartsWith("outside:", StringComparison.Ordinal) || store.Get(sender) is { Deleted: false }) ? sender : null;
+                            if (mailbox.SettleRecoveredMailboxFromReport(item.ReportId, identity, failed, notify) && notify is not null)
+                                QueueMailbox(notify);
+                        }
                         if (reports.GetReport(item.ReportId).EndJournaled)
                         {
                             if (feed.Adopted is { } already && already.ReportId == item.ReportId && already.HostId == identity.HostId &&

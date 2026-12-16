@@ -129,7 +129,8 @@ internal sealed partial class MailboxStore
         return sqlitePositions.TryGetValue(id, out var index) && entries[index] is JsonObject row && (string?)row["recipient"] == recipient ? row : null;
     }
 
-    bool TryMarkStartedSqlite(string id, string recipient, long? expectedSequence, PeerTurnIdentity? peerTurn, bool onlyUnstarted)
+    bool TryMarkStartedSqlite(string id, string recipient, long? expectedSequence, PeerTurnIdentity? peerTurn, bool onlyUnstarted,
+        string? promptId, string? hostId, long hostCursor, string? reportId)
     {
         if (assignments[id] is JsonObject assignment && (string?)assignment["status"] == "cancelled" &&
             (string?)assignment["delivery"] == "suppressed") return false;
@@ -140,6 +141,8 @@ internal sealed partial class MailboxStore
         if ((bool?)existing["started"] == true) return !onlyUnstarted && (peerTurn is null || PeerTurnMatches(existing, peerTurn));
         var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); var item = changes.Edit(existing);
         if (peerTurn is not null && !InitializePeerTurn(item, peerTurn)) return false;
+        if (promptId is not null && hostId is not null)
+            item["handoffIdentity"] = new JsonObject { ["promptId"] = promptId, ["hostId"] = hostId, ["after"] = hostCursor, ["reportId"] = reportId };
         item["started"] = true;
         SaveSqliteChanges(changes, next, trimmedThrough, WithAssignmentDelivery(id, "started"));
         return true;
@@ -158,9 +161,11 @@ internal sealed partial class MailboxStore
         var existing = SqliteEntry(id, recipient);
         if (expectedSequence is not null && (long?)existing?["sequence"] != expectedSequence) return false;
         if (existing is null) throw new InvalidOperationException("Unknown message for recipient");
+        if ((bool?)existing["delivered"] == true) return false;
         if ((string?)assignments[id]?["delivery"] == "suppressed") return false;
         var changes = new MailboxEntryChanges(entries, sqlitePositions.Count, sqlitePositions); var item = changes.Edit(existing);
         item["error"] = reason; if (cancelled) item["cancelled"] = true; item["delivered"] = true;
+        if (uncertain && (bool?)item["started"] == true) item["handoffUncertain"] = true;
         var sequence = next; var trimmed = trimmedThrough;
         if (notify is not null)
         {
