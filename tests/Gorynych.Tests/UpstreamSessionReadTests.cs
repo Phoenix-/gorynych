@@ -19,6 +19,7 @@ public sealed class UpstreamSessionReadTests
         public string DisplayName => Name;
         public PromptCapabilities PromptCapabilities { get; } = new();
         public volatile bool Held = true;
+        public bool OldCompactionOnReread;
         public int Opens, Reads, Probes, Prompts;
         public readonly TaskCompletionSource DeltaStaged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource CommitDelta = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -55,9 +56,11 @@ public sealed class UpstreamSessionReadTests
                 await Update(new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = title });
             }
 
-            async Task Initial()
+            async Task Initial(bool reread = false)
             {
                 await Text("user", "original prompt", "user_message_chunk");
+                if (reread && OldCompactionOnReread)
+                    await Update(new JsonObject { ["sessionUpdate"] = "compaction_update", ["compactionId"] = "old-compaction", ["status"] = "completed" });
                 await Text("initial", "original reply");
             }
 
@@ -121,7 +124,7 @@ public sealed class UpstreamSessionReadTests
                     }
                     if (read == 5 || read == 7 && expireAtRelease)
                     {
-                        await Initial();
+                        await Initial(reread: true);
                         await Text("delta", "new reply");
                         await Text("late", "latest reply");
                         if (read == 5 && reopen)
@@ -564,6 +567,7 @@ public sealed class UpstreamSessionReadTests
         var ct = limit.Token;
         var clock = new ManualTime();
         var preview = new Preview(v2, clock, v1Fallback, reopen, expireAtRelease, timeoutAtRelease);
+        preview.OldCompactionOnReread = v2 && reopen;
         var hosts = hosted ? new InProcessHosts(_ => preview) : null;
         var directory = TestDirs.New();
         await using var service = hosts?.Conductor(directory, preview) ??
@@ -628,6 +632,7 @@ public sealed class UpstreamSessionReadTests
             Assert.AreEqual("read-only", (string?)(await Open())?["_meta"]?[GorynychProtocol.MetaInteractivity]);
             Assert.AreEqual(5, preview.Reads, "the same client can reopen and read from start");
             await LinkHarness.Until(() => Received("text", "latest reply"), "the fresh read catches up");
+            Assert.IsFalse(Received("compactionId", "old-compaction"), "an old marker is not published after the journaled reply");
         }
 
         preview.Held = false;
@@ -647,6 +652,7 @@ public sealed class UpstreamSessionReadTests
         Assert.IsFalse(Received(GorynychProtocol.MetaInteractivity, "full"), "release waits for catch-up");
         preview.CommitFinal.TrySetResult();
         await LinkHarness.Until(() => Received(GorynychProtocol.MetaInteractivity, "full"), "release signaled after catch-up");
+        Assert.IsFalse(Received("compactionId", "old-compaction"), "the read-only catch-up does not publish an old marker");
         lock (client.Updates)
         {
             var updates = client.Updates.ToList();

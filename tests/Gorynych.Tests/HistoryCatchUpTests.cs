@@ -29,9 +29,12 @@ public sealed class HistoryCatchUpTests
         Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
         Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make(journal, replay.Take(3).ToArray(), HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
         var known = HistoryCatchUp.Make([.. journal, Compact("new")], replay, HistoryCatchUp.Replayed.All, "Codex ACP");
-        Assert.IsFalse(known.Updates.Any(x => (string?)x["compactionId"] == "new"));
+        Assert.IsFalse(known.Updates.Any(x => (string?)x["compactionId"] == "new" && (string?)x["sessionUpdate"] == "compaction_update"));
         var imported = HistoryCatchUp.Make([], replay, HistoryCatchUp.Replayed.All, "Codex ACP");
         CollectionAssert.AreEqual(replay.Select(x => (string)x["sessionUpdate"]!).ToArray(), imported.Updates.Select(x => (string)x["sessionUpdate"]!).ToArray());
+        Assert.IsFalse(imported.Updates.SelectMany(x => x).Any(p => p.Key.StartsWith("gorynych/catch-up-", StringComparison.Ordinal)));
+        var partialImport = HistoryCatchUp.Make([Compact("old")], replay, HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.IsFalse(partialImport.Updates.Any(x => (string?)x["compactionId"] == "old"));
         var marked = HistoryCatchUp.Make(journal, [Compact("new"), User("b", "u2"), Agent("y", "m2")], HistoryCatchUp.Replayed.AfterMark, "Codex ACP");
         Assert.AreEqual("compaction_update", (string?)marked.Updates[0]["sessionUpdate"]);
         var textAligned = HistoryCatchUp.Make([User("a"), Agent("x")], [User("a"), Agent("x"), Compact("new"), User("b"), Agent("y")], HistoryCatchUp.Replayed.All, "Codex ACP");
@@ -39,6 +42,46 @@ public sealed class HistoryCatchUpTests
         var replaced = HistoryCatchUp.Make([User("other", "u0"), Agent("x", "m0")], replay, HistoryCatchUp.Replayed.All, "Codex ACP");
         Assert.AreEqual(HistoryCatchUp.Kind.Replace, replaced.Kind);
         CollectionAssert.AreEqual(new[] { "old", "new", "new" }, replaced.Updates.Where(x => x["compactionId"] is not null).Select(x => (string)x["compactionId"]!).ToArray());
+    }
+
+    [TestMethod]
+    public void CompactionsNeverChangeTurnAlignment()
+    {
+        var c = Compact("c");
+        var u1 = User("one", "u1"); var a1 = Agent("answer", "a1"); var u2 = User("two", "u2"); var a2 = Agent("done", "a2");
+        var plan = HistoryCatchUp.Make([u1, a1, u2], [u1, a1, c, u2, a2], HistoryCatchUp.Replayed.All, "Codex ACP");
+        CollectionAssert.AreEqual(new[] { "agent_message_chunk" }, plan.Updates.Select(x => (string)x["sessionUpdate"]!).ToArray());
+        var a = Agent("a", "m"); var b = Agent("b", "m");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([u1, a, b], [u1, a, c, b], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var call = JsonNode.Parse("""{"sessionUpdate":"tool_call","toolCallId":"t","status":"pending"}""")!.AsObject();
+        var done = JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}""")!.AsObject();
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([u1, call, done], [u1, call, c, done], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var q1 = User("ab", "q"); var q2 = User("cd", "q");
+        var split = HistoryCatchUp.Make([q1, q2], [q1, c, q2, a1], HistoryCatchUp.Replayed.All, "Codex ACP");
+        CollectionAssert.AreEqual(new[] { "agent_message_chunk" }, split.Updates.Select(x => (string)x["sessionUpdate"]!).ToArray());
+        var mark = HistoryCatchUp.Make([User("question", "old")], [c, User("question", "new"), a1], HistoryCatchUp.Replayed.AfterMark, "Codex ACP");
+        CollectionAssert.AreEqual(new[] { "agent_message_chunk" }, mark.Updates.Select(x => (string)x["sessionUpdate"]!).ToArray());
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([c], [c], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var existingPlan = JsonNode.Parse("""{"sessionUpdate":"plan","entries":[]}""")!.AsObject();
+        var textPlan = HistoryCatchUp.Make([User("one"), Agent("answer"), c, existingPlan], [User("one"), Agent("answer"), c, existingPlan], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, textPlan.Kind);
+    }
+
+    [TestMethod]
+    public void CompactionStatusAndSummaryDeduplicateIndependently()
+    {
+        var q = User("q", "u"); var a = Agent("a", "m");
+        var start = Compact("c"); start["status"] = "in_progress";
+        var end = Compact("c"); end["status"] = "completed";
+        var s1 = Compact("c", "compaction_summary_chunk"); var s2 = Compact("c", "compaction_summary_chunk");
+        JsonNode[] journal = [q, a, start, s1];
+        JsonObject[] replay = [q, a, start, s1, s2, end];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(1, plan.Updates.Count);
+        Assert.AreEqual("completed", (string?)plan.Updates[0]["status"]);
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var noSummary = HistoryCatchUp.Make([q, a, start], replay, HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(2, noSummary.Updates.Count(x => (string?)x["sessionUpdate"] == "compaction_summary_chunk"));
     }
 
     [TestMethod]
@@ -55,6 +98,21 @@ public sealed class HistoryCatchUpTests
         var second = await SeenAsync(conductor, id);
         Assert.AreEqual(1, second.Updates.Count(x => (string?)x["compactionId"] == "old"));
         Assert.AreEqual(1, conductor.Feed(id).Journal.ReadAll().Count(x => (string?)x["compactionId"] == "old"));
+    }
+
+    [TestMethod]
+    public async Task UpstreamLoadDropsMarkerInsideExistingJournal()
+    {
+        var agent = new LifecycleAgent("codex-acp", canDelete: true) { UpstreamHistory = true };
+        await using var conductor = Conductor(agent.Adapter);
+        var id = await LeftSessionAsync(conductor, "codex-acp", "First");
+        agent.AddNativeUpdates(id, Compact("old"));
+        var turn = agent.AddNativeTurn(id, "Next", "Done");
+        conductor.Feed(id).Journal.Append(User("Next", turn + "-user"));
+        conductor.Feed(id).Journal.Append(Agent("Done", turn + "-answer"));
+        var opened = await SeenAsync(conductor, id);
+        Assert.IsFalse(opened.Updates.Any(x => (string?)x["compactionId"] == "old"));
+        Assert.IsFalse(conductor.Feed(id).Journal.ReadAll().Any(x => (string?)x["compactionId"] == "old"));
     }
     [TestMethod]
     public async Task ReopenCatchesUpTerminalOutputAfterDisconnectAtRefinement()
