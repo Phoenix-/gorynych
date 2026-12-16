@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
@@ -23,6 +23,7 @@ sealed class FakeOmp(FakeOmpStore store)
     public bool Paginate { get; set; }
     public TaskCompletionSource? HoldOpen;
     public TaskCompletionSource OpenEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Func<string, Task<JsonNode?>>? ScriptPrompt;
     public TaskCompletionSource? HoldPrompt;
     public TaskCompletionSource PromptEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public List<string> Incoming { get; } = [];
@@ -75,6 +76,7 @@ sealed class FakeOmp(FakeOmpStore store)
                     return Task.FromResult<JsonNode?>(new JsonObject { ["configOptions"] = Options() });
                 case AcpMethods.Agent.SessionPrompt:
                     if (!Open.Contains(id!)) throw new JsonRpcException(JsonRpcException.InvalidParams, "not open");
+                    if (ScriptPrompt is not null) return ScriptPrompt(id!);
                     if (HoldPrompt is not null) return FinishPromptAsync(HoldPrompt.Task);
                     return Task.FromResult<JsonNode?>(new JsonObject { ["stopReason"] = "end_turn" });
                 case AcpMethods.Agent.SessionList:
@@ -121,6 +123,9 @@ public sealed class OmpAdapterTests
         public Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease;
         public Func<string?, JsonObject, string?>? PermissionPolicy;
         public Func<Task>? BeforeNativeConfigPublish;
+        public string? PeerVersion;
+        public bool RequestPeer;
+        public JsonNode? Initialized;
         public AgentInstance Instance = null!;
         public JsonRpcConnection Rpc = null!;
         public async Task StartAsync()
@@ -128,7 +133,7 @@ public sealed class OmpAdapterTests
             var adapter = new OmpAdapter(new OmpAdapterOptions
             {
                 DataDirectory = Data, Instructions = "Peer instructions.", Lease = Lease, PermissionPolicy = PermissionPolicy,
-                BeforeNativeConfigPublish = BeforeNativeConfigPublish,
+                BeforeNativeConfigPublish = BeforeNativeConfigPublish, PeerTerminalVersionForTests = PeerVersion,
                 Launch = async (path, ct) =>
                 {
                     Assert.AreEqual(Path.Combine(Data, "gorynych.yml"), path);
@@ -141,7 +146,8 @@ public sealed class OmpAdapterTests
             Instance = await adapter.StartAsync(CancellationToken.None);
             Rpc = new JsonRpcConnection(Instance.Input, Instance.Output, "test-service");
             Rpc.Start();
-            await Call(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1 });
+            Initialized = await Call(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1,
+                ["_meta"] = new JsonObject { [GorynychProtocol.CapPeerTerminalReceiver] = RequestPeer } });
         }
         public Task<JsonNode?> Call(string method, JsonObject p) => Rpc.SendRequestAsync(method, p).WaitAsync(Bound);
         public async Task<string> New(string cwd) => (string)(await Call(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }))!["sessionId"]!;
@@ -161,16 +167,123 @@ public sealed class OmpAdapterTests
     }
 
     [TestMethod]
+    [DataRow("19.7.0", "accept")]
+    [DataRow("19.7.0", "empty")]
+    [DataRow("19.7.0", "failure")]
+    [DataRow("19.7.0", "invalid-uuid")]
+    [DataRow("19.6.1", "accept")]
+    public async Task PeerTerminalNegotiationAndPromptEvidence(string version, string scenario)
+    {
+        await using var h = new Harness { PeerVersion = version, RequestPeer = true };
+        await h.StartAsync();
+        Assert.AreEqual(version == "19.7.0", (bool?)h.Initialized?["_meta"]?[GorynychProtocol.CapPeerTerminalAdapter]);
+        var id = await h.New(h.Data);
+        var trigger = Guid.NewGuid().ToString("N");
+        var accepted = Guid.NewGuid().ToString("N");
+        h.Agents[0].ScriptPrompt = async session =>
+        {
+            async Task Update(JsonObject update) => await h.Agents[0].Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = session, ["update"] = update });
+            if (scenario != "empty")
+            {
+                var receipt = new JsonObject { ["messageId"] = accepted, ["status"] = "accepted" }.ToJsonString();
+                var cmd = new JsonObject { ["tool"] = "mcp__gorynych_reply_message", ["mode"] = "execute", ["exitCode"] = scenario == "failure" ? 1 : 0,
+                    ["args"] = new JsonObject { ["message_id"] = trigger, ["text"] = "hi" },
+                    ["inner"] = new JsonObject { ["serverName"] = "gorynych", ["mcpToolName"] = "reply_message", ["isError"] = scenario == "failure",
+                        ["rawContent"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = receipt }) } };
+                JsonObject Snapshot(string status) => new() { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "call-1", ["status"] = status,
+                    ["rawOutput"] = new JsonObject { ["details"] = new JsonObject { ["toolCommands"] = new JsonArray(cmd.DeepClone()) } } };
+                await Update(Snapshot("in_progress"));
+                await Update(Snapshot("in_progress"));
+                await Update(Snapshot(scenario == "failure" ? "failed" : "completed"));
+            }
+            await Update(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = scenario == "invalid-uuid" ? "bad" : Guid.NewGuid().ToString("D"),
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = "done" } });
+            return new JsonObject { ["stopReason"] = "end_turn", ["_meta"] = new JsonObject
+                { [GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["forged"] = true } } };
+        };
+        var answer = await h.Call("session/prompt", new JsonObject { ["sessionId"] = id, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "prompt-1", [GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sourceMessageId"] = trigger } } });
+        var proof = answer?["_meta"]?[GorynychProtocol.MetaPeerTerminal];
+        if (version != "19.7.0" || scenario is "failure" or "invalid-uuid") Assert.IsNull(proof);
+        else
+        {
+            Assert.IsNotNull(proof);
+            Assert.AreEqual(trigger, (string?)proof["sourceMessageId"]);
+            Assert.AreEqual(scenario == "accept" ? accepted : null, (string?)proof["acceptedMessageId"]);
+        }
+    }
+
+    [TestMethod]
+    public async Task OverlappingPromptsCannotProducePeerProof()
+    {
+        await using var h = new Harness { PeerVersion = "19.7.0", RequestPeer = true };
+        await h.StartAsync();
+        var id = await h.New(h.Data);
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Agents[0].HoldPrompt = hold;
+        var trigger = Guid.NewGuid().ToString("N");
+        JsonObject Prompt() => new() { ["sessionId"] = id, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "p", [GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sourceMessageId"] = trigger } } };
+        var first = h.Call("session/prompt", Prompt());
+        await h.Agents[0].PromptEntered.Task.WaitAsync(Bound);
+        var second = h.Call("session/prompt", Prompt());
+        int PromptCount() { lock (h.Store) return h.Agents[0].Calls.Count(x => x.Method == "session/prompt"); }
+        for (var n = 0; n < 100 && PromptCount() < 2; n++) await Task.Delay(20);
+        Assert.AreEqual(2, PromptCount());
+        await h.Agents[0].Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = id,
+            ["update"] = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = Guid.NewGuid().ToString("D"),
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = "done" } } });
+        hold.TrySetResult();
+        Assert.IsNull((await first)?["_meta"]?[GorynychProtocol.MetaPeerTerminal]);
+        Assert.IsNull((await second)?["_meta"]?[GorynychProtocol.MetaPeerTerminal]);
+    }
+
+    [TestMethod]
+    public async Task HistoryReplayOverlappingPeerPromptCannotProduceProof()
+    {
+        await using var h = new Harness { PeerVersion = "19.7.0", RequestPeer = true };
+        await h.StartAsync();
+        var id = await h.New(h.Data);
+        var promptHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var loadHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Agents[0].HoldPrompt = promptHold;
+        h.Agents[0].HoldOpen = loadHold;
+        var prompt = h.Call("session/prompt", new JsonObject { ["sessionId"] = id,
+            ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "p", [GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sourceMessageId"] = Guid.NewGuid().ToString("N") } } });
+        await h.Agents[0].PromptEntered.Task.WaitAsync(Bound);
+        var load = h.Call("session/load", new JsonObject { ["sessionId"] = id, ["cwd"] = h.Data, ["mcpServers"] = new JsonArray() });
+        await h.Agents[0].OpenEntered.Task.WaitAsync(Bound);
+        await h.Agents[0].Rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = id,
+            ["update"] = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = Guid.NewGuid().ToString("D"),
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = "replay" } } });
+        loadHold.TrySetResult();
+        promptHold.TrySetResult();
+        await load;
+        Assert.IsNull((await prompt)?["_meta"]?[GorynychProtocol.MetaPeerTerminal]);
+    }
+
+    [TestMethod]
     public void VersionWarning_RecognizesOnlyCheckedVersions()
     {
         Assert.AreEqual("19.3.0", OmpAdapter.ParseVersion("omp/19.3.0\r\n"));
         Assert.IsNull(OmpAdapter.ParseVersion("19.3.0"));
         Assert.IsNull(OmpAdapter.ParseVersion("omp/19.3.0 extra"));
-        CollectionAssert.AreEqual(new[] { "19.3.0", "19.4.9" }, OmpAdapter.CheckedVersions);
+        CollectionAssert.AreEqual(new[] { "19.3.0", "19.4.9", "19.6.1", "19.7.0" }, OmpAdapter.CheckedVersions);
         Assert.IsNull(OmpAdapter.VersionWarning("19.3.0"));
         StringAssert.Contains(OmpAdapter.VersionWarning("19.4.1")!, "19.4.1");
         StringAssert.Contains(OmpAdapter.VersionWarning(null)!, "unknown");
     }
+
+    [TestMethod]
+    [DataRow("19.6.1", false)]
+    [DataRow("19.7.0", true)]
+    [DataRow("19.8.0", true)]
+    [DataRow("19.7.0-rc.1", false)]
+    [DataRow("unknown", false)]
+    [DataRow(null, false)]
+    public void PeerTerminalVersionGate_IsFailClosed(string? version, bool expected) =>
+        Assert.AreEqual(expected, OmpAdapter.SupportsPeerTerminal(version));
 
     [TestMethod]
     public async Task LoadReplay_DropsUnstableIdsOnlyForTheLoadingSession_AndAlignsHistory()

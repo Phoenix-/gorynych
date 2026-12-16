@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 
@@ -10,6 +10,7 @@ public sealed class OmpAdapterOptions
     public string? Executable { get; init; }
     public string? Instructions { get; init; }
     public Action<string>? Log { get; init; }
+    internal string? PeerTerminalVersionForTests { get; init; }
     internal Func<Task>? BeforeNativeConfigPublish { get; init; }
     internal Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>>? Lease { get; init; }
     internal Func<string?, System.Text.Json.Nodes.JsonObject, string?>? PermissionPolicy { get; init; }
@@ -22,6 +23,9 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
     internal static string? VersionWarning(string? version) =>
         version is not null && CheckedVersions.Contains(version, StringComparer.Ordinal) ? null :
         $"omp: warning: version {version ?? "unknown"} is not one Gorynych was checked against ({string.Join(", ", CheckedVersions)})";
+    // Prereleases and unparseable versions are not known to contain the terminal barrier.
+    internal static bool SupportsPeerTerminal(string? version) =>
+        version is not null && Version.TryParse(version, out var parsed) && parsed >= new Version(19, 7, 0);
     public string Name => "omp";
     public string DisplayName => "Oh My Pi";
     public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = true, Audio = false, EmbeddedContext = true };
@@ -31,9 +35,10 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         Directory.CreateDirectory(options.DataDirectory);
         var executable = options.Launch is null ? options.Executable ?? ExecutableLocator.Find("omp")
             ?? throw new InvalidOperationException("omp was not found on PATH") : null;
+        var version = options.PeerTerminalVersionForTests;
         if (executable is not null)
         {
-            var version = await ReadVersionAsync(executable, options.DataDirectory, ct);
+            version = await ReadVersionAsync(executable, options.DataDirectory, ct);
             options.Log?.Invoke($"omp: version {version ?? "unknown"}");
             if (VersionWarning(version) is { } warning) options.Log?.Invoke(warning);
         }
@@ -42,7 +47,7 @@ public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
         var modes = new OmpModeStore(Path.Combine(options.DataDirectory, "modes.json"), options.Log);
         var router = new OmpRouter(options, link.AgentEnd, main, modes,
             options.Lease ?? (executable is null ? ((_, _) => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>())) :
-                (ids, token) => OmpLease.FindAsync(executable, options.DataDirectory, ids, token)), options.PermissionPolicy);
+                (ids, token) => OmpLease.FindAsync(executable, options.DataDirectory, ids, token)), options.PermissionPolicy, SupportsPeerTerminal(version));
         router.Start();
         var (input, output) = link.ClientEnd;
         return new AgentInstance(input, output, router.Completion, async () =>

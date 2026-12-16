@@ -141,7 +141,7 @@ its own since its surface differs.
 | P4 | ✅ | ✅ | ✅ kept from creation | ❌ upstream: no `systemPrompt` (2.8.1 too) | 🟡 per launch (`personaSuffix`) | 🟡 upstream: per launch; no ACP systemPrompt |
 | P5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: an unloaded session woke for a message, recalled its history and replied; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
 | P6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ live via service: a peer message became a turn, and its `reply_message` reached the sender; re-checked on 19.4.9: a session resumed in a new omp process and answered with `reply_message` |
-| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | ❌ blocked upstream: no ordered terminal barrier; turn-bound results off |
+| P7 | ✅ | ❔ hook updates not proven turn-bound | ✅ | ❌ ours: the evidence is in its updates (§5); not built; blocked by P1 on 2.8.1 | ❌ ours: the evidence is in its updates, live on rc.5 (§5); not built; subagent calls to tell apart | 🟡 19.7.0+: turn-bound results fake tested; live service verification pending |
 | P8 | ✅ | ✅ | ✅ | ❌ upstream: none sent (2.8.1 too) | ✅ | 🟡 live IDs differ from replay; each replay generates new IDs |
 | P9 | ✅ | ✅ | ✅ | 🟡 upstream: the first prompt, cut | ✅ | ❌ upstream: ACP title generation disabled |
 | F1 | ✅ | ❌ design: typed input stays queued | ✅ | ❌ upstream: engine has it, `kimi acp` not (2.8.1 too; kimi-code#2374 open) | ❌ upstream: engine has it, ACP bridge not | 🟡 ours: native steering probed; adapter normalization fake-tested |
@@ -173,7 +173,7 @@ The upstream previews are scored separately in the [service preview matrix](#ups
 **Status** (decided 2 December 2026): *supported* harnesses get new work; *frozen* ones are still
 built, tested and runnable, but get none, and may be removed once Oh My Pi has proven itself:
 it fronts the same DeepSeek models and the user's other providers through one native ACP
-adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi is in *preview*: the adapter works (`--agent omp`) with a first live smoke; unchecked evidence is marked ❔ in the matrix, and P7 waits for an upstream fix (see §6).
+adapter, and has upstream the steering Kimi and DSH lack. Oh My Pi is in *preview*: the adapter works (`--agent omp`) with a first live smoke; unchecked evidence is marked ❔ in the matrix, and P7 on 19.7.0+ awaits live service verification (see §6).
 
 What would move each up:
 
@@ -292,6 +292,16 @@ minimal client of §5 and the stand-in `gorynych` server; turns on `openai-codex
 and `litellm/deepseek-v4-pro`),
 and the 19.4.1 source from npm (`src/modes/acp/`). The native audit below predates the adapter; the matrix records adapter-level evidence.
 
+In 19.7.0, ordinary tool approvals use `session/request_permission`; a direct `always-ask`
+probe observed `allow_once`, `allow_always` and `reject_once`. The older split approval paths in
+the audit below describe 19.3–19.4.9.
+
+P7 uses the message ID of the last live `agent_message_chunk` in the prompt as `nativeUuid` provenance.
+It must be a lowercase D-format UUID; absent or malformed IDs produce no proof. Omp may generate
+different IDs when replaying history, but this evidence is collected only from the live prompt and
+is not compared with replay. The ordered response barrier was added in 19.7.0; older versions do
+not negotiate P7.
+
 Per-launch surface, all without touching `~/.omp`: `--config <overlay.yml>` (any setting, for
 this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cached|write|yolo`,
 `--profile` (isolated auth, sessions and settings), `--no-title`. ACP authentication is
@@ -316,7 +326,7 @@ this run), `--append-system-prompt`, `--approval-mode always-ask|always-ask-cach
 | P3 | ✅ adapter: one process per permission mode; explicit yolo is marked full access |
 | P4 | 🟡 per launch (`--append-system-prompt`); no ACP `systemPrompt` |
 | P5, P6 | ✅ live: a native resume and prompt in a new process; through the service, a peer message became a turn of a loaded session, and an unloaded ("saved") session woke for one, recalled its earlier history and answered with `reply_message`; re-checked on 19.4.9 via the installed service: a session resumed in a new omp process answered with `reply_message` |
-| P7 | ❌ blocked upstream: no ordered terminal barrier. Partial evidence exists in omp's own shape: `rawOutput.details.toolCommands[]` with `inner.serverName` `gorynych`, `inner.mcpToolName`, `args` and the exact `rawContent` receipt; one `bash` call may run several. A complete terminal barrier for every tool edge remains unproven; P7 stays off |
+| P7 | 🟡 19.7.0+ negotiated for hosted peer turns: the prompt response follows its updates; the router checks terminal `rawOutput.details.toolCommands[]` receipts and fails closed on incomplete or ambiguous evidence. Fake hosted automatic and explicit reply tests pass; live service verification is pending. Older and unknown versions remain off |
 | P8 | 🟡 19.4.9: live message IDs differ from replay; each replay generates new IDs. The adapter omits replay chunk IDs so the service can align by text |
 | P9 | ❌ upstream: ACP mode forces `PI_NO_TITLE`, so no title is generated; `session_info_update` carries only `updatedAt` |
 | F1 | ✅ live: `_session/steering` during a turn `injected` (no `user_message_chunk` echo), while idle `promptRequired`; never `startedNewTurn`. Differs from the shared shape: no `reason` on `promptRequired`, an extra `failed` outcome, an omp-only `_meta.steering.queue`. On replay the steer is part of its turn's user message |
