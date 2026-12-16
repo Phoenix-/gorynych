@@ -969,6 +969,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             if (Retired || JsonNode.DeepEquals(commands, update)) return;
             commands = update.DeepClone().AsObject();
+            MarkReplayCommandsChanged();
             foreach (var client in PublishingClients())
                 if (!IsUnanswered(client))
                     await SendUpdateAsync(client, update);
@@ -1881,6 +1882,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             if (Retired) return;
             var update = V2ClientProjection.ConfigurationUpdate(State());
+            BufferReplayTail(update, null, v2: true);
             foreach (var client in PublishingClients())
                 if (client.IsV2) await SendV2UpdateAsync(client, update);
         }

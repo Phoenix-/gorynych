@@ -51,12 +51,13 @@ internal sealed partial class SessionFeed
     }
 
     async Task<bool> ReplayV2HistoryAsync(ClientConnection client, IEnumerable<JsonObject> rows, HashSet<string> replayed,
-        CancellationToken ct, JsonRpcConnection.NotificationBatch batch)
+        CancellationToken ct, JsonRpcConnection.NotificationBatch batch, ReplayTail tail)
     {
         var messages = new HashSet<(string Session, string Kind, string Id)>();
         foreach (var row in rows)
         {
             ct.ThrowIfCancellationRequested();
+            tail.Check();
             if (Retired) return false;
             var target = SubagentRouting.SessionOf(row) ?? SessionId;
             if (target != SessionId && client.Subagents.RootOf(target) != SessionId) continue;

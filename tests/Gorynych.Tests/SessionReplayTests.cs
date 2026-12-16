@@ -23,11 +23,19 @@ public sealed class SessionReplayTests
         ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
     };
 
-    static Conductor Service(int entries = 5000) => new(new ConductorOptions
+    static Conductor Service(int entries = 5000, Action<JsonRpcRequest>? onRequest = null) => new(new ConductorOptions
     {
         DataDirectory = TestDirs.New(), ServiceId = "replay-test", AcpV2 = true, JournalMaxEntries = entries,
-    }, [new ScriptedAdapter("fake", (_, request, _) => Task.FromResult<JsonNode?>(
-        request.Method == AcpMethods.Agent.Initialize ? ScriptedAgent.Init(load: true) : new JsonObject()))]);
+    }, [new ScriptedAdapter("fake", (_, request, _) =>
+    {
+        onRequest?.Invoke(request);
+        return Task.FromResult<JsonNode?>(request.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(load: true),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = "new" },
+            _ => new JsonObject(),
+        });
+    })]);
 
     [TestMethod]
     [DataRow(false, false)]
@@ -79,9 +87,164 @@ public sealed class SessionReplayTests
         var expected = (delta ? history.Skip(1) : history).ToList();
         if (v2) expected.Add("replay_complete");
         expected.AddRange(during);
-        if (!v2) expected.Add("available_commands_update");
+        expected.Add("available_commands_update");
         expected.Add("after");
         CollectionAssert.AreEqual(expected.ToArray(), received.ToArray());
+    }
+
+    [TestMethod]
+    public async Task ABlockedTailDoesNotStallPublishesOrAnotherOpen()
+    {
+        await using var conductor = Service();
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        feed.Journal.Append(Update("history", "history"));
+        await using var joining = await Client.ConnectAsync(conductor);
+        var received = Frames(joining);
+        var history = new WriteBlock(joining.Output, "history");
+        var tail = new WriteBlock(joining.Output, "first-tail");
+        var opening = joining.OpenAsync();
+        try
+        {
+            await history.Started.Task.WaitAsync(Wait);
+            await feed.PublishAsync(Update("first-tail", "first-tail"), null, () => { }).WaitAsync(Wait);
+            history.Release.TrySetResult();
+            await tail.Started.Task.WaitAsync(Wait);
+
+            await feed.PublishAsync(Update("second-tail", "second-tail"), null, () => { }).WaitAsync(TimeSpan.FromSeconds(3));
+            await using var other = await Client.ConnectAsync(conductor);
+            var otherReceived = Frames(other);
+            await other.OpenAsync().WaitAsync(TimeSpan.FromSeconds(3));
+            CollectionAssert.AreEqual(new[] { "history", "first-tail", "second-tail" }, otherReceived.ToArray());
+            Assert.IsFalse(opening.IsCompleted);
+        }
+        finally
+        {
+            history.Release.TrySetResult();
+            tail.Release.TrySetResult();
+        }
+        await opening.WaitAsync(Wait);
+        CollectionAssert.AreEqual(new[] { "history", "first-tail", "second-tail" }, received.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task CancellingAbortsANewLoadAndFinishesAnExistingV2Replay(bool reopening, bool inTail)
+    {
+        var requestAfterCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var conductor = Service(onRequest: request =>
+        {
+            if (request.Method == AcpMethods.Agent.SessionNew) requestAfterCancel.TrySetResult();
+        });
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        await using var client = await Client.ConnectAsync(conductor, v2: reopening);
+        if (reopening) await client.OpenAsync().WaitAsync(Wait);
+        feed.Journal.Append(Update("history", "history"));
+        var received = Frames(client);
+        var history = new WriteBlock(client.Output, "history");
+        var tail = new WriteBlock(client.Output, "first-tail");
+        long requestId = 0;
+        client.Rpc.Trace = (direction, frame) =>
+        {
+            if (direction == ">" && JsonNode.Parse(frame) is JsonObject message &&
+                (string?)message["method"] is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume)
+                Interlocked.Exchange(ref requestId, (long)message["id"]!);
+        };
+        var opening = client.OpenAsync();
+        Task<JsonNode?>? barrier = null;
+        try
+        {
+            await history.Started.Task.WaitAsync(Wait);
+            await feed.PublishAsync(Update("first-tail", "first-tail"), null, () => { }).WaitAsync(Wait);
+            if (inTail)
+            {
+                history.Release.TrySetResult();
+                await tail.Started.Task.WaitAsync(Wait);
+            }
+            await feed.PublishAsync(Update("second-tail", "second-tail"), null, () => { }).WaitAsync(Wait);
+
+            await client.Rpc.SendNotificationAsync(AcpMethods.Protocol.CancelRequest, new JsonObject { ["requestId"] = Interlocked.Read(ref requestId) });
+            barrier = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject
+            {
+                ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = "fake" },
+            });
+            // The read loop has dispatched the cancellation before this following request can run.
+            await requestAfterCancel.Task.WaitAsync(Wait);
+        }
+        finally
+        {
+            history.Release.TrySetResult();
+            tail.Release.TrySetResult();
+        }
+
+        if (reopening) await opening.WaitAsync(Wait);
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening.WaitAsync(Wait));
+            Assert.AreEqual(JsonRpcException.RequestCancelled, error.Code);
+        }
+        await barrier!.WaitAsync(Wait);
+        await feed.PublishAsync(Update("after", "after"), null, () => { }).WaitAsync(Wait);
+
+        if (reopening)
+        {
+            await LinkHarness.Until(() => received.Contains("after"), "the reopened watcher still receives live frames");
+            CollectionAssert.AreEqual(new[] { "history", "replay_complete", "first-tail", "second-tail", "after" }, received.ToArray());
+        }
+        else
+        {
+            Assert.AreEqual(0, feed.Clients().Length);
+            CollectionAssert.AreEqual(new[] { "history", "first-tail" }, received.ToArray());
+        }
+    }
+
+    [TestMethod]
+    public async Task AnOversizedTailFailsOnlyThatOpen()
+    {
+        await using var conductor = Service();
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        feed.Journal.Append(Update("history", "history"));
+        await using var client = await Client.ConnectAsync(conductor);
+        var blocked = new WriteBlock(client.Output, "history");
+        var opening = client.OpenAsync();
+        try
+        {
+            await blocked.Started.Task.WaitAsync(Wait);
+            var text = new string('x', SessionFeed.ReplayTailMaxBytes / sizeof(char));
+            await feed.PublishAsync(Update(text, "oversized"), null, () => { }, journal: false).WaitAsync(Wait);
+        }
+        finally { blocked.Release.TrySetResult(); }
+
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening.WaitAsync(Wait));
+        Assert.AreEqual(JsonRpcException.InternalError, error.Code);
+        StringAssert.Contains(error.Message, "Updates arrived too quickly");
+        Assert.AreEqual(0, feed.Clients().Length);
+        await client.OpenAsync().WaitAsync(Wait);
+        Assert.AreEqual(1, feed.Clients().Length, "the same connection can reopen cleanly");
+    }
+
+    sealed class WriteBlock
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public WriteBlock(MeasuredOutput output, string text)
+        {
+            var previous = output.BeforeWrite;
+            var bytes = Encoding.UTF8.GetBytes(text);
+            output.BeforeWrite = async data =>
+            {
+                if (previous is not null) await previous(data);
+                if (data.Span.IndexOf(bytes) < 0) return;
+                Started.TrySetResult();
+                await Release.Task;
+            };
+        }
     }
 
     [TestMethod]
@@ -236,6 +399,7 @@ public sealed class SessionReplayTests
     {
         public TaskCompletionSource? Started { get; set; }
         public Task? Release { get; set; }
+        public Func<ReadOnlyMemory<byte>, Task>? BeforeWrite { get; set; }
         public int Writes { get; private set; }
         public int Flushes { get; private set; }
         public TimeSpan WriteTime { get; private set; }
@@ -256,6 +420,7 @@ public sealed class SessionReplayTests
         {
             Started?.TrySetResult();
             if (Release is { } release) await release.WaitAsync(ct);
+            if (BeforeWrite is { } before) await before(buffer).WaitAsync(ct);
             var start = Stopwatch.GetTimestamp();
             await inner.WriteAsync(buffer, ct);
             WriteTime += Stopwatch.GetElapsedTime(start);

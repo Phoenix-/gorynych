@@ -3552,15 +3552,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
         using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing);
-        // A replay on an already active connection must not interleave with live delivery
-        // while the agent is being opened. The feed attaches again under its publication gate.
-        var paused = client.IsV2 && after is not null && use.Feed.Detach(client, notify: false);
-        try { return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing); }
-        catch
-        {
-            if (paused && !client.Rpc.IsClosed) use.Feed.Attach(client);
-            throw;
-        }
+        return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing);
     }
 
     async Task<JsonNode?> ResumeUnderUseAsync(ClientConnection client, ResumeSessionRequest request, SessionUse use, long? after,

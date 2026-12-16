@@ -194,11 +194,14 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     }
 
     /// <summary>Buffers consecutive notifications using the same newline framing as ordinary writes.</summary>
-    public sealed class NotificationBatch(JsonRpcConnection connection, Action<int> countBytes)
+    public sealed class NotificationBatch(JsonRpcConnection connection, Action<int>? countBytes = null, bool autoFlush = true)
     {
         const int ChunkBytes = 64 * 1024;
         readonly ArrayBufferWriter<byte> bytes = new();
         readonly List<int> frameLengths = [];
+
+        public bool IsEmpty => bytes.WrittenCount == 0;
+        public bool IsFull => bytes.WrittenCount >= ChunkBytes;
 
         public Task AddAsync(string method, JsonNode? parameters)
         {
@@ -209,7 +212,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
                 message.WriteTo(writer, WireOptions);
             bytes.Write(NewLine);
             frameLengths.Add(bytes.WrittenCount - start);
-            return bytes.WrittenCount >= ChunkBytes ? FlushAsync() : Task.CompletedTask;
+            return autoFlush && IsFull ? FlushAsync() : Task.CompletedTask;
         }
 
         public async Task FlushAsync()
@@ -219,7 +222,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             var offset = 0;
             foreach (var length in frameLengths)
             {
-                countBytes(length);
+                countBytes?.Invoke(length);
                 if (connection.Trace is { } trace)
                     trace(">", Encoding.UTF8.GetString(bytes.WrittenSpan.Slice(offset, length - NewLine.Length)));
                 offset += length;
