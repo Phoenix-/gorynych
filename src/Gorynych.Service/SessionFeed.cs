@@ -496,9 +496,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         }
     }
 
-    /// <summary>The updates collected since <see cref="BeginReplay"/>, and whether older ones were dropped.</summary>
+    /// <summary>The bytes collected before replay-buffer eviction.</summary>
     public long ReplayInputBytes { get { lock (clientsGate) return replayInputBytes; } }
 
+    /// <summary>The updates collected since <see cref="BeginReplay"/>, and whether older ones were dropped.</summary>
     public (List<JsonObject> Updates, bool Dropped) EndReplay()
     {
         lock (clientsGate)
