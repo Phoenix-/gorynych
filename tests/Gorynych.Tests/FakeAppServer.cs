@@ -529,6 +529,9 @@ sealed class FakeAppServer
             var body = text.IndexOf('\n');
             if (body >= 0 && body < footer) text = text[(body + 1)..footer];
         }
+        // A report contains service guidance (including "Do not wait") and
+        // another turn's output. Neither is a script for this turn.
+        if (text.StartsWith("[Report · ", StringComparison.Ordinal)) text = "";
         var status = "completed";
         JsonObject? error = null;
         await Notify("turn/started", new JsonObject { ["threadId"] = t.Id, ["turn"] = new JsonObject { ["id"] = turnId, ["items"] = new JsonArray(), ["status"] = "inProgress" } });
