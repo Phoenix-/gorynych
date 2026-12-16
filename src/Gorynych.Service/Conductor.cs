@@ -1670,6 +1670,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     KeptHostSeen = store.Get(id)?.HostSeen,
+                    ReplayClock = options.Time,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
                 feed.CleanupActivity(options.Time.GetUtcNow());

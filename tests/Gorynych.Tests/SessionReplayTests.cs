@@ -23,9 +23,9 @@ public sealed class SessionReplayTests
         ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
     };
 
-    static Conductor Service(int entries = 5000, Action<JsonRpcRequest>? onRequest = null) => new(new ConductorOptions
+    static Conductor Service(int entries = 5000, Action<JsonRpcRequest>? onRequest = null, TimeProvider? time = null) => new(new ConductorOptions
     {
-        DataDirectory = TestDirs.New(), ServiceId = "replay-test", AcpV2 = true, JournalMaxEntries = entries,
+        DataDirectory = TestDirs.New(), ServiceId = "replay-test", AcpV2 = true, JournalMaxEntries = entries, Time = time ?? TimeProvider.System,
     }, [new ScriptedAdapter("fake", (_, request, _) =>
     {
         onRequest?.Invoke(request);
@@ -90,6 +90,110 @@ public sealed class SessionReplayTests
         expected.Add("available_commands_update");
         expected.Add("after");
         CollectionAssert.AreEqual(expected.ToArray(), received.ToArray());
+    }
+
+    static JsonObject Commands(string name) => new()
+    {
+        ["sessionUpdate"] = "available_commands_update",
+        ["availableCommands"] = new JsonArray(new JsonObject { ["name"] = name, ["description"] = "test" }),
+    };
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task TheLatestCommandsFrameEndsReplayBeforeLiveDelivery(bool v2)
+    {
+        await using var conductor = Service();
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        feed.Journal.Append(Update("history", "history"));
+        await using var client = await Client.ConnectAsync(conductor, v2);
+        var received = Frames(client);
+        var lists = new ConcurrentQueue<string>();
+        client.Rpc.Trace = (direction, text) =>
+        {
+            if (direction == "<" && JsonNode.Parse(text)?["params"]?["update"] is JsonObject update &&
+                (string?)update["sessionUpdate"] == "available_commands_update")
+                lists.Enqueue((string)update["availableCommands"]![0]!["name"]!);
+        };
+        var history = new WriteBlock(client.Output, "history");
+        var commands = new WriteBlock(client.Output, "latest-commands");
+        var open = client.OpenAsync();
+        Task? live = null;
+        try
+        {
+            await history.Started.Task.WaitAsync(Wait);
+            await feed.PublishCommandsAsync(Commands("old-commands")).WaitAsync(Wait);
+            await feed.PublishAsync(Update("tail", "tail"), null, () => { }).WaitAsync(Wait);
+            await feed.PublishCommandsAsync(Commands("latest-commands")).WaitAsync(Wait);
+            history.Release.TrySetResult();
+
+            await commands.Started.Task.WaitAsync(Wait);
+            live = feed.PublishAsync(Update("live-after-handoff", "live"), null, () => { });
+            Assert.IsFalse(live.IsCompleted, "no live publisher can enter between the last commands frame and attachment");
+        }
+        finally
+        {
+            history.Release.TrySetResult();
+            commands.Release.TrySetResult();
+        }
+        await open.WaitAsync(Wait);
+        await live!.WaitAsync(Wait);
+        await LinkHarness.Until(() => received.Contains("live-after-handoff"), "live update after the commands handoff");
+        CollectionAssert.AreEqual(new[] { "latest-commands" }, lists.ToArray());
+        var expected = new List<string> { "history" };
+        if (v2) expected.Add("replay_complete");
+        expected.AddRange(["tail", "available_commands_update", "live-after-handoff"]);
+        CollectionAssert.AreEqual(expected.ToArray(), received.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ABlockedHandoffTimesOutEvenWithoutTailRows(bool v2)
+    {
+        var time = new ManualTime();
+        await using var conductor = Service(time: time);
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        await feed.PublishCommandsAsync(Commands("initial-commands"));
+        await using var client = await Client.ConnectAsync(conductor, v2);
+        var output = new WriteBlock(client.Output, v2 ? "state_update" : "initial-commands");
+        var open = client.OpenAsync();
+        try
+        {
+            await output.Started.Task.WaitAsync(Wait);
+            if (v2)
+            {
+                await feed.PublishCommandsAsync(Commands("changed-during-state")).WaitAsync(Wait);
+                time.Advance(TimeSpan.FromSeconds(15)); // the overall drain deadline with no pending rows
+            }
+            else time.Advance(TimeSpan.FromSeconds(1)); // the gate's final command write budget
+
+            await Assert.ThrowsExactlyAsync<IOException>(() => open.WaitAsync(Wait));
+            Assert.AreEqual(0, feed.Clients().Length);
+            await using var another = await Client.ConnectAsync(conductor);
+            await another.OpenAsync().WaitAsync(Wait);
+            Assert.AreEqual(1, feed.Clients().Length);
+        }
+        finally { output.Release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    public async Task AnOversizedCommandsFrameFailsBeforeAttaching()
+    {
+        await using var conductor = Service();
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        await feed.PublishCommandsAsync(Commands(new string('x', 64 * 1024)));
+        await using var client = await Client.ConnectAsync(conductor);
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.OpenAsync().WaitAsync(Wait));
+        StringAssert.Contains(error.Message, "commands list is too large");
+        Assert.AreEqual(0, feed.Clients().Length);
+
+        await feed.PublishCommandsAsync(Commands("status"));
+        await client.OpenAsync().WaitAsync(Wait);
+        Assert.AreEqual(1, feed.Clients().Length);
     }
 
     [TestMethod]

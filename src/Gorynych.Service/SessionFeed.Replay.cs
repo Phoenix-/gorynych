@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
@@ -10,6 +9,11 @@ internal sealed partial class SessionFeed
 {
     internal const int ReplayTailMaxBytes = 8 * 1024 * 1024;
     const int ReplayTailMaxRows = 4096;
+    static readonly TimeSpan CommandHandoffTimeout = TimeSpan.FromSeconds(1);
+    internal TimeProvider ReplayClock { get; init; } = TimeProvider.System;
+
+    static JsonRpcException ReplayDrainExpired() => new(JsonRpcException.InternalError,
+        "The replay handoff timed out. Open the session again to catch up.");
 
     sealed record ReplayRow(string Update, string? Model, bool History, bool NonIdleOnly)
     {
@@ -193,81 +197,20 @@ internal sealed partial class SessionFeed
                 if (Retired || !await WriteClientAsync(client, batch.FlushAsync())) return snapshot.Position;
             }
 
-            // Replay completion precedes every live frame, including those captured while
-            // the history was being sent.
-            ct.ThrowIfCancellationRequested();
-            tail.Check();
-            if (Retired) return snapshot.Position;
-            using (timing.Measure(OpenPhase.Journal))
-                if (v2Replay && !await SendReplayCompleteAsync(client, replayed, ct)) return snapshot.Position;
-
-            batch = new JsonRpcConnection.NotificationBatch(client.Rpc, timing.CountFrame, autoFlush: false);
-            var finalState = new JsonRpcConnection.NotificationBatch(client.Rpc, autoFlush: false);
-            var sentState = false;
-            JsonNode? sentCommands = null;
-            var drainStarted = Stopwatch.GetTimestamp();
-            while (true)
+            // The deadline covers the entire handoff, including replay_complete, snapshots,
+            // and rounds with no journal rows. Only an in-flight write ignores request cancel.
+            using var timeout = new CancellationTokenSource(SendTimeout, ReplayClock);
+            using var drain = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+            try
             {
-                using (timing.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct);
-                try
-                {
-                    using var phase = timing.Measure(OpenPhase.Journal);
-                    ct.ThrowIfCancellationRequested();
-                    tail.Check();
-                    if (Retired || client.Rpc.IsClosed) return snapshot.Position;
-                    if (!tail.IsEmpty && Stopwatch.GetElapsedTime(drainStarted) >= SendTimeout)
-                        throw new JsonRpcException(JsonRpcException.InternalError,
-                            "The replay could not catch up with live updates. Open the session again to catch up.");
-
-                    // Project a chunk under the gate, where the subagent and foreground
-                    // state are stable. The deferred batch cannot write to the pipe here.
-                    while (!tail.IsEmpty && !batch.IsFull)
-                    {
-                        var row = tail.Take();
-                        if (row.NonIdleOnly && !client.HasNonIdleV2State(SessionId)) continue;
-                        await SendUpdateAsync(client, JsonNode.Parse(row.Update)!,
-                            row.Model is null ? null : JsonNode.Parse(row.Model)!.AsObject(),
-                            history: row.History && client.IsV2, batch: batch);
-                    }
-
-                    if (tail.IsEmpty && !batch.IsFull)
-                    {
-                        if (client.IsV2 && !sentState)
-                        {
-                            await QueueResumeStateAsync(client, source, finalState);
-                            sentState = true;
-                        }
-                        if (!client.IsV2 || client.IsV2Bridge || tail.CommandsChanged)
-                        {
-                            var list = commands ?? journaledCommands;
-                            if (list is not null && !ReferenceEquals(sentCommands, list))
-                            {
-                                await SendUpdateAsync(client, list, batch: finalState);
-                                sentCommands = list;
-                            }
-                        }
-                    }
-
-                    // A round with nothing to flush commits attachment atomically with the
-                    // last tail check. Any later update goes through ordinary live fan-out.
-                    if (batch.IsEmpty && finalState.IsEmpty)
-                    {
-                        var position = Journal.LastPosition;
-                        ct.ThrowIfCancellationRequested();
-                        Attach(client);
-                        lock (clientsGate) replayTails.Remove(client);
-                        attached = true;
-                        return position;
-                    }
-                }
-                finally { gate.Release(); }
-
-                using (timing.Measure(OpenPhase.Journal))
-                {
-                    if (!await WriteClientAsync(client, batch.FlushAsync())) return snapshot.Position;
-                    ct.ThrowIfCancellationRequested();
-                    if (!await WriteClientAsync(client, finalState.FlushAsync())) return snapshot.Position;
-                }
+                var position = await DrainReplayAsync(client, tail, v2Replay ? replayed : null,
+                    source, journaledCommands, drain.Token, timeout.Token, timing);
+                attached = position is not null;
+                return position ?? snapshot.Position;
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw ReplayDrainExpired();
             }
         }
         finally
@@ -281,13 +224,160 @@ internal sealed partial class SessionFeed
         }
     }
 
-    async Task QueueResumeStateAsync(ClientConnection client, JsonRpcConnection? source, JsonRpcConnection.NotificationBatch batch)
+    async Task<long?> DrainReplayAsync(ClientConnection client, ReplayTail tail, HashSet<string>? replayed,
+        JsonRpcConnection? source, JsonNode? journaledCommands, CancellationToken ct, CancellationToken timeout, SessionOpenTiming timing)
     {
-        foreach (var (update, observedFrom) in subagentStates.Values)
-            if (ReferenceEquals(observedFrom, source)) await SendV2UpdateAsync(client, update, batch: batch);
-        await SendV2UpdateAsync(client, CurrentV2State(), snapshot: true, batch: batch);
-        if (client.IsV2Bridge)
-            await SendV2UpdateAsync(client, V2ClientProjection.ConfigurationUpdate(State()), batch: batch);
+        var stateBatch = new JsonRpcConnection.NotificationBatch(client.Rpc, autoFlush: false);
+        ct.ThrowIfCancellationRequested();
+        tail.Check();
+        if (Retired) return null;
+        if (replayed is not null)
+        {
+            // Historical replay ends before there is any live delivery.
+            using var phase = timing.Measure(OpenPhase.Journal);
+            foreach (var target in replayed.Append(SessionId))
+            {
+                ct.ThrowIfCancellationRequested();
+                await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" }, target: target, batch: stateBatch);
+                if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
+            }
+            if (!await FlushReplayAsync(client, stateBatch, timeout)) return null;
+        }
+
+        var batch = new JsonRpcConnection.NotificationBatch(client.Rpc, timing.CountFrame, autoFlush: false);
+        var sentChildren = !client.IsV2;
+        var sentState = !client.IsV2;
+        JsonNode? preparedCommands = null;
+        JsonRpcConnection.NotificationBatch? commandFrame = null;
+        while (true)
+        {
+            JsonObject[]? children = null;
+            JsonObject? foreground = null;
+            JsonObject? configuration = null;
+            JsonNode? prepareCommands = null;
+            bool rebuildCommands = false;
+            using (timing.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct);
+            try
+            {
+                using var phase = timing.Measure(OpenPhase.Journal);
+                ct.ThrowIfCancellationRequested();
+                tail.Check();
+                if (Retired || client.Rpc.IsClosed) return null;
+
+                // Prepare one chunk under the gate, where the subagent and foreground
+                // state are stable. None of these writes touches the pipe.
+                while (!tail.IsEmpty && !batch.IsFull)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var row = tail.Take();
+                    if (row.NonIdleOnly && !client.HasNonIdleV2State(SessionId)) continue;
+                    await SendUpdateAsync(client, JsonNode.Parse(row.Update)!,
+                        row.Model is null ? null : JsonNode.Parse(row.Model)!.AsObject(),
+                        history: row.History && client.IsV2, batch: batch);
+                }
+
+                if (batch.IsEmpty)
+                {
+                    if (!sentChildren)
+                    {
+                        // Stored snapshots are owned by the feed and replaced as whole objects.
+                        children = subagentStates.Values.Where(state => ReferenceEquals(state.Source, source))
+                            .Select(state => state.Update).ToArray();
+                        sentChildren = true;
+                    }
+                    else if (!sentState)
+                    {
+                        foreground = CurrentV2State();
+                        CompleteV2State(foreground);
+                        FilterV2Background(client, foreground);
+                        client.RememberV2State(SessionId, foreground);
+                        v2StateChanged.TrySetResult();
+                        v2StateChanged = NewSignal();
+                        if (client.IsV2Bridge) configuration = State();
+                        sentState = true;
+                    }
+                    else
+                    {
+                        var latest = !client.IsV2 || client.IsV2Bridge || tail.CommandsChanged
+                            ? commands ?? journaledCommands : null;
+                        if (!ReferenceEquals(preparedCommands, latest))
+                        {
+                            prepareCommands = latest;
+                            rebuildCommands = true;
+                        }
+                        else
+                        {
+                            // The last tail write has flushed. Send the one current commands
+                            // frame and attach before another publisher can enter the gate.
+                            if (commandFrame is not null)
+                            {
+                                if (commandFrame.IsFull)
+                                    throw new JsonRpcException(JsonRpcException.InternalError,
+                                        "The commands list is too large to finish replaying this session.");
+                                using var shortWrite = new CancellationTokenSource(CommandHandoffTimeout, ReplayClock);
+                                using var handoff = CancellationTokenSource.CreateLinkedTokenSource(timeout, shortWrite.Token);
+                                if (!await FlushReplayAsync(client, commandFrame, handoff.Token)) return null;
+                            }
+                            var position = Journal.LastPosition;
+                            ct.ThrowIfCancellationRequested();
+                            Attach(client);
+                            lock (clientsGate) replayTails.Remove(client);
+                            return position;
+                        }
+                    }
+                }
+            }
+            finally { gate.Release(); }
+
+            using (timing.Measure(OpenPhase.Journal))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!await FlushReplayAsync(client, batch, timeout)) return null;
+                if (children is not null)
+                    foreach (var child in children)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await SendV2UpdateAsync(client, child, snapshot: true, batch: stateBatch);
+                        if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
+                    }
+                if (foreground is not null)
+                {
+                    await stateBatch.AddAsync(AcpMethods.Client.SessionUpdate, Notification(foreground));
+                    if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
+                    if (configuration is not null)
+                        await SendV2UpdateAsync(client, V2ClientProjection.ConfigurationUpdate(configuration), batch: stateBatch);
+                }
+                if (!await FlushReplayAsync(client, stateBatch, timeout)) return null;
+                if (rebuildCommands)
+                {
+                    commandFrame = null;
+                    if (prepareCommands is not null)
+                    {
+                        commandFrame = new JsonRpcConnection.NotificationBatch(client.Rpc, autoFlush: false);
+                        await SendUpdateAsync(client, prepareCommands, batch: commandFrame);
+                    }
+                    preparedCommands = prepareCommands;
+                }
+            }
+        }
+    }
+
+    async Task<bool> FlushReplayAsync(ClientConnection client, JsonRpcConnection.NotificationBatch batch, CancellationToken timeout)
+    {
+        if (timeout.IsCancellationRequested) throw ReplayDrainExpired();
+        if (batch.IsEmpty) return true;
+        try
+        {
+            await batch.FlushAsync().WaitAsync(timeout);
+            return true;
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            // A partial frame may be on the pipe. Close it before another write can follow.
+            ClientWriteFailed(client, new TimeoutException());
+            throw ReplayDrainExpired();
+        }
+        catch (IOException error) { return ClientWriteFailed(client, error); }
     }
 
     async Task<bool> ReplayV1AssociationsAsync(ClientConnection client, IEnumerable<JsonNode> rows,
@@ -305,16 +395,5 @@ internal sealed partial class SessionFeed
             if (!await SendUpdateAsync(client, association, batch: batch)) return false;
         }
         return true;
-    }
-
-    async Task<bool> SendReplayCompleteAsync(ClientConnection client, HashSet<string> targets, CancellationToken ct)
-    {
-        foreach (var target in targets)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (!await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" }, target: target)) return false;
-        }
-        ct.ThrowIfCancellationRequested();
-        return await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" });
     }
 }

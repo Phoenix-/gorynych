@@ -608,9 +608,9 @@ connection. For a history import they describe the page in the reply and its wir
 line also records when an open reuses a live session, is the first attempt for that session
 since service start, or ends with an error or cancellation. The service streams a journal
 snapshot in chunks while other clients can receive live updates. The opening client receives
-the updates published during replay before it joins the live stream. If the pending updates
-exceed the replay buffer or the replay cannot catch up with live traffic, the service fails
-that open so the client can try again.
+the updates published during replay before it joins the live stream. The current commands
+list, when sent, closes the replay handoff. If the pending updates exceed the replay buffer
+or the handoff runs out of time, the client can retry the failed open.
 
 - **"claude was not found on PATH"**, likewise for `kimi`, `codex`, `dsh` and `node`. The service looks agents up
   on the `PATH` it inherited from whoever started it, usually Zed through the bridge. Install the
