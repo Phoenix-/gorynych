@@ -965,7 +965,13 @@ internal sealed partial class AhpFace
                 throw new AhpError(JsonRpcErrorCodes.InternalError, $"Session {s.SessionId} could not be deleted: {e.Message}");
             }
         lock (gate)
-            if (sessions.TryGetValue(p.Channel, out var now) && now == s) RemoveSession(s, deleted: true);
+            if (sessions.TryGetValue(p.Channel, out var now) && now == s)
+            {
+                RemoveSession(s, deleted: true);
+                // A list read before this deletion can still contain the session.
+                listDeletionVersion++;
+                if (listing) listAgain = true;
+            }
         return Null;
     }
 
