@@ -249,21 +249,46 @@ public sealed partial class AhpFaceTests
         rig.Kimi.ReportsModels = true;
         await using var vscode = await rig.ConnectAsync();
         var (_, chatUri, id) = await CreateAsync(rig, vscode, "kimi");
+        var conductorMethods = new List<string>();
+        var rpc = rig.Service.Feed(id).Clients().Single().Rpc;
+        rpc.Trace = (direction, frame) =>
+        {
+            if (direction != "<") return;
+            var message = JsonNode.Parse(frame);
+            if (message?["params"] is JsonObject parameters && (string?)parameters["sessionId"] == id &&
+                (string?)message["method"] is { } method)
+                lock (conductorMethods) conductorMethods.Add(method);
+        };
+
+        var settingModel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseModel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Kimi.OnSetConfig = async (option, _) =>
+        {
+            if (option == "model")
+            {
+                settingModel.TrySetResult();
+                await releaseModel.Task;
+            }
+            return false;
+        };
+
         bool Cancelled() { lock (rig.Kimi.Adapter.Methods) return rig.Kimi.Adapter.Methods.Contains(AcpMethods.Agent.SessionCancel); }
         rig.Kimi.DuringPrompt = (_, _) => LinkHarness.Until(Cancelled, "the cancel reached the agent");
+        try
+        {
+            await Send(vscode, chatUri, "t1", "Go big", new ModelSelection { Id = "large" });
+            await settingModel.Task.WaitAsync(Wait);
+            await vscode.Client.DispatchAsync(chatUri, new StateAction(new ChatTurnCancelledAction { TurnId = "t1", Duration = 0 }), null, CancellationToken.None);
+            await LinkHarness.Until(() => rig.Face.Settling(id), "the face accepted the cancel while setting the model");
+        }
+        finally { releaseModel.TrySetResult(); }
 
-        // The model is set first, a round trip: a cancel sent meanwhile must not overtake the prompt, or the
-        // conductor, which cancels only the prompts that came before a cancel, would run the prompt after it.
-        await Send(vscode, chatUri, "t1", "Go big", new ModelSelection { Id = "large" });
-        await vscode.Client.DispatchAsync(chatUri, new StateAction(new ChatTurnCancelledAction { TurnId = "t1", Duration = 0 }), null, CancellationToken.None);
-        await TurnEndedAsync(vscode, chatUri, "t1");
-        await LinkHarness.Until(() => !rig.Face.Settling(id), "the cancelled turn ended in its agent too");
-        string[] methods;
-        lock (rig.Kimi.Adapter.Methods) methods = [.. rig.Kimi.Adapter.Methods];
-        var prompt = Array.LastIndexOf(methods, AcpMethods.Agent.SessionPrompt);
-        var cancel = Array.LastIndexOf(methods, AcpMethods.Agent.SessionCancel);
-        Assert.IsTrue(cancel >= 0, string.Join(", ", methods));
-        Assert.IsTrue(prompt < cancel, $"a prompt the agent got came before the cancel: {string.Join(", ", methods)}");
+        // A prompt cancelled before handoff may never reach the agent. Check the
+        // order at the conductor and wait for the adapter to observe the cancel.
+        await LinkHarness.Until(() => Cancelled() && !rig.Face.Settling(id), "the cancel reached the agent and the turn settled");
+        lock (conductorMethods)
+            CollectionAssert.AreEqual(new[] { AcpMethods.Agent.SessionSetConfigOption, AcpMethods.Agent.SessionPrompt, AcpMethods.Agent.SessionCancel },
+                conductorMethods);
     }
 
     [TestMethod]
