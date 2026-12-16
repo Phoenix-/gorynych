@@ -3534,7 +3534,7 @@ public sealed partial class Conductor : IAsyncDisposable
             timing.JournalFallback = true;
             response = [];
         }
-        var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex", timing);
+        var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex", ct, timing);
         await NoticeOnOpenAsync(feed, client);
         return WithLinkState(response, feed, position, host.SteersOn(host.RouteOf(record.SessionId)?.Rpc));
     }

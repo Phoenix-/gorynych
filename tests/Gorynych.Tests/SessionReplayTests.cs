@@ -1,0 +1,303 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class SessionReplayTests
+{
+    const string Session = "replay";
+    static readonly TimeSpan Wait = TimeSpan.FromSeconds(30);
+    public TestContext TestContext { get; set; } = null!;
+
+    static JsonObject Update(string text, string id) => new()
+    {
+        ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = id,
+        ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+    };
+
+    static Conductor Service(int entries = 5000) => new(new ConductorOptions
+    {
+        DataDirectory = TestDirs.New(), ServiceId = "replay-test", AcpV2 = true, JournalMaxEntries = entries,
+    }, [new ScriptedAdapter("fake", (_, request, _) => Task.FromResult<JsonNode?>(
+        request.Method == AcpMethods.Agent.Initialize ? ScriptedAgent.Init(load: true) : new JsonObject()))]);
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    public async Task LivePublishesDoNotWaitForReplayAndJoinItInOrder(bool v2, bool delta)
+    {
+        await using var conductor = Service(entries: 16);
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        await using var warm = await Client.ConnectAsync(conductor);
+        var liveWatcher = Frames(warm);
+        await warm.OpenAsync().WaitAsync(Wait);
+        string[] history = ["old-1", "old-2", "old-3", "old-4"];
+        feed.Journal.AppendMany(history.Select(text => (JsonNode)Update(text, text)).ToArray());
+
+        await using var joining = await Client.ConnectAsync(conductor, v2);
+        var received = Frames(joining);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        joining.Output.Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        joining.Output.Release = release.Task;
+        var open = joining.OpenAsync(delta);
+        string[] during = Enumerable.Range(1, 20).Select(i => $"during-{i}").ToArray();
+        try
+        {
+            await joining.Output.Started.Task.WaitAsync(Wait);
+            foreach (var text in during)
+                await feed.PublishAsync(Update(text, text), null, () => { }).WaitAsync(TimeSpan.FromSeconds(3));
+            await feed.PublishCommandsAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "available_commands_update",
+                ["availableCommands"] = new JsonArray(new JsonObject { ["name"] = "status", ["description"] = "status" }),
+            }).WaitAsync(Wait);
+            await LinkHarness.Until(() => liveWatcher.Contains(during[^1]), "existing watcher gets live updates while replay is blocked");
+            Assert.IsFalse(open.IsCompleted);
+            Assert.AreEqual(0, received.Count, "the joining client is still blocked at its first write");
+            Assert.IsFalse(feed.Journal.ReadAll().Any(row => (string?)row["content"]?["text"] == during[0]),
+                "the first concurrent update has already fallen off the journal");
+        }
+        finally { release.TrySetResult(); }
+
+        var answer = await open.WaitAsync(Wait);
+        var position = feed.Journal.LastPosition;
+        if (!v2)
+            Assert.AreEqual(SessionJournal.FormatPosition(position), (string?)answer?["_meta"]?[GorynychProtocol.MetaPosition]);
+        await feed.PublishAsync(Update("after", "after"), null, () => { }).WaitAsync(Wait);
+        await LinkHarness.Until(() => received.Contains("after"), "joining client gets the live update after attachment");
+
+        var expected = (delta ? history.Skip(1) : history).ToList();
+        if (v2) expected.Add("replay_complete");
+        expected.AddRange(during);
+        if (!v2) expected.Add("available_commands_update");
+        expected.Add("after");
+        CollectionAssert.AreEqual(expected.ToArray(), received.ToArray());
+    }
+
+    [TestMethod]
+    public async Task ASessionRetiredDuringReplayIsNotAttached()
+    {
+        await using var conductor = Service();
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        feed.Journal.AppendMany(Enumerable.Range(0, 100)
+            .Select(i => (JsonNode)Update(new string('x', 2048), i.ToString())).ToArray());
+        await using var client = await Client.ConnectAsync(conductor);
+        var received = Frames(client);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Output.Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Output.Release = release.Task;
+        var opening = client.OpenAsync();
+        try
+        {
+            await client.Output.Started.Task.WaitAsync(Wait);
+            feed.Retire();
+        }
+        finally { release.TrySetResult(); }
+        await opening.WaitAsync(Wait);
+        Assert.IsTrue(received.Count < 100, "at most the in-flight chunk was sent");
+        Assert.AreEqual(0, feed.Clients().Length);
+    }
+
+    static ConcurrentQueue<string> Frames(Client client)
+    {
+        var received = new ConcurrentQueue<string>();
+        client.Rpc.NotificationHandler = (method, parameters) =>
+        {
+            if (method == AcpMethods.Client.SessionUpdate && parameters?["update"] is JsonObject update)
+            {
+                var kind = (string?)update["sessionUpdate"];
+                if (kind == "agent_message_chunk" && update["content"]?["text"] is JsonValue text)
+                    received.Enqueue(text.GetValue<string>());
+                else if (kind is "replay_complete" or "available_commands_update")
+                    received.Enqueue(kind);
+            }
+            return Task.CompletedTask;
+        };
+        return received;
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task MeasureReplay(bool slow)
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_REPLAY_BENCH") != "1")
+            Assert.Inconclusive("Set GORYNYCH_REPLAY_BENCH=1 to run the replay benchmark.");
+        await using var conductor = Service(entries: 6000);
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        await using var warm = await Client.ConnectAsync(conductor);
+        await warm.OpenAsync();
+        feed.Journal.AppendMany(Enumerable.Range(0, 5000).Select(i => (JsonNode)Update(new string('x', 240), i.ToString())).ToArray());
+
+        var start = Stopwatch.GetTimestamp();
+        var rows = feed.Journal.ReadAll();
+        var read = Stopwatch.GetElapsedTime(start);
+        start = Stopwatch.GetTimestamp();
+        foreach (var row in rows)
+            _ = Encoding.UTF8.GetBytes(new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["method"] = AcpMethods.Client.SessionUpdate,
+                ["params"] = new JsonObject { ["sessionId"] = Session, ["update"] = row.DeepClone() },
+            }.ToJsonString(AcpJson.TextOptions));
+        var serialize = Stopwatch.GetElapsedTime(start);
+
+        await using var reader = await Client.ConnectAsync(conductor, slow: slow, namedPipe: true);
+        reader.Output.Reset();
+        reader.Output.Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        start = Stopwatch.GetTimestamp();
+        var open = reader.OpenAsync();
+        await reader.Output.Started.Task.WaitAsync(Wait);
+        var liveStart = Stopwatch.GetTimestamp();
+        await feed.PublishAsync(Update("live", "live"), null, () => { }).WaitAsync(Wait);
+        var live = Stopwatch.GetElapsedTime(liveStart);
+        await open.WaitAsync(Wait);
+        TestContext.WriteLine($"slow={slow}: total={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F1} ms, " +
+            $"journal read/projection={read.TotalMilliseconds:F1} ms, standalone frame serialization={serialize.TotalMilliseconds:F1} ms, " +
+            $"writes={reader.Output.Writes} ({reader.Output.WriteTime.TotalMilliseconds:F1} ms), " +
+            $"flushes={reader.Output.Flushes} ({reader.Output.FlushTime.TotalMilliseconds:F1} ms), live publish={live.TotalMilliseconds:F1} ms");
+    }
+
+    sealed class Client(JsonRpcConnection rpc, Task serving, MeasuredOutput output, bool v2) : IAsyncDisposable
+    {
+        public JsonRpcConnection Rpc => rpc;
+        public MeasuredOutput Output => output;
+
+        public Task<JsonNode?> OpenAsync(bool delta = false)
+        {
+            var parameters = new JsonObject { ["sessionId"] = Session, ["cwd"] = Path.GetTempPath() };
+            if (v2) parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
+            if (delta) parameters["_meta"] = new JsonObject
+            {
+                [GorynychProtocol.MetaReplayFrom] = new JsonObject { ["type"] = GorynychProtocol.ReplayAfterMark, ["mark"] = "1" },
+            };
+            return rpc.SendRequestAsync(v2 || delta ? AcpMethods.Agent.SessionResume : AcpMethods.Agent.SessionLoad, parameters);
+        }
+
+        public static async Task<Client> ConnectAsync(Conductor conductor, bool v2 = false, bool slow = false, bool namedPipe = false)
+        {
+            var link = new DuplexLink();
+            var agent = link.AgentEnd;
+            var client = link.ClientEnd;
+            if (namedPipe)
+            {
+                var name = $"gorynych-replay-bench-{Guid.NewGuid():N}";
+                var server = PipeListener.Create(name);
+                var peer = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+                try { await Task.WhenAll(server.WaitForConnectionAsync(), peer.ConnectAsync(5000)).WaitAsync(Wait); }
+                catch
+                {
+                    await server.DisposeAsync();
+                    await peer.DisposeAsync();
+                    throw;
+                }
+                (agent, client) = ((server, server), (peer, peer));
+            }
+            var output = new MeasuredOutput(agent.Output);
+            var serving = conductor.ServeClientAsync(agent.Input, output, "replay");
+            var rpc = new JsonRpcConnection(slow ? new SlowInput(client.Input) : client.Input, client.Output, "replay");
+            var result = new Client(rpc, serving, output, v2);
+            try
+            {
+                rpc.Start();
+                await rpc.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject
+                {
+                    ["protocolVersion"] = v2 ? 2 : 1,
+                    [v2 ? "info" : "clientInfo"] = new JsonObject { ["name"] = "test", ["version"] = "1" },
+                }).WaitAsync(Wait);
+                return result;
+            }
+            catch
+            {
+                await result.DisposeAsync();
+                throw;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await rpc.DisposeAsync();
+            await serving.WaitAsync(Wait);
+        }
+    }
+
+    sealed class MeasuredOutput(Stream inner) : Stream
+    {
+        public TaskCompletionSource? Started { get; set; }
+        public Task? Release { get; set; }
+        public int Writes { get; private set; }
+        public int Flushes { get; private set; }
+        public TimeSpan WriteTime { get; private set; }
+        public TimeSpan FlushTime { get; private set; }
+        public void Reset() { Writes = Flushes = 0; WriteTime = FlushTime = default; }
+        public override bool CanRead => false;
+        public override bool CanWrite => true;
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        {
+            Started?.TrySetResult();
+            if (Release is { } release) await release.WaitAsync(ct);
+            var start = Stopwatch.GetTimestamp();
+            await inner.WriteAsync(buffer, ct);
+            WriteTime += Stopwatch.GetElapsedTime(start);
+            Writes++;
+        }
+        public override async Task FlushAsync(CancellationToken ct)
+        {
+            var start = Stopwatch.GetTimestamp();
+            await inner.FlushAsync(ct);
+            FlushTime += Stopwatch.GetElapsedTime(start);
+            Flushes++;
+        }
+    }
+
+    sealed class SlowInput(Stream inner) : Stream
+    {
+        const int BytesPerDelay = 16 * 1024;
+        int sinceDelay;
+
+        public override bool CanRead => true;
+        public override bool CanWrite => false;
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            // Rate-limit bytes rather than reads. A reader must not become faster just
+            // because the service happened to send the same bytes in fewer write calls.
+            var read = await inner.ReadAsync(buffer[..Math.Min(buffer.Length, BytesPerDelay - sinceDelay)], ct);
+            sinceDelay += read;
+            if (sinceDelay == BytesPerDelay)
+            {
+                sinceDelay = 0;
+                await Task.Delay(2, ct);
+            }
+            return read;
+        }
+    }
+}

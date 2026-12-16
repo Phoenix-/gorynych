@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
@@ -192,6 +193,42 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         return WriteAsync(message, countBytes);
     }
 
+    /// <summary>Buffers consecutive notifications using the same newline framing as ordinary writes.</summary>
+    public sealed class NotificationBatch(JsonRpcConnection connection, Action<int> countBytes)
+    {
+        const int ChunkBytes = 64 * 1024;
+        readonly ArrayBufferWriter<byte> bytes = new();
+        readonly List<int> frameLengths = [];
+
+        public Task AddAsync(string method, JsonNode? parameters)
+        {
+            var message = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
+            if (parameters is not null) message["params"] = parameters;
+            var start = bytes.WrittenCount;
+            using (var writer = new Utf8JsonWriter(bytes, new JsonWriterOptions { Encoder = WireOptions.Encoder }))
+                message.WriteTo(writer, WireOptions);
+            bytes.Write(NewLine);
+            frameLengths.Add(bytes.WrittenCount - start);
+            return bytes.WrittenCount >= ChunkBytes ? FlushAsync() : Task.CompletedTask;
+        }
+
+        public async Task FlushAsync()
+        {
+            if (bytes.WrittenCount == 0) return;
+            await connection.WriteFramesAsync(bytes.WrittenMemory, appendNewLine: false, commit: null).ConfigureAwait(false);
+            var offset = 0;
+            foreach (var length in frameLengths)
+            {
+                countBytes(length);
+                if (connection.Trace is { } trace)
+                    trace(">", Encoding.UTF8.GetString(bytes.WrittenSpan.Slice(offset, length - NewLine.Length)));
+                offset += length;
+            }
+            bytes.Clear();
+            frameLengths.Clear();
+        }
+    }
+
     /// <summary>
     /// Commits a notification under the ordinary write gate. The synchronous guard is called
     /// after the closed check, immediately before the frame is written. It must not block.
@@ -218,6 +255,14 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     {
         var text = message.ToJsonString(WireOptions);
         var bytes = Encoding.UTF8.GetBytes(text);
+        if (!await WriteFramesAsync(bytes, appendNewLine: true, commit).ConfigureAwait(false)) return false;
+        countBytes?.Invoke(bytes.Length + NewLine.Length);
+        Trace?.Invoke(">", text);
+        return true;
+    }
+
+    async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit)
+    {
         try
         {
             await writeGate.WaitAsync(stopping).ConfigureAwait(false);
@@ -231,7 +276,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             if (IsClosed) throw new IOException($"{Name}: connection closed");
             if (commit is not null && !commit()) return false;
             await output.WriteAsync(bytes, stopping).ConfigureAwait(false);
-            await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
+            if (appendNewLine) await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
             await output.FlushAsync(stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -246,8 +291,6 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         {
             writeGate.Release();
         }
-        countBytes?.Invoke(bytes.Length + NewLine.Length);
-        Trace?.Invoke(">", text);
         return true;
     }
 

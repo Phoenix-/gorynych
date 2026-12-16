@@ -67,10 +67,10 @@ internal sealed class ClientConnection
     public InitializeRequest? Init { get; private set; }
     public bool IsV2 { get; private set; }
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, JsonObject> v2Foreground = new(StringComparer.Ordinal);
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> v2Lifecycles = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> sessionLifecycles = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> closingV2 = new(StringComparer.Ordinal);
 
-    internal SemaphoreSlim V2Lifecycle(string sessionId) => v2Lifecycles.GetOrAdd(sessionId, static _ => new(1, 1));
+    internal SemaphoreSlim SessionLifecycle(string sessionId) => sessionLifecycles.GetOrAdd(sessionId, static _ => new(1, 1));
     internal bool IsClosingV2(string sessionId) => closingV2.ContainsKey(sessionId);
     internal void BeginV2Close(string sessionId) => closingV2[sessionId] = 0;
     internal void EndV2Close(string sessionId) => closingV2.TryRemove(sessionId, out _);
@@ -437,7 +437,7 @@ internal sealed class ClientConnection
                 return await conductor.PromptV2Async(this, request with { Params = prompt }, sessionId, key, ct);
             case AcpMethods.Agent.SessionSetConfigOption:
                 var configuring = RequireSession(request);
-                var configGate = V2Lifecycle(configuring);
+                var configGate = SessionLifecycle(configuring);
                 await configGate.WaitAsync(ct);
                 try
                 {
@@ -457,7 +457,7 @@ internal sealed class ClientConnection
                     resume.Meta ??= [];
                     resume.Meta[GorynychProtocol.MetaReplayFrom] = new JsonObject { ["type"] = "start" };
                 }
-                var resumeGate = V2Lifecycle(resume.SessionId);
+                var resumeGate = SessionLifecycle(resume.SessionId);
                 using (timing?.Measure(SessionOpenTiming.Phase.Queue)) await resumeGate.WaitAsync(ct);
                 try
                 {
@@ -469,7 +469,7 @@ internal sealed class ClientConnection
                 var closing = RequireSession(request);
                 if (conductor.RootOfSubagent(closing) is not null)
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "Close the parent session to stop its subagents.");
-                var closeGate = V2Lifecycle(closing);
+                var closeGate = SessionLifecycle(closing);
                 await closeGate.WaitAsync(ct);
                 try
                 {

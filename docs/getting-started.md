@@ -606,7 +606,9 @@ for gate and host waits, host startup, the adapter open and its replay, journal 
 replay to the client. Replay counts and bytes describe journal updates sent on the service
 connection. For a history import they describe the page in the reply and its wire size. The
 line also records when an open reuses a live session, is the first attempt for that session
-since service start, or ends with an error or cancellation.
+since service start, or ends with an error or cancellation. The service streams a journal
+snapshot in chunks while other clients can receive live updates. The opening client receives
+the updates published during replay before it joins the live stream.
 
 - **"claude was not found on PATH"**, likewise for `kimi`, `codex`, `dsh` and `node`. The service looks agents up
   on the `PATH` it inherited from whoever started it, usually Zed through the bridge. Install the
