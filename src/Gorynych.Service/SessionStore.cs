@@ -8,6 +8,8 @@ namespace Gorynych.Service;
 /// <summary>What the service keeps about a session on top of the harness's own state.</summary>
 public sealed class SessionRecord
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AgentTurnNoticed { get; set; }
     public string SessionId { get; set; } = "";
     public string Agent { get; set; } = "";
     /// <summary>A durable stop requested by the person using this session.</summary>
@@ -474,7 +476,7 @@ public sealed partial class SessionStore
 
     static SessionRecord Clone(SessionRecord r) => new()
     {
-        SessionId = r.SessionId, Agent = r.Agent, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
+        SessionId = r.SessionId, Agent = r.Agent, AgentTurnNoticed = r.AgentTurnNoticed, SwitchedOpenPending = r.SwitchedOpenPending, Cwd = r.Cwd, Title = r.Title, TitleSource = r.TitleSource,
         Hold = r.Hold is null ? null : new SessionHold { Owner = r.Hold.Owner, Parent = r.Hold.Parent, Reason = r.Hold.Reason, Since = r.Hold.Since, Sequence = r.Hold.Sequence, NoticesCaptured = r.Hold.NoticesCaptured },
         PendingStopLine = r.PendingStopLine,
         HoldNoticeBacklog = r.HoldNoticeBacklog?.DeepClone().AsArray(),

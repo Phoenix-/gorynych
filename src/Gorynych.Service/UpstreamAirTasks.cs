@@ -10,18 +10,19 @@ internal sealed class UpstreamAirTasks(string agent)
     readonly HashSet<string> replayEnded = new(StringComparer.Ordinal);
     readonly HashSet<string> verifiedImports = new(StringComparer.Ordinal);
     readonly Dictionary<string, Dictionary<string, string?>> sessions = new(StringComparer.Ordinal);
-    readonly Dictionary<string, string> autonomousTurns = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (string Id, long Generation)> autonomousTurns = new(StringComparer.Ordinal);
+    long nextTurnGeneration;
 
-    internal string? AutonomousTurn(string sessionId)
+    internal (string Id, long Generation)? AutonomousTurn(string sessionId)
     {
-        lock (gate) return autonomousTurns.GetValueOrDefault(sessionId);
+        lock (gate) return autonomousTurns.TryGetValue(sessionId, out var turn) ? turn : null;
     }
 
-    internal JsonObject? CancelAutonomousTurn(string sessionId, string id)
+    internal JsonObject? CancelAutonomousTurn(string sessionId, (string Id, long Generation) turn)
     {
         lock (gate)
         {
-            if (!autonomousTurns.TryGetValue(sessionId, out var current) || current != id) return null;
+            if (!autonomousTurns.TryGetValue(sessionId, out var current) || current != turn) return null;
             autonomousTurns.Remove(sessionId);
             return NativeTurn("ended", "cancelled");
         }
@@ -102,10 +103,10 @@ internal sealed class UpstreamAirTasks(string agent)
                 Text(update["taskType"]) == "turn" && id.StartsWith("autonomous-turn-", StringComparison.Ordinal))
             {
                 if (autonomousTurns.ContainsKey(sessionId)) return null;
-                autonomousTurns[sessionId] = id;
+                autonomousTurns[sessionId] = (id, ++nextTurnGeneration);
                 return NativeTurn("started", null);
             }
-            if (agent == "claude-acp" && autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId)
+            if (agent == "claude-acp" && autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId.Id)
             {
                 if (kind != "async_task_state_update" || Text(update["state"]) is not ("completed" or "failed" or "stopped")) return null;
                 autonomousTurns.Remove(sessionId);

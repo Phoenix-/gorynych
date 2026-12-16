@@ -28,6 +28,21 @@ public sealed class UpstreamAirTasksTests
         Assert.IsNull(reducer.Apply(Session, State(turn, "failed")));
     }
 
+    [TestMethod]
+    public void OldStopCannotEndReusedTaskId()
+    {
+        var reducer = new UpstreamAirTasks("claude-acp");
+        const string id = "autonomous-turn-reused";
+        reducer.Apply(Session, Spawn(id, "turn", null));
+        var old = reducer.AutonomousTurn(Session)!.Value;
+        reducer.Apply(Session, State(id, "stopped"));
+        reducer.Apply(Session, Spawn(id, "turn", null));
+        var next = reducer.AutonomousTurn(Session)!.Value;
+        Assert.AreNotEqual(old.Generation, next.Generation);
+        Assert.IsNull(reducer.CancelAutonomousTurn(Session, old));
+        Assert.AreEqual(next, reducer.AutonomousTurn(Session));
+    }
+
     static JsonObject Spawn(string id, string type, string? tool) => new()
     {
         ["sessionUpdate"] = "async_task_spawned", ["asyncTaskId"] = id, ["name"] = "background command",
@@ -136,9 +151,62 @@ public sealed class UpstreamAirTasksTests
 
     [TestMethod]
     [Timeout(30000, CooperativeCancellation = true)]
-    public async Task StaleHostStopsQuietAutonomousTurnBeforeMoving()
+    public async Task BlockedAgentWriteDoesNotPreventStopFallback()
     {
         var adapter = Adapter("claude-acp", stop: "false");
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
+        Add(service, "claude-acp");
+        await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp");
+        await Load(client);
+        await Send(adapter.Current!, Spawn("autonomous-turn-test", "turn", null));
+        await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "turn started");
+        var gate = hosts["claude-acp"].Host.AgentGateForTests;
+        await gate.WaitAsync();
+        try
+        {
+            await service.CancelSessionAsync(Session, new JsonObject { ["sessionId"] = Session });
+            await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "blocked write fallback", 15000);
+        }
+        finally { gate.Release(); }
+    }
+
+    [TestMethod]
+    public async Task BlockedOldStopDoesNotEndReplacementTurn()
+    {
+        var adapter = Adapter("claude-acp", stop: "false");
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
+        Add(service, "claude-acp");
+        await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp");
+        await Load(client);
+        const string id = "autonomous-turn-test";
+        await Send(adapter.Current!, Spawn(id, "turn", null));
+        await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "old turn started");
+        var gate = hosts["claude-acp"].Host.AgentGateForTests;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hosts["claude-acp"].Host.AirStopStartedForTests = () => started.TrySetResult();
+        await gate.WaitAsync();
+        try
+        {
+            await service.CancelSessionAsync(Session, new JsonObject { ["sessionId"] = Session });
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Send(adapter.Current!, State(id, "stopped"));
+            await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "old turn ended");
+            await Send(adapter.Current!, Spawn(id, "turn", null));
+            await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "replacement started");
+        }
+        finally { gate.Release(); }
+        await Task.Delay(500);
+        Assert.IsTrue(service.Feed(Session).AgentTurnRunning);
+        await Send(adapter.Current!, State(id, "stopped"));
+    }
+
+    [TestMethod]
+    [Timeout(30000, CooperativeCancellation = true)]
+    public async Task StaleHostStopsQuietAutonomousTurnBeforeMoving()
+    {
+        var adapter = Adapter("claude-acp", stop: "silent");
         var hosts = new InProcessHosts(_ => adapter) { Generations = true };
         var directory = TestDirs.New();
         var first = hosts.Conductor(directory, adapter); hosts.Service = first;
@@ -166,6 +234,12 @@ public sealed class UpstreamAirTasksTests
         await LinkHarness.Until(() => !service.Feed(Session).HasBackgroundWork, "background ended");
         service.Feed(Session).Active(DateTimeOffset.UtcNow - TimeSpan.FromMinutes(31));
         await service.TryMoveAsync(Session, false, CancellationToken.None);
+        await service.TryMoveAsync(Session, false, CancellationToken.None);
+        await service.TryMoveAsync(Session, false, CancellationToken.None);
+        await LinkHarness.Until(() => { lock (adapter.Methods) return adapter.Methods.Contains("session/cancel"); }, "cancel sent");
+        lock (adapter.Methods) Assert.AreEqual(1, adapter.Methods.Count(m => m == "session/cancel"));
+        Assert.IsNull(service.Store.Get(Session)!.Hold, "service stop does not hold the session");
+        await Send(adapter.Current!, State("autonomous-turn-test", "stopped"));
         await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "quiet turn stopped");
     }
 

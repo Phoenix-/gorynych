@@ -643,7 +643,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (!holdingTurn && host.Name == "claude-acp" && feed.AgentTurnRunning && feed.Asking == 0 && feed.PendingRequests == 0 && !feed.HasBackgroundWork &&
                     feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
-                    options.Time.GetUtcNow() - feed.LastActivity >= StaleAgentTurnQuiet)
+                    options.Time.GetUtcNow() - feed.LastActivity >= StaleAgentTurnQuiet && feed.RequestStaleTurnStop())
                 {
                     await stale.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
                     { ["sessionId"] = sessionId, ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = "service" } });
@@ -2103,6 +2103,8 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         else if (mark == "ended" && feed.EndAgentTurn(out var cancelOrigin))
         {
+            if (store.Get(feed.SessionId) is { } endedRecord && endedRecord.AgentTurnNoticed)
+                store.Update(feed.SessionId, endedRecord.Agent, r => r.AgentTurnNoticed = false, durable: true);
             var nativeOutcome = (string?)update["_meta"]?["gorynych/nativeTurnOutcome"];
             EndLocalNativeReport(feed, nativeOutcome == "cancelled", cancelOrigin, shutdown: Volatile.Read(ref disposed) != 0,
                 failed: nativeOutcome == "failed", hosted: options.Hosts is not null && store.Get(feed.SessionId)?.Agent == "claude");
@@ -2118,19 +2120,15 @@ public sealed partial class Conductor : IAsyncDisposable
 
     async Task AgentTurnGapNoticeAsync(SessionFeed feed)
     {
-        var found = false;
+        if (store.Get(feed.SessionId) is not { } record || record.AgentTurnNoticed) return;
         try
         {
-            foreach (var row in feed.Journal.ReadAll().OfType<JsonObject>())
-            {
-                var mark = (string?)row["_meta"]?[GorynychProtocol.MetaAgentTurn];
-                if (mark is "started" or "ended") found = false;
-                if ((string?)row["_meta"]?[GorynychProtocol.MetaReportCapture]?["failure"] == AgentTurnGap) found = true;
-            }
+            var meta = new JsonObject { [GorynychProtocol.MetaReportCapture] = new JsonObject { ["failure"] = AgentTurnGap } };
+            await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(), null, () => { });
+            store.Update(feed.SessionId, record.Agent, r => r.AgentTurnNoticed = true, durable: true);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { ServiceLog.Warn($"{feed.SessionId}: could not check for an earlier agent turn notice: {e.Message}"); }
-        if (!found) await ReportPersistenceNoticeAsync(feed, new ReportPersistenceException(AgentTurnGap));
+        { ServiceLog.Warn($"{feed.SessionId}: report persistence notice could not be journaled: {e.Message}"); }
     }
 
     /// <summary>
@@ -2163,6 +2161,8 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             if (its && feed.EndAgentTurn(out _))
             {
+                if (store.Get(feed.SessionId) is { AgentTurnNoticed: true } endedRecord)
+                    store.Update(feed.SessionId, endedRecord.Agent, r => r.AgentTurnNoticed = false, durable: true);
                 feed.TurnEnded();
                 feed.ExitUse();
             }

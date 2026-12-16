@@ -525,6 +525,7 @@ public sealed class ConductorReportRecoveryTests
         int Count(Conductor service) => service.Feed(child).Journal.ReadAll().OfType<JsonObject>().Count(u =>
             ((string?)u["_meta"]?[GorynychProtocol.MetaReportCapture]?["failure"])?.Contains("agent-initiated", StringComparison.Ordinal) == true);
         await LinkHarness.Until(() => initialNoticeFails ? Volatile.Read(ref attempted) > 0 : Count(first) == 1, "notice attempted").WaitAsync(Wait);
+        if (!initialNoticeFails) await LinkHarness.Until(() => first.Store.Get(child)?.AgentTurnNoticed == true, "notice marker persisted").WaitAsync(Wait);
         first.Feed(child).Journal.BeforeWrite = null;
         await HostTests.RestartAsync(first);
         await HostTests.GoneAsync(first, null, hosts);

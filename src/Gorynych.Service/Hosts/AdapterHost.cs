@@ -104,6 +104,8 @@ public sealed class AdapterHost
     string? noteReceiptFailure;
     readonly SemaphoreSlim sendGate = new(1, 1); // what goes to the conductor in the agent's order, and the switch to the next one
     readonly SemaphoreSlim agentGate = new(1, 1); // writes to the agent
+    internal SemaphoreSlim AgentGateForTests => agentGate;
+    internal Action? AirStopStartedForTests { get; set; }
     readonly CancellationTokenSource stopping = new();
     readonly TaskCompletionSource<int> ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly TaskCompletionSource initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1073,6 +1075,13 @@ public sealed class AdapterHost
 
     async Task ConductorNotifiedAsync(Connection connection, string method, JsonObject message)
     {
+        (string Id, long Generation)? capturedAirTurn = null;
+        if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } airSession &&
+            airTasks?.AutonomousTurn(airSession) is { } airTurn)
+        {
+            capturedAirTurn = airTurn;
+            _ = StopAirTurnAsync(airSession, airTurn);
+        }
         string? cancelSession = null, cancelOrigin = null;
         if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } cancelled)
         {
@@ -1104,30 +1113,46 @@ public sealed class AdapterHost
         var cancelledNative = cancelSession is null ? null : CapturedNativeTurn(cancelSession);
         await WriteToAgentAsync(message, cancelSession is null ? null : () =>
         { MarkCancel(cancelledTurn, cancelOrigin ?? "unknown"); MarkNativeCancel(cancelledNative, cancelOrigin ?? "unknown"); },
-            ordered: cancelledNative is not null);
-        if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } airSession &&
-            airTasks?.AutonomousTurn(airSession) is { } airId)
-            _ = StopAirTurnAsync(airSession, airId);
+            ordered: cancelledNative is not null,
+            beforeWrite: capturedAirTurn is { } exact && Text(message["params"]?["sessionId"]) is { } id && cancelledTurn is null
+                ? () => airTasks?.AutonomousTurn(id) == exact : null);
     }
 
-    async Task StopAirTurnAsync(string sessionId, string taskId)
+    async Task StopAirTurnAsync(string sessionId, (string Id, long Generation) turn)
     {
         var endedTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (state)
         {
-            if (airTasks?.AutonomousTurn(sessionId) != taskId) return;
+            if (airTasks?.AutonomousTurn(sessionId) != turn) return;
             if (!stoppingAirTurns.Add(sessionId)) return;
             airTurnEnds[sessionId] = endedTurn;
         }
+        AirStopStartedForTests?.Invoke();
         long key = 0;
         var deadline = Stopwatch.StartNew();
         var response = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             lock (state) { key = ++nextToAgent; hostRequests[key] = response; }
-            var request = Notification("_session/async_task/stop", new JsonObject { ["sessionId"] = sessionId, ["asyncTaskId"] = taskId });
+            var request = Notification("_session/async_task/stop", new JsonObject { ["sessionId"] = sessionId, ["asyncTaskId"] = turn.Id });
             request["id"] = key;
-            await WriteToAgentAsync(request).WaitAsync(TimeSpan.FromSeconds(10), stopping.Token);
+            using var writeStop = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            writeStop.CancelAfter(TimeSpan.FromSeconds(10));
+            var writeToken = writeStop.Token;
+            _ = endedTurn.Task.ContinueWith(_ => { try { writeStop.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
+            async Task WriteRequestAsync()
+            {
+                await agentGate.WaitAsync(writeToken);
+                try
+                {
+                    if (airTasks?.AutonomousTurn(sessionId) != turn) return;
+                    var bytes = Encoding.UTF8.GetBytes(request.ToJsonString(Wire) + "\n");
+                    await agent.Output.WriteAsync(bytes, writeToken);
+                    await agent.Output.FlushAsync(writeToken);
+                }
+                finally { agentGate.Release(); }
+            }
+            await WriteRequestAsync().WaitAsync(writeToken);
             var responseTime = TimeSpan.FromSeconds(10) - deadline.Elapsed;
             if (responseTime <= TimeSpan.Zero) throw new TimeoutException("AIR stop timed out");
             if (await Task.WhenAny(response.Task, endedTurn.Task).WaitAsync(responseTime, stopping.Token) == endedTurn.Task) return;
@@ -1155,7 +1180,7 @@ public sealed class AdapterHost
             string? line = null;
             lock (state)
             {
-                if (airTasks?.CancelAutonomousTurn(sessionId, taskId) is { } update)
+                if (airTasks?.CancelAutonomousTurn(sessionId, turn) is { } update)
                 {
                     Log($"{sessionId}: autonomous turn did not end after stop; marking it cancelled");
                     var message = Notification(AcpMethods.Client.SessionUpdate, new JsonObject { ["sessionId"] = sessionId, ["update"] = update });
@@ -1857,7 +1882,7 @@ public sealed class AdapterHost
         return result;
     }
 
-    async Task WriteToAgentAsync(JsonObject message, Action? written = null, bool ordered = false)
+    async Task WriteToAgentAsync(JsonObject message, Action? written = null, bool ordered = false, Func<bool>? beforeWrite = null)
     {
         var bytes = Encoding.UTF8.GetBytes(message.ToJsonString(Wire) + "\n");
         if (ordered) options.OrderedWriteWaitingForTests?.Invoke();
@@ -1867,7 +1892,7 @@ public sealed class AdapterHost
             if (ordered) await sendGate.WaitAsync();
             try
             {
-                if (stopping.IsCancellationRequested) return;
+                if (stopping.IsCancellationRequested || beforeWrite?.Invoke() == false) return;
                 await agent.Output.WriteAsync(bytes);
                 await agent.Output.FlushAsync();
                 written?.Invoke();

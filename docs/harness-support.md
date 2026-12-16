@@ -543,6 +543,10 @@ after 30 minutes: the service requests this stop before moving the session. Thes
 covered by fake adapter tests; they have not been verified against a live adapter.
 An already running host from a build predating this fix cannot stop its AIR turn this way:
 the stuck Claude process must still be ended manually to release that old host.
+After a synthesised end, the adapter may still consider the task open and suppress a later
+autonomous-turn announcement until its own task ends ([claude-agent-acp#1856](https://github.com/agentclientprotocol/claude-agent-acp/issues/1856)).
+On resume Claude Code 2.1.332 can enqueue an `__orphan_summary__` task-notification for
+background tasks that died with the previous process without running a model cycle for it.
 
 The complete list of observed AIR tasks goes into `backgroundKnown`. It keeps the session
 and host alive during cleanup and rotation until the tasks end. An empty AIR list clears
