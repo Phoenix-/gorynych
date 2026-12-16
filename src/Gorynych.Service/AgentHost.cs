@@ -540,7 +540,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
         rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId);
+        var phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         var init = await rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, InitializeParams(), ct);
+        var initializeElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
         var reattached = init.Meta?[GorynychProtocol.MetaHost]?["reattached"] is JsonValue r && r.TryGetValue<bool>(out var back) && back;
         JsonObject? report = null;
         if (reattached) report = await rpc.SendRequestAsync(GorynychProtocol.MethodHostState, new JsonObject(), ct) as JsonObject;
@@ -573,15 +575,20 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         JsonNode? replayed;
         var stage = "adoption";
         var takeoverTime = System.Diagnostics.Stopwatch.StartNew();
+        TimeSpan inventoryElapsed = default, replayElapsed = default, settleElapsed = default;
         try
         {
             if (conductor.BeforeHostAdoptionForTests is { } beforeAdoption) await beforeAdoption(hello.HostId);
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
+            phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            inventoryElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
             stage = "replay";
             var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal), inventory);
+            phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
+            replayElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
@@ -597,7 +604,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         foreach (var trimmed in Strings(replayed?["trimmed"])) conductor.HostTrimmed(this, trimmed);
         // The turns a service before left to a host that no longer has them (it died, or exited
         // alone) never ended anywhere: they end here, cancelled.
+        phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         await conductor.SettleAsync(this, link, reattached ? report : null);
+        settleElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
+        ServiceLog.Info($"{Name}: host {hello.HostId} takeover phases: initialize {initializeElapsed.TotalMilliseconds:0} ms, report inventory {inventoryElapsed.TotalMilliseconds:0} ms, replay {replayElapsed.TotalMilliseconds:0} ms, settle {settleElapsed.TotalMilliseconds:0} ms");
         if (conductor.TakingHost is { } taking) await taking(hello.HostId);
         // A reattached Codex host can still have opened a thread for reading even
         // after its watcher reported the holder gone. A legacy host cannot prove

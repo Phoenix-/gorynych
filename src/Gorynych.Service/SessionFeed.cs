@@ -274,6 +274,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(15);
 
     Queue<JsonObject>? replay; // under clientsGate
+    long replayInputBytes;
     bool replayAll;
     int replayLimit;
     bool replayDropped;
@@ -473,16 +474,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             replayAll = all;
             replayLimit = Math.Max(1, limit);
             replayDropped = false;
+            replayInputBytes = 0;
         }
     }
 
     /// <summary>Keeps <paramref name="update"/> aside while a replay is collected; false otherwise.</summary>
-    public bool CollectReplay(JsonObject update)
+    public bool CollectReplay(JsonObject update, int frameBytes = 0)
     {
         lock (clientsGate)
         {
             if (replay is null) return false;
             if (!replayAll && !SessionJournal.IsTurnKind((string?)update["sessionUpdate"]) && !SubagentRouting.IsPreview(update)) return false;
+            replayInputBytes += frameBytes;
             replay.Enqueue(update);
             if (replay.Count > replayLimit)
             {
@@ -492,6 +495,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             return true;
         }
     }
+
+    /// <summary>The bytes collected before replay-buffer eviction.</summary>
+    public long ReplayInputBytes { get { lock (clientsGate) return replayInputBytes; } }
 
     /// <summary>The updates collected since <see cref="BeginReplay"/>, and whether older ones were dropped.</summary>
     public (List<JsonObject> Updates, bool Dropped) EndReplay()
