@@ -19,6 +19,62 @@ public sealed class HistoryCatchUpTests
 {
     static JsonObject Compact(string id, string kind = "compaction_update") => new() { ["sessionUpdate"] = kind, ["compactionId"] = id };
 
+    static JsonObject Compaction(string id, string status) { var c = Compact(id); c["status"] = status; return c; }
+
+    [TestMethod]
+    public void CompactionEntityBoundaryAccountsForPartialMessage()
+    {
+        var q = User("q", "u"); var c = Compaction("c", "completed");
+        var plan = HistoryCatchUp.Make([q, Agent("hello", "m")], [q, c, Agent("hello world", "m")], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(1, plan.Updates.Count);
+        Assert.AreEqual(" world", (string?)plan.Updates[0]["content"]?["text"]);
+    }
+
+    [TestMethod]
+    public void CompactionEntityBeginningBeforeBoundaryIsNotMoved()
+    {
+        var q = User("q", "u"); var a = Agent("a", "m");
+        var start = Compaction("c", "in_progress"); var end = Compaction("c", "completed");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([q, a], [q, start, a, end], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var c1 = Compaction("c1", "completed"); var c2 = Compaction("c2", "completed");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([q, a, c2], [q, a, c1, c2], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+    }
+
+    [TestMethod]
+    public void KnownCompactionOnlyAcceptsItsFinalTransition()
+    {
+        var start = Compaction("c", "in_progress"); var end = Compaction("c", "completed");
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([end], [start, end], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var plan = HistoryCatchUp.Make([start], [end], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        Assert.AreEqual("completed", (string?)plan.Updates.Single()["status"]);
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([start, .. plan.Updates], [end], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+    }
+
+    [TestMethod]
+    public void CompactionOnlyReplayIsImportedAndPreservesTrimmed()
+    {
+        var c = Compaction("c", "completed");
+        var delta = HistoryCatchUp.Make([User("q", "u")], [c], HistoryCatchUp.Replayed.AfterMark, "Codex ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, delta.Kind);
+        Assert.AreEqual("c", (string?)delta.Updates.Single()["compactionId"]);
+        var imported = HistoryCatchUp.Make([], [c], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, imported.Kind);
+        Assert.AreEqual("c", (string?)imported.Updates.Single()["compactionId"]);
+        Assert.IsTrue(HistoryCatchUp.Make([], [c], HistoryCatchUp.Replayed.All, "Codex ACP", dropped: true).Trimmed);
+        var first = Compaction("c", "in_progress");
+        var changed = Compaction("c", "in_progress"); changed["summary"] = new JsonArray();
+        var repeated = HistoryCatchUp.Make([], [first, first, changed, c], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(3, repeated.Updates.Count, "duplicate updates are dropped but distinct patches are retained");
+    }
+
+    [TestMethod]
+    public void TextAlignedPromptWithDifferentIdKeepsFollowingCompaction()
+    {
+        var plan = HistoryCatchUp.Make([User("q", "local")], [User("q", "native"), Compaction("c", "completed")], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual("c", (string?)plan.Updates.Single()["compactionId"]);
+    }
+
     [TestMethod]
     public void CompactionsRideHistoryWithoutMovingOldMarkers()
     {
@@ -81,7 +137,7 @@ public sealed class HistoryCatchUpTests
         Assert.AreEqual("completed", (string?)plan.Updates[0]["status"]);
         Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
         var noSummary = HistoryCatchUp.Make([q, a, start], replay, HistoryCatchUp.Replayed.All, "Codex ACP");
-        Assert.AreEqual(2, noSummary.Updates.Count(x => (string?)x["sessionUpdate"] == "compaction_summary_chunk"));
+        Assert.AreEqual(0, noSummary.Updates.Count(x => (string?)x["sessionUpdate"] == "compaction_summary_chunk"));
     }
 
     [TestMethod]

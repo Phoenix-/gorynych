@@ -58,12 +58,13 @@ internal static class HistoryCatchUp
             return copy;
         }).ToList();
         var history = full.Where(u => SessionJournal.IsTurnKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
-        if (history.Count == 0) return new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept");
-        var plan = MakeTurns(journal, history, replayed, agent, dropped);
-        return WeaveCompactions(journal, full, history, plan, marker);
+        var plan = history.Count == 0
+            ? new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept")
+            : MakeTurns(journal, history, replayed, agent, dropped, marker);
+        return WeaveCompactions(journal, full, history, plan, marker, dropped);
     }
 
-    static Plan MakeTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped)
+    static Plan MakeTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, string marker)
     {
         // Text the agent put into a user message itself (a
         // leading system reminder, as Kimi adds one to each) was not typed and is cut off.
@@ -92,7 +93,7 @@ internal static class HistoryCatchUp
                 {
                     var mine = parts.Where(p => AnchorId(p) == key).ToList();
                     var theirs = history.Where(p => AnchorId(p) == key).ToList();
-                    var (suffix, divergent) = MessageSuffix(mine, theirs);
+                    var (suffix, divergent) = MessageSuffix(mine, theirs, marker);
                     var updates = replayed == Replayed.AfterMark
                         ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
                     foreach (var update in history.Skip(at))
@@ -118,7 +119,7 @@ internal static class HistoryCatchUp
                 if (theirs.Count > 0)
                 {
                     var mine = parts.Where(p => AnchorId(p) == id).ToList();
-                    var (suffix, divergent) = MessageSuffix(mine, theirs);
+                    var (suffix, divergent) = MessageSuffix(mine, theirs, marker);
                     var start = history.FindIndex(u => AnchorId(u) == id);
                     var updates = new List<JsonObject>();
                     foreach (var update in suffix.Count > 0 ? history.Skip(start).Take(from - start) : [])
@@ -137,53 +138,73 @@ internal static class HistoryCatchUp
         return Rewritten(journal, history, agent, dropped, why);
     }
 
-    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, List<JsonObject> history, Plan plan, string marker)
+    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, List<JsonObject> history, Plan plan, string marker, bool dropped)
     {
         var parts = journal.OfType<JsonObject>().Where(u => SessionJournal.IsTurnKind((string?)u["sessionUpdate"]) && !IsNotice(u)).ToList();
-        var imported = parts.Count == 0 && plan.Kind == Kind.Append;
+        var imported = parts.Count == 0 && !journal.OfType<JsonObject>().Any(IsCompaction) && (plan.Kind == Kind.Append || history.Count == 0);
         var replacing = plan.Kind == Kind.Replace;
         var existing = replacing ? [] : journal.OfType<JsonObject>().ToList();
-        var states = existing.Where(u => (string?)u["sessionUpdate"] == "compaction_update")
-            .Select(CompactionState).OfType<string>().ToHashSet(StringComparer.Ordinal);
-        var summaries = existing.Where(u => (string?)u["sessionUpdate"] == "compaction_summary_chunk")
-            .Select(u => (string?)u["compactionId"]).OfType<string>().ToHashSet(StringComparer.Ordinal);
-        var appended = plan.Updates.Where(u => u[marker] is not null).Select(u => (int)u[marker]!).ToHashSet();
-        var turnPositions = history.Select(u => (int)u[marker]!).ToArray();
-        foreach (var row in full.Where(IsCompaction))
+        var known = existing.Where(IsCompaction).Where(u => u["compactionId"] is not null)
+            .GroupBy(u => (string)u["compactionId"]!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var appended = plan.Updates.Where(u => u[marker] is not null).ToDictionary(u => (int)u[marker]!);
+        // A partly appended chunk still has a journaled prefix and therefore fixes the boundary.
+        var boundary = -1;
+        foreach (var turn in history)
+        {
+            var pos = (int)turn[marker]!;
+            if (!appended.TryGetValue(pos, out var output) || (bool?)output[marker + "/partial"] == true)
+                boundary = Math.Max(boundary, pos);
+        }
+        var compactions = full.Where(IsCompaction).ToList();
+        foreach (var row in compactions)
+            if ((string?)row["compactionId"] is { } id && known.ContainsKey(id))
+                boundary = Math.Max(boundary, (int)row[marker]!);
+
+        var selected = new HashSet<int>();
+        var terminalUpdates = new List<JsonObject>();
+        foreach (var group in compactions.GroupBy(u => (string?)u["compactionId"] ?? marker + (int)u[marker]!, StringComparer.Ordinal))
+        {
+            var rows = group.ToList();
+            if (known.TryGetValue(group.Key, out var saved))
+            {
+                // Existing entities already have a position. Only their terminal transition is needed.
+                if (!saved.Any(IsTerminalCompaction) && rows.Any(IsTerminalCompaction))
+                {
+                    var last = rows.LastOrDefault(u => (string?)u["sessionUpdate"] == "compaction_update");
+                    if (last is not null) terminalUpdates.Add(last);
+                }
+                continue;
+            }
+            // The first row fixes an entity's position: do not move an old entity to the end.
+            if (!replacing && !imported && (int)rows[0][marker]! <= boundary) continue;
+            var updates = new List<JsonObject>();
+            foreach (var row in rows)
+            {
+                if ((replacing || imported) && (string?)row["sessionUpdate"] == "compaction_update")
+                {
+                    var value = row.DeepClone().AsObject();
+                    value.Remove(marker);
+                    if (updates.Any(previous => JsonNode.DeepEquals(previous, value))) continue;
+                    updates.Add(value);
+                }
+                selected.Add((int)row[marker]!);
+            }
+        }
+        foreach (var row in compactions.Where(u => selected.Contains((int)u[marker]!)))
         {
             var pos = (int)row[marker]!;
-            var following = turnPositions.Where(p => p > pos).ToArray();
-            var previous = history.LastOrDefault(u => (int)u[marker]! < pos);
-            var lastJournal = parts.LastOrDefault();
-            var previousMatches = previous is not null && lastJournal is not null &&
-                (AnchorId(previous) is { } id && id == AnchorId(lastJournal) || SameTurn(previous, lastJournal, marker));
-            if (!replacing && !imported && (following.Length > 0
-                    ? following.Any(p => !appended.Contains(p))
-                    : previous is null || !appended.Contains((int)previous[marker]!) && !previousMatches)) continue;
-            var idValue = (string?)row["compactionId"];
-            if ((string?)row["sessionUpdate"] == "compaction_update")
-            {
-                if (CompactionState(row) is { } state && !states.Add(state)) continue;
-            }
-            else if (idValue is not null && summaries.Contains(idValue)) continue;
-            var copy = imported || replacing ? row.DeepClone().AsObject() : Native(row);
-            if (replacing) copy = Native(copy);
+            var copy = imported && plan.Why == "imported" || imported && journal.Count == 0 ? row.DeepClone().AsObject() : Native(row);
             var at = plan.Updates.FindIndex(u => u[marker] is JsonValue v && v.TryGetValue<int>(out var index) && index > pos);
             if (at < 0) plan.Updates.Add(copy); else plan.Updates.Insert(at, copy);
         }
-        foreach (var update in plan.Updates) update.Remove(marker);
-        return plan.Kind == Kind.Nothing && plan.Updates.Count > 0 ? new Plan(Kind.Append, plan.Updates, false, plan.Why) : plan;
+        foreach (var row in terminalUpdates) plan.Updates.Add(Native(row));
+        foreach (var update in plan.Updates) { update.Remove(marker); update.Remove(marker + "/partial"); }
+        return plan.Kind == Kind.Nothing && plan.Updates.Count > 0 ? new Plan(Kind.Append, plan.Updates, dropped, plan.Why) : plan;
     }
 
-    static bool SameTurn(JsonObject replay, JsonObject journal, string marker)
-    {
-        var copy = replay.DeepClone().AsObject();
-        copy.Remove(marker);
-        return JsonNode.DeepEquals(copy, journal);
-    }
-
-    static string? CompactionState(JsonObject row) => (string?)row["compactionId"] is { } id
-        ? $"compaction:{id}:{(string?)row["status"] ?? ""}" : null;
+    static bool IsTerminalCompaction(JsonObject row) => (string?)row["sessionUpdate"] == "compaction_update" &&
+        (string?)row["status"] is "completed" or "failed" or "cancelled";
 
     sealed record MessageAtom(List<JsonObject> Updates, JsonObject Content, bool Text);
 
@@ -207,7 +228,7 @@ internal static class HistoryCatchUp
         return result;
     }
 
-    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay)
+    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay, string marker)
     {
         if (saved.Any(u => u["content"] is not JsonObject) || replay.Any(u => u["content"] is not JsonObject)) return ([], true);
         var mine = MessageAtoms(saved);
@@ -250,7 +271,7 @@ internal static class HistoryCatchUp
                 {
                     var text = (string?)update["content"]?["text"] ?? "";
                     if (offset >= text.Length) { offset -= text.Length; continue; }
-                    if (offset > 0) { update["content"]!["text"] = text[offset..]; offset = 0; }
+                    if (offset > 0) { update["content"]!["text"] = text[offset..]; update[marker + "/partial"] = true; offset = 0; }
                 }
                 suffix.Add(original, update);
             }
