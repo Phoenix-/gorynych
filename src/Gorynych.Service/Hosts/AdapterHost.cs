@@ -113,6 +113,9 @@ public sealed class AdapterHost
 
     // under state
     readonly Dictionary<long, Forwarded> forwarded = [];
+    readonly Dictionary<long, TaskCompletionSource<JsonObject>> hostRequests = [];
+    readonly HashSet<string> stoppingAirTurns = new(StringComparer.Ordinal);
+    readonly Dictionary<string, TaskCompletionSource> airTurnEnds = new(StringComparer.Ordinal);
     readonly Dictionary<string, Asked> asked = new(StringComparer.Ordinal);
     readonly HashSet<string> live = new(StringComparer.Ordinal);
     readonly Dictionary<string, SessionConfiguration> configurations = new(StringComparer.Ordinal);
@@ -264,6 +267,9 @@ public sealed class AdapterHost
     async Task AgentAnsweredAsync(JsonNode? id, JsonObject message, bool released = false)
     {
         if (!TryId(id, out var key)) return;
+        TaskCompletionSource<JsonObject>? own;
+        lock (state) hostRequests.Remove(key, out own);
+        if (own is not null) { own.TrySetResult(message); return; }
         if (!released)
             lock (state)
                 if (forwarded.TryGetValue(key, out var arriving) && arriving.Method == AcpMethods.Agent.SessionPrompt)
@@ -719,17 +725,35 @@ public sealed class AdapterHost
                     message["params"] is JsonObject args && Text(args["sessionId"]) is { } sessionId &&
                     args["update"] is JsonObject update)
                 {
+                    (update["_meta"] as JsonObject)?.Remove("gorynych/airActivity");
+                    if (live.Contains(sessionId))
+                    {
+                        if (!activities.TryGetValue(sessionId, out var observed)) activities[sessionId] = observed = [];
+                        observed["lastUpdate"] = DateTimeOffset.UtcNow.ToString("O");
+                    }
                     if (UpstreamAirTasks.IsTaskUpdate(update) || UpstreamAirTasks.IsReplayEnd(update))
                     {
                         var importing = forwarded.Values.Any(f => f.SessionId == sessionId && IsHistoryOperation(f.Method));
                         if ((!live.Contains(sessionId) && !importing) || !airTasks.AcceptLiveUpdate(sessionId, update, importing)) return;
-                        if (airTasks.Apply(sessionId, update) is not { } activity) return;
-                        args["update"] = activity;
+                        var activity = airTasks.Apply(sessionId, update);
+                        if (Text(activity?["_meta"]?[GorynychProtocol.MetaAgentTurn]) == "ended" && airTurnEnds.TryGetValue(sessionId, out var end))
+                        {
+                            airTurnEnds.Remove(sessionId);
+                            stoppingAirTurns.Remove(sessionId);
+                            end.TrySetResult();
+                        }
+                        args["update"] = activity ?? new JsonObject
+                        { ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject { ["gorynych/airActivity"] = true } };
                     }
                     else UpstreamAirTasks.StripTaskMarker(update);
                 }
-                CaptureUpdate(message);
-                line = Number(message);
+                if ((bool?)message["params"]?["update"]?["_meta"]?["gorynych/airActivity"] == true)
+                    line = message.ToJsonString(Wire); // ephemeral; the snapshot retains its time
+                else
+                {
+                    CaptureUpdate(message);
+                    line = Number(message);
+                }
             }
             if (current is { IsLost: false } connection) await TryWriteLineAsync(connection, line);
         }
@@ -1081,6 +1105,67 @@ public sealed class AdapterHost
         await WriteToAgentAsync(message, cancelSession is null ? null : () =>
         { MarkCancel(cancelledTurn, cancelOrigin ?? "unknown"); MarkNativeCancel(cancelledNative, cancelOrigin ?? "unknown"); },
             ordered: cancelledNative is not null);
+        if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } airSession &&
+            airTasks?.AutonomousTurn(airSession) is { } airId)
+            _ = StopAirTurnAsync(airSession, airId);
+    }
+
+    async Task StopAirTurnAsync(string sessionId, string taskId)
+    {
+        var endedTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (state)
+        {
+            if (airTasks?.AutonomousTurn(sessionId) != taskId) return;
+            if (!stoppingAirTurns.Add(sessionId)) return;
+            airTurnEnds[sessionId] = endedTurn;
+        }
+        long key = 0;
+        var deadline = Stopwatch.StartNew();
+        var response = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            lock (state) { key = ++nextToAgent; hostRequests[key] = response; }
+            var request = Notification("_session/async_task/stop", new JsonObject { ["sessionId"] = sessionId, ["asyncTaskId"] = taskId });
+            request["id"] = key;
+            await WriteToAgentAsync(request).WaitAsync(TimeSpan.FromSeconds(10), stopping.Token);
+            var responseTime = TimeSpan.FromSeconds(10) - deadline.Elapsed;
+            if (responseTime <= TimeSpan.Zero) throw new TimeoutException("AIR stop timed out");
+            if (await Task.WhenAny(response.Task, endedTurn.Task).WaitAsync(responseTime, stopping.Token) == endedTurn.Task) return;
+            var answer = await response.Task;
+            if (answer["error"] is null && (bool?)answer["result"]?["stopped"] == true)
+            {
+                var remaining = TimeSpan.FromSeconds(10) - deadline.Elapsed;
+                if (remaining > TimeSpan.Zero && await Task.WhenAny(endedTurn.Task, Task.Delay(remaining, stopping.Token)) == endedTurn.Task) return;
+            }
+        }
+        catch (Exception e) when (e is IOException or InvalidOperationException or OperationCanceledException or TimeoutException or ObjectDisposedException)
+        { Log($"{sessionId}: autonomous turn stop failed or timed out: {e.Message}"); }
+        finally
+        {
+            lock (state)
+            {
+                hostRequests.Remove(key);
+                if (airTurnEnds.TryGetValue(sessionId, out var registered) && ReferenceEquals(registered, endedTurn))
+                { stoppingAirTurns.Remove(sessionId); airTurnEnds.Remove(sessionId); }
+            }
+        }
+        await sendGate.WaitAsync();
+        try
+        {
+            string? line = null;
+            lock (state)
+            {
+                if (airTasks?.CancelAutonomousTurn(sessionId, taskId) is { } update)
+                {
+                    Log($"{sessionId}: autonomous turn did not end after stop; marking it cancelled");
+                    var message = Notification(AcpMethods.Client.SessionUpdate, new JsonObject { ["sessionId"] = sessionId, ["update"] = update });
+                    CaptureUpdate(message);
+                    line = Number(message);
+                }
+            }
+            if (line is not null && current is { IsLost: false } connection) await TryWriteLineAsync(connection, line);
+        }
+        finally { sendGate.Release(); }
     }
 
     async Task ConductorAsksAsync(Connection connection, JsonNode id, string method, JsonObject message)

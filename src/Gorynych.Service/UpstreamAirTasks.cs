@@ -12,6 +12,21 @@ internal sealed class UpstreamAirTasks(string agent)
     readonly Dictionary<string, Dictionary<string, string?>> sessions = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> autonomousTurns = new(StringComparer.Ordinal);
 
+    internal string? AutonomousTurn(string sessionId)
+    {
+        lock (gate) return autonomousTurns.GetValueOrDefault(sessionId);
+    }
+
+    internal JsonObject? CancelAutonomousTurn(string sessionId, string id)
+    {
+        lock (gate)
+        {
+            if (!autonomousTurns.TryGetValue(sessionId, out var current) || current != id) return null;
+            autonomousTurns.Remove(sessionId);
+            return NativeTurn("ended", "cancelled");
+        }
+    }
+
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
     internal static JsonObject? ClientMeta(string agent)

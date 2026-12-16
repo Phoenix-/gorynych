@@ -536,6 +536,14 @@ terminals from app-server and re-announces active terminals on load. See the ups
 [Claude AIR contract](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.115.0/docs/air-extensions.md#async-tasks)
 and [Codex AIR contract](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/air-extensions.md#async-tasks).
 
+For Claude ACP autonomous turns, the host sends AIR `_session/async_task/stop` after a
+session cancel. A refusal, error or missing terminal update within ten seconds produces a
+cancelled end and a host log entry. A quiet autonomous turn alone cannot retain a stale host
+after 30 minutes: the service requests this stop before moving the session. These paths are
+covered by fake adapter tests; they have not been verified against a live adapter.
+An already running host from a build predating this fix cannot stop its AIR turn this way:
+the stuck Claude process must still be ended manually to release that old host.
+
 The complete list of observed AIR tasks goes into `backgroundKnown`. It keeps the session
 and host alive during cleanup and rotation until the tasks end. An empty AIR list clears
 its own hold; other work remains unknown. The service consumes the vendor events before
