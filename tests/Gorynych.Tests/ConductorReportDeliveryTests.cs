@@ -75,6 +75,9 @@ public sealed class ConductorReportDeliveryTests
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(parent, "turns", r => r.Archived = true);
+        // The constructor's tracked inventory can recover a report in this conductor too.
+        // Finish it before seeding the deliberately unacknowledged restart fixture.
+        await first.StartupReportRecovery.WaitAsync(Wait);
         var id = first.ReportStorage.Reserve(new ReportIdentity("native:local:" + Guid.NewGuid().ToString("N"), child, parent, ReportCause.Native)).ReportId;
         using (var capture = first.ReportStorage.OpenCapture(id))
         { capture.Append("native result"); capture.Seal("ended"); first.ReportStorage.Commit(id, capture, storedOnly); }
@@ -90,6 +93,24 @@ public sealed class ConductorReportDeliveryTests
             await restored.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
             await UntilReport(next, id, item => item.Status == "completed", "native report delivered after recovery");
         }
+    }
+
+    [TestMethod]
+    public async Task CurrentConductorInventoryAcknowledgesPublishedLocalNativeReport()
+    {
+        var dir = TestDirs.New(); var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(dir, agent); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        await service.StartupReportRecovery.WaitAsync(Wait);
+        var id = service.ReportStorage.Reserve(new ReportIdentity("native:local:" + Guid.NewGuid().ToString("N"), child, parent, ReportCause.Native)).ReportId;
+        using (var capture = service.ReportStorage.OpenCapture(id))
+        { capture.Append("native result"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture, storedOnly: true); }
+        Assert.IsFalse(service.ReportStorage.GetReport(id).ProducerAck);
+        await service.ReconcileReportInventoryAsync();
+        var report = service.ReportStorage.GetReport(id);
+        Assert.IsTrue(report.ProducerAck);
+        Assert.AreEqual("retained", report.Status);
     }
 
     [TestMethod]

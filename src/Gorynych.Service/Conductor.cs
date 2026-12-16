@@ -279,7 +279,8 @@ public sealed partial class Conductor : IAsyncDisposable
         machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
         ReconcileSpawnParentNotices();
-        Track(Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); }));
+        StartupReportRecovery = Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); });
+        Track(StartupReportRecovery);
         foreach (var session in recoveredHeldSpawns.Keys)
             if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
     }
@@ -294,6 +295,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal IHostLauncher? Hosts => options.Hosts;
 
     internal Func<string, Task>? TakingHost => options.TakingHost;
+    internal Task StartupReportRecovery { get; }
     internal Func<string, Task>? BeforeHostAdoptionForTests => options.BeforeHostAdoptionForTests;
 
     internal HostGeneration? ExpectedGeneration(string adapter) => options.HostGeneration?.Invoke(adapter);
