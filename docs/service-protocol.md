@@ -1179,6 +1179,7 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   first row fixes their position. For an ID the journal already has, summary chunks are skipped;
   if it has no terminal status and the replay does, the last terminal update is appended. A journaled
   terminal status is not overwritten by an older replay. A mark lost in a crash thus repeats nothing.
+  Later updates of a known compaction in an after-mark delta do not move the boundary for new IDs.
   - A journal that ends with a prompt still unanswered there (the service stopped in its turn,
     so the mark is from before it) does not get that prompt a second time: a replay whose first
     message is a user message of the same text (compared as below) starts after it, with the

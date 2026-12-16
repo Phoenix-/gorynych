@@ -71,7 +71,7 @@ internal static class HistoryCatchUp
             tracking.Sources[turn] = i;
         }
         var alignment = AlignTurns(journal, history, replayed, agent, dropped, tracking);
-        return WeaveCompactions(journal, full, alignment);
+        return WeaveCompactions(journal, full, alignment, replayed);
     }
 
     static TurnAlignment AlignTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, TurnTracking tracking)
@@ -182,7 +182,7 @@ internal static class HistoryCatchUp
         return rewritten;
     }
 
-    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, TurnAlignment alignment)
+    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, TurnAlignment alignment, Replayed replayed)
     {
         var plan = alignment.Plan;
         var replacing = plan.Kind == Kind.Replace;
@@ -193,8 +193,11 @@ internal static class HistoryCatchUp
         var compactions = full.Select((row, pos) => (row, pos)).Where(x => IsCompaction(x.row)).ToList();
         var groups = compactions.GroupBy(x => (string?)x.row["compactionId"] ?? $"missing-id:{x.pos}", StringComparer.Ordinal).ToList();
         var boundary = alignment.Boundary;
-        foreach (var group in groups)
-            if (known.ContainsKey(group.Key)) boundary = Math.Max(boundary, group.First().pos);
+        // A delta after the mark cannot contain an existing entity's first row. Its later
+        // updates do not establish a boundary for new entities in that delta.
+        if (replayed == Replayed.All)
+            foreach (var group in groups)
+                if (known.ContainsKey(group.Key)) boundary = Math.Max(boundary, group.First().pos);
 
         var selected = new HashSet<int>();
         var terminalUpdates = new List<JsonObject>();

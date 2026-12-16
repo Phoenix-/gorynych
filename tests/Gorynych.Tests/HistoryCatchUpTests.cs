@@ -22,6 +22,19 @@ public sealed class HistoryCatchUpTests
     static JsonObject Compaction(string id, string status) { var c = Compact(id); c["status"] = status; return c; }
 
     [TestMethod]
+    public void AfterMarkKnownCompactionDeltaDoesNotHideNewEntity()
+    {
+        var q = User("q", "u"); var a = Agent("a", "m");
+        var known = Compaction("c1", "completed"); var added = Compaction("c2", "completed");
+        var lateChunk = Compact("c1", "compaction_summary_chunk");
+        JsonNode[] journal = [q, a, known]; JsonObject[] replay = [added, lateChunk];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.AfterMark, "Codex ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        Assert.AreEqual("c2", (string?)plan.Updates.Single()["compactionId"]);
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.AfterMark, "Codex ACP").Kind);
+    }
+
+    [TestMethod]
     public void CompactionEntityBoundaryAccountsForPartialMessage()
     {
         var q = User("q", "u"); var c = Compaction("c", "completed");
