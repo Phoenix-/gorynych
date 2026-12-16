@@ -390,13 +390,36 @@ public sealed partial class AhpFaceTests
         await TurnEndedAsync(vscode, chatUri, "t1");
         await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Any(i => i.Resource == sessionUri), "listed once prompted");
 
-        await vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession", new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None).WaitAsync(Wait);
-        Assert.IsTrue(rig.Kimi.CallsFor(id).Contains(AcpMethods.Agent.SessionDelete), "deleted in its agent");
-        await LinkHarness.Until(() => vscode.Events().Any(e => e.Event is SubscriptionEventSessionRemoved removed && removed.Params.Session == sessionUri), "removed on the root");
-        Assert.IsFalse(vscode.ListAsync().Result.Items.Any(i => i.Resource == sessionUri));
-        var gone = await Assert.ThrowsExactlyAsync<AhpRpcException>(() => vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession",
-            new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None));
-        Assert.AreEqual(AhpErrorCodes.SessionNotFound, gone.Code);
+        var staleRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStale = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var freshRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Face.ListRead = async () =>
+        {
+            if (staleRead.TrySetResult()) await releaseStale.Task;
+            else { freshRead.TrySetResult(); await releaseFresh.Task; }
+        };
+        try
+        {
+            await rig.NewPromptedAsync("kimi", "Review another session");
+            await staleRead.Task.WaitAsync(Wait);
+            await vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession", new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None).WaitAsync(Wait);
+            Assert.IsTrue(rig.Kimi.CallsFor(id).Contains(AcpMethods.Agent.SessionDelete), "deleted in its agent");
+            await LinkHarness.Until(() => vscode.Events().Any(e => e.Event is SubscriptionEventSessionRemoved removed && removed.Params.Session == sessionUri), "removed on the root");
+            releaseStale.TrySetResult();
+            await freshRead.Task.WaitAsync(Wait);
+
+            Assert.IsFalse((await vscode.ListAsync()).Items.Any(i => i.Resource == sessionUri), "the pre-deletion list must not bring the session back");
+            var gone = await Assert.ThrowsExactlyAsync<AhpRpcException>(() => vscode.Client.RequestAsync<DisposeSessionParams, ListSessionsResult>("disposeSession",
+                new DisposeSessionParams { Channel = sessionUri }, CancellationToken.None));
+            Assert.AreEqual(AhpErrorCodes.SessionNotFound, gone.Code);
+        }
+        finally
+        {
+            rig.Face.ListRead = null;
+            releaseStale.TrySetResult();
+            releaseFresh.TrySetResult();
+        }
     }
 
     [TestMethod]

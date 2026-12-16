@@ -86,6 +86,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
     readonly HashSet<string> knownClients = new(StringComparer.Ordinal);
     readonly HashSet<Connection> connections = [];
     bool listing, listAgain;
+    long listDeletionVersion; // under gate
 
     JsonRpcConnection? acp;
     Task? serving;
@@ -233,12 +234,18 @@ internal sealed partial class AhpFace : IAsyncDisposable
             {
                 if (!now) await Task.Delay(options.ListEvery, stopping.Token);
                 now = false;
-                lock (gate) listAgain = false;
+                long deletionVersion;
+                lock (gate)
+                {
+                    listAgain = false;
+                    deletionVersion = listDeletionVersion;
+                }
                 try
                 {
                     var list = await ReadListAsync(stopping.Token);
                     if (ListRead is { } read) await read();
-                    lock (gate) ApplyList(list);
+                    lock (gate)
+                        if (deletionVersion == listDeletionVersion) ApplyList(list);
                 }
                 catch (OperationCanceledException) when (stopping.IsCancellationRequested)
                 {
