@@ -41,6 +41,17 @@ internal static class HistoryCatchUp
     const string Reminder = "<system-reminder>";
     const string ReminderEnd = "</system-reminder>";
 
+    sealed class TurnTracking
+    {
+        public readonly Dictionary<JsonObject, int> Sources = new(ReferenceEqualityComparer.Instance);
+        public readonly Dictionary<JsonObject, int> Outputs = new(ReferenceEqualityComparer.Instance);
+        public readonly HashSet<int> Partial = [];
+        public bool Trimmed;
+        public bool Imported;
+    }
+
+    sealed record TurnAlignment(Plan Plan, int Boundary, bool Trimmed, bool Imported, Dictionary<JsonObject, int> Positions);
+
     /// <param name="journal">The journal as it is.</param>
     /// <param name="replay">The agent's updates in the order it sent them (its last ones, when <paramref name="dropped"/>).</param>
     /// <param name="dropped">Older updates of the replay were dropped, as the journal could not keep them.</param>
@@ -48,9 +59,54 @@ internal static class HistoryCatchUp
     public static Plan Make(IReadOnlyList<JsonNode> journal, IReadOnlyList<JsonObject> replay, Replayed replayed, string agent, bool dropped = false)
     {
         if (journal.Any(SubagentRouting.IsPreview)) journal = journal.Where(u => !SubagentRouting.IsPreview(u)).ToArray();
-        // Only a turn's parts are history; text the agent put into a user message itself (a
+        var full = replay.Where(u => !SubagentRouting.IsPreview(u)).ToList();
+        var tracking = new TurnTracking();
+        var history = new List<JsonObject>();
+        for (var i = 0; i < full.Count; i++)
+        {
+            var row = full[i];
+            if (!SessionJournal.IsTurnKind((string?)row["sessionUpdate"]) || WithoutReminder(row) is not { } turn) continue;
+            if (ReferenceEquals(turn, row)) turn = row.DeepClone().AsObject();
+            history.Add(turn);
+            tracking.Sources[turn] = i;
+        }
+        var alignment = AlignTurns(journal, history, replayed, agent, dropped, tracking);
+        return WeaveCompactions(journal, full, alignment, replayed);
+    }
+
+    static TurnAlignment AlignTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, TurnTracking tracking)
+    {
+        var plan = history.Count == 0
+            ? new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept")
+            : MakeTurns(journal, history, replayed, agent, dropped, tracking);
+        if (history.Count == 0)
+        {
+            tracking.Trimmed = dropped;
+            tracking.Imported = journal.Count == 0 && replayed != Replayed.AfterMark;
+        }
+        var appended = tracking.Outputs.Values.ToHashSet();
+        var boundary = history.Select(turn => tracking.Sources[turn])
+            .Where(pos => !appended.Contains(pos) || tracking.Partial.Contains(pos)).DefaultIfEmpty(-1).Max();
+        return new TurnAlignment(plan, boundary, tracking.Trimmed, tracking.Imported, tracking.Outputs);
+    }
+
+    static Plan MakeTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, TurnTracking tracking)
+    {
+        Plan Appending(IEnumerable<JsonObject> updates, bool native, bool trimmed, string why)
+        {
+            tracking.Trimmed = trimmed;
+            tracking.Imported = !native;
+            var copies = new List<JsonObject>();
+            foreach (var update in updates)
+            {
+                var copy = native ? Native(update) : update.DeepClone().AsObject();
+                tracking.Outputs[copy] = tracking.Sources[update];
+                copies.Add(copy);
+            }
+            return copies.Count == 0 ? new Plan(Kind.Nothing, [], false, why) : new Plan(Kind.Append, copies, trimmed, why);
+        }
+        // Text the agent put into a user message itself (a
         // leading system reminder, as Kimi adds one to each) was not typed and is cut off.
-        var history = replay.Where(u => !SubagentRouting.IsPreview(u) && SessionJournal.IsTurnKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
         var known = KnownKeys(journal);
         var parts = journal.OfType<JsonObject>().Where(e => SessionJournal.IsTurnKind((string?)e["sessionUpdate"]) && !IsNotice(e)).ToList();
         var lastAgent = parts.LastOrDefault(p => IsAgentPart(p) && AnchorId(p) is not null);
@@ -60,7 +116,7 @@ internal static class HistoryCatchUp
         if (parts.Count == 0) return Appending(history, native: false, trimmed: dropped, "imported"); // the first import is just that
         // A replay without a single turn says nothing about the journal's turns (an empty or
         // unreadable history, turns without items): the journal stays.
-        if (history.Count == 0) return new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept");
+        if (!history.Any(u => SessionJournal.IsTurnKind((string?)u["sessionUpdate"]))) return new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept");
         // Aligned with the journal (below), the history goes on from a part the journal has: what
         // the replay dropped came before it, so the journal has that already.
         // First by the ID of the journal's last part of a turn from the agent, from that part's
@@ -76,7 +132,7 @@ internal static class HistoryCatchUp
                 {
                     var mine = parts.Where(p => AnchorId(p) == key).ToList();
                     var theirs = history.Where(p => AnchorId(p) == key).ToList();
-                    var (suffix, divergent) = MessageSuffix(mine, theirs);
+                    var (suffix, divergent) = MessageSuffix(mine, theirs, tracking);
                     var updates = replayed == Replayed.AfterMark
                         ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
                     foreach (var update in history.Skip(at))
@@ -85,7 +141,9 @@ internal static class HistoryCatchUp
                             if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
                         }
                         else if (!known.Contains(KnownKey(update))) updates.Add(update);
-                    return Appending(updates, native: true, trimmed: replayed == Replayed.AfterMark && dropped, divergent ? "aligned by ID; message content diverged" : "aligned by ID and content");
+                    var aligned = Appending(updates, native: true, trimmed: replayed == Replayed.AfterMark && dropped, divergent ? "aligned by ID; message content diverged" : "aligned by ID and content");
+                    if (aligned.Kind == Kind.Nothing) tracking.Trimmed = false;
+                    return aligned;
                 }
                 return Appending(history.Skip(at).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
             }
@@ -102,7 +160,7 @@ internal static class HistoryCatchUp
                 if (theirs.Count > 0)
                 {
                     var mine = parts.Where(p => AnchorId(p) == id).ToList();
-                    var (suffix, divergent) = MessageSuffix(mine, theirs);
+                    var (suffix, divergent) = MessageSuffix(mine, theirs, tracking);
                     var start = history.FindIndex(u => AnchorId(u) == id);
                     var updates = new List<JsonObject>();
                     foreach (var update in suffix.Count > 0 ? history.Skip(start).Take(from - start) : [])
@@ -118,8 +176,57 @@ internal static class HistoryCatchUp
             }
             return Appending(history.Skip(from).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, why);
         }
-        return Rewritten(journal, history, agent, dropped, why);
+        var rewritten = Rewritten(journal, history, agent, dropped, why);
+        for (var i = 0; i < history.Count; i++) tracking.Outputs[rewritten.Updates[i + 1]] = tracking.Sources[history[i]];
+        tracking.Trimmed = dropped;
+        return rewritten;
     }
+
+    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, TurnAlignment alignment, Replayed replayed)
+    {
+        var plan = alignment.Plan;
+        var replacing = plan.Kind == Kind.Replace;
+        var existing = replacing ? [] : journal.OfType<JsonObject>().ToList();
+        var known = existing.Where(IsCompaction).Where(u => u["compactionId"] is not null)
+            .GroupBy(u => (string)u["compactionId"]!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var compactions = full.Select((row, pos) => (row, pos)).Where(x => IsCompaction(x.row)).ToList();
+        var groups = compactions.GroupBy(x => (string?)x.row["compactionId"] ?? $"missing-id:{x.pos}", StringComparer.Ordinal).ToList();
+        var boundary = alignment.Boundary;
+        // A delta after the mark cannot contain an existing entity's first row. Its later
+        // updates do not establish a boundary for new entities in that delta.
+        if (replayed == Replayed.All)
+            foreach (var group in groups)
+                if (known.ContainsKey(group.Key)) boundary = Math.Max(boundary, group.First().pos);
+
+        var selected = new HashSet<int>();
+        var terminalUpdates = new List<JsonObject>();
+        foreach (var group in groups)
+        {
+            var rows = group.ToList();
+            if (known.TryGetValue(group.Key, out var saved))
+            {
+                // Existing entities already have a position. Only their terminal transition is needed.
+                if (!saved.Any(IsTerminalCompaction) && rows.LastOrDefault(x => IsTerminalCompaction(x.row)).row is { } last)
+                    terminalUpdates.Add(last);
+                continue;
+            }
+            // The first row fixes an entity's position: do not move an old entity to the end.
+            if (!replacing && rows[0].pos <= boundary) continue;
+            foreach (var row in rows) selected.Add(row.pos);
+        }
+        foreach (var (row, pos) in compactions.Where(x => selected.Contains(x.pos)))
+        {
+            var copy = alignment.Imported ? row.DeepClone().AsObject() : Native(row);
+            var at = plan.Updates.FindIndex(u => alignment.Positions.TryGetValue(u, out var index) && index > pos);
+            if (at < 0) plan.Updates.Add(copy); else plan.Updates.Insert(at, copy);
+        }
+        foreach (var row in terminalUpdates) plan.Updates.Add(Native(row));
+        return plan.Kind == Kind.Nothing && plan.Updates.Count > 0 ? new Plan(Kind.Append, plan.Updates, alignment.Trimmed, plan.Why) : plan;
+    }
+
+    static bool IsTerminalCompaction(JsonObject row) => (string?)row["sessionUpdate"] == "compaction_update" &&
+        (string?)row["status"] is "completed" or "failed" or "cancelled";
 
     sealed record MessageAtom(List<JsonObject> Updates, JsonObject Content, bool Text);
 
@@ -143,7 +250,7 @@ internal static class HistoryCatchUp
         return result;
     }
 
-    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay)
+    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay, TurnTracking tracking)
     {
         if (saved.Any(u => u["content"] is not JsonObject) || replay.Any(u => u["content"] is not JsonObject)) return ([], true);
         var mine = MessageAtoms(saved);
@@ -186,18 +293,13 @@ internal static class HistoryCatchUp
                 {
                     var text = (string?)update["content"]?["text"] ?? "";
                     if (offset >= text.Length) { offset -= text.Length; continue; }
-                    if (offset > 0) { update["content"]!["text"] = text[offset..]; offset = 0; }
+                    if (offset > 0) { update["content"]!["text"] = text[offset..]; tracking.Partial.Add(tracking.Sources[original]); offset = 0; }
                 }
+                tracking.Sources[update] = tracking.Sources[original];
                 suffix.Add(original, update);
             }
         }
         return (suffix, false);
-    }
-
-    static Plan Appending(IEnumerable<JsonObject> updates, bool native, bool trimmed, string why)
-    {
-        var copies = updates.Select(u => native ? Native(u) : (JsonObject)u.DeepClone()).ToList();
-        return copies.Count == 0 ? new Plan(Kind.Nothing, [], false, why) : new Plan(Kind.Append, copies, trimmed, why);
     }
 
     /// <summary>
@@ -363,6 +465,11 @@ internal static class HistoryCatchUp
         if (output is null) { output = meta?["terminal_output_delta"]; kind = "terminal_output_delta"; }
         return output is null ? $"{id}:{state}" : $"{id}:{state}:{kind}:{output.ToJsonString()}";
     }
+
+    // Missing compactions before the alignment point are deliberately not appended: their
+    // original position is already in the journal and appending would put them out of order.
+    internal static bool IsHistoryKind(string? kind) => SessionJournal.IsTurnKind(kind) || kind is "compaction_update" or "compaction_summary_chunk";
+    static bool IsCompaction(JsonNode? update) => (string?)update?["sessionUpdate"] is "compaction_update" or "compaction_summary_chunk";
 
     static HashSet<string> KnownKeys(IReadOnlyList<JsonNode> journal)
     {

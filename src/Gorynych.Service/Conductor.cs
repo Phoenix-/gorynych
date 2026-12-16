@@ -3321,7 +3321,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             replayed = HistoryCatchUp.Replayed.All;
             if (upstream)
-                foreach (var update in history.Updates.Where(u => !SessionJournal.IsTurnKind(TextOf(u["sessionUpdate"])) && !SubagentRouting.IsPreview(u)))
+                foreach (var update in history.Updates.Where(u => !HistoryCatchUp.IsHistoryKind(TextOf(u["sessionUpdate"])) && !SubagentRouting.IsPreview(u)))
                 {
                     if (SessionJournal.IsCommands(update)) await feed.PublishCommandsAsync(update);
                     else if (!feed.IsRepeatedTitle(update)) await feed.PublishAsync(update, except: null, () => Remember(host, record.SessionId, update));

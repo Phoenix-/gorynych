@@ -1161,7 +1161,8 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   `replayFrom` of ACP v2's draft
   [session-resume-replay](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/v2/session-resume-replay.mdx);
   in ACP v1, whose `session/resume` replays nothing, it lives in `_meta`. Only the parts of
-  turns are taken aside meanwhile; a title, the commands or usage go through as usual. The
+  turns and compaction updates are taken aside meanwhile; a title, the commands or usage go through
+  as usual. For an upstream ACP load, the whole replay is collected. The
   service keeps at most as many replayed updates as the journal holds, dropping the oldest.
   When the journal then misses what was dropped (it came right after the mark, or it is a
   first import), the journal is marked trimmed and the log says so; when the replay is aligned
@@ -1174,7 +1175,11 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   every update with `_meta["gorynych/origin"]: "native"` and the agent's own `messageId` (a
   chunk without one gets one, as live). What the journal already has is skipped: a message by
   its `messageId`, a tool call by its `toolCallId` and status (so the update that ends a call
-  the journal only started is not). A mark lost in a crash thus repeats nothing.
+  the journal only started is not). Compactions are handled as entities by `compactionId`: the
+  first row fixes their position. For an ID the journal already has, summary chunks are skipped;
+  if it has no terminal status and the replay does, the last terminal update is appended. A journaled
+  terminal status is not overwritten by an older replay. A mark lost in a crash thus repeats nothing.
+  Later updates of a known compaction in an after-mark delta do not move the boundary for new IDs.
   - A journal that ends with a prompt still unanswered there (the service stopped in its turn,
     so the mark is from before it) does not get that prompt a second time: a replay whose first
     message is a user message of the same text (compared as below) starts after it, with the
@@ -1190,9 +1195,11 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
     last three in a row, else two, else the last alone (a compaction may keep only the end),
     where they occur once.
 
-  What follows is appended, as after a mark; a journal that ends with a prompt the agent
-  answered after the service stopped gets that answer. A replay without a single turn changes
-  nothing (an empty or unreadable history). A system reminder an agent put first into a user
+  What follows is appended, as after a mark. A new compaction is appended in replay order only if
+  its first row follows every replayed turn part or the first replayed row of each compaction the journal already has; otherwise
+  all rows of that ID are dropped rather than moving its position. A journal that ends with a prompt the agent
+  answered after the service stopped gets that answer. A replay with only compactions can add them
+  without rewriting the turn history; an empty replay changes nothing. A system reminder an agent put first into a user
   message (Kimi adds one to each) was not typed: it is cut off; one inside the text stays.
 - **A rewritten history.** When the journal's end is not found (a Codex rollback, a Claude
   rewind, a Kimi undo), is found more than once (a repeated `continue`: a turn could be skipped),

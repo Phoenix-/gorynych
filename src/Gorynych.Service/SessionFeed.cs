@@ -484,7 +484,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             if (replay is null) return false;
-            if (!replayAll && !SessionJournal.IsTurnKind((string?)update["sessionUpdate"]) && !SubagentRouting.IsPreview(update)) return false;
+            if (!replayAll && !HistoryCatchUp.IsHistoryKind((string?)update["sessionUpdate"]) && !SubagentRouting.IsPreview(update)) return false;
             replayInputBytes += frameBytes;
             replay.Enqueue(update);
             if (replay.Count > replayLimit)
