@@ -163,12 +163,8 @@ public sealed class SessionReplayTests
         try
         {
             await output.Started.Task.WaitAsync(Wait);
-            if (v2)
-            {
-                await feed.PublishCommandsAsync(Commands("changed-during-state")).WaitAsync(Wait);
-                time.Advance(TimeSpan.FromSeconds(15)); // the overall drain deadline with no pending rows
-            }
-            else time.Advance(TimeSpan.FromSeconds(1)); // the gate's final command write budget
+            if (v2) await feed.PublishCommandsAsync(Commands("changed-during-state")).WaitAsync(Wait);
+            time.Advance(TimeSpan.FromSeconds(15)); // the overall drain deadline with no pending rows
 
             await Assert.ThrowsExactlyAsync<IOException>(() => open.WaitAsync(Wait));
             Assert.AreEqual(0, feed.Clients().Length);
@@ -180,20 +176,89 @@ public sealed class SessionReplayTests
     }
 
     [TestMethod]
-    public async Task AnOversizedCommandsFrameFailsBeforeAttaching()
+    public async Task ALargeCommandsListIsReplayedAsOneFrameAndAttaches()
     {
         await using var conductor = Service();
         conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
         var feed = conductor.Feed(Session);
-        await feed.PublishCommandsAsync(Commands(new string('x', 64 * 1024)));
-        await using var client = await Client.ConnectAsync(conductor);
-        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.OpenAsync().WaitAsync(Wait));
-        StringAssert.Contains(error.Message, "commands list is too large");
-        Assert.AreEqual(0, feed.Clients().Length);
+        var list = new JsonArray(Enumerable.Range(0, 1000).Select(index => (JsonNode)new JsonObject
+        {
+            ["name"] = $"command-{index}", ["description"] = new string('x', 64),
+        }).ToArray());
+        var commands = new JsonObject { ["sessionUpdate"] = "available_commands_update", ["availableCommands"] = list };
+        await feed.PublishCommandsAsync(commands);
 
-        await feed.PublishCommandsAsync(Commands("status"));
+        await using var client = await Client.ConnectAsync(conductor);
+        var frames = new ConcurrentQueue<string>();
+        client.Rpc.Trace = (direction, frame) =>
+        {
+            if (direction == "<" && JsonNode.Parse(frame)?["params"]?["update"] is JsonObject update &&
+                (string?)update["sessionUpdate"] == "available_commands_update")
+                frames.Enqueue(frame);
+        };
+
         await client.OpenAsync().WaitAsync(Wait);
+        Assert.AreEqual(1, frames.Count);
+        var frame = frames.Single();
+        Assert.IsGreaterThan(64 * 1024, Encoding.UTF8.GetByteCount(frame));
+        Assert.IsTrue(JsonNode.DeepEquals(list, JsonNode.Parse(frame)?["params"]?["update"]?["availableCommands"]));
         Assert.AreEqual(1, feed.Clients().Length);
+    }
+
+    [TestMethod]
+    public async Task AReplayTimedOutBehindAnotherSessionsWriteKeepsTheConnection()
+    {
+        const string watched = "watched";
+        var time = new ManualTime();
+        await using var conductor = Service(time: time);
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        conductor.Store.Update(watched, "fake", row => row.Cwd = Path.GetTempPath());
+        var replay = conductor.Feed(Session);
+        var live = conductor.Feed(watched);
+        await replay.PublishCommandsAsync(Commands("pending-commands"));
+
+        await using var client = await Client.ConnectAsync(conductor);
+        var received = Frames(client);
+        await client.OpenAsync(sessionId: watched).WaitAsync(Wait);
+        var blocked = new WriteBlock(client.Output, "blocked-live");
+        var writing = live.PublishAsync(Update("blocked-live", "live"), null, () => { });
+        try
+        {
+            await blocked.Started.Task.WaitAsync(Wait);
+            var opening = client.OpenAsync();
+            await LinkHarness.Until(() => time.WaitingFor(TimeSpan.FromSeconds(15)) > 0, "the replay deadline is running");
+
+            // This no-op waits on the opening feed while its final write queues behind
+            // the other session's held RPC write gate.
+            Task? gateProbe = null;
+            await LinkHarness.Until(() =>
+            {
+                if (gateProbe is null || gateProbe.IsCompleted)
+                    gateProbe = replay.PublishCommandsAsync(Commands("pending-commands"));
+                return !gateProbe.IsCompleted;
+            }, "the replay reaches its final handoff");
+
+            time.Advance(TimeSpan.FromSeconds(2));
+            Assert.IsFalse(client.Rpc.IsClosed);
+            time.Advance(TimeSpan.FromSeconds(13));
+            await gateProbe!.WaitAsync(Wait);
+            Assert.IsFalse(client.Rpc.IsClosed);
+            Assert.AreEqual(0, replay.Clients().Length);
+            Assert.AreEqual(1, live.Clients().Length);
+            Assert.IsFalse(opening.IsCompleted, "the error reply still waits for the busy write gate");
+
+            blocked.Release.TrySetResult();
+            await writing.WaitAsync(Wait);
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening.WaitAsync(Wait));
+            StringAssert.Contains(error.Message, "replay handoff timed out");
+            await live.PublishAsync(Update("still-live", "live"), null, () => { }).WaitAsync(Wait);
+            await LinkHarness.Until(() => received.Contains("still-live"), "the old watcher receives its next live update");
+            CollectionAssert.AreEqual(new[] { "blocked-live", "still-live" }, received.ToArray());
+
+            await client.OpenAsync().WaitAsync(Wait);
+            Assert.AreEqual(1, replay.Clients().Length);
+        }
+        finally { blocked.Release.TrySetResult(); }
     }
 
     [TestMethod]
@@ -441,9 +506,9 @@ public sealed class SessionReplayTests
         public JsonRpcConnection Rpc => rpc;
         public MeasuredOutput Output => output;
 
-        public Task<JsonNode?> OpenAsync(bool delta = false)
+        public Task<JsonNode?> OpenAsync(bool delta = false, string sessionId = Session)
         {
-            var parameters = new JsonObject { ["sessionId"] = Session, ["cwd"] = Path.GetTempPath() };
+            var parameters = new JsonObject { ["sessionId"] = sessionId, ["cwd"] = Path.GetTempPath() };
             if (v2) parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
             if (delta) parameters["_meta"] = new JsonObject
             {

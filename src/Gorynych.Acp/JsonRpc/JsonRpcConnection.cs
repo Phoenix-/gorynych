@@ -215,10 +215,10 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             return autoFlush && IsFull ? FlushAsync() : Task.CompletedTask;
         }
 
-        public async Task FlushAsync()
+        public async Task FlushAsync(CancellationToken deadline = default)
         {
             if (bytes.WrittenCount == 0) return;
-            await connection.WriteFramesAsync(bytes.WrittenMemory, appendNewLine: false, commit: null).ConfigureAwait(false);
+            await connection.WriteFramesAsync(bytes.WrittenMemory, appendNewLine: false, commit: null, deadline).ConfigureAwait(false);
             var offset = 0;
             foreach (var length in frameLengths)
             {
@@ -264,37 +264,54 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         return true;
     }
 
-    async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit)
+    async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit, CancellationToken deadline = default)
     {
+        using var waiting = deadline.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(stopping, deadline) : null;
         try
         {
-            await writeGate.WaitAsync(stopping).ConfigureAwait(false);
+            await writeGate.WaitAsync(waiting?.Token ?? stopping).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (IsClosed || stopping.IsCancellationRequested)
         {
             throw new IOException($"{Name}: connection closed");
         }
         try
         {
             if (IsClosed) throw new IOException($"{Name}: connection closed");
-            if (commit is not null && !commit()) return false;
-            await output.WriteAsync(bytes, stopping).ConfigureAwait(false);
-            if (appendNewLine) await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
-            await output.FlushAsync(stopping).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw new IOException($"{Name}: connection closed");
-        }
-        catch (Exception e) when (e is not IOException)
-        {
-            throw new IOException($"{Name}: write failed", e);
+            // Expiry before we hand bytes to the stream has no effect on other writers.
+            deadline.ThrowIfCancellationRequested();
+            try
+            {
+                if (commit is not null && !commit()) return false;
+                await WriteOutputAsync(bytes, appendNewLine).WaitAsync(deadline).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !IsClosed)
+            {
+                // A frame may be incomplete. Close before giving the gate to another writer.
+                _ = DisposeAsync().AsTask();
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                throw new IOException($"{Name}: connection closed");
+            }
+            catch (Exception e) when (e is not IOException)
+            {
+                throw new IOException($"{Name}: write failed", e);
+            }
         }
         finally
         {
             writeGate.Release();
         }
         return true;
+    }
+
+    async Task WriteOutputAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine)
+    {
+        await output.WriteAsync(bytes, stopping).ConfigureAwait(false);
+        if (appendNewLine) await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
+        await output.FlushAsync(stopping).ConfigureAwait(false);
     }
 
     async Task ReadLoopAsync()

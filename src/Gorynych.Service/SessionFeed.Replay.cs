@@ -9,7 +9,6 @@ internal sealed partial class SessionFeed
 {
     internal const int ReplayTailMaxBytes = 8 * 1024 * 1024;
     const int ReplayTailMaxRows = 4096;
-    static readonly TimeSpan CommandHandoffTimeout = TimeSpan.FromSeconds(1);
     internal TimeProvider ReplayClock { get; init; } = TimeProvider.System;
 
     static JsonRpcException ReplayDrainExpired() => new(JsonRpcException.InternalError,
@@ -150,7 +149,7 @@ internal sealed partial class SessionFeed
         bool attached = false;
         try
         {
-            var batch = new JsonRpcConnection.NotificationBatch(client.Rpc, timing.CountFrame);
+            var batch = new JsonRpcConnection.NotificationBatch(client.Rpc, timing.CountFrame, autoFlush: false);
             JsonNode? journaledCommands = null;
             HashSet<string> replayed = [];
             bool v2Replay = client.IsV2 && after is not null;
@@ -169,6 +168,7 @@ internal sealed partial class SessionFeed
                             tail.Check();
                             if (Retired) return snapshot.Position;
                             if (!await SendV2UpdateAsync(client, row, history: true, batch: batch)) return snapshot.Position;
+                            if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return snapshot.Position;
                         }
                 }
                 else
@@ -191,10 +191,11 @@ internal sealed partial class SessionFeed
                             if (!fullLoad && (after is null || SessionJournal.PositionOf(update) <= after.Value)) continue;
                             if (codex) RemoveLegacyCodexCommandLocation(update);
                             if (!await SendUpdateAsync(client, update, batch: batch)) return snapshot.Position;
+                            if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return snapshot.Position;
                         }
                     }
                 }
-                if (Retired || !await WriteClientAsync(client, batch.FlushAsync())) return snapshot.Position;
+                if (Retired || !await FlushSnapshotAsync(client, batch)) return snapshot.Position;
             }
 
             // The deadline covers the entire handoff, including replay_complete, snapshots,
@@ -309,15 +310,8 @@ internal sealed partial class SessionFeed
                         {
                             // The last tail write has flushed. Send the one current commands
                             // frame and attach before another publisher can enter the gate.
-                            if (commandFrame is not null)
-                            {
-                                if (commandFrame.IsFull)
-                                    throw new JsonRpcException(JsonRpcException.InternalError,
-                                        "The commands list is too large to finish replaying this session.");
-                                using var shortWrite = new CancellationTokenSource(CommandHandoffTimeout, ReplayClock);
-                                using var handoff = CancellationTokenSource.CreateLinkedTokenSource(timeout, shortWrite.Token);
-                                if (!await FlushReplayAsync(client, commandFrame, handoff.Token)) return null;
-                            }
+                            if (commandFrame is not null && !await FlushReplayAsync(client, commandFrame, timeout))
+                                return null;
                             var position = Journal.LastPosition;
                             ct.ThrowIfCancellationRequested();
                             Attach(client);
@@ -362,19 +356,24 @@ internal sealed partial class SessionFeed
         }
     }
 
+    async Task<bool> FlushSnapshotAsync(ClientConnection client, JsonRpcConnection.NotificationBatch batch)
+    {
+        if (batch.IsEmpty) return true;
+        using var timeout = new CancellationTokenSource(SendTimeout, ReplayClock);
+        return await FlushReplayAsync(client, batch, timeout.Token);
+    }
+
     async Task<bool> FlushReplayAsync(ClientConnection client, JsonRpcConnection.NotificationBatch batch, CancellationToken timeout)
     {
         if (timeout.IsCancellationRequested) throw ReplayDrainExpired();
         if (batch.IsEmpty) return true;
         try
         {
-            await batch.FlushAsync().WaitAsync(timeout);
+            await batch.FlushAsync(timeout);
             return true;
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
-            // A partial frame may be on the pipe. Close it before another write can follow.
-            ClientWriteFailed(client, new TimeoutException());
             throw ReplayDrainExpired();
         }
         catch (IOException error) { return ClientWriteFailed(client, error); }
@@ -393,6 +392,7 @@ internal sealed partial class SessionFeed
             association.Remove("state");
             association.Remove("capabilities");
             if (!await SendUpdateAsync(client, association, batch: batch)) return false;
+            if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return false;
         }
         return true;
     }

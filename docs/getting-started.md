@@ -610,7 +610,9 @@ since service start, or ends with an error or cancellation. The service streams 
 snapshot in chunks while other clients can receive live updates. The opening client receives
 the updates published during replay before it joins the live stream. The current commands
 list, when sent, closes the replay handoff. If the pending updates exceed the replay buffer
-or the handoff runs out of time, the client can retry the failed open.
+or the handoff runs out of time, the client can retry the failed open. A replay write that
+times out waiting for its turn on the connection leaves the connection available to other
+sessions.
 
 - **"claude was not found on PATH"**, likewise for `kimi`, `codex`, `dsh` and `node`. The service looks agents up
   on the `PATH` it inherited from whoever started it, usually Zed through the bridge. Install the

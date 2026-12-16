@@ -71,6 +71,7 @@ internal sealed partial class SessionFeed
                 if (!await SendV2UpdateAsync(client, initial, history: true, target: target, batch: batch)) return false;
             }
             if (!await SendV2UpdateAsync(client, row, history: true, target: target, batch: batch)) return false;
+            if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return false;
             if (SubagentRouting.Announcement(row) is { } child && client.Subagents.RootOf(child) == SessionId)
                 replayed.Add(child);
         }
