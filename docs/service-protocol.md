@@ -1177,7 +1177,7 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   its `messageId`, a tool call by its `toolCallId` and status (so the update that ends a call
   the journal only started is not). Compactions are handled as entities by `compactionId`: the
   first row fixes their position. For an ID the journal already has, summary chunks are skipped;
-  if it has no terminal status and the replay does, the last update is appended. A journaled
+  if it has no terminal status and the replay does, the last terminal update is appended. A journaled
   terminal status is not overwritten by an older replay. A mark lost in a crash thus repeats nothing.
   - A journal that ends with a prompt still unanswered there (the service stopped in its turn,
     so the mark is from before it) does not get that prompt a second time: a replay whose first
@@ -1195,7 +1195,7 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
     where they occur once.
 
   What follows is appended, as after a mark. A new compaction is appended in replay order only if
-  its first row follows every replayed turn part or compaction the journal already has; otherwise
+  its first row follows every replayed turn part or the first replayed row of each compaction the journal already has; otherwise
   all rows of that ID are dropped rather than moving its position. A journal that ends with a prompt the agent
   answered after the service stopped gets that answer. A replay with only compactions can add them
   without rewriting the turn history; an empty replay changes nothing. A system reminder an agent put first into a user

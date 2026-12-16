@@ -41,6 +41,17 @@ internal static class HistoryCatchUp
     const string Reminder = "<system-reminder>";
     const string ReminderEnd = "</system-reminder>";
 
+    sealed class TurnTracking
+    {
+        public readonly Dictionary<JsonObject, int> Sources = new(ReferenceEqualityComparer.Instance);
+        public readonly Dictionary<JsonObject, int> Outputs = new(ReferenceEqualityComparer.Instance);
+        public readonly HashSet<int> Partial = [];
+        public bool Trimmed;
+        public bool Imported;
+    }
+
+    sealed record TurnAlignment(Plan Plan, int Boundary, bool Trimmed, bool Imported, Dictionary<JsonObject, int> Positions);
+
     /// <param name="journal">The journal as it is.</param>
     /// <param name="replay">The agent's updates in the order it sent them (its last ones, when <paramref name="dropped"/>).</param>
     /// <param name="dropped">Older updates of the replay were dropped, as the journal could not keep them.</param>
@@ -48,24 +59,52 @@ internal static class HistoryCatchUp
     public static Plan Make(IReadOnlyList<JsonNode> journal, IReadOnlyList<JsonObject> replay, Replayed replayed, string agent, bool dropped = false)
     {
         if (journal.Any(SubagentRouting.IsPreview)) journal = journal.Where(u => !SubagentRouting.IsPreview(u)).ToArray();
-        // The private temporary property tracks source positions even through message suffix copies.
-        // It is removed before the plan leaves this method.
-        var marker = "gorynych/catch-up-" + Guid.NewGuid().ToString("N");
-        var full = replay.Where(u => !SubagentRouting.IsPreview(u)).Select((u, i) =>
+        var full = replay.Where(u => !SubagentRouting.IsPreview(u)).ToList();
+        var tracking = new TurnTracking();
+        var history = new List<JsonObject>();
+        for (var i = 0; i < full.Count; i++)
         {
-            var copy = u.DeepClone().AsObject();
-            copy[marker] = i;
-            return copy;
-        }).ToList();
-        var history = full.Where(u => SessionJournal.IsTurnKind((string?)u["sessionUpdate"])).Select(WithoutReminder).OfType<JsonObject>().ToList();
-        var plan = history.Count == 0
-            ? new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept")
-            : MakeTurns(journal, history, replayed, agent, dropped, marker);
-        return WeaveCompactions(journal, full, history, plan, marker, dropped);
+            var row = full[i];
+            if (!SessionJournal.IsTurnKind((string?)row["sessionUpdate"]) || WithoutReminder(row) is not { } turn) continue;
+            if (ReferenceEquals(turn, row)) turn = row.DeepClone().AsObject();
+            history.Add(turn);
+            tracking.Sources[turn] = i;
+        }
+        var alignment = AlignTurns(journal, history, replayed, agent, dropped, tracking);
+        return WeaveCompactions(journal, full, alignment);
     }
 
-    static Plan MakeTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, string marker)
+    static TurnAlignment AlignTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, TurnTracking tracking)
     {
+        var plan = history.Count == 0
+            ? new Plan(Kind.Nothing, [], false, "the agent replayed no turn; the journal is kept")
+            : MakeTurns(journal, history, replayed, agent, dropped, tracking);
+        if (history.Count == 0)
+        {
+            tracking.Trimmed = dropped;
+            tracking.Imported = journal.Count == 0 && replayed != Replayed.AfterMark;
+        }
+        var appended = tracking.Outputs.Values.ToHashSet();
+        var boundary = history.Select(turn => tracking.Sources[turn])
+            .Where(pos => !appended.Contains(pos) || tracking.Partial.Contains(pos)).DefaultIfEmpty(-1).Max();
+        return new TurnAlignment(plan, boundary, tracking.Trimmed, tracking.Imported, tracking.Outputs);
+    }
+
+    static Plan MakeTurns(IReadOnlyList<JsonNode> journal, List<JsonObject> history, Replayed replayed, string agent, bool dropped, TurnTracking tracking)
+    {
+        Plan Appending(IEnumerable<JsonObject> updates, bool native, bool trimmed, string why)
+        {
+            tracking.Trimmed = trimmed;
+            tracking.Imported = !native;
+            var copies = new List<JsonObject>();
+            foreach (var update in updates)
+            {
+                var copy = native ? Native(update) : update.DeepClone().AsObject();
+                tracking.Outputs[copy] = tracking.Sources[update];
+                copies.Add(copy);
+            }
+            return copies.Count == 0 ? new Plan(Kind.Nothing, [], false, why) : new Plan(Kind.Append, copies, trimmed, why);
+        }
         // Text the agent put into a user message itself (a
         // leading system reminder, as Kimi adds one to each) was not typed and is cut off.
         var known = KnownKeys(journal);
@@ -93,7 +132,7 @@ internal static class HistoryCatchUp
                 {
                     var mine = parts.Where(p => AnchorId(p) == key).ToList();
                     var theirs = history.Where(p => AnchorId(p) == key).ToList();
-                    var (suffix, divergent) = MessageSuffix(mine, theirs, marker);
+                    var (suffix, divergent) = MessageSuffix(mine, theirs, tracking);
                     var updates = replayed == Replayed.AfterMark
                         ? WithoutPromptAgain(parts, history.Take(at).Where(u => !known.Contains(KnownKey(u))).ToList()) : [];
                     foreach (var update in history.Skip(at))
@@ -102,7 +141,9 @@ internal static class HistoryCatchUp
                             if (suffix.TryGetValue(update, out var remaining)) updates.Add(remaining);
                         }
                         else if (!known.Contains(KnownKey(update))) updates.Add(update);
-                    return Appending(updates, native: true, trimmed: replayed == Replayed.AfterMark && dropped, divergent ? "aligned by ID; message content diverged" : "aligned by ID and content");
+                    var aligned = Appending(updates, native: true, trimmed: replayed == Replayed.AfterMark && dropped, divergent ? "aligned by ID; message content diverged" : "aligned by ID and content");
+                    if (aligned.Kind == Kind.Nothing) tracking.Trimmed = false;
+                    return aligned;
                 }
                 return Appending(history.Skip(at).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, "aligned by ID");
             }
@@ -119,7 +160,7 @@ internal static class HistoryCatchUp
                 if (theirs.Count > 0)
                 {
                     var mine = parts.Where(p => AnchorId(p) == id).ToList();
-                    var (suffix, divergent) = MessageSuffix(mine, theirs, marker);
+                    var (suffix, divergent) = MessageSuffix(mine, theirs, tracking);
                     var start = history.FindIndex(u => AnchorId(u) == id);
                     var updates = new List<JsonObject>();
                     foreach (var update in suffix.Count > 0 ? history.Skip(start).Take(from - start) : [])
@@ -135,72 +176,50 @@ internal static class HistoryCatchUp
             }
             return Appending(history.Skip(from).Where(u => !known.Contains(KnownKey(u))), native: true, trimmed: false, why);
         }
-        return Rewritten(journal, history, agent, dropped, why);
+        var rewritten = Rewritten(journal, history, agent, dropped, why);
+        for (var i = 0; i < history.Count; i++) tracking.Outputs[rewritten.Updates[i + 1]] = tracking.Sources[history[i]];
+        tracking.Trimmed = dropped;
+        return rewritten;
     }
 
-    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, List<JsonObject> history, Plan plan, string marker, bool dropped)
+    static Plan WeaveCompactions(IReadOnlyList<JsonNode> journal, List<JsonObject> full, TurnAlignment alignment)
     {
-        var parts = journal.OfType<JsonObject>().Where(u => SessionJournal.IsTurnKind((string?)u["sessionUpdate"]) && !IsNotice(u)).ToList();
-        var imported = parts.Count == 0 && !journal.OfType<JsonObject>().Any(IsCompaction) && (plan.Kind == Kind.Append || history.Count == 0);
+        var plan = alignment.Plan;
         var replacing = plan.Kind == Kind.Replace;
         var existing = replacing ? [] : journal.OfType<JsonObject>().ToList();
         var known = existing.Where(IsCompaction).Where(u => u["compactionId"] is not null)
             .GroupBy(u => (string)u["compactionId"]!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-        var appended = plan.Updates.Where(u => u[marker] is not null).ToDictionary(u => (int)u[marker]!);
-        // A partly appended chunk still has a journaled prefix and therefore fixes the boundary.
-        var boundary = -1;
-        foreach (var turn in history)
-        {
-            var pos = (int)turn[marker]!;
-            if (!appended.TryGetValue(pos, out var output) || (bool?)output[marker + "/partial"] == true)
-                boundary = Math.Max(boundary, pos);
-        }
-        var compactions = full.Where(IsCompaction).ToList();
-        foreach (var row in compactions)
-            if ((string?)row["compactionId"] is { } id && known.ContainsKey(id))
-                boundary = Math.Max(boundary, (int)row[marker]!);
+        var compactions = full.Select((row, pos) => (row, pos)).Where(x => IsCompaction(x.row)).ToList();
+        var groups = compactions.GroupBy(x => (string?)x.row["compactionId"] ?? $"missing-id:{x.pos}", StringComparer.Ordinal).ToList();
+        var boundary = alignment.Boundary;
+        foreach (var group in groups)
+            if (known.ContainsKey(group.Key)) boundary = Math.Max(boundary, group.First().pos);
 
         var selected = new HashSet<int>();
         var terminalUpdates = new List<JsonObject>();
-        foreach (var group in compactions.GroupBy(u => (string?)u["compactionId"] ?? marker + (int)u[marker]!, StringComparer.Ordinal))
+        foreach (var group in groups)
         {
             var rows = group.ToList();
             if (known.TryGetValue(group.Key, out var saved))
             {
                 // Existing entities already have a position. Only their terminal transition is needed.
-                if (!saved.Any(IsTerminalCompaction) && rows.Any(IsTerminalCompaction))
-                {
-                    var last = rows.LastOrDefault(u => (string?)u["sessionUpdate"] == "compaction_update");
-                    if (last is not null) terminalUpdates.Add(last);
-                }
+                if (!saved.Any(IsTerminalCompaction) && rows.LastOrDefault(x => IsTerminalCompaction(x.row)).row is { } last)
+                    terminalUpdates.Add(last);
                 continue;
             }
             // The first row fixes an entity's position: do not move an old entity to the end.
-            if (!replacing && !imported && (int)rows[0][marker]! <= boundary) continue;
-            var updates = new List<JsonObject>();
-            foreach (var row in rows)
-            {
-                if ((replacing || imported) && (string?)row["sessionUpdate"] == "compaction_update")
-                {
-                    var value = row.DeepClone().AsObject();
-                    value.Remove(marker);
-                    if (updates.Any(previous => JsonNode.DeepEquals(previous, value))) continue;
-                    updates.Add(value);
-                }
-                selected.Add((int)row[marker]!);
-            }
+            if (!replacing && rows[0].pos <= boundary) continue;
+            foreach (var row in rows) selected.Add(row.pos);
         }
-        foreach (var row in compactions.Where(u => selected.Contains((int)u[marker]!)))
+        foreach (var (row, pos) in compactions.Where(x => selected.Contains(x.pos)))
         {
-            var pos = (int)row[marker]!;
-            var copy = imported && plan.Why == "imported" || imported && journal.Count == 0 ? row.DeepClone().AsObject() : Native(row);
-            var at = plan.Updates.FindIndex(u => u[marker] is JsonValue v && v.TryGetValue<int>(out var index) && index > pos);
+            var copy = alignment.Imported ? row.DeepClone().AsObject() : Native(row);
+            var at = plan.Updates.FindIndex(u => alignment.Positions.TryGetValue(u, out var index) && index > pos);
             if (at < 0) plan.Updates.Add(copy); else plan.Updates.Insert(at, copy);
         }
         foreach (var row in terminalUpdates) plan.Updates.Add(Native(row));
-        foreach (var update in plan.Updates) { update.Remove(marker); update.Remove(marker + "/partial"); }
-        return plan.Kind == Kind.Nothing && plan.Updates.Count > 0 ? new Plan(Kind.Append, plan.Updates, dropped, plan.Why) : plan;
+        return plan.Kind == Kind.Nothing && plan.Updates.Count > 0 ? new Plan(Kind.Append, plan.Updates, alignment.Trimmed, plan.Why) : plan;
     }
 
     static bool IsTerminalCompaction(JsonObject row) => (string?)row["sessionUpdate"] == "compaction_update" &&
@@ -228,7 +247,7 @@ internal static class HistoryCatchUp
         return result;
     }
 
-    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay, string marker)
+    static (Dictionary<JsonObject, JsonObject> Suffix, bool Divergent) MessageSuffix(List<JsonObject> saved, List<JsonObject> replay, TurnTracking tracking)
     {
         if (saved.Any(u => u["content"] is not JsonObject) || replay.Any(u => u["content"] is not JsonObject)) return ([], true);
         var mine = MessageAtoms(saved);
@@ -271,18 +290,13 @@ internal static class HistoryCatchUp
                 {
                     var text = (string?)update["content"]?["text"] ?? "";
                     if (offset >= text.Length) { offset -= text.Length; continue; }
-                    if (offset > 0) { update["content"]!["text"] = text[offset..]; update[marker + "/partial"] = true; offset = 0; }
+                    if (offset > 0) { update["content"]!["text"] = text[offset..]; tracking.Partial.Add(tracking.Sources[original]); offset = 0; }
                 }
+                tracking.Sources[update] = tracking.Sources[original];
                 suffix.Add(original, update);
             }
         }
         return (suffix, false);
-    }
-
-    static Plan Appending(IEnumerable<JsonObject> updates, bool native, bool trimmed, string why)
-    {
-        var copies = updates.Select(u => native ? Native(u) : (JsonObject)u.DeepClone()).ToList();
-        return copies.Count == 0 ? new Plan(Kind.Nothing, [], false, why) : new Plan(Kind.Append, copies, trimmed, why);
     }
 
     /// <summary>

@@ -65,7 +65,7 @@ public sealed class HistoryCatchUpTests
         var first = Compaction("c", "in_progress");
         var changed = Compaction("c", "in_progress"); changed["summary"] = new JsonArray();
         var repeated = HistoryCatchUp.Make([], [first, first, changed, c], HistoryCatchUp.Replayed.All, "Codex ACP");
-        Assert.AreEqual(3, repeated.Updates.Count, "duplicate updates are dropped but distinct patches are retained");
+        Assert.AreEqual(4, repeated.Updates.Count, "all upserts retain their replay order");
     }
 
     [TestMethod]
@@ -73,6 +73,55 @@ public sealed class HistoryCatchUpTests
     {
         var plan = HistoryCatchUp.Make([User("q", "local")], [User("q", "native"), Compaction("c", "completed")], HistoryCatchUp.Replayed.All, "Codex ACP");
         Assert.AreEqual("c", (string?)plan.Updates.Single()["compactionId"]);
+    }
+
+    [TestMethod]
+    public void KnownCompactionSelectsLastTerminalUpdate()
+    {
+        var start = Compaction("c", "in_progress"); var end = Compaction("c", "completed");
+        var patch = Compact("c"); patch["summary"] = new JsonArray();
+        var plan = HistoryCatchUp.Make([start], [end, patch], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual("completed", (string?)plan.Updates.Single()["status"]);
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([start, .. plan.Updates], [end, patch], HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+    }
+
+    [TestMethod]
+    public void KnownCompactionBoundaryUsesFirstRow()
+    {
+        var q = User("q", "u"); var a = Agent("a", "m");
+        var start = Compaction("c1", "in_progress"); var end = Compaction("c1", "completed");
+        var c2 = Compaction("c2", "completed"); var summary = Compact("c2", "compaction_summary_chunk");
+        JsonNode[] journal = [q, a, start]; JsonObject[] replay = [q, a, start, c2, summary, end];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Codex ACP");
+        CollectionAssert.AreEqual(new[] { "c2", "c2", "c1" }, plan.Updates.Select(x => (string)x["compactionId"]!).ToArray());
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make([.. journal, .. plan.Updates], replay, HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+    }
+
+    [TestMethod]
+    public void CompactionImportRetainsRepeatedUpsertsAcrossChunks()
+    {
+        var first = Compaction("c", "in_progress"); first["summary"] = new JsonArray("A");
+        var chunk = Compact("c", "compaction_summary_chunk"); chunk["content"] = new JsonObject { ["type"] = "text", ["text"] = "B" };
+        var plan = HistoryCatchUp.Make([], [first, chunk, first], HistoryCatchUp.Replayed.All, "Codex ACP");
+        CollectionAssert.AreEqual(new[] { "compaction_update", "compaction_summary_chunk", "compaction_update" }, plan.Updates.Select(x => (string)x["sessionUpdate"]!).ToArray());
+        var q = User("q", "u"); var a = Agent("a", "m");
+        var append = HistoryCatchUp.Make([q, a], [q, a, first, chunk, first], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(3, append.Updates.Count);
+        var replace = HistoryCatchUp.Make([User("other", "old")], [q, a, first, chunk, first], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(HistoryCatchUp.Kind.Replace, replace.Kind);
+        Assert.AreEqual(3, replace.Updates.Count(x => (string?)x["compactionId"] == "c"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void AlignedTerminalOnlyPatchDoesNotMarkDroppedHistoryTrimmed(bool afterMark)
+    {
+        var q = User("q", "u"); var a = Agent("a", "m"); var start = Compaction("c", "in_progress"); var end = Compaction("c", "completed");
+        var plan = HistoryCatchUp.Make([q, a, start], [a, end], afterMark ? HistoryCatchUp.Replayed.AfterMark : HistoryCatchUp.Replayed.All, "Codex ACP", dropped: true);
+        Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
+        Assert.IsFalse(plan.Trimmed);
+        Assert.AreEqual("completed", (string?)plan.Updates.Single()["status"]);
     }
 
     [TestMethod]
