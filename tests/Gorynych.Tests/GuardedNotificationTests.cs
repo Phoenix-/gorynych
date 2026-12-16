@@ -68,6 +68,34 @@ public sealed class GuardedNotificationTests
         finally { output.Release.TrySetResult(); }
     }
 
+    [TestMethod]
+    public async Task AnExpiredBatchWaitingForTheWriteGateDoesNotWriteOrCloseThePipe()
+    {
+        var link = new DuplexLink();
+        var output = new BarrierStream();
+        await using var rpc = new JsonRpcConnection(link.ClientEnd.Input, output, "batch-test");
+        var ordinary = rpc.SendNotificationAsync("_ordinary", null);
+        try
+        {
+            await output.Writing.Task.WaitAsync(Wait);
+            var batch = new JsonRpcConnection.NotificationBatch(rpc);
+            await batch.AddAsync("_batch", null);
+            using var deadline = new CancellationTokenSource();
+            var replay = batch.FlushAsync(deadline.Token);
+            Assert.IsFalse(replay.IsCompleted);
+            deadline.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => replay.WaitAsync(Wait));
+            Assert.IsFalse(rpc.IsClosed);
+
+            output.Release.TrySetResult();
+            await ordinary.WaitAsync(Wait);
+            await rpc.SendNotificationAsync("_next", null).WaitAsync(Wait);
+            CollectionAssert.AreEqual(new[] { "_ordinary", "_next" },
+                output.Frames().Select(frame => (string)frame["method"]!).ToArray());
+        }
+        finally { output.Release.TrySetResult(); }
+    }
+
     sealed class BarrierStream : Stream
     {
         readonly MemoryStream bytes = new();

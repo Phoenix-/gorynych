@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
@@ -192,6 +193,45 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         return WriteAsync(message, countBytes);
     }
 
+    /// <summary>Buffers consecutive notifications using the same newline framing as ordinary writes.</summary>
+    public sealed class NotificationBatch(JsonRpcConnection connection, Action<int>? countBytes = null, bool autoFlush = true)
+    {
+        const int ChunkBytes = 64 * 1024;
+        readonly ArrayBufferWriter<byte> bytes = new();
+        readonly List<int> frameLengths = [];
+
+        public bool IsEmpty => bytes.WrittenCount == 0;
+        public bool IsFull => bytes.WrittenCount >= ChunkBytes;
+
+        public Task AddAsync(string method, JsonNode? parameters)
+        {
+            var message = new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method };
+            if (parameters is not null) message["params"] = parameters;
+            var start = bytes.WrittenCount;
+            using (var writer = new Utf8JsonWriter(bytes, new JsonWriterOptions { Encoder = WireOptions.Encoder }))
+                message.WriteTo(writer, WireOptions);
+            bytes.Write(NewLine);
+            frameLengths.Add(bytes.WrittenCount - start);
+            return autoFlush && IsFull ? FlushAsync() : Task.CompletedTask;
+        }
+
+        public async Task FlushAsync(CancellationToken deadline = default)
+        {
+            if (bytes.WrittenCount == 0) return;
+            await connection.WriteFramesAsync(bytes.WrittenMemory, appendNewLine: false, commit: null, deadline).ConfigureAwait(false);
+            var offset = 0;
+            foreach (var length in frameLengths)
+            {
+                countBytes?.Invoke(length);
+                if (connection.Trace is { } trace)
+                    trace(">", Encoding.UTF8.GetString(bytes.WrittenSpan.Slice(offset, length - NewLine.Length)));
+                offset += length;
+            }
+            bytes.Clear();
+            frameLengths.Clear();
+        }
+    }
+
     /// <summary>
     /// Commits a notification under the ordinary write gate. The synchronous guard is called
     /// after the closed check, immediately before the frame is written. It must not block.
@@ -218,37 +258,60 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     {
         var text = message.ToJsonString(WireOptions);
         var bytes = Encoding.UTF8.GetBytes(text);
+        if (!await WriteFramesAsync(bytes, appendNewLine: true, commit).ConfigureAwait(false)) return false;
+        countBytes?.Invoke(bytes.Length + NewLine.Length);
+        Trace?.Invoke(">", text);
+        return true;
+    }
+
+    async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit, CancellationToken deadline = default)
+    {
+        using var waiting = deadline.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(stopping, deadline) : null;
         try
         {
-            await writeGate.WaitAsync(stopping).ConfigureAwait(false);
+            await writeGate.WaitAsync(waiting?.Token ?? stopping).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (IsClosed || stopping.IsCancellationRequested)
         {
             throw new IOException($"{Name}: connection closed");
         }
         try
         {
             if (IsClosed) throw new IOException($"{Name}: connection closed");
-            if (commit is not null && !commit()) return false;
-            await output.WriteAsync(bytes, stopping).ConfigureAwait(false);
-            await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
-            await output.FlushAsync(stopping).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw new IOException($"{Name}: connection closed");
-        }
-        catch (Exception e) when (e is not IOException)
-        {
-            throw new IOException($"{Name}: write failed", e);
+            // Expiry before we hand bytes to the stream has no effect on other writers.
+            deadline.ThrowIfCancellationRequested();
+            try
+            {
+                if (commit is not null && !commit()) return false;
+                await WriteOutputAsync(bytes, appendNewLine).WaitAsync(deadline).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !IsClosed)
+            {
+                // A frame may be incomplete. Close before giving the gate to another writer.
+                _ = DisposeAsync().AsTask();
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                throw new IOException($"{Name}: connection closed");
+            }
+            catch (Exception e) when (e is not IOException)
+            {
+                throw new IOException($"{Name}: write failed", e);
+            }
         }
         finally
         {
             writeGate.Release();
         }
-        countBytes?.Invoke(bytes.Length + NewLine.Length);
-        Trace?.Invoke(">", text);
         return true;
+    }
+
+    async Task WriteOutputAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine)
+    {
+        await output.WriteAsync(bytes, stopping).ConfigureAwait(false);
+        if (appendNewLine) await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
+        await output.FlushAsync(stopping).ConfigureAwait(false);
     }
 
     async Task ReadLoopAsync()

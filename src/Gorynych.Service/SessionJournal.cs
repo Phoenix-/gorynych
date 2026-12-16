@@ -278,6 +278,31 @@ public sealed partial class SessionJournal
         }
     }
 
+    // Called with the feed gate held. Hold only immutable lines across the network write:
+    // appends, compaction and history replacement may mutate the journal while replay drains.
+    internal ReplaySnapshot CaptureReplay()
+    {
+        lock (gate)
+        {
+            using var held = JournalLock();
+            var snapshot = Load(held).ToArray();
+            return new(last, snapshot);
+        }
+    }
+
+    internal sealed class ReplaySnapshot(long position, string[] lines)
+    {
+        public long Position { get; } = position;
+        IEnumerable<JsonNode> Rows() => lines.Select(TryParse).OfType<JsonNode>();
+        public List<JsonNode> V1() => ProjectV1(Rows());
+
+        public IEnumerable<JsonObject> Model()
+        {
+            var reader = new JournalUpdateFormat.ModelReader();
+            return Rows().OfType<JsonObject>().Select(reader.Read);
+        }
+    }
+
     List<JsonNode> ReadRaw()
     {
         if (ReadSnapshot() is { } snapshot) return snapshot;

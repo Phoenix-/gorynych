@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
 
 namespace Gorynych.Service;
 
@@ -50,12 +51,14 @@ internal sealed partial class SessionFeed
     }
 
     async Task<bool> ReplayV2HistoryAsync(ClientConnection client, IEnumerable<JsonObject> rows, HashSet<string> replayed,
-        CancellationToken ct, Action<int> countBytes)
+        CancellationToken ct, JsonRpcConnection.NotificationBatch batch, ReplayTail tail)
     {
         var messages = new HashSet<(string Session, string Kind, string Id)>();
         foreach (var row in rows)
         {
             ct.ThrowIfCancellationRequested();
+            tail.Check();
+            if (Retired) return false;
             var target = SubagentRouting.SessionOf(row) ?? SessionId;
             if (target != SessionId && client.Subagents.RootOf(target) != SessionId) continue;
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
@@ -65,9 +68,10 @@ internal sealed partial class SessionFeed
                 messages.Add((target, kind[..^6], id)))
             {
                 var initial = new JsonObject { ["sessionUpdate"] = kind[..^6], ["messageId"] = id, ["content"] = new JsonArray() };
-                if (!await SendV2UpdateAsync(client, initial, history: true, target: target, countBytes: countBytes)) return false;
+                if (!await SendV2UpdateAsync(client, initial, history: true, target: target, batch: batch)) return false;
             }
-            if (!await SendV2UpdateAsync(client, row, history: true, target: target, countBytes: countBytes)) return false;
+            if (!await SendV2UpdateAsync(client, row, history: true, target: target, batch: batch)) return false;
+            if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return false;
             if (SubagentRouting.Announcement(row) is { } child && client.Subagents.RootOf(child) == SessionId)
                 replayed.Add(child);
         }

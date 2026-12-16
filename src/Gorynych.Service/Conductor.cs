@@ -1698,6 +1698,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     KeptHostSeen = store.Get(id)?.HostSeen,
+                    ReplayClock = options.Time,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
                 feed.CleanupActivity(options.Time.GetUtcNow());
@@ -3562,7 +3563,7 @@ public sealed partial class Conductor : IAsyncDisposable
             timing.JournalFallback = true;
             response = [];
         }
-        var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex", timing);
+        var position = await feed.ReplayAndAttachAsync(client, codex: host.Name == "codex", ct, timing);
         await NoticeOnOpenAsync(feed, client);
         return WithLinkState(response, feed, position, host.SteersOn(host.RouteOf(record.SessionId)?.Rpc));
     }
@@ -3580,15 +3581,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
         using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing);
-        // A replay on an already active connection must not interleave with live delivery
-        // while the agent is being opened. The feed attaches again under its publication gate.
-        var paused = client.IsV2 && after is not null && use.Feed.Detach(client, notify: false);
-        try { return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing); }
-        catch
-        {
-            if (paused && !client.Rpc.IsClosed) use.Feed.Attach(client);
-            throw;
-        }
+        return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing);
     }
 
     async Task<JsonNode?> ResumeUnderUseAsync(ClientConnection client, ResumeSessionRequest request, SessionUse use, long? after,
