@@ -41,7 +41,19 @@ internal sealed class OmpRouter
     const string SessionFork = "session/fork";
 
     /// <summary>A service request sent to a process, kept until it is answered.</summary>
-    readonly record struct Pending(OmpLane Lane, string Method, string? SessionId, JsonNode? Params);
+    readonly record struct Pending(OmpLane Lane, string Method, string? SessionId, JsonNode? Params, PeerTurn? Peer = null);
+
+    sealed class PeerTurn(string source, string promptId)
+    {
+        public string Source => source;
+        public string PromptId => promptId;
+        public OmpPeerReceipt Receipt { get; } = new(source);
+        public string? NativeUuid;
+        public bool Invalid;
+    }
+    readonly bool peerTerminalAvailable;
+    bool peerTerminal;
+    readonly string peerStream = Guid.NewGuid().ToString("N");
 
     /// <summary>A session open in a process.</summary>
     sealed class Live(OmpLane lane, string cwd, JsonNode? mcpServers)
@@ -76,9 +88,10 @@ internal sealed class OmpRouter
     public OmpRouter(OmpAdapterOptions options, (Stream Input, Stream Output) service, OmpLane main,
         OmpModeStore modes,
         Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlySet<string>>> lease,
-        Func<string?, JsonObject, string?>? permissionPolicy = null)
+        Func<string?, JsonObject, string?>? permissionPolicy = null, bool peerTerminalAvailable = false)
     {
         this.options = options;
+        this.peerTerminalAvailable = peerTerminalAvailable;
         this.lease = lease;
         (fromService, toService) = service;
         this.main = main;
@@ -161,6 +174,11 @@ internal sealed class OmpRouter
                     if (pending.TryGetValue(Key(requestId), out var p)) lane = p.Lane;
             await ToLaneAsync(lane, message);
             return;
+        }
+        if (method == AcpMethods.Agent.Initialize && message["params"]?["_meta"] is JsonObject initMeta)
+        {
+            peerTerminal = peerTerminalAvailable && (bool?)initMeta[GorynychProtocol.CapPeerTerminalReceiver] == true;
+            initMeta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
         }
         if (sessionId is null || method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionList)
         {
@@ -258,7 +276,17 @@ internal sealed class OmpRouter
         }
         var keep = method is SessionFork or AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionLoad
             ? message["params"]?.DeepClone() : null;
-        await SendToAsync(main, message, id, new Pending(main, method, sessionId, keep));
+        PeerTurn? peer = null;
+        if (method == AcpMethods.Agent.SessionPrompt && message["params"]?["_meta"] is JsonObject meta)
+        {
+            var prompt = Str(meta[GorynychProtocol.MetaPromptId]);
+            var marker = meta[GorynychProtocol.MetaPeerTerminal] as JsonObject;
+            var source = marker is { Count: 1 } ? Str(marker["sourceMessageId"]) : null;
+            meta.Remove(GorynychProtocol.MetaPeerTerminal);
+            if (peerTerminal && source is { Length: > 0 and <= 256 } && prompt is { Length: > 0 and <= 512 })
+                peer = new PeerTurn(source, prompt);
+        }
+        await SendToAsync(main, message, id, new Pending(main, method, sessionId, keep, peer));
     }
 
     /// <summary>
@@ -275,7 +303,18 @@ internal sealed class OmpRouter
                 if (key is not null && track is null && !pending.Remove(key)) return;
                 throw new JsonRpcException(JsonRpcException.InternalError, "The Oh My Pi process stopped.");
             }
-            if (key is not null && track is { } p) pending[key] = p;
+            if (key is not null && track is { } p)
+            {
+                // History replay and another prompt cannot be attributed to this prompt's live stream.
+                if (p.Method is AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume)
+                    foreach (var existing in pending.Values.Where(x => x.SessionId == p.SessionId &&
+                        x.Method is AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume))
+                    {
+                        if (existing.Peer is not null) existing.Peer.Invalid = true;
+                        if (p.Peer is not null) p.Peer.Invalid = true;
+                    }
+                pending[key] = p;
+            }
         }
         try
         {
@@ -403,6 +442,7 @@ internal sealed class OmpRouter
                 if (line.Length == 0) continue;
                 if (Parse(line) is not JsonObject message)
                 {
+                    InvalidatePeerTurns();
                     await ToServiceAsync(line);
                     continue;
                 }
@@ -412,6 +452,7 @@ internal sealed class OmpRouter
                 }
                 catch (Exception e) when (e is not (IOException or ObjectDisposedException or OperationCanceledException))
                 {
+                    InvalidatePeerTurns();
                     options.Log?.Invoke($"omp: passed on a message from omp unread ({e.Message}): {Shorten(line)}");
                     await ToServiceAsync(line);
                 }
@@ -426,6 +467,13 @@ internal sealed class OmpRouter
         }
     }
 
+    void InvalidatePeerTurns()
+    {
+        lock (gate)
+            foreach (var request in pending.Values)
+                if (request.Peer is not null) request.Peer.Invalid = true;
+    }
+
     async Task FromLaneAsync(OmpLane lane, JsonObject message)
     {
         var id = message["id"];
@@ -435,6 +483,27 @@ internal sealed class OmpRouter
             return;
         }
         var method = Str(message["method"]);
+        if (id is null && method == AcpMethods.Client.SessionUpdate && message["params"]?["update"] is JsonObject peerUpdate &&
+            Str(message["params"]?["sessionId"]) is { } peerSession)
+        {
+            lock (gate)
+                foreach (var p in pending.Values.Where(p => p.Method == AcpMethods.Agent.SessionPrompt && p.SessionId == peerSession && p.Peer is not null))
+                {
+                    var peer = p.Peer!;
+                    try
+                    {
+                        peer.Receipt.Observe(peerUpdate);
+                        if (Str(peerUpdate["sessionUpdate"]) == "agent_message_chunk")
+                        {
+                            // ACP live message IDs differ on replay; only this live turn's last agent ID is provenance.
+                            var uuid = Str(peerUpdate["messageId"]);
+                            if (uuid is null || !Guid.TryParseExact(uuid, "D", out var parsed) || uuid != parsed.ToString("D")) peer.Invalid = true;
+                            else peer.NativeUuid = uuid;
+                        }
+                    }
+                    catch (Exception e) when (e is not OutOfMemoryException) { peer.Invalid = true; }
+                }
+        }
         if (id is null && method == AcpMethods.Client.SessionUpdate
             && Str(message["params"]?["sessionId"]) is { } replaySession
             && message["params"]?["update"] is JsonObject replayUpdate
@@ -519,6 +588,17 @@ internal sealed class OmpRouter
                     break;
             }
         }
+        // A native process cannot supply our negotiated producer proof.
+        if (request.Method == AcpMethods.Agent.SessionPrompt && result?["_meta"] is JsonObject untrusted)
+            untrusted.Remove(GorynychProtocol.MetaPeerTerminal);
+        if (request.Method == AcpMethods.Agent.SessionPrompt && request.Peer is { } peer && result is not null &&
+            Str(result["stopReason"]) == "end_turn" && !peer.Invalid && peer.NativeUuid is { } uuid &&
+            request.SessionId is { } peerSession && peer.Receipt.TryGetAcceptedMessage(out var accepted))
+        {
+            if (result["_meta"] is not JsonObject meta) result["_meta"] = meta = new JsonObject();
+            meta[GorynychProtocol.MetaPeerTerminal] = new JsonObject { ["sessionId"] = peerSession, ["promptId"] = peer.PromptId,
+                ["sourceMessageId"] = peer.Source, ["nativeUuid"] = uuid, ["stream"] = peerStream, ["acceptedMessageId"] = accepted };
+        }
         if (request.Method == "_session/steering" && result is not null)
         {
             var outcome = Str(result["outcome"]);
@@ -534,6 +614,8 @@ internal sealed class OmpRouter
         switch (request.Method)
         {
             case AcpMethods.Agent.Initialize when result is not null:
+                if (result["_meta"] is not JsonObject initMeta) result["_meta"] = initMeta = new JsonObject();
+                initMeta[GorynychProtocol.CapPeerTerminalAdapter] = peerTerminal;
                 if (result["agentCapabilities"] is not JsonObject capabilities) result["agentCapabilities"] = capabilities = new JsonObject();
                 if (capabilities["_meta"] is not JsonObject meta) capabilities["_meta"] = meta = new JsonObject();
                 meta[GorynychProtocol.CapOpenElsewhere] = true;
