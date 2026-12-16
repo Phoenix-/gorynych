@@ -1552,6 +1552,38 @@ public sealed class MailboxDeliveryTests
     [TestMethod]
     public async Task ArrivalsAtTurnEnd_AreNotStranded()
     {
+        const int messageCount = 50;
+        var a = new Peer("alpha"); var b = new Peer("beta");
+        await using var service = Create(TestDirs.New(), a, b);
+        await using var client = await TestClient.ConnectAsync(service);
+        await New(client, a, b);
+        var count = 0;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        b.Prompt = (_, _, _) => { if (Interlocked.Increment(ref count) == messageCount) done.TrySetResult(); return Task.CompletedTask; };
+        for (var i = 0; i < messageCount; i++) await Send(client, a, b.Id, "message " + i, "turn-race-" + i);
+        try { await done.Task.WaitAsync(Wait); }
+        catch (TimeoutException)
+        {
+            var rows = service.ReplyMailbox.Read(b.Id, after: 0, limit: 100);
+            var undelivered = rows.Where(row => (bool?)row["delivered"] != true).ToArray();
+            var queued = undelivered.Where(row => (bool?)row["started"] != true).Select(row => (string?)row["id"]);
+            var started = undelivered.Where(row => (bool?)row["started"] == true).Select(row => (string?)row["id"]);
+            var failed = rows.Where(row => row["error"] is not null).Select(row => $"{row["id"]}: {row["error"]}");
+            var delivered = rows.Count(row => (bool?)row["delivered"] == true && row["error"] is null);
+            var feed = service.Feed(b.Id);
+            Assert.Fail($"Timed out draining {b.Id}: {delivered}/{messageCount} delivered, {Volatile.Read(ref count)} prompts observed, " +
+                $"{rows.Count} mailbox rows found. Worker running: {service.MailboxRunningForTests(b.Id)}, " +
+                $"turn gate held: {feed.TurnGate.CurrentCount == 0}, forward gate held: {feed.ForwardGate.CurrentCount == 0}.\n" +
+                $"Queued: [{string.Join(", ", queued)}]\nStarted and undelivered: [{string.Join(", ", started)}]\n" +
+                $"Failed: [{string.Join(", ", failed)}]");
+        }
+        Assert.AreEqual(messageCount, count);
+        Assert.AreEqual(messageCount, b.Prompts.Distinct().Count());
+    }
+
+    [TestMethod]
+    public async Task ArrivalWhileMailboxWorkerExits_IsDelivered()
+    {
         var a = new Peer("alpha"); var b = new Peer("beta");
         await using var service = Create(TestDirs.New(), a, b);
         await using var client = await TestClient.ConnectAsync(service);
