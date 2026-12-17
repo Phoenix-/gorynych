@@ -42,5 +42,6 @@ architecture. Keep this file short: it is loaded into every agent session.
 - C# on .NET 10. A build-time assembly per adapter; no runtime assembly loading, so the
   service stays Native AOT compatible.
 - Windows first; the service must also build for Linux and macOS.
-- Repository text is English. Commits use the author name Mikhail Kazakov and the GitHub
+- Repository text is English, except `README.ru.md`, a Russian copy of `README.md`: change both
+  together. Commits use the author name Mikhail Kazakov and the GitHub
   noreply address configured in this clone.

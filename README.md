@@ -1,164 +1,118 @@
+<p align="center">
+  <img src="docs/assets/logo.png" alt="Gorynych, a three-headed dragon on a hoard of code" width="240">
+</p>
+
 # Gorynych
 
-One body, many heads. Gorynych is one cockpit for several AI coding agents. Each agent runs
-as its own unmodified program, with your existing native configuration; Gorynych brings their
-conversations, approvals and session lists into one place, and lets the sessions ask each
-other for opinions and start child sessions.
+**English** · [Русский](README.ru.md)
 
-**Status: work in progress, early.** Expect missing pieces and breaking changes.
+A lightweight way to let coding agents from different providers work together.
 
-## The idea
+**Status: ready for day-to-day use** on Windows. Some rough edges remain, but they are things to
+polish, not things that get in the way of work.
 
-- **Native agents.** Claude Code runs headless (`claude -p` with stream-json) with your native
-  configuration, driven only by per-launch flags; its interactive TUI in a pseudo console is the
-  fallback (`--claude-transport tui`). Kimi Code runs through
-  `kimi acp`, Codex through `codex app-server`, DeepSeek Harness through `dsh --profile acp`
-  with a per-launch patch. Gorynych never edits an agent's own configuration.
-  Authentication, provider selection and billing belong to each harness.
-- **ACP everywhere.** A per-machine service speaks the
-  [Agent Client Protocol](https://agentclientprotocol.com) v1 to its clients and to its
-  adapters: to a client it is one ACP agent with many sessions, to the agents an ACP client.
-  Its own additions go only through ACP's extension points (`_meta`, `_`-prefixed methods).
-- **Sessions that talk to each other.** Every session gets a `gorynych` MCP server: it can list
-  the others, exchange messages (`send_message`, `reply_message`), and spawn a child session, which reports
-  each finished turn to its parent.
-- **Zed as the GUI.** Any ACP client can use the service through a stdio bridge. Stage one uses
-  [Zed](https://zed.dev): stock Zed works today; a [Zed fork](https://github.com/Phoenix-/zed) that picks up sessions
-  the agents start and shows them as a tree is in progress, with a Windows build of every change
-  on its [nightly](https://github.com/Phoenix-/zed/releases/tag/nightly) prerelease.
+## What is it
+
+Gorynych is one cockpit for several AI coding agents: Claude Code, Codex and others. Each agent
+runs as its own unmodified program, with your existing login and configuration. Gorynych brings
+their conversations, approvals and session lists into one place, and gives every session the
+means to talk to the others: ask for an opinion, send a message, start a child session and get
+its results back.
+
+It has two parts: a small **service** on each machine, which runs the agents and keeps their
+sessions, and a **GUI**, any client of the [Agent Client Protocol](https://agentclientprotocol.com).
+We use a [fork of Zed](https://github.com/Phoenix-/zed) that shows the sessions the agents start
+as a tree.
 
 ```mermaid
 flowchart LR
-  zed[Zed] -- ACP over stdio --> bridge[bridge]
-  bridge -- ACP over a named pipe --> svc[Gorynych service]
-  svc --> claude["claude -p (or its TUI)"]
-  svc --> kimi[kimi acp]
-  svc --> codex[codex app-server]
-  svc --> dsh[dsh --profile acp]
-  outside[agents outside Gorynych] -- MCP --> shim[gorynych-outside] --> svc
+  zed[Zed] -- ACP --> svc[Gorynych service]
+  svc --> claude[Claude Code]
+  svc --> codex[Codex]
+  svc --> more[Oh My Pi, Kimi, DeepSeek Harness]
+  outside[agents outside Gorynych] -- MCP --> svc
+  svc <-- ssh --> other[Gorynych on another machine]
 ```
 
-The design, its decisions and the probes behind them: [docs/design.md](docs/design.md).
+## Why
 
-## What works today
+- **Agent teams across providers.** Every session gets a `gorynych` MCP server: it lists the
+  other sessions, messages them and spawns children, which report each finished turn to their
+  parent. One agent coordinates, another writes the code, a third from another provider reviews
+  it, with no person relaying in between. See [messaging](docs/messaging.md).
+- **Native harnesses.** Writing a good agent harness is a hard problem, and the providers solve
+  it well already. Gorynych runs Claude Code, Codex and the rest as they are, with their own
+  tools, prompts and updates.
+- **Orchestration over instances, not features.** Coordination works between whole sessions,
+  through a common protocol, so it does not depend on any harness's own subagent or team
+  features, and an agent that speaks ACP joins the team with little extra work.
+- **No lock-in.** Each harness's own storage stays the source of truth: history, names and
+  archive live where the harness keeps them. Sessions you started in a terminal show up in
+  Gorynych, and a session started in Gorynych can be continued with plain `claude --resume`
+  or in Codex. Moving in, and out, takes nothing.
+- **Your subscriptions, as they are.** Each agent uses its native login and configuration on
+  each machine. Gorynych never edits them, never copies credentials and never sits between you
+  and your provider.
+- **Service and UI apart.** The agents run in the service, not in the window. Close Zed and the
+  work goes on; open it again and the threads are where you left them.
+- **Built for continuous work.** Agents can run around the clock, and nothing should interrupt
+  them. Gorynych updates itself without stopping a running turn: on Windows each agent lives
+  in a host process of its own that a restart of the service leaves running. Sessions nobody
+  uses are unloaded after a while and woken when needed.
+- **A standard protocol, almost.** The GUI talks to the service in ACP v1, and the service
+  talks to the agents in ACP too, so it reuses the adapters, clients and tooling others build.
+  Our own additions go only through ACP's extension points (`_meta`, `_`-prefixed methods).
+- **Several machines.** Sessions on two machines exchange messages over one ssh link, and Zed
+  can work with another machine's agents in a remote project.
+- **Agents outside Gorynych too.** Claude Code in a terminal or Claude Desktop, Codex or Kimi
+  Code can join through the `gorynych-outside` MCP server: list the sessions, read them and
+  exchange messages ([external clients](docs/external-clients.md#agents-outside-gorynych)).
 
-How well each harness is supported, by tier ([criteria and details](docs/harness-support.md)):
-
-| Harness | Status | Core | Peer | Parity |
-| --- | --- | --- | --- | --- |
-| Claude Code (headless) | supported | 🟢 | 🟢 | 🟢 |
-| Codex | supported | 🟢 | 🟢 | 🟢 |
-| Claude Code (TUI fallback) | fallback | 🔴 | 🔴 | 🔴 |
-| Oh My Pi 19.7.0+ | preview | 🟡 | 🟢 | 🟡 |
-| Kimi Code 2.8.1 | frozen | 🟢 | 🔴 | 🔴 |
-| DeepSeek Harness | frozen | 🟡 | 🔴 | 🔴 |
-
-Core: work with it as in its own UI. Peer: other sessions can ask, message and delegate to it,
-and its answers come back. Parity: steering, history made outside Gorynych, native names.
-Frozen: still built and runnable, but no new work; Oh My Pi is to take their place, DeepSeek
-models included.
-
-- **Claude Code**: streamed answers and thoughts, approvals, questions as forms, model, effort
-  and mode selectors, names, resume after a restart, images in prompts; the TUI fallback
-  (Windows) with the same feed through hooks.
-- **Kimi Code** through `kimi acp` (frozen, see above).
-- **Codex** through `codex app-server`: feed, approvals and questions, Codex's permission modes
-  (including its automatic reviewer, "Approve for me"), model and effort, names, resume.
-- **DeepSeek Harness** (frozen, see above) through `dsh --profile acp` (a developer preview, on your own DeepSeek
-  API key): feed, model and effort, resume. Its shell is read-only in Gorynych, and every file
-  write asks you, so DSH's Windows sandbox never changes a folder's ACL.
-- **Peers:** `list_agents`, asynchronous `send_message`/`reply_message` with automatic wake,
-  `spawn_session` with reports to the
-  parent, archive and restore.
-- **Outside access:** the `gorynych-outside` MCP server lets agents outside Gorynych (Claude Code
-  in a terminal or Claude Desktop, Codex, Kimi Code) list Gorynych's sessions, read them and ask
-  exchange messages using an explicit pull mailbox, including bounded blocking reception.
-  See [messaging](docs/messaging.md).
-- **Idle unload:** a session nobody uses is unloaded from its agent after 10 minutes
-  (`--unload-after`) and woken again when a client, a question or a report needs it.
-- **Zed** through the bridge, `Gorynych.Service acp --agent claude|kimi|codex|dsh|omp`.
-- **Management:** `status --tree`/`--json` with owned and external processes, safe
-  `stop --agent …|--all` / `start` that never cancels a turn, and `update` from a local archive or
-  URL with staging, platform checks, readiness verification and rollback.
-
-Headless Claude gets other agents' questions on its input. In the TUI fallback they go through
-development channels, a Claude Code research preview: Gorynych asks you once before it starts
-Claude with them; without them the questions arrive as ordinary turns.
-
-## Planned
-
-- Trying headless Claude on Linux and macOS (it uses nothing Windows-only).
-- One GUI over several machines: remote services over `ssh -T`, questions between machines.
-- The [Zed fork](https://github.com/Phoenix-/zed) (in progress): automatic pickup of sessions and the session tree.
+Claude Code and Codex are fully supported; Oh My Pi is in preview; Kimi Code and DeepSeek
+Harness still work but get no new features ([harness support](docs/harness-support.md)).
 
 ## Getting started
 
-On Windows 10 1809 or later:
+On Windows 10 1809 or later, x64:
 
-1. Install and configure the agents you want using their native tools: Claude Code, Kimi Code,
-   Codex CLI, DeepSeek Harness (`npm install -g @deepseek-ai/dsh`). Verify that each works on
-   its own with your chosen login or API configuration.
-2. Unzip Gorynych's [nightly build](https://github.com/Phoenix-/gorynych/releases/tag/nightly)
-   into `%LOCALAPPDATA%\Programs`.
-3. Get Zed, the [fork's nightly](https://github.com/Phoenix-/zed/releases/tag/nightly) or stock
-   Zed, and add the `Gorynych: …` agents to its settings.
-4. Open a folder in Zed and start a "Gorynych: Claude" (or Kimi, Codex or DeepSeek) thread.
+1. **The agents.** Install [Node.js](https://nodejs.org/en/download), then
+   [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) and/or
+   [Codex CLI](https://developers.openai.com/codex/cli). Log in and check that each works on its
+   own.
+2. **Gorynych.** In PowerShell:
+   ```powershell
+   irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 | iex
+   ```
+   The installer puts Gorynych in `%LOCALAPPDATA%\Programs\Gorynych` and then asks, step by
+   step, to:
+   - install the checked versions of the ACP adapters,
+     [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) and
+     [`codex-acp`](https://github.com/agentclientprotocol/codex-acp);
+   - register a logon task that starts the service;
+   - download the [Zed fork](https://github.com/Phoenix-/zed/releases/tag/nightly) and add the
+     `Gorynych: …` agents to its settings.
+3. **First session.** Open a folder in Zed and start a "Gorynych: Claude ACP" or "Gorynych:
+   Codex ACP" thread from the Agent Panel.
 
-The details, building from source, updating and troubleshooting:
-[docs/getting-started.md](docs/getting-started.md).
+`Gorynych.Service.exe doctor` checks the setup at any time, and `Gorynych.Service.exe update`
+updates Gorynych in place. Each step by hand, the other agents, updating, another machine and
+troubleshooting: [getting started](docs/getting-started.md).
 
-## Build and test
-
-You need the [.NET 10 SDK](https://dotnet.microsoft.com/download); a Native AOT publish also
-needs the C++ build tools ([getting started](docs/getting-started.md#or-build-from-source)).
-
-```
-dotnet build Gorynych.slnx
-dotnet test --project tests/Gorynych.Tests                   # contract tests, no live agent
-GORYNYCH_LIVE=1 dotnet test --project tests/Gorynych.Tests   # also runs Claude (haiku) and Kimi
-```
-
-`tools/Gorynych.TestClient` (`gorynych-test`) is a console client that starts the service if it
-is not running:
-
-```
-gorynych-test new --agent claude --cwd <folder> --wait-title 20 "first prompt"
-gorynych-test list
-gorynych-test prompt <session> "next prompt"
-gorynych-test load <session> [--follow]
-gorynych-test status | shutdown
-```
-
-`tools/Gorynych.AdoptClaude` (`gorynych-adopt-claude`) manually registers an existing terminal
-Claude conversation, without changing the service or GUI. List saved sessions, then close the
-original Claude process before registering the chosen session:
-
-```
-dotnet run --project tools/Gorynych.AdoptClaude -- --list
-dotnet run --project tools/Gorynych.AdoptClaude -- --list --cwd <folder> --limit 100
-dotnet run --project tools/Gorynych.AdoptClaude -- <session-id> --cwd <folder>
-```
-
-The service and other agents can keep running. Refresh the GUI session list/import dialog or
-reopen the GUI to discover it. See [manual adoption](docs/getting-started.md#bring-a-terminal-claude-session-into-gorynych).
-
-## Your native configuration
-
-Gorynych is a tool for one person and their own machines:
-
-- Each agent uses your native configuration on each machine. Gorynych never copies credentials
-  between machines.
-- It runs the unmodified agent binaries, through their own options and protocols.
-- Authentication, providers and billing are managed outside Gorynych. No account metadata
-  checks or subscription/API restrictions are added by the adapters.
-- It does not serve other people: do not use it to share your subscriptions.
+**Linux and macOS.** The service builds for both, but neither has been tried in real work yet,
+and there is no installer for them. If you are ready to be the first, open an issue: we will be
+glad to help.
 
 ## Documentation
 
-[Getting started](docs/getting-started.md) · [design](docs/design.md) · [service protocol](docs/service-protocol.md) ·
-[adapter contract](docs/adapter-contract.md) · [adapters](docs/adapters.md) ·
-[ACP types](docs/acp-types.md) · [external clients](docs/external-clients.md) ·
-[probes](research/probes/README.md)
+- [Getting started](docs/getting-started.md): install, update, troubleshooting.
+- [Harness support](docs/harness-support.md) and [adapters](docs/adapters.md): what works with
+  each agent.
+- [Messaging](docs/messaging.md): how sessions talk to each other.
+- [External clients](docs/external-clients.md): Zed, another machine, agents outside Gorynych.
+- [Design](docs/design.md): the architecture, its decisions and the probes behind them.
+- [Service protocol](docs/service-protocol.md), [adapter contract](docs/adapter-contract.md),
+  [ACP types](docs/acp-types.md), [probes](research/probes/README.md).
+- [Development](docs/development.md): building, tests and console tools.
 
 ## License
 
