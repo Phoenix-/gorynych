@@ -9,6 +9,19 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class ServiceSettingsTests
 {
+    [TestMethod]
+    public void ProtocolDefaultsAndFileOptOuts()
+    {
+        var dir = TestDirs.New();
+        var defaults = ServiceSettings.Load(dir, CommandLine.Parse([]), out var snapshot);
+        Assert.IsTrue(defaults.AcpV2);
+        Assert.IsTrue(defaults.UpstreamAcpV2.SetEquals(["codex-acp"]));
+        Assert.IsFalse(snapshot["options"]!.AsObject().ContainsKey("acpV2"));
+        File.WriteAllText(Path.Combine(dir, "settings.json"), "{\"acpV2\":false,\"upstreamAcpV2\":false}");
+        var disabled = ServiceSettings.Load(dir, CommandLine.Parse([]));
+        Assert.IsFalse(disabled.AcpV2);
+        Assert.AreEqual(0, disabled.UpstreamAcpV2.Count);
+    }
     static string FileIn(string json)
     {
         var dir = TestDirs.New();
@@ -111,7 +124,7 @@ public sealed class ServiceSettingsTests
         Assert.IsNull(defaults.Ahp.Port);
         Assert.AreEqual(OperatingSystem.IsWindows() || OperatingSystem.IsLinux(), defaults.RunHosts);
         Assert.IsTrue(defaults.PeerTurnReplies);
-        Assert.IsEmpty(defaults.UpstreamAcpV2);
+        Assert.IsTrue(defaults.UpstreamAcpV2.SetEquals(["codex-acp"]));
         Assert.IsEmpty(defaults.PersistentServiceArguments());
 
         var flags = ServiceSettings.FromCommandLine(CommandLine.Parse(["--console", "--ahp", "on", "--upstream-acp-v2"]));

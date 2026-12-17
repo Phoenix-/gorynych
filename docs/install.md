@@ -103,8 +103,8 @@ brackets:
    preferring node.exe next to npm.cmd and falling back to PATH,
    so PowerShell's execution policy does not matter. Without Node, say so and print the adapter command for later.
    Node itself is not installed.
-4. **Logon task.** Register it, or update its options, with the flags the chosen agents need,
-   such as `--upstream-acp-v2 codex-acp`. Existing task XML is preserved except for the service
+4. **Logon task.** Register it, or update its options, with the options it needs,
+   such as `--pipe` or `--data`. Redundant `--acp-v2` and `--upstream-acp-v2 codex-acp` arguments are removed; other selections are retained. After removal, explicit settings.json values take precedence over the defaults. Existing task XML is preserved except for the service
    action's arguments (or its command too if its executable is missing). An existing `--agents`
    allowlist is widened only for an explicit selection. If the task has a RegistrationTrigger,
    the update prompt says saving starts it; setup does not ask to start it again.

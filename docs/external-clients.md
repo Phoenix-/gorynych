@@ -32,7 +32,7 @@ The v2 preview does not use the v1 resumable-link extensions.
 
 ## ACP v2 in Zed
 
-Start the service with `--acp-v2`. The existing `acp --agent �` bridge passes the
+The v2 client face is enabled by default; set `"acpV2": false` in settings.json to disable it. The existing `acp --agent �` bridge passes the
 negotiation through. `--upstream-acp-v2` controls the separate adapter connection.
 
 On the Phoenix Zed fork's `gorynych` branch, set the flag in the user `settings.json`.

@@ -13,12 +13,15 @@ public sealed class SetupTaskTests
         var current = new DoctorEnvironment.TaskInfo(true, executable, "", "today", 0, true);
         var args = new[] { "--data", @"C:\data folder", "--upstream-acp-v2", "claude-acp", "--no-channel" };
         var plan = SetupTask.Build(current, executable, args, ["codex-acp"]);
-        Assert.IsTrue(plan.Needed);
-        CollectionAssert.AreEqual(new[] { "--data", @"C:\data folder", "--upstream-acp-v2", "claude-acp,codex-acp", "--no-channel" }, plan.Arguments.ToArray());
+        Assert.IsFalse(plan.Needed);
+        CollectionAssert.AreEqual(args, plan.Arguments.ToArray());
         Assert.IsFalse(SetupTask.Build(current, executable, plan.Arguments, ["codex-acp"]).Needed);
         Assert.IsFalse(SetupTask.Build(current, executable, ["--upstream-acp-v2"], ["codex-acp"]).Needed);
         var restricted = SetupTask.Build(current, executable, ["--agents", "claude", "--upstream-acp-v2", "codex-acp"], ["codex-acp"]);
-        CollectionAssert.AreEqual(new[] { "--agents", "claude,codex-acp", "--upstream-acp-v2", "codex-acp" }, restricted.Arguments.ToArray());
+        CollectionAssert.AreEqual(new[] { "--agents", "claude,codex-acp" }, restricted.Arguments.ToArray());
+        var cleaned = SetupTask.Build(current, executable, ["--pipe", "p", "--acp-v2", "--upstream-acp-v2", "codex-acp"], ["codex-acp"]);
+        Assert.IsTrue(cleaned.Needed);
+        CollectionAssert.AreEqual(new[] { "--pipe", "p" }, cleaned.Arguments.ToArray());
         var defaults = SetupTask.Build(current, executable, ["--agents", "claude"], ["codex-acp"], selectionExplicit: false);
         Assert.AreEqual("claude", defaults.Arguments[1]);
     }

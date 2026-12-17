@@ -154,7 +154,7 @@ public sealed class SetupActionsTests
     [DataRow(false)]
     public async Task RegistrationTriggerIsExplainedAndNotStartedTwice(bool yes)
     {
-        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "", null, 0, true, true) };
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--acp-v2", null, 0, true, true), Parsed = ["--acp-v2"] };
         var output = new StringWriter();
         var code = await SetupCommand.RunCoreAsync(new(yes, true, false, true, true, ["codex-acp"]), new StringReader("n\ny\nn\n"), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
@@ -217,7 +217,7 @@ public sealed class SetupActionsTests
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, true, false, true, true, null), new StringReader(""), output, false,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
-        Assert.IsTrue(fake.Calls.Any(c => c.StartsWith("task:--agents claude ", StringComparison.Ordinal)));
+        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
         StringAssert.Contains(output.ToString(), "allowlist is unchanged");
     }
 
@@ -240,7 +240,7 @@ public sealed class SetupActionsTests
             _ => { diagnoses++; return System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()); }, actions: fake);
         Assert.AreEqual(0, code);
         Assert.AreEqual(2, diagnoses);
-        CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:--upstream-acp-v2 codex-acp", "zed", "entries", "start" }, fake.Calls);
+        CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:", "zed", "entries", "start" }, fake.Calls);
         StringAssert.Contains(output.ToString(), "Setup steps completed");
     }
 
@@ -260,7 +260,7 @@ public sealed class SetupActionsTests
     public async Task CurrentStateIsNotChangedAgain()
     {
         var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{\"agent_servers\":{\"Gorynych: Claude ACP\":{\"type\":\"custom\"},\"Gorynych: Codex ACP\":{\"type\":\"custom\"}}}", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
-            "--upstream-acp-v2 codex-acp", "today", 0, true), Parsed = ["--upstream-acp-v2", "codex-acp"] };
+            "", "today", 0, true), Parsed = [] };
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(installed: true)), actions: fake);

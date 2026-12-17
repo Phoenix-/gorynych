@@ -42,16 +42,13 @@ internal static class SetupTask
                 if (!allowed.Contains(name, StringComparer.Ordinal)) { allowed.Add(name); changed = true; }
             if (changed) args[agentsIndex + 1] = string.Join(',', allowed);
         }
-        if (selected.Contains("codex-acp", StringComparer.Ordinal))
+        var index = args.IndexOf("--upstream-acp-v2");
+        if (index >= 0 && options.UpstreamAcpV2.SetEquals(["codex-acp"]))
         {
-            var index = args.IndexOf("--upstream-acp-v2");
-            if (index < 0) { args.Add("--upstream-acp-v2"); args.Add("codex-acp"); changed = true; }
-            else if (!options.UpstreamAcpV2.Contains("codex-acp"))
-            {
-                args[index + 1] += ",codex-acp";
-                changed = true;
-            }
+            args.RemoveRange(index, 2);
+            changed = true;
         }
+        if (args.Remove("--acp-v2")) changed = true;
         var exe = current.Found && current.ExecutableExists == true && current.Executable is { Length: > 0 } ? current.Executable : currentExecutable;
         return new(!current.Found || current.ExecutableExists == false || changed, exe, args);
     }

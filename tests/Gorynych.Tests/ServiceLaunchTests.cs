@@ -282,7 +282,7 @@ public sealed class ServiceLaunchTests
     }
 
     [TestMethod]
-    [DataRow(false, null, false, false)]
+    [DataRow(false, null, false, true)]
     [DataRow(true, null, true, true)]
     [DataRow(true, "codex-acp", false, true)]
     [DataRow(true, "claude-acp", true, false)]
