@@ -59,9 +59,10 @@ flowchart LR
   them. Gorynych updates itself without stopping a running turn: on Windows each agent lives
   in a host process of its own that a restart of the service leaves running. Sessions nobody
   uses are unloaded after a while and woken when needed.
-- **A standard protocol, almost.** The GUI talks to the service in ACP v1, and the service
-  talks to the agents in ACP too, so it reuses the adapters, clients and tooling others build.
-  Our own additions go only through ACP's extension points (`_meta`, `_`-prefixed methods).
+- **A standard protocol, almost.** Gorynych is in effect an ACP multiplexer: ACP in, ACP out.
+  To Zed or any other ACP client it is one agent with many sessions; to the agents' adapters it
+  is an ACP client. So it reuses the adapters, clients and tooling others build, and our few
+  additions go only through ACP's own extension points.
 - **Several machines.** Sessions on two machines exchange messages over one ssh link, and Zed
   can work with another machine's agents in a remote project.
 - **Agents outside Gorynych too.** Claude Code in a terminal or Claude Desktop, Codex or Kimi
