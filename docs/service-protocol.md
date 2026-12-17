@@ -156,7 +156,7 @@ The preview v2 client face is enabled by default when a client offers v2 in `ini
 Set `"acpV2": false` in settings.json to disable it. See [the v2 plan](acp-v2.md#plan) for the available methods.
 By default ACP v2 is offered to Codex ACP only. Set `"upstreamAcpV2": false` in settings.json to disable it. Use `claude-acp`
 for Claude ACP only or `claude-acp,codex-acp` for both. The bare flag also selects both.
-Omitting the flag keeps both on v1. The setting belongs to each selected adapter's host generation.
+Without the flag or the setting, Codex ACP uses v2 and Claude ACP v1. The setting belongs to each selected adapter's host generation.
 `--unload-after` is how long a session stays loaded in its agent once it is idle with no
   client: 10 minutes by default, `0` after the minimum quiet period ([Unloading idle sessions](#unloading-idle-sessions)).
 `--claude-transport` picks how Claude Code is driven: `headless` (`claude -p`, the default) or

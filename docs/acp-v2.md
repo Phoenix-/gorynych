@@ -316,7 +316,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Journals keep the v1 writer.
      See [the Zed smoke steps](external-clients.md#acp-v2-in-zed) for the
      Preview flag and the expected wire events.
-5. **When v2 is stable.** the remaining v2 migration can proceed; `docs/adapter-contract.md` is written
+5. **When v2 is stable.** The remaining v2 migration can proceed; `docs/adapter-contract.md` is written
    against v2, with v1 as the ingest for external harnesses and for our own adapters while they
    are kept; the replaced extensions are retired from v1 connections after one release. omp
    moves to v2 when upstream does.
