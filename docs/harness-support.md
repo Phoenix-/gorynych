@@ -194,7 +194,7 @@ What would move each up:
    (`sessionCapabilities`, `promptCapabilities`, `_meta.steering`, config options, modes).
 2. **Live checks.** Run the live smoke tests (`GORYNYCH_LIVE=1`, `LiveSmokeTests`) and the
    feature's own check from §2.
-3. **Update the matrix** and the summary, with the version and date, and the README table.
+3. **Update the matrix** and the summary, with the version and date, and the README's one-line summary (both `README.md` and `README.ru.md`).
 
 ### Capability probe
 
