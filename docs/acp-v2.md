@@ -4,7 +4,7 @@ Status: a plan, agreed in principle on 5 December 2026 and reordered on 7 Decemb
 upstream agents; steps 0 and 1 implemented. ACP v2 is not
 urgent for Gorynych, but it is the more complete protocol, and several of our `_meta`
 extensions are v2 features under other names. So we move towards it in small steps, each
-useful on its own, and make it the default only once v2 is stable.
+useful on its own. The client face and Codex ACP upstream now use v2 by default; Claude ACP remains v1 pending ACP #1261.
 
 ## Where v2 stands
 
@@ -122,8 +122,8 @@ additive in both versions, so it does not wait for v2.
    Existing rows retain their format during ordinary append. The journal keeps its
    media budget and positions (`gorynych/position`).
 3. **Version is chosen per client connection.** The service answers `initialize` with the
-   highest version both sides support. While v2 is Preview, a v2 answer needs a service flag
-   (`--acp-v2`); without it the service answers v1 as now. The bridge passes the version through
+   highest version both sides support. Historically a v2 answer needed a service flag
+   (`--acp-v2`); without it the service answered v1. The client face is now enabled by default; `"acpV2": false` opts out. The bridge passes the version through
    unchanged.
 4. **No second set of extensions.** On a v2 connection, a `gorynych/*` key or `_gorynych/*`
    method that v2 replaces (the table above) is not sent. The rest keep their names.
@@ -241,7 +241,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Codex ACP to return the message ID in the steering response. P7 stays off
      pending [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
      The journal writer stays v1.
-4. **v2 client face behind `--acp-v2`** (decisions 3 and 4).
+4. **v2 client face** (decisions 3 and 4).
    - **4a (implemented).** Per-connection handshake, `session/new`, prompt insertion
      acknowledgement, session-wide cancellation of held v2 prompts, and live projection
      of the journal model. Upstream-originated work reports its own stop reason or
@@ -316,7 +316,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Journals keep the v1 writer.
      See [the Zed smoke steps](external-clients.md#acp-v2-in-zed) for the
      Preview flag and the expected wire events.
-5. **When v2 is stable.** v2 becomes the default answer; `docs/adapter-contract.md` is written
+5. **When v2 is stable.** the remaining v2 migration can proceed; `docs/adapter-contract.md` is written
    against v2, with v1 as the ingest for external harnesses and for our own adapters while they
    are kept; the replaced extensions are retired from v1 connections after one release. omp
    moves to v2 when upstream does.

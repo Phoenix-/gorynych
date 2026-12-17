@@ -119,7 +119,7 @@ internal static class ServiceSettings
             ? flag is JsonArray explicitNames ? ReadNames(explicitNames) : ["claude-acp", "codex-acp"]
             : bool.TryParse(options.UpstreamAcpV2Value, out var enabled)
                 ? enabled ? ["claude-acp", "codex-acp"] : []
-                : root.GetSection("upstreamAcpV2").Get<string[]>() ?? [];
+                : root.GetSection("upstreamAcpV2").Get<string[]>() ?? (command.Command == "host" ? [] : ["codex-acp"]);
         // By default Configuration merges array indexes. An explicit list replaces the whole file value.
         return options with
         {

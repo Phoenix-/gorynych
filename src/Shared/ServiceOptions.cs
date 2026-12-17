@@ -36,7 +36,7 @@ internal sealed record ServiceOptions
     public string? ClaudeAcpExecutable { get; set; }
     public string? CodexAcpExecutable { get; set; }
     public HostsSetting Hosts { get; set; }
-    public bool AcpV2 { get; set; }
+    public bool AcpV2 { get; set; } = true;
     public bool NoChannel { get; set; }
     public bool NoPeers { get; set; }
     public bool PeerTurnReplies { get; set; } = true;
@@ -50,7 +50,7 @@ internal sealed record ServiceOptions
 
     internal TimeSpan? UnloadAfter => UnloadAfterMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : null;
     internal AhpSetting Ahp => AhpSetting.Parse(AhpValue);
-    internal IReadOnlySet<string> UpstreamAcpV2 { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+    internal IReadOnlySet<string> UpstreamAcpV2 { get; init; } = new HashSet<string>(["codex-acp"], StringComparer.Ordinal);
     internal bool RunHosts => Hosts switch
     {
         HostsSetting.On => true,

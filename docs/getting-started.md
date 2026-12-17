@@ -111,7 +111,7 @@ dotnet publish src/Gorynych.Outside -c Release -r win-x64 -p:PublishAot=true -o 
 For a new task, register it with the options needed by Codex ACP:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe" task install --upstream-acp-v2 codex-acp
+& "$env:LOCALAPPDATA\Programs\Gorynych\Gorynych.Service.exe" task install
 ```
 
 It starts the service in your Windows session at logon and lets a bridge started over SSH

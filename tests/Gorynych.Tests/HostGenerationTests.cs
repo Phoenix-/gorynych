@@ -104,7 +104,9 @@ public sealed class HostGenerationTests
         static ServiceOptions ReadOptions(string[] args) => ServiceSettings.FromCommandLine(CommandLine.Parse(args));
         const string claude = "claude-acp";
         const string codex = "codex-acp";
-        var off = ReadOptions([]);
+        var dir = TestDirs.New();
+        File.WriteAllText(Path.Combine(dir, "settings.json"), "{\"upstreamAcpV2\":false}");
+        var off = ServiceSettings.Load(dir, CommandLine.Parse([]));
         var onlyCodex = ReadOptions(["--upstream-acp-v2", codex]);
         var onlyClaude = ReadOptions(["--upstream-acp-v2", claude]);
         var both = ReadOptions(["--upstream-acp-v2", "codex-acp,claude-acp"]);

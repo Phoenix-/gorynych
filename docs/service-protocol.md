@@ -152,9 +152,9 @@ Already running hosts reconnect after a restart to preserve their sessions and t
 The peers server refreshes the offered list from the running service for `tools/list`, falling back
 to its launch list if the service is unavailable. Older peers processes without this refresh retain
 their launch description until restarted; spawn always uses the service's current list.
-`--acp-v2` enables the preview v2 client face when a client offers v2 in `initialize`.
-It defaults to off. See [the v2 plan](acp-v2.md#plan) for the available methods.
-`--upstream-acp-v2 codex-acp` offers ACP v2 to Codex ACP only. Use `claude-acp`
+The preview v2 client face is enabled by default when a client offers v2 in `initialize`.
+Set `"acpV2": false` in settings.json to disable it. See [the v2 plan](acp-v2.md#plan) for the available methods.
+By default ACP v2 is offered to Codex ACP only. Set `"upstreamAcpV2": false` in settings.json to disable it. Use `claude-acp`
 for Claude ACP only or `claude-acp,codex-acp` for both. The bare flag also selects both.
 Omitting the flag keeps both on v1. The setting belongs to each selected adapter's host generation.
 `--unload-after` is how long a session stays loaded in its agent once it is idle with no
