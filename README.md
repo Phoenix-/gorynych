@@ -59,7 +59,8 @@ flowchart LR
   them. Gorynych updates itself without stopping a running turn: on Windows each agent lives
   in a host process of its own that a restart of the service leaves running. Sessions nobody
   uses are unloaded after a while and woken when needed.
-- **A standard protocol, almost.** Gorynych is in effect an ACP multiplexer: ACP in, ACP out.
+- **A standard protocol, almost.** Gorynych is in effect an ACP multiplexer: ACP in, ACP out
+  (a *conductor*, in the terms of ACP's [proxy-chains RFD](https://agentclientprotocol.com/rfds/proxy-chains)).
   To Zed or any other ACP client it is one agent with many sessions; to the agents' adapters it
   is an ACP client. So it reuses the adapters, clients and tooling others build, and our few
   additions go only through ACP's own extension points.
