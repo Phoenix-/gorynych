@@ -3,9 +3,9 @@
 The service speaks [AHP](https://github.com/microsoft/agent-host-protocol) (Microsoft's Agent
 Host Protocol) to clients such as VS Code's Agents window, next to ACP for Zed, over the same
 conductor ([design.md](design.md#two-faces)). This file is the face's specification. **Status:**
-step 1 (reading) built on 13 November 2026 (`src/Gorynych.Service/Ahp`) and checked live in VS Code
-1.145.2; step 2 (working in sessions) built on 13 November 2026, its live check to come; the face is
-off by default; steps 3 to 5 specified, not built. Each step is closed by a live check.
+steps 1 (reading) and 2 (working in sessions) built and checked live in VS Code 1.145.2 on 13
+November 2026 (`src/Gorynych.Service/Ahp`); step 3 parked; the face is off by default. The next
+work is the [MVP](#mvp) planned on 18 December 2026. Each step is closed by a live check.
 
 What the face is, in one paragraph: a translator inside the service. Toward AHP clients it is
 a host: it keeps AHP's state tree, sequences actions, serves snapshots and replays. Toward the
@@ -359,14 +359,19 @@ step 1 every chat was read-only.
 A child is a chat in its root's session (AHP's tool-spawned worker chat); the probe showed the
 window opens such a chat from its card and prompts it when it is not read-only.
 
-- Its `ChatSummary` has the child's title and status; its `origin` is `{kind: "tool", chat,
-  toolCallId}` once the conductor records the spawn's tool call (step 4), and `{kind: "user"}`
-  until then. The probe saw only `tool` chats, which stay out of the session's tabs until opened
-  from their card. A `user` child shows nested under its session in the list and as a second,
-  read-only tab (live check of step 1), because the agents advertise `multipleChats`
-  ([Root channel](#root-channel)).
-- The spawn's tool call in the parent's chat gets a `subagent` result whose `resource` is the
-  child's chat, once that tool call is known.
+- **AHP's hierarchy is by edges, not by nesting.** A session is a flat catalog of chats; a `tool`
+  origin names the chat that spawned the chat and the tool call that did, and that chat may be
+  tool-spawned itself, so a tree of any depth is described edge by edge (AHP's chat channel,
+  "Origin"). The spawning tool call carries the same edge forward as a `subagent` result whose
+  `resource` is the worker's chat; the host keeps both ends consistent. The window opens a worker
+  from its card, so a grandchild opens from its parent's chat as a child does from the root's.
+- Its `ChatSummary` has the child's title and status. Built so far (steps 1 and 2): its `origin`
+  is `{kind: "user"}`, which names no parent, so every descendant of a root shows one level under
+  it, nested under its session in the list and as a read-only tab (live check of step 1), because
+  the agents advertise `multipleChats` ([Root channel](#root-channel)). A user cannot tell a
+  grandchild from a child there. The [MVP](#mvp) replaces this with `tool` origins.
+- The probe saw only `tool` chats, which stay out of the session's tabs until opened from their
+  card.
 - A child of another agent than its root: AHP 1.0.0 has no per-chat `provider` (1.1.0 adds it,
   and VS Code honoured it even at 1.0.0 in the probe). Settled in step 4.
 
@@ -391,6 +396,46 @@ Small additions to the ACP side, each in [service-protocol.md](service-protocol.
 - **Step 4.** The spawn's tool call ID recorded with the child (`gorynych/parentToolCallId`)
   where the conductor can tell it.
 
+## MVP
+
+Planned on 18 December 2026: the smallest face that is a finished product. VS Code reads what Zed
+shows, works in sessions, and shows Gorynych's session tree as a tree, each child promptable. The
+face stays a translator ([design.md](design.md#two-faces)): nothing in the conductor's model changes
+for AHP, and what AHP has but Gorynych does not (a running terminal, changesets, automations, file
+writes) stays out.
+
+What the face supports, by importance, with what is left:
+
+| Tier | Built | Left for the MVP | Later, on need |
+| --- | --- | --- | --- |
+| Read | list, history, live stream, archive, reconnect and replay | a live re-check on current `main` | activity of a session the face has not opened |
+| Work | create and delete, prompt, cancel, queue, approvals and forms, model and options, slash commands | a steering message as a real steer ([steering.md](steering.md)), not the next turn | one approval for both faces (step 3); a diff as `fileEdit`, so an approved call's card stays; rename, once renaming is native |
+| Tree | children as read-only chats one level under the root | children as `tool` chats at their true depth, promptable | the spawn's real tool call as the edge |
+| Another machine | works in the probe through `ssh -L` | | documented (step 5) |
+
+Its parts, each a branch closed by a live check:
+
+1. **Live re-check on current `main`.** Steps 1 and 2 were last checked live on 13 November; since
+   then ACP v2, the new mail, stop and hold, and the SQLite store came. Also checked: which AHP
+   versions the current VS Code offers, and how the window lists a chain of `tool` chats (in the
+   list, not only from cards).
+2. **The tree.** Each child's chat gets `origin: {kind: "tool", chat: <its parent's chat>,
+   toolCallId: <a card of the face's own>}`, its parent being the root's own chat or another child's,
+   so the depth is kept. The card is a synthetic tool call the face puts into the parent's chat,
+   "Spawned `<child's title>`", whose result is a `subagent` block naming the child's chat. ACP tells
+   the face only that a session has a parent (`gorynych/parentSessionId`), not which tool call made
+   it, so the card claims no more than that: this is parity with the ACP face. Where the card goes
+   for a child the face meets while building its parent's chat from history, and for one that
+   appears while no turn of the parent runs, is settled in the part's diagnosis. Child chats become
+   `full`, a prompt going to the child's own session; `multipleChats` goes if the live check shows
+   `tool` chats need no such capability.
+3. **Steering.** A `chat/pendingMessageSet` of kind steering goes to the conductor as a steer into
+   the running turn where its agent takes one, else it stays the next turn, as now.
+
+The spawn's real tool call as the edge (`gorynych/parentToolCallId`, the old step 4's first half),
+one approval for both faces (step 3) and a diff as `fileEdit` come after the MVP, each when a need
+shows.
+
 ## Steps
 
 Each step is a branch, reviewed and checked live in an isolated VS Code (`--user-data-dir`, the
@@ -405,8 +450,8 @@ started on 13 November and left unfinished. The work is kept on the branch
 - several step-2 test races.
 
 `main` has moved a long way since then (adapter hosts, reports, messaging), so a restart means
-re-implementing step 3 on current `main` with that branch as a reference, not rebasing it. Steps
-4 and 5 wait for step 3. Until then a request still goes to the client attached last.
+re-implementing step 3 on current `main` with that branch as a reference, not rebasing it. The
+[MVP](#mvp) does not wait for it. Until then a request still goes to the client attached last.
 
 ### Step 1: reading
 
@@ -651,9 +696,10 @@ it. The same change lets two Zed windows on one session both see an approval.
 
 ### Step 4: children
 
-Children's chats become promptable (`full`, a prompt goes to the child's session), get their
-`tool` origin and the subagent result on the spawn's card; a child of another agent is settled
-here (the 1.1.0 `provider`, or the child as a session of its own).
+Promptable children with `tool` origins on cards of the face's own moved into the [MVP](#mvp).
+What stays here: the spawn's real tool call as the edge, where the conductor can tell it
+(`gorynych/parentToolCallId`), and a child of another agent (the 1.1.0 `provider`, or the child as
+a session of its own).
 
 ### Step 5: another machine
 
