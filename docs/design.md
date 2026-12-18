@@ -923,9 +923,10 @@ adapters do not change.
   already withdraws one.
 - **A setting turns the AHP face off.** It costs little next to the face, and it is the
   fallback should the faces conflict.
-- **The specification** and the steps it is built in are in [ahp-face.md](ahp-face.md). Step 1,
-  reading, is built (13 November 2026), off by default (`--ahp on`), its live check in VS Code to
-  come.
+- **The specification** and the steps it is built in are in [ahp-face.md](ahp-face.md). Steps 1
+  and 2, reading and working in sessions, are built and checked live (13 November 2026), off by
+  default (`--ahp on`); the next work is its MVP (18 December 2026), with the session tree shown
+  as AHP `tool` chats.
 
 ## Stage one and what comes next
 
