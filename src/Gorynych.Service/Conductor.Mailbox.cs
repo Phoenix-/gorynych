@@ -763,6 +763,27 @@ public sealed partial class Conductor
         ServiceLog.Warn($"mailbox {id}: {reason}");
     }
 
+    async Task SettleUnreadReplayFailureAsync(JsonObject item, string reason, CancellationToken ct)
+    {
+        // Retry only this row. Until it settles, the batch stays queued and the decision
+        // stays with this worker even if the recipient changes modes.
+        while (true)
+        {
+            try
+            {
+                FailMailbox(item, reason, uncertain: false);
+                return;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                ServiceLog.Warn($"mailbox {(string?)item["id"]}: could not settle unread replay: {e.Message}");
+                ct.ThrowIfCancellationRequested();
+                // Give a transient store fault time to clear, allowing the next write during shutdown.
+                await Task.Delay(TimeSpan.FromSeconds(1));
+            }
+        }
+    }
+
     async Task DeliverMailboxTurnAsync(JsonObject item, CancellationToken ct)
     {
         var recipient = (string)item["recipient"]!;
@@ -855,13 +876,21 @@ public sealed partial class Conductor
                     feed.TurnGate.Release();
                     try
                     {
-                        await ConfirmAskIntoFullAccessAsync((string)pending["sender"]!, use.Record, (string)pending["text"]!, ct);
-                        (unreadConsents ??= new(StringComparer.Ordinal)).Add(pendingId);
-                    }
-                    catch (JsonRpcException e) when (!Draining && !ct.IsCancellationRequested)
-                    {
-                        FailMailbox(pending, e.Message, uncertain: false);
-                        if (pendingId == id) return; // Let the pump select the new head.
+                        string? refusal;
+                        try
+                        {
+                            refusal = await AskIntoFullAccessAsync((string)pending["sender"]!, use.Record, (string)pending["text"]!, ct);
+                        }
+                        catch (JsonRpcException e) when (!Draining && !ct.IsCancellationRequested)
+                        {
+                            refusal = e.Message;
+                        }
+                        if (refusal is not null)
+                        {
+                            await SettleUnreadReplayFailureAsync(pending, refusal, ct);
+                            if (pendingId == id) return; // Let the pump select the new head.
+                        }
+                        else (unreadConsents ??= new(StringComparer.Ordinal)).Add(pendingId);
                     }
                     finally { await feed.TurnGate.WaitAsync(CancellationToken.None); }
                     var currentRecipient = store.Get(recipient);

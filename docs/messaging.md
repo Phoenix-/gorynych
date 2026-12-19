@@ -125,7 +125,9 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   into it, the mailbox delivers that message again as an ordinary turn, marked as an unread
   message rather than as a new one, with the same message ID so it is journaled and reported once.
   Each entry in an unread batch follows the current delivery approval rules. A declined entry is
-  settled individually, and the remaining entries are replayed together in order.
+  settled individually, including when a graceful restart is draining. The batch stays queued
+  while the service retries a transient write failure for that entry. The remaining entries are
+  replayed together in order.
 - **Which hosts get all of this.** Our Claude headless and Codex adapters have the ordered
   turn end (P7) these rules need. On ACP v1, `claude-acp` and `codex-acp` count steered
   messages as delivered on insertion only. The optional Claude ACP v2 connection has P7 and
