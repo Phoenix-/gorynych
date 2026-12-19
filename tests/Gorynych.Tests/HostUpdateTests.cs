@@ -311,11 +311,16 @@ public sealed class HostUpdateTests
         await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "question");
         await rig.UpdateAsync("build-2");
         await LinkHarness.Until(() => rig.Service.Feed(sid).Asking == 1, "question reattached");
-        await Prompt(rig, sid, "b2");
+        rig.Hold(sid);
+        var prompt = rig.Zed.PromptAsync(sid, "b2");
+        await LinkHarness.Until(() => rig.Zed.Text().Contains("started:b2"), "new turn on the old host");
         Assert.AreEqual("build-1", rig.BuildOf(sid));
         Assert.IsFalse(asked.IsCompleted);
         answer.SetResult();
-        await asked.WaitAsync(Wait);
+        Assert.AreEqual("allow", (string?)(await asked.WaitAsync(Wait))!["outcome"]!["optionId"]);
+        Assert.IsFalse(prompt.IsCompleted);
+        rig.Release(sid);
+        Assert.AreEqual("end_turn", (string?)(await prompt.WaitAsync(Wait))!["stopReason"]);
     }
 
     [TestMethod]
