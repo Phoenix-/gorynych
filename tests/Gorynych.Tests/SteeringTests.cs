@@ -355,6 +355,122 @@ public sealed class SteeringTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ReusedUnreadSteerIdDispatchesDistinctPromptAndReport()
+    {
+        const string reusedId = "reused-unread";
+        const string headId = "queued-before-steer";
+        var wait = TimeSpan.FromSeconds(10);
+        var ids = 0;
+        var turns = new Dictionary<string, (TaskCompletionSource Started, TaskCompletionSource Release)>(StringComparer.Ordinal);
+        var replayPrompts = new System.Collections.Concurrent.ConcurrentQueue<(string Child, string? PromptId, string? MessageId, string? MailboxId, string Text)>();
+        var adapter = new ScriptedAdapter("claude", async (_, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return Init();
+                case AcpMethods.Agent.SessionNew: return NewSession("reuse-" + Interlocked.Increment(ref ids));
+                case AcpMethods.Agent.SessionPrompt:
+                    var prompt = request.ParamsAs<PromptRequest>();
+                    var text = ((TextContent)prompt.Prompt[0]).Text;
+                    if (text == "work")
+                    {
+                        var turn = turns[prompt.SessionId];
+                        turn.Started.TrySetResult();
+                        await turn.Release.Task.WaitAsync(ct);
+                    }
+                    else replayPrompts.Enqueue((prompt.SessionId, (string?)prompt.Meta?[GorynychProtocol.MetaPromptId],
+                        (string?)prompt.Meta?[GorynychProtocol.MetaMessageId], (string?)prompt.Meta?[GorynychProtocol.MetaMailboxMessage], text));
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var conductor = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = conductor;
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var parent = await NewAsync(client, "claude");
+        conductor.Store.Update(parent, "claude", r => r.Archived = true);
+        var firstChild = await NewAsync(client, "claude");
+        var secondChild = await NewAsync(client, "claude");
+        foreach (var child in new[] { firstChild, secondChild })
+        {
+            conductor.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+            turns.Add(child, (new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)));
+        }
+        var mailbox = conductor.ReplyMailbox;
+
+        Task<JsonNode?> Send(string child, string id, string text, string delivery) =>
+            client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
+            {
+                ["sessionId"] = child, ["text"] = text, ["delivery"] = delivery,
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = conductor.Store.Get(parent)!.PeerToken,
+                    [GorynychProtocol.MetaMessageRequestId] = id },
+            }).WaitAsync(wait);
+
+        async Task<(long Sequence, ReportInfo Report)> ReplayAsync(string child, string correction, bool withQueuedHead)
+        {
+            var turn = turns[child];
+            var initial = Prompt(client, child, "work");
+            long sequence;
+            try
+            {
+                await turn.Started.Task.WaitAsync(wait);
+                if (withQueuedHead) await Send(child, headId, "earlier correction", "queue");
+                Assert.AreEqual(reusedId, (string?)(await Send(child, reusedId, correction, "steer"))?["messageId"]);
+                sequence = (long)mailbox.Find(withQueuedHead ? headId : reusedId)!["sequence"]!;
+                await LinkHarness.Until(() => (bool?)mailbox.Find(reusedId)?["readCheck"]?["awaitingResponse"] == false,
+                    "steer accepted before the initial turn ends").WaitAsync(wait);
+            }
+            finally
+            {
+                turn.Release.TrySetResult();
+                await initial.WaitAsync(wait);
+            }
+            await LinkHarness.Until(() => !conductor.MailboxRunningForTests(child), "unread replay settled").WaitAsync(wait);
+            Assert.AreEqual(true, (bool?)mailbox.Find(reusedId)?["delivered"]);
+            Assert.IsNull(mailbox.Find(reusedId)?["error"], (string?)mailbox.Find(reusedId)?["error"]);
+            var replay = replayPrompts.Single(p => p.Child == child);
+            StringAssert.Contains(replay.Text, correction);
+            if (withQueuedHead)
+            {
+                StringAssert.Contains(replay.Text, "earlier correction");
+                Assert.IsTrue(replay.Text.IndexOf("earlier correction", StringComparison.Ordinal) < replay.Text.IndexOf(correction, StringComparison.Ordinal));
+            }
+            Assert.AreEqual("mailbox-" + reusedId, replay.MessageId);
+            Assert.AreEqual(reusedId, replay.MailboxId);
+            await LinkHarness.Until(() => conductor.ReportStorage.List(child).Items.Any(r => r.Identity.PromptId == replay.PromptId && r.ProducerAck),
+                "replay report captured").WaitAsync(wait);
+            return (sequence, conductor.ReportStorage.List(child).Items.Single(r => r.Identity.PromptId == replay.PromptId));
+        }
+
+        var first = await ReplayAsync(firstChild, "first version", withQueuedHead: true);
+        mailbox.CapacityForTests = 1;
+        mailbox.Accept("filler", parent, firstChild, "terminal filler");
+        mailbox.MarkDelivered("filler", firstChild);
+        Assert.IsNull(mailbox.Find(reusedId));
+        mailbox.CapacityForTests = 3;
+        Assert.AreEqual(first.Report.ReportId, conductor.ReportStorage.GetReport(first.Report.ReportId).ReportId);
+
+        var second = await ReplayAsync(secondChild, "second version", withQueuedHead: false);
+        Assert.IsTrue(second.Sequence > first.Sequence);
+        Assert.AreEqual($"service-unread-replay-{first.Sequence}", first.Report.Identity.PromptId);
+        Assert.AreEqual($"service-unread-replay-{second.Sequence}", second.Report.Identity.PromptId);
+        Assert.AreEqual($"unread-replay:{first.Sequence}", first.Report.Identity.TurnKey);
+        Assert.AreEqual($"unread-replay:{second.Sequence}", second.Report.Identity.TurnKey);
+        Assert.AreNotEqual(first.Report.ReportId, second.Report.ReportId);
+        Assert.AreEqual(first.Report.Identity, conductor.ReportStorage.GetReport(first.Report.ReportId).Identity);
+
+        Assert.AreEqual(reusedId, (string?)(await Send(secondChild, reusedId, "second version", "steer"))?["messageId"]);
+        await LinkHarness.Until(() => !conductor.MailboxRunningForTests(secondChild), "retained-row retry settled").WaitAsync(wait);
+        Assert.AreEqual(second.Sequence, (long?)mailbox.Find(reusedId)?["sequence"]);
+        Assert.AreEqual(2, replayPrompts.Count);
+        Assert.AreEqual(1, conductor.ReportStorage.List(secondChild).Items.Count(r => r.Identity.TurnKey == second.Report.Identity.TurnKey));
+    }
+
+    [TestMethod]
     [DataRow("claude", true, false)]
     [DataRow("claude", false, false)]
     [DataRow("codex", true, false)]
