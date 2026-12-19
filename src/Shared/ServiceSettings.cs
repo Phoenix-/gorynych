@@ -49,30 +49,7 @@ internal static class ServiceSettings
             catch (FileNotFoundException) { return Bind(null, command, flags); }
             catch (DirectoryNotFoundException) { return Bind(null, command, flags); }
             snapshot["found"] = true;
-            using var json = JsonDocument.Parse(content);
-            if (json.RootElement.ValueKind != JsonValueKind.Object)
-                throw new FormatException("expected a JSON object");
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in json.RootElement.EnumerateObject())
-            {
-                key = property.Name;
-                if (!seen.Add(key)) throw new FormatException("duplicate key");
-                if (RemovedKeys.Contains(key)) continue;
-                if (key == "$schema")
-                {
-                    if (property.Value.ValueKind != JsonValueKind.String) throw new FormatException("expected a string");
-                    continue;
-                }
-                if (!Keys.TryGetValue(key, out var option)) throw new FormatException("unknown key");
-                if (!entries.ContainsKey(key)) entries[key] = Entry(JsonNode.Parse(property.Value.GetRawText()), "file");
-                ValidateValue(option, property.Value);
-            }
-            key = "defaultAgent/agents";
-            var retained = JsonNode.Parse(content)!.AsObject();
-            foreach (var removed in RemovedKeys) retained.Remove(removed);
-            var options = Bind(retained.ToJsonString(), command, flags);
-            ServiceOptions.ValidateOfferedAgent(options.DefaultAgent, options.Agents);
-            return options;
+            return ValidateContent(content, command, flags, entries, ref key);
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or FormatException or UsageException)
         {
@@ -82,6 +59,39 @@ internal static class ServiceSettings
     }
 
     internal static ServiceOptions Load(string directory, CommandLine command) => Load(directory, command, out _);
+
+    internal static ServiceOptions ValidateContent(string content, CommandLine command)
+    {
+        string? key = null;
+        return ValidateContent(content, command, FlagValues(command), new JsonObject(), ref key);
+    }
+
+    static ServiceOptions ValidateContent(string content, CommandLine command, Dictionary<string, JsonNode> flags, JsonObject entries, ref string? key)
+    {
+        using var json = JsonDocument.Parse(content);
+        if (json.RootElement.ValueKind != JsonValueKind.Object) throw new FormatException("expected a JSON object");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in json.RootElement.EnumerateObject())
+        {
+            key = property.Name;
+            if (!seen.Add(key)) throw new FormatException("duplicate key");
+            if (RemovedKeys.Contains(key)) continue;
+            if (key == "$schema")
+            {
+                if (property.Value.ValueKind != JsonValueKind.String) throw new FormatException("expected a string");
+                continue;
+            }
+            if (!Keys.TryGetValue(key, out var option)) throw new FormatException("unknown key");
+            if (!entries.ContainsKey(key)) entries[key] = Entry(JsonNode.Parse(property.Value.GetRawText()), "file");
+            ValidateValue(option, property.Value);
+        }
+        key = "defaultAgent/agents";
+        var retained = JsonNode.Parse(content)!.AsObject();
+        foreach (var removed in RemovedKeys) retained.Remove(removed);
+        var options = Bind(retained.ToJsonString(), command, flags);
+        ServiceOptions.ValidateOfferedAgent(options.DefaultAgent, options.Agents);
+        return options;
+    }
 
     static JsonObject Entry(JsonNode? value, string source) => new() { ["value"] = value, ["source"] = source };
 

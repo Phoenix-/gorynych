@@ -260,7 +260,7 @@ static class TestDirs
     public static string Exe(string name) => OperatingSystem.IsWindows() ? name + ".exe" : name;
 
     public static Conductor Conductor(string dir, params IAgentAdapter[] adapters) =>
-        new(new ConductorOptions { DataDirectory = dir, ServiceId = "test-service" }, adapters);
+        new(new ConductorOptions { DataDirectory = dir, ServiceId = "test-service", OfferedAgents = adapters.Select(a => a.Name).ToArray() }, adapters);
 
     /// <summary>A conductor that unloads a session as soon as it is idle with no client (<c>--unload-after 0</c>).</summary>
     public static Conductor UnloadingAtOnce(string dir, params IAgentAdapter[] adapters) =>

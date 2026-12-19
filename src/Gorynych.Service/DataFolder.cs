@@ -338,11 +338,15 @@ static class DataFolder
     /// <summary>Why a folder that exists is not one the service may take, by what it holds; null when it is empty or Gorynych's.</summary>
     static string? Others(string full)
     {
-        if (Path.Exists(Path.Combine(full, IdentityFile)) || EarlierSigns.Any(s => Path.Exists(Path.Combine(full, s)))) return null;
+        if (Recognized(full)) return null;
         var first = Directory.EnumerateFileSystemEntries(full).Take(4).Select(Path.GetFileName).ToList();
         if (first.Count == 0) return null;
         return $"it holds other things ({string.Join(", ", first.Take(3))}{(first.Count > 3 ? ", …" : "")}) and is not a Gorynych data folder";
     }
+
+    /// <summary>Whether the service has already identified this as a Gorynych data folder.</summary>
+    internal static bool Recognized(string path) =>
+        Path.Exists(Path.Combine(path, IdentityFile)) || EarlierSigns.Any(s => Path.Exists(Path.Combine(path, s)));
 
     /// <summary>Where a folder that is a junction, mount point or link finally leads; null for a plain one.</summary>
     static string? LinkTarget(string full)

@@ -155,7 +155,7 @@ internal sealed class ClientConnection
     /// The agent this connection is scoped to by <c>initialize</c>'s <c>_meta["gorynych/agent"]</c>
     /// (the stdio bridge sets it for plain ACP clients): new sessions use it, lists show only it.
     /// </summary>
-    public string? AgentScope => (string?)Init?.Meta?[GorynychProtocol.MetaAgent];
+    public string? AgentScope { get; private set; }
 
     /// <summary>
     /// The client is on the resumable link (<c>initialize</c> <c>_meta["gorynych/link"]</c>): when it
@@ -241,6 +241,8 @@ internal sealed class ClientConnection
                 else if (meta?["gorynych/machine"] is not null)
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "Machine name requires peer connection");
                 Init = init;
+                var requestedScope = (string?)init.Meta?[GorynychProtocol.MetaAgent];
+                AgentScope = requestedScope is null ? null : conductor.OfferedAgent(requestedScope);
                 if (PeerMachine is not null)
                 {
                     request.AfterResult(() => { conductor.PeerConnected(PeerMachine, Rpc); return Task.CompletedTask; });
@@ -249,10 +251,10 @@ internal sealed class ClientConnection
                         ["agentCapabilities"] = new JsonObject(), ["authMethods"] = new JsonArray(),
                         ["_meta"] = new JsonObject { ["gorynych/peer"] = true, ["gorynych/machine"] = conductor.MachineName } };
                 }
-                if (AgentScope is { } scope && !conductor.Agents.ContainsKey(scope))
+                if (requestedScope is not null && AgentScope is null)
                 {
                     Init = null;
-                    throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent '{scope}'. Known: {string.Join(", ", conductor.Agents.Keys)}");
+                    throw new JsonRpcException(JsonRpcException.InvalidParams, $"No offered agent for '{requestedScope}'. Pass one of: {string.Join(", ", conductor.OfferedAgents)}.");
                 }
                 IsV2 = chooseV2;
                 var groupCapability = IsV2 ? request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.CapServiceGroups] : Init.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups];
@@ -589,7 +591,8 @@ internal sealed class ClientConnection
         var meta = new JsonObject
         {
             [GorynychProtocol.MetaServiceId] = conductor.ServiceId,
-            [GorynychProtocol.MetaAgents] = new JsonArray(conductor.Agents.Values
+            [GorynychProtocol.MetaAgents] = new JsonArray(conductor.OfferedAgents
+                .Select(name => conductor.Agents[name])
                 .Select(a => (JsonNode)new JsonObject { ["name"] = a.Name, ["displayName"] = a.DisplayName }).ToArray()),
             // The shared ACP v1 steering extension, at the top level as its agreed wire shape says.
             [GorynychProtocol.MetaSteering] = new JsonObject { ["supported"] = true },

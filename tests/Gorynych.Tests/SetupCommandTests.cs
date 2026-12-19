@@ -5,6 +5,15 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class SetupCommandTests
 {
+    [TestMethod]
+    public void MergeServiceAgentsPreservesOtherKeysAndExistingOrder()
+    {
+        var created = SetupCommand.MergeAgents(null, ["kimi"]);
+        CollectionAssert.AreEqual(new[] { "kimi" }, created.Agents);
+        var merged = SetupCommand.MergeAgents("{\"unloadAfter\":10,\"agents\":[\"codex\",\"kimi\"]}", ["kimi", "omp"]);
+        CollectionAssert.AreEqual(new[] { "codex", "kimi", "omp" }, merged.Agents);
+        Assert.AreEqual(10, (int)System.Text.Json.Nodes.JsonNode.Parse(merged.Json)!["unloadAfter"]!);
+    }
     static DoctorCommand.Check Found(string name) => new(name, "ok", "/fake/" + name, "1.2.3", null);
     static SetupCommand.Options Options(bool yes = false, IReadOnlyList<string>? agents = null) => new(yes, false, false, false, false, agents);
 

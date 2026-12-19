@@ -98,7 +98,13 @@ brackets:
 
 1. **Diagnosis.** Runs `doctor` and shows the result.
 2. **Agents.** Choose which agents to set up. The default is Claude ACP and Codex ACP when their
-   harnesses are found. Kimi, DeepSeek Harness and Oh My Pi are offered when found.
+   harnesses are found. Kimi, DeepSeek Harness and Oh My Pi are offered when found. Setup offers
+   to add the selection to the service's `settings.json`, preserving existing agents and other keys.
+   It also includes any agents and default agent configured in the logon task, and the file's
+   existing default agent. For a task with an absolute `--data`, setup updates that data folder's
+   settings only after the service has recognized the folder; otherwise it skips the settings write
+   and leaves the task allowlist in place. It refuses a relative task `--data` because the task's working directory may differ.
+   An empty selection leaves the file alone; a service restart applies changes.
 3. **Adapters.** For a chosen ACP agent whose adapter is missing or at another version, offer
    `npm install -g <package>@<checked version>`, run on Windows by Node directly with npm-cli.js,
    preferring node.exe next to npm.cmd and falling back to PATH,
@@ -106,8 +112,9 @@ brackets:
    Node itself is not installed.
 4. **Logon task.** Register it, or update its options, with the options it needs,
    such as `--pipe` or `--data`. Redundant `--acp-v2` and `--upstream-acp-v2 codex-acp` arguments are removed; other selections are retained. After removal, explicit settings.json values take precedence over the defaults. Existing task XML is preserved except for the service
-   action's arguments (or its command too if its executable is missing). An existing `--agents`
-   allowlist is widened only for an explicit selection. If the task has a RegistrationTrigger,
+   action's arguments (or its command too if its executable is missing). After the service settings
+   are saved, setup offers to remove an existing task `--agents` allowlist, now included in the file.
+   If task changes are skipped, the old flag still overrides the file. If the task has a RegistrationTrigger,
    the update prompt says saving starts it; setup does not ask to start it again.
 5. **Zed fork.** If it is not found, offer to download and verify the nightly installer from
    [Phoenix-/zed](https://github.com/Phoenix-/zed/releases/tag/nightly). It installs to

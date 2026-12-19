@@ -16,9 +16,9 @@ architecture. Keep this file short: it is loaded into every agent session.
   - Adapters are ACP agents.
 - **Never edit an agent's own configuration** (`~/.claude`, `~/.codex`, `~/.kimi-code`, `~/.dsh`).
   - Claude is integrated only through per-launch flags (`--settings`, `--mcp-config`,
-    `--append-system-prompt`, …) and its own protocols: headless `claude -p` with stream-json by
-    default; the TUI in a PTY, with http hooks and channels, as the fallback
-    (`--claude-transport tui`).
+    `--append-system-prompt`, …) and its own protocols: headless `claude -p` with stream-json
+    for the opt-in native adapter; the TUI in a PTY, with http hooks and channels, as the fallback
+    (`--claude-transport tui`). The default offered Claude adapter is `claude-acp`.
   - Codex is integrated through `codex app-server`, Kimi through `kimi acp`, DeepSeek Harness
     through `dsh --profile acp` with a `--patch` file in Gorynych's data dir.
 - **Harness authentication is out of scope.** Run the unmodified binaries with the user's

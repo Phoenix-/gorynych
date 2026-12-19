@@ -10,7 +10,7 @@
   },
   "properties": {
     "$schema": { "type": "string" },
-    "agents": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/agent" } },
+    "agents": { "description": "Offered agents. By default: claude-acp, codex-acp, kimi, dsh, omp. Native claude and codex are opt-in.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/agent" } },
     "defaultAgent": { "$ref": "#/$defs/agent" },
     "claudeModel": { "$ref": "#/$defs/text" },
     "unloadAfter": { "type": "number", "minimum": 0, "exclusiveMaximum": 15372286728.09129 },

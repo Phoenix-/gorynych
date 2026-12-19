@@ -12,17 +12,17 @@ public sealed class SetupTaskTests
         var executable = OperatingSystem.IsWindows() ? @"C:\Gorynych\Gorynych.Service.exe" : "/Gorynych/Gorynych.Service.exe";
         var current = new DoctorEnvironment.TaskInfo(true, executable, "", "today", 0, true);
         var args = new[] { "--data", @"C:\data folder", "--upstream-acp-v2", "claude-acp", "--no-channel" };
-        var plan = SetupTask.Build(current, executable, args, ["codex-acp"]);
+        var plan = SetupTask.Build(current, executable, args);
         Assert.IsFalse(plan.Needed);
         CollectionAssert.AreEqual(args, plan.Arguments.ToArray());
-        Assert.IsFalse(SetupTask.Build(current, executable, plan.Arguments, ["codex-acp"]).Needed);
-        Assert.IsFalse(SetupTask.Build(current, executable, ["--upstream-acp-v2"], ["codex-acp"]).Needed);
-        var restricted = SetupTask.Build(current, executable, ["--agents", "claude", "--upstream-acp-v2", "codex-acp"], ["codex-acp"]);
-        CollectionAssert.AreEqual(new[] { "--agents", "claude,codex-acp" }, restricted.Arguments.ToArray());
-        var cleaned = SetupTask.Build(current, executable, ["--pipe", "p", "--acp-v2", "--upstream-acp-v2", "codex-acp"], ["codex-acp"]);
+        Assert.IsFalse(SetupTask.Build(current, executable, plan.Arguments).Needed);
+        Assert.IsFalse(SetupTask.Build(current, executable, ["--upstream-acp-v2"]).Needed);
+        var restricted = SetupTask.Build(current, executable, ["--agents", "claude", "--upstream-acp-v2", "codex-acp"], migrateAgents: true);
+        CollectionAssert.AreEqual(Array.Empty<string>(), restricted.Arguments.ToArray());
+        var cleaned = SetupTask.Build(current, executable, ["--pipe", "p", "--acp-v2", "--upstream-acp-v2", "codex-acp"]);
         Assert.IsTrue(cleaned.Needed);
         CollectionAssert.AreEqual(new[] { "--pipe", "p" }, cleaned.Arguments.ToArray());
-        var defaults = SetupTask.Build(current, executable, ["--agents", "claude"], ["codex-acp"], selectionExplicit: false);
+        var defaults = SetupTask.Build(current, executable, ["--agents", "claude"]);
         Assert.AreEqual("claude", defaults.Arguments[1]);
     }
 
@@ -31,10 +31,10 @@ public sealed class SetupTaskTests
     {
         var missing = new DoctorEnvironment.TaskInfo(true, "missing.exe", "", "today", 0, false);
         var exe = OperatingSystem.IsWindows() ? @"C:\Gorynych\Gorynych.Service.exe" : "/Gorynych/Gorynych.Service.exe";
-        var repaired = SetupTask.Build(missing, exe, ["--agents", "claude"], ["kimi"]);
+        var repaired = SetupTask.Build(missing, exe, ["--agents", "claude"], migrateAgents: true);
         Assert.AreEqual(exe, repaired.Executable); Assert.IsTrue(repaired.Needed);
-        CollectionAssert.AreEqual(new[] { "--agents", "claude,kimi" }, repaired.Arguments.ToArray());
-        Assert.ThrowsExactly<UsageException>(() => SetupTask.Build(missing with { ExecutableExists = true }, exe, ["--unknown"], ["codex-acp"]));
+        CollectionAssert.AreEqual(Array.Empty<string>(), repaired.Arguments.ToArray());
+        Assert.ThrowsExactly<UsageException>(() => SetupTask.Build(missing with { ExecutableExists = true }, exe, ["--unknown"]));
     }
 
     [TestMethod]
