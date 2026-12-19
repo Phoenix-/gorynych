@@ -26,7 +26,7 @@ internal static class SetupTask
     }
 
     internal static Plan Build(DoctorEnvironment.TaskInfo current, string currentExecutable, IReadOnlyList<string> oldArguments,
-        IReadOnlyList<string> selected, bool selectionExplicit = true)
+        bool migrateAgents = false)
     {
         if (current.Found && current.ExecutableExists is null) throw new InvalidOperationException("Cannot verify the existing task executable.");
         if (!Path.GetFileName(currentExecutable).Equals("Gorynych.Service.exe", StringComparison.OrdinalIgnoreCase))
@@ -35,12 +35,10 @@ internal static class SetupTask
         var options = ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", .. oldArguments]));
         var args = options.Arguments(); var changed = false;
         var agentsIndex = args.IndexOf("--agents");
-        if (agentsIndex >= 0 && selectionExplicit)
+        if (agentsIndex >= 0 && migrateAgents)
         {
-            var allowed = options.Agents!.ToList();
-            foreach (var name in selected)
-                if (!allowed.Contains(name, StringComparer.Ordinal)) { allowed.Add(name); changed = true; }
-            if (changed) args[agentsIndex + 1] = string.Join(',', allowed);
+            args.RemoveRange(agentsIndex, 2);
+            changed = true;
         }
         var index = args.IndexOf("--upstream-acp-v2");
         if (index >= 0 && options.UpstreamAcpV2.SetEquals(["codex-acp"]))

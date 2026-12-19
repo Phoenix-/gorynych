@@ -32,7 +32,6 @@ internal static class SetupCommand
         var suggested = defaultPlan.Selected.ToArray();
         output.WriteLine("Available agents: " + (available.Length == 0 ? "none detected" : string.Join(", ", available)));
         IReadOnlyList<string>? selected = options.Agents;
-        var selectionExplicit = selected is not null || !defaults;
         if (selected is null && !defaults)
             selected = await ChooseAsync(input, output, suggested, ct);
         var plan = selected is { Count: 0 }
@@ -47,23 +46,41 @@ internal static class SetupCommand
         var startedByRegistration = false;
         if (actions is not null)
         {
+            DoctorEnvironment.TaskInfo? settingsTask = null;
+            string[] settingsTaskArgs = [];
+            var settingsWritten = false;
+            string? writtenSettings = null;
+            var settingsPath = actions.ServiceSettingsPath;
             if (plan.Selected.Count == 0) output.WriteLine("Service settings skipped: no agents selected.");
             else
             {
                 try
                 {
-                    var original = actions.ReadServiceSettings();
-                    var updated = MergeAgents(original, plan.Selected);
-                    output.WriteLine($"Update {actions.ServiceSettingsPath}: agents = {string.Join(", ", updated.Agents)}.");
+                    if (actions.Windows)
+                    {
+                        settingsTask = await actions.ReadTaskAsync(ct);
+                        settingsTaskArgs = settingsTask.Found ? actions.ParseTaskArguments(settingsTask.Arguments) : [];
+                    }
+                    var taskOptions = ServiceSettings.FromCommandLine(CommandLine.Parse(["serve", .. settingsTaskArgs]));
+                    if (taskOptions.Data is { } data && !Path.IsPathFullyQualified(data))
+                        throw new InvalidOperationException("The logon task has a relative --data path; use an absolute path before updating service settings.");
+                    settingsPath = actions.ServiceSettingsPathFor(taskOptions.Data);
+                    var original = actions.ReadServiceSettings(settingsPath);
+                    var updated = MergeAgents(original, plan.Selected, taskOptions.Agents, taskOptions.DefaultAgent);
+                    output.WriteLine($"Update {settingsPath}: agents = {string.Join(", ", updated.Agents)}.");
                     if (defaults || await ConfirmAsync(input, output, "Update service settings", true, ct))
                     {
-                        actions.WriteServiceSettings(original, updated.Json);
-                        changed = true;
+                        if (settingsTask is not null && !SameTask(settingsTask, await actions.ReadTaskAsync(ct)))
+                        { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
+                        actions.WriteServiceSettings(settingsPath, original, updated.Json);
+                        changed = true; settingsWritten = true; writtenSettings = updated.Json;
                         output.WriteLine("Service settings updated; restart the service to apply them.");
+                        if (options.NoTask && taskOptions.Agents is not null)
+                            output.WriteLine("The logon task still overrides agents because --no-task was specified; run setup without --no-task to migrate it.");
                     }
                     else output.WriteLine("Service settings skipped.");
                 }
-                catch (Exception e) when (e is System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+                catch (Exception e) when (e is System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or FormatException or UsageException or System.ComponentModel.Win32Exception or System.Xml.XmlException)
                 { output.WriteLine("Cannot safely update service settings: " + e.Message); return 1; }
             }
             foreach (var action in plan.Npm)
@@ -86,6 +103,8 @@ internal static class SetupCommand
                 try
                 {
                     var current = await actions.ReadTaskAsync(ct);
+                    if (settingsTask is not null && !SameTask(settingsTask, current))
+                    { output.WriteLine("Logon task changed after reading service settings; run setup again."); return 1; }
                     if (!current.Found && plan.Selected.Count == 0)
                     {
                         output.WriteLine("Logon task skipped: no agents selected.");
@@ -93,9 +112,13 @@ internal static class SetupCommand
                     else
                     {
                         var args = current.Found ? actions.ParseTaskArguments(current.Arguments) : [];
-                        var task = SetupTask.Build(current, actions.ServiceExecutable, args, plan.Selected, selectionExplicit);
-                        if (!selectionExplicit && args.Contains("--agents"))
-                            output.WriteLine("Existing --agents allowlist is unchanged; choose agents explicitly to add them.");
+                        if (settingsWritten && args.Contains("--agents") && actions.ReadServiceSettings(settingsPath) != writtenSettings)
+                        { output.WriteLine("Service settings changed before task migration; run setup again."); return 1; }
+                        var task = SetupTask.Build(current, actions.ServiceExecutable, args, migrateAgents: settingsWritten);
+                        if (args.Contains("--agents") && !settingsWritten)
+                            output.WriteLine("Existing --agents allowlist is unchanged because service settings were not updated.");
+                        else if (args.Contains("--agents"))
+                            output.WriteLine("The task's --agents will be removed; its agents were added to service settings.");
                         if (!task.Needed) output.WriteLine("Logon task already has the required options.");
                         else
                         {
@@ -107,14 +130,21 @@ internal static class SetupCommand
                             if (defaults || await ConfirmAsync(input, output, question, true, ct))
                             {
                                 var latest = await actions.ReadTaskAsync(ct);
-                                if (latest.Found != current.Found || latest.Executable != current.Executable || latest.Arguments != current.Arguments || latest.ExecutableExists != current.ExecutableExists || latest.RegistrationTrigger != current.RegistrationTrigger)
+                                if (!SameTask(current, latest))
                                 { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
+                                if (settingsWritten && args.Contains("--agents") && actions.ReadServiceSettings(settingsPath) != writtenSettings)
+                                { output.WriteLine("Service settings changed during task confirmation; run setup again."); return 1; }
                                 var (code, said) = actions.InstallTask(task.Executable, task.Arguments, current);
                                 if (code != 0) { output.WriteLine("Logon task registration failed: " + said); return 1; }
                                 changed = true; startedByRegistration = current.Found && current.RegistrationTrigger;
                                 output.WriteLine(startedByRegistration ? "Logon task registered; its registration trigger starts it." : "Logon task registered.");
                             }
-                            else output.WriteLine("Logon task skipped.");
+                            else
+                            {
+                                output.WriteLine("Logon task skipped.");
+                                if (args.Contains("--agents") && settingsWritten)
+                                    output.WriteLine("The existing task --agents still overrides service settings; run setup again to migrate it.");
+                            }
                         }
                     }
                 }
@@ -235,8 +265,21 @@ internal static class SetupCommand
         return 0;
     }
 
-    internal static (string Json, string[] Agents) MergeAgents(string? original, IReadOnlyList<string> selected)
+    static bool SameTask(DoctorEnvironment.TaskInfo a, DoctorEnvironment.TaskInfo b) =>
+        a.Found == b.Found && a.Executable == b.Executable && a.Arguments == b.Arguments &&
+        a.ExecutableExists == b.ExecutableExists && a.RegistrationTrigger == b.RegistrationTrigger;
+
+    internal static (string Json, string[] Agents) MergeAgents(string? original, IReadOnlyList<string> selected,
+        IReadOnlyList<string>? taskAgents = null, string? taskDefault = null)
     {
+        if (original is not null)
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(original);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) throw new FormatException("expected a JSON object");
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in document.RootElement.EnumerateObject())
+                if (!keys.Add(property.Name)) throw new FormatException($"duplicate key: {property.Name}");
+        }
         var root = original is null ? new System.Text.Json.Nodes.JsonObject() : System.Text.Json.Nodes.JsonNode.Parse(original)?.AsObject() ?? throw new System.Text.Json.JsonException("Expected an object.");
         var names = new List<string>();
         if (root.TryGetPropertyValue("agents", out var existing))
@@ -248,9 +291,21 @@ internal static class SetupCommand
                 names.Add(name);
             }
         }
-        foreach (var name in selected) if (!names.Contains(name, StringComparer.Ordinal)) names.Add(name);
+        void Add(string? name) { if (name is not null && !names.Contains(name, StringComparer.Ordinal)) names.Add(name); }
+        foreach (var name in taskAgents ?? []) Add(name);
+        if (root.TryGetPropertyValue("defaultAgent", out var fileDefault))
+        {
+            if (fileDefault is not System.Text.Json.Nodes.JsonValue value || !value.TryGetValue<string>(out var name) || name is null)
+                throw new FormatException("defaultAgent must be a string");
+            Add(name);
+        }
+        Add(taskDefault);
+        foreach (var name in selected) Add(name);
         root["agents"] = new System.Text.Json.Nodes.JsonArray(names.Select(n => (System.Text.Json.Nodes.JsonNode?)System.Text.Json.Nodes.JsonValue.Create(n)).ToArray());
-        return (root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true, TypeInfoResolver = Gorynych.Acp.AcpJson.TextOptions.TypeInfoResolver }) + Environment.NewLine, names.ToArray());
+        var json = root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true, TypeInfoResolver = Gorynych.Acp.AcpJson.TextOptions.TypeInfoResolver }) + Environment.NewLine;
+        var parsed = ServiceSettings.ValidateContent(json, CommandLine.Parse(["serve"]));
+        ServiceOptions.ValidateOfferedAgent(taskDefault, parsed.Agents);
+        return (json, names.ToArray());
     }
 
     static async Task<bool> CleanRollbackAsync(ISetupActions actions, TextReader input, TextWriter output, bool defaults, CancellationToken ct)

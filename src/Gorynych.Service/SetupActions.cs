@@ -22,8 +22,9 @@ internal interface ISetupActions
     string? ReadSettings();
     string? WriteSettings(string? original, string updated);
     string ServiceSettingsPath { get; }
-    string? ReadServiceSettings();
-    void WriteServiceSettings(string? original, string updated);
+    string ServiceSettingsPathFor(string? data);
+    string? ReadServiceSettings(string path);
+    void WriteServiceSettings(string path, string? original, string updated);
     string? StartTask();
     Task<bool> WaitForServiceAsync(CancellationToken ct);
     Task<SetupCleanup.Target?> CheckCleanupTargetAsync(CancellationToken ct);
@@ -38,8 +39,61 @@ internal sealed class SystemSetupActions : ISetupActions
     public string ZedDestination => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Zed Gorynych");
     public string SettingsPath => DoctorClients.SettingsPath();
     public string ServiceSettingsPath => Path.Combine(DataFolder.Resolve(null), "settings.json");
-    public string? ReadServiceSettings() => ReadSettings(ServiceSettingsPath);
-    public void WriteServiceSettings(string? original, string updated) => WriteSettings(ServiceSettingsPath, original, updated);
+    public string ServiceSettingsPathFor(string? data) => Path.Combine(DataFolder.Resolve(data), "settings.json");
+    public string? ReadServiceSettings(string path) => ReadServiceSettingsFile(path);
+    internal static string? ReadServiceSettingsFile(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+    public void WriteServiceSettings(string path, string? original, string updated) => WriteServiceSettingsFile(path, original, updated);
+    internal static void WriteServiceSettingsFile(string path, string? original, string updated)
+    {
+        if (ReadServiceSettingsFile(path) != original) throw new IOException("Service settings changed during confirmation; run setup again.");
+        var directory = Path.GetDirectoryName(path) ?? throw new IOException("Settings directory is unavailable.");
+        Directory.CreateDirectory(directory);
+        var temp = Path.Combine(directory, ".gorynych-service-settings-" + Guid.NewGuid().ToString("N") + ".tmp");
+        var created = false;
+        try
+        {
+            if (original is not null)
+            {
+                var backup = path + ".gorynych-" + Guid.NewGuid().ToString("N") + ".bak";
+                if (OperatingSystem.IsWindows()) File.Copy(path, backup, overwrite: false);
+                else
+                {
+                    using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using var saved = new FileStream(backup, new FileStreamOptions
+                    {
+                        Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                    });
+                    source.CopyTo(saved); saved.Flush(flushToDisk: true);
+                }
+                File.Copy(path, temp, overwrite: false);
+                created = true;
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(path));
+            }
+            var fileOptions = new FileStreamOptions
+            {
+                Mode = original is null ? FileMode.CreateNew : FileMode.Truncate,
+                Access = FileAccess.Write, Share = FileShare.None,
+            };
+            if (!OperatingSystem.IsWindows() && original is null)
+                fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(temp, fileOptions))
+            {
+                created = true;
+                using var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false), leaveOpen: true);
+                writer.Write(updated); writer.Flush(); stream.Flush(flushToDisk: true);
+            }
+            if (ReadServiceSettingsFile(path) != original) throw new IOException("Service settings changed while preparing the edit; run setup again.");
+            if (OperatingSystem.IsWindows() && original is not null) File.Replace(temp, path, null);
+            else File.Move(temp, path, overwrite: original is not null);
+        }
+        finally { if (created && File.Exists(temp)) File.Delete(temp); }
+    }
     public string? ReadSettings() => ReadSettings(SettingsPath);
     internal static string? ReadSettings(string path) => File.Exists(path) ? new System.Text.UTF8Encoding(false, true).GetString(File.ReadAllBytes(path)) : null;
 

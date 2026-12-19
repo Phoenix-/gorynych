@@ -7,6 +7,140 @@ namespace Gorynych.Tests;
 public sealed class SetupActionsTests
 {
     [TestMethod]
+    public async Task SettingsMergeTaskAgentsAndBothDefaultsBeforeRemovingTaskFlag()
+    {
+        var fake = new Fake { ServiceSettings = "{\"defaultAgent\":\"kimi\",\"ahp\":\"off\"}",
+            Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--agents claude --default-agent claude", "today", 0, true),
+            Parsed = ["--agents", "claude", "--default-agent", "claude"] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), output, false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        var settings = System.Text.Json.Nodes.JsonNode.Parse(fake.ServiceSettings!)!;
+        CollectionAssert.AreEqual(new[] { "claude", "kimi", "codex-acp" }, settings["agents"]!.AsArray().Select(n => (string)n!).ToArray());
+        Assert.AreEqual("kimi", (string?)settings["defaultAgent"]);
+        Assert.IsTrue(fake.Calls.Contains("task:--default-agent claude"));
+        StringAssert.Contains(output.ToString(), "will be removed");
+    }
+
+    [TestMethod]
+    public async Task TaskDefaultWithoutAllowlistIsRetained()
+    {
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--default-agent kimi", "today", 0, true),
+            Parsed = ["--default-agent", "kimi"] };
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        var agents = System.Text.Json.Nodes.JsonNode.Parse(fake.ServiceSettings!)!["agents"]!.AsArray().Select(n => (string)n!).ToArray();
+        CollectionAssert.AreEqual(new[] { "kimi", "codex-acp" }, agents);
+        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task TaskDataDirectorySelectsSettingsForMigration()
+    {
+        var data = TestDirs.New();
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--data custom --agents kimi", "today", 0, true),
+            Parsed = ["--data", data, "--agents", "kimi"] };
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        Assert.AreEqual(Path.Combine(data, "settings.json"), fake.SettingsAccessPath);
+        Assert.IsTrue(fake.Calls.Contains("task:--data " + data));
+    }
+
+    [TestMethod]
+    public async Task RelativeTaskDataDoesNotWriteOrMigrate()
+    {
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--data relative --agents kimi", "today", 0, true),
+            Parsed = ["--data", "relative", "--agents", "kimi"] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), output, false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(1, code); Assert.IsNull(fake.ServiceSettings);
+        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
+        StringAssert.Contains(output.ToString(), "relative --data");
+    }
+
+    [TestMethod]
+    public async Task DeclinedSettingsPreserveTaskAgentOverride()
+    {
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--agents kimi --acp-v2", "today", 0, true),
+            Parsed = ["--agents", "kimi", "--acp-v2"] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(false, true, false, true, true, ["codex-acp"]), new StringReader("n\nn\ny\nn\n"), output, true, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code); Assert.IsNull(fake.ServiceSettings);
+        Assert.IsTrue(fake.Calls.Contains("task:--agents kimi"));
+        StringAssert.Contains(output.ToString(), "allowlist is unchanged");
+    }
+
+    [TestMethod]
+    public async Task ChangedTaskStopsBeforeSettingsWrite()
+    {
+        var fake = new Fake { Race = true, ServiceSettings = "{\"ahp\":\"off\"}" };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["kimi"]), new StringReader(""), output, false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(1, code); Assert.AreEqual("{\"ahp\":\"off\"}", fake.ServiceSettings);
+        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
+        StringAssert.Contains(output.ToString(), "changed during confirmation");
+    }
+
+    [TestMethod]
+    public async Task ChangedSettingsStopTaskMigration()
+    {
+        var fake = new Fake { ChangeServiceSettingsAfterWrite = true,
+            Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--agents kimi", "today", 0, true),
+            Parsed = ["--agents", "kimi"] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), output, false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(1, code);
+        Assert.AreEqual("{\"ahp\":\"off\"}", fake.ServiceSettings);
+        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
+        StringAssert.Contains(output.ToString(), "settings changed before task migration");
+    }
+
+    [TestMethod]
+    public async Task SettingsWithInvalidValuesRemainUnchanged()
+    {
+        foreach (var original in new[] { "{\"defaultAgent\":\"unknown\"}", "{\"agents\":[\"invalid\"]}", "{\"ahp\":\"invalid\"}", "{\"agents\":[\"kimi\"],\"agents\":[\"dsh\"]}" })
+        {
+            var fake = new Fake { ServiceSettings = original };
+            var output = new StringWriter();
+            var code = await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["codex-acp"]), new StringReader(""), output, false, EmptyDiagnosis, actions: fake);
+            Assert.AreEqual(1, code); Assert.AreEqual(original, fake.ServiceSettings);
+            StringAssert.Contains(output.ToString(), "Cannot safely update service settings");
+        }
+    }
+
+    [TestMethod]
+    public void ServiceSettingsWriterReadsBomAndDetectsConcurrentChanges()
+    {
+        var path = Path.Combine(TestDirs.New(), "settings.json");
+        File.WriteAllText(path, "{\"defaultAgent\":\"kimi\"}", new System.Text.UTF8Encoding(true));
+        var original = SystemSetupActions.ReadServiceSettingsFile(path);
+        Assert.AreEqual("{\"defaultAgent\":\"kimi\"}", original);
+        var updated = SetupCommand.MergeAgents(original, ["codex-acp"]);
+        CollectionAssert.AreEqual(new[] { "kimi", "codex-acp" }, updated.Agents);
+        SystemSetupActions.WriteServiceSettingsFile(path, original, updated.Json);
+        Assert.AreEqual(updated.Json, File.ReadAllText(path));
+        Assert.ThrowsExactly<IOException>(() => SystemSetupActions.WriteServiceSettingsFile(path, original, "{}"));
+        Assert.AreEqual(updated.Json, File.ReadAllText(path));
+    }
+
+    [TestMethod]
+    public void ServiceSettingsReplacementKeepsOldOpenFileAndModeOnUnix()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(TestDirs.New(), "settings.json");
+        File.WriteAllText(path, "{\"ahp\":\"off\"}");
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        File.SetUnixFileMode(path, mode);
+        using var before = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var original = SystemSetupActions.ReadServiceSettingsFile(path)!;
+        var updated = SetupCommand.MergeAgents(original, ["kimi"]).Json;
+        SystemSetupActions.WriteServiceSettingsFile(path, original, updated);
+        using var reader = new StreamReader(before);
+        Assert.AreEqual(original, reader.ReadToEnd());
+        Assert.AreEqual(updated, File.ReadAllText(path));
+        Assert.AreEqual(mode, File.GetUnixFileMode(path));
+    }
+    [TestMethod]
     public async Task ServiceSettingsAreMergedAndEmptySelectionDoesNotWrite()
     {
         var fake = new Fake { ServiceSettings = "{\"unloadAfter\":10,\"agents\":[\"codex\"]}" };
@@ -126,9 +260,12 @@ public sealed class SetupActionsTests
         public string ZedDestination => "/fake/Zed Gorynych";
         public string SettingsPath => "/fake/settings.json";
         public string ServiceSettingsPath => "/fake/service-settings.json";
+        public string ServiceSettingsPathFor(string? data) => data is null ? ServiceSettingsPath : Path.Combine(data, "settings.json");
         public string? ServiceSettings;
-        public string? ReadServiceSettings() => ServiceSettings;
-        public void WriteServiceSettings(string? original, string updated) { ServiceSettings = updated; }
+        public bool ChangeServiceSettingsAfterWrite;
+        public string? SettingsAccessPath;
+        public string? ReadServiceSettings(string path) { SettingsAccessPath = path; return ServiceSettings; }
+        public void WriteServiceSettings(string path, string? original, string updated) { SettingsAccessPath = path; ServiceSettings = ChangeServiceSettingsAfterWrite ? "{\"ahp\":\"off\"}" : updated; }
         public string? Settings;
         public string? ReadSettings() => Settings;
         public string? WriteSettings(string? original, string updated) { Calls.Add("entries"); Settings = updated; return original is null ? null : "/fake/backup"; }
@@ -197,7 +334,7 @@ public sealed class SetupActionsTests
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
         Assert.AreEqual(0, code); Assert.AreEqual(fake.ServiceExecutable, fake.InstalledExecutable);
         StringAssert.Contains(output.ToString(), fake.ServiceExecutable);
-        Assert.IsTrue(fake.Calls.Contains("task:--agents claude,kimi"));
+        Assert.IsTrue(fake.Calls.Contains("task:"));
     }
 
     [TestMethod]
@@ -231,15 +368,17 @@ public sealed class SetupActionsTests
     }
 
     [TestMethod]
-    public async Task DefaultSelectionDoesNotExpandTaskAllowlist()
+    public async Task DefaultSelectionMigratesTaskAllowlist()
     {
         var fake = new Fake { Zed = "/fake/zed", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
-            "--agents claude", "today", 0, true), Parsed = ["--agents", "claude"] };
+            "--agents kimi", "today", 0, true), Parsed = ["--agents", "kimi"] };
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, true, false, true, true, null), new StringReader(""), output, false,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
-        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
-        StringAssert.Contains(output.ToString(), "allowlist is unchanged");
+        Assert.IsTrue(fake.Calls.Contains("task:"));
+        var agents = System.Text.Json.Nodes.JsonNode.Parse(fake.ServiceSettings!)!["agents"]!.AsArray().Select(n => (string)n!).ToArray();
+        CollectionAssert.AreEqual(new[] { "kimi", "claude-acp", "codex-acp" }, agents);
+        StringAssert.Contains(output.ToString(), "will be removed");
     }
 
     [TestMethod]
