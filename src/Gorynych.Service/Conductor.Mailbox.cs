@@ -289,6 +289,11 @@ public sealed partial class Conductor
         store.Get(recipient) is { Deleted: false, Draft: false, ParentSessionId: { } parent } &&
         string.Equals(sender, parent, StringComparison.Ordinal) && store.Get(sender) is { Deleted: false };
 
+    bool NeedsLocalMailboxConsent(string sender, string recipient, JsonObject item) =>
+        item["machineOrigin"] is null && sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal) &&
+        (bool?)item["approvedFullAccess"] != true && InFullAccess(recipient) && !InFullAccess(sender) &&
+        !IsDirectParent(sender, recipient);
+
     internal async Task<JsonNode?> SendMessageAsync(JsonRpcRequest request, bool reply, CancellationToken ct)
     {
         var sender = MailboxPeer(request);
@@ -526,11 +531,11 @@ public sealed partial class Conductor
                 try
                 {
                     var approved = new HashSet<string>(StringComparer.Ordinal);
+                    bool NeedsConsent(JsonObject entry) =>
+                        !approved.Contains((string)entry["id"]!) && NeedsLocalMailboxConsent(sender, recipient, entry);
                     while (true)
                     {
-                        var item = batch.FirstOrDefault(e => !sender.StartsWith("outside:", StringComparison.Ordinal) &&
-                            InFullAccess(recipient) && !InFullAccess(sender) && (bool?)e["approvedFullAccess"] != true &&
-                            !IsDirectParent(sender, recipient) && !approved.Contains((string)e["id"]!));
+                        var item = batch.FirstOrDefault(NeedsConsent);
                         if (item is null) break;
                         use.Feed.ReminderModeGate.Release();
                         JsonRpcException? refusal = null;
@@ -584,7 +589,9 @@ public sealed partial class Conductor
                     try
                     {
                         result = await InsertMessageOnRouteAsync(new InsertRequest(recipient, [new TextContent { Text = text }], "mailbox-" + id,
-                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta, OnJournaled: OnJournaled, RequiredTurnKey: release?.TurnKey, RequiredTurnId: release?.PromptId), use, rpc, cleanupStop.Token);
+                            new MailboxInsertOrigin(id), InsertIdleBehavior.PromptRequired, IdempotencyKey: id, Meta: meta,
+                            OnJournaled: OnJournaled, RequiredTurnKey: release?.TurnKey, RequiredTurnId: release?.PromptId),
+                            use, rpc, () => !batch.Any(NeedsConsent), cleanupStop.Token);
                     }
                     catch (Exception e)
                     {
@@ -810,9 +817,7 @@ public sealed partial class Conductor
             if (feed.ReadOnly is { } readOnly) throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
             if (item["machineOrigin"] is not null && (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true)))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
-            if (item["machineOrigin"] is null && sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal) &&
-                InFullAccess(recipient) && !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true &&
-                !IsDirectParent(sender, recipient))
+            if (NeedsLocalMailboxConsent(sender, recipient, item))
             {
                 // Do not hold the destination's turn gate while its sender asks for consent.
                 feed.TurnGate.Release();
@@ -836,10 +841,8 @@ public sealed partial class Conductor
                 await feed.ReminderModeGate.WaitAsync(ct); noticeModeHeld = true;
                 var current = ReadManagedQueue(recipient, 8);
                 if (current.Count == 0 || (long?)current[0]["sequence"] != (long?)item["sequence"]) return;
-                if (!MailboxStore.IsCoordinatorNotice(item) && sender != "service" &&
-                    !sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(recipient) &&
-                    !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true && !headConsent &&
-                    !IsDirectParent(sender, recipient)) return;
+                if (!MailboxStore.IsCoordinatorNotice(item) && !headConsent && NeedsLocalMailboxConsent(sender, recipient, item))
+                    return;
                 batch = CoordinatorBatch(current, recipient);
                 item = batch[0];
             }
@@ -922,6 +925,9 @@ public sealed partial class Conductor
                     assignmentRouteEpoch = HostOf(use.Record).OnCurrentRoute<long?>(recipient, rpc,
                         link => link.HostId is not null ? feed.AssignmentEvidenceEpoch : null, null);
                 var handoffHost = HostOf(use.Record).OnCurrentRoute<string?>(recipient, rpc, link => link.HostId, null);
+                // The parent can be deleted while this turn waits for the forward gate.
+                // Keep the row queued so the next pass can ask or refuse outside the gate.
+                if (!headConsent && NeedsLocalMailboxConsent(sender, recipient, item)) return;
                 bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch)
                     : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute, onlyUnstarted: true,
                         promptId: promptId, hostId: handoffHost, hostCursor: handoffHost is null ? 0 : feed.HostCursor(handoffHost), reportId: report?.Id);

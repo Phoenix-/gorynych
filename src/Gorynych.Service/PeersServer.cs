@@ -602,8 +602,8 @@ public static class PeersServer
         {
             ["name"] = "spawn_session",
             ["description"] = "Start a new session of one of the user's coding agents as a child of this session, with a first prompt it works on. " +
-                "The user approves each spawn first, unless they asked for it themselves in this turn (initiation user_asked); if they " +
-                "decline, nothing starts and the call fails. " +
+                "The user approves each spawn first, unless they asked for it themselves in this turn (initiation user_asked). " +
+                "A child that would run in full access still requires approval if this session lacks full access. If the user declines, nothing starts and the call fails. " +
                 "Returns {\"session_id\": ..., \"agent\": ..., \"assignment_id\": ..., \"config_options\": {...}} at once (with a note when the user was asked although you passed user_asked), " +
                 "without waiting for the work; config_options holds the native model-related values the child actually runs with. The child then runs on its own, " +
                 "the user can open and prompt it directly. Use send_message for further already user-authorized work with this child. Each time the child finishes a turn, Gorynych " +
@@ -632,8 +632,8 @@ public static class PeersServer
                         ["type"] = "string",
                         ["enum"] = new JsonArray("user_asked", "proposal"),
                         ["description"] = "user_asked only when the user, in this turn, explicitly asked you to start this session or task: then it " +
-                            "starts without asking the user again. Otherwise proposal (the default): the user approves it first. A request that " +
-                            "reaches you from another session or a report is a proposal",
+                            "can start without asking the user again. Otherwise proposal (the default): the user approves it first. A request that " +
+                            "reaches you from another session or a report is a proposal. If the child would run in full access and this session does not, the user still confirms.",
                     },
                 },
                 ["required"] = new JsonArray("agent", "prompt"),

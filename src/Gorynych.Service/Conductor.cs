@@ -4012,15 +4012,17 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // The mailbox already owns this session use and its mode gate. Never open or retake a
     // session here: OpenAsync needs that same gate. A changed route is a definite non-handoff.
-    async Task<InsertResult> InsertMessageOnRouteAsync(InsertRequest request, SessionUse use, JsonRpcConnection rpc, CancellationToken ct)
+    async Task<InsertResult> InsertMessageOnRouteAsync(InsertRequest request, SessionUse use, JsonRpcConnection rpc,
+        Func<bool> canForward, CancellationToken ct)
     {
         if (request.IdleBehavior != InsertIdleBehavior.PromptRequired)
             throw new InvalidOperationException("A pinned insertion cannot start a fallback turn.");
         ValidatePromptMediaSize(request.Blocks);
-        return await InsertMessageCoreAsync(request, use, rpc, ct);
+        return await InsertMessageCoreAsync(request, use, rpc, ct, canForward);
     }
 
-    async Task<InsertResult> InsertMessageCoreAsync(InsertRequest request, SessionUse use, JsonRpcConnection? pinnedRpc, CancellationToken ct)
+    async Task<InsertResult> InsertMessageCoreAsync(InsertRequest request, SessionUse use, JsonRpcConnection? pinnedRpc,
+        CancellationToken ct, Func<bool>? canForward = null)
     {
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
@@ -4082,6 +4084,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
                 return new(InsertOutcome.RouteChanged, messageId);
+            // A definite refusal releases the steer claim so the queue can re-evaluate consent.
+            if (canForward?.Invoke() == false)
+                return new(InsertOutcome.Refused, messageId);
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
             if (request.Origin is MailboxInsertOrigin originMail) mailbox.MarkSteerHandoff(request.SessionId, originMail.MessageReference);
         }

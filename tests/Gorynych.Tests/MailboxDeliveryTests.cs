@@ -1784,6 +1784,94 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
+    [DataRow("queue", false)]
+    [DataRow("queue", true)]
+    [DataRow("steer", false)]
+    [DataRow("steer", true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ParentDeletedBeforeHandoff_CannotReachFullAccessChild(string delivery, bool reply)
+    {
+        const string messageId = "deletion-race";
+        var parent = new Peer("alpha");
+        var child = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), parent, child);
+        await using var client = await TestClient.ConnectAsync(service);
+        await New(client, parent, child);
+        service.Store.CommitSpawnAssignment(child.Id, "spawn-test", parentSessionId: parent.Id);
+        service.Feed(child.Id).CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "full",
+            ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } }) } });
+        if (reply)
+        {
+            await Send(client, child, parent.Id, "initial item", "original-from-child", delivery: "queue");
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("original-from-child")?["delivered"] == true,
+                "original message delivered").WaitAsync(Wait);
+        }
+
+        var reachedHandoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHandoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? running = null;
+        if (delivery == "steer")
+        {
+            var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            child.Prompt = async (_, _, text) =>
+            {
+                if (text != "current item") return;
+                turnStarted.TrySetResult();
+                await releaseTurn.Task.WaitAsync(Wait);
+            };
+            service.BeforeSteerForwardForTests = async () =>
+            {
+                reachedHandoff.TrySetResult();
+                await releaseHandoff.Task.WaitAsync(Wait);
+            };
+            running = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = child.Id, Prompt = [new TextContent { Text = "current item" }] });
+            await turnStarted.Task.WaitAsync(Wait);
+        }
+        else
+        {
+            service.BeforeMailboxMarkStarted = () =>
+            {
+                reachedHandoff.TrySetResult();
+                releaseHandoff.Task.WaitAsync(Wait).GetAwaiter().GetResult();
+            };
+        }
+        try
+        {
+            var receipt = await Send(client, parent, reply ? "original-from-child" : child.Id,
+                "next item", messageId, reply, delivery).WaitAsync(Wait);
+            Assert.AreEqual("accepted", (string?)receipt?["status"]);
+            Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find(messageId)!["approvedFullAccess"]);
+            await reachedHandoff.Task.WaitAsync(Wait);
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionDelete,
+                new JsonObject { ["sessionId"] = parent.Id }).WaitAsync(Wait);
+            Assert.IsFalse(service.Store.Get(parent.Id) is { Deleted: false });
+            releaseHandoff.TrySetResult();
+            if (running is not null)
+            {
+                await LinkHarness.Until(() => service.ReplyMailbox.Find(messageId) is { } item &&
+                    ((bool?)item["started"] != true || (bool?)item["delivered"] == true),
+                    "steer claim settled").WaitAsync(Wait);
+                releaseTurn.TrySetResult();
+                await running.WaitAsync(Wait);
+            }
+
+            await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find(messageId)?["delivered"] == true,
+                "mail settled").WaitAsync(Wait);
+            Assert.IsFalse(child.Prompts.Any(text => text.Contains("next item", StringComparison.Ordinal)));
+            Assert.IsTrue(child.Steers.IsEmpty);
+            StringAssert.Contains((string?)service.ReplyMailbox.Find(messageId)?["error"], $"Unknown session {parent.Id}");
+        }
+        finally
+        {
+            releaseHandoff.TrySetResult();
+            releaseTurn.TrySetResult();
+            if (running is not null) await running.WaitAsync(Wait);
+        }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task QueuedMailRechecksModeBeforeDelivery(bool directParent)
