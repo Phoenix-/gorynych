@@ -37,6 +37,8 @@ public sealed class ConductorReportDeliveryTests
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        // Leave the deliberately unacknowledged report for the next conductor's recovery.
+        await first.StartupReportRecovery.WaitAsync(Wait);
         string generation;
         if (source == "spawn")
         {

@@ -591,8 +591,9 @@ public sealed partial class ClaudeHeadlessTests
     [Timeout(120000, CooperativeCancellation = true)]
     public async Task ManagedSendRoutesPeerResultThroughSeparateHost(bool explicitReply, bool hasParent, bool reportToParent, bool failRetainedOnce, bool refusal, bool deferAdmission)
     {
-        var admissions = 0; var admissionOpen = 0;
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admissionOpen = 0;
+        long firstAttempt = 0;
+        var retryInterval = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         var dir = TestDirs.New(); var data = TestDirs.New();
         var serviceExe = PeerServiceExecutable();
         var pipe = "peer-route-" + Guid.NewGuid().ToString("N");
@@ -600,7 +601,14 @@ public sealed partial class ClaudeHeadlessTests
         var adapter = new ClaudeAdapter(Options(dir, fetchCatalog: false, liveNotes: true));
         await using var service = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "peer-route",
             Hosts = launcher, HostToken = InProcessHosts.Token, PeerTurnReplies = true,
-            DeferPeerAdmissionForTests = deferAdmission ? () => { Interlocked.Increment(ref admissions); entered.TrySetResult(); return Volatile.Read(ref admissionOpen) == 0; } : null,
+            DeferPeerAdmissionForTests = deferAdmission ? () =>
+            {
+                if (Volatile.Read(ref admissionOpen) != 0) return false;
+                var timestamp = Stopwatch.GetTimestamp();
+                var first = Interlocked.CompareExchange(ref firstAttempt, timestamp, 0);
+                if (first != 0) retryInterval.TrySetResult(Stopwatch.GetElapsedTime(first, timestamp));
+                return true;
+            } : null,
             PeerServerCommand = [serviceExe, "peers", "--pipe", pipe, "--peer-turn-replies"] }, [adapter]);
         launcher.Service = service; using var stop = new CancellationTokenSource();
         var injected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -631,9 +639,9 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual("accepted", (string?)receipt["status"]); var sourceId = (string)receipt["messageId"]!;
             if (deferAdmission)
             {
-                await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
-                await Task.Delay(250);
-                Assert.AreEqual(1, Volatile.Read(ref admissions), "retry is bounded");
+                var elapsed = await retryInterval.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                // Allow timer granularity around the worker's one-second backoff.
+                Assert.IsTrue(elapsed >= TimeSpan.FromMilliseconds(900), $"Admission retried after {elapsed.TotalMilliseconds:0} ms.");
                 Assert.IsFalse(File.Exists(Path.Combine(FakeRoot, receiver + ".inputs.jsonl")), "head remains unsent");
                 Assert.IsFalse((bool?)service.ReplyMailbox.Find(sourceId)?["delivered"] == true);
                 Interlocked.Exchange(ref admissionOpen, 1);
