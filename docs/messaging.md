@@ -38,9 +38,10 @@ sender and ID, and a reply also names the original ID.
 Fresh child reports direct the parent to `send_message` for further authorized work or discussion.
 
 A peer message is not from the user and grants no new authority. Existing user constraints
-and narrower message restrictions apply. A review request permits read-only investigation,
-not edits. Both send and reply preserve the existing restricted-to-full-access approval
-boundary. Delivery rechecks this boundary if modes changed while the message waited.
+and narrower message restrictions apply. A review request permits read-only investigation.
+For local managed send and reply, a restricted sender needs the user's approval to reach a
+full-access recipient unless the sender is its direct parent and the child has been published.
+The same rule applies at delivery if modes changed while the message waited.
 Outside sender addresses are private bearer identities and never appear in model-facing
 messages or journal sender labels.
 
@@ -104,9 +105,9 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   to the same recipient, inserted as one batch in their order. Without that, "drop item 2"
   would overtake the message that gave item 2. Messages from other senders are not taken along
   and stay queued.
-- **Authority.** The envelope, the "not from the user" wording and the full-access consent are
-  those of a queued message. Consent is asked before insertion, and steering never answers
-  an open approval or question: those stay open, and the agent takes the message when it
+- **Authority.** Steering uses the same sender wording and approval rules as queued mail,
+  including the direct-parent exception. When consent is required, the service asks before
+  insertion. An open approval or question stays open, and the agent takes the message when it
   continues.
 - **Acceptance.** `injected` marks the mailbox entry delivered (insertion as acceptance, as in
   the ACP v2 prompt lifecycle). The journal gets one `user_message_chunk` with

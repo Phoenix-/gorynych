@@ -5731,7 +5731,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Before a session that is not in full access asks one that is (docs/service-protocol.md,
+    /// Before a local mailbox message that requires full-access consent (docs/service-protocol.md,
     /// "Approvals"): the asked agent runs anything without asking the person, so it could act on the
     /// request with rights the asking session does not have. Asks the person on the asking session,
     /// as before a spawn. Returns when allowed; throws with what the agent is told otherwise.
@@ -5852,7 +5852,6 @@ public sealed partial class Conductor : IAsyncDisposable
                 rec.Draft = rec.Cwd.Length == 0;
                 rec.Cwd = cwd;
                 rec.PeerToken = token;
-                rec.ParentSessionId = parent.SessionId;
                 rec.ReportToParent = report;
                 if (title is null) return;
                 rec.Title = title;
@@ -5876,7 +5875,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             await feed.PublishAsync(info, except: null, () => { });
             // Listed from here: announced as added, with its parent and name in the one change.
-            record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved());
+            record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved(), parent.SessionId);
             if (title is not null && (host.CanSetStandardTitleOn(rpc) || host.CanSetTitle)) await SetNativeTitleAsync(host, rpc, id, title);
         }
         catch

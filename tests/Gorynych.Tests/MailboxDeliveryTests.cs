@@ -712,11 +712,14 @@ public sealed class MailboxDeliveryTests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task SteeredMail_ModeChangeBeforeAuthorityRequiresConsent()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SteeredMail_ModeChangeBeforeAuthorityRespectsDirectParent(bool directParent)
     {
         var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
         await using var service = Create(TestDirs.New(), sender, target);
         await using var client = await TestClient.ConnectAsync(service); await New(client, sender, target);
+        if (directParent) service.Store.Update(target.Id, "beta", r => r.ParentSessionId = sender.Id, durable: true);
         service.Feed(target.Id).CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "ask",
             ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "ask", ["name"] = "Ask" },
                 new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } }) } });
@@ -739,10 +742,15 @@ public sealed class MailboxDeliveryTests
             await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
                 new JsonObject { ["sessionId"] = target.Id, ["modeId"] = "full" }).WaitAsync(Wait);
             releaseCheck.TrySetResult();
-            await asked.Task.WaitAsync(Wait);
-            Assert.IsTrue(target.Steers.IsEmpty, "steer waits for consent after the mode changed");
-            approval.TrySetResult(new SelectedPermissionOutcome { OptionId = "ask" });
-            await LinkHarness.Until(() => !target.Steers.IsEmpty, "steer after approval").WaitAsync(Wait);
+            if (!directParent)
+            {
+                await asked.Task.WaitAsync(Wait);
+                Assert.IsTrue(target.Steers.IsEmpty, "steer waits for consent after the mode changed");
+                approval.TrySetResult(new SelectedPermissionOutcome { OptionId = "ask" });
+            }
+            await LinkHarness.Until(() => !target.Steers.IsEmpty, "steer delivered").WaitAsync(Wait);
+            Assert.AreEqual(!directParent, asked.Task.IsCompleted);
+            Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find("mode-race")!["approvedFullAccess"]);
         }
         finally { releaseCheck.TrySetResult(); approval.TrySetResult(new RequestPermissionOutcomeCancelled()); releaseTurn.TrySetResult(); await running.WaitAsync(Wait); }
     }
@@ -1714,7 +1722,71 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
-    public async Task QueuedDelegationRechecksModeBeforeDelivery()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task DirectParentSendAndReplySkipOnlyMailboxApproval(bool fullAtSpawn)
+    {
+        var parents = new LifecycleAgent("dsh", canDelete: false) { ReportsModes = true };
+        var children = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "permissions",
+            PeerServerCommand = ["svc.exe", "peers", "--pipe", "p"] }, [parents.Adapter, children.Adapter]);
+        await using var client = await TestClient.ConnectAsync(service);
+        async Task<string> Make() => (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), Meta = new JsonObject { [GorynychProtocol.MetaAgent] = "dsh" } })).SessionId;
+        Task Mode(string id, string mode) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+            new JsonObject { ["sessionId"] = id, ["configId"] = "mode", ["value"] = mode });
+        Task<JsonNode?> Message(string token, string target, string id, bool reply = false) => client.Rpc.SendRequestAsync(
+            reply ? GorynychProtocol.MethodReplyMessage : GorynychProtocol.MethodSendMessage, new JsonObject
+            { [reply ? "messageId" : "sessionId"] = target, ["text"] = "next item", ["delivery"] = "queue", ["_meta"] = new JsonObject
+            { [GorynychProtocol.MetaPeerToken] = token, [GorynychProtocol.MetaMessageRequestId] = id } }).WaitAsync(Wait);
+        int ApprovalCount(string prefix)
+        {
+            lock (client.Approvals)
+                return client.Approvals.Count(a => a.ToolCall.ToolCallId.StartsWith(prefix, StringComparison.Ordinal));
+        }
+        var grandparent = await Make(); var parent = await Make(); var peer = await Make();
+        service.Store.Update(parent, "dsh", r => r.ParentSessionId = grandparent, durable: true);
+        client.Approve = request =>
+        {
+            if (request.ToolCall.ToolCallId.StartsWith("gorynych-spawn-", StringComparison.Ordinal))
+            {
+                Assert.IsNull(service.Store.Get("kimi-1")!.ParentSessionId, "prepared child has no committed parent link");
+                return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "start" });
+            }
+            return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "decline" });
+        };
+        var spawned = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn,
+            new JsonObject { ["agent"] = "kimi", ["prompt"] = "initial item", ["report"] = false,
+                ["mode"] = fullAtSpawn ? "full" : "ask",
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parents.Tokens[parent] } }).WaitAsync(Wait);
+        var child = (string)spawned!["sessionId"]!;
+        Assert.AreEqual(parent, service.Store.Get(child)!.ParentSessionId);
+        await service.BackgroundTurnsIdleAsync().WaitAsync(Wait);
+        if (!fullAtSpawn) await Mode(child, "full");
+
+        await Message(parents.Tokens[parent], child, "parent-send");
+        await Message(children.Tokens[child], parent, "original-from-child");
+        await Message(parents.Tokens[parent], "original-from-child", "parent-reply", reply: true);
+        await LinkHarness.Until(() => new[] { "parent-send", "parent-reply" }
+            .All(id => (bool?)service.ReplyMailbox.Find(id)?["delivered"] == true), "parent send and reply delivered").WaitAsync(Wait);
+        foreach (var id in new[] { "parent-send", "parent-reply" })
+            Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find(id)!["approvedFullAccess"]);
+        Assert.AreEqual(1, ApprovalCount("gorynych-spawn-"));
+        Assert.AreEqual(0, ApprovalCount("gorynych-confirm-"));
+
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Message(parents.Tokens[peer], child, "peer-refused"));
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Message(parents.Tokens[grandparent], child, "grandparent-refused"));
+        await client.Rpc.RequestAsync<LoadSessionRequest, LoadSessionResponse>(AcpMethods.Agent.SessionLoad,
+            new LoadSessionRequest { SessionId = child, Cwd = Path.GetTempPath(), McpServers = [] }).WaitAsync(Wait);
+        await Mode(child, "ask"); await Mode(parent, "full");
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Message(children.Tokens[child], parent, "reverse-refused"));
+        Assert.AreEqual(3, ApprovalCount("gorynych-confirm-"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task QueuedMailRechecksModeBeforeDelivery(bool directParent)
     {
         var parent = new LifecycleAgent("dsh", canDelete: false) { ReportsModes = true };
         var child = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
@@ -1726,7 +1798,7 @@ public sealed class MailboxDeliveryTests
         Task Mode(string id, string mode) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
             new JsonObject { ["sessionId"] = id, ["configId"] = "mode", ["value"] = mode });
         var parentId = await Make("dsh"); var childId = await Make("kimi");
-        service.Store.Update(childId, "kimi", r => { r.ParentSessionId = parentId; r.ReportToParent = false; });
+        if (directParent) service.Store.CommitSpawnAssignment(childId, "queued-parent", parentSessionId: parentId);
         await Mode(parentId, "ask"); await Mode(childId, "ask");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1736,21 +1808,33 @@ public sealed class MailboxDeliveryTests
         try
         {
             await entered.Task.WaitAsync(Wait);
-            var result = await LegacyDelegationFixture.AcceptAsync(service, new JsonObject
+            var request = new JsonObject
             {
-                ["sessionId"] = childId, ["text"] = "authorized work",
+                ["sessionId"] = childId, ["text"] = "next item", ["delivery"] = "queue",
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parent.Tokens[parentId],
                     [GorynychProtocol.MetaMessageRequestId] = "mode-delegation" },
-            });
+            };
+            var result = directParent ? await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, request) :
+                await LegacyDelegationFixture.AcceptAsync(service, request);
             Assert.AreEqual("accepted", (string?)result!["status"]);
             Assert.AreEqual(0, client.Approvals.Count);
             await Mode(childId, "full");
             client.Approve = _ => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "decline" });
             release.TrySetResult();
             await busy.WaitAsync(Wait);
-            await LinkHarness.Until(() => client.Approvals.Count == 1, "delivery-time approval");
-            await LinkHarness.Until(() => { lock (parent.Prompts) return parent.Prompts.Any(p => p.Text.Contains("mode-delegation", StringComparison.Ordinal)); }, "delivery failure notice");
-            lock (child.Prompts) Assert.IsFalse(child.Prompts.Any(p => p.Text.Contains("mode-delegation", StringComparison.Ordinal)));
+            if (directParent)
+            {
+                await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("mode-delegation")?["delivered"] == true,
+                    "parent mail delivered").WaitAsync(Wait);
+                Assert.AreEqual(0, client.Approvals.Count);
+                Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find("mode-delegation")!["approvedFullAccess"]);
+            }
+            else
+            {
+                await LinkHarness.Until(() => client.Approvals.Count == 1, "delivery-time approval");
+                await LinkHarness.Until(() => { lock (parent.Prompts) return parent.Prompts.Any(p => p.Text.Contains("mode-delegation", StringComparison.Ordinal)); }, "delivery failure notice");
+                lock (child.Prompts) Assert.IsFalse(child.Prompts.Any(p => p.Text.Contains("mode-delegation", StringComparison.Ordinal)));
+            }
         }
         finally { release.TrySetResult(); }
     }

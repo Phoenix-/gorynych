@@ -189,6 +189,7 @@ public sealed class MachineMessageTests
                 new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } },
                 new JsonObject { ["id"] = "ask", ["name"] = "Ask" }) };
             work.Feed("work-id").CaptureState(new JsonObject { ["modes"] = modes.DeepClone() });
+            work.Store.Update("work-id", "fake", r => r.ParentSessionId = "home-id", durable: true);
             var fullAccess = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rpc.SendRequestAsync("_gorynych/peer/send", Wire("full-access", "blocked")));
             StringAssert.Contains(fullAccess.Message, "sending session does not");
             StringAssert.Contains(fullAccess.Message, "user can relay the message by hand");

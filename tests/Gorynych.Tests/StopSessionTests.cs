@@ -175,6 +175,47 @@ public sealed class StopSessionTests
     }
 
     [TestMethod]
+    [DataRow("user")]
+    [DataRow("parent")]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task FullAccessParentMailRespectsHold(string owner)
+    {
+        var agent = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
+        await using var service = Create(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await New(client, "kimi"); var child = await New(client, "kimi");
+        service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.Draft = false; }, durable: true);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+            new JsonObject { ["sessionId"] = child, ["configId"] = "mode", ["value"] = "full" });
+        if (owner == "parent") await Stop(client, agent.Tokens[parent], child);
+        else await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+        await LinkHarness.Until(() => service.Store.Get(child)?.Hold?.Owner == owner, "child held").WaitAsync(Wait);
+
+        var receipt = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
+        {
+            ["sessionId"] = child, ["text"] = "next item",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent],
+                [GorynychProtocol.MetaMessageRequestId] = "held-parent-mail" },
+        }).WaitAsync(Wait);
+        if (owner == "user")
+        {
+            Assert.AreEqual("held", (string?)receipt?["status"]);
+            Assert.AreEqual("user", service.Store.Get(child)?.Hold?.Owner);
+            Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find("held-parent-mail")!["delivered"]);
+            await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+                new PromptRequest { SessionId = child, Prompt = [new TextContent { Text = "continue" }] }).WaitAsync(Wait);
+        }
+        else Assert.AreEqual("accepted", (string?)receipt?["status"]);
+
+        await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("held-parent-mail")?["delivered"] == true,
+            "released parent mail delivered").WaitAsync(Wait);
+        Assert.IsNull(service.Store.Get(child)?.Hold);
+        Assert.AreEqual(false, (bool?)service.ReplyMailbox.Find("held-parent-mail")!["approvedFullAccess"]);
+        lock (client.Approvals)
+            Assert.IsFalse(client.Approvals.Any(a => a.ToolCall.ToolCallId.StartsWith("gorynych-confirm-", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task DelegateTaskDoesNotLiftParentHold()
     {

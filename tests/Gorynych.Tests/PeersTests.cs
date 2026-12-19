@@ -144,8 +144,9 @@ public sealed class PeersTests
         StringAssert.Contains(Description("send_message"), "durable acceptance");
         StringAssert.Contains(Description("send_message"), "Use send_message to continue already user-authorized work with your immediate child");
         StringAssert.Contains(Description("send_message"), "Use reply_message to reply to a received message_id.");
-        StringAssert.Contains(Description("send_message"),
-            "If the recipient has full access and you do not, the user approves first.");
+        const string fullAccessRule = "If the recipient has full access and you do not, the user approves first unless the recipient is your direct child.";
+        StringAssert.Contains(Description("send_message"), fullAccessRule);
+        StringAssert.Contains(Description("reply_message"), fullAccessRule);
         StringAssert.Contains((string?)tools["send_message"]["inputSchema"]!["properties"]!["session_id"]!["description"],
             "never an agent name, a title or a sender label");
         StringAssert.Contains(Description("reply_message"), "Reply to a received message by its message_id.");

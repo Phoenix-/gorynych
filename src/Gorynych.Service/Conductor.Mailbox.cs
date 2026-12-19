@@ -283,6 +283,12 @@ public sealed partial class Conductor
         return id;
     }
 
+    // New spawns publish the parent link in CommitSpawnAssignment. Older children may
+    // have a durable parent link without an assignment ID.
+    bool IsDirectParent(string sender, string recipient) =>
+        store.Get(recipient) is { Deleted: false, Draft: false, ParentSessionId: { } parent } &&
+        string.Equals(sender, parent, StringComparison.Ordinal) && store.Get(sender) is { Deleted: false };
+
     internal async Task<JsonNode?> SendMessageAsync(JsonRpcRequest request, bool reply, CancellationToken ct)
     {
         var sender = MailboxPeer(request);
@@ -349,7 +355,8 @@ public sealed partial class Conductor
             recipientHost = HostOf(use.Record);
             if (use.Feed.ReadOnly is { } readOnly)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
-            if (!sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(target) && !InFullAccess(sender))
+            if (!sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(target) && !InFullAccess(sender) &&
+                !IsDirectParent(sender, target))
             {
                 await ConfirmAskIntoFullAccessAsync(sender, use.Record, text, ct);
                 approved = true;
@@ -523,7 +530,7 @@ public sealed partial class Conductor
                     {
                         var item = batch.FirstOrDefault(e => !sender.StartsWith("outside:", StringComparison.Ordinal) &&
                             InFullAccess(recipient) && !InFullAccess(sender) && (bool?)e["approvedFullAccess"] != true &&
-                            !approved.Contains((string)e["id"]!));
+                            !IsDirectParent(sender, recipient) && !approved.Contains((string)e["id"]!));
                         if (item is null) break;
                         use.Feed.ReminderModeGate.Release();
                         JsonRpcException? refusal = null;
@@ -804,7 +811,8 @@ public sealed partial class Conductor
             if (item["machineOrigin"] is not null && (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true)))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
             if (item["machineOrigin"] is null && sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal) &&
-                InFullAccess(recipient) && !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true)
+                InFullAccess(recipient) && !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true &&
+                !IsDirectParent(sender, recipient))
             {
                 // Do not hold the destination's turn gate while its sender asks for consent.
                 feed.TurnGate.Release();
@@ -830,7 +838,8 @@ public sealed partial class Conductor
                 if (current.Count == 0 || (long?)current[0]["sequence"] != (long?)item["sequence"]) return;
                 if (!MailboxStore.IsCoordinatorNotice(item) && sender != "service" &&
                     !sender.StartsWith("outside:", StringComparison.Ordinal) && InFullAccess(recipient) &&
-                    !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true && !headConsent) return;
+                    !InFullAccess(sender) && (bool?)item["approvedFullAccess"] != true && !headConsent &&
+                    !IsDirectParent(sender, recipient)) return;
                 batch = CoordinatorBatch(current, recipient);
                 item = batch[0];
             }
