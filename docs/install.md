@@ -98,7 +98,9 @@ brackets:
 
 1. **Diagnosis.** Runs `doctor` and shows the result.
 2. **Agents.** Choose which agents to set up. The default is Claude ACP and Codex ACP when their
-   harnesses are found. Kimi, DeepSeek Harness and Oh My Pi are offered when found.
+   harnesses are found. Kimi, DeepSeek Harness and Oh My Pi are offered when found. Setup offers
+   to add the selection to the service's `settings.json`, preserving existing agents and other keys.
+   An empty selection leaves the file alone; a service restart applies changes.
 3. **Adapters.** For a chosen ACP agent whose adapter is missing or at another version, offer
    `npm install -g <package>@<checked version>`, run on Windows by Node directly with npm-cli.js,
    preferring node.exe next to npm.cmd and falling back to PATH,

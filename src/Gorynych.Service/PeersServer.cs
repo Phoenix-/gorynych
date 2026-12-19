@@ -615,7 +615,7 @@ public static class PeersServer
                 ["type"] = "object",
                 ["properties"] = new JsonObject
                 {
-                    ["agent"] = new JsonObject { ["type"] = "string", ["description"] = "the agent to run: " + string.Join(", ", offeredAgents ?? CommandLine.AdapterNames) },
+                    ["agent"] = new JsonObject { ["type"] = "string", ["description"] = "the agent to run: " + string.Join(", ", offeredAgents ?? Conductor.DefaultOfferedAgents) },
                     ["prompt"] = new JsonObject { ["type"] = "string", ["description"] = "the first prompt: the task, with the context the agent needs" },
                     ["cwd"] = new JsonObject { ["type"] = "string", ["description"] = "the folder to work in; default: this session's folder; a relative path is taken from it" },
                     ["title"] = new JsonObject { ["type"] = "string", ["description"] = "a short name for the session in the user's list" },

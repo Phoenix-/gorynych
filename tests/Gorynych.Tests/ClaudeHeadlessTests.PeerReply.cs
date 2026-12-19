@@ -78,7 +78,7 @@ public sealed partial class ClaudeHeadlessTests
         Assert.IsTrue(string.Equals(Path.GetFullPath(stub), Path.GetFullPath(selected!), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal), "the child PATH selects this exact stub first");
         var pipe = "peer-exec-" + Guid.NewGuid().ToString("N");
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
-        foreach (var arg in new[] { "--data", data, "--pipe", pipe, "--hosts", "on", "--no-channel" }) start.ArgumentList.Add(arg);
+        foreach (var arg in new[] { "--data", data, "--pipe", pipe, "--hosts", "on", "--no-channel", "--agents", "claude" }) start.ArgumentList.Add(arg);
         if (!enabled) start.ArgumentList.Add("--no-peer-turn-replies");
         start.Environment["PATH"] = bin + Path.PathSeparator + start.Environment["PATH"];
         using var process = Process.Start(start)!;

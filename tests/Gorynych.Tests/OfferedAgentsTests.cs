@@ -10,6 +10,38 @@ namespace Gorynych.Tests;
 public sealed class OfferedAgentsTests
 {
     [TestMethod]
+    public async Task DefaultOrderAndFamilyMapping()
+    {
+        string[] names = ["claude", "kimi", "codex", "claude-acp", "codex-acp", "omp", "dsh"];
+        var adapters = names.Select(n => new LifecycleAgent(n, canDelete: false).Adapter).ToArray();
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "defaults" }, adapters);
+        CollectionAssert.AreEqual(new[] { "claude-acp", "codex-acp", "kimi", "dsh", "omp" }, conductor.OfferedAgents.ToArray());
+        Assert.AreEqual("claude-acp", conductor.DefaultAgent);
+        Assert.AreEqual("codex-acp", conductor.OfferedAgent("codex"));
+        Assert.AreEqual("claude-acp", conductor.OfferedAgent("claude"));
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "codex");
+        CollectionAssert.AreEqual(conductor.OfferedAgents.ToArray(), client.Initialized!.Meta![GorynychProtocol.MetaAgents]!.AsArray().Select(a => (string)a!["name"]!).ToArray());
+        var created = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+        Assert.AreEqual("codex-acp", conductor.Store.Get(created.SessionId)!.Agent);
+    }
+
+    [TestMethod]
+    [DataRow("codex", "codex-acp")]
+    [DataRow("claude", "claude-acp")]
+    public async Task NativeSessionListsAndOpensThroughOfferedFamily(string native, string acp)
+    {
+        var old = new LifecycleAgent(native, canDelete: false, existing: ["old"]) { LoadsWithoutIds = true };
+        var offered = new LifecycleAgent(acp, canDelete: false, existing: ["old"]) { LoadsWithoutIds = true };
+        await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "family" }, [old.Adapter, offered.Adapter]);
+        conductor.Store.Update("old", native, r => r.Cwd = Path.GetTempPath());
+        await using var client = await TestClient.ConnectAsync(conductor, agent: native);
+        var list = await client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
+        Assert.IsTrue(list.Sessions.Any(s => s.SessionId == "old"));
+        Assert.AreEqual(0, old.Adapter.Starts);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest { SessionId = "old", Cwd = Path.GetTempPath() }));
+        Assert.AreEqual(acp, conductor.Store.Get("old")!.Agent);
+    }
+    [TestMethod]
     public void OptionsValidateAndForward()
     {
         foreach (var value in new[] { ",", "codex,", "unknown", "codex,,kimi" })
@@ -66,9 +98,8 @@ public sealed class OfferedAgentsTests
         await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, new PromptRequest { SessionId = "old", Prompt = [new TextContent { Text = "hello" }] });
         Assert.AreEqual(1, old.Adapter.Starts);
         Assert.IsTrue(old.Prompts.Any(p => p.SessionId == "old" && p.Text == "hello"));
-        await using var scoped = await TestClient.ConnectAsync(conductor, agent: "codex");
-        var created = await scoped.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
-        Assert.AreEqual("codex", conductor.Store.Get(created.SessionId)!.Agent);
+        var refusal = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => TestClient.ConnectAsync(conductor, agent: "codex"));
+        StringAssert.Contains(refusal.Message, "kimi");
     }
 
     [TestMethod]
@@ -108,14 +139,14 @@ public sealed class OfferedAgentsTests
     [TestMethod]
     public async Task UnofferedSessionHostDoesNotStartGeneralHostForList()
     {
-        var old = new LifecycleAgent("codex", canDelete: false);
+        var old = new LifecycleAgent("codex", canDelete: false, existing: ["old"]) { LoadsWithoutIds = true };
         var offered = new LifecycleAgent("kimi", canDelete: false);
         var hosts = new InProcessHosts(name => name == "codex" ? old.Adapter : offered.Adapter);
         await using var conductor = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "slots", OfferedAgents = ["kimi"], Hosts = hosts, HostToken = InProcessHosts.Token, SessionHosts = new HashSet<string> { "codex" } }, [old.Adapter, offered.Adapter]);
         hosts.Service = conductor;
         conductor.Store.Update("old", "codex", r => r.Cwd = Path.GetTempPath());
-        await using var scoped = await TestClient.ConnectAsync(conductor, agent: "codex");
-        await scoped.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+        await using var scoped = await TestClient.ConnectAsync(conductor);
+        await scoped.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, AcpJson.ToNode(new LoadSessionRequest { SessionId = "old", Cwd = Path.GetTempPath() }));
         Assert.IsNull(conductor.Agents["codex"].Running);
         await using var client = await TestClient.ConnectAsync(conductor);
         var list = await client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList, new());
@@ -138,8 +169,7 @@ public sealed class OfferedAgentsTests
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            await using var scoped = await TestClient.ConnectAsync(conductor, agent: "codex");
-            await scoped.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] });
+            await conductor.Agents["codex"].GetAsync(CancellationToken.None);
             Assert.IsTrue(conductor.Agents["codex"].IsRunning);
             release.TrySetResult();
             var result = await listing;

@@ -19,7 +19,7 @@ public sealed class HostGenerationTests
         var data = TestDirs.New();
         var cwd = TestDirs.New();
         var pipe = "peer-generation-" + Guid.NewGuid().ToString("N");
-        string[] args = ["serve", "--pipe", pipe, "--data", data, "--hosts", "on", "--no-channel", "--no-peers"];
+        string[] args = ["serve", "--pipe", pipe, "--data", data, "--hosts", "on", "--no-channel", "--no-peers", "--agents", "claude,codex"];
         if (disabled) args = [.. args, "--no-peer-turn-replies"];
         var start = new ProcessStartInfo(BridgeTests.ServiceExe(), args) { UseShellExecute = false, CreateNoWindow = true };
         var environmentReport = Path.Combine(cwd, "guard-environment.txt");

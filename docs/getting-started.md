@@ -16,7 +16,8 @@ The installer checks the nightly archive's checksum and installs or updates Gory
 agents to use. It defaults to Claude ACP and Codex ACP when their harnesses are found; Kimi,
 DeepSeek Harness and Oh My Pi can also be chosen when found. It offers to install the checked
 npm adapters, register or update the logon task, download the Zed fork, and add entries to Zed's
-settings. It then offers to start the service through the task and run doctor again. Setup does
+settings. It also offers to add the selected agents to the service's `settings.json`, preserving
+existing agents and other settings; a service restart applies this selection. It then offers to start the service through the task and run doctor again. Setup does
 not install Node.js or manage agent authentication.
 
 Check the result at any time:
@@ -223,7 +224,7 @@ In Zed run `zed: open settings file` from the command palette and add the agents
   ```json
   {
     "$schema": "https://raw.githubusercontent.com/Phoenix-/gorynych/main/docs/schemas/service-settings.schema.json",
-    "agents": ["claude-acp", "kimi", "codex-acp", "dsh", "omp"],
+    "agents": ["claude-acp", "codex-acp", "kimi", "dsh", "omp"],
     "unloadAfter": 10,
     "claudeTransport": "headless"
   }

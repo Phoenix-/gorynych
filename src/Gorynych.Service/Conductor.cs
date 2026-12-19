@@ -256,7 +256,14 @@ public sealed partial class Conductor : IAsyncDisposable
         uiMetadata = options.UiMetadataStoreFactory?.Invoke() ?? new UiMetadataStore(Path.Combine(options.DataDirectory, "gorynych.db"));
         startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
         foreach (var a in adapters) agents[a.Name] = new AgentHost(a, this);
-        OfferedAgents = options.OfferedAgents is null ? agents.Keys.ToArray() : agents.Keys.Where(options.OfferedAgents.Contains).ToArray();
+        // Embedded conductors can supply a reduced adapter set; retain a native family
+        // when its ACP member is absent.
+        OfferedAgents = options.OfferedAgents is null
+            ? !agents.ContainsKey("claude-acp") && !agents.ContainsKey("codex-acp")
+                ? agents.Keys.ToArray()
+                : DefaultOfferedAgents.Where(agents.ContainsKey).Concat(agents.Keys.Where(a => !DefaultOfferedAgents.Contains(a) &&
+                    (a is not ("claude" or "codex") || !agents.ContainsKey(a + "-acp")))).ToArray()
+            : agents.Keys.Where(options.OfferedAgents.Contains).ToArray();
         if (OfferedAgents.Count == 0 || (options.OfferedAgents is not null && options.OfferedAgents.Any(a => !agents.ContainsKey(a))))
             throw new ArgumentException("offered agents must name available adapters");
         if (options.DefaultAgent is not null && !OfferedAgents.Contains(options.DefaultAgent))
@@ -286,6 +293,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     public string DefaultAgent { get; }
+    internal static readonly string[] DefaultOfferedAgents = ["claude-acp", "codex-acp", "kimi", "dsh", "omp"];
     internal IReadOnlyList<string> OfferedAgents { get; }
 
     internal string? OfferedAgent(string? name) => name is null ? null : OfferedAgents.Contains(name) ? name :
@@ -1742,9 +1750,10 @@ public sealed partial class Conductor : IAsyncDisposable
     internal AgentHost Agent(string? name)
     {
         name ??= DefaultAgent;
-        return agents.TryGetValue(name, out var host)
+        var resolved = OfferedAgent(name);
+        return resolved is not null && agents.TryGetValue(resolved, out var host)
             ? host
-            : throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown agent '{name}'. Known: {string.Join(", ", agents.Keys)}");
+            : throw new JsonRpcException(JsonRpcException.InvalidParams, $"No offered agent for '{name}'. Pass one of: {string.Join(", ", OfferedAgents)}.");
     }
 
     // Re-resolve both the session and its current route at every evidence read. The

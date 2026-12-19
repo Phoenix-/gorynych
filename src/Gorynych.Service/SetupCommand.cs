@@ -47,6 +47,25 @@ internal static class SetupCommand
         var startedByRegistration = false;
         if (actions is not null)
         {
+            if (plan.Selected.Count == 0) output.WriteLine("Service settings skipped: no agents selected.");
+            else
+            {
+                try
+                {
+                    var original = actions.ReadServiceSettings();
+                    var updated = MergeAgents(original, plan.Selected);
+                    output.WriteLine($"Update {actions.ServiceSettingsPath}: agents = {string.Join(", ", updated.Agents)}.");
+                    if (defaults || await ConfirmAsync(input, output, "Update service settings", true, ct))
+                    {
+                        actions.WriteServiceSettings(original, updated.Json);
+                        changed = true;
+                        output.WriteLine("Service settings updated; restart the service to apply them.");
+                    }
+                    else output.WriteLine("Service settings skipped.");
+                }
+                catch (Exception e) when (e is System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+                { output.WriteLine("Cannot safely update service settings: " + e.Message); return 1; }
+            }
             foreach (var action in plan.Npm)
             {
                 if (!action.Needed) { output.WriteLine($"{action.Agent}: checked adapter version is already installed."); continue; }
@@ -214,6 +233,24 @@ internal static class SetupCommand
         }
         output.WriteLine(changed ? "Setup steps completed." : "No changes were made.");
         return 0;
+    }
+
+    internal static (string Json, string[] Agents) MergeAgents(string? original, IReadOnlyList<string> selected)
+    {
+        var root = original is null ? new System.Text.Json.Nodes.JsonObject() : System.Text.Json.Nodes.JsonNode.Parse(original)?.AsObject() ?? throw new System.Text.Json.JsonException("Expected an object.");
+        var names = new List<string>();
+        if (root.TryGetPropertyValue("agents", out var existing))
+        {
+            if (existing is not System.Text.Json.Nodes.JsonArray array) throw new System.Text.Json.JsonException("agents must be an array.");
+            foreach (var item in array)
+            {
+                if (item is not System.Text.Json.Nodes.JsonValue value || !value.TryGetValue<string>(out var name) || name is null) throw new System.Text.Json.JsonException("agents must contain strings.");
+                names.Add(name);
+            }
+        }
+        foreach (var name in selected) if (!names.Contains(name, StringComparer.Ordinal)) names.Add(name);
+        root["agents"] = new System.Text.Json.Nodes.JsonArray(names.Select(n => (System.Text.Json.Nodes.JsonNode?)System.Text.Json.Nodes.JsonValue.Create(n)).ToArray());
+        return (root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true, TypeInfoResolver = Gorynych.Acp.AcpJson.TextOptions.TypeInfoResolver }) + Environment.NewLine, names.ToArray());
     }
 
     static async Task<bool> CleanRollbackAsync(ISetupActions actions, TextReader input, TextWriter output, bool defaults, CancellationToken ct)

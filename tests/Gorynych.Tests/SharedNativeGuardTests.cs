@@ -376,7 +376,7 @@ public sealed class SharedNativeGuardTests
         }.ToJsonString());
         await using var conductor = new Conductor(new ConductorOptions
         {
-            DataDirectory = TestDirs.New(), ServiceId = "test-service", SessionDefaults = defaults,
+            DataDirectory = TestDirs.New(), ServiceId = "test-service", SessionDefaults = defaults, OfferedAgents = [oldName, newName],
         }, [old, next]);
         conductor.Store.Update("shared", oldName, r => r.Cwd = Path.GetTempPath());
         await using (var original = await TestClient.ConnectAsync(conductor, agent: oldName))

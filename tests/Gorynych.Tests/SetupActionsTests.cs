@@ -7,6 +7,21 @@ namespace Gorynych.Tests;
 public sealed class SetupActionsTests
 {
     [TestMethod]
+    public async Task ServiceSettingsAreMergedAndEmptySelectionDoesNotWrite()
+    {
+        var fake = new Fake { ServiceSettings = "{\"unloadAfter\":10,\"agents\":[\"codex\"]}" };
+        await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
+        var result = System.Text.Json.Nodes.JsonNode.Parse(fake.ServiceSettings!)!;
+        Assert.AreEqual(10, (int)result["unloadAfter"]!);
+        CollectionAssert.AreEqual(new[] { "codex", "kimi" }, result["agents"]!.AsArray().Select(n => (string)n!).ToArray());
+        var unchanged = fake.ServiceSettings;
+        await SetupCommand.RunCoreAsync(new(true, true, true, true, true, []), new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(unchanged, fake.ServiceSettings);
+        fake.ServiceSettings = null;
+        await SetupCommand.RunCoreAsync(new(true, true, true, true, true, ["kimi"]), new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual("kimi", (string?)System.Text.Json.Nodes.JsonNode.Parse(fake.ServiceSettings!)!["agents"]![0]);
+    }
+    [TestMethod]
     public void WindowsNpmUsesNodeWithoutShellExpansion()
     {
         var npm = Path.Combine("C:", "100%tools", "npm.cmd");
@@ -73,7 +88,7 @@ public sealed class SetupActionsTests
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "could not be confirmed");
         output = new StringWriter();
         fake.CleanupTarget = () => new(Path.GetDirectoryName(fake.ServiceExecutable)!, "build-1");
-        await SetupCommand.RunCoreAsync(new(false, true, true, true, true, ["kimi"]), new StringReader("\nn\n\n"), output, true,
+        await SetupCommand.RunCoreAsync(new(false, true, true, true, true, ["kimi"]), new StringReader("\n\nn\n\n"), output, true,
             EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, fake.CleanupCalls); StringAssert.Contains(output.ToString(), "Remove these old rollback artifacts? [Y/n]");
     }
@@ -110,6 +125,10 @@ public sealed class SetupActionsTests
         public string ServiceExecutable { get; set; } = Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe");
         public string ZedDestination => "/fake/Zed Gorynych";
         public string SettingsPath => "/fake/settings.json";
+        public string ServiceSettingsPath => "/fake/service-settings.json";
+        public string? ServiceSettings;
+        public string? ReadServiceSettings() => ServiceSettings;
+        public void WriteServiceSettings(string? original, string updated) { ServiceSettings = updated; }
         public string? Settings;
         public string? ReadSettings() => Settings;
         public string? WriteSettings(string? original, string updated) { Calls.Add("entries"); Settings = updated; return original is null ? null : "/fake/backup"; }
@@ -158,7 +177,7 @@ public sealed class SetupActionsTests
     {
         var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--acp-v2", null, 0, true, true), Parsed = ["--acp-v2"] };
         var output = new StringWriter();
-        var code = await SetupCommand.RunCoreAsync(new(yes, true, false, true, true, ["codex-acp"]), new StringReader("n\ny\nn\n"), output, true,
+        var code = await SetupCommand.RunCoreAsync(new(yes, true, false, true, true, ["codex-acp"]), new StringReader("n\n\ny\nn\n"), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(true)), actions: fake);
         Assert.AreEqual(0, code); Assert.AreEqual(1, fake.WaitCalls);
         Assert.IsTrue(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));

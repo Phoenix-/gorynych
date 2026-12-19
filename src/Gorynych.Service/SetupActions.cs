@@ -21,6 +21,9 @@ internal interface ISetupActions
     string SettingsPath { get; }
     string? ReadSettings();
     string? WriteSettings(string? original, string updated);
+    string ServiceSettingsPath { get; }
+    string? ReadServiceSettings();
+    void WriteServiceSettings(string? original, string updated);
     string? StartTask();
     Task<bool> WaitForServiceAsync(CancellationToken ct);
     Task<SetupCleanup.Target?> CheckCleanupTargetAsync(CancellationToken ct);
@@ -34,6 +37,9 @@ internal sealed class SystemSetupActions : ISetupActions
     public string ServiceExecutable => Environment.ProcessPath ?? throw new InvalidOperationException("Service executable path is unavailable");
     public string ZedDestination => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Zed Gorynych");
     public string SettingsPath => DoctorClients.SettingsPath();
+    public string ServiceSettingsPath => Path.Combine(DataFolder.Resolve(null), "settings.json");
+    public string? ReadServiceSettings() => ReadSettings(ServiceSettingsPath);
+    public void WriteServiceSettings(string? original, string updated) => WriteSettings(ServiceSettingsPath, original, updated);
     public string? ReadSettings() => ReadSettings(SettingsPath);
     internal static string? ReadSettings(string path) => File.Exists(path) ? new System.Text.UTF8Encoding(false, true).GetString(File.ReadAllBytes(path)) : null;
 

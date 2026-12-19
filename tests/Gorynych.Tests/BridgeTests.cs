@@ -166,7 +166,7 @@ public sealed class BridgeTests
         {
             var init = await first.InitializeAsync();
             serviceId = (string)init!["_meta"]![GorynychProtocol.MetaServiceId]!;
-            Assert.AreEqual("Gorynych: Claude Code", (string?)init["agentInfo"]!["title"]);
+            Assert.AreEqual("Gorynych: Claude ACP (preview)", (string?)init["agentInfo"]!["title"]);
             Assert.IsTrue(await first.ExitsAsync());
             StringAssert.Contains(first.Stderr.ToString(), "starting the service");
         }

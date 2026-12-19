@@ -139,15 +139,17 @@ log and in `status`; the ACP side runs on.
 running with its agents: on by default on Windows and Linux, off on macOS, where hosts are not tried yet.
 
 **Offered agents.** `--agents codex-acp,claude-acp` limits the agents offered for new agent-chosen
-work; omit it to offer all adapters. Names must be known, the list must be non-empty, and an explicit
+work; omit it to offer `claude-acp`, `codex-acp`, `kimi`, `dsh`, and `omp` in that order. Native
+`claude` and `codex` are available when explicitly listed. Names must be known, the list must be non-empty, and an explicit
 `--default-agent` must be offered. An unscoped `session/new` uses that default, or the first offered
 agent. A `spawn_session` request for an unoffered name resolves to the sole offered member of its
 native family (`codex`/`codex-acp` or `claude`/`claude-acp`); otherwise it fails with the offered
 names. This is a soft choice: existing sessions remain listed, can be opened, prompted and messaged,
-and an explicitly scoped client can still create sessions on its chosen agent. Opening a session
+and a scoped client resolves an unoffered name to its offered family member or receives an error
+listing the offered names. Opening a session
 from another member of its family continues to switch its owner as described below. An unscoped
 session list does not start a non-offered adapter solely to query it; saved overlay entries remain
-visible, while native sessions not yet discovered appear after that adapter is started explicitly.
+visible, and the offered ACP family member can discover sessions in its native catalog.
 Already running hosts reconnect after a restart to preserve their sessions and turns.
 The peers server refreshes the offered list from the running service for `tools/list`, falling back
 to its launch list if the service is unavailable. Older peers processes without this refresh retain
