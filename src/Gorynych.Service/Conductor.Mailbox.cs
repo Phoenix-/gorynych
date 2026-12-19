@@ -808,8 +808,12 @@ public sealed partial class Conductor
         string? stopLine = null;
         var releaseHeldMail = false;
         var archiveHeld = false;
-        var noticeModeHeld = false;
+        var modeHeld = false;
         var headConsent = false;
+        HashSet<string>? unreadConsents = null;
+        bool NeedsUnreadConsent(JsonObject entry) =>
+            unreadConsents?.Contains((string)entry["id"]!) != true &&
+            NeedsLocalMailboxConsent((string)entry["sender"]!, recipient, entry);
         try
         {
             if (Draining) return; // still queued; the next service resumes it
@@ -817,7 +821,7 @@ public sealed partial class Conductor
             if (feed.ReadOnly is { } readOnly) throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
             if (item["machineOrigin"] is not null && (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true)))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
-            if (NeedsLocalMailboxConsent(sender, recipient, item))
+            if (unreadBatch is null && NeedsLocalMailboxConsent(sender, recipient, item))
             {
                 // Do not hold the destination's turn gate while its sender asks for consent.
                 feed.TurnGate.Release();
@@ -830,15 +834,48 @@ public sealed partial class Conductor
             rpc = await RpcForTurnAsync(use.Record, rpc, ct, forAgent: true);
             if (unreadBatch is not null)
             {
-                batch = mailbox.UnreadSteerBatch(recipient, unreadBatch);
-                if (batch.Count == 0) return;
+                while (true)
+                {
+                    await feed.ReminderModeGate.WaitAsync(ct);
+                    modeHeld = true;
+                    if ((long?)ReadManagedQueue(recipient, 1).FirstOrDefault()?["sequence"] != (long?)item["sequence"]) return;
+                    var remaining = mailbox.UnreadSteerBatch(recipient, unreadBatch);
+                    if (remaining.Count == 0 || (string?)remaining[0]["id"] != id) return;
+                    var pending = remaining.FirstOrDefault(NeedsUnreadConsent);
+                    if (pending is null)
+                    {
+                        batch = remaining;
+                        break;
+                    }
+
+                    // A client can change modes or stop the recipient while the sender asks.
+                    var pendingId = (string)pending["id"]!;
+                    feed.ReminderModeGate.Release();
+                    modeHeld = false;
+                    feed.TurnGate.Release();
+                    try
+                    {
+                        await ConfirmAskIntoFullAccessAsync((string)pending["sender"]!, use.Record, (string)pending["text"]!, ct);
+                        (unreadConsents ??= new(StringComparer.Ordinal)).Add(pendingId);
+                    }
+                    catch (JsonRpcException e) when (!Draining && !ct.IsCancellationRequested)
+                    {
+                        FailMailbox(pending, e.Message, uncertain: false);
+                        if (pendingId == id) return; // Let the pump select the new head.
+                    }
+                    finally { await feed.TurnGate.WaitAsync(CancellationToken.None); }
+                    var currentRecipient = store.Get(recipient);
+                    if (Draining || currentRecipient?.Hold is not null) return;
+                    if (feed.Retired || currentRecipient is not { Deleted: false }) throw NotFound(recipient);
+                    rpc = await RpcForTurnAsync(use.Record, rpc, ct, forAgent: true);
+                }
             }
-            if ((MailboxStore.IsCoordinatorItem(item) || item["assignmentOutcomeNotice"] is JsonObject))
+            else if (MailboxStore.IsCoordinatorItem(item) || item["assignmentOutcomeNotice"] is JsonObject)
             {
                 // Mode changes serialize on this gate. Build the entire FIFO prefix only
                 // after acquiring it, so every secondary item has current authority.
                 if (BeforeCoordinatorModeWaitForTests is { } modeBarrier) await modeBarrier();
-                await feed.ReminderModeGate.WaitAsync(ct); noticeModeHeld = true;
+                await feed.ReminderModeGate.WaitAsync(ct); modeHeld = true;
                 var current = ReadManagedQueue(recipient, 8);
                 if (current.Count == 0 || (long?)current[0]["sequence"] != (long?)item["sequence"]) return;
                 if (!MailboxStore.IsCoordinatorNotice(item) && !headConsent && NeedsLocalMailboxConsent(sender, recipient, item))
@@ -852,7 +889,7 @@ public sealed partial class Conductor
             var block = new TextContent { Text = text };
             if (item["machineOrigin"] is not null)
             {
-                await feed.ReminderModeGate.WaitAsync(ct); noticeModeHeld = true;
+                if (!modeHeld) { await feed.ReminderModeGate.WaitAsync(ct); modeHeld = true; }
                 await archiveGate.WaitAsync(ct); archiveHeld = true;
                 if (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true))
                     throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
@@ -925,9 +962,10 @@ public sealed partial class Conductor
                     assignmentRouteEpoch = HostOf(use.Record).OnCurrentRoute<long?>(recipient, rpc,
                         link => link.HostId is not null ? feed.AssignmentEvidenceEpoch : null, null);
                 var handoffHost = HostOf(use.Record).OnCurrentRoute<string?>(recipient, rpc, link => link.HostId, null);
-                // The parent can be deleted while this turn waits for the forward gate.
-                // Keep the row queued so the next pass can ask or refuse outside the gate.
-                if (!headConsent && NeedsLocalMailboxConsent(sender, recipient, item)) return;
+                // Authority can change while waiting for the forward gate. Keep the mail
+                // queued so the next pass can ask or refuse outside the gate.
+                if (unreadBatch is not null ? batch.Any(NeedsUnreadConsent) :
+                    !headConsent && NeedsLocalMailboxConsent(sender, recipient, item)) return;
                 bool Claim() => batchCommit ? mailbox.TryStartCoordinatorBatch(batch)
                     : mailbox.TryMarkStarted(id, recipient, (long)item["sequence"]!, peerRoute, onlyUnstarted: true,
                         promptId: promptId, hostId: handoffHost, hostCursor: handoffHost is null ? 0 : feed.HostCursor(handoffHost), reportId: report?.Id);
@@ -993,7 +1031,7 @@ public sealed partial class Conductor
                 finally
                 {
                     if (archiveHeld) { archiveGate.Release(); archiveHeld = false; }
-                    if (noticeModeHeld) { feed.ReminderModeGate.Release(); noticeModeHeld = false; }
+                    if (modeHeld) { feed.ReminderModeGate.Release(); modeHeld = false; }
                     feed.ForwardGate.Release(); forwardHeld = false;
                 }
             }
@@ -1071,7 +1109,7 @@ public sealed partial class Conductor
         finally
         {
             if (archiveHeld) archiveGate.Release();
-            if (noticeModeHeld) feed.ReminderModeGate.Release();
+            if (modeHeld) feed.ReminderModeGate.Release();
             if (forwardHeld) feed.ForwardGate.Release();
             ForgetAdmission(report);
             if (key is not null) feed.EndPrompt(key.Value);

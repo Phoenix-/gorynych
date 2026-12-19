@@ -895,6 +895,84 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task UnreadReplayRequiresConsentForEveryMessage(bool allowSecond)
+    {
+        const string firstText = "first correction";
+        const string secondText = "second correction";
+        const string firstId = "unread-first";
+        const string secondId = "unread-second";
+        var sender = new Peer("alpha");
+        var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service);
+        await New(client, sender, target);
+        service.Feed(target.Id).CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "ask",
+            ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "ask", ["name"] = "Ask" },
+                new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } }) } });
+        service.ReplyMailbox.Accept(firstId, sender.Id, target.Id, firstText, delivery: "queue");
+        service.ReplyMailbox.Accept(secondId, sender.Id, target.Id, secondText, delivery: "steer");
+        var batch = service.ReplyMailbox.SteerCandidates(target.Id);
+        Assert.IsTrue(service.ReplyMailbox.ClaimSteerBatch(batch));
+        service.ReplyMailbox.MarkSteerBatchDelivered(batch, target.Id, new("old-turn", "host", "1"));
+        service.ReplyMailbox.SettleSteerReadCheck(target.Id, secondId, false);
+
+        var secondAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondDecision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = (_, _, _) => { replay.TrySetResult(); return Task.CompletedTask; };
+        client.Approve = request =>
+        {
+            Assert.AreEqual(sender.Id, request.SessionId);
+            var text = (string?)request.ToolCall.RawInput?["text"];
+            if (text == firstText)
+                return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "ask" });
+            Assert.AreEqual(secondText, text);
+            secondAsked.TrySetResult();
+            return secondDecision.Task;
+        };
+        try
+        {
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
+                new JsonObject { ["sessionId"] = target.Id, ["modeId"] = "full" }).WaitAsync(Wait);
+            service.QueueMailbox(target.Id);
+            var firstEvent = await Task.WhenAny(secondAsked.Task, replay.Task).WaitAsync(Wait);
+            Assert.AreSame(secondAsked.Task, firstEvent, "replay must wait for the second approval");
+            Assert.IsTrue(target.Prompts.IsEmpty);
+            Assert.IsFalse((bool?)service.ReplyMailbox.Find(firstId)?["started"] == true);
+            Assert.IsFalse((bool?)service.ReplyMailbox.Find(secondId)?["started"] == true);
+            secondDecision.TrySetResult(new SelectedPermissionOutcome { OptionId = allowSecond ? "ask" : "decline" });
+
+            await LinkHarness.Until(() => !service.MailboxRunningForTests(target.Id), "replay settled").WaitAsync(Wait);
+            var prompt = target.Prompts.Single();
+            StringAssert.StartsWith(prompt, "[Unread message inserted in the previous turn]");
+            StringAssert.Contains(prompt, firstText);
+            if (allowSecond)
+            {
+                StringAssert.Contains(prompt, secondText);
+                Assert.IsTrue(prompt.IndexOf(firstText, StringComparison.Ordinal) < prompt.IndexOf(secondText, StringComparison.Ordinal));
+                Assert.IsNull(service.ReplyMailbox.Find(secondId)?["error"]);
+            }
+            else
+            {
+                Assert.IsFalse(prompt.Contains(secondText, StringComparison.Ordinal));
+                StringAssert.Contains((string?)service.ReplyMailbox.Find(secondId)?["error"], "The user declined");
+                Assert.IsFalse((bool?)service.ReplyMailbox.Find(secondId)?["started"] == true);
+            }
+            Assert.IsNull(service.ReplyMailbox.Find(firstId)?["error"]);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find(firstId)?["delivered"]);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find(secondId)?["delivered"]);
+            lock (client.Approvals)
+                CollectionAssert.AreEqual(new[] { firstText, secondText }, client.Approvals
+                    .Where(a => a.ToolCall.ToolCallId.StartsWith("gorynych-confirm-", StringComparison.Ordinal))
+                    .Select(a => (string?)a.ToolCall.RawInput?["text"]).ToArray());
+        }
+        finally { secondDecision.TrySetResult(new RequestPermissionOutcomeCancelled()); }
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task RestartedSteerBatchIsFailedOnceWithOneNotice()
     {
