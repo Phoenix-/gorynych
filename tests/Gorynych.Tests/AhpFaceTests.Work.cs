@@ -329,6 +329,82 @@ public sealed partial class AhpFaceTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AnUnknownConfigKey_IsIgnored_WhileTheKnownOneReachesTheAgent()
+    {
+        await using var rig = await Rig.StartAsync();
+        rig.Kimi.ReportsModes = true;
+        var id = await rig.NewPromptedAsync("kimi", "Review the notes");
+        await using var vscode = await rig.ConnectAsync();
+        await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Count == 1, "listed");
+        var sessionUri = AhpNames.SessionUri(id);
+        var state = (await vscode.SubscribeAsync(sessionUri)).State.Session!;
+        Assert.AreEqual("ask", state.Config!.Values["mode"].GetString());
+
+        // As VS Code 1.148 does: the user's pick together with a client-only key.
+        await vscode.Client.DispatchAsync(sessionUri, new StateAction(new SessionConfigChangedAction
+        {
+            Config = new Dictionary<string, JsonElement>
+            {
+                ["sensitiveEditLocations"] = AhpNames.Element(JsonNode.Parse("[{\"path\":\".claude/agents\",\"isDirectory\":true}]")),
+                ["mode"] = AhpNames.Element(JsonValue.Create("full")),
+            },
+        }), null, CancellationToken.None);
+        await LinkHarness.Until(() => vscode.Actions(sessionUri).Any(a => a.Action.Value is SessionConfigChangedAction && a.Origin?.ClientId == "vscode"), "echoed");
+        var echo = vscode.Actions(sessionUri).First(a => a.Action.Value is SessionConfigChangedAction && a.Origin?.ClientId == "vscode");
+        Assert.IsNull(echo.RejectionReason, "not refused");
+        await LinkHarness.Until(() => { lock (rig.Kimi.Modes) return rig.Kimi.Modes.TryGetValue(id, out var m) && m == "full"; }, "mode reached the agent");
+        Assert.AreEqual("full", rig.Kimi.Modes[id]);
+        await Task.Delay(100);
+        Assert.IsFalse(vscode.Actions(sessionUri).Any(a => a.Origin is null && a.Action.Value is SessionConfigChangedAction back
+            && back.Config.TryGetValue("mode", out var value) && value.GetString() == "ask"),
+            "the unknown key never went to the agent: the known change was not rolled back");
+
+        // Only unknown keys: echoed, nothing set in the agent.
+        var sets = rig.Kimi.CallsFor(id).Count(c => c == AcpMethods.Agent.SessionSetConfigOption);
+        await vscode.Client.DispatchAsync(sessionUri, new StateAction(new SessionConfigChangedAction
+        {
+            Config = new Dictionary<string, JsonElement>
+            {
+                ["sensitiveEditLocations"] = AhpNames.Element(JsonNode.Parse("[{\"path\":\".claude/agents\",\"isDirectory\":true}]")),
+            },
+        }), null, CancellationToken.None);
+        await LinkHarness.Until(() => vscode.Actions(sessionUri).Count(a => a.Action.Value is SessionConfigChangedAction && a.Origin?.ClientId == "vscode") == 2, "echoed again");
+        var second = vscode.Actions(sessionUri).Where(a => a.Action.Value is SessionConfigChangedAction && a.Origin?.ClientId == "vscode").Last();
+        Assert.IsNull(second.RejectionReason, "not refused");
+        await Task.Delay(100);
+        Assert.AreEqual(sets, rig.Kimi.CallsFor(id).Count(c => c == AcpMethods.Agent.SessionSetConfigOption), "nothing set");
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AKnownConfigKeyWithABadValue_IsRefused_EvenBesideAnUnknownKey()
+    {
+        await using var rig = await Rig.StartAsync();
+        rig.Kimi.ReportsModes = true;
+        var id = await rig.NewPromptedAsync("kimi", "Review the notes");
+        await using var vscode = await rig.ConnectAsync();
+        await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Count == 1, "listed");
+        var sessionUri = AhpNames.SessionUri(id);
+        await vscode.SubscribeAsync(sessionUri);
+        var sets = rig.Kimi.CallsFor(id).Count(c => c == AcpMethods.Agent.SessionSetConfigOption);
+
+        await vscode.Client.DispatchAsync(sessionUri, new StateAction(new SessionConfigChangedAction
+        {
+            Config = new Dictionary<string, JsonElement>
+            {
+                ["sensitiveEditLocations"] = AhpNames.Element(JsonNode.Parse("[{\"path\":\".claude/agents\",\"isDirectory\":true}]")),
+                ["mode"] = AhpNames.Element(JsonValue.Create("root")),
+            },
+        }), null, CancellationToken.None);
+        await LinkHarness.Until(() => vscode.Actions(sessionUri).Any(a => a.Action.Value is SessionConfigChangedAction && a.Origin?.ClientId == "vscode"), "echoed");
+        var echo = vscode.Actions(sessionUri).First(a => a.Action.Value is SessionConfigChangedAction && a.Origin?.ClientId == "vscode");
+        StringAssert.Contains(echo.RejectionReason, "mode");
+        await Task.Delay(100);
+        Assert.AreEqual(sets, rig.Kimi.CallsFor(id).Count(c => c == AcpMethods.Agent.SessionSetConfigOption), "nothing set");
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task OptionsAndModels_AreTheAgents_AChangeReachesItAndZed_AndAMessagesModelIsSetBeforeItsPrompt()
     {
         await using var rig = await Rig.StartAsync();

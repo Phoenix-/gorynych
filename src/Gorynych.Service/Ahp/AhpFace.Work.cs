@@ -693,24 +693,29 @@ internal sealed partial class AhpFace
     }
 
     /// <summary>
-    /// A client changes the session's options (<c>session/configChanged</c>): refused at once when the session has no
-    /// such option or value; else echoed at once, in the order the client sent its actions (an AHP client matches its
-    /// pending actions to the echoes in that order), then each value set in its agent with
+    /// A client changes the session's options (<c>session/configChanged</c>): refused at once for a <c>replace</c> or a
+    /// value one of the session's options does not take; keys the session's agent does not have are ignored (kept in the
+    /// config state, never sent to the agent); else echoed at once, in the order the client sent its actions (an AHP
+    /// client matches its pending actions to the echoes in that order), then each known value set in its agent with
     /// <c>session/set_config_option</c> (or <c>session/set_mode</c>). A value its agent refuses goes back, by the host.
     /// </summary>
     void ConfigChanged(Connection c, FaceSession s, StateAction raw, SessionConfigChangedAction x, ActionOrigin origin)
     {
-        string? why = s.State.Config is not { } config || s.SessionId.Length == 0 ? "This session has no options to change"
+        string? why = s.SessionId.Length == 0 ? "This session has no options to change"
             : x.Replace == true ? "Change the options one by one"
-            : x.Config.Where(v => !AhpConfig.Takes(config, v.Key, v.Value)).Select(v => $"{v.Key}: not an option of this session, or not one of its values").FirstOrDefault();
+            : s.State.Config is not { } config ? null
+            : x.Config.Where(v => config.Schema.Properties.ContainsKey(v.Key) && !AhpConfig.Takes(config, v.Key, v.Value))
+                .Select(v => $"{v.Key}: not one of its values").FirstOrDefault();
         if (why is not null)
         {
             Broadcast(s.Uri, raw, origin, why, c);
             return;
         }
-        var changes = x.Config.ToList();
+        var changes = s.State.Config is { } schema
+            ? x.Config.Where(v => schema.Schema.Properties.ContainsKey(v.Key)).ToList() : [];
         var before = changes.Where(v => s.State.Config!.Values.ContainsKey(v.Key)).ToDictionary(v => v.Key, v => s.State.Config!.Values[v.Key], StringComparer.Ordinal);
         ApplySession(s, x, origin);
+        if (changes.Count == 0) return;
         _ = Write(s, async () =>
         {
             string? failed = null;

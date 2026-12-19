@@ -296,6 +296,45 @@ public sealed partial class AhpChatModelTests
     }
 
     [TestMethod]
+    public void AHeldMailSteeredIntoAPromptTurn_InheritsItsPromptId_AndTheEndMarkEndsIt()
+    {
+        var model = Model();
+        model.Take(User("resume", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "request_X" }), live: true);
+        model.Flush(live: true);
+        // The held mail is steered into the prompt's turn as another user message, with no prompt ID of its own.
+        model.Take(User("held mail", "mailbox-held-1"), live: true);
+        model.Take(Agent("the answer", "a1"), live: true);
+        model.Take(End("request_X"), live: true);
+
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.AreEqual(TurnState.Complete, model.State.Turns[0].State);
+        Assert.AreEqual("mailbox-held-1", model.State.Turns[1].Id);
+        Assert.AreEqual(TurnState.Complete, model.State.Turns[1].State);
+        Assert.IsNull(model.OpenTurn, "the prompt's end mark ended the turn open for it");
+        Assert.IsFalse(model.Busy);
+    }
+
+    [TestMethod]
+    public void ASteerInsideARunningTurn_InheritsItsPromptId_AndTheEndMarkEndsItsTurn()
+    {
+        var model = Model();
+        model.Take(User("resume", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "request_X" }), live: true);
+        model.Flush(live: true);
+        model.Take(Agent("Working", "a1"), live: true);
+        Assert.AreEqual("request_X", model.OpenTurn);
+
+        model.Take(User("a steer from a peer", "mailbox-live-1"), live: true);
+        model.Take(Agent("Done", "a2"), live: true);
+        Assert.AreEqual("mailbox-live-1", model.OpenTurn);
+        model.Take(End("request_X"), live: true);
+
+        Assert.AreEqual(TurnState.Complete, model.State.Turns[0].State);
+        Assert.AreEqual(TurnState.Complete, model.State.Turns[1].State);
+        Assert.IsNull(model.OpenTurn);
+        Assert.IsFalse(model.Busy);
+    }
+
+    [TestMethod]
     public void ALiveTurn_HasItsTimeAndDuration()
     {
         var now = new DateTimeOffset(2026, 11, 13, 10, 0, 0, TimeSpan.Zero);
