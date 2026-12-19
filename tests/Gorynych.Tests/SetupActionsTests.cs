@@ -35,15 +35,43 @@ public sealed class SetupActionsTests
     }
 
     [TestMethod]
-    public async Task TaskDataDirectorySelectsSettingsForMigration()
+    [DataRow(".gorynych-data")]
+    [DataRow("service.json")]
+    public async Task TaskDataDirectorySelectsSettingsForMigration(string marker)
     {
         var data = TestDirs.New();
+        File.WriteAllText(Path.Combine(data, marker), "fixture");
         var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), "--data custom --agents kimi", "today", 0, true),
             Parsed = ["--data", data, "--agents", "kimi"] };
         var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, code);
         Assert.AreEqual(Path.Combine(data, "settings.json"), fake.SettingsAccessPath);
         Assert.IsTrue(fake.Calls.Contains("task:--data " + data));
+    }
+
+    [TestMethod]
+    [DataRow("missing")]
+    [DataRow("empty")]
+    [DataRow("other")]
+    public async Task UnrecognizedTaskDataIsNotModified(string state)
+    {
+        var data = Path.Combine(TestDirs.New(), "data");
+        if (state != "missing") Directory.CreateDirectory(data);
+        if (state == "other") File.WriteAllText(Path.Combine(data, "other.txt"), "keep");
+        var taskArgs = "--data custom --agents kimi";
+        var fake = new Fake { Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"), taskArgs, "today", 0, true),
+            Parsed = ["--data", data, "--agents", "kimi"] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, false, true, true, ["codex-acp"]), new StringReader(""), output, false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        Assert.IsNull(fake.ServiceSettings);
+        Assert.IsNull(fake.SettingsAccessPath);
+        Assert.IsFalse(File.Exists(Path.Combine(data, "settings.json")));
+        Assert.AreEqual(state != "missing", Directory.Exists(data));
+        Assert.AreEqual(taskArgs, fake.Task.Arguments);
+        Assert.IsFalse(fake.Calls.Any(c => c.StartsWith("task:", StringComparison.Ordinal)));
+        StringAssert.Contains(output.ToString(), "not yet a Gorynych data folder");
+        StringAssert.Contains(output.ToString(), "--agents will remain unchanged");
     }
 
     [TestMethod]

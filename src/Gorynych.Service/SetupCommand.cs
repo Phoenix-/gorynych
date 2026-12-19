@@ -65,20 +65,27 @@ internal static class SetupCommand
                     if (taskOptions.Data is { } data && !Path.IsPathFullyQualified(data))
                         throw new InvalidOperationException("The logon task has a relative --data path; use an absolute path before updating service settings.");
                     settingsPath = actions.ServiceSettingsPathFor(taskOptions.Data);
-                    var original = actions.ReadServiceSettings(settingsPath);
-                    var updated = MergeAgents(original, plan.Selected, taskOptions.Agents, taskOptions.DefaultAgent);
-                    output.WriteLine($"Update {settingsPath}: agents = {string.Join(", ", updated.Agents)}.");
-                    if (defaults || await ConfirmAsync(input, output, "Update service settings", true, ct))
+                    if (taskOptions.Data is { } customData && !DataFolder.Recognized(customData))
+                        output.WriteLine($"Service settings skipped: {customData} is not yet a Gorynych data folder. Start the service there first, then run setup again; the task --agents will remain unchanged.");
+                    else
                     {
-                        if (settingsTask is not null && !SameTask(settingsTask, await actions.ReadTaskAsync(ct)))
-                        { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
-                        actions.WriteServiceSettings(settingsPath, original, updated.Json);
-                        changed = true; settingsWritten = true; writtenSettings = updated.Json;
-                        output.WriteLine("Service settings updated; restart the service to apply them.");
-                        if (options.NoTask && taskOptions.Agents is not null)
-                            output.WriteLine("The logon task still overrides agents because --no-task was specified; run setup without --no-task to migrate it.");
+                        var original = actions.ReadServiceSettings(settingsPath);
+                        var updated = MergeAgents(original, plan.Selected, taskOptions.Agents, taskOptions.DefaultAgent);
+                        output.WriteLine($"Update {settingsPath}: agents = {string.Join(", ", updated.Agents)}.");
+                        if (defaults || await ConfirmAsync(input, output, "Update service settings", true, ct))
+                        {
+                            if (settingsTask is not null && !SameTask(settingsTask, await actions.ReadTaskAsync(ct)))
+                            { output.WriteLine("Logon task changed during confirmation; run setup again."); return 1; }
+                            if (taskOptions.Data is { } confirmedData && !DataFolder.Recognized(confirmedData))
+                            { output.WriteLine("Service settings skipped: the data folder is no longer recognized; run setup again after the service starts."); return 1; }
+                            actions.WriteServiceSettings(settingsPath, original, updated.Json);
+                            changed = true; settingsWritten = true; writtenSettings = updated.Json;
+                            output.WriteLine("Service settings updated; restart the service to apply them.");
+                            if (options.NoTask && taskOptions.Agents is not null)
+                                output.WriteLine("The logon task still overrides agents because --no-task was specified; run setup without --no-task to migrate it.");
+                        }
+                        else output.WriteLine("Service settings skipped.");
                     }
-                    else output.WriteLine("Service settings skipped.");
                 }
                 catch (Exception e) when (e is System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or FormatException or UsageException or System.ComponentModel.Win32Exception or System.Xml.XmlException)
                 { output.WriteLine("Cannot safely update service settings: " + e.Message); return 1; }

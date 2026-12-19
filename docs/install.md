@@ -102,7 +102,8 @@ brackets:
    to add the selection to the service's `settings.json`, preserving existing agents and other keys.
    It also includes any agents and default agent configured in the logon task, and the file's
    existing default agent. For a task with an absolute `--data`, setup updates that data folder's
-   settings; it refuses a relative task `--data` because the task's working directory may differ.
+   settings only after the service has recognized the folder; otherwise it skips the settings write
+   and leaves the task allowlist in place. It refuses a relative task `--data` because the task's working directory may differ.
    An empty selection leaves the file alone; a service restart applies changes.
 3. **Adapters.** For a chosen ACP agent whose adapter is missing or at another version, offer
    `npm install -g <package>@<checked version>`, run on Windows by Node directly with npm-cli.js,
