@@ -5488,14 +5488,16 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
+            var elevated = childState is not null && IsFullAccess(childState) && !InFullAccess(parentId);
+            // Default-mode spawns already passed the normal spawn check before session/new.
+            if (mode is null && childState is not null && !elevated) return;
             askedAnyway = initiation == UserAsked ? WhyAskedAnyway(parentUse.Feed) : null;
-            asks = initiation == Proposal || askedAnyway is not null;
-            if (childState is not null && IsFullAccess(childState) && !InFullAccess(parentId))
-            {
-                asks = true;
-                if (initiation == UserAsked) askedAnyway ??= "the child would have full access and this session does not";
-            }
+            asks = initiation == Proposal || askedAnyway is not null || elevated;
+            if (elevated && initiation == UserAsked)
+                askedAnyway ??= "the child would have full access and this session does not";
             if (!asks) return;
+            await EndCardAsync(ToolCallStatus.Completed, "Start approved. Checking the agent's default permissions.");
+            cardEnded = false;
             callId = "gorynych-spawn-" + Interlocked.Increment(ref spawnCount);
             var what = $"Start a {host.DisplayName} session" + (title is null ? "" : $": {title}");
             var why = askedAnyway is null ? null : $"The agent says you asked for this; Gorynych asks you all the same, as {askedAnyway}.";
@@ -5540,7 +5542,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             (childId, childConfig) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
-                mode is null ? null : ConfirmAsync, () => asks, assignmentId, ct);
+                ConfirmAsync, () => asks, assignmentId, ct);
         }
         catch (Exception e)
         {
@@ -5654,7 +5656,10 @@ public sealed partial class Conductor : IAsyncDisposable
         if (mode is not null) input["mode"] = mode;
         var config = SessionConfigOptions.ToObject(configChoices);
         if (config.Count > 0) input["config_options"] = config;
-        var permissions = mode is null ? "Agent defaults" : ModeDescription(childState!, mode);
+        var permissions = mode is not null ? ModeDescription(childState!, mode) :
+            childState is not null && IsFullAccess(childState)
+                ? "Agent default (Full access). The child can run commands and write files outside this folder without approval."
+                : "Agent defaults";
         var configuration = config.Count == 0 ? "" : $"\nConfiguration: {config.ToJsonString(AcpJson.TextOptions)}";
         return AskPersonAsync(feed, parent, callId, what, input,
             $"{prompt}\n\nFolder: {cwd}\nPermissions: {permissions}{configuration}" + (why is null ? "" : $"\n\n{why}"),
@@ -5782,7 +5787,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     async Task<(string Id, JsonObject Config)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
         bool report, string? mode, IReadOnlyList<SessionConfigChoice> configChoices,
-        Func<JsonObject?, Task>? confirm, Func<bool> approved, string assignmentId,
+        Func<JsonObject?, Task> confirm, Func<bool> approved, string assignmentId,
         CancellationToken ct)
     {
         using var operation = RegisterAgentOperation(host.Name);
@@ -5854,13 +5859,10 @@ public sealed partial class Conductor : IAsyncDisposable
                 rec.TitleSource = SpawnTitle;
             });
             SaveCurrentUpstreamConfig(host.Name, id, feed);
-            if (mode is not null)
-            {
-                await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
-                await confirm!(feed.State());
-                if (store.Get(parent.SessionId) is not { Deleted: false })
-                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
-            }
+            if (mode is not null) await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
+            await confirm(feed.State());
+            if (store.Get(parent.SessionId) is not { Deleted: false })
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
             ct.ThrowIfCancellationRequested();
             var info = new JsonObject
             {

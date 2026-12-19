@@ -772,7 +772,10 @@ Without an explicit or configured child mode, the service
    agent's default mode (Claude's `--permission-mode` default, DSH's `read-only`, the user's own
    Codex defaults), without inheriting the caller's full access; it then applies `config_options`
    and, when given, the explicit native `mode`, model first, and confirms each value before the
-   child is published or prompted ([Default session configuration](#default-session-configuration));
+   child is published or prompted ([Default session configuration](#default-session-configuration)).
+   If the native default is full access and the caller lacks full access, the service asks
+   for explicit confirmation of that mode before publishing or prompting the child. Any
+   earlier approval to start with agent defaults covers only the initial preparation;
 4. takes the session's turn, records the caller as its parent, journals a
    `session_info_update` with the parent in `_meta` (and the title, if given), and only then
    lists the session (`added`, with its parent) and returns `{sessionId, config?, note?}` (`config`
