@@ -652,7 +652,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     await stale.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
                     { ["sessionId"] = sessionId, ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = "service" } });
                 }
-                return Move.Wait;
+                return holdingTurn && !feed.AgentTurnRunning ? Move.Stay : Move.Wait;
             }
             if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
             // Background work may outlive its foreground turn and an unavailable snapshot.
@@ -727,7 +727,8 @@ public sealed partial class Conductor : IAsyncDisposable
                     return busy;
                 }
                 held.Add((feed, !mine));
-                if (feed.AgentTurnRunning || feed.Asking > 0) return busy;
+                if (feed.AgentTurnRunning) return busy;
+                if (feed.Asking > 0) return Move.Stay;
                 if (feed.HasBackgroundWork) return Move.Stay;
                 if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 if (!OpensElsewhere(link, feed)) return Move.Stay;
@@ -756,7 +757,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         var feed = Feed(sessionId);
         if (feed.TurnRunning || feed.AgentTurnRunning) return "a turn runs in it: it moves once the turn ends";
-        if (feed.Asking > 0) return "its agent asks something in it: it moves once that is answered";
+        if (feed.Asking > 0) return "an agent question keeps it here until answered; new prompts can run here";
         if (feed.HasBackgroundWork) return "background work is active or awaiting confirmation: it moves once completion is confirmed";
         if (!OpensElsewhere(link, feed))
             return "a draft its agent cannot open in another host: it moves after its first turn there, or goes when its client lets go of it";
@@ -766,8 +767,8 @@ public sealed partial class Conductor : IAsyncDisposable
 
     /// <summary>
     /// With the session's turn held: the connection the turn goes to. A session open in a host of an
-    /// earlier generation moves now to one of the current, so a stale host takes no new turn and
-    /// empties; one whose agent runs a turn of its own or asks something is waited for, then moves; one
+    /// earlier generation moves now to one of the current; one whose agent runs a turn is waited for,
+    /// while an open question keeps the session in its old host, where this turn can run; one
     /// that moved while this waited for the turn is followed. What stays in a stale host
     /// (<see cref="Move.Stay"/>) takes the turn there. A session its agent opened for reading only is
     /// opened again first (<see cref="RetakeAsync"/>), and refused while it is still read-only.
@@ -1636,7 +1637,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (feed.PromptsInProgress().Length > 0) reasons.Add("a prompt is queued or running");
             if (feed.PromptsOnTheirWay > 0) reasons.Add("a prompt is on its way to the agent");
             if (feed.PendingRequests > 0) reasons.Add("an approval or form waits for an answer");
-            if (feed.Asking > 0) reasons.Add("an approval or form waits for an answer (the agent is asking)");
+            if (feed.Asking > 0) reasons.Add("an approval or form is open; new prompts can run when the agent turn is idle");
             if (feed.HasSteeringInFlight) reasons.Add("a steer is on its way");
             if (feed.Adopted is not null) reasons.Add("a turn adopted from a host is running");
             if (feed.Users > 0 && reasons.Count == 0) reasons.Add("an operation is in progress");
@@ -3126,8 +3127,10 @@ public sealed partial class Conductor : IAsyncDisposable
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var feed = Feed(record.SessionId);
         var wasOpen = host.IsLive(record.SessionId);
-        // In a stale host: moved first when it is idle, so the new host takes the turn. A turn about to
-        // start waits for the agent's own turn and its questions there, and then moves.
+        // Move an idle session first. Wait for an agent turn, but keep using the old host while
+        // a question outlives that turn: closing the session would lose the question.
+        var moveWait = System.Diagnostics.Stopwatch.StartNew();
+        var loggedWait = false;
         while (host.RouteOf(record.SessionId) is { Current: false } stale)
         {
             var quieter = feed.Quieter;
@@ -3138,7 +3141,14 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
                     throw new JsonRpcException(JsonRpcException.InternalError, $"Session {record.SessionId} must finish opening after its driver changed; wait for its host to become available and try again.");
+                if (holdingTurn && feed.Asking > 0 && !feed.AgentTurnRunning)
+                    ServiceLog.Info($"{host.Name} {record.SessionId}: prompt stays on stale host {stale.HostId} while an agent question is open");
                 return (stale.Rpc, null);
+            }
+            if (!loggedWait && feed.AgentTurnRunning && moveWait.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                ServiceLog.Warn($"{host.Name} {record.SessionId}: prompt has waited {moveWait.Elapsed.TotalSeconds:0} s for an agent turn on stale host {stale.HostId} before moving");
+                loggedWait = true;
             }
             using (timing?.Measure(OpenPhase.Queue)) await Task.WhenAny(quieter, Task.Delay(MoveRetry, ct));
             ct.ThrowIfCancellationRequested();
@@ -7076,7 +7086,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.PromptsInProgress().Length > 0) reasons.Add("a prompt is queued or running");
         if (feed.PromptsOnTheirWay > 0) reasons.Add("a prompt is on its way to the agent");
         if (feed.PendingRequests > 0) reasons.Add("an approval or form waits for an answer");
-        if (feed.Asking > 0) reasons.Add("an approval or form waits for an answer (the agent is asking)");
+        if (feed.Asking > 0) reasons.Add("an approval or form is open; new prompts can run when the agent turn is idle");
         if (feed.HasSteeringInFlight) reasons.Add("a steer is on its way");
         if (feed.Adopted is not null) reasons.Add("a turn adopted from a host is running");
         if (feed.Users > 0 && reasons.Count == 0) reasons.Add("an operation is in progress");

@@ -2089,11 +2089,13 @@ most a pause while a session opens in its new host
 **Where a session goes.** The conductor knows which host each session is open in, and sends the
 session's requests there. A new session, and one that opens, go to a host of the current
 generation: the adapter-wide one, or for Claude a new host of the session's own. A stale host takes
-no new session and, below, no new turn.
+no new session and takes new turns only in the cases below.
 
 **Moving a session.** A session open in a stale host moves when it is idle there: no turn runs or
 waits in it, and its agent asks nothing in it (an approval, a form; a question counts from the
 moment the conductor reads it until its answer is written back, so a move never overtakes it).
+An open question without a running agent turn keeps the session there, but a new prompt runs in
+that host instead of waiting for the answer. This preserves questions that outlive their turn.
 Observed background work also keeps the session in its current host, including a
 retained hold whose latest snapshot is unknown. This applies both to closing one
 session and to stopping a whole host. New foreground prompts may still run in that
@@ -2132,9 +2134,9 @@ It moves:
 - when a stale host connects, every idle session of it;
 - when a session goes idle (its turn ends, its agent's question is answered, a use of it ends);
 - when a prompt comes for it, before its turn starts: also a prompt that waited behind a turn,
-  except when background work retains the old host. A prompt that finds the agent
-  running a turn of its own in the session, or asking something in it, waits for that to end, and
-  then the session moves;
+  except when background work or an open question retains the old host. A prompt that finds the agent
+  running a turn of its own waits for that turn to end; a question still open then keeps the session
+  in the old host and the prompt runs there;
 - and every 30 seconds, every idle session of a stale host, should a moment have been missed.
 
 A stale host left with no session is stopped (`_gorynych/host_stop`) and exits. So is a Claude
@@ -2146,11 +2148,11 @@ nowhere before the gates let go, so a prompt that came meanwhile opens its sessi
 current generation. Its drafts go with it as any draft moves.
 
 **A stale host takes no new turn**, but for these: a Codex draft's first turn (above); a session
-whose close failed there, until a close succeeds; and, for an adapter that cannot close one
+with an open question or retained background work; a session whose close failed there, until a close succeeds; and, for an adapter that cannot close one
 session, a prompt that comes while another session of the host is busy.
 
-**No drain.** A stale host takes no new turn otherwise, so it empties as soon as the turns it runs
-end, which a drain would wait for too. A turn that never ends keeps its host, and the old
+**No drain.** A stale host empties once its sessions can move. Open questions and background work
+can retain it beyond the turns it runs. A turn that never ends keeps its host, and the old
 executable, until it is cancelled from the client; `restart` with hosts never cancels a turn.
 
 **Across a restart.** At its exit the service keeps in the overlay the host each session is open in

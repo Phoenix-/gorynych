@@ -642,14 +642,13 @@ a restart onto a new executable, or with other adapter options, makes the runnin
 - A live session moves over as soon as it is idle in its stale host: no turn runs or waits in it
   and its agent asks nothing. It is closed there (Codex lets go of the thread's lock first) and
   opens in the new host at its next use, with the journal caught up from its mark.
-- A prompt for a session in a stale host moves it first, so a stale host runs only the turns it
-  had, and exits once they end and its sessions moved. A prompt that finds the agent running a
-  turn of its own there, or asking something, waits for that to end, then moves the session. That
+- A prompt for a session in a stale host moves it first when idle. A prompt that finds the agent running a
+  turn of its own waits for it; an open question or background work keeps the session in the old host,
+  where new prompts can run until it is safe to move. That
   is waiting for one adapter, not for the whole machine, and Claude's host per session makes it one
   session at a time.
-- No drain: a stale host takes no new turn, so a drain would wait for the same turns. The
-  exceptions are named: a Codex draft's first turn (only that app-server has the thread), and a
-  session whose close failed there.
+- No drain: a stale host is retained while it has active work or questions; draft sessions and
+  sessions whose close failed can also stay there and take turns.
 - How it came out:
   - A host says its generation in its hello: the version and a SHA-256 of what it runs, read at
     its start, and its adapter's options.
