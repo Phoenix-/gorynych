@@ -57,34 +57,12 @@ jobs:
         platform:
           - { os: windows-latest, rid: win-x64 }
           - { os: ubuntu-latest, rid: linux-x64 }
-          # GitHub often has no macOS arm64 runner for hours; a missing or failed macOS run does not fail CI.
-          - { os: macos-latest, rid: osx-arm64, optional: true }
-    runs-on: ${{ matrix.platform.os }}
-    continue-on-error: ${{ matrix.platform.optional == true }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 10.0.x
-      - name: Managed SQLite test
-        env:
-          DOTNET_PROCESSOR_COUNT: ${{ runner.os == 'Windows' && '2' || '' }}
-        run: dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~ReportUiStorageTests|FullyQualifiedName~ReportStoreTests|FullyQualifiedName~SqliteUiStoreRejectsStaleWriterAndKeepsGroupDeletionAtomic|FullyQualifiedName~Store_MergesDeletesAndPersistsAtomically|FullyQualifiedName~StorageDatabaseTests|FullyQualifiedName~SqliteSessionBackendTests|FullyQualifiedName~SpawnAssignmentStoreTests|FullyQualifiedName~SqliteMailboxBackendTests|FullyQualifiedName~MailboxStoreTests|FullyQualifiedName~MailboxAssignmentTests|FullyQualifiedName~MailboxDeliveryTests|FullyQualifiedName~BlockedNoticeIsDeduplicatedAndReopenSupersedesOnlyUnstarted|FullyQualifiedName~PeerTurnStoreTests|FullyQualifiedName~MachineReceiptSurvivesMessageEvictionAndRejectsChangedPayload|FullyQualifiedName~MigrationHostProbePreservesUnknownResult|FullyQualifiedName~Store_WritesActivityStampsAtMostOnceASecond|FullyQualifiedName~Store_IgnoresUpdatesOfARemovedSession'
-      - name: Managed service SQLite smoke
-        shell: pwsh
-        run: |
-          dotnet src/Gorynych.Service/bin/Release/net10.0/Gorynych.Service.dll --internal-sqlite-smoke (Join-Path $env:RUNNER_TEMP 'gorynych-managed-sqlite.db')
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Publish and run Native AOT service
-        shell: pwsh
-        run: |
-          if ($IsWindows) { $env:PATH += ";${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer" }
-          dotnet publish src/Gorynych.Service -c Release -r ${{ matrix.platform.rid }} -p:PublishAot=true -o sqlite-aot
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if (Get-ChildItem sqlite-aot -Filter '*e_sqlite3*') { throw 'Unexpected shared SQLite library in Native AOT output' }
-          $exe = if ($IsWindows) { './sqlite-aot/Gorynych.Service.exe' } else { './sqlite-aot/Gorynych.Service' }
-          & $exe --internal-sqlite-smoke (Join-Path $env:RUNNER_TEMP 'gorynych-sqlite-smoke.db')
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # osx-arm64 runs in macos.yml: GitHub often has no macOS arm64 runner for hours, and an
+          # unacquired job is cancelled, which fails the run even with continue-on-error.
+    uses: ./.github/workflows/sqlite-aot.yml
+    with:
+      os: ${{ matrix.platform.os }}
+      rid: ${{ matrix.platform.rid }}
 
   publish-windows:
     # Native AOT builds in one Gorynych folder, as docs/getting-started.md describes:
