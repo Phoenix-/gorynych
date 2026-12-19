@@ -463,6 +463,55 @@ public sealed class SpawnInitiationTests
     }
 
     [TestMethod]
+    [DataRow("user_asked", true, 1)]
+    [DataRow("user_asked", false, 1)]
+    [DataRow("proposal", true, 2)]
+    public async Task NativeDefaultFullAccess_RequiresConfirmationBeforeWork(string initiation, bool allow, int approvals)
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true) { ReportsModes = true };
+        kimi.Modes["kimi-1"] = "full";
+        await using var conductor = Conductor(claude.Adapter, kimi.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate");
+        var received = 0;
+        client.Approve = request =>
+        {
+            Assert.AreEqual(0, kimi.Prompts.Count);
+            var card = client.Snapshot().Last(u => (string?)u["toolCallId"] == request.ToolCall.ToolCallId && u["content"] is not null);
+            if (++received < approvals) return Start(request);
+            StringAssert.Contains((string?)card["content"]![0]!["content"]!["text"], "Agent default (Full access)");
+            return allow ? Start(request) :
+                Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "decline" });
+        };
+        JsonNode? spawned = null;
+        var armed = 1;
+        claude.BeforePrompt = async id =>
+        {
+            if (id != parent || Interlocked.Exchange(ref armed, 0) == 0) return;
+            if (allow) spawned = await SpawnAsync(client, claude.Tokens[parent], initiation);
+            else await Assert.ThrowsExactlyAsync<JsonRpcException>(() => SpawnAsync(client, claude.Tokens[parent], initiation));
+        };
+
+        await PromptAsync(client, parent, "Start a Kimi session");
+        await conductor.BackgroundTurnsIdleAsync();
+
+        Assert.AreEqual(approvals, SpawnCards(client).Length);
+        if (allow)
+        {
+            Assert.AreEqual("kimi-1", (string?)spawned!["sessionId"]);
+            Assert.AreEqual(1, kimi.Prompts.Count);
+            Assert.IsTrue(Service.Conductor.IsFullAccess(conductor.Feed("kimi-1").State()));
+            Assert.IsFalse(kimi.CallsFor("kimi-1").Contains(AcpMethods.Agent.SessionSetConfigOption));
+        }
+        else
+        {
+            Assert.AreEqual(0, kimi.Prompts.Count);
+            CollectionAssert.Contains(kimi.CallsFor("kimi-1").ToArray(), AcpMethods.Agent.SessionDelete);
+        }
+    }
+
+    [TestMethod]
     [DataRow(true, "missing")]
     [DataRow(false, "full")]
     public async Task UnsupportedMode_FailsWithChoices_AndDiscardsTheChild(bool reportsModes, string mode)

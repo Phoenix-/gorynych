@@ -285,7 +285,8 @@ public sealed partial class SessionStore
 
     // Commit the spawn assignment before it is visible or dispatched. Unlike Update, failed
     // persistence must not expose the candidate in memory or through Changed.
-    internal SessionRecord CommitSpawnAssignment(string sessionId, string assignmentId, string? initialPrompt = null, bool initialApproved = false)
+    internal SessionRecord CommitSpawnAssignment(string sessionId, string assignmentId, string? initialPrompt = null, bool initialApproved = false,
+        string? parentSessionId = null)
     {
         lock (writeGate)
         lock (gate)
@@ -311,8 +312,9 @@ public sealed partial class SessionStore
                 evicted = Clone(victim); evicted.SpawnAssignment = null;
             }
             var candidate = Clone(current);
+            candidate.ParentSessionId = parentSessionId ?? current.ParentSessionId;
             candidate.SpawnAssignmentId = assignmentId;
-            candidate.SpawnAssignment = NewSpawnAssignment(current, assignmentId);
+            candidate.SpawnAssignment = NewSpawnAssignment(candidate, assignmentId);
             if (initialPrompt is not null)
             {
                 candidate.SpawnAssignment["initialPrompt"] = initialPrompt;

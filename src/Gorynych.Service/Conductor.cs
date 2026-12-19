@@ -4012,15 +4012,17 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // The mailbox already owns this session use and its mode gate. Never open or retake a
     // session here: OpenAsync needs that same gate. A changed route is a definite non-handoff.
-    async Task<InsertResult> InsertMessageOnRouteAsync(InsertRequest request, SessionUse use, JsonRpcConnection rpc, CancellationToken ct)
+    async Task<InsertResult> InsertMessageOnRouteAsync(InsertRequest request, SessionUse use, JsonRpcConnection rpc,
+        Func<bool> canForward, CancellationToken ct)
     {
         if (request.IdleBehavior != InsertIdleBehavior.PromptRequired)
             throw new InvalidOperationException("A pinned insertion cannot start a fallback turn.");
         ValidatePromptMediaSize(request.Blocks);
-        return await InsertMessageCoreAsync(request, use, rpc, ct);
+        return await InsertMessageCoreAsync(request, use, rpc, ct, canForward);
     }
 
-    async Task<InsertResult> InsertMessageCoreAsync(InsertRequest request, SessionUse use, JsonRpcConnection? pinnedRpc, CancellationToken ct)
+    async Task<InsertResult> InsertMessageCoreAsync(InsertRequest request, SessionUse use, JsonRpcConnection? pinnedRpc,
+        CancellationToken ct, Func<bool>? canForward = null)
     {
         if (Draining) throw Restarting();
         var host = HostOf(use.Record);
@@ -4082,6 +4084,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (pinnedRpc is not null && host.RouteOf(request.SessionId)?.Rpc != pinnedRpc)
                 return new(InsertOutcome.RouteChanged, messageId);
+            // A definite refusal releases the steer claim so the queue can re-evaluate consent.
+            if (canForward?.Invoke() == false)
+                return new(InsertOutcome.Refused, messageId);
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
             if (request.Origin is MailboxInsertOrigin originMail) mailbox.MarkSteerHandoff(request.SessionId, originMail.MessageReference);
         }
@@ -5488,14 +5493,16 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
+            var elevated = childState is not null && IsFullAccess(childState) && !InFullAccess(parentId);
+            // Default-mode spawns already passed the normal spawn check before session/new.
+            if (mode is null && childState is not null && !elevated) return;
             askedAnyway = initiation == UserAsked ? WhyAskedAnyway(parentUse.Feed) : null;
-            asks = initiation == Proposal || askedAnyway is not null;
-            if (childState is not null && IsFullAccess(childState) && !InFullAccess(parentId))
-            {
-                asks = true;
-                if (initiation == UserAsked) askedAnyway ??= "the child would have full access and this session does not";
-            }
+            asks = initiation == Proposal || askedAnyway is not null || elevated;
+            if (elevated && initiation == UserAsked)
+                askedAnyway ??= "the child would have full access and this session does not";
             if (!asks) return;
+            await EndCardAsync(ToolCallStatus.Completed, "Start approved. Checking the agent's default permissions.");
+            cardEnded = false;
             callId = "gorynych-spawn-" + Interlocked.Increment(ref spawnCount);
             var what = $"Start a {host.DisplayName} session" + (title is null ? "" : $": {title}");
             var why = askedAnyway is null ? null : $"The agent says you asked for this; Gorynych asks you all the same, as {askedAnyway}.";
@@ -5540,7 +5547,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             (childId, childConfig) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
-                mode is null ? null : ConfirmAsync, () => asks, assignmentId, ct);
+                ConfirmAsync, () => asks, assignmentId, ct);
         }
         catch (Exception e)
         {
@@ -5654,7 +5661,10 @@ public sealed partial class Conductor : IAsyncDisposable
         if (mode is not null) input["mode"] = mode;
         var config = SessionConfigOptions.ToObject(configChoices);
         if (config.Count > 0) input["config_options"] = config;
-        var permissions = mode is null ? "Agent defaults" : ModeDescription(childState!, mode);
+        var permissions = mode is not null ? ModeDescription(childState!, mode) :
+            childState is not null && IsFullAccess(childState)
+                ? "Agent default (Full access). The child can run commands and write files outside this folder without approval."
+                : "Agent defaults";
         var configuration = config.Count == 0 ? "" : $"\nConfiguration: {config.ToJsonString(AcpJson.TextOptions)}";
         return AskPersonAsync(feed, parent, callId, what, input,
             $"{prompt}\n\nFolder: {cwd}\nPermissions: {permissions}{configuration}" + (why is null ? "" : $"\n\n{why}"),
@@ -5726,7 +5736,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Before a session that is not in full access asks one that is (docs/service-protocol.md,
+    /// Before a local mailbox message that requires full-access consent (docs/service-protocol.md,
     /// "Approvals"): the asked agent runs anything without asking the person, so it could act on the
     /// request with rights the asking session does not have. Asks the person on the asking session,
     /// as before a spawn. Returns when allowed; throws with what the agent is told otherwise.
@@ -5782,7 +5792,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     async Task<(string Id, JsonObject Config)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
         bool report, string? mode, IReadOnlyList<SessionConfigChoice> configChoices,
-        Func<JsonObject?, Task>? confirm, Func<bool> approved, string assignmentId,
+        Func<JsonObject?, Task> confirm, Func<bool> approved, string assignmentId,
         CancellationToken ct)
     {
         using var operation = RegisterAgentOperation(host.Name);
@@ -5847,20 +5857,16 @@ public sealed partial class Conductor : IAsyncDisposable
                 rec.Draft = rec.Cwd.Length == 0;
                 rec.Cwd = cwd;
                 rec.PeerToken = token;
-                rec.ParentSessionId = parent.SessionId;
                 rec.ReportToParent = report;
                 if (title is null) return;
                 rec.Title = title;
                 rec.TitleSource = SpawnTitle;
             });
             SaveCurrentUpstreamConfig(host.Name, id, feed);
-            if (mode is not null)
-            {
-                await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
-                await confirm!(feed.State());
-                if (store.Get(parent.SessionId) is not { Deleted: false })
-                    throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
-            }
+            if (mode is not null) await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
+            await confirm(feed.State());
+            if (store.Get(parent.SessionId) is not { Deleted: false })
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
             ct.ThrowIfCancellationRequested();
             var info = new JsonObject
             {
@@ -5874,7 +5880,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             await feed.PublishAsync(info, except: null, () => { });
             // Listed from here: announced as added, with its parent and name in the one change.
-            record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved());
+            record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved(), parent.SessionId);
             if (title is not null && (host.CanSetStandardTitleOn(rpc) || host.CanSetTitle)) await SetNativeTitleAsync(host, rpc, id, title);
         }
         catch

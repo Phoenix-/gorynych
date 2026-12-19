@@ -366,7 +366,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/draftsNotDurable` | an adapter's `agentCapabilities._meta` | `true`: its agent keeps nothing durable before the first prompt, so an unused draft is dropped ([Drafts and deletion](#drafts-and-deletion)) |
 | `gorynych/localCommands` | an adapter's `agentCapabilities._meta` | slash commands the adapter answers itself without a native turn, with their leading slash (`["/usage"]`); the service leaves a draft unpromoted for them |
 | `gorynych/localCommand` | `_meta` of a local command's user and agent updates | `true`: this is local command output, not native history when a draft is discarded |
-| `gorynych/fullAccess` | `_meta` of a mode's value: a `SessionConfigSelectOption` of the option with category `mode`, or a `SessionMode` | `true`: in that mode the agent runs anything without asking the person (Claude's `bypassPermissions`, DSH's and Codex's `full-access`), so the service asks the person before a session not in such a mode asks one that is ([Approvals](#approvals)) |
+| `gorynych/fullAccess` | `_meta` of a mode's value: a `SessionConfigSelectOption` of the option with category `mode`, or a `SessionMode` | `true`: in that mode the agent runs anything without asking the person (Claude's `bypassPermissions`, DSH's and Codex's `full-access`), so restricted local sessions need the person's consent to message it, with an exception for its direct parent ([Approvals](#approvals)) |
 | `_gorynych/status` | method | service ID, process, `processPath`, `processStartedAt`, data folder, `ahp` (with the [AHP face](ahp-face.md): `{port, error, clients, sessions, open}`; null without it), `dataFolderOpen` (why the data folder, or an item in it, could not be closed to other accounts at this start; null when it is closed), clients, sessions, pending requests, `restarting`, `maintenance` (stopped and stopping adapters, `stopInProgress`), `hosts` (the adapters run in [adapter hosts](#adapter-hosts)), `build` (this executable's), `sessions` (the count, as before) and `sessionDetails` (live sessions with `state`, `open`, `turnRunning`, `pendingRequests`, `users`, `agentTurn`, `blockers`; see [Management stop and start](#management-stop-and-start)), adapters: each with its `generation` (what a host it starts now runs), `host` (the ID of its adapter-wide host of that generation) and `hosts`: every host it has, `{hostId, slot, current, forSession, build, options, processId, processStartedAt, sessions, turns, stopping, waiting}` ([Updating adapters](#updating-adapters)) |
 | `_gorynych/doctor_status` | method | read-only service ID, process ID and path, data directory, version and build; does not open feeds or schedule report recovery; unknown on older services |
 | `_gorynych/stop` | method, `{agents?: [name], all?: bool, wait?: bool, timeoutSeconds?: number}` | enters maintenance for the adapters atomically, enumerates running and queued turns, approvals/forms, opinions, reports, spawns, loads and native work, waits up to the timeout with `wait`, unloads idle sessions and stops their hosts; `{stopped: true, all, agents, unloadedSessions, hosts, serviceExits, waitedSeconds}` or `{stopped: false, blockers: [{sessionId, agent, title, reasons}], waitedSeconds, reason}`; a refusal leaves every adapter usable and cancels nothing. With `all` the service exits after the answer |
@@ -640,12 +640,17 @@ authorization and recovery. The legacy synchronous opinion and delegate methods 
 
 ### Approvals
 
-Managed collaboration tools are pre-approved in the adapter. The service separately asks
-the user before a spawn that does not qualify as user-requested, and before sending to a
-local full-access recipient from a session without full access. Modes are taken from the
-agents’ current state; the `gorynych/fullAccess` mark identifies full access. Delivery
-rechecks authorization as described in [messaging.md](messaging.md). The user’s native
-deny rules still apply.
+Managed collaboration tools are pre-approved in the adapter. For local managed mail, a
+session without full access needs the user's approval to send or reply to a full-access
+recipient, unless the sender is the recipient's direct parent and the child has been
+published. The exemption applies whether full access was approved at spawn or selected
+later. The [spawn confirmation rules](#child-sessions) still apply when starting a child.
+
+The service trusts the OS principal admitted to the local ACP client endpoint. A mode
+change made through a client under that principal counts as the user's consent. Modes
+come from the agents' current state, and `gorynych/fullAccess` identifies full access.
+Delivery rechecks authorization as described in [messaging.md](messaging.md). The user's
+native deny rules still apply.
 
 ## Child sessions
 
@@ -772,7 +777,10 @@ Without an explicit or configured child mode, the service
    agent's default mode (Claude's `--permission-mode` default, DSH's `read-only`, the user's own
    Codex defaults), without inheriting the caller's full access; it then applies `config_options`
    and, when given, the explicit native `mode`, model first, and confirms each value before the
-   child is published or prompted ([Default session configuration](#default-session-configuration));
+   child is published or prompted ([Default session configuration](#default-session-configuration)).
+   If the native default is full access and the caller lacks full access, the service asks
+   for explicit confirmation of that mode before publishing or prompting the child. Any
+   earlier approval to start with agent defaults covers only the initial preparation;
 4. takes the session's turn, records the caller as its parent, journals a
    `session_info_update` with the parent in `_meta` (and the title, if given), and only then
    lists the session (`added`, with its parent) and returns `{sessionId, config?, note?}` (`config`
