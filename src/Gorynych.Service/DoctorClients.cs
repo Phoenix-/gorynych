@@ -17,18 +17,42 @@ internal static class DoctorClients
         Environment.GetEnvironmentVariable("XDG_CONFIG_HOME"));
     internal static IReadOnlyList<(string Name, string? Agent)> ParseEntries(string text)
     {
-        var root = JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-        if (root is not JsonObject) throw new JsonException("Expected a settings object");
-        if (root["agent_servers"] is not JsonObject agents) return [];
-        return agents.Where(p => p.Key.StartsWith("Gorynych: ", StringComparison.Ordinal)).Select(p =>
+        using var settings = ParseSettings(text);
+        return ParseEntries(settings.RootElement);
+    }
+
+    static JsonDocument ParseSettings(string text) => JsonDocument.Parse(text.TrimStart('\uFEFF'),
+        new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+
+    static IEnumerable<JsonProperty> GorynychEntries(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Expected a settings object");
+        return root.TryGetProperty("agent_servers", out var agents) && agents.ValueKind == JsonValueKind.Object
+            ? agents.EnumerateObject().Where(p => p.Name.StartsWith("Gorynych: ", StringComparison.Ordinal))
+            : [];
+    }
+
+    static IReadOnlyList<(string Name, string? Agent)> ParseEntries(JsonElement root) =>
+        GorynychEntries(root).Select(p =>
         {
-            var args = p.Value?["args"] as JsonArray;
-            string? agent = null;
-            if (args is not null)
-                for (var i = 0; i + 1 < args.Count; i++)
-                    if ((string?)args[i] == "--agent") { agent = (string?)args[i + 1]; break; }
-            return (p.Key, agent);
+            if (p.Value.ValueKind == JsonValueKind.Object && p.Value.TryGetProperty("args", out var args) && args.ValueKind == JsonValueKind.Array)
+                for (var i = 0; i + 1 < args.GetArrayLength(); i++)
+                    if (args[i].ValueKind == JsonValueKind.String && args[i].ValueEquals("--agent"))
+                        return (p.Name, args[i + 1].ValueKind == JsonValueKind.String ? args[i + 1].GetString() : null);
+            return (p.Name, (string?)null);
         }).ToArray();
+
+    internal static (string? Value, bool HasFeatureFlags, string? Problem) ReadAcpBeta(JsonElement root)
+    {
+        var sections = root.EnumerateObject().Where(p => p.NameEquals("feature_flags")).ToArray();
+        if (sections.Length == 0) return default;
+        if (sections.Length > 1) return (null, false, "Multiple feature_flags properties are ambiguous.");
+        if (sections[0].Value.ValueKind != JsonValueKind.Object) return (null, false, "feature_flags must be an object.");
+        var flags = sections[0].Value.EnumerateObject().Where(p => p.NameEquals("acp-beta")).ToArray();
+        if (flags.Length == 0) return (null, true, null);
+        if (flags.Length > 1) return (null, true, "Multiple acp-beta properties are ambiguous.");
+        var value = flags[0].Value;
+        return (value.ValueKind is JsonValueKind.Array or JsonValueKind.Object ? $"set ({value.ValueKind})" : value.GetRawText(), true, null);
     }
 
     internal static IReadOnlyList<DoctorCommand.Check> Check(string local, string appData,
@@ -82,20 +106,28 @@ internal static class DoctorClients
         }
         Client("zed-gorynych", fork); Client("zed", stock);
         var settings = settingsPath ?? Path.Combine(appData, OperatingSystem.IsWindows() ? "Zed" : "zed", "settings.json");
-        if (!exists(settings)) checks.Add(new("zed-settings", "missing", settings, null, "Zed settings were not found."));
+        const string acpBetaHint = "Run setup to enable ACP v2.";
+        if (!exists(settings))
+            checks.Add(new("zed-settings", fork is null ? "missing" : "warn", settings, "acp-beta: absent",
+                fork is null ? "Zed settings were not found." : "Zed settings were not found. " + acpBetaHint));
         else
         {
             try
             {
-                var content = read(settings);
-                var entries = ParseEntries(content);
+                using var doc = ParseSettings(read(settings));
+                var root = doc.RootElement;
+                var entries = ParseEntries(root);
                 var unknown = entries.Any(e => e.Agent is null);
-                var root = JsonNode.Parse(content, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-                var invalidType = root?["agent_servers"] is JsonObject servers && servers.Any(p => p.Key.StartsWith("Gorynych: ", StringComparison.Ordinal) &&
-                    (p.Value is not JsonObject obj || obj["type"] is not JsonValue v || !v.TryGetValue<string>(out var type) || type != "custom"));
-                checks.Add(new("zed-settings", unknown || invalidType ? "warn" : "ok", settings,
-                    entries.Count == 0 ? "No Gorynych entries" : string.Join(", ", entries.Select(e => e.Name + " -> " + (e.Agent ?? "unknown"))),
-                    invalidType ? "Gorynych entries require type: custom; run setup to repair them." : unknown ? "Some Gorynych entries do not specify --agent." : null,
+                var invalidType = GorynychEntries(root).Any(p => p.Value.ValueKind != JsonValueKind.Object ||
+                    !p.Value.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String || !type.ValueEquals("custom"));
+                var acpBeta = ReadAcpBeta(root);
+                var flagHint = fork is null ? null : acpBeta.Problem ?? (acpBeta.Value is null ? acpBetaHint : null);
+                var hint = invalidType ? "Gorynych entries require type: custom; run setup to repair them."
+                    : unknown ? "Some Gorynych entries do not specify --agent." : null;
+                if (flagHint is not null) hint = hint is null ? flagHint : hint + " " + flagHint;
+                var summary = entries.Count == 0 ? "No Gorynych entries" : string.Join(", ", entries.Select(e => e.Name + " -> " + (e.Agent ?? "unknown")));
+                var flagState = acpBeta.Value ?? (acpBeta.Problem is null ? "absent" : "unavailable");
+                checks.Add(new("zed-settings", hint is null ? "ok" : "warn", settings, summary + ", acp-beta: " + flagState, hint,
                     new JsonArray(entries.Select(e => (JsonNode)new JsonObject { ["name"] = e.Name, ["agent"] = e.Agent }).ToArray())));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)

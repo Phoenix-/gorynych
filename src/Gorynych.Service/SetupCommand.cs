@@ -43,6 +43,7 @@ internal static class SetupCommand
             output.WriteLine($"warning: {agent.Harness} was not detected for {agent.Name}.");
 
         var changed = false;
+        var forkFound = false;
         var startedByRegistration = false;
         if (actions is not null)
         {
@@ -104,16 +105,18 @@ internal static class SetupCommand
 
             if (options.NoZed) output.WriteLine("Zed fork skipped (--no-zed).");
             else if (!actions.Windows) output.WriteLine("Zed fork download skipped: Windows only.");
-            else
+            if (!options.NoZed && (actions.Windows || !options.NoZedEntries))
             {
                 try
                 {
                     var existing = await actions.FindZedAsync(ct);
-                    var portable = existing is not null && !actions.ZedInstalled(existing);
-                    var standard = existing is not null && string.Equals(Path.GetFullPath(Path.GetDirectoryName(existing)!), Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase);
-                    if (existing is not null)
+                    forkFound = existing is not null;
+                    var portable = actions.Windows && existing is not null && !actions.ZedInstalled(existing);
+                    var migrate = portable && string.Equals(Path.GetFullPath(Path.GetDirectoryName(existing!)!),
+                        Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase);
+                    if (actions.Windows && existing is not null)
                         output.WriteLine(portable ? "Zed fork is portable: " + existing + "; update it manually." : "Zed fork already installed: " + existing);
-                    if (existing is null || portable && standard)
+                    if (actions.Windows && (existing is null || migrate))
                     {
                         output.WriteLine("Download the Zed fork nightly and install to " + actions.ZedDestination);
                         if (defaults || await ConfirmAsync(input, output, portable ? "Migrate the portable Zed fork" : "Download and install the Zed fork", true, ct))
@@ -121,37 +124,49 @@ internal static class SetupCommand
                             var result = await actions.InstallZedAsync(portable, output, ct);
                             if (result.Error is not null) { output.WriteLine(result.Error); return result.Code; }
                             changed = true; output.WriteLine("Zed fork installed.");
+                            forkFound = true;
                         }
                         else output.WriteLine("Zed fork skipped.");
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
-                { output.WriteLine("Cannot determine Zed fork state: " + e.Message); return 1; }
+                {
+                    output.WriteLine("Cannot determine Zed fork state: " + e.Message);
+                    if (actions.Windows) return 1;
+                }
             }
         }
         if (actions is not null)
         {
             if (options.NoZedEntries) output.WriteLine("Zed entries skipped (--no-zed-entries).");
-            else if (plan.Selected.Count == 0) output.WriteLine("Zed entries skipped: no agents selected.");
+            else if (plan.Selected.Count == 0 && !forkFound) output.WriteLine("Zed entries skipped: no agents selected.");
             else
             {
                 try
                 {
                     var original = actions.ReadSettings();
-                    var entries = SetupZedEntries.Build(original ?? "{}", plan.Selected, actions.ServiceExecutable);
+                    var entries = SetupZedEntries.Build(original ?? "{}", plan.Selected, actions.ServiceExecutable, enableAcpBeta: forkFound);
                     foreach (var name in entries.Existing) output.WriteLine($"{name}: existing entry left unchanged.");
-                    if (entries.Added.Count == 0 && entries.Fixed.Count == 0) output.WriteLine("Zed entries already exist.");
+                    if (entries.AcpBetaProblem is not null)
+                        output.WriteLine("Cannot enable ACP v2 in the Zed fork: " + entries.AcpBetaProblem);
+                    if (entries.Added.Count == 0 && entries.Fixed.Count == 0 && !entries.AcpBetaAdded)
+                    {
+                        if (plan.Selected.Count == 0) output.WriteLine("Zed entries skipped: no agents selected.");
+                        else output.WriteLine("Zed entries already exist.");
+                    }
                     else
                     {
                         if (entries.Added.Count > 0) output.WriteLine("Add to " + actions.SettingsPath + ": " + string.Join(", ", entries.Added));
                         if (entries.Fixed.Count > 0) output.WriteLine("Set type to custom in " + actions.SettingsPath + ": " + string.Join(", ", entries.Fixed));
-                        if (defaults || await ConfirmAsync(input, output, "Apply these Zed entry changes", true, ct))
+                        if (entries.AcpBetaAdded)
+                            output.WriteLine($"Set feature_flags.acp-beta to on in {actions.SettingsPath}. This enables ACP v2 negotiation for all ACP agents in the Zed fork.");
+                        if (defaults || await ConfirmAsync(input, output, "Apply these Zed settings changes", true, ct))
                         {
                             var backup = actions.WriteSettings(original, entries.Text);
                             changed = true;
-                            output.WriteLine(backup is null ? "Zed entries added." : "Zed entries added; backup: " + backup);
+                            output.WriteLine(backup is null ? "Zed settings updated." : "Zed settings updated; backup: " + backup);
                         }
-                        else output.WriteLine("Zed entries skipped.");
+                        else output.WriteLine("Zed settings changes skipped.");
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)

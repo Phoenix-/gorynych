@@ -244,6 +244,9 @@ public sealed class SetupActionsTests
         Assert.AreEqual(2, diagnoses);
         CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:", "zed", "entries", "start" }, fake.Calls);
         StringAssert.Contains(output.ToString(), "Setup steps completed");
+        StringAssert.Contains(fake.Settings!, "\"acp-beta\": \"on\"");
+        StringAssert.Contains(fake.Settings!, "\"Gorynych: Codex ACP\"");
+        StringAssert.Contains(output.ToString(), "all ACP agents");
     }
 
     [TestMethod]
@@ -291,13 +294,55 @@ public sealed class SetupActionsTests
     [TestMethod]
     public async Task CurrentStateIsNotChangedAgain()
     {
-        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{\"agent_servers\":{\"Gorynych: Claude ACP\":{\"type\":\"custom\"},\"Gorynych: Codex ACP\":{\"type\":\"custom\"}}}", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
+        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{\"feature_flags\":{\"acp-beta\":\"on\"},\"agent_servers\":{\"Gorynych: Claude ACP\":{\"type\":\"custom\"},\"Gorynych: Codex ACP\":{\"type\":\"custom\"}}}", Task = new(true, Path.Combine(Path.GetTempPath(), "Gorynych.Service.exe"),
             "", "today", 0, true), Parsed = [] };
         var output = new StringWriter();
         await SetupCommand.RunCoreAsync(new(true, false, false, false, false, null), new StringReader(""), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks(installed: true)), actions: fake);
         CollectionAssert.AreEqual(new[] { "start" }, fake.Calls);
         StringAssert.Contains(output.ToString(), "already installed"); StringAssert.Contains(output.ToString(), "already has the required options");
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task FlagOnlyChangeUsesSettingsConsent(bool accept)
+    {
+        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{}" };
+        var output = new StringWriter();
+        var input = new StringReader(accept ? "n\ny\n" : "n\nn\n");
+        var code = await SetupCommand.RunCoreAsync(new(false, true, true, false, false, [], true), input, output, true,
+            EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        StringAssert.Contains(output.ToString(), "all ACP agents");
+        StringAssert.Contains(output.ToString(), "Apply these Zed settings changes? [Y/n]");
+        CollectionAssert.AreEqual(accept ? new[] { "entries" } : Array.Empty<string>(), fake.Calls);
+        if (accept) StringAssert.Contains(fake.Settings!, "\"acp-beta\": \"on\"");
+        else Assert.AreEqual("{}", fake.Settings);
+    }
+
+    [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task ZedSkipOptionsDoNotSetAcpBeta(bool noZed, bool noZedEntries)
+    {
+        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{}" };
+        var code = await SetupCommand.RunCoreAsync(new(true, true, true, noZed, noZedEntries, ["kimi"], true),
+            new StringReader(""), new StringWriter(), false, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        CollectionAssert.AreEqual(noZedEntries ? Array.Empty<string>() : new[] { "entries" }, fake.Calls);
+        Assert.IsFalse(fake.Settings!.Contains("acp-beta", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task DecliningForkInstallStillAllowsEntriesWithoutAcpBeta()
+    {
+        var fake = new Fake { Settings = "{}" };
+        var code = await SetupCommand.RunCoreAsync(new(false, true, true, false, false, ["kimi"], true),
+            new StringReader("n\nn\ny\n"), new StringWriter(), true, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        CollectionAssert.AreEqual(new[] { "entries" }, fake.Calls);
+        Assert.IsFalse(fake.Settings!.Contains("acp-beta", StringComparison.Ordinal));
     }
 
     [TestMethod]

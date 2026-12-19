@@ -91,8 +91,9 @@ Claude Code и Codex поддерживаются полностью, Oh My Pi �
      [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) и
      [`codex-acp`](https://github.com/agentclientprotocol/codex-acp);
    - зарегистрировать задачу, запускающую сервис при входе в систему;
-   - скачать [форк Zed](https://github.com/Phoenix-/zed/releases/tag/nightly) и добавить в его
-     настройки агентов `Gorynych: …`.
+   - скачать [форк Zed](https://github.com/Phoenix-/zed/releases/tag/nightly), добавить в его
+     настройки агентов `Gorynych: …` и включить ACP v2 для всех ACP-агентов форка, если флаг
+     ещё не задан.
 3. **Первая сессия.** Откройте папку в Zed и начните тред «Gorynych: Claude ACP» или
    «Gorynych: Codex ACP» в панели агента.
 

@@ -35,7 +35,10 @@ The v2 preview does not use the v1 resumable-link extensions.
 The v2 client face is enabled by default; set `"acpV2": false` in settings.json to disable it. The existing `acp --agent �` bridge passes the
 negotiation through. `--upstream-acp-v2` controls the separate adapter connection.
 
-On the Phoenix Zed fork's `gorynych` branch, set the flag in the user `settings.json`.
+When `Gorynych.Service setup` detects or installs the Phoenix Zed fork, the Zed settings step
+offers to enable ACP v2 for all ACP agents in that Zed. It keeps any explicit value.
+`--no-zed` and `--no-zed-entries` both skip setting the flag. To configure it manually, use
+the fork's user `settings.json`.
 
 ```json
 { "feature_flags": { "acp-beta": "on" } }
