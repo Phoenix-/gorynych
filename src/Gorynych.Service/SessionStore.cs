@@ -54,6 +54,10 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Draft { get; set; }
 
+    /// <summary>A prepared spawn whose assignment has yet to commit.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PendingSpawn { get; set; }
+
     /// <summary>
     /// Deleted by a client while its agent cannot delete sessions itself (Claude): a tombstone
     /// that keeps the session out of every list, since the harness still has it.
@@ -124,7 +128,7 @@ public sealed class SessionRecord
 
     /// <summary>Shown in client lists: neither a draft nor deleted.</summary>
     [JsonIgnore]
-    public bool Listed => !Draft && !Deleted;
+    public bool Listed => !Draft && !PendingSpawn && !Deleted;
 }
 
 public sealed class SessionHold
@@ -321,6 +325,7 @@ public sealed partial class SessionStore
                 candidate.SpawnAssignment["initialApproved"] = initialApproved;
             }
             candidate.Draft = false;
+            candidate.PendingSpawn = false;
             WriteSqliteCandidates(evicted is null ? [candidate] : [candidate, evicted]);
             var before = Clone(current);
             if (evicted is not null) records[evicted.SessionId] = evicted;
@@ -485,7 +490,7 @@ public sealed partial class SessionStore
         UpstreamConfigChoices = r.UpstreamConfigChoices is null ? null : new(r.UpstreamConfigChoices, StringComparer.Ordinal),
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,
-        CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, Deleted = r.Deleted,
+        CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,
         HostSeen = r.HostSeen, HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],
         HostOf = r.HostOf, HostSlot = r.HostSlot, AhpUri = r.AhpUri,

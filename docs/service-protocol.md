@@ -737,8 +737,12 @@ permission confirmation; the normal spawn rules still apply. One `Start` approve
 spawn and its selected permissions. The card shows the native mode's name, ID and description,
 and explicitly says when commands and writes outside the folder run without approval.
 On refusal, cancellation, unsupported mode or switch failure the prepared child is closed and
-deleted when supported, otherwise hidden, without running its task. Only after confirmation
-and verification that the caller still exists is the child published and prompted, as below.
+deleted when supported, otherwise hidden, without running its task. The service marks the child as pending as soon as it receives its session ID. If a
+concurrent native list discovered it before that response, the service hides the imported
+entry at that point. Direct prompts and mailbox admission refuse the pending child until
+the spawn commits. A sender can retry after the spawn completes. The service keeps the
+child's turn gate through cleanup after refusal or cancellation. Confirmation and
+verification that the caller still exists precede publication and the first prompt.
 
 After a child is idle, the person can open it in an ACP client and change its advertised mode
 using `session/set_config_option` (or legacy `session/set_mode`); the service forwards the
@@ -787,10 +791,12 @@ Without an explicit or configured child mode, the service
    holds the confirmed model-related values, when the agent advertises any), with `note` when a
    `user_asked` spawn was asked all the same (the peers server passes it on with `session_id`:
    `The user was asked although you passed initiation user_asked, as <why>.`). Until it is listed
-   the session is a draft in the overlay: if anything fails before that, or the spawn is
-   withdrawn while the agent creates it, the session is closed and deleted in its agent again
-   (an agent that cannot delete is only closed: the Claude adapter keeps nothing before a
-   first prompt). The first prompt runs in the background: the agent gets the task as one text
+   the session is a hidden draft in the overlay once the service knows its ID. While pending,
+   the child refuses direct prompts and mail, and client cancellation has no effect on it.
+   If anything fails before commit, or the spawn is withdrawn while the agent creates it,
+   the service closes and deletes the session in its agent (an agent that cannot delete is
+   only closed: the Claude adapter keeps nothing before a first prompt). The first prompt
+   runs in the background: the agent gets the task as one text
    block and, as a second, what it needs to know about where the task came from (below); the
    journal keeps both as one `user_message_chunk` with `_meta["gorynych/origin"]: "spawn"`,
    `gorynych/sender` (`parent_claude`) and the parent. A message or a prompt

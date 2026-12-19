@@ -512,6 +512,264 @@ public sealed class SpawnInitiationTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task NativeListDiscoveryDoesNotExposePendingSpawn(bool nativeDefault, bool allow)
+    {
+        const string child = "discovered-child";
+        const string waitingMail = "before-native-answer";
+        const string pendingMail = "during-spawn";
+        var bound = TimeSpan.FromSeconds(15);
+        var allocated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNew = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var confirming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveryWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDelivery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondListPage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseNextList = 0;
+        var prompts = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var fullAccess = nativeDefault;
+        var deleted = false;
+        JsonObject State() => new()
+        {
+            ["sessionId"] = child,
+            ["modes"] = new JsonObject
+            {
+                ["currentModeId"] = fullAccess ? "full" : "ask",
+                ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "ask", ["name"] = "Ask" },
+                    new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { [GorynychProtocol.MetaFullAccess] = true } }),
+            },
+        };
+        var target = new ScriptedAdapter("native", async (_, request, _) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize:
+                    return ScriptedAgent.Init(resume: false, load: true, close: true, delete: true);
+                case AcpMethods.Agent.SessionNew:
+                    allocated.TrySetResult();
+                    await releaseNew.Task.WaitAsync(bound);
+                    return State();
+                case AcpMethods.Agent.SessionLoad:
+                    return State();
+                case AcpMethods.Agent.SessionList:
+                    if ((string?)request.Params?["cursor"] == "paused-page")
+                    {
+                        secondListPage.TrySetResult();
+                        await releaseList.Task.WaitAsync(bound);
+                        return AcpJson.ToNode(new ListSessionsResponse { Sessions = [] });
+                    }
+                    List<SessionInfo> sessions = allocated.Task.IsCompleted && !deleted ? [new() { SessionId = child, Cwd = Cwd }] : [];
+                    return AcpJson.ToNode(new ListSessionsResponse { Sessions = sessions,
+                        NextCursor = Interlocked.Exchange(ref pauseNextList, 0) == 1 ? "paused-page" : null });
+                case AcpMethods.Agent.SessionSetMode:
+                    Assert.AreEqual("full", (string?)request.Params?["modeId"]);
+                    fullAccess = true;
+                    return new JsonObject();
+                case AcpMethods.Agent.SessionPrompt:
+                    prompts.Enqueue(((TextContent)request.ParamsAs<PromptRequest>().Prompt[0]).Text);
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case AcpMethods.Agent.SessionClose:
+                    cleanupStarted.TrySetResult();
+                    await releaseCleanup.Task.WaitAsync(bound);
+                    return new JsonObject();
+                case AcpMethods.Agent.SessionDelete:
+                    deleted = true;
+                    return new JsonObject();
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+        });
+        var parentAgent = new LifecycleAgent("claude", canDelete: false);
+        await using var conductor = Conductor(parentAgent.Adapter, target);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate");
+        client.Approve = request =>
+        {
+            Assert.IsTrue(request.ToolCall.ToolCallId.StartsWith("gorynych-spawn-", StringComparison.Ordinal));
+            if (!allocated.Task.IsCompleted) return Start(request); // Early approval with agent defaults.
+            confirming.TrySetResult();
+            return decision.Task;
+        };
+        conductor.BeforeMailboxTurnGateForTests = id =>
+        {
+            if (id != waitingMail) return;
+            deliveryWaiting.TrySetResult();
+            releaseDelivery.Task.WaitAsync(bound).GetAwaiter().GetResult();
+        };
+        async Task<bool> IsListed() => (await client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(
+            AcpMethods.Agent.SessionList, new ListSessionsRequest()).WaitAsync(bound)).Sessions.Any(s => s.SessionId == child);
+        Task<JsonNode?> Send() => client.Rpc.SendRequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
+        {
+            ["sessionId"] = child, ["text"] = "next item",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parentAgent.Tokens[parent],
+                [GorynychProtocol.MetaMessageRequestId] = pendingMail },
+        }).WaitAsync(bound);
+
+        var request = new JsonObject
+        {
+            ["agent"] = "native", ["prompt"] = "initial item", ["report"] = false,
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = parentAgent.Tokens[parent] },
+        };
+        if (!nativeDefault) request["mode"] = "full";
+        var spawn = client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn, request);
+        try
+        {
+            await allocated.Task.WaitAsync(bound);
+            Assert.IsTrue(await IsListed(), "the native list can see the child before session/new answers");
+            if (!allow)
+            {
+                conductor.ReplyMailbox.Accept(waitingMail, parent, child, "already accepted item");
+                conductor.QueueMailbox(child);
+                await deliveryWaiting.Task.WaitAsync(bound);
+            }
+
+            Interlocked.Exchange(ref pauseNextList, 1);
+            var inFlightList = IsListed();
+            await secondListPage.Task.WaitAsync(bound);
+            releaseNew.TrySetResult();
+            await confirming.Task.WaitAsync(bound);
+            releaseList.TrySetResult();
+            Assert.IsFalse(await inFlightList, "an older list must drop the child it collected on the first page");
+            var forward = conductor.Feed(child).ForwardGate;
+            Assert.IsTrue(await forward.WaitAsync(bound));
+            try
+            {
+                await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = child });
+                Assert.IsFalse(await IsListed(), "the list proceeds because a pending spawn's cancel is ignored");
+            }
+            finally { forward.Release(); }
+            lock (target.Methods)
+                CollectionAssert.DoesNotContain(target.Methods, AcpMethods.Agent.SessionCancel);
+            Assert.IsNull(conductor.Store.Get(child)?.Hold, "a pending spawn cannot acquire a user hold");
+            var promptError = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PromptAsync(client, child, "direct input").WaitAsync(bound));
+            StringAssert.Contains(promptError.Message, "spawn confirmation");
+            var mailError = await Assert.ThrowsExactlyAsync<JsonRpcException>(Send);
+            StringAssert.Contains(mailError.Message, "Retry after the spawn completes");
+            Assert.IsNull(conductor.ReplyMailbox.Find(pendingMail));
+            Assert.IsTrue(prompts.IsEmpty);
+
+            decision.TrySetResult(new SelectedPermissionOutcome { OptionId = allow ? "start" : "decline" });
+            if (allow)
+            {
+                Assert.AreEqual(child, (string?)(await spawn.WaitAsync(bound))?["sessionId"]);
+                Assert.IsTrue(await IsListed());
+                Assert.AreEqual("accepted", (string?)(await Send())?["status"]);
+                await LinkHarness.Until(() => prompts.Count == 2, "initial prompt followed by retried mail").WaitAsync(bound);
+                StringAssert.EndsWith(prompts.First(), "\ninitial item");
+                StringAssert.Contains(prompts.Last(), "next item");
+            }
+            else
+            {
+                await cleanupStarted.Task.WaitAsync(bound);
+                Assert.AreEqual(0, conductor.Feed(child).TurnGate.CurrentCount, "cleanup still owns the child's turn gate");
+                releaseDelivery.TrySetResult();
+                releaseCleanup.TrySetResult();
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => spawn.WaitAsync(bound));
+                await LinkHarness.Until(() => (bool?)conductor.ReplyMailbox.Find(waitingMail)?["delivered"] == true,
+                    "waiting mail settled").WaitAsync(bound);
+                Assert.IsNotNull(conductor.ReplyMailbox.Find(waitingMail)?["error"]);
+                Assert.IsTrue(prompts.IsEmpty);
+                Assert.IsFalse(await IsListed());
+            }
+        }
+        finally
+        {
+            releaseNew.TrySetResult();
+            decision.TrySetResult(new RequestPermissionOutcomeCancelled());
+            releaseDelivery.TrySetResult();
+            releaseCleanup.TrySetResult();
+            releaseList.TrySetResult();
+            try { await spawn.WaitAsync(bound); } catch (JsonRpcException) { }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task WithdrawnSpawnCleansUpWhileDiscoveredTurnWaitsForPermission(bool idAlreadyKnown)
+    {
+        const string child = "kimi-1";
+        var bound = TimeSpan.FromSeconds(15);
+        var allocated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNew = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turnAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turnDecision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true)
+        {
+            BeforeNew = async _ =>
+            {
+                allocated.TrySetResult();
+                await releaseNew.Task.WaitAsync(bound);
+            },
+            DuringPrompt = (agent, id) => agent.Rpc.RequestAsync<RequestPermissionRequest, RequestPermissionResponse>(
+                AcpMethods.Client.SessionRequestPermission, new RequestPermissionRequest
+                {
+                    SessionId = id,
+                    ToolCall = new ToolCallUpdate { ToolCallId = "discovered-turn-approval", Title = "Continue the turn" },
+                    Options = [new PermissionOption { OptionId = "continue", Name = "Continue", Kind = PermissionOptionKind.AllowOnce }],
+                }),
+        };
+        await using var conductor = Conductor(claude.Adapter, kimi.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(client, "claude", "Coordinate");
+        client.Approve = request =>
+        {
+            if (request.SessionId != child) return Start(request);
+            turnAsked.TrySetResult();
+            return turnDecision.Task;
+        };
+        using var withdrawn = new CancellationTokenSource();
+        var spawn = conductor.SpawnAsync(new JsonRpcRequest(JsonValue.Create(1)!, GorynychProtocol.MethodSpawn, new JsonObject
+        {
+            ["agent"] = "kimi", ["prompt"] = "initial item",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = claude.Tokens[parent] },
+        }), withdrawn.Token);
+        Task? running = null;
+        try
+        {
+            await allocated.Task.WaitAsync(bound);
+            var list = await client.Rpc.RequestAsync<ListSessionsRequest, ListSessionsResponse>(AcpMethods.Agent.SessionList,
+                new ListSessionsRequest()).WaitAsync(bound);
+            Assert.IsTrue(list.Sessions.Any(s => s.SessionId == child));
+            running = PromptAsync(client, child, "earlier input");
+            await turnAsked.Task.WaitAsync(bound);
+            if (idAlreadyKnown)
+            {
+                releaseNew.TrySetResult();
+                await Until(() => conductor.Store.Get(child)?.PendingSpawn == true, "pending spawn");
+            }
+
+            await withdrawn.CancelAsync();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => spawn.WaitAsync(bound));
+            releaseNew.TrySetResult();
+            await LinkHarness.Until(() => conductor.Store.Get(child) is null, "abandoned child removed").WaitAsync(bound);
+            CollectionAssert.Contains(kimi.CallsFor(child).ToArray(), AcpMethods.Agent.SessionClose);
+            CollectionAssert.Contains(kimi.CallsFor(child).ToArray(), AcpMethods.Agent.SessionDelete);
+            Assert.IsFalse(turnDecision.Task.IsCompleted, "cleanup did not wait for the user to answer the earlier turn");
+        }
+        finally
+        {
+            releaseNew.TrySetResult();
+            turnDecision.TrySetResult(new RequestPermissionOutcomeCancelled());
+            if (running is not null)
+                try { await running.WaitAsync(bound); }
+                catch (JsonRpcException) { } // The session may have been deleted while the prompt was waiting.
+            try { await spawn.WaitAsync(bound); }
+            catch (OperationCanceledException) when (withdrawn.IsCancellationRequested) { }
+        }
+    }
+
+    [TestMethod]
     [DataRow(true, "missing")]
     [DataRow(false, "full")]
     public async Task UnsupportedMode_FailsWithChoices_AndDiscardsTheChild(bool reportsModes, string mode)
