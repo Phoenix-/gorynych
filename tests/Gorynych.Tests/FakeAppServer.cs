@@ -119,6 +119,7 @@ sealed class FakeAppServer
 
     /// <summary>When set, <c>turn/start</c> answers only once it completes.</summary>
     public TaskCompletionSource? HoldTurnStart { get; set; }
+    public TaskCompletionSource? HoldSharedPeerTurn { get; set; }
 
     /// <summary>When set, <c>account/rateLimits/read</c> answers only once it completes.</summary>
     public TaskCompletionSource? HoldAccountRateLimits { get; set; }
@@ -540,6 +541,8 @@ sealed class FakeAppServer
             ["type"] = "userMessage", ["id"] = $"{turnId}-u", ["clientId"] = p["clientUserMessageId"]?.DeepClone(),
             ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = shown }),
         });
+        if (text.Contains("shared-peer-gate", StringComparison.Ordinal) && HoldSharedPeerTurn is { } sharedGate)
+            await sharedGate.Task;
         var answer = "ok";
         if (text.Contains("peer-empty", StringComparison.Ordinal)) answer = "";
         if (text.Contains("think"))

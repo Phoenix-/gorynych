@@ -20,11 +20,11 @@ internal sealed record ReportDeliveryClaim(string AttemptId, string Parent, stri
 // Created only by a negotiated trusted producing host; null means unknown, never no-reply.
 internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, string Stream, string? AcceptedMessageId);
 internal sealed record ReportReceipt(string ReportId, string Status, bool Created = false);
-internal sealed record ReportSteeredMessage(string MessageId, string Sender);
+internal sealed record ReportSteeredMessage(string MessageId, string Sender, string? AssignmentId = null, string? AssignmentGeneration = null);
 internal sealed record ReportPage(string ReportId, ReportIdentity Identity, string Text, string? NextCursor, string Status,
     string? DispositionReason, string Outcome, string? Error, bool HasText, string? IncompleteReason, long TotalBytes,
     string? CaptureConfidenceReason = null, ReportDeliveryClaim? Delivery = null, string CancelReason = "unknown",
-    IReadOnlyList<ReportSteeredMessage>? SteeredMessages = null)
+    IReadOnlyList<ReportSteeredMessage>? SteeredMessages = null, bool SharedSteerUnconfirmed = false)
 {
     internal string NativeOutcome => Identity.Cause == ReportCause.Native && Outcome == "cancelled" ? "interrupted" : Outcome;
 }
@@ -161,7 +161,7 @@ internal sealed partial class ReportStore
             i.TurnKey != $"peer:{peer.Sequence}:{peer.MessageId}" || i.PromptId != $"service-peer-{peer.Sequence}-{peer.MessageId}"))
             throw new ArgumentException("Invalid exact peer report route");
         if (!Enum.IsDefined(i.Cause)) throw new ArgumentException("Invalid report cause");
-        if (i.AssignmentOutcome is not null && (i.Cause != ReportCause.Native || i.AssignmentOutcome is not ("completed" or "failed" or "blocked") ||
+        if (i.AssignmentOutcome is not null && (i.Cause is not (ReportCause.Native or ReportCause.Spawn) || i.AssignmentOutcome is not ("completed" or "failed" or "blocked") ||
             i.AssignmentSummary is null || i.AssignmentSummary.Length > 4096)) throw new ArgumentException("Invalid assignment outcome");
         if (i.AssignmentOutcome is null && i.AssignmentSummary is not null) throw new ArgumentException("Assignment summary requires an outcome");
         if (i.AssignmentRevision is not null && (i.AssignmentOutcome is null || i.AssignmentRevision < 1)) throw new ArgumentException("Invalid assignment revision");
@@ -666,10 +666,14 @@ internal sealed partial class ReportStore
                 var previous = list.OfType<JsonObject>().FirstOrDefault(e => (string?)e["messageId"] == message.MessageId);
                 if (previous is not null)
                 {
-                    if ((string?)previous["sender"] != message.Sender) throw new InvalidOperationException("Conflicting steered message sender");
+                    if ((string?)previous["sender"] != message.Sender || (string?)previous["assignmentId"] != message.AssignmentId ||
+                        (string?)previous["assignmentGeneration"] != message.AssignmentGeneration) throw new InvalidOperationException("Conflicting steered message identity");
                     continue;
                 }
-                list.Add((JsonNode)new JsonObject { ["messageId"] = message.MessageId, ["sender"] = message.Sender });
+                var entry = new JsonObject { ["messageId"] = message.MessageId, ["sender"] = message.Sender };
+                if (message.AssignmentId is not null) entry["assignmentId"] = message.AssignmentId;
+                if (message.AssignmentGeneration is not null) entry["assignmentGeneration"] = message.AssignmentGeneration;
+                list.Add((JsonNode)entry);
             }
             if (item["steeredMessages"] is null) item["steeredMessages"] = list;
             Save(entries);
@@ -767,7 +771,20 @@ internal sealed partial class ReportStore
 
     // Called only after the exact mailbox settlement COW. The original route is never
     // reconstructed from the current host or from the destination session.
-    internal void RetainPeerReport(string id, PeerTurnIdentity route, string incarnation)
+    internal ReportSteeredMessage? SharedParentCandidate(string id)
+    {
+        using (AcquireManifest())
+        {
+            var item = Find(Load(), id); var parent = (string?)item["identity"]?["parent"];
+            if (parent is null || item["parentTwin"] is not null) return null;
+            var entry = (item["steeredMessages"] as JsonArray)?.OfType<JsonObject>().LastOrDefault(e =>
+                (string?)e["sender"] == parent && (string?)e["assignmentId"] is not null && (string?)e["assignmentGeneration"] is not null);
+            return entry is null ? null : new((string)entry["messageId"]!, parent, (string)entry["assignmentId"]!, (string)entry["assignmentGeneration"]!);
+        }
+    }
+
+    internal string? RetainPeerReport(string id, PeerTurnIdentity route, string incarnation, ReportSteeredMessage? shared = null,
+        Func<Func<JsonObject?, bool>, bool>? withCurrentAssignment = null)
     {
         ValidateId(id);
         if (!Guid.TryParseExact(incarnation, "N", out _) || incarnation != incarnation.ToLowerInvariant())
@@ -781,12 +798,55 @@ internal sealed partial class ReportStore
             if (status == "retained")
             {
                 if ((string?)item["peerMailboxIncarnation"] != incarnation) throw new InvalidOperationException("Peer retained incarnation conflicts");
-                return;
+                if (shared is null || item["parentTwin"] is not null) return (string?)item["parentTwin"];
             }
-            if (status != "pending") throw new InvalidOperationException("Peer report is not pending");
+            else if (status != "pending") throw new InvalidOperationException("Peer report is not pending");
+            string? twinId = null;
+            bool SaveShared(JsonObject? assignment)
+            {
+                if (identity.Parent != shared.Sender || shared.AssignmentId is null || shared.AssignmentGeneration is null ||
+                    !(item["steeredMessages"] as JsonArray ?? []).OfType<JsonObject>().Any(e =>
+                        (string?)e["messageId"] == shared.MessageId && (string?)e["sender"] == shared.Sender &&
+                        (string?)e["assignmentId"] == shared.AssignmentId && (string?)e["assignmentGeneration"] == shared.AssignmentGeneration))
+                    throw new InvalidOperationException("Shared parent evidence does not match report");
+                if (entries.Count >= recordLimit || entries.OfType<JsonObject>().Count(Pinned) >= pinnedLimit)
+                {
+                    ServiceLog.Warn($"Parent report for peer report {id} dropped: report capacity exhausted");
+                    return false;
+                }
+                twinId = AllocateId();
+                // A synthetic delivery is not a second native prompt. Reusing the peer
+                // prompt ID would make terminal recovery find two producing reports.
+                var assignmentOutcome = (string?)assignment?["status"];
+                if (assignmentOutcome is not ("completed" or "failed" or "blocked")) assignmentOutcome = null;
+                var twinIdentity = new ReportIdentity("shared-peer:" + id, identity.Child, identity.Parent, ReportCause.Spawn,
+                    AssignmentId: shared.AssignmentId, MessageId: shared.MessageId, AssignmentGeneration: shared.AssignmentGeneration,
+                    AssignmentOutcome: assignmentOutcome, AssignmentSummary: assignmentOutcome is null ? null : (string?)assignment?["summary"],
+                    AssignmentRevision: assignmentOutcome is null ? null : (long?)assignment?["revision"]);
+                ValidateIdentity(twinIdentity);
+                var twin = new JsonObject { ["id"] = twinId, ["identity"] = Identity(twinIdentity), ["status"] = "pending",
+                    ["producerAck"] = true, ["leaseSlot"] = item["leaseSlot"]!.DeepClone(),
+                    ["created"] = Now().ToUnixTimeMilliseconds(), ["sharedSteerUnconfirmed"] = true };
+                foreach (var key in new[] { "digest", "bodyBytes", "outcome", "hasText", "incompleteReason", "error", "captureConfidenceReason", "exactProducerExit" })
+                    if (item[key] is { } value) twin[key] = value.DeepClone();
+                File.Copy(BodyPath(id), BodyPath(twinId));
+                entries.Add((JsonNode)twin); item["parentTwin"] = twinId;
+                if (Used(entries) > totalLimit)
+                {
+                    entries.Remove(twin); item.Remove("parentTwin"); File.Delete(BodyPath(twinId)); twinId = null;
+                    ServiceLog.Warn($"Parent report for peer report {id} dropped: report capacity exhausted");
+                    return false;
+                }
+                item["peerMailboxIncarnation"] = incarnation; item["status"] = "retained";
+                item["reason"] = "Peer terminal disposition recorded"; item["terminalAt"] = Now().ToUnixTimeMilliseconds();
+                Save(entries);
+                return true;
+            }
+            if (shared is not null && (withCurrentAssignment is null ? SaveShared(null) : withCurrentAssignment(SaveShared))) return twinId;
             item["peerMailboxIncarnation"] = incarnation; item["status"] = "retained";
             item["reason"] = "Peer terminal disposition recorded"; item["terminalAt"] = Now().ToUnixTimeMilliseconds();
             Save(entries);
+            return twinId;
         }
     }
 
@@ -938,7 +998,8 @@ internal sealed partial class ReportStore
             return new(id, IdentityFrom(item["identity"]), Utf8.GetString(data, offset, end - offset), end < data.Length ? $"{id}:{end}" : null,
                 (string)item["status"]!, (string?)item["reason"], ReportTerminalOutcome.Normalize((string)item["outcome"]!)!, (string?)item["error"], (bool)item["hasText"]!, (string?)item["incompleteReason"], data.Length,
                 (string?)item["captureConfidenceReason"], DeliveryFrom(item["delivery"], (string)item["identity"]!["parent"]!), ReportTerminalOutcome.CancelReason((string?)item["outcome"]),
-                (item["steeredMessages"] as JsonArray)?.OfType<JsonObject>().Select(e => new ReportSteeredMessage((string)e["messageId"]!, (string)e["sender"]!)).ToArray());
+                (item["steeredMessages"] as JsonArray)?.OfType<JsonObject>().Select(e => new ReportSteeredMessage((string)e["messageId"]!, (string)e["sender"]!, (string?)e["assignmentId"], (string?)e["assignmentGeneration"])).ToArray(),
+                (bool?)item["sharedSteerUnconfirmed"] == true);
         }
     }
 }

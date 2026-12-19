@@ -140,6 +140,74 @@ public sealed class ReportStoreTests
     }
 
     static ReportIdentity Identity(string turn) => new(turn, "child", "parent", ReportCause.Delegation, "prompt", "assignment", "message");
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void PeerRetentionCreatesAtMostOneSharedParentReportAndSurvivesReopen(bool capacityAvailable)
+    {
+        var directory = TestDirs.New();
+        ReportStore Open() => new(directory, bodyLimit: 1024, totalLimit: 1024 * 1024, recordLimit: capacityAvailable ? 5 : 1, pinnedLimit: capacityAvailable ? 5 : 1);
+        var store = Open();
+        var route = new PeerTurnIdentity("request", 17, "peer", "child", "service-peer-17-request");
+        var id = store.Reserve(new ReportIdentity("peer:17:request", "child", "parent", ReportCause.Peer,
+            PromptId: route.PromptId, MessageId: route.MessageId, HostId: "host", HostGeneration: "host-generation", PeerRoute: route)).ReportId;
+        var message = new ReportSteeredMessage("steer", "parent", "assignment", "generation");
+        Assert.IsTrue(store.TryRecordSteeredMessages(id, [message, new("other", "parent", "assignment", "generation")]));
+        using (var capture = Sealed(store, id, "handoff"))
+        {
+            store.RecordProducerEvidence(id, "host", "ended", null, null);
+            store.Commit(id, capture);
+        }
+        store.AcknowledgeProducer(id);
+        var incarnation = Guid.NewGuid().ToString("N");
+        var twin = store.RetainPeerReport(id, route, incarnation, store.SharedParentCandidate(id));
+        Assert.AreEqual("retained", store.GetReport(id).Status);
+        if (!capacityAvailable) { Assert.IsNull(twin); return; }
+        Assert.IsNotNull(twin);
+        store = Open();
+        Assert.IsNull(store.SharedParentCandidate(id));
+        Assert.AreEqual(twin, store.RetainPeerReport(id, route, incarnation));
+        var parent = store.Read(twin, "parent");
+        Assert.AreEqual("handoff", parent.Text);
+        Assert.AreEqual("pending", parent.Status);
+        Assert.AreEqual("assignment", parent.Identity.AssignmentId);
+        Assert.AreEqual("generation", parent.Identity.AssignmentGeneration);
+        Assert.IsTrue(parent.SharedSteerUnconfirmed);
+        Assert.AreEqual(1, store.FindByPrompt("child", route.PromptId).Length, "the synthetic report is not another native producer");
+        Assert.AreEqual(2, store.List("parent").Items.Count);
+    }
+
+    [TestMethod]
+    public void PeerSharedParentCandidateRequiresParentAndAssignment()
+    {
+        var store = new ReportStore(TestDirs.New());
+        var route = new PeerTurnIdentity("request", 17, "peer", "child", "service-peer-17-request");
+        var id = store.Reserve(new ReportIdentity("peer:17:request", "child", null, ReportCause.Peer,
+            PromptId: route.PromptId, MessageId: route.MessageId, PeerRoute: route)).ReportId;
+        store.TryRecordSteeredMessages(id, [new("steer", "parent", "assignment", "generation")]);
+        Assert.IsNull(store.SharedParentCandidate(id));
+    }
+
+    [TestMethod]
+    public void SharedPeerReportSkipsObsoleteAssignmentWithoutBlockingPeer()
+    {
+        var store = new ReportStore(TestDirs.New());
+        var route = new PeerTurnIdentity("request", 17, "peer", "child", "service-peer-17-request");
+        var id = store.Reserve(new ReportIdentity("peer:17:request", "child", "parent", ReportCause.Peer,
+            PromptId: route.PromptId, MessageId: route.MessageId, HostId: "host", HostGeneration: "host-generation", PeerRoute: route)).ReportId;
+        store.TryRecordSteeredMessages(id, [new("steer", "parent", "assignment", "old-generation")]);
+        using (var capture = Sealed(store, id, "handoff"))
+        {
+            store.RecordProducerEvidence(id, "host", "ended", null, null);
+            store.Commit(id, capture);
+        }
+        store.AcknowledgeProducer(id);
+        var result = store.RetainPeerReport(id, route, Guid.NewGuid().ToString("N"), store.SharedParentCandidate(id), _ => false);
+        Assert.IsNull(result);
+        Assert.AreEqual("retained", store.GetReport(id).Status);
+        Assert.AreEqual(1, store.List("parent").Items.Count);
+    }
     static ReportCapture Sealed(ReportStore store, string id, string text)
     {
         var capture = store.OpenCapture(id);

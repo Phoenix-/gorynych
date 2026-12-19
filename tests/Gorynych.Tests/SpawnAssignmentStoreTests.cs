@@ -62,6 +62,25 @@ public sealed class SpawnAssignmentStoreTests
     }
 
     [TestMethod]
+    [DataRow("completed")]
+    [DataRow("failed")]
+    public void ReportSnapshotAcceptsTerminalGenerationButRejectsItAfterReopen(string outcome)
+    {
+        var (store, _) = New();
+        var generation = (string)store.FindSpawnAssignment("assignment", "parent")!["generation"]!;
+        store.TransitionSpawnAssignment("child", "assignment", "child", 1, "finish", outcome, "done", generation: generation);
+        Assert.IsTrue(store.WithCurrentSpawnAssignment("child", "parent", "assignment", generation, state =>
+        {
+            Assert.AreEqual(outcome, (string?)state["status"]);
+            Assert.AreEqual("done", (string?)state["summary"]);
+            Assert.AreEqual(2L, (long?)state["revision"]);
+            return true;
+        }));
+        store.ContinueSpawnAssignment("child", "parent");
+        Assert.IsFalse(store.WithCurrentSpawnAssignment("child", "parent", "assignment", generation, _ => true));
+    }
+
+    [TestMethod]
     public void AcceptedMessageSurvivesSubsequentCompletion()
     {
         var (store, _) = New(); var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json")));

@@ -564,7 +564,9 @@ public sealed partial class Conductor
                         var report = reports.FindByPrompt(recipient, turn.PromptId)
                             .SingleOrDefault(r => r.Identity.HostId == p7Host && r.Status == "reserved");
                         if (report is not null)
-                            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, ReportMailboxSender(e))).ToArray());
+                            reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, ReportMailboxSender(e),
+                                (bool?)e["spawnAssignment"] == true ? (string?)e["assignmentId"] : null,
+                                (bool?)e["spawnAssignment"] == true ? (string?)e["assignmentGeneration"] : null)).ToArray());
                         mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position, AwaitingResponse: true));
                         recorded = true;
                     }

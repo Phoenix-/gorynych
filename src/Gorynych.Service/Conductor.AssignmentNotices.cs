@@ -21,10 +21,11 @@ public sealed partial class Conductor
         return recovered;
     }
 
-    bool RetainNativeReportWhenNoticeAlreadyQueued(ReportInfo report)
+    bool RetainReportWhenNoticeAlreadyQueued(ReportInfo report)
     {
         var identity = report.Identity;
-        if (identity.Cause != ReportCause.Native || identity.AssignmentOutcome is null ||
+        if (!(identity.Cause == ReportCause.Native || identity.Cause == ReportCause.Spawn &&
+              identity.TurnKey.StartsWith("shared-peer:", StringComparison.Ordinal)) || identity.AssignmentOutcome is null ||
             identity.AssignmentId is not { } assignment || identity.AssignmentGeneration is not { } generation) return false;
         lock (nativeParentNoticeGate)
         {

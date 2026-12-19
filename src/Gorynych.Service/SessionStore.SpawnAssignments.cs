@@ -136,6 +136,20 @@ public sealed partial class SessionStore
         }
     }
 
+    // Report publication must see one current generation and its outcome atomically,
+    // including terminal states. The report lock is taken before this session lock.
+    internal bool WithCurrentSpawnAssignment(string child, string parent, string id, string generation, Func<JsonObject, bool> publish)
+    {
+        lock (writeGate) lock (gate)
+        {
+            sqlite.EnsureCertain();
+            if (!records.TryGetValue(child, out var record) || record.Deleted || record.ParentSessionId != parent ||
+                record.SpawnAssignment is not JsonObject state || (string?)state["assignmentId"] != id ||
+                (string?)state["parent"] != parent || (string?)state["child"] != child || (string?)state["generation"] != generation) return false;
+            return publish(SpawnView(state));
+        }
+    }
+
     internal bool ClaimSpawnAssignment(string child, string id, string promptId, string? reportId = null) => ChangeSpawn(child, (candidate, state) =>
     {
         if ((string?)state["assignmentId"] != id) throw new InvalidOperationException("Spawn assignment identity mismatch");

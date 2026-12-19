@@ -316,6 +316,15 @@ public sealed partial class Conductor
         return true;
     }
 
+    void RetainPeerAndSharedParent(ReportInfo info, PeerTurnIdentity route, string incarnation)
+    {
+        var candidate = reports.SharedParentCandidate(info.ReportId);
+        var twin = reports.RetainPeerReport(info.ReportId, route, incarnation, candidate,
+            candidate is null ? null : save => store.WithCurrentSpawnAssignment(info.Identity.Child, candidate.Sender,
+                candidate.AssignmentId!, candidate.AssignmentGeneration!, save));
+        if (twin is not null) QueueReportDelivery(twin);
+    }
+
     async Task DeliverReportAsync(string id, CancellationToken ct)
     {
         var info = reports.GetReport(id);
@@ -327,6 +336,8 @@ public sealed partial class Conductor
             if (recovery is null && (info.ProducerEvidence != "sealed" || info.CaptureConfidenceReason is not null)) return;
             if (info.Status == "retained")
             {
+                if (info.PeerMailboxIncarnation is { } retainedIncarnation)
+                    RetainPeerAndSharedParent(info, peerIdentity, retainedIncarnation);
                 if (!info.PeerMailboxAck && info.PeerMailboxIncarnation is { } incarnation)
                 {
                     BeforePeerRetentionAckForTests?.Invoke();
@@ -363,7 +374,7 @@ public sealed partial class Conductor
             if (settlementState == "automatic_reply_attempted" && settled["machineOrigin"] is JsonObject machineOrigin && (string?)settled["resultText"] is { } resultText)
                 await SendMachineTurnResultAsync(peerIdentity, machineOrigin, resultText, ct);
             AfterPeerMailboxSettlementForTests?.Invoke();
-            reports.RetainPeerReport(id, peerIdentity, mailboxIncarnation);
+            RetainPeerAndSharedParent(info, peerIdentity, mailboxIncarnation);
             AfterPeerRetainedForTests?.Invoke();
             BeforePeerRetentionAckForTests?.Invoke();
             if (mailbox.AcknowledgePeerRetained(peerIdentity, id, mailboxIncarnation))
@@ -387,7 +398,7 @@ public sealed partial class Conductor
             info = reports.GetReport(id);
         }
         if (info.Status != "pending" || !info.ProducerAck) return;
-        if (RetainNativeReportWhenNoticeAlreadyQueued(info)) return;
+        if (RetainReportWhenNoticeAlreadyQueued(info)) return;
         if (RetainCoordinatorReport(info)) return;
         var parentId = info.Identity.Parent;
         if (parentId is null) return;

@@ -377,4 +377,4 @@ legacy route; reliable delivery receipts and the new bounded preview envelope ar
 
 Peer-turn replies are enabled by default for negotiated hosted Codex and headless Claude turns. Successful direct messages receive a bounded result unless the exact reply was explicitly accepted; empty turns and automatic answers do not generate another answer. Use `--no-peer-turn-replies` to disable new captures. See [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
 
-A parent-to-own-child message is a delegation whose result reaches the parent through one ordinary child report; an explicit reply may also be sent, while peer-turn settlement applies to non-parent peers.
+A parent-to-own-child message is a delegation whose result reaches the parent through one ordinary child report; an explicit reply may also be sent, while peer-turn settlement applies to non-parent peers. If the parent's message is journaled as steered into a peer-started turn, the peer result and a separate parent report are both produced, subject to the capacity and uncertainty rules in [peer-turn results](delegation-and-task-lifecycle.md#peer-turn-results).
