@@ -217,12 +217,13 @@ public sealed class SessionLifecycleTests
         foreach (var id in new[] { "kimi-with-turn", "kimi-titled", "kimi-unlisted", "kimi-empty" })
             earlier.Update(id, "kimi", r => { r.Cwd = Cwd; r.Draft = true; });
         earlier.Update("kimi-used", "kimi", r => { r.Cwd = Cwd; r.Title = "Used"; });
+        earlier.Update("kimi-pending", "kimi", r => { r.Cwd = Cwd; r.Draft = true; r.PendingSpawn = true; }, durable: true);
         // The mark says draft, but the journal holds a turn.
         Directory.CreateDirectory(Path.Combine(dir, "journal"));
         new SessionJournal(Path.Combine(dir, "journal", SessionJournal.FileNameFor("kimi-with-turn")), 100)
             .Append(AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk { Content = new TextContent { Text = "hi" } })!);
-        var kimi = new LifecycleAgent("kimi", canDelete: true, existing: ["kimi-with-turn", "kimi-titled", "kimi-empty", "kimi-used"],
-            titles: new() { ["kimi-titled"] = "Fix the build" });
+        var kimi = new LifecycleAgent("kimi", canDelete: true, existing: ["kimi-with-turn", "kimi-titled", "kimi-pending", "kimi-empty", "kimi-used"],
+            titles: new() { ["kimi-titled"] = "Fix the build", ["kimi-pending"] = "Pending child" });
         await using var conductor = TestDirs.Conductor(dir, kimi.Adapter);
 
         await conductor.SweepDraftsAsync();
@@ -233,6 +234,8 @@ public sealed class SessionLifecycleTests
         Assert.IsNull(conductor.Store.Get("kimi-empty"));
         Assert.IsFalse(conductor.Store.Get("kimi-with-turn")!.Draft, "a turn in the journal: kept");
         Assert.IsFalse(conductor.Store.Get("kimi-titled")!.Draft, "the agent titled it: kept");
+        Assert.IsTrue(conductor.Store.Get("kimi-pending")!.Deleted, "an interrupted spawn stays hidden despite its native title");
+        CollectionAssert.DoesNotContain(kimi.CallsFor("kimi-pending"), "session/delete");
         Assert.IsTrue(conductor.Store.Get("kimi-unlisted")!.Deleted, "not listed, so not shown to be empty: hidden, not deleted");
         Assert.IsFalse(conductor.Store.Get("kimi-used")!.Draft);
     }

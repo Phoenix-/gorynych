@@ -737,8 +737,12 @@ permission confirmation; the normal spawn rules still apply. One `Start` approve
 spawn and its selected permissions. The card shows the native mode's name, ID and description,
 and explicitly says when commands and writes outside the folder run without approval.
 On refusal, cancellation, unsupported mode or switch failure the prepared child is closed and
-deleted when supported, otherwise hidden, without running its task. Only after confirmation
-and verification that the caller still exists is the child published and prompted, as below.
+deleted when supported, otherwise hidden, without running its task. The service marks the child as pending as soon as it receives its session ID. If a
+concurrent native list discovered it before that response, the service hides the imported
+entry at that point. Direct prompts and mailbox admission refuse the pending child until
+the spawn commits. A sender can retry after the spawn completes. The service keeps the
+child's turn gate through cleanup after refusal or cancellation. Confirmation and
+verification that the caller still exists precede publication and the first prompt.
 
 After a child is idle, the person can open it in an ACP client and change its advertised mode
 using `session/set_config_option` (or legacy `session/set_mode`); the service forwards the

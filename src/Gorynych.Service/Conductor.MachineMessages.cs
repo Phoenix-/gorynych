@@ -253,6 +253,7 @@ public sealed partial class Conductor
                 throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived; the hold notice was not delivered.");
             if (current is not { Deleted: false, Archived: false })
                 throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"session_id {target} on machine \"{MachineName}\" is archived or no longer exists. Check list_agents.");
+            if (current.PendingSpawn) throw PendingSpawnError(target);
         }
         CheckTarget();
         if (BeforeMachineMessageUseForTests is { } beforeUse) await beforeUse();

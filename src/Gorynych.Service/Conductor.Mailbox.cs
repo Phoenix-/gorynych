@@ -399,7 +399,9 @@ public sealed partial class Conductor
                 var needForward = false;
                 lock (holdAdmissionGate)
                 {
-                    if (liftingSend && store.Get(target)?.Hold is { Owner: "parent" } hold && hold.Parent == sender)
+                    var current = recipientHost is null ? null : store.Get(target);
+                    if (current is { PendingSpawn: true }) throw PendingSpawnError(target);
+                    if (liftingSend && current?.Hold is { Owner: "parent" } hold && hold.Parent == sender)
                     {
                         if (forward is null) needForward = true;
                         else lift = true;
@@ -813,7 +815,8 @@ public sealed partial class Conductor
         try
         {
             if (Draining) return; // still queued; the next service resumes it
-            if (feed.Retired || store.Get(recipient) is not { Deleted: false }) throw NotFound(recipient);
+            if (feed.Retired || store.Get(recipient) is not { Deleted: false } recipientRecord) throw NotFound(recipient);
+            if (recipientRecord.PendingSpawn) throw PendingSpawnError(recipient);
             if (feed.ReadOnly is { } readOnly) throw new JsonRpcException(JsonRpcException.InvalidRequest, readOnly.Reason);
             if (item["machineOrigin"] is not null && (store.Get(recipient)?.Archived == true || (InFullAccess(recipient) && (bool?)item["machineOrigin"]?["fullAccess"] != true)))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "Remote delivery refused: the target is archived or in full access.");
@@ -896,8 +899,10 @@ public sealed partial class Conductor
             if (!forwardHeld) { await feed.ForwardGate.WaitAsync(ct); forwardHeld = true; }
             try
             {
-                if (store.Get(recipient)?.Hold is not null) return;
-                if (feed.Retired || store.Get(recipient) is not { Deleted: false }) throw NotFound(recipient);
+                var currentRecipient = store.Get(recipient);
+                if (currentRecipient?.Hold is not null) return;
+                if (feed.Retired || currentRecipient is not { Deleted: false }) throw NotFound(recipient);
+                if (currentRecipient.PendingSpawn) throw PendingSpawnError(recipient);
             RetrySpawnAdmission:
                 ct.ThrowIfCancellationRequested();
                 if (unreadBatch is null && (bool?)item["spawnAssignment"] == true)

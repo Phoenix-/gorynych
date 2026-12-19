@@ -2404,7 +2404,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         new ListSessionsRequest { Cwd = request.Cwd, Cursor = cursor }, ct);
                     foreach (var s in r.Sessions)
                     {
-                        if (removed.ContainsKey(s.SessionId) || store.Get(s.SessionId) is { Draft: true } or { Deleted: true }) continue;
+                        if (removed.ContainsKey(s.SessionId) || store.Get(s.SessionId) is { Listed: false }) continue;
                         var record = store.Update(s.SessionId, host.Name, rec =>
                         {
                             var discovered = rec.Cwd.Length == 0;
@@ -2416,7 +2416,7 @@ public sealed partial class Conductor : IAsyncDisposable
                             // service sees moves it on.
                             else if (discovered) rec.UpdatedAt = DateTimeOffset.UnixEpoch;
                         });
-                        if (record is not null && (includeArchived || !record.Archived)) found[s.SessionId] = Describe(record, s);
+                        if (record is { Listed: true } && (includeArchived || !record.Archived)) found[s.SessionId] = Describe(record, s);
                     }
                     cursor = r.NextCursor;
                     if (cursor is null) { asked.Add(host.Name); break; }
@@ -2429,7 +2429,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         foreach (var r in store.All())
         {
-            if (found.ContainsKey(r.SessionId) || r.Draft || r.Deleted || (r.Archived && !includeArchived)) continue;
+            if (found.ContainsKey(r.SessionId) || !r.Listed || (r.Archived && !includeArchived)) continue;
             // A scoped client sees its whole native family: a session another member owns (a child
             // spawned on codex, seen from codex-acp) is the same native session, and opening it here
             // switches its owner. Only an agent this list asked can say it no longer has a session.
@@ -3101,11 +3101,14 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task<SessionRecord> FindAsync(string sessionId, CancellationToken ct)
     {
         var known = store.Get(sessionId);
-        if (known is { Deleted: false }) return known;
-        if (known is null) await ListAsync(new ListSessionsRequest(), ct);
-        return store.Get(sessionId) is { Deleted: false } found
-            ? found
-            : throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Unknown session {sessionId}");
+        if (known is null)
+        {
+            await ListAsync(new ListSessionsRequest(), ct);
+            known = store.Get(sessionId);
+        }
+        if (known is not { Deleted: false }) throw NotFound(sessionId);
+        if (known.PendingSpawn) throw PendingSpawnError(sessionId);
+        return known;
     }
 
     /// <summary>
@@ -4077,7 +4080,9 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             ct.ThrowIfCancellationRequested();
-            if (request.Origin is MailboxInsertOrigin && store.Get(request.SessionId)?.Hold is not null)
+            var target = store.Get(request.SessionId);
+            if (target is { PendingSpawn: true }) throw PendingSpawnError(request.SessionId);
+            if (request.Origin is MailboxInsertOrigin && target?.Hold is not null)
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required && feed.ForwardedMailboxTurn != required ||
                 request.RequiredTurnId is { } requiredId && feed.HasEndMark(requiredId)))
@@ -4393,6 +4398,7 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             if (feed.Retired) throw NotFound(record.SessionId); // deleted while this prompt waited for the turn before it
+            if (store.Get(record.SessionId) is { PendingSpawn: true }) throw PendingSpawnError(record.SessionId);
             rpc = await RpcForTurnAsync(record, rpc, ct);
             var caps = HostOf(record).PromptCapabilitiesFor(rpc);
             foreach (var block in prompt.Prompt)
@@ -4494,7 +4500,9 @@ public sealed partial class Conductor : IAsyncDisposable
                     return Cancelled();
                 }
                 // Read the trusted stored assignment at admission, after the turn gates.
-                var assignment = store.Get(record.SessionId)?.SpawnAssignment;
+                var current = store.Get(record.SessionId);
+                if (current is { PendingSpawn: true }) throw PendingSpawnError(record.SessionId);
+                var assignment = current?.SpawnAssignment;
                 var openAssignment = (string?)assignment?["status"] == "open" &&
                     (string?)assignment?["child"] == record.SessionId && (string?)assignment?["parent"] == record.ParentSessionId;
                 report = AdmitReport(record, rpc, promptId!, "user:" + messageId, ReportCause.User,
@@ -5078,6 +5086,9 @@ public sealed partial class Conductor : IAsyncDisposable
 
     static JsonRpcException NotFound(string sessionId) => new(JsonRpcException.ResourceNotFound, $"Unknown session {sessionId}");
 
+    static JsonRpcException PendingSpawnError(string sessionId) => new(JsonRpcException.InvalidRequest,
+        $"Session {sessionId} is waiting for spawn confirmation. Retry after the spawn completes.");
+
     /// <summary>
     /// Ends a draft before anything reaches its agent. The mark must be on disk, since a draft
     /// left in the file is swept at the next start; if it cannot be saved the turn is refused.
@@ -5087,7 +5098,11 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!record.Draft) return record;
         try
         {
-            return store.Update(record.SessionId, record.Agent, r => r.Draft = false, durable: true) ?? throw NotFound(record.SessionId);
+            return store.Update(record.SessionId, record.Agent, r =>
+            {
+                if (r.PendingSpawn) throw PendingSpawnError(record.SessionId);
+                r.Draft = false;
+            }, durable: true) ?? throw NotFound(record.SessionId);
         }
         catch (IOException e)
         {
@@ -5179,6 +5194,8 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Read again under the gate: a client may have attached, prompted or loaded it meanwhile.
             if (store.Get(sessionId) is not { Draft: true, Deleted: false } record) return false;
+            // A live spawn owns its abandonment. The startup sweep handles interrupted spawns.
+            if (record.PendingSpawn && !startupDrafts.Contains(sessionId)) return false;
             // A stopped adapter is not started just to decide a draft: it waits for `start`.
             if (IsStopping(record.Agent)) return false;
             if (feed.Retired || feed.Clients().Length > 0 || feed.Users > 0) return false;
@@ -5189,12 +5206,13 @@ public sealed partial class Conductor : IAsyncDisposable
                 : DraftFate.Hidden;
             switch (fate)
             {
-                case DraftFate.Kept:
+                case DraftFate.Kept when !record.PendingSpawn:
                     store.Update(sessionId, record.Agent, r => r.Draft = false);
                     ServiceLog.Warn($"{record.Agent}: {sessionId} was marked a draft but has history; kept");
                     return false;
+                case DraftFate.Kept:
                 case DraftFate.Hidden:
-                    Forget(feed, record, tombstone: true);
+                    Forget(feed, record, tombstone: true, durable: record.PendingSpawn);
                     ServiceLog.Info($"{record.Agent}: draft {sessionId} hidden, since its agent could not show it was empty");
                     return true;
                 default:
@@ -5224,7 +5242,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Nothing native to delete: the Claude adapter records a session at its first prompt, and
             // Codex writes a thread at its first turn.
             await CloseInAgentAsync(host, rpc, id, ct);
-            return DraftFate.Dropped;
+            return record.PendingSpawn && !host.DraftsNotDurable ? DraftFate.Hidden : DraftFate.Dropped;
         }
         var native = host.CanList ? await FindNativeAsync(rpc, record, ct) : null;
         if (native is not null && !string.IsNullOrEmpty(native.Title)) return DraftFate.Kept; // the agent titled it: it had a turn
@@ -5350,7 +5368,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             store.Update(id, record.Agent, r =>
             {
-                r.Deleted = true; r.Draft = false;
+                r.Deleted = true; r.Draft = false; r.PendingSpawn = false;
                 if ((string?)r.SpawnAssignment?["delivery"] == "queued") r.SpawnAssignment!["delivery"] = "not_started";
             }, durable);
         }
@@ -5807,9 +5825,11 @@ public sealed partial class Conductor : IAsyncDisposable
         var creating = await rpc.StartRequestAsync(AcpMethods.Agent.SessionNew, AcpJson.ToNode(newSession),
             CancellationToken.None);
         JsonNode? created;
+        string id;
         try
         {
             created = await creating.WaitAsync(ct);
+            id = (string?)created?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InternalError, $"{host.Name} created a session without an ID");
             UpstreamAcp.MarkFullAccess(host.Name, created);
         }
         catch (OperationCanceledException)
@@ -5818,7 +5838,11 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 try
                 {
-                    if ((string?)(await creating)?["sessionId"] is { } late) await AbandonNewSessionAsync(host, rpc, late, cwd);
+                    if ((string?)(await creating)?["sessionId"] is { } late)
+                    {
+                        try { MarkSpawnPending(host, late, cwd); }
+                        finally { await AbandonSpawnAsync(host, rpc, Feed(late), cwd, turnHeld: false); }
+                    }
                 }
                 finally
                 {
@@ -5832,16 +5856,18 @@ public sealed partial class Conductor : IAsyncDisposable
             host.DoneOpening(rpc);
             throw;
         }
-        var id = (string?)created?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InternalError, $"{host.Name} created a session without an ID");
-        var feed = Feed(id);
-        await feed.TurnGate.WaitAsync(CancellationToken.None); // a new session's: free
+        SessionFeed? feed = null;
+        var turnHeld = false;
         SessionRecord record;
         try
         {
+            MarkSpawnPending(host, id, cwd);
+            feed = Feed(id);
+            await feed.TurnGate.WaitAsync(CancellationToken.None);
+            turnHeld = true;
             BindToken(token, id);
             if (options.PeerServerCommand is { Count: > 0 } && PeerProofSupported(host, rpc)) managedPeerRoutes[id] = rpc;
             host.MarkLive(id, rpc);
-            host.DoneOpening(rpc);
             feed.CaptureState(created);
             if (configChoices.Count > 0)
             {
@@ -5853,9 +5879,6 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             store.Update(id, host.Name, rec =>
             {
-                // A list that found the session in its agent just now has shown it already: it stays listed.
-                rec.Draft = rec.Cwd.Length == 0;
-                rec.Cwd = cwd;
                 rec.PeerToken = token;
                 rec.ReportToParent = report;
                 if (title is null) return;
@@ -5885,10 +5908,10 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         catch
         {
-            feed.TurnGate.Release();
-            await AbandonNewSessionAsync(host, rpc, id, cwd);
+            await AbandonSpawnAsync(host, rpc, feed ?? Feed(id), cwd, turnHeld);
             throw;
         }
+        finally { host.DoneOpening(rpc); }
         feed.Activity.Begin();
         var wasApproved = approved();
         Track(Task.Run(() => SpawnedTurnAsync(feed, record, parent, prompt, wasApproved)));
@@ -5966,6 +5989,28 @@ public sealed partial class Conductor : IAsyncDisposable
     /// or a client's session/new): closes it in its agent, deletes it there when the agent can (it
     /// never had a turn), and forgets it. If the agent cannot be reached the session stays hidden.
     /// </summary>
+    void MarkSpawnPending(AgentHost host, string id, string cwd)
+    {
+        lock (holdAdmissionGate)
+        {
+            _ = store.Update(id, host.Name, record =>
+            {
+                if (record.Deleted) throw NotFound(id);
+                record.Agent = host.Name;
+                record.Cwd = cwd;
+                record.Draft = true;
+                record.PendingSpawn = true;
+            }, durable: true) ?? throw NotFound(id);
+        }
+    }
+
+    async Task AbandonSpawnAsync(AgentHost host, JsonRpcConnection rpc, SessionFeed feed, string cwd, bool turnHeld)
+    {
+        if (!turnHeld) await feed.TurnGate.WaitAsync(CancellationToken.None);
+        try { await AbandonNewSessionAsync(host, rpc, feed.SessionId, cwd); }
+        finally { feed.TurnGate.Release(); }
+    }
+
     async Task AbandonNewSessionAsync(AgentHost host, JsonRpcConnection rpc, string id, string cwd)
     {
         var record = new SessionRecord { SessionId = id, Agent = host.Name, Cwd = cwd };
