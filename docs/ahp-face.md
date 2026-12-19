@@ -275,7 +275,7 @@ Client actions on a session:
 | `session/isReadChanged` | applied in memory |
 | `session/titleChanged` | refused (`Renaming is not supported yet`) until renaming reaches the native side ([design.md](design.md#sessions-catalog-titles-archive), planned) |
 | `session/activeClientSet`, `session/activeClientRemoved` | applied |
-| `session/configChanged` | echoed at once, then set in the agent; a value the agent refuses goes back by the host ([step 2](#step-2-working-in-sessions)) |
+| `session/configChanged` | echoed at once, then each key the session has is set in the agent; keys it does not have are ignored (kept in the config state, never sent); a value the agent refuses goes back by the host ([step 2](#step-2-working-in-sessions)) |
 | anything else | refused |
 
 A change that waits for the service or an agent is echoed at once rather than once done: an AHP client
@@ -315,8 +315,10 @@ into a fresh state without `serverSeq`; only live actions are numbered.
   one; a late mark of a turn a newer one ended already ends nothing. It ends it so: its
   `gorynych/stopReason` `cancelled` as `chat/turnCancelled`, `gorynych/error` as `chat/error`
   with an error part (`errorType` the code, `message`), any other as `chat/turnComplete`. A new
-  user message ends a turn still open as complete; so does a load whose answer says
-  `gorynych/turn: "idle"`. At a turn's end the face clears the chat's `activity`; AHP's reducer
+  user message ends a turn still open as complete, and a later user message of the same prompt
+  without a `gorynych/promptId` of its own (a steered mailbox message) takes the open turn's
+  prompt ID, so the prompt's end mark ends the turn it opens; a load whose answer says
+  `gorynych/turn: "idle"` ends one too. At a turn's end the face clears the chat's `activity`; AHP's reducer
   itself cancels a tool call still running then.
 - Every turn the face sees begin has a mark of its end: a client's prompt (Zed's bridge gives each
   an ID, and the conductor gives a prompt without one an ID of its own), the agent's own turns, and
@@ -445,7 +447,7 @@ Found, both to fix before the MVP's other parts:
   its own, `sensitiveEditLocations`. The face refuses the whole action for that unknown key, so a
   Mode picked in the composer (Manual) silently never reaches the agent. The face should apply the
   keys the session has and ignore keys it does not (kept in the config state, never sent to the
-  agent), rather than refuse the action.
+  agent), rather than refuse the action. **Fixed in `omp/ahp-f1-f2`.**
 - **F2. A held message released by a user's prompt leaves a turn open forever.** The conductor
   delivers the held mail inside the same ACP prompt as the user's message: two user messages, one
   `gorynych/promptId`. The face takes the second `messageId` for a new turn, completes the user's
@@ -453,7 +455,7 @@ Found, both to fix before the MVP's other parts:
   turn ended already ("is marked already") and ends nothing. The window shows the agent's whole
   answer under the mail and "This is taking a little longer than usual" with a running stop button.
   The end mark of a prompt should end the turn open for that prompt, including turns that the same
-  prompt's later user messages opened.
+  prompt's later user messages opened. **Fixed in `omp/ahp-f1-f2`.**
 
 The spawn's real tool call as the edge (`gorynych/parentToolCallId`, the old step 4's first half),
 one approval for both faces (step 3) and a diff as `fileEdit` come after the MVP, each when a need
@@ -561,10 +563,12 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
     with its name as `title`, its choices as `enum` (groups flattened) with their names and descriptions,
     and `sessionMutable`; but not the option of category `model`. An agent with ACP modes and no config
     option of category `mode` has its modes as `mode`.
-  - `session/configChanged` from a client is echoed at once (see [Sessions](#sessions)), then sets each
-    value in the agent (`session/set_config_option`, or `session/set_mode` for modes); a key or value
-    the session does not have, or a `replace`, is refused; a value the agent refuses goes back. The options the agent
-    says later (`config_option_update`, `current_mode_update`, the answer to a change) change the values
+  - `session/configChanged` from a client is echoed at once (see [Sessions](#sessions)) and applied; each
+    key the session has is then set in the agent (`session/set_config_option`, or `session/set_mode`
+    for modes); a key the session does not have is ignored (kept in the config state, never sent to the
+    agent); a value one of its keys does not take, or a `replace`, is refused; a value the agent
+    refuses goes back. The options the agent says later (`config_option_update`, `current_mode_update`,
+    the answer to a change) change the values
     with `session/configChanged`. AHP 1.0.0 has no action for a config's schema: one that changes reaches
     a client when it subscribes again.
   - The model is AHP's own: the choices of the model option are the agent's `AgentInfo.models` (`id`
