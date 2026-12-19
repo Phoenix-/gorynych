@@ -14,7 +14,8 @@ namespace Gorynych.Service.Ahp;
 /// </summary>
 /// <remarks>
 /// Turns: a user message with a new <c>messageId</c> begins one (its ID the message's <c>gorynych/promptId</c>,
-/// else its <c>messageId</c>); an agent's update with no turn open, or the mark <c>gorynych/agentTurn: "started"</c>,
+/// else its <c>messageId</c>; one without a prompt ID of its own while a prompt's turn is open, a steered mailbox
+/// message, takes that prompt's ID); an agent's update with no turn open, or the mark <c>gorynych/agentTurn: "started"</c>,
 /// begins one of the agent's own (<c>agent-&lt;position&gt;</c>); the mark <c>"ended"</c> ends it by its stop reason
 /// or error, when it is that turn's: the same <c>gorynych/promptId</c>, or none for the agent's own. A turn an
 /// unmarked update began has no mark to end it: the face ends it when the session goes quiet
@@ -284,9 +285,10 @@ internal sealed class ChatModel(ChatState state)
         held = null;
         settling = false; // the session runs one turn at a time: a cancelled one before it is over
         settlingPrompt = null;
+        // A later user message of the same prompt carries no prompt ID of its own (a steered mailbox message): it is the open turn's.
+        var promptId = AhpNames.Text(h.Meta?[GorynychProtocol.MetaPromptId]) ?? turnPromptId;
         if (turn is not null) EndTurn(null, null, live); // a new message ends the turn before it
-        StartTurn(h.TurnId, Message(h.Text.ToString(), h.Meta), h.StartedAt, h.Start, live,
-            AhpNames.Text(h.Meta?[GorynychProtocol.MetaPromptId]), unmarked: false);
+        StartTurn(h.TurnId, Message(h.Text.ToString(), h.Meta), h.StartedAt, h.Start, live, promptId, unmarked: false);
     }
 
     /// <summary>A load said no turn runs: one the replay left open is over.</summary>
