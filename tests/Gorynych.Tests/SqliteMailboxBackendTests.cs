@@ -58,6 +58,32 @@ public sealed class SqliteMailboxBackendTests
         Assert.AreEqual(0, new MailboxStore(db).PendingSteerReadChecks().Count);
     }
     [TestMethod]
+    public void UnreadReplaySequenceSurvivesReopenAndIncreasesAfterEviction()
+    {
+        var db = Path.Combine(TestDirs.New(), "gorynych.db");
+        var clock = new ManualTime();
+        var store = new MailboxStore(db, clock: clock);
+        var first = store.Accept("reused", "sender", "recipient", "first", delivery: "steer");
+        var sequence = (long)first["sequence"]!;
+        var batch = store.SteerCandidates("recipient");
+        Assert.IsTrue(store.ClaimSteerBatch(batch));
+        store.MarkSteerBatchDelivered(batch, "recipient", new("prompt", "host", "position"));
+        store.SettleSteerReadCheck("recipient", "reused", false);
+
+        store = new MailboxStore(db, clock: clock);
+        Assert.AreEqual(sequence, (long?)store.UnreadSteerBatch("recipient", "reused").Single()["sequence"]);
+        store.MarkDelivered("reused", "recipient");
+        clock.Advance(TimeSpan.FromDays(91));
+        store.PruneSqliteHistory();
+
+        store = new MailboxStore(db, clock: clock);
+        Assert.IsNull(store.Find("reused"));
+        Assert.AreEqual(sequence, store.LastSequence);
+        var second = store.Accept("reused", "sender", "recipient", "second", delivery: "steer");
+        Assert.AreEqual(sequence + 1, (long)second["sequence"]!);
+    }
+
+    [TestMethod]
     [DataRow("before")]
     [DataRow("after")]
     public async Task ProcessExitDuringImportIsRecovered(string phase)

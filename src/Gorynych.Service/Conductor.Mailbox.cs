@@ -932,6 +932,9 @@ public sealed partial class Conductor
             var messageId = unreadBatch is not null ? "mailbox-" + unreadBatch : batchCommit ? "inbox-" + (long)item["sequence"]! :
                 assignmentGeneration is null ? "mailbox-" + (long)item["sequence"]! + "-" + id : "delegation-" + assignmentGeneration + "-" + id;
             var sequence = (long)item["sequence"]!;
+            // The original message ID still identifies the steer in the transcript.
+            // The replay turn uses the surviving head's durable sequence.
+            var replaySequence = unreadBatch is null ? null : sequence.ToString(CultureInfo.InvariantCulture);
             var peerEligible = (options.PeerTurnReplies || options.TestPeerTurnRouting) && !batchCommit && assignmentGeneration is null &&
                 (string?)item["delivery"] != "steer" &&
                 item["replyTo"] is null && (bool?)item["peerAutoReply"] != true &&
@@ -940,7 +943,8 @@ public sealed partial class Conductor
                 HostOf(use.Record).RouteOf(recipient) is { } peerLink && peerLink.Rpc == rpc && !rpc.IsClosed &&
                 peerLink.Info.Meta?[GorynychProtocol.CapHostPeerTerminal] is JsonValue peerCap &&
                 peerCap.TryGetValue<bool>(out var peerSupported) && peerSupported;
-            promptId = peerEligible ? $"service-peer-{sequence}-{id}" : ServicePromptId(messageId);
+            promptId = replaySequence is not null ? ServicePromptId("unread-replay-" + replaySequence) :
+                peerEligible ? $"service-peer-{sequence}-{id}" : ServicePromptId(messageId);
             var peerRoute = peerEligible ? new PeerTurnIdentity(id, sequence, sender, recipient, promptId) : null;
             var isDelegation = unreadBatch is null && (bool?)item["delegation"] == true;
             if (!isDelegation && !batchCommit) key = feed.BeginPrompt(promptId);
@@ -984,7 +988,7 @@ public sealed partial class Conductor
                 }
                 var cause = isDelegation ? ReportCause.Delegation :
                     item["replyTo"] is not null ? ReportCause.Reply : ReportCause.Peer;
-                var turnKey = unreadBatch is not null ? "mailbox-unread:" + unreadBatch : peerRoute is not null ? $"peer:{sequence}:{id}" : batchCommit ? "mailbox-batch:" + (long)item["sequence"]! :
+                var turnKey = replaySequence is not null ? "unread-replay:" + replaySequence : peerRoute is not null ? $"peer:{sequence}:{id}" : batchCommit ? "mailbox-batch:" + (long)item["sequence"]! :
                     assignmentGeneration is null ? "mailbox:" + id : "delegation:" + assignmentGeneration + ":" + id;
                 if (peerRoute is not null && options.DeferPeerAdmissionForTests?.Invoke() == true) throw new PeerAdmissionDeferredException();
                 report = AdmitReport(use.Record, rpc, promptId, turnKey, cause,
