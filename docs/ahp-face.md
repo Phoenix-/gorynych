@@ -432,6 +432,29 @@ Its parts, each a branch closed by a live check:
 3. **Steering.** A `chat/pendingMessageSet` of kind steering goes to the conductor as a steer into
    the running turn where its agent takes one, else it stays the next turn, as now.
 
+**Part 1 done: live re-check, 19 December 2026** (VS Code 1.148.0, installed build 44e058b, the
+user's real service with `ahp: on`, an isolated `--user-data-dir`). The window still offers AHP
+`["1.0.0", "0.10.0", "0.9.0"]`. Passed: the host "Connected", all seven agents, 427 root sessions
+grouped by folder, children drawn with tree lines one level under their root, folder pick on the
+host, a Claude ACP session created and prompted, an approval answered in the window (Yes) and the
+file written, a cancel that reaches the agent (its prompt ends a second later), a user's cancel
+holding the session's mail (`held (stopped by the user)`), mail shown as its own turn and answered.
+Found, both to fix before the MVP's other parts:
+- **F1. Options chosen before the first message are lost.** VS Code 1.148 creates the session with
+  `config: {}` and then sends the user's picks in one `session/configChanged` together with a key of
+  its own, `sensitiveEditLocations`. The face refuses the whole action for that unknown key, so a
+  Mode picked in the composer (Manual) silently never reaches the agent. The face should apply the
+  keys the session has and ignore keys it does not (kept in the config state, never sent to the
+  agent), rather than refuse the action.
+- **F2. A held message released by a user's prompt leaves a turn open forever.** The conductor
+  delivers the held mail inside the same ACP prompt as the user's message: two user messages, one
+  `gorynych/promptId`. The face takes the second `messageId` for a new turn, completes the user's
+  turn at once (before its answer), opens `mailbox-<id>`, and the prompt's end mark then finds its
+  turn ended already ("is marked already") and ends nothing. The window shows the agent's whole
+  answer under the mail and "This is taking a little longer than usual" with a running stop button.
+  The end mark of a prompt should end the turn open for that prompt, including turns that the same
+  prompt's later user messages opened.
+
 The spawn's real tool call as the edge (`gorynych/parentToolCallId`, the old step 4's first half),
 one approval for both faces (step 3) and a diff as `fileEdit` come after the MVP, each when a need
 shows.
