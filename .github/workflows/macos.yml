@@ -23,3 +23,10 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet build Gorynych.slnx -c Release
+
+  sqlite-aot:
+    name: SQLite service (osx-arm64)
+    uses: ./.github/workflows/sqlite-aot.yml
+    with:
+      os: macos-latest
+      rid: osx-arm64
