@@ -256,12 +256,160 @@ public sealed class HostUpdateTests
         await LinkHarness.Until(() => WaitingFor(rig, b) is not null, "the old host to be taken back with B");
         await Task.Delay(500);
         CollectionAssert.DoesNotContain(rig.Agent.EventsOf(b), "close:0:" + b, "not moved while its agent waits for an answer");
-        StringAssert.Contains(WaitingFor(rig, b), "asks something");
+        await Prompt(rig, b, "b2");
+        Assert.AreEqual("build-1", rig.BuildOf(b));
+        StringAssert.Contains(WaitingFor(rig, b), "question");
 
         answer.SetResult();
         Assert.AreEqual("allow", (string?)(await asked.WaitAsync(Wait))!["outcome"]!["optionId"], "the answer reached the agent in the old host");
         await LinkHarness.Until(() => rig.Agent.EventsOf(b).Contains("closed:0:" + b), "B to move once answered");
         Assert.AreEqual(0, await rig.HostOf("build-1").Run.WaitAsync(Wait));
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task OpenQuestionAndAgentTurn_WaitsForTurnThenUsesOldHost()
+    {
+        await using var rig = new Rig();
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Zed.Approve = async (_, _) => { await answer.Task; return "allow"; };
+        await rig.Zed.InitializeAsync().WaitAsync(Wait);
+        var sid = await rig.SessionAsync();
+        await Prompt(rig, sid, "b1");
+        var asked = rig.Agent.AgentOf(sid).Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Question(sid));
+        await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "question");
+        await rig.UpdateAsync("build-2");
+        await LinkHarness.Until(() => rig.Service.Feed(sid).Asking == 1, "question reattached");
+        var feed = rig.Service.Feed(sid);
+        Assert.IsTrue(feed.BeginAgentTurn());
+        try
+        {
+            var prompt = rig.Zed.PromptAsync(sid, "b2");
+            await Task.Delay(500);
+            Assert.IsFalse(prompt.IsCompleted);
+            Assert.IsTrue(feed.EndAgentTurn(out _));
+            await prompt.WaitAsync(Wait);
+            Assert.AreEqual("build-1", rig.BuildOf(sid));
+            Assert.IsFalse(asked.IsCompleted);
+        }
+        finally { feed.EndAgentTurn(out _); answer.TrySetResult(); }
+        await asked.WaitAsync(Wait);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task OpenQuestion_OnWholeHost_AllowsPromptWithoutStoppingHost()
+    {
+        await using var rig = new Rig();
+        rig.Agent.Closes = false;
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Zed.Approve = async (_, _) => { await answer.Task; return "allow"; };
+        await rig.Zed.InitializeAsync().WaitAsync(Wait);
+        var sid = await rig.SessionAsync();
+        await Prompt(rig, sid, "b1");
+        var asked = rig.Agent.AgentOf(sid).Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Question(sid));
+        await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "question");
+        await rig.UpdateAsync("build-2");
+        await LinkHarness.Until(() => rig.Service.Feed(sid).Asking == 1, "question reattached");
+        rig.Hold(sid);
+        var prompt = rig.Zed.PromptAsync(sid, "b2");
+        await LinkHarness.Until(() => rig.Zed.Text().Contains("started:b2"), "new turn on the old host");
+        Assert.AreEqual("build-1", rig.BuildOf(sid));
+        Assert.IsFalse(asked.IsCompleted);
+        answer.SetResult();
+        Assert.AreEqual("allow", (string?)(await asked.WaitAsync(Wait))!["outcome"]!["optionId"]);
+        Assert.IsFalse(prompt.IsCompleted);
+        rig.Release(sid);
+        Assert.AreEqual("end_turn", (string?)(await prompt.WaitAsync(Wait))!["stopReason"]);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task CancellingPromptWaitingForAgentTurn_DoesNotCloseOpenQuestion()
+    {
+        await using var rig = new Rig();
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Zed.Approve = async (_, _) => { await answer.Task; return "allow"; };
+        await rig.Zed.InitializeAsync().WaitAsync(Wait);
+        var sid = await rig.SessionAsync();
+        await Prompt(rig, sid, "b1");
+        var asked = rig.Agent.AgentOf(sid).Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Question(sid));
+        await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "question");
+        await rig.UpdateAsync("build-2");
+        await LinkHarness.Until(() => rig.Service.Feed(sid).Asking == 1, "question reattached");
+        var feed = rig.Service.Feed(sid);
+        Assert.IsTrue(feed.BeginAgentTurn());
+        try
+        {
+            using var cancel = new CancellationTokenSource();
+            var pending = rig.Zed.Zed.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
+            {
+                ["sessionId"] = sid, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "b2" }),
+            }, cancel.Token);
+            await LinkHarness.Until(() => feed.PromptsOnTheirWay > 0, "prompt waiting");
+            cancel.Cancel();
+            try { await pending.WaitAsync(Wait); Assert.Fail("prompt was not cancelled"); }
+            catch (OperationCanceledException) { }
+            Assert.IsFalse(asked.IsCompleted);
+        }
+        finally { feed.EndAgentTurn(out _); answer.TrySetResult(); }
+        await asked.WaitAsync(Wait);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task OpenFormFallback_SurvivesTakeoverAndNewPrompt()
+    {
+        await using var rig = new Rig();
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Zed.Approve = async (_, _) => { await answer.Task; return "choice:0"; };
+        await rig.Zed.InitializeAsync().WaitAsync(Wait);
+        var sid = await rig.SessionAsync();
+        await Prompt(rig, sid, "b1");
+        var form = new JsonObject
+        {
+            ["sessionId"] = sid, ["mode"] = "form", ["message"] = "Choose",
+            ["requestedSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject
+                { ["q"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("one", "two") } },
+                ["required"] = new JsonArray("q") },
+        };
+        var asked = rig.Agent.AgentOf(sid).Rpc.SendRequestAsync(AcpMethods.Client.ElicitationCreate, form);
+        await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "form fallback");
+        await rig.UpdateAsync("build-2");
+        await LinkHarness.Until(() => rig.Service.Feed(sid).Asking == 1, "form reattached");
+        await Prompt(rig, sid, "b2");
+        Assert.AreEqual("build-1", rig.BuildOf(sid));
+        Assert.IsFalse(asked.IsCompleted);
+        answer.SetResult();
+        var result = await asked.WaitAsync(Wait);
+        Assert.AreEqual("accept", (string?)result!["action"]);
+        Assert.AreEqual("one", (string?)result["content"]!["q"]);
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task AnswerDuringNewTurn_DoesNotMoveUntilTurnEnds()
+    {
+        await using var rig = new Rig();
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Zed.Approve = async (_, _) => { await answer.Task; return "allow"; };
+        await rig.Zed.InitializeAsync().WaitAsync(Wait);
+        var sid = await rig.SessionAsync();
+        await Prompt(rig, sid, "b1");
+        var asked = rig.Agent.AgentOf(sid).Rpc.SendRequestAsync(AcpMethods.Client.SessionRequestPermission, Question(sid));
+        await LinkHarness.Until(() => { lock (rig.Zed.Approvals) return rig.Zed.Approvals.Count == 1; }, "question");
+        await rig.UpdateAsync("build-2");
+        await LinkHarness.Until(() => rig.Service.Feed(sid).Asking == 1, "question reattached");
+        rig.Hold(sid);
+        var prompt = rig.Zed.PromptAsync(sid, "b2");
+        await LinkHarness.Until(() => rig.Zed.Text().Contains("started:b2"), "new turn on old host");
+        answer.SetResult();
+        Assert.AreEqual("allow", (string?)(await asked.WaitAsync(Wait))!["outcome"]!["optionId"]);
+        Assert.IsFalse(prompt.IsCompleted);
+        CollectionAssert.DoesNotContain(rig.Agent.EventsOf(sid), "close:0:" + sid);
+        rig.Release(sid);
+        await prompt.WaitAsync(Wait);
+        await LinkHarness.Until(() => rig.Agent.EventsOf(sid).Contains("closed:0:" + sid), "move after turn");
     }
 
     /// <summary>What <c>_gorynych/status</c> says keeps the session in a stale host, or null when no stale host has it.</summary>
@@ -279,9 +427,9 @@ public sealed class HostUpdateTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task APromptWhileItsAgentAsksSomethingInAStaleHost_WaitsForTheAnswer_ThenRunsInTheNewHost()
+    public async Task APromptWithAnOpenQuestion_RunsInTheStaleHost_ThenMovesAfterTheAnswer()
     {
-        // A stale host takes no new turn: the prompt waits for what holds the session there, then the session moves.
+        // An open question keeps its session in the old host, but must not block a new turn.
         await using var rig = new Rig();
         var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         rig.Zed.Approve = async (_, _) =>
@@ -298,16 +446,17 @@ public sealed class HostUpdateTests
         await rig.UpdateAsync("build-2");
         await LinkHarness.Until(() => rig.Hosts.Log().Contains("1 questions asked again"), "the old host to ask again");
         var b2 = rig.Zed.PromptAsync(b, "b2");
-        await Task.Delay(500);
-        Assert.IsFalse(b2.IsCompleted, "the prompt waits while the agent asks");
-        Assert.AreEqual(1, rig.Agent.Events.Count(e => e == "prompt:0:" + b), "and went to no host yet");
+        Assert.AreEqual("end_turn", (string?)(await b2.WaitAsync(Wait))!["stopReason"]);
+        Assert.AreEqual(2, rig.Agent.Events.Count(e => e == "prompt:0:" + b), "the prompt ran in the old host");
+        Assert.IsFalse(asked.IsCompleted, "the question remains open");
+        Assert.AreEqual("build-1", rig.BuildOf(b));
 
         answer.SetResult();
         await asked.WaitAsync(Wait);
-        Assert.AreEqual("end_turn", (string?)(await b2.WaitAsync(Wait))!["stopReason"]);
-        Assert.AreEqual("build-2", rig.BuildOf(b), "it ran in the new host");
+        await Prompt(rig, b, "b3");
+        Assert.AreEqual("build-2", rig.BuildOf(b), "the session moved after the question was answered");
         Assert.AreEqual(0, await rig.HostOf("build-1").Run.WaitAsync(Wait));
-        Assert.AreEqual("started:b1 done:b1 started:b2 done:b2 ", HostTests.JournalText(rig.Service, b));
+        Assert.AreEqual("started:b1 done:b1 started:b2 done:b2 started:b3 done:b3 ", HostTests.JournalText(rig.Service, b));
     }
 
     [TestMethod]
