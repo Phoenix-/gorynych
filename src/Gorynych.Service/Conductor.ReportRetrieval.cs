@@ -61,6 +61,7 @@ public sealed partial class Conductor
                 ["cancelReason"] = page.NativeOutcome is "cancelled" or "interrupted" ? page.CancelReason : null,
                 ["incompleteReason"] = page.IncompleteReason, ["captureConfidenceReason"] = page.CaptureConfidenceReason,
                 ["deliveryStatus"] = page.Status, ["deliveryReason"] = page.DispositionReason, ["delivery"] = ReportDeliveryJson(page.Delivery),
+                ["sharedSteerUnconfirmed"] = page.SharedSteerUnconfirmed,
             };
             if (page.SteeredMessages is { } messages)
                 result["steeredMessages"] = new JsonArray(messages.Select(m => (JsonNode)new JsonObject { ["messageId"] = m.MessageId, ["sender"] = m.Sender }).ToArray());
@@ -150,6 +151,7 @@ public sealed partial class Conductor
         }
         var origin = page.Identity.Cause == ReportCause.Native
             ? "The agent started this turn itself, not in reply to a parent message. " : "";
+        if (page.SharedSteerUnconfirmed) origin += "Your message was journaled into this peer-started turn; its receipt by the agent is not confirmed. ";
         if (page.Identity.AssignmentOutcome is { } assignmentOutcome)
             origin += $"Assignment outcome: {assignmentOutcome}; summary: {page.Identity.AssignmentSummary}. ";
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " + origin +

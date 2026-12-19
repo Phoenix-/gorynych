@@ -10,10 +10,10 @@ namespace Gorynych.Tests;
 public sealed class ConductorReportTests
 {
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
-    static async Task<(Conductor Service, InProcessHosts Hosts, TurnAgent Agent, TestClient Client, string Parent, string Child)> Rig(bool capture = true, Action<ReportCapture>? opened = null)
+    static async Task<(Conductor Service, InProcessHosts Hosts, TurnAgent Agent, TestClient Client, string Parent, string Child)> Rig(bool capture = true, Action<ReportCapture>? opened = null, string? data = null)
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent) { CaptureReports = capture, CaptureOpened = opened };
-        var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
+        var service = hosts.Conductor(data ?? TestDirs.New(), agent); hosts.Service = service;
         var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; r.SpawnAssignmentId = "older-assignment"; });
@@ -29,6 +29,80 @@ public sealed class ConductorReportTests
         new JsonObject { ["sessionId"] = child, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }),
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaAssignmentId] = "forged", [GorynychProtocol.MetaOrigin] = "report",
                 [GorynychProtocol.MetaReportId] = Guid.NewGuid().ToString("N") } });
+
+    [TestMethod]
+    public async Task JournaledParentSteerGetsIndependentReportAndPeerResult()
+    {
+        var (service, _, agent, client, parent, child) = await Rig();
+        await using (service) await using (client)
+        {
+            var peer = await HostTests.NewSession(client);
+            service.Store.Update(peer, "turns", r => r.Archived = true);
+            service.Store.Update(child, "turns", r => r.SpawnAssignmentId = null);
+            service.Store.CommitSpawnAssignment(child, "shared-assignment");
+            var generation = (string)service.Store.FindSpawnAssignment("shared-assignment", parent)!["generation"]!;
+            var row = service.ReplyMailbox.Accept("shared-request", peer, child, "question");
+            var sequence = (long)row["sequence"]!;
+            var route = new PeerTurnIdentity("shared-request", sequence, peer, child, $"service-peer-{sequence}-shared-request");
+            Assert.IsTrue(service.ReplyMailbox.TryMarkStarted(route.MessageId, child, sequence, route));
+            service.ReplyMailbox.MarkDelivered(route.MessageId, child);
+            var id = service.ReportStorage.Reserve(new ReportIdentity($"peer:{sequence}:shared-request", child, parent, ReportCause.Peer,
+                PromptId: route.PromptId, MessageId: route.MessageId, HostId: "host", HostGeneration: "host-generation", PeerRoute: route)).ReportId;
+            service.ReportStorage.TryRecordSteeredMessages(id, [new("steer", parent, "shared-assignment", generation)]);
+            using (var capture = service.ReportStorage.OpenCapture(id)) { capture.Append("shared handoff"); capture.Seal("ended"); }
+            service.ReportStorage.RecordProducerEvidence(id, "host", "ended", null, null,
+                new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", null));
+            using (var capture = service.ReportStorage.OpenCapture(id)) service.ReportStorage.Commit(id, capture);
+            service.ReportStorage.AcknowledgeProducer(id);
+            service.QueueReportDeliveries();
+            await LinkHarness.Until(() => service.ReportStorage.GetReport(id).PeerMailboxAck, "peer retained").WaitAsync(Wait);
+            var twin = service.ReportStorage.List(child).Items.Single(r => r.Identity.Cause == ReportCause.Spawn);
+            Assert.AreEqual("pending", twin.Status);
+            Assert.AreEqual(1, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
+            Assert.IsTrue(service.ReportStorage.Read(twin.ReportId, parent).SharedSteerUnconfirmed);
+            service.Store.Update(parent, "turns", r => r.Archived = false);
+            service.QueueReportDeliveries(parent);
+            await LinkHarness.Until(() => service.ReportStorage.GetReport(twin.ReportId).Status == "completed", "parent report delivered").WaitAsync(Wait);
+            Assert.AreEqual(1, agent.Prompts.Count(p => p.Contains(twin.ReportId, StringComparison.Ordinal)));
+            Assert.AreEqual(1, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
+        }
+    }
+
+    [TestMethod]
+    public async Task SharedParentReportSurvivesServiceRestartBeforeDelivery()
+    {
+        var data = TestDirs.New();
+        var (service, hosts, agent, client, parent, child) = await Rig(data: data);
+        var peer = await HostTests.NewSession(client);
+        service.Store.Update(peer, "turns", r => r.Archived = true);
+        service.Store.Update(child, "turns", r => r.SpawnAssignmentId = null);
+        service.Store.CommitSpawnAssignment(child, "restart-assignment");
+        var generation = (string)service.Store.FindSpawnAssignment("restart-assignment", parent)!["generation"]!;
+        var row = service.ReplyMailbox.Accept("restart-request", peer, child, "question");
+        var sequence = (long)row["sequence"]!;
+        var route = new PeerTurnIdentity("restart-request", sequence, peer, child, $"service-peer-{sequence}-restart-request");
+        Assert.IsTrue(service.ReplyMailbox.TryMarkStarted(route.MessageId, child, sequence, route));
+        service.ReplyMailbox.MarkDelivered(route.MessageId, child);
+        var id = service.ReportStorage.Reserve(new ReportIdentity($"peer:{sequence}:restart-request", child, parent, ReportCause.Peer,
+            PromptId: route.PromptId, MessageId: route.MessageId, HostId: "host", HostGeneration: "host-generation", PeerRoute: route)).ReportId;
+        service.ReportStorage.TryRecordSteeredMessages(id, [new("steer", parent, "restart-assignment", generation)]);
+        using (var capture = service.ReportStorage.OpenCapture(id)) { capture.Append("restart handoff"); capture.Seal("ended"); }
+        service.ReportStorage.RecordProducerEvidence(id, "host", "ended", null, null,
+            new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", null));
+        using (var capture = service.ReportStorage.OpenCapture(id)) service.ReportStorage.Commit(id, capture);
+        service.ReportStorage.AcknowledgeProducer(id); service.QueueReportDeliveries();
+        await LinkHarness.Until(() => service.ReportStorage.GetReport(id).PeerMailboxAck, "peer retained").WaitAsync(Wait);
+        var twin = service.ReportStorage.List(child).Items.Single(r => r.Identity.Cause == ReportCause.Spawn);
+        Assert.AreEqual("pending", twin.Status);
+        await client.DisposeAsync(); hosts.Service = null; await service.DisposeAsync();
+        await using var reopened = hosts.Conductor(data, agent); hosts.Service = reopened;
+        reopened.Store.Update(parent, "turns", r => r.Archived = false);
+        reopened.QueueReportDeliveries(parent);
+        await LinkHarness.Until(() => reopened.ReportStorage.GetReport(twin.ReportId).Status == "completed", "parent report delivered after restart").WaitAsync(Wait);
+        Assert.AreEqual(1, agent.Prompts.Count(p => p.Contains(twin.ReportId, StringComparison.Ordinal)));
+        Assert.AreEqual(1, reopened.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
+        Assert.AreEqual(1, reopened.ReportStorage.List(child).Items.Count(r => r.Identity.Cause == ReportCause.Spawn));
+    }
 
     [TestMethod]
     public async Task UserPromptImportsExactFinalAndIgnoresForgedProvenance()
