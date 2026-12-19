@@ -31,7 +31,9 @@ public sealed class ConductorReportTests
                 [GorynychProtocol.MetaReportId] = Guid.NewGuid().ToString("N") } });
 
     [TestMethod]
-    public async Task JournaledParentSteerGetsIndependentReportAndPeerResult()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task JournaledParentSteerGetsIndependentReportAndPeerResult(bool hasPeerProof)
     {
         var (service, _, agent, client, parent, child) = await Rig();
         await using (service) await using (client)
@@ -51,20 +53,21 @@ public sealed class ConductorReportTests
             service.ReportStorage.TryRecordSteeredMessages(id, [new("steer", parent, "shared-assignment", generation)]);
             using (var capture = service.ReportStorage.OpenCapture(id)) { capture.Append("shared handoff"); capture.Seal("ended"); }
             service.ReportStorage.RecordProducerEvidence(id, "host", "ended", null, null,
-                new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", null));
+                hasPeerProof ? new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", null) : null);
             using (var capture = service.ReportStorage.OpenCapture(id)) service.ReportStorage.Commit(id, capture);
             service.ReportStorage.AcknowledgeProducer(id);
             service.QueueReportDeliveries();
             await LinkHarness.Until(() => service.ReportStorage.GetReport(id).PeerMailboxAck, "peer retained").WaitAsync(Wait);
             var twin = service.ReportStorage.List(child).Items.Single(r => r.Identity.Cause == ReportCause.Spawn);
             Assert.AreEqual("pending", twin.Status);
-            Assert.AreEqual(1, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
+            Assert.AreEqual(hasPeerProof ? 1 : 0, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
+            if (!hasPeerProof) Assert.AreEqual("outcome_unknown", (string?)service.ReplyMailbox.Find(route.MessageId)?["peerTurn"]?["state"]);
             Assert.IsTrue(service.ReportStorage.Read(twin.ReportId, parent).SharedSteerUnconfirmed);
             service.Store.Update(parent, "turns", r => r.Archived = false);
             service.QueueReportDeliveries(parent);
             await LinkHarness.Until(() => service.ReportStorage.GetReport(twin.ReportId).Status == "completed", "parent report delivered").WaitAsync(Wait);
             Assert.AreEqual(1, agent.Prompts.Count(p => p.Contains(twin.ReportId, StringComparison.Ordinal)));
-            Assert.AreEqual(1, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
+            Assert.AreEqual(hasPeerProof ? 1 : 0, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
         }
     }
 
@@ -86,6 +89,7 @@ public sealed class ConductorReportTests
         var id = service.ReportStorage.Reserve(new ReportIdentity($"peer:{sequence}:restart-request", child, parent, ReportCause.Peer,
             PromptId: route.PromptId, MessageId: route.MessageId, HostId: "host", HostGeneration: "host-generation", PeerRoute: route)).ReportId;
         service.ReportStorage.TryRecordSteeredMessages(id, [new("steer", parent, "restart-assignment", generation)]);
+        service.Store.TransitionSpawnAssignment(child, "restart-assignment", child, 1, "finish", "completed", "restart result", generation: generation);
         using (var capture = service.ReportStorage.OpenCapture(id)) { capture.Append("restart handoff"); capture.Seal("ended"); }
         service.ReportStorage.RecordProducerEvidence(id, "host", "ended", null, null,
             new PeerProducerEvidence(route.PromptId, "01234567-89ab-cdef-0123-456789abcdef", "stream", null));
@@ -96,6 +100,10 @@ public sealed class ConductorReportTests
         Assert.AreEqual("pending", twin.Status);
         await client.DisposeAsync(); hosts.Service = null; await service.DisposeAsync();
         await using var reopened = hosts.Conductor(data, agent); hosts.Service = reopened;
+        var restoredTwin = reopened.ReportStorage.GetReport(twin.ReportId);
+        Assert.AreEqual("completed", restoredTwin.Identity.AssignmentOutcome);
+        Assert.AreEqual("restart result", restoredTwin.Identity.AssignmentSummary);
+        Assert.AreEqual(2L, restoredTwin.Identity.AssignmentRevision);
         reopened.Store.Update(parent, "turns", r => r.Archived = false);
         reopened.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => reopened.ReportStorage.GetReport(twin.ReportId).Status == "completed", "parent report delivered after restart").WaitAsync(Wait);

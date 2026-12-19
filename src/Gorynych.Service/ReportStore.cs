@@ -161,7 +161,7 @@ internal sealed partial class ReportStore
             i.TurnKey != $"peer:{peer.Sequence}:{peer.MessageId}" || i.PromptId != $"service-peer-{peer.Sequence}-{peer.MessageId}"))
             throw new ArgumentException("Invalid exact peer report route");
         if (!Enum.IsDefined(i.Cause)) throw new ArgumentException("Invalid report cause");
-        if (i.AssignmentOutcome is not null && (i.Cause != ReportCause.Native || i.AssignmentOutcome is not ("completed" or "failed" or "blocked") ||
+        if (i.AssignmentOutcome is not null && (i.Cause is not (ReportCause.Native or ReportCause.Spawn) || i.AssignmentOutcome is not ("completed" or "failed" or "blocked") ||
             i.AssignmentSummary is null || i.AssignmentSummary.Length > 4096)) throw new ArgumentException("Invalid assignment outcome");
         if (i.AssignmentOutcome is null && i.AssignmentSummary is not null) throw new ArgumentException("Assignment summary requires an outcome");
         if (i.AssignmentRevision is not null && (i.AssignmentOutcome is null || i.AssignmentRevision < 1)) throw new ArgumentException("Invalid assignment revision");
@@ -784,7 +784,7 @@ internal sealed partial class ReportStore
     }
 
     internal string? RetainPeerReport(string id, PeerTurnIdentity route, string incarnation, ReportSteeredMessage? shared = null,
-        Func<Func<bool>, bool>? withCurrentAssignment = null)
+        Func<Func<JsonObject?, bool>, bool>? withCurrentAssignment = null)
     {
         ValidateId(id);
         if (!Guid.TryParseExact(incarnation, "N", out _) || incarnation != incarnation.ToLowerInvariant())
@@ -802,7 +802,7 @@ internal sealed partial class ReportStore
             }
             else if (status != "pending") throw new InvalidOperationException("Peer report is not pending");
             string? twinId = null;
-            bool SaveShared()
+            bool SaveShared(JsonObject? assignment)
             {
                 if (identity.Parent != shared.Sender || shared.AssignmentId is null || shared.AssignmentGeneration is null ||
                     !(item["steeredMessages"] as JsonArray ?? []).OfType<JsonObject>().Any(e =>
@@ -817,8 +817,13 @@ internal sealed partial class ReportStore
                 twinId = AllocateId();
                 // A synthetic delivery is not a second native prompt. Reusing the peer
                 // prompt ID would make terminal recovery find two producing reports.
+                var assignmentOutcome = (string?)assignment?["status"];
+                if (assignmentOutcome is not ("completed" or "failed" or "blocked")) assignmentOutcome = null;
                 var twinIdentity = new ReportIdentity("shared-peer:" + id, identity.Child, identity.Parent, ReportCause.Spawn,
-                    AssignmentId: shared.AssignmentId, MessageId: shared.MessageId, AssignmentGeneration: shared.AssignmentGeneration);
+                    AssignmentId: shared.AssignmentId, MessageId: shared.MessageId, AssignmentGeneration: shared.AssignmentGeneration,
+                    AssignmentOutcome: assignmentOutcome, AssignmentSummary: assignmentOutcome is null ? null : (string?)assignment?["summary"],
+                    AssignmentRevision: assignmentOutcome is null ? null : (long?)assignment?["revision"]);
+                ValidateIdentity(twinIdentity);
                 var twin = new JsonObject { ["id"] = twinId, ["identity"] = Identity(twinIdentity), ["status"] = "pending",
                     ["producerAck"] = true, ["leaseSlot"] = item["leaseSlot"]!.DeepClone(),
                     ["created"] = Now().ToUnixTimeMilliseconds(), ["sharedSteerUnconfirmed"] = true };
@@ -837,7 +842,7 @@ internal sealed partial class ReportStore
                 Save(entries);
                 return true;
             }
-            if (shared is not null && (withCurrentAssignment is null ? SaveShared() : withCurrentAssignment(SaveShared))) return twinId;
+            if (shared is not null && (withCurrentAssignment is null ? SaveShared(null) : withCurrentAssignment(SaveShared))) return twinId;
             item["peerMailboxIncarnation"] = incarnation; item["status"] = "retained";
             item["reason"] = "Peer terminal disposition recorded"; item["terminalAt"] = Now().ToUnixTimeMilliseconds();
             Save(entries);

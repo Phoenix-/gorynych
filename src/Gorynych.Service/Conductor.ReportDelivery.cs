@@ -320,7 +320,7 @@ public sealed partial class Conductor
     {
         var candidate = reports.SharedParentCandidate(info.ReportId);
         var twin = reports.RetainPeerReport(info.ReportId, route, incarnation, candidate,
-            candidate is null ? null : save => store.ClaimSpawnContinuation(info.Identity.Child, candidate.Sender,
+            candidate is null ? null : save => store.WithCurrentSpawnAssignment(info.Identity.Child, candidate.Sender,
                 candidate.AssignmentId!, candidate.AssignmentGeneration!, save));
         if (twin is not null) QueueReportDelivery(twin);
     }

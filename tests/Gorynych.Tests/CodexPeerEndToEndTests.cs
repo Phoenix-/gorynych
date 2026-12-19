@@ -12,8 +12,11 @@ namespace Gorynych.Tests;
 public sealed class CodexPeerEndToEndTests
 {
     [TestMethod]
+    [DataRow("open")]
+    [DataRow("completed")]
+    [DataRow("failed")]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task PeerTurnWithParentSteerDeliversBothResults()
+    public async Task PeerTurnWithParentSteerDeliversBothResults(string assignmentOutcome)
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var fake = new FakeAppServer { PeerTurnGuids = true, HoldSharedPeerTurn = release };
@@ -39,11 +42,21 @@ public sealed class CodexPeerEndToEndTests
             await LinkHarness.Until(() => fake.All("turn/start").Any(p => (string?)p["threadId"] == child), "peer turn started").WaitAsync(TimeSpan.FromSeconds(20));
             await Send(parent, "parent-steer", "new direction");
             await LinkHarness.Until(() => (bool?)service.ReplyMailbox.Find("parent-steer")?["delivered"] == true, "parent steer delivered").WaitAsync(TimeSpan.FromSeconds(20));
+            if (assignmentOutcome != "open")
+                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+                    ["source"] = "spawn", ["assignmentId"] = "shared-assignment", ["outcome"] = assignmentOutcome,
+                    ["summary"] = "result of this turn", ["operationId"] = "finish", ["_meta"] = new JsonObject {
+                        [GorynychProtocol.MetaPeerToken] = service.Store.Get(child)!.PeerToken } });
             release.TrySetResult();
             await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(r => r.Identity.Cause == ReportCause.Spawn && r.Identity.MessageId == "parent-steer" && r.Status == "completed"), "parent report delivered").WaitAsync(TimeSpan.FromSeconds(20));
             await LinkHarness.Until(() => (string?)service.ReplyMailbox.Find("peer-request")?["peerTurn"]?["state"] == "automatic_reply_accepted", "peer reply settled").WaitAsync(TimeSpan.FromSeconds(20));
             Assert.AreEqual(1, service.ReplyMailbox.Read(peer, 0, 100, false).Count(e => (string?)e["replyTo"] == "peer-request"));
             Assert.AreEqual(1, service.ReportStorage.List(child).Items.Count(r => r.Identity.Cause == ReportCause.Spawn && r.Identity.MessageId == "parent-steer"));
+            var report = service.ReportStorage.List(child).Items.Single(r => r.Identity.Cause == ReportCause.Spawn && r.Identity.MessageId == "parent-steer");
+            Assert.AreEqual(assignmentOutcome == "open" ? null : assignmentOutcome, report.Identity.AssignmentOutcome);
+            Assert.AreEqual(assignmentOutcome == "open" ? null : "result of this turn", report.Identity.AssignmentSummary);
+            Assert.AreEqual(assignmentOutcome == "open" ? null : 2L, report.Identity.AssignmentRevision);
+            Assert.AreEqual(0, service.ReplyMailbox.Read(parent, 0, 100, false).Count(e => e["assignmentOutcomeNotice"] is not null));
         }
         finally { release.TrySetResult(); }
     }
