@@ -430,6 +430,8 @@ public sealed class SetupActionsTests
         Assert.AreEqual(2, diagnoses);
         CollectionAssert.AreEqual(new[] { "npm:claude-acp", "npm:codex-acp", "task:", "zed", "entries", "start" }, fake.Calls);
         StringAssert.Contains(output.ToString(), "Setup steps completed");
+        var serviceAgents = System.Text.Json.Nodes.JsonNode.Parse(fake.ServiceSettings!)!["agents"]!.AsArray().Select(n => (string)n!).ToArray();
+        CollectionAssert.AreEqual(new[] { "claude-acp", "codex-acp" }, serviceAgents);
         StringAssert.Contains(fake.Settings!, "\"acp-beta\": \"on\"");
         StringAssert.Contains(fake.Settings!, "\"Gorynych: Codex ACP\"");
         StringAssert.Contains(output.ToString(), "all ACP agents");
@@ -439,9 +441,11 @@ public sealed class SetupActionsTests
     public async Task DecliningEachStepMakesNoChanges()
     {
         var fake = new Fake(); var output = new StringWriter();
-        var code = await SetupCommand.RunCoreAsync(new(false, false, false, false, false, null), new StringReader("\n\nn\nn\nn\nn\n"), output, true,
+        var code = await SetupCommand.RunCoreAsync(new(false, false, false, false, false, null), new StringReader("\n\nn\nn\nn\nn\nn\nn\nn\n"), output, true,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(Checks()), actions: fake);
         Assert.AreEqual(0, code); Assert.AreEqual(0, fake.Calls.Count);
+        Assert.IsNull(fake.ServiceSettings);
+        StringAssert.Contains(output.ToString(), "Update service settings? [Y/n]");
         StringAssert.Contains(output.ToString(), "Run this command? [Y/n]");
         StringAssert.Contains(output.ToString(), "Register or update this task? [Y/n]");
         StringAssert.Contains(output.ToString(), "Download and install the Zed fork? [Y/n]");
@@ -524,11 +528,40 @@ public sealed class SetupActionsTests
     public async Task DecliningForkInstallStillAllowsEntriesWithoutAcpBeta()
     {
         var fake = new Fake { Settings = "{}" };
+        var output = new StringWriter();
         var code = await SetupCommand.RunCoreAsync(new(false, true, true, false, false, ["kimi"], true),
-            new StringReader("n\nn\ny\n"), new StringWriter(), true, EmptyDiagnosis, actions: fake);
+            new StringReader("n\nn\nn\ny\nn\n"), output, true, EmptyDiagnosis, actions: fake);
         Assert.AreEqual(0, code);
         CollectionAssert.AreEqual(new[] { "entries" }, fake.Calls);
+        Assert.IsNull(fake.ServiceSettings);
+        StringAssert.Contains(output.ToString(), "Update service settings? [Y/n]");
+        StringAssert.Contains(output.ToString(), "Zed fork skipped.");
+        StringAssert.Contains(output.ToString(), "Apply these Zed settings changes? [Y/n]");
+        StringAssert.Contains(fake.Settings!, "Gorynych: Kimi");
         Assert.IsFalse(fake.Settings!.Contains("acp-beta", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task ServiceAndZedSettingsHaveIndependentConsent(bool acceptService, bool acceptZed)
+    {
+        var fake = new Fake { Zed = "/fake/zed.exe", Settings = "{}" };
+        var input = new StringReader($"n\n{(acceptService ? "y" : "n")}\n{(acceptZed ? "y" : "n")}\nn\n");
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(false, true, true, false, false, ["kimi"], true),
+            input, output, true, EmptyDiagnosis, actions: fake);
+        Assert.AreEqual(0, code);
+        Assert.AreEqual(acceptService, fake.ServiceSettings is not null);
+        Assert.AreEqual(acceptZed, fake.Calls.Contains("entries"));
+        if (acceptZed)
+        {
+            StringAssert.Contains(fake.Settings!, "Gorynych: Kimi");
+            StringAssert.Contains(fake.Settings!, "\"acp-beta\": \"on\"");
+        }
+        else Assert.AreEqual("{}", fake.Settings);
+        StringAssert.Contains(output.ToString(), "Update service settings? [Y/n]");
+        StringAssert.Contains(output.ToString(), "Apply these Zed settings changes? [Y/n]");
     }
 
     [TestMethod]

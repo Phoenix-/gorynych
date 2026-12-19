@@ -14,10 +14,13 @@ irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 |
 The installer checks the nightly archive's checksum and installs or updates Gorynych in
 `%LOCALAPPDATA%\Programs\Gorynych`, then runs `setup`. Setup shows its diagnosis and asks which
 agents to use. It defaults to Claude ACP and Codex ACP when their harnesses are found; Kimi,
-DeepSeek Harness and Oh My Pi can also be chosen when found. It offers to install the checked
-npm adapters, register or update the logon task, download the Zed fork, and add entries to Zed's
-settings. It also offers to add the selected agents to the service's `settings.json`, preserving
-existing agents and other settings; a service restart applies this selection. It then offers to start the service through the task and run doctor again. Setup does
+DeepSeek Harness and Oh My Pi can also be chosen when found. It first offers to add the selection
+to the service's `settings.json`, preserving existing agents and other settings; a service restart
+applies this selection. It then offers to install the checked npm adapters, register or update the
+logon task, download the Zed fork, and add entries to Zed's settings. If the fork is found or
+installed, the Zed settings offer also enables `acp-beta` when it is absent, allowing ACP v2
+negotiation for all ACP agents; an explicit value is preserved. Finally, setup offers to start the
+service through the task and run doctor again. Setup does
 not install Node.js or manage agent authentication.
 
 Check the result at any time:
