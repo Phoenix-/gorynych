@@ -108,10 +108,11 @@ brackets:
    action's arguments (or its command too if its executable is missing). An existing `--agents`
    allowlist is widened only for an explicit selection. If the task has a RegistrationTrigger,
    the update prompt says saving starts it; setup does not ask to start it again.
-5. **Zed fork.** If it is not found, offer to download the fork's nightly
-   (`zed-gorynych-windows-x64.zip` from
-   [Phoenix-/zed](https://github.com/Phoenix-/zed/releases/tag/nightly)), check it and unpack it to
-   `%LOCALAPPDATA%\Programs\Zed Gorynych`. Stock Zed is reported but not replaced.
+5. **Zed fork.** If it is not found, offer to download and verify the nightly installer from
+   [Phoenix-/zed](https://github.com/Phoenix-/zed/releases/tag/nightly). It installs to
+   `%LOCALAPPDATA%\Programs\Zed Gorynych`, creates a Start menu shortcut and updates itself.
+   Setup offers to migrate a portable fork in that folder; close Zed first. A portable fork
+   elsewhere is reported and must be updated manually. Stock Zed is not replaced.
 6. **Zed entries.** Offer to add the chosen agents to Zed's `settings.json` as
    `Gorynych: <Agent>` entries. The file is JSONC: comments and formatting are kept. A backup
    goes next to it first. On Unix the backup is owner-only (0600) and the existing file is

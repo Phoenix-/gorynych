@@ -6,6 +6,22 @@ namespace Gorynych.Tests;
 public sealed class DoctorEnvironmentTests
 {
     [TestMethod]
+    public void ForkReportsPortableAndInstalledMarker()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var local = Path.Combine(Path.GetTempPath(), "doctor-zed");
+        var folder = Path.Combine(local, "Programs", "Zed Gorynych");
+        var exe = Path.Combine(folder, "zed.exe");
+        var marker = Path.Combine(folder, "gorynych-installed");
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { exe };
+        var portable = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1").Single(c => c.Name == "zed-gorynych");
+        StringAssert.Contains(portable.Version!, "portable");
+        StringAssert.Contains(portable.Hint!, "manually");
+        files.Add(marker);
+        var installed = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1").Single(c => c.Name == "zed-gorynych");
+        StringAssert.Contains(installed.Version!, "installed");
+    }
+    [TestMethod]
     public void SessionsDescribeServiceSessionAndOtherUsersSessions()
     {
         var check = DoctorWindowsSessions.Describe(0, [new(2, "Active"), new(3, "Disconnected")], null);

@@ -109,14 +109,17 @@ internal static class SetupCommand
                 try
                 {
                     var existing = await actions.FindZedAsync(ct);
-                    if (existing is not null) output.WriteLine("Zed fork already found: " + existing);
-                    else
+                    var portable = existing is not null && !actions.ZedInstalled(existing);
+                    var standard = existing is not null && string.Equals(Path.GetFullPath(Path.GetDirectoryName(existing)!), Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase);
+                    if (existing is not null)
+                        output.WriteLine(portable ? "Zed fork is portable: " + existing + "; update it manually." : "Zed fork already installed: " + existing);
+                    if (existing is null || portable && standard)
                     {
                         output.WriteLine("Download the Zed fork nightly and install to " + actions.ZedDestination);
-                        if (defaults || await ConfirmAsync(input, output, "Download and install the Zed fork", true, ct))
+                        if (defaults || await ConfirmAsync(input, output, portable ? "Migrate the portable Zed fork" : "Download and install the Zed fork", true, ct))
                         {
-                            var error = await actions.InstallZedAsync(ct);
-                            if (error is not null) { output.WriteLine(error); return 1; }
+                            var result = await actions.InstallZedAsync(portable, output, ct);
+                            if (result.Error is not null) { output.WriteLine(result.Error); return result.Code; }
                             changed = true; output.WriteLine("Zed fork installed.");
                         }
                         else output.WriteLine("Zed fork skipped.");

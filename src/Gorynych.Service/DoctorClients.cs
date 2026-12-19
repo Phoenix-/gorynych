@@ -74,7 +74,11 @@ internal static class DoctorClients
                 return;
             }
             var v = VersionOf(exe); if (string.IsNullOrWhiteSpace(v)) v = null;
-            checks.Add(new(name, v is null ? "warn" : "ok", exe, v, v is null ? "Version or commit is unavailable." : null));
+            var portable = name == "zed-gorynych" && OperatingSystem.IsWindows() && !exists(Path.Combine(Path.GetDirectoryName(exe)!, "gorynych-installed"));
+            var kind = name == "zed-gorynych" && OperatingSystem.IsWindows() ? (portable ? "portable" : "installed") : null;
+            var hint = v is null ? "Version or commit is unavailable." : null;
+            if (portable) hint = (hint is null ? "" : hint + " ") + "Portable fork updates manually.";
+            checks.Add(new(name, v is null ? "warn" : "ok", exe, kind is null ? v : (v is null ? kind : v + " (" + kind + ")"), hint));
         }
         Client("zed-gorynych", fork); Client("zed", stock);
         var settings = settingsPath ?? Path.Combine(appData, OperatingSystem.IsWindows() ? "Zed" : "zed", "settings.json");
