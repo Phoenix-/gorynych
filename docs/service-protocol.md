@@ -791,10 +791,12 @@ Without an explicit or configured child mode, the service
    holds the confirmed model-related values, when the agent advertises any), with `note` when a
    `user_asked` spawn was asked all the same (the peers server passes it on with `session_id`:
    `The user was asked although you passed initiation user_asked, as <why>.`). Until it is listed
-   the session is a draft in the overlay: if anything fails before that, or the spawn is
-   withdrawn while the agent creates it, the session is closed and deleted in its agent again
-   (an agent that cannot delete is only closed: the Claude adapter keeps nothing before a
-   first prompt). The first prompt runs in the background: the agent gets the task as one text
+   the session is a hidden draft in the overlay once the service knows its ID. While pending,
+   the child refuses direct prompts and mail, and client cancellation has no effect on it.
+   If anything fails before commit, or the spawn is withdrawn while the agent creates it,
+   the service closes and deletes the session in its agent (an agent that cannot delete is
+   only closed: the Claude adapter keeps nothing before a first prompt). The first prompt
+   runs in the background: the agent gets the task as one text
    block and, as a second, what it needs to know about where the task came from (below); the
    journal keeps both as one `user_message_chunk` with `_meta["gorynych/origin"]: "spawn"`,
    `gorynych/sender` (`parent_claude`) and the parent. A message or a prompt

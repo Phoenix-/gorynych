@@ -2438,7 +2438,10 @@ public sealed partial class Conductor : IAsyncDisposable
             if ((agentScope is null || r.Agent == agentScope) && asked.Contains(r.Agent)) continue; // the completed native list no longer has it
             found[r.SessionId] = Describe(r, null);
         }
+        // A later native page or adapter may have taken long enough for an imported
+        // session to become a pending spawn since it was collected.
         var ordered = found.Values
+            .Where(s => store.Get(s.SessionId) is { Listed: true })
             .Where(s => !v2 || Path.IsPathFullyQualified(s.Cwd) && RootOfSubagent(s.SessionId) is null &&
                 (request.Cwd is null || string.Equals(FolderPath.Normalize(s.Cwd), FolderPath.Normalize(request.Cwd),
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
@@ -4753,12 +4756,14 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal async Task ForwardNotificationAsync(string method, JsonNode? @params, string sessionId, string cancelOrigin = "service")
     {
-        if (store.Get(sessionId) is not { } record) return;
+        var userCancel = method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client";
+        if (store.Get(sessionId) is not { } record || userCancel && record.PendingSpawn) return;
         var host = HostOf(record);
         var feed = Feed(sessionId);
         await feed.ForwardGate.WaitAsync();
         try
         {
+            if (userCancel && store.Get(sessionId) is not { PendingSpawn: false, Deleted: false }) return;
             try
             {
                 if ((host.RouteOf(sessionId)?.Rpc ?? host.Running) is { } rpc)
@@ -4777,11 +4782,12 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 try
                 {
-                    if (method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client")
+                    if (userCancel)
                     {
                         lock (holdAdmissionGate)
                         {
-                            if (store.Get(sessionId)?.Hold?.Owner != "user")
+                            var current = store.Get(sessionId);
+                            if (current is { PendingSpawn: false, Deleted: false } && current.Hold?.Owner != "user")
                             {
                                 var sequence = mailbox.LastSequence;
                                 var hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow, Sequence = sequence, NoticesCaptured = true };
@@ -4800,7 +4806,7 @@ public sealed partial class Conductor : IAsyncDisposable
                                 }, durable: true);
                                 QueueHoldNotices(sessionId);
                             }
-                            else
+                            else if (current is { PendingSpawn: false, Deleted: false })
                             {
                                 // The first save may have failed after updating memory. Retry it
                                 // without changing the hold identity or recapturing senders.
@@ -5863,7 +5869,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             MarkSpawnPending(host, id, cwd);
             feed = Feed(id);
-            await feed.TurnGate.WaitAsync(CancellationToken.None);
+            await feed.TurnGate.WaitAsync(ct);
             turnHeld = true;
             BindToken(token, id);
             if (options.PeerServerCommand is { Count: > 0 } && PeerProofSupported(host, rpc)) managedPeerRoutes[id] = rpc;
@@ -6006,9 +6012,11 @@ public sealed partial class Conductor : IAsyncDisposable
 
     async Task AbandonSpawnAsync(AgentHost host, JsonRpcConnection rpc, SessionFeed feed, string cwd, bool turnHeld)
     {
-        if (!turnHeld) await feed.TurnGate.WaitAsync(CancellationToken.None);
+        // A prompt that reached the harness before session/new answered can still be active.
+        // Allow it time to leave, then start closing the hidden session even if it is stuck.
+        if (!turnHeld) turnHeld = await feed.TurnGate.WaitAsync(CancelGrace);
         try { await AbandonNewSessionAsync(host, rpc, feed.SessionId, cwd); }
-        finally { feed.TurnGate.Release(); }
+        finally { if (turnHeld) feed.TurnGate.Release(); }
     }
 
     async Task AbandonNewSessionAsync(AgentHost host, JsonRpcConnection rpc, string id, string cwd)
