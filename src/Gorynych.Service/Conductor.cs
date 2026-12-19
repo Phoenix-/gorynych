@@ -5743,6 +5743,13 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     async Task ConfirmAskIntoFullAccessAsync(string callerId, SessionRecord asked, string question, CancellationToken ct)
     {
+        if (await AskIntoFullAccessAsync(callerId, asked, question, ct) is { } refusal)
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, refusal);
+    }
+
+    // A decline is a decision to settle, even if shutdown would leave a cancelled request queued.
+    async Task<string?> AskIntoFullAccessAsync(string callerId, SessionRecord asked, string question, CancellationToken ct)
+    {
         using var use = await UseAsync(callerId, ct);
         var callId = "gorynych-confirm-" + Interlocked.Increment(ref spawnCount);
         var allow = new PermissionOption { OptionId = "ask", Name = "Ask", Kind = PermissionOptionKind.AllowOnce };
@@ -5768,11 +5775,11 @@ public sealed partial class Conductor : IAsyncDisposable
         if (outcome is not SelectedPermissionOutcome selected || selected.OptionId != allow.OptionId)
         {
             await EndSpawnCardAsync(use.Feed, use.Record, callId, ToolCallStatus.Failed, "Not done: the user declined.");
-            throw new JsonRpcException(JsonRpcException.InvalidRequest,
-                $"The user declined to send to session_id {asked.SessionId}: that session runs in " +
-                "full access and this one does not, so the user approves each such message.");
+            return $"The user declined to send to session_id {asked.SessionId}: that session runs in " +
+                "full access and this one does not, so the user approves each such message.";
         }
         await EndSpawnCardAsync(use.Feed, use.Record, callId, ToolCallStatus.Completed, "Allowed by the user.");
+        return null;
     }
 
     Task EndSpawnCardAsync(SessionFeed feed, SessionRecord parent, string callId, ToolCallStatus status, string text) =>

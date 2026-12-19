@@ -894,6 +894,184 @@ public sealed class MailboxDeliveryTests
         finally { release.TrySetResult(); }
     }
 
+    const string UnreadFirstText = "first correction";
+    const string UnreadSecondText = "second correction";
+    const string UnreadFirstId = "unread-first";
+    const string UnreadSecondId = "unread-second";
+
+    static void SeedUnreadReplay(Conductor service, Peer sender, Peer target)
+    {
+        service.Feed(target.Id).CaptureState(new JsonObject { ["modes"] = new JsonObject { ["currentModeId"] = "ask",
+            ["availableModes"] = new JsonArray(new JsonObject { ["id"] = "ask", ["name"] = "Ask" },
+                new JsonObject { ["id"] = "full", ["name"] = "Full", ["_meta"] = new JsonObject { ["gorynych/fullAccess"] = true } }) } });
+        service.ReplyMailbox.Accept(UnreadFirstId, sender.Id, target.Id, UnreadFirstText, delivery: "queue");
+        service.ReplyMailbox.Accept(UnreadSecondId, sender.Id, target.Id, UnreadSecondText, delivery: "steer");
+        var batch = service.ReplyMailbox.SteerCandidates(target.Id);
+        Assert.IsTrue(service.ReplyMailbox.ClaimSteerBatch(batch));
+        service.ReplyMailbox.MarkSteerBatchDelivered(batch, target.Id, new("old-turn", "host", "1"));
+        service.ReplyMailbox.SettleSteerReadCheck(target.Id, UnreadSecondId, false);
+    }
+
+    static Task<JsonNode?> SetUnreadReplayModeAsync(TestClient client, Peer target) =>
+        client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetMode,
+            new JsonObject { ["sessionId"] = target.Id, ["modeId"] = "full" }).WaitAsync(Wait);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task UnreadReplayRequiresConsentForEveryMessage(bool allowSecond)
+    {
+        var sender = new Peer("alpha");
+        var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service);
+        await New(client, sender, target);
+        SeedUnreadReplay(service, sender, target);
+
+        var secondAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondDecision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        target.Prompt = (_, _, _) => { replay.TrySetResult(); return Task.CompletedTask; };
+        client.Approve = request =>
+        {
+            Assert.AreEqual(sender.Id, request.SessionId);
+            var text = (string?)request.ToolCall.RawInput?["text"];
+            if (text == UnreadFirstText)
+                return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "ask" });
+            Assert.AreEqual(UnreadSecondText, text);
+            secondAsked.TrySetResult();
+            return secondDecision.Task;
+        };
+        try
+        {
+            await SetUnreadReplayModeAsync(client, target);
+            service.QueueMailbox(target.Id);
+            var firstEvent = await Task.WhenAny(secondAsked.Task, replay.Task).WaitAsync(Wait);
+            Assert.AreSame(secondAsked.Task, firstEvent, "replay must wait for the second approval");
+            Assert.IsTrue(target.Prompts.IsEmpty);
+            Assert.IsFalse((bool?)service.ReplyMailbox.Find(UnreadFirstId)?["started"] == true);
+            Assert.IsFalse((bool?)service.ReplyMailbox.Find(UnreadSecondId)?["started"] == true);
+            secondDecision.TrySetResult(new SelectedPermissionOutcome { OptionId = allowSecond ? "ask" : "decline" });
+
+            await LinkHarness.Until(() => !service.MailboxRunningForTests(target.Id), "replay settled").WaitAsync(Wait);
+            var prompt = target.Prompts.Single();
+            StringAssert.StartsWith(prompt, "[Unread message inserted in the previous turn]");
+            StringAssert.Contains(prompt, UnreadFirstText);
+            if (allowSecond)
+            {
+                StringAssert.Contains(prompt, UnreadSecondText);
+                Assert.IsTrue(prompt.IndexOf(UnreadFirstText, StringComparison.Ordinal) < prompt.IndexOf(UnreadSecondText, StringComparison.Ordinal));
+                Assert.IsNull(service.ReplyMailbox.Find(UnreadSecondId)?["error"]);
+            }
+            else
+            {
+                Assert.IsFalse(prompt.Contains(UnreadSecondText, StringComparison.Ordinal));
+                StringAssert.Contains((string?)service.ReplyMailbox.Find(UnreadSecondId)?["error"], "The user declined");
+                Assert.IsFalse((bool?)service.ReplyMailbox.Find(UnreadSecondId)?["started"] == true);
+            }
+            Assert.IsNull(service.ReplyMailbox.Find(UnreadFirstId)?["error"]);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find(UnreadFirstId)?["delivered"]);
+            Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find(UnreadSecondId)?["delivered"]);
+            lock (client.Approvals)
+                CollectionAssert.AreEqual(new[] { UnreadFirstText, UnreadSecondText }, client.Approvals
+                    .Where(a => a.ToolCall.ToolCallId.StartsWith("gorynych-confirm-", StringComparison.Ordinal))
+                    .Select(a => (string?)a.ToolCall.RawInput?["text"]).ToArray());
+        }
+        finally { secondDecision.TrySetResult(new RequestPermissionOutcomeCancelled()); }
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task UnreadReplayDeclineDuringRestartSurvivesRestart()
+    {
+        var dir = TestDirs.New();
+        var sender = new Peer("alpha");
+        var target = new Peer("beta") { SupportsSteer = true };
+        var secondAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var decision = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var service = Create(dir, sender, target))
+        await using (var client = await TestClient.ConnectAsync(service))
+        {
+            await New(client, sender, target);
+            service.Store.Update(sender.Id, "alpha", r => r.Draft = false, durable: true);
+            service.Store.Update(target.Id, "beta", r => r.Draft = false, durable: true);
+            SeedUnreadReplay(service, sender, target);
+            await SetUnreadReplayModeAsync(client, target);
+            client.Approve = request =>
+            {
+                if ((string?)request.ToolCall.RawInput?["text"] == UnreadFirstText)
+                    return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "ask" });
+                Assert.AreEqual(UnreadSecondText, (string?)request.ToolCall.RawInput?["text"]);
+                secondAsked.TrySetResult();
+                return decision.Task;
+            };
+            try
+            {
+                service.QueueMailbox(target.Id);
+                await secondAsked.Task.WaitAsync(Wait);
+                var restart = await HostTests.RestartAsync(service);
+                Assert.AreEqual(true, (bool?)restart["restarted"]);
+                Assert.IsTrue(service.Draining);
+                decision.SetResult(new SelectedPermissionOutcome { OptionId = "decline" });
+                await LinkHarness.Until(() => !service.MailboxRunningForTests(target.Id), "draining replay settled").WaitAsync(Wait);
+                Assert.IsTrue(target.Prompts.IsEmpty);
+            }
+            finally { decision.TrySetResult(new RequestPermissionOutcomeCancelled()); }
+        }
+
+        await using var next = Create(dir, sender, target);
+        StringAssert.Contains((string?)next.ReplyMailbox.Find(UnreadSecondId)?["error"], "The user declined");
+        Assert.AreEqual(true, (bool?)next.ReplyMailbox.Find(UnreadSecondId)?["delivered"]);
+        await LinkHarness.Until(() => (bool?)next.ReplyMailbox.Find(UnreadFirstId)?["delivered"] == true, "remaining row replayed").WaitAsync(Wait);
+        Assert.IsNull(next.ReplyMailbox.Find(UnreadFirstId)?["error"]);
+        var prompt = target.Prompts.Single();
+        StringAssert.Contains(prompt, UnreadFirstText);
+        Assert.IsFalse(prompt.Contains(UnreadSecondText, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task UnreadReplayRetriesDeclineWriteWithoutFailingApprovedHead()
+    {
+        var sender = new Peer("alpha");
+        var target = new Peer("beta") { SupportsSteer = true };
+        await using var service = Create(TestDirs.New(), sender, target);
+        await using var client = await TestClient.ConnectAsync(service);
+        await New(client, sender, target);
+        SeedUnreadReplay(service, sender, target);
+        await SetUnreadReplayModeAsync(client, target);
+        var failures = 0;
+        var sqlite = service.ReplyMailbox.SqliteForTests;
+        client.Approve = request =>
+        {
+            if ((string?)request.ToolCall.RawInput?["text"] == UnreadFirstText)
+                return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "ask" });
+            Assert.AreEqual(UnreadSecondText, (string?)request.ToolCall.RawInput?["text"]);
+            if (Volatile.Read(ref failures) == 0)
+                sqlite.BeforeCommitForTests = () =>
+                {
+                    sqlite.BeforeCommitForTests = null;
+                    Interlocked.Increment(ref failures);
+                    throw new IOException("injected decline commit failure");
+                };
+            return Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "decline" });
+        };
+        service.QueueMailbox(target.Id);
+        await LinkHarness.Until(() => !service.MailboxRunningForTests(target.Id), "replay after decline write retry settled").WaitAsync(Wait);
+
+        Assert.AreEqual(1, Volatile.Read(ref failures));
+        Assert.IsNull(service.ReplyMailbox.Find(UnreadFirstId)?["error"]);
+        Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find(UnreadFirstId)?["delivered"]);
+        StringAssert.Contains((string?)service.ReplyMailbox.Find(UnreadSecondId)?["error"], "The user declined");
+        Assert.AreEqual(true, (bool?)service.ReplyMailbox.Find(UnreadSecondId)?["delivered"]);
+        var prompt = target.Prompts.Single();
+        StringAssert.Contains(prompt, UnreadFirstText);
+        Assert.IsFalse(prompt.Contains(UnreadSecondText, StringComparison.Ordinal));
+        lock (client.Approvals)
+            Assert.AreEqual(2, client.Approvals.Count(a => a.ToolCall.ToolCallId.StartsWith("gorynych-confirm-", StringComparison.Ordinal)));
+    }
+
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task RestartedSteerBatchIsFailedOnceWithOneNotice()
