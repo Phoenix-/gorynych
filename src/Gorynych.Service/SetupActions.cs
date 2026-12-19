@@ -16,7 +16,8 @@ internal interface ISetupActions
     string[] ParseTaskArguments(string? arguments);
     (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current);
     Task<string?> FindZedAsync(CancellationToken ct);
-    Task<string?> InstallZedAsync(CancellationToken ct);
+    bool ZedInstalled(string path);
+    Task<ZedDownload.Result> InstallZedAsync(bool migrate, TextWriter output, CancellationToken ct);
     string SettingsPath { get; }
     string? ReadSettings();
     string? WriteSettings(string? original, string updated);
@@ -178,5 +179,6 @@ internal sealed class SystemSetupActions : ISetupActions
         return check.Path;
     }
 
-    public Task<string?> InstallZedAsync(CancellationToken ct) => ZedDownload.InstallAsync(ct);
+    public bool ZedInstalled(string path) => File.Exists(Path.Combine(Path.GetDirectoryName(path)!, "gorynych-installed"));
+    public Task<ZedDownload.Result> InstallZedAsync(bool migrate, TextWriter output, CancellationToken ct) => ZedDownload.InstallAsync(migrate, output, ct);
 }

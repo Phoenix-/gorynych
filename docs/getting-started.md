@@ -137,13 +137,12 @@ adapters. Install and configure only the agents you use.
 
 Two choices:
 
-- **The Zed fork.** Its [nightly](https://github.com/Phoenix-/zed/releases/tag/nightly)
-  (`zed-gorynych-windows-x64.zip`) picks up sessions that agents start and shows child sessions
-  under their parent. Extract its contents to `%LOCALAPPDATA%\Programs\Zed Gorynych` and run the
-  `zed.exe` in that folder. If the zip has a top-level `zed-gorynych` folder, put that folder's
-  contents there. It is Zed's dev channel: it does
-  not update itself, it keeps its own database beside an installed Zed, and it shares that
-  Zed's settings, `%APPDATA%\Zed\settings.json`.
+- **The Zed fork.** Its [nightly installer](https://github.com/Phoenix-/zed/releases/tag/nightly)
+  (`zed-gorynych-setup-<build>.exe`) picks up sessions that agents start and shows child sessions
+  under their parent. It installs per user to `%LOCALAPPDATA%\Programs\Zed Gorynych`, creates a
+  Start menu shortcut and updates itself. Close Zed before migrating a portable copy in that
+  folder. Portable copies update manually. The fork uses its own database and shares Zed's
+  settings, `%APPDATA%\Zed\settings.json`.
 - **Stock [Zed](https://zed.dev).** It works through the same bridge, but without the automatic
   pickup and without the tree: sessions made by agents show up only through "Import threads".
 
