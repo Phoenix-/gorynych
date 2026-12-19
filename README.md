@@ -91,8 +91,9 @@ On Windows 10 1809 or later, x64:
      [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) and
      [`codex-acp`](https://github.com/agentclientprotocol/codex-acp);
    - register a logon task that starts the service;
-   - download the [Zed fork](https://github.com/Phoenix-/zed/releases/tag/nightly) and add the
-     `Gorynych: …` agents to its settings.
+   - download the [Zed fork](https://github.com/Phoenix-/zed/releases/tag/nightly), add the
+     `Gorynych: …` agents to its settings, and enable ACP v2 for all ACP agents in the fork
+     if the flag is absent.
 3. **First session.** Open a folder in Zed and start a "Gorynych: Claude ACP" or "Gorynych:
    Codex ACP" thread from the Agent Panel.
 

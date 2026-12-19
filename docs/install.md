@@ -79,8 +79,9 @@ non-zero only when Gorynych itself cannot run.
   compared with the versions Gorynych was checked against (the adapters' existing
   `CheckedVersions` and minimums, from one shared table). Authentication, accounts and
   subscriptions are never checked ([AGENTS.md](../AGENTS.md)).
-- **Clients:** the Zed fork (found, version or commit) and stock Zed, and which Gorynych entries
-  each one's `settings.json` has.
+- **Clients:** the Zed fork (found, version or commit) and stock Zed, the Gorynych entries in
+  Zed's settings, and the state of `acp-beta`. With the fork detected, a missing flag prompts
+  you to run setup. The check reports an explicit `"off"` as a valid setting.
 - **Windows session:** the current Windows session, other sessions of the same user, and
   whether the logon task's last result points at a session problem. The case seen on R-PC-167,
   `0xC0000142` from a dead disconnected session, gets a direct hint.
@@ -114,8 +115,11 @@ brackets:
    Setup offers to migrate a portable fork in that folder; close Zed first. A portable fork
    elsewhere is reported and must be updated manually. Stock Zed is not replaced.
 6. **Zed entries.** Offer to add the chosen agents to Zed's `settings.json` as
-   `Gorynych: <Agent>` entries. The file is JSONC: comments and formatting are kept. A backup
-   goes next to it first. On Unix the backup is owner-only (0600) and the existing file is
+   `Gorynych: <Agent>` entries. When the Phoenix fork is detected or just installed, the same
+   prompt offers to set `feature_flags.acp-beta` to `"on"` if absent. This enables ACP v2
+   negotiation for all ACP agents in that Zed. Setup keeps any explicit value. It preserves
+   comments and formatting in the JSONC file and backs up an existing file before writing.
+   On Unix the backup is owner-only (0600) and the existing file is
    updated in place, retaining its owner and ACL; on Windows the replacement retains the original
    permissions. An existing entry is left alone except
    that setup offers to repair its required `type: custom` field. This
@@ -141,8 +145,10 @@ lose those concurrent changes.
 Run again on an installed machine, `setup` acts as repair: it changes only what differs.
 
 **Non-interactive.** `--yes` accepts every default. `--agents claude-acp,codex-acp` chooses
-the agents. `--no-zed`, `--no-zed-entries`, `--no-npm`, `--no-task` and `--no-cleanup` skip steps. `irm | iex`
-cannot pass arguments, so the script also reads `GORYNYCH_INSTALL_ARGS`, and the docs show the
+the agents. `--no-zed` skips installing the fork and setting `acp-beta`. `--no-zed-entries`
+skips the entire Zed settings edit, including the flag. `--no-npm`, `--no-task` and
+`--no-cleanup` skip their respective steps. `irm | iex` cannot pass arguments, so the script
+also reads `GORYNYCH_INSTALL_ARGS`, and the docs show the
 scriptblock form `& ([scriptblock]::Create((irm <url>))) --yes`. A session without a console,
 such as ssh, runs non-interactively and says so.
 

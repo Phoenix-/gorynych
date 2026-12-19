@@ -62,12 +62,35 @@ public sealed class DoctorEnvironmentTests
         StringAssert.Contains(checks.Single(c => c.Name == "zed-settings").Version!, "Gorynych: Codex -> codex");
         Assert.AreEqual("warn", checks.Single(c => c.Name == "zed-settings").Status);
         StringAssert.Contains(checks.Single(c => c.Name == "zed-settings").Hint!, "type: custom");
+        StringAssert.Contains(checks.Single(c => c.Name == "zed-settings").Hint!, "Run setup to enable ACP v2");
         Assert.AreEqual("codex", (string?)checks.Single(c => c.Name == "zed-settings").Details?[0]?["agent"]);
         var stock = Path.Combine(local, "Programs", "Zed", OperatingSystem.IsWindows() ? "zed.exe" : "zed");
         files[stock] = "";
         Assert.AreEqual("ok", DoctorClients.Check(local, app, files.ContainsKey, p => files[p], _ => "1").Single(c => c.Name == "zed").Status);
         files[settings] = "{";
         Assert.AreEqual("warn", DoctorClients.Check(local, app, files.ContainsKey, p => files[p], _ => null).Single(c => c.Name == "zed-settings").Status);
+    }
+
+    [TestMethod]
+    [DataRow(true, null, "warn", "absent", true)]
+    [DataRow(false, null, "missing", "absent", false)]
+    [DataRow(true, "{}", "warn", "absent", true)]
+    [DataRow(false, "{}", "ok", "absent", false)]
+    [DataRow(true, "\uFEFF{ // flags\n \"feature_flags\": {\"acp-beta\":\"on\",},}", "ok", "\"on\"", false)]
+    [DataRow(true, "{\"feature_flags\":{\"acp-beta\":\"off\"}}", "ok", "\"off\"", false)]
+    [DataRow(true, "{\"feature_flags\":{\"acp-beta\":null}}", "ok", "null", false)]
+    [DataRow(true, "{\"feature_flags\":{},\"feature_flags\":{}}", "warn", "unavailable", false)]
+    public void ZedSettingsReportAcpBeta(bool fork, string? content, string status, string flag, bool suggestSetup)
+    {
+        var executable = OperatingSystem.IsWindows() ? "zed.exe" : "zed";
+        var client = Path.Combine("local", "Programs", fork ? "Zed Gorynych" : "Zed", executable);
+        const string settings = "settings.json";
+        var check = DoctorClients.Check("local", "app", path => path == client || path == settings && content is not null,
+            _ => content!, _ => "1", settingsPath: settings).Single(c => c.Name == "zed-settings");
+
+        Assert.AreEqual(status, check.Status);
+        StringAssert.Contains(DoctorCommand.FormatLine(check), "acp-beta: " + flag);
+        Assert.AreEqual(suggestSetup, check.Hint?.Contains("Run setup to enable ACP v2", StringComparison.Ordinal) == true);
     }
 
     [TestMethod]
