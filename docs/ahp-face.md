@@ -4,8 +4,9 @@ The service speaks [AHP](https://github.com/microsoft/agent-host-protocol) (Micr
 Host Protocol) to clients such as VS Code's Agents window, next to ACP for Zed, over the same
 conductor ([design.md](design.md#two-faces)). This file is the face's specification. **Status:**
 steps 1 (reading) and 2 (working in sessions) built and checked live in VS Code 1.145.2 on 13
-November 2026 (`src/Gorynych.Service/Ahp`); step 3 parked; the face is off by default. The next
-work is the [MVP](#mvp) planned on 18 December 2026. Each step is closed by a live check.
+November 2026 (`src/Gorynych.Service/Ahp`); step 3 parked; the face is off by default. The
+[MVP](#mvp) planned on 18 December 2026 is done: the re-check's fixes, the session tree and
+steering, each checked live in VS Code 1.148 by 20 December 2026. Each step is closed by a live check.
 
 What the face is, in one paragraph: a translator inside the service. Toward AHP clients it is
 a host: it keeps AHP's state tree, sequences actions, serves snapshots and replays. Toward the
@@ -464,8 +465,8 @@ Its parts, each a branch closed by a live check:
    their cards); a child spawned in a turn that ended before the face saw the child gets its card
    in a face turn after that turn's answer.
 3. **Steering.** A `chat/pendingMessageSet` of kind steering goes to the conductor as a steer into
-   the running turn where its agent takes one, else it stays the next turn, as now. **Built on
-   `omp/ahp-steer`, live check to come.**
+   the running turn where its agent takes one, else it stays the next turn, as now. **Built in #196;
+   checked live on 20 December 2026 (VS Code 1.148.0, build 5e17da4, Claude ACP): the window offers "Steer with Message" while a turn runs; the steer was injected within 80 ms, the window showed it at once as the start of a new turn (pendingMessageRemoved, the old turn completed, turnStarted with queuedMessageId), the prompt's end mark ended that turn and nothing ran again. Claude takes a steer at its next model step, so during one long text it finishes the text first, and claude-acp continues the same message, so the steer's answer follows the text without a break.**
 
 **Part 1 done: live re-check, 19 December 2026** (VS Code 1.148.0, installed build 44e058b, the
 user's real service with `ahp: on`, an isolated `--user-data-dir`). The window still offers AHP
