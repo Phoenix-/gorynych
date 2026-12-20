@@ -81,6 +81,9 @@ internal sealed class ChatModel(ChatState state)
     /// <summary>The ID of the turn open now; null for none.</summary>
     public string? OpenTurn => turn;
 
+    /// <summary>The prompt the turn open now answers, by the ID its end mark carries; null for none or a turn of the agent's own.</summary>
+    public string? PromptId => turnPromptId;
+
     /// <summary>
     /// The turn open now began with an update that came outside any turn, unmarked (a late chunk, the
     /// agent's work after a cancel): no mark ends it, so the face ends it once the session goes quiet.
@@ -125,6 +128,44 @@ internal sealed class ChatModel(ChatState state)
         partId = partKind = partMessage = null;
         partUses.Clear();
         tools.Clear();
+    }
+
+    /// <summary>
+    /// A steer the agent accepted (<c>_session/steering</c> answered <c>injected</c>): the running turn is presented as
+    /// two, the message it took opening the second (a tool call can live only in an open turn, and AHP 1.0.0 has no user
+    /// message inside one). With no turn open (its end mark came first), one completed turn carries the message.
+    /// </summary>
+    public void SteerAccepted(string? promptId, Message message, string queuedMessageId, bool live = true)
+    {
+        var now = Now();
+        if (turn is not null && (promptId is null ? turnPromptId is null : turnPromptId == promptId))
+        {
+            var inherited = turnPromptId;
+            var unmarked = turnUnmarked;
+            EndTurn(null, null, live);
+            StartTurn(queuedMessageId, message, live ? AhpNames.Time(now) : ReplayTime, now, live, inherited, unmarked, queuedMessageId);
+            return;
+        }
+        if (turn is null && State.ActiveTurn is null)
+        {
+            StartTurn(queuedMessageId, message, live ? AhpNames.Time(now) : ReplayTime, now, live, promptId: null, unmarked: false, queuedMessageId);
+            EndTurn(null, null, live);
+        }
+    }
+
+    /// <summary>A system notification part in the open turn: a notice that belongs to no agent output (e.g. an unknown steer result).</summary>
+    public void Notice(string text)
+    {
+        if (turn is null) return;
+        partId = partKind = partMessage = null;
+        Apply(new ChatResponsePartAction
+        {
+            TurnId = turn,
+            Part = new ResponsePart(new SystemNotificationResponsePart
+            {
+                Kind = ResponsePartKind.SystemNotification, Content = StringOrMarkdown.FromPlain(text),
+            }),
+        });
     }
 
     /// <summary>A client cancelled the open turn (<c>chat/turnCancelled</c>, applied and echoed): over here, settling in the agent.</summary>
@@ -349,11 +390,11 @@ internal sealed class ChatModel(ChatState state)
 
     // ---------------------------------------------------------------- turns
 
-    void StartTurn(string id, Message message, string startedAt, DateTimeOffset start, bool live, string? promptId, bool unmarked)
+    void StartTurn(string id, Message message, string startedAt, DateTimeOffset start, bool live, string? promptId, bool unmarked, string? queuedMessageId = null)
     {
         var unique = id;
         for (var n = 2; Used(unique); n++) unique = $"{id}#{n}";
-        Apply(new ChatTurnStartedAction { TurnId = unique, StartedAt = startedAt, Message = message });
+        Apply(new ChatTurnStartedAction { TurnId = unique, StartedAt = startedAt, Message = message, QueuedMessageId = queuedMessageId });
         turn = unique;
         turnPromptId = promptId;
         turnUnmarked = unmarked;

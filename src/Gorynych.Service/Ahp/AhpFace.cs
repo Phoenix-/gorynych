@@ -444,7 +444,16 @@ internal sealed partial class AhpFace : IAsyncDisposable
         public string? Offered; // the session's model as the face last put it in the chat's draft
         public readonly Dictionary<string, string?> QueuedOn = new(StringComparer.Ordinal); // a waiting message -> the session's model when it came
         public readonly HashSet<string> Cards = new(StringComparer.Ordinal); // child spawn cards put into the model now
+        public bool Steers; // the session's agent takes _session/steering (gorynych/steering in its session/new or session/load answer)
+        public readonly Dictionary<string, SteerSent> SteeringInFlight = new(StringComparer.Ordinal); // pending ID -> the steer sent
     }
+
+    /// <summary>A steer sent for a pending steering message (<c>_session/steering</c>), kept until its result.</summary>
+    sealed record SteerSent(string Id, Message Message, string? PromptId);
+
+    /// <summary>Whether a session's answer (<c>session/new</c> or <c>session/load</c>) says its agent takes a steer.</summary>
+    static bool SteersOf(JsonNode? answer) =>
+        answer?["_meta"]?[GorynychProtocol.MetaSessionSteering] is JsonValue value && value.TryGetValue<bool>(out var steers) && steers;
 
     /// <summary>The tool call ID of a child's spawn card in its parent's chat; its <c>tool</c> origin names the same one.</summary>
     internal static string ChildToolCallId(string childSessionId) => "gorynych-child-" + childSessionId;
@@ -609,6 +618,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
         foreach (var ask in requests.Values.Where(r => r.Chat == chat || (r.Chat is null && r.SessionId == chat.SessionId)).ToList()) Resolve(ask, ask.Cancelled());
         chat.QueuedOn.Clear(); // the face's queue goes with its chat model
         chat.Cards.Clear();
+        chat.SteeringInFlight.Clear();
         if (chat.Model is not { } model) return;
         chat.Model = null;
         if (close && chat.SessionId.Length > 0) LetGo(chat.SessionId, model);
@@ -934,6 +944,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
                 return;
             }
             chat.Cards.Clear();
+            chat.SteeringInFlight.Clear();
             chat.Model = model;
             SyncCards(chat, live: false); // no Emit yet: the cards are part of the replayed state, as its own actions are
             model.Emit = action => EmitChat(chat, action);
@@ -941,6 +952,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
             chat.Unwatched = DateTimeOffset.UtcNow;
             // The session's state: its agent's options, and whether a client may prompt it.
             if (!chat.IsChild) OptionsChanged(chat.Session, answer?["configOptions"]?.DeepClone() as JsonArray, answer?["modes"]?.DeepClone() as JsonObject);
+            chat.Steers = SteersOf(answer);
             if (AhpNames.Text(answer?["_meta"]?[GorynychProtocol.MetaInteractivity]) is { } interactivity)
                 SetReadOnly(chat, interactivity == GorynychProtocol.InteractivityReadOnly, AhpNames.Text(answer?["_meta"]?[GorynychProtocol.MetaInteractivityReason]));
             // What the agent asked while the session opened (an approval waiting for a client comes right after the replay).
@@ -1004,6 +1016,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
                 chat.Model = null;
                 chat.QueuedOn.Clear();
                 chat.Cards.Clear();
+                chat.SteeringInFlight.Clear();
                 Close(chat.SessionId);
                 ServiceLog.Info($"ahp: closed {chat.SessionId}, which no AHP client had open");
                 // A session created here and never prompted is a draft: the conductor discards it on its close.

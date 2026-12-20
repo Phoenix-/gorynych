@@ -567,6 +567,15 @@ internal sealed partial class AhpFace
         ApplyChat(chat, x, origin);
         // What its picker's model is a pick against when it starts: the session's when it came, kept when it is edited.
         if (!chat.IsChild) chat.QueuedOn.TryAdd(x.Id, CurrentModel(chat.Session));
+        // While a turn runs in a chat whose agent steers, the message goes into that turn as a steer (_session/steering);
+        // the face shows it when the agent takes it (docs/steering.md).
+        if (x.Kind == PendingMessageKind.Steering && chat.Steers && chat.Model is { } steeringModel &&
+            steeringModel.OpenTurn is { } turnId && steeringModel.State.ActiveTurn?.Id == turnId && !steeringModel.Settling)
+        {
+            if (!chat.SteeringInFlight.ContainsKey(x.Id)) SendSteer(chat, steeringModel, x.Id, x.Message, steeringModel.PromptId);
+            Sync(chat.Session);
+            return;
+        }
         ConsumeQueued(chat);
         Sync(chat.Session);
     }
@@ -574,7 +583,13 @@ internal sealed partial class AhpFace
     void PendingRemoved(Connection c, FaceChat chat, StateAction raw, ChatPendingMessageRemovedAction x, ActionOrigin origin)
     {
         var state = chat.Model?.State;
-        var there = x.Kind == PendingMessageKind.Steering ? state?.SteeringMessage?.Id == x.Id : state?.QueuedMessages?.Any(m => m.Id == x.Id) == true;
+        var steering = x.Kind == PendingMessageKind.Steering;
+        var there = steering ? state?.SteeringMessage?.Id == x.Id : state?.QueuedMessages?.Any(m => m.Id == x.Id) == true;
+        if (there && steering && chat.SteeringInFlight.ContainsKey(x.Id))
+        {
+            Broadcast(chat.Uri, raw, origin, "The message is being delivered to the running turn", c);
+            return;
+        }
         if (!there)
         {
             Broadcast(chat.Uri, raw, origin, "No such message waits", c);
@@ -586,11 +601,13 @@ internal sealed partial class AhpFace
 
     /// <summary>
     /// Under the gate: when no turn runs, the next waiting message starts one, as AHP's pending messages are consumed: a
-    /// steering message first (the face cannot put one into a running turn, so it goes next), then the queue in order.
+    /// steering message first, then the queue in order. A steering message whose steer is in flight waits for its
+    /// result (its own request decides: injected shows it in the turn, promptRequired runs it, a refusal keeps it next).
     /// </summary>
     void ConsumeQueued(FaceChat chat)
     {
         if (chat.Model is not { } model || model.Busy || model.State.ActiveTurn is not null || Unwritable(chat) is not null) return;
+        if (model.State.SteeringMessage is { } inFlight && chat.SteeringInFlight.ContainsKey(inFlight.Id)) return;
         var (next, kind) = model.State.SteeringMessage is { } steering ? (steering, PendingMessageKind.Steering)
             : model.State.QueuedMessages is [var first, ..] ? (first, PendingMessageKind.Queued)
             : ((PendingMessage?)null, PendingMessageKind.Queued);
@@ -602,6 +619,139 @@ internal sealed partial class AhpFace
         model.ClientTurnStarted(turnId);
         Unread(chat.Session);
         Prompt(chat, turnId, next.Message, chat.IsChild ? null : (chat.QueuedOn.Remove(next.Id, out var queuedOn) ? queuedOn : null));
+    }
+
+    // ---------------------------------------------------------------- steering
+
+    /// <summary>
+    /// Under the gate: sends a steering message into the chat's running turn as <c>_session/steering</c>, in the
+    /// session's write order (after its prompt), awaiting only the write there; the result is taken off the gate.
+    /// </summary>
+    void SendSteer(FaceChat chat, ChatModel model, string id, Message message, string? promptId)
+    {
+        var s = chat.Session;
+        var sent = new SteerSent(id, message, promptId);
+        chat.SteeringInFlight[id] = sent;
+        var started = Write(s, async () =>
+        {
+            await s.Created;
+            var sessionId = chat.IsChild ? chat.SessionId : s.SessionId;
+            if (sessionId.Length == 0) throw new JsonRpcException(JsonRpcException.InternalError, "The session could not be created");
+            var meta = new JsonObject
+            {
+                [GorynychProtocol.MetaSteering] = new JsonObject { ["idleBehavior"] = AcpSteering.PromptRequiredIdle },
+            };
+            if (promptId is not null) meta[GorynychProtocol.MetaPromptId] = promptId;
+            var @params = new JsonObject { ["sessionId"] = sessionId, ["prompt"] = Blocks(message), ["_meta"] = meta };
+            return await acp!.StartRequestAsync(GorynychProtocol.MethodSteering, @params, stopping.Token);
+        });
+        _ = Task.Run(async () =>
+        {
+            Task<JsonNode?> response;
+            try { response = await started; }
+            catch (Exception) when (stopping.IsCancellationRequested) { return; }
+            catch (Exception e)
+            {
+                // Not written: nothing left the face; it stays a pending message, as after a refusal.
+                lock (gate) SteerRefused(chat, model, sent, "notSent", e.Message);
+                return;
+            }
+            try
+            {
+                var answer = await response;
+                lock (gate) SteerAnswered(chat, model, sent, answer);
+            }
+            catch (Exception) when (stopping.IsCancellationRequested) { }
+            catch (JsonRpcException e) when (SteerRefusalOf(e) is { } reason)
+            {
+                lock (gate) SteerRefused(chat, model, sent, reason, e.Message);
+            }
+            catch (JsonRpcException e) when (e.ErrorData is JsonObject data && data[GorynychProtocol.MetaRestarting] is JsonValue value &&
+                value.TryGetValue<bool>(out var restarting) && restarting)
+            {
+                // Refused before forwarding: nothing was delivered; the message stays pending.
+                lock (gate) SteerRefused(chat, model, sent, "restarting", e.Message);
+            }
+            catch (Exception e)
+            {
+                lock (gate) SteerUncertain(chat, model, sent, e);
+            }
+        });
+    }
+
+    static string? SteerRefusalOf(JsonRpcException e) =>
+        e.Code == JsonRpcException.InvalidRequest && e.ErrorData is JsonObject data &&
+        data[GorynychProtocol.MetaSteerRefused] is JsonValue value && value.TryGetValue<string>(out var reason) &&
+        reason is "notSupported" or "turnNotSteerable" ? reason : null;
+
+    bool StillSent(FaceChat chat, ChatModel model, SteerSent sent) =>
+        chat.Model == model && chat.SteeringInFlight.TryGetValue(sent.Id, out var current) && ReferenceEquals(current, sent);
+
+    static bool PendingIs(ChatModel model, SteerSent sent) =>
+        model.State.SteeringMessage is { } pending && pending.Id == sent.Id && pending.Message.Text == sent.Message.Text;
+
+    /// <summary>Under the gate: the answer to <c>_session/steering</c>.</summary>
+    void SteerAnswered(FaceChat chat, ChatModel model, SteerSent sent, JsonNode? answer)
+    {
+        if (!StillSent(chat, model, sent)) return;
+        chat.SteeringInFlight.Remove(sent.Id);
+        var outcome = AhpNames.Text(answer?["outcome"]);
+        if (outcome is AcpSteering.Injected or AcpSteering.StartedNewTurn)
+        {
+            if (outcome == AcpSteering.StartedNewTurn)
+                ServiceLog.Warn($"ahp: steering {chat.Uri}: the adapter started a turn despite idleBehavior promptRequired; kept as accepted");
+            if (PendingIs(model, sent))
+            {
+                ApplyChat(chat, new ChatPendingMessageRemovedAction { Kind = PendingMessageKind.Steering, Id = sent.Id });
+                chat.QueuedOn.Remove(sent.Id);
+            }
+            model.SteerAccepted(sent.PromptId, sent.Message, sent.Id);
+            if (model.Unmarked) ScheduleQuiet(chat);
+            ConsumeQueued(chat);
+            Sync(chat.Session);
+            return;
+        }
+        if (outcome == AcpSteering.PromptRequired)
+        {
+            // The turn ended (or none ran) and nothing was journaled: the message becomes the next turn as a queued
+            // one, unless a newer steering message replaced it or the client removed it.
+            ConsumeQueued(chat);
+            Sync(chat.Session);
+            return;
+        }
+        SteerUncertainLocked(chat, model, sent, new InvalidOperationException($"The adapter answered steering with an unknown outcome '{outcome ?? "(none)"}'."));
+    }
+
+    /// <summary>Under the gate: a definite refusal keeps the message pending for the turn's end, as without steering.</summary>
+    void SteerRefused(FaceChat chat, ChatModel model, SteerSent sent, string reason, string message)
+    {
+        if (!StillSent(chat, model, sent)) return;
+        chat.SteeringInFlight.Remove(sent.Id);
+        if (reason == "notSupported") chat.Steers = false;
+        ServiceLog.Info($"ahp: steering in {chat.Uri} refused ({reason}): {message}");
+        ConsumeQueued(chat);
+        Sync(chat.Session);
+    }
+
+    /// <summary>Under the gate: an unknown result is never resent and never submitted automatically.</summary>
+    void SteerUncertain(FaceChat chat, ChatModel model, SteerSent sent, Exception e)
+    {
+        if (!StillSent(chat, model, sent)) return;
+        chat.SteeringInFlight.Remove(sent.Id);
+        SteerUncertainLocked(chat, model, sent, e);
+    }
+
+    void SteerUncertainLocked(FaceChat chat, ChatModel model, SteerSent sent, Exception e)
+    {
+        if (PendingIs(model, sent))
+        {
+            ApplyChat(chat, new ChatPendingMessageRemovedAction { Kind = PendingMessageKind.Steering, Id = sent.Id });
+            chat.QueuedOn.Remove(sent.Id);
+        }
+        ServiceLog.Warn($"ahp: steering in {chat.Uri}: the result is unknown: {e.Message}");
+        if (model.OpenTurn is not null)
+            model.Notice("The steering message's delivery is unknown: it may not have reached the agent.");
+        Sync(chat.Session);
     }
 
     // ---------------------------------------------------------------- configuration
@@ -920,6 +1070,7 @@ internal sealed partial class AhpFace
                 s.SessionId = own.SessionId = id;
                 sessionsById[id] = s;
                 chatsById[id] = own;
+                own.Steers = SteersOf(answer);
                 ApplySession(s, new SessionMetaChangedAction { Meta = MetaOf(s) });
                 // The answer's options, then what the conductor passed on after the answer before the face had the ID (its
                 // commands, its title, newer options: Claude's adapter says its real model so, Codex its settings).
