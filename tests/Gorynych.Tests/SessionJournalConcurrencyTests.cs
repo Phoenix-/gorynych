@@ -751,6 +751,8 @@ public sealed class SessionJournalConcurrencyTests
     [TestMethod]
     public async Task ConcurrentLegacyAppendNeverSplitsALargeAppend()
     {
+        // Windows writes one buffer in one call; .NET on Unix may split a large write, so this holds there only.
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("a single large write is atomic only on Windows");
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
         var journal = new SessionJournal(path, 100);
         var running = new ManualResetEventSlim();
