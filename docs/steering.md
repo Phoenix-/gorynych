@@ -6,7 +6,7 @@ instead of waiting for the turn's end or being cancelled. This file specifies st
 the conductor, the adapters, the Zed fork and the AHP face. **Status:** specified on
 13 November 2026, reviewed against upstream ACP on 14 November 2026. Building-it stages 1 and 2
 are built (service, adapter hosts and resumable link; Claude headless and Codex), and stage 3 (the
-Zed fork); the AHP face (stage 4) is built on `omp/ahp-steer`, its live check to come.
+Zed fork); the AHP face (stage 4) is built (#196) and checked live in VS Code 1.148.
 
 Why: today a message sent mid-turn in Zed either waits in its queue for the turn's end or, with
 "Send Now", cancels the turn (`session/cancel`, then a new prompt), which throws away the
@@ -451,8 +451,7 @@ dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md
   decides. If the AHP pending slot is replaced while delivery is in flight, its old request's
   result must not remove or submit the replacement; an accepted old steer still opens its turn.
   Replacing a slot does not retract an already accepted steer.
-- Built on `omp/ahp-steer`; whether VS Code's Agents window sends steering messages to a remote host
-  and how it renders the promoted turn is checked in that branch's live check.
+- Built in #196; checked live on 20 December 2026 (VS Code 1.148.0, build 5e17da4, Claude ACP): the window offers "Steer with Message" while a turn runs; the steer was injected within 80 ms, the window showed it at once as the start of a new turn (pendingMessageRemoved, the old turn completed, turnStarted with queuedMessageId), the prompt's end mark ended that turn and nothing ran again. Claude takes a steer at its next model step, so during one long text it finishes the text first, and claude-acp continues the same message, so the steer's answer follows the text without a break.
 
 ## Building it
 
@@ -490,7 +489,7 @@ dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md
    and the final reply included the steered marker. Fresh ACP clients then reloaded both sessions
    with `session/load`: each steered user message appeared exactly once, with the final reply
    retained. This history check exercised ACP replay; a separate GUI reopen was not automated.
-4. **The AHP face — built on `omp/ahp-steer`**, live check to come, with its step 2, including
+4. **The AHP face — built (#196), checked live in VS Code 1.148**, with its step 2, including
    pending-slot replacement during delivery.
 5. **Steered mail — built** ([messaging.md](messaging.md#steer-or-queue)). The v1
    `InsertMessageAsync`, mail-tool `delivery`, batching, queue fallbacks, report list and unread
