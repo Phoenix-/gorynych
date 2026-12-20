@@ -453,8 +453,16 @@ Its parts, each a branch closed by a live check:
    it, so the card claims no more than that: this is parity with the ACP face. A card goes into the
    parent's open turn; with none open, into one completed face-owned turn (one per live child, one
    for all replayed children in `gorynych/createdAt` order). Child chats are `full`, a prompt going
-   to the child's own session; `multipleChats` is kept for now. **Built on `omp/ahp-tree`, live
-   check to come.**
+   to the child's own session; `multipleChats` is kept for now. **Built in #194; checked live on 20
+   December 2026** (VS Code 1.148.0, build 274c0a3): a root spawned a child, the child a
+   grandchild; the window draws each card as a "<title> · Ran subagent" chip and opens the child
+   from it beside its parent, titled "tree-child · Session tree live test", and the grandchild's
+   as "tree-grandchild · Session tree live test / tree-child", so the depth reaches the window; an
+   approval asked by the child showed and was answered in its chat (VS Code also shows it under
+   the card in the root); a prompt typed into the child's chat ran in the child's own session.
+   Seen, not changed: tool chats stay out of the session list (children are reached through
+   their cards); a child spawned in a turn that ended before the face saw the child gets its card
+   in a face turn after that turn's answer.
 3. **Steering.** A `chat/pendingMessageSet` of kind steering goes to the conductor as a steer into
    the running turn where its agent takes one, else it stays the next turn, as now.
 
