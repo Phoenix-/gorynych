@@ -175,10 +175,9 @@ internal sealed partial class SessionFeed
                 {
                     if (fullLoad || after is not null || client.TakesSubagents)
                     {
-                        var rows = snapshot.V1();
-                        if (!fullLoad && client.TakesSubagents && !await ReplayV1AssociationsAsync(client, rows, batch, ct, tail))
+                        if (!fullLoad && client.TakesSubagents && !await ReplayV1AssociationsAsync(client, snapshot.V1(), batch, ct, tail))
                             return snapshot.Position;
-                        foreach (var update in rows)
+                        foreach (var update in snapshot.V1())
                         {
                             ct.ThrowIfCancellationRequested();
                             tail.Check();

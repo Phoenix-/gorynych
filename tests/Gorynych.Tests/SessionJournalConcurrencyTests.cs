@@ -613,4 +613,155 @@ public sealed class SessionJournalConcurrencyTests
         Assert.AreEqual(0, Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp").Length);
     }
 
+    static JsonObject ToolUpdate(string id, string? content, string? rawOutput, string status) 
+    {
+        var update = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = id, ["status"] = status };
+        if (content is not null)
+            update["content"] = new JsonArray(new JsonObject
+            {
+                ["type"] = "content",
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = content },
+            });
+        if (rawOutput is not null)
+            update["rawOutput"] = new JsonObject { ["details"] = new JsonObject { ["trace"] = rawOutput } };
+        return update;
+    }
+
+    static Dictionary<string, JsonObject> ToolFinalState(IEnumerable<JsonNode> rows)
+    {
+        var state = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        foreach (var row in rows.OfType<JsonObject>())
+        {
+            if (row["toolCallId"] is not JsonValue value || !value.TryGetValue<string>(out var id)) continue;
+            if (!state.TryGetValue(id, out var fields)) state[id] = fields = [];
+            if (row.ContainsKey("content")) fields["content"] = row["content"]!.DeepClone();
+            if (row.ContainsKey("rawOutput")) fields["rawOutput"] = row["rawOutput"]!.DeepClone();
+        }
+        return state;
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FirstAppendCollapsesSupersededToolSnapshotsAndKeepsPositions(bool writeV2Records)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000);
+        var updates = new List<JsonObject>
+        {
+            new() { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t1", ["title"] = "Bash", ["status"] = "in_progress",
+                ["content"] = new JsonArray(new JsonObject { ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "start" } }),
+                ["rawOutput"] = new JsonObject { ["details"] = new JsonObject { ["trace"] = "start" } } },
+        };
+        for (var i = 0; i < 6; i++)
+            updates.Add(ToolUpdate("t1", "out-" + i, new string((char)('a' + i), 900), "in_progress"));
+        updates.Add(new JsonObject { ["sessionUpdate"] = "tool_call", ["toolCallId"] = "t2", ["title"] = "Read", ["status"] = "in_progress",
+            ["content"] = new JsonArray(new JsonObject { ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = "t2 content" } }) });
+        updates.Add(ToolUpdate("t2", null, null, "completed"));
+        writer.AppendMany(updates.ToArray());
+        Assert.IsGreaterThan(5000, new FileInfo(path).Length);
+
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000, maxJournalBytes: 5000);
+        var final = ToolUpdate("t1", null, null, "completed");
+        journal.Append(final); // the first append on this instance compacts the oversized journal
+
+        var rows = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000, maxJournalBytes: 5000).ReadAll();
+        Assert.AreEqual(updates.Count + 1, rows.Count);
+        CollectionAssert.AreEqual(Enumerable.Range(1, rows.Count).Select(i => (long)i).ToArray(),
+            rows.Select(SessionJournal.PositionOf).ToArray());
+        Assert.IsLessThanOrEqualTo(5000, new FileInfo(path).Length);
+        for (var i = 0; i < 6; i++)
+        {
+            Assert.IsFalse(rows[i].AsObject().ContainsKey("content"), $"superseded content remains on row {i}");
+            Assert.IsFalse(rows[i].AsObject().ContainsKey("rawOutput"), $"superseded rawOutput remains on row {i}");
+        }
+        Assert.AreEqual("out-5", (string?)rows[6]["content"]?[0]?["content"]?["text"]);
+        Assert.AreEqual(new string('f', 900), (string?)rows[6]["rawOutput"]?["details"]?["trace"]);
+        Assert.IsTrue(rows[7].AsObject().ContainsKey("content"), "a later update that omits content does not supersede it");
+        Assert.IsFalse(rows[8].AsObject().ContainsKey("content"));
+        Assert.AreEqual(10, SessionJournal.PositionOf(rows[9]));
+        Assert.IsFalse(rows[9].AsObject().ContainsKey("content"));
+        Assert.IsFalse(rows[9].AsObject().ContainsKey("rawOutput"));
+
+        var expected = ToolFinalState(updates.Append(final));
+        var actual = ToolFinalState(rows);
+        CollectionAssert.AreEquivalent(expected.Keys.ToArray(), actual.Keys.ToArray());
+        foreach (var (id, fields) in expected)
+        {
+            Assert.IsTrue(JsonNode.DeepEquals(fields["content"], actual[id]["content"]), $"content state of {id}");
+            Assert.IsTrue(JsonNode.DeepEquals(fields["rawOutput"], actual[id]["rawOutput"]), $"rawOutput state of {id}");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TotalByteCapTrimsOldestNonMediaEntriesOnFirstAppend(bool writeV2Records)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000);
+        for (var i = 0; i < 7; i++)
+            writer.Append(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "old" + i,
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = new string('x', 200) } });
+        Assert.IsGreaterThan(1200, new FileInfo(path).Length);
+
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000, maxJournalBytes: 1200);
+        var newest = new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "newest",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = "newest" } };
+        journal.Append(newest); // the first append compacts the over-cap journal even without media
+
+        var rows = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000, maxJournalBytes: 1200).ReadAll();
+        Assert.IsLessThanOrEqualTo(1200, new FileInfo(path).Length);
+        Assert.IsTrue(journal.Trimmed);
+        Assert.IsTrue(rows.Count >= 1 && rows.Count < 8);
+        Assert.AreEqual("newest", (string?)rows[^1]["content"]?["text"]);
+        Assert.AreEqual(8, SessionJournal.PositionOf(rows[^1]));
+        CollectionAssert.AreEqual(rows.Select(SessionJournal.PositionOf).Order().ToArray(),
+            rows.Select(SessionJournal.PositionOf).ToArray());
+        var positions = rows.Select(SessionJournal.PositionOf).ToArray();
+        Assert.AreEqual(positions.Length, positions.Distinct().Count());
+        var after = journal.ReadAfter(1);
+        CollectionAssert.AreEqual(rows.Where(row => SessionJournal.PositionOf(row) > 1).Select(SessionJournal.PositionOf).ToArray(),
+            after.Select(SessionJournal.PositionOf).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TotalByteCapKeepsTheNewestEntryEvenWhenItAloneExceedsTheLimit(bool writeV2Records)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000, maxJournalBytes: 200);
+        journal.Append(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "big",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = new string('x', 1000) } });
+        Assert.IsGreaterThan(200, new FileInfo(path).Length);
+        Assert.AreEqual(1, journal.ReadAll().Count);
+        Assert.IsFalse(journal.Trimmed, "keeping the newest entry drops no history");
+
+        journal.Append(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "small",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = "ok" } });
+        var rows = new SessionJournal(path, 100, writeV2Records, maxBytes: 1_000_000, maxJournalBytes: 200).ReadAll();
+        Assert.AreEqual(1, rows.Count);
+        Assert.AreEqual("ok", (string?)rows[0]["content"]?["text"]);
+        Assert.AreEqual(2, SessionJournal.PositionOf(rows[0]));
+        Assert.IsTrue(journal.Trimmed);
+        Assert.IsLessThanOrEqualTo(200, new FileInfo(path).Length);
+    }
+
+    [TestMethod]
+    public void ByteTrimDoesNotOverwriteAnOlderWritersAppend()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var writer = new SessionJournal(path, 100, maxBytes: 1_000_000, maxJournalBytes: 600);
+        JsonObject Entry(int i) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m" + i,
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = new string('x', 150) } };
+        writer.Append(Entry(1));
+        writer.Append(Entry(2));
+        writer.BeforeWrite = _ => File.AppendAllText(path,
+            "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"3\"}}\n", new UTF8Encoding(false));
+        Assert.ThrowsExactly<IOException>(() => writer.Append(Entry(3)));
+        CollectionAssert.AreEqual(new long[] { 1, 2, 3 },
+            new SessionJournal(path, 100, maxBytes: 1_000_000, maxJournalBytes: 600).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+    }
+
 }

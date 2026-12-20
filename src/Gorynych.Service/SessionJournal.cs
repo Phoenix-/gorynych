@@ -40,10 +40,12 @@ public sealed partial class SessionJournal
     bool revisionDirectoryReady;
     readonly int maxEntries;
     public const long DefaultMaxBytes = 32L * 1024 * 1024;
+    public const long DefaultMaxJournalBytes = 128L * 1024 * 1024;
     // Rollback restores binaries. Enable the new writer only after the rollback target can read v2.
     internal const bool WriteV2RecordsByDefault = false;
     readonly bool writeV2Records;
     readonly long maxBytes;
+    readonly long maxJournalBytes;
     readonly Lock gate = new();
     internal Action<IReadOnlyList<JsonNode>>? BeforeWrite { get; set; }
     internal Action? AfterReadForTests { get; set; }
@@ -62,15 +64,16 @@ public sealed partial class SessionJournal
     bool turns;
     long last; // the newest entry's position; valid once loaded
 
-    public SessionJournal(string path, int maxEntries, long maxBytes = DefaultMaxBytes)
-        : this(path, maxEntries, WriteV2RecordsByDefault, maxBytes) { }
+    public SessionJournal(string path, int maxEntries, long maxBytes = DefaultMaxBytes, long maxJournalBytes = DefaultMaxJournalBytes)
+        : this(path, maxEntries, WriteV2RecordsByDefault, maxBytes, maxJournalBytes) { }
 
-    internal SessionJournal(string path, int maxEntries, bool writeV2Records, long maxBytes = DefaultMaxBytes)
+    internal SessionJournal(string path, int maxEntries, bool writeV2Records, long maxBytes = DefaultMaxBytes, long maxJournalBytes = DefaultMaxJournalBytes)
     {
         this.path = path;
         this.writeV2Records = writeV2Records;
         this.maxEntries = Math.Max(16, maxEntries);
         this.maxBytes = maxBytes > 0 ? maxBytes : throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        this.maxJournalBytes = maxJournalBytes > 0 ? maxJournalBytes : throw new ArgumentOutOfRangeException(nameof(maxJournalBytes));
         var absolute = Path.GetFullPath(path);
         if (OperatingSystem.IsWindows()) absolute = absolute.ToUpperInvariant();
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(absolute));
@@ -162,6 +165,7 @@ public sealed partial class SessionJournal
             var hadTurns = turns;
             try
             {
+                var priorCount = all.Count;
                 foreach (var update in updates)
                     if (update is JsonObject o) SetPosition(o, ++last);
                 var writer = EncoderFor(all);
@@ -176,63 +180,48 @@ public sealed partial class SessionJournal
                 var countExceeded = all.Count > maxEntries;
                 var projectedBytes = Math.Max(0, loadedLength) + added.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
                 if (loadedLength <= 0) projectedBytes += Encoding.UTF8.GetPreamble().Length;
-                List<string>? evicted = null;
-                if (!countExceeded && projectedBytes > maxBytes && mediaCount > 0)
+                var needsCompaction = countExceeded || projectedBytes > maxJournalBytes || (projectedBytes > maxBytes && mediaCount > 0);
+                List<string>? compacted = null;
+                var compactTrimmed = false;
+                if (needsCompaction)
                 {
                     var candidate = new List<string>(all);
-                    if (EvictMedia(candidate)) evicted = candidate;
+                    var compactChanged = Compact(candidate, countExceeded, writeMarker: false, out compactTrimmed);
+                    if (countExceeded || compactChanged) compacted = candidate;
                 }
-                var rewrite = countExceeded || evicted is not null;
-                void ApplyCompaction()
+                if (compacted is not null)
                 {
-                    if (countExceeded) { Compact(all); EvictMedia(all); }
-                    else if (evicted is not null) { all.Clear(); all.AddRange(evicted); }
-                    mediaCount = all.Sum(line => CountMedia(TryParse(line)));
+                    if (!File.Exists(path))
+                    {
+                        // A first batch may already exceed a bound. CreateNew must fail rather
+                        // than replace a journal created meanwhile by an older writer.
+                        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
+                            FileShare.Read | FileShare.Delete, bufferSize: 8192);
+                        WriteJournalLines(output, compacted);
+                    }
+                    else
+                    {
+                        // An older service can append without our lock. Deny its writes until the
+                        // snapshot has been checked and the replacement completed.
+                        var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.None;
+                        using var guard = OpenJournal(FileAccess.Read, share);
+                        using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                        if (!MatchesRendered(check, all, priorCount))
+                            throw new IOException("Journal changed before compaction");
+                        held.AdvanceRevision(); // compaction replaces the file
+                        AtomicFile.ReplaceExistingLines(path, compacted, Encoding.UTF8);
+                    }
+                    if (compactTrimmed) WriteTrimmedMarker();
+                    lines = compacted;
+                    mediaCount = lines.Sum(line => CountMedia(TryParse(line)));
                     encoder = null; // forget entities that may no longer be on disk
-                }
-                if (rewrite && !File.Exists(path))
-                {
-                    // A first batch may already exceed the bound. CreateNew must fail rather
-                    // than replace a journal created meanwhile by an older writer.
-                    using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
-                        FileShare.Read | FileShare.Delete, bufferSize: 1);
-                    ApplyCompaction();
-                    var bytes = Encoding.UTF8.GetBytes(string.Join("\n", all) + "\n");
-                    var preamble = Encoding.UTF8.GetPreamble();
-                    var complete = new byte[preamble.Length + bytes.Length];
-                    preamble.CopyTo(complete, 0);
-                    bytes.CopyTo(complete, preamble.Length);
-                    output.Write(complete);
-                }
-                else if (rewrite)
-                {
-                    // An older service can append without our lock. Deny its writes until the
-                    // snapshot has been checked and the replacement completed.
-                    var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.None;
-                    using var guard = OpenJournal(FileAccess.Read, share);
-                    using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-                    var expected = string.Join("\n", all.Take(all.Count - added.Count)) + "\n";
-                    if (check.ReadToEnd() != expected)
-                        throw new IOException("Journal changed before compaction");
-                    held.AdvanceRevision(); // compaction replaces the file
-                    ApplyCompaction();
-                    AtomicFile.ReplaceExistingText(path, string.Join("\n", all) + "\n", Encoding.UTF8);
                 }
                 else
                 {
-                    var bytes = Encoding.UTF8.GetBytes(string.Concat(added.Select(l => l + "\n")));
                     // Emit the batch in one write; managed writers serialize position assignment and append.
                     using var output = new FileStream(path, FileMode.Append, FileAccess.Write,
-                        FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-                    if (output.Length == 0)
-                    {
-                        var preamble = Encoding.UTF8.GetPreamble();
-                        var complete = new byte[preamble.Length + bytes.Length];
-                        preamble.CopyTo(complete, 0);
-                        bytes.CopyTo(complete, preamble.Length);
-                        bytes = complete;
-                    }
-                    output.Write(bytes);
+                        FileShare.ReadWrite | FileShare.Delete, bufferSize: 8192);
+                    WriteJournalLines(output, added, output.Length == 0);
                 }
                 RememberVersion(held);
             }
@@ -293,13 +282,19 @@ public sealed partial class SessionJournal
     internal sealed class ReplaySnapshot(long position, string[] lines)
     {
         public long Position { get; } = position;
-        IEnumerable<JsonNode> Rows() => lines.Select(TryParse).OfType<JsonNode>();
-        public List<JsonNode> V1() => ProjectV1(Rows());
+
+        public IEnumerable<JsonNode> V1()
+        {
+            var reader = new JournalUpdateFormat.V1Reader();
+            foreach (var line in lines)
+                if (TryParse(line) is { } row) yield return reader.Project(row);
+        }
 
         public IEnumerable<JsonObject> Model()
         {
             var reader = new JournalUpdateFormat.ModelReader();
-            return Rows().OfType<JsonObject>().Select(reader.Read);
+            foreach (var line in lines)
+                if (TryParse(line) is JsonObject row) yield return reader.Read(row);
         }
     }
 
@@ -346,12 +341,13 @@ public sealed partial class SessionJournal
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var before = FileVersion();
-            string text;
+            List<string> rawLines;
+            bool endsWithNewline;
             try
             {
                 using var input = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, snapshot: true);
                 using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                text = reader.ReadToEnd();
+                rawLines = ReadLines(reader, out endsWithNewline);
             }
             catch (FileNotFoundException) { return []; }
             catch (DirectoryNotFoundException) { return []; }
@@ -359,18 +355,17 @@ public sealed partial class SessionJournal
             // would wait on the writers without addressing the sharing conflict.
             catch (IOException e) when (!IsWindowsSharingViolation(e)) { return null; }
             AfterReadForTests?.Invoke();
-            if (text.Length > 0 && text[^1] != '\n')
+            if (rawLines.Count > 0 && !endsWithNewline)
             {
                 if (before != FileVersion() && attempt < 2) continue;
-                var newline = text.LastIndexOf('\n');
                 // A valid but unterminated legacy row needs the existing guarded recovery.
-                if (TryParse(text[(newline + 1)..]) is not null) return null;
-                text = text[..(newline + 1)];
+                if (TryParse(rawLines[^1]) is not null) return null;
+                rawLines.RemoveAt(rawLines.Count - 1);
             }
             var rows = new List<JsonNode>();
             long previous = 0;
             var commands = 0;
-            foreach (var line in text.Split('\n'))
+            foreach (var line in rawLines)
             {
                 if (line.Length == 0) continue;
                 var node = TryParse(line);
@@ -574,9 +569,7 @@ public sealed partial class SessionJournal
                 if (guard is not null)
                 {
                     using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-                    var expected = prior.Count == 0 ? "" : string.Join("\n", prior) + "\n";
-                    var actual = check.ReadToEnd();
-                    if (actual != expected && !(prior.Count == 0 && actual == "\n"))
+                    if (!MatchesReplacement(check, prior))
                         throw new IOException("Journal changed before replacement");
                 }
                 var list = entries.ToList();
@@ -601,10 +594,8 @@ public sealed partial class SessionJournal
                 var normalized = list.Select(e => ToV2(e, writer)).ToList();
                 var all = SerializeRows(writeV2Records ? normalized : list);
                 turns = normalized.Any(IsTurn);
-                var compactTrimmed = all.Count > maxEntries && Compact(all, writeMarker: false);
-                EvictMedia(all);
-                var output = string.Join("\n", all) + "\n";
-                if (guard is not null) AtomicFile.ReplaceExistingText(path, output, Encoding.UTF8);
+                Compact(all, all.Count > maxEntries, writeMarker: false, out var compactTrimmed);
+                if (guard is not null) AtomicFile.ReplaceExistingLines(path, all, Encoding.UTF8);
                 else
                 {
                     // Publish the complete file at once, without overwriting a legacy writer
@@ -612,7 +603,8 @@ public sealed partial class SessionJournal
                     var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     try
                     {
-                        File.WriteAllText(temporary, output, Encoding.UTF8);
+                        using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192))
+                            WriteJournalLines(output, all);
                         BeforeReplacePublishForTests?.Invoke();
                         if (OperatingSystem.IsWindows()) File.Move(temporary, path, overwrite: false);
                         else if (Link(temporary, path) != 0)
@@ -626,7 +618,7 @@ public sealed partial class SessionJournal
                     this.mark = mark; markRead = true;
                 }
                 File.Delete(TrimmedPath);
-                if (trimmed || compactTrimmed) try { File.WriteAllText(TrimmedPath, ""); } catch (IOException) { }
+                if (trimmed || compactTrimmed) WriteTrimmedMarker();
                 lines = all;
                 encoder = null;
                 mediaCount = all.Sum(line => CountMedia(TryParse(line)));
@@ -755,20 +747,133 @@ public sealed partial class SessionJournal
         loadedRevision = held.Revision;
     }
 
+    static List<string> ReadLines(TextReader reader, out bool endsWithNewline)
+    {
+        var lines = new List<string>();
+        var sb = new StringBuilder();
+        var buffer = new char[8192];
+        var ended = false;
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            for (var i = 0; i < read; i++)
+            {
+                var c = buffer[i];
+                if (c == '\n')
+                {
+                    lines.Add(sb.ToString());
+                    sb.Clear();
+                    ended = true;
+                }
+                else
+                {
+                    sb.Append(c);
+                    ended = false;
+                }
+            }
+        }
+        if (sb.Length > 0) { lines.Add(sb.ToString()); ended = false; }
+        endsWithNewline = ended;
+        return lines;
+    }
+
+    static bool EqualsLine(StringBuilder sb, string expected)
+    {
+        if (sb.Length != expected.Length) return false;
+        for (var i = 0; i < sb.Length; i++)
+            if (sb[i] != expected[i]) return false;
+        return true;
+    }
+
+    // Streams a file and compares it with the expected raw lines and terminator, without
+    // materializing either side as one string.
+    static bool MatchesLines(TextReader reader, int expectedCount, Func<int, string?> expected, bool expectedEndsWithNewline)
+    {
+        var sb = new StringBuilder();
+        var buffer = new char[8192];
+        var index = 0;
+        var sawAny = false;
+        var lastWasNewline = false;
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            for (var i = 0; i < read; i++)
+            {
+                var c = buffer[i];
+                sawAny = true;
+                if (c == '\n')
+                {
+                    if (index >= expectedCount || !EqualsLine(sb, expected(index) ?? "")) return false;
+                    index++;
+                    sb.Clear();
+                    lastWasNewline = true;
+                }
+                else
+                {
+                    sb.Append(c);
+                    lastWasNewline = false;
+                }
+            }
+        }
+        if (sb.Length > 0)
+        {
+            if (index >= expectedCount || !EqualsLine(sb, expected(index) ?? "")) return false;
+            index++;
+        }
+        var expectedSawAny = expectedCount > 0 || expectedEndsWithNewline;
+        return index == expectedCount && lastWasNewline == expectedEndsWithNewline && sawAny == expectedSawAny;
+    }
+
+    static bool MatchesRaw(TextReader reader, IReadOnlyList<string> lines, bool endsWithNewline) =>
+        MatchesLines(reader, lines.Count, i => lines[i], endsWithNewline);
+
+    // Matches string.Join("\n", lines.Take(count)) + "\n": an empty list renders as one newline.
+    static bool MatchesRendered(TextReader reader, IReadOnlyList<string> lines, int count) =>
+        count == 0
+            ? MatchesLines(reader, 1, _ => "", expectedEndsWithNewline: true)
+            : MatchesLines(reader, count, i => lines[i], expectedEndsWithNewline: true);
+
+    static bool MatchesReplacement(TextReader reader, IReadOnlyList<string> prior)
+    {
+        if (prior.Count > 0) return MatchesRendered(reader, prior, prior.Count);
+        // An empty prior file may also be written as a single newline.
+        var buffer = new char[8];
+        var count = 0;
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+            for (var i = 0; i < read; i++)
+                if (++count > 1 || buffer[i] != '\n') return false;
+        return true;
+    }
+
+    static void WriteJournalLines(Stream output, IEnumerable<string> lines, bool includePreamble = true)
+    {
+        using var writer = new StreamWriter(output, includePreamble ? Encoding.UTF8 : new UTF8Encoding(false), 8192, leaveOpen: true);
+        var any = false;
+        foreach (var line in lines)
+        {
+            if (any) writer.Write('\n');
+            writer.Write(line);
+            any = true;
+        }
+        writer.Write('\n');
+    }
+
     List<string> Load(JournalLease held, int retries = 0)
     {
         var revision = held.Revision;
         var version = FileVersion();
         if (lines is not null && revision is not null && loadedRevision == revision && (loadedLength, loadedWriteTime) == version) return lines;
-        string text;
+        List<string> rawLines;
+        bool endsWithNewline;
         try
         {
             using var stream = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            text = reader.ReadToEnd();
+            rawLines = ReadLines(reader, out endsWithNewline);
         }
-        catch (FileNotFoundException) { text = ""; }
-        catch (DirectoryNotFoundException) { text = ""; }
+        catch (FileNotFoundException) { rawLines = []; endsWithNewline = false; }
+        catch (DirectoryNotFoundException) { rawLines = []; endsWithNewline = false; }
         AfterReadForTests?.Invoke();
         lines = [];
         encoder = null;
@@ -777,13 +882,13 @@ public sealed partial class SessionJournal
         activeTail = false;
         mediaCount = 0;
         loadedRevision = null;
-        if (text.Length == 0)
+        if (rawLines.Count == 0 && !endsWithNewline)
         {
             (loadedLength, loadedWriteTime) = version;
             loadedRevision = revision;
             return lines;
         }
-        if (text[^1] != '\n')
+        if (!endsWithNewline)
         {
             // A writer outside our lock may still own the file. Do not repair or cache its
             // partial tail: the newline commits the row, and a later read must see it.
@@ -791,20 +896,19 @@ public sealed partial class SessionJournal
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 activeTail = true;
-                text = text[..(text.LastIndexOf('\n') + 1)];
+                if (rawLines.Count > 0) rawLines.RemoveAt(rawLines.Count - 1);
+                endsWithNewline = rawLines.Count > 0;
             }
         }
         var dropped = false;
         var lists = new List<int>();
-        var nodes = new List<JsonNode>();
-        foreach (var l in text.Split('\n'))
+        foreach (var l in rawLines)
         {
             if (l.Length == 0) continue;
             if (TryParse(l) is not { } node) { dropped = true; continue; } // a line torn by a crash
             turns |= IsTurn(node);
             if (IsCommands(node)) lists.Add(lines.Count);
             lines.Add(l);
-            nodes.Add(node);
             mediaCount += CountMedia(node);
         }
         // A journal written before the commands were kept as state has a list for every time the
@@ -813,28 +917,28 @@ public sealed partial class SessionJournal
         {
             var stale = lists.Take(lists.Count - 1).ToHashSet();
             lines = lines.Where((_, i) => !stale.Contains(i)).ToList();
-            nodes = nodes.Where((_, i) => !stale.Contains(i)).ToList();
-            mediaCount = nodes.Sum(CountMedia);
+            mediaCount = lines.Sum(line => CountMedia(TryParse(line)));
             dropped = true;
         }
         // Every entry has a position, growing in file order. A journal written before there were
         // positions, or by an older build after them, gets the missing ones here, once.
         var numbered = false;
-        for (var i = 0; i < nodes.Count; i++)
+        for (var i = 0; i < lines.Count; i++)
         {
-            var position = PositionOf(nodes[i]);
+            if (TryParse(lines[i]) is not { } node) continue;
+            var position = PositionOf(node);
             if (position > last)
             {
                 last = position;
                 continue;
             }
-            if (nodes[i] is not JsonObject entry) continue;
+            if (node is not JsonObject entry) continue;
             SetPosition(entry, ++last);
             lines[i] = entry.ToJsonString(LineOptions);
             numbered = true;
         }
         var repaired = false;
-        if (!activeTail && (dropped || numbered || (text.Length > 0 && text[^1] != '\n')))
+        if (!activeTail && (dropped || numbered || (rawLines.Count > 0 && !endsWithNewline)))
         {
             // An older writer does not take our lock. Hold a handle that denies writers through
             // both verification and replacement; Windows needs delete sharing for the rename.
@@ -851,11 +955,11 @@ public sealed partial class SessionJournal
                 using (guard)
                 {
                     using var check = new StreamReader(guard, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-                    changedSinceRead = check.ReadToEnd() != text;
+                    changedSinceRead = !MatchesRaw(check, rawLines, endsWithNewline);
                     if (!changedSinceRead)
                     {
                         held.AdvanceRevision(); // invalidate other instances before replacing the file
-                        AtomicFile.ReplaceExistingText(path, string.Join("\n", lines) + "\n", Encoding.UTF8);
+                        AtomicFile.ReplaceExistingLines(path, lines, Encoding.UTF8);
                         repaired = true;
                     }
                 }
@@ -995,35 +1099,103 @@ public sealed partial class SessionJournal
         else throw new InvalidOperationException("Media block has no content parent");
     }
 
-    bool Compact(List<string> all, bool writeMarker = true)
+    /// <summary>
+    /// Rewrites the in-memory rows in order: merge text chunks and collapse superseded tool-call
+    /// snapshots, evict old media, trim by entry count, then trim by total bytes.
+    /// </summary>
+    bool Compact(List<string> all, bool countTriggered, bool writeMarker, out bool trimmed)
     {
-        // First merge streamed text chunks; that alone usually shrinks a journal a lot. The newest
+        var changed = MergeTextAndCollapseTools(all);
+        changed |= EvictMedia(all);
+        trimmed = false;
+        var keep = maxEntries * 3 / 4;
+        if ((countTriggered && all.Count > keep) || all.Count > maxEntries)
+        {
+            var drop = Math.Min(all.Count - keep, all.Count - 1);
+            if (drop > 0)
+            {
+                all.RemoveRange(0, drop);
+                trimmed = true;
+                changed = true;
+            }
+        }
+        if (TrimByBytes(all)) { trimmed = true; changed = true; }
+        if (trimmed && writeMarker) WriteTrimmedMarker();
+        return changed;
+    }
+
+    bool MergeTextAndCollapseTools(List<string> all)
+    {
+        // Merge streamed text chunks; that alone usually shrinks a journal a lot. The newest
         // entries stay as they are, so a client resuming after one finds it under its position.
         var mergeable = all.Count - Math.Min(TailKept, maxEntries / 4);
         var merged = new List<string>(all.Count);
         JsonObject? pending = null;
+        var mergedAny = false;
         for (var i = 0; i < all.Count; i++)
         {
             var line = all[i];
             var node = i < mergeable ? TryParse(line) as JsonObject : null;
-            if (pending is not null && node is not null && TryMerge(pending, node)) continue;
+            if (pending is not null && node is not null && TryMerge(pending, node)) { mergedAny = true; continue; }
             if (pending is not null) merged.Add(pending.ToJsonString(LineOptions));
             pending = node is not null && IsTextChunk(node) ? node : null;
             if (pending is null) merged.Add(line);
         }
         if (pending is not null) merged.Add(pending.ToJsonString(LineOptions));
-        // Then drop the oldest entries down to three quarters of the limit.
-        var keep = maxEntries * 3 / 4;
-        var trimmed = merged.Count > keep;
-        if (trimmed)
+        // ACP replaces content and rawOutput whole: an older update of the same tool call that
+        // sets a field a newer update sets again carries nothing a client can see. Keep the row
+        // and its position, and keep the newest occurrence of each field.
+        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+        var collapsedAny = false;
+        for (var i = merged.Count - 1; i >= 0; i--)
         {
-            merged.RemoveRange(0, merged.Count - keep);
-            if (writeMarker) try { File.WriteAllText(TrimmedPath, ""); }
-            catch (IOException) { }
+            if (TryParse(merged[i]) is not JsonObject row) continue;
+            if (JournalUpdateFormat.V1Kind(row) is not ("tool_call" or "tool_call_update")) continue;
+            if (StringValue(row["toolCallId"]) is not { Length: > 0 } id) continue;
+            var flags = seen.GetValueOrDefault(id);
+            var changed = false;
+            if (row.ContainsKey("content"))
+            {
+                if ((flags & 1) != 0) { row.Remove("content"); changed = true; }
+                else flags |= 1;
+            }
+            if (row.ContainsKey("rawOutput"))
+            {
+                if ((flags & 2) != 0) { row.Remove("rawOutput"); changed = true; }
+                else flags |= 2;
+            }
+            if (flags != 0) seen[id] = flags;
+            if (changed)
+            {
+                merged[i] = row.ToJsonString(LineOptions);
+                collapsedAny = true;
+            }
         }
+        if (!mergedAny && !collapsedAny) return false;
         all.Clear();
         all.AddRange(merged);
-        return trimmed;
+        return true;
+    }
+
+    bool TrimByBytes(List<string> all)
+    {
+        var size = Encoding.UTF8.GetPreamble().Length + all.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
+        if (size <= maxJournalBytes) return false;
+        var drop = 0;
+        while (drop < all.Count - 1 && size > maxJournalBytes)
+        {
+            size -= Encoding.UTF8.GetByteCount(all[drop]) + 1;
+            drop++;
+        }
+        if (drop == 0) return false;
+        all.RemoveRange(0, drop);
+        return true;
+    }
+
+    void WriteTrimmedMarker()
+    {
+        try { File.WriteAllText(TrimmedPath, ""); }
+        catch (IOException) { }
     }
 
     static bool IsTextChunk(JsonObject o) =>
@@ -1051,11 +1223,6 @@ public sealed partial class SessionJournal
         // And at its last part's place in a host's stream, which a host that comes back sends what follows.
         if (next["_meta"]?[HostSeqKey]?.DeepClone() is { } hostSeq && into["_meta"] is JsonObject meta) meta[HostSeqKey] = hostSeq;
         return true;
-    }
-
-    void Rewrite(List<string> all)
-    {
-        Gorynych.Acp.Hosting.AtomicFile.WriteAllText(path, string.Join("\n", all) + "\n", Encoding.UTF8);
     }
 
     /// <summary>A file name for a session ID that may contain characters a file system rejects.</summary>

@@ -19,6 +19,14 @@ public static class AtomicFile
     public static void ReplaceExistingText(string path, string contents, System.Text.Encoding? encoding = null) =>
         Write(path, contents, encoding, retry: true, replaceExisting: true);
 
+    /// <summary>Writes joined lines with one trailing newline without building the whole file as a string.</summary>
+    public static void WriteLines(string path, IEnumerable<string> lines, System.Text.Encoding? encoding = null, bool retry = true) =>
+        WriteLinesCore(path, lines, encoding, retry, replaceExisting: false);
+
+    /// <summary>Atomically replaces an existing file with joined lines while a delete-sharing read handle protects it.</summary>
+    public static void ReplaceExistingLines(string path, IEnumerable<string> lines, System.Text.Encoding? encoding = null) =>
+        WriteLinesCore(path, lines, encoding, retry: true, replaceExisting: true);
+
     static void Write(string path, string contents, System.Text.Encoding? encoding, bool retry, bool replaceExisting)
     {
         var tmp = path + ".tmp";
@@ -28,6 +36,35 @@ public static class AtomicFile
             {
                 if (encoding is null) File.WriteAllText(tmp, contents);
                 else File.WriteAllText(tmp, contents, encoding);
+                if (replaceExisting) File.Replace(tmp, path, null);
+                else File.Move(tmp, path, overwrite: true);
+                return;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && retry && attempt < RetryDelaysMs.Length)
+            {
+                Thread.Sleep(RetryDelaysMs[attempt]);
+            }
+        }
+    }
+
+    static void WriteLinesCore(string path, IEnumerable<string> lines, System.Text.Encoding? encoding, bool retry, bool replaceExisting)
+    {
+        var tmp = path + ".tmp";
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using (var writer = new StreamWriter(tmp, append: false, encoding ?? new System.Text.UTF8Encoding(false), 8192))
+                {
+                    var any = false;
+                    foreach (var line in lines)
+                    {
+                        if (any) writer.Write('\n');
+                        writer.Write(line);
+                        any = true;
+                    }
+                    writer.Write('\n');
+                }
                 if (replaceExisting) File.Replace(tmp, path, null);
                 else File.Move(tmp, path, overwrite: true);
                 return;

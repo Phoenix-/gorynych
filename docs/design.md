@@ -716,7 +716,8 @@ last acknowledged one, and send the pending requests again. So it is built once.
   - The cursor: every journaled update carries its position (`gorynych/position`), which is the
     `mark` of `gorynych/after`; the service sends what follows it before the resume's answer.
     Out-of-line media storage was [considered and deferred](journal-media-draft.md); the journal
-    instead evicts old media under a byte budget.
+    instead evicts old media under a 32 MiB target, collapses superseded tool-call snapshots on
+    rewrite, and trims the oldest entries past a 128 MiB total byte limit.
   - Pending requests: the service, which lives on in a dropped connection, sends a pending
     approval to the client that resumes, and the bridge joins it to the one its client has. The
     bridge, which lives on in a restart, sends again the client's requests that may run twice,
