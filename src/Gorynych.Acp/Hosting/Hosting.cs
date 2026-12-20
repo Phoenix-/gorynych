@@ -167,6 +167,12 @@ public static class GorynychProtocol
     public const string MetaParentSessionId = "gorynych/parentSessionId";
 
     /// <summary>
+    /// When the overlay first made the session: in every <c>SessionInfo._meta</c> of <c>session/list</c>,
+    /// ISO 8601 as <c>updatedAt</c> is (docs/service-protocol.md).
+    /// </summary>
+    public const string MetaCreatedAt = "gorynych/createdAt";
+
+    /// <summary>
     /// The AHP URI a session created through the AHP face goes by (<c>ahp-session:/&lt;id&gt;</c>, its
     /// client's choice): in <c>session/new</c>'s <c>_meta</c>, kept in the overlay, and in
     /// <c>SessionInfo._meta</c> of <c>session/list</c> (docs/ahp-face.md, "Identifiers").

@@ -2493,6 +2493,7 @@ public sealed partial class Conductor : IAsyncDisposable
         meta[GorynychProtocol.MetaAgent] = r.Agent;
         meta[GorynychProtocol.MetaSessionState] = Feed(r.SessionId).Activity.Snapshot();
         if (r.ParentSessionId is not null) meta[GorynychProtocol.MetaParentSessionId] = r.ParentSessionId;
+        if (r.CreatedAt != default) meta[GorynychProtocol.MetaCreatedAt] = r.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
         if (r.Archived) meta[GorynychProtocol.MetaArchived] = true;
         if (r.AhpUri is not null) meta[GorynychProtocol.MetaAhpUri] = r.AhpUri;
         return new SessionInfo

@@ -389,7 +389,6 @@ internal sealed partial class AhpFace
     /// <summary>Why a client may not prompt the chat now; null when it may.</summary>
     static string? Unwritable(FaceChat chat) =>
         chat.Model is null ? "This chat is not open"
-        : chat.IsChild ? "A child's chat is read-only in this version"
         : chat.ReadOnly ? chat.ReadOnlyReason ?? "This session is read-only for now"
         : chat.Session.State.Lifecycle == SessionLifecycle.Failed ? "This session could not be created"
         : null;
@@ -417,7 +416,7 @@ internal sealed partial class AhpFace
         ApplyChat(chat, x, origin);
         chat.Model!.ClientTurnStarted(x.TurnId);
         Unread(chat.Session);
-        Prompt(chat, x.TurnId, x.Message, CurrentModel(chat.Session));
+        Prompt(chat, x.TurnId, x.Message, chat.IsChild ? null : CurrentModel(chat.Session));
         Sync(chat.Session);
     }
 
@@ -437,20 +436,25 @@ internal sealed partial class AhpFace
         var started = Write(s, async () =>
         {
             await s.Created; // a session still being made: its first prompt waits for it
-            if (s.SessionId.Length == 0) throw new JsonRpcException(JsonRpcException.InternalError, "The session could not be created");
-            string? current;
-            lock (gate) current = CurrentModel(s);
-            // While the session's model is not known no model is set: VS Code's fallback is no pick.
-            if (message.Model?.Id is { Length: > 0 } model && current is not null && model != (basis ?? current)) await UseModelAsync(s, model);
+            // A child's prompt goes to its own session; its options and models are not the root session's.
+            var sessionId = chat.IsChild ? chat.SessionId : s.SessionId;
+            if (sessionId.Length == 0) throw new JsonRpcException(JsonRpcException.InternalError, "The session could not be created");
+            if (!chat.IsChild)
+            {
+                string? current;
+                lock (gate) current = CurrentModel(s);
+                // While the session's model is not known no model is set: VS Code's fallback is no pick.
+                if (message.Model?.Id is { Length: > 0 } model && current is not null && model != (basis ?? current)) await UseModelAsync(s, model);
+            }
             var @params = new JsonObject
             {
-                ["sessionId"] = s.SessionId, ["prompt"] = Blocks(message),
+                ["sessionId"] = sessionId, ["prompt"] = Blocks(message),
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = turnId },
             };
             var response = await acp!.StartRequestAsync(AcpMethods.Agent.SessionPrompt, @params, stopping.Token);
             // Prompted: the conductor keeps it now, and lists it once it has made it a session; a draft until then, which
             // a list read before that does not take away.
-            lock (gate) s.Prompted = true;
+            if (!chat.IsChild) lock (gate) s.Prompted = true;
             return response;
         });
         _ = Task.Run(async () =>
@@ -537,9 +541,10 @@ internal sealed partial class AhpFace
         _ = Write(s, async () =>
         {
             await s.Created;
-            if (s.SessionId.Length == 0) return false;
-            try { await acp!.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = s.SessionId }); }
-            catch (Exception e) when (e is IOException or ObjectDisposedException) { ServiceLog.Info($"ahp: cancelling {s.SessionId}: {e.Message}"); }
+            var sessionId = chat.IsChild ? chat.SessionId : s.SessionId;
+            if (sessionId.Length == 0) return false;
+            try { await acp!.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException) { ServiceLog.Info($"ahp: cancelling {sessionId}: {e.Message}"); }
             return true;
         });
         ScheduleQuiet(chat);
@@ -561,7 +566,7 @@ internal sealed partial class AhpFace
         if (x.Kind == PendingMessageKind.Steering && chat.Model?.State.SteeringMessage is { } replaced && replaced.Id != x.Id) chat.QueuedOn.Remove(replaced.Id);
         ApplyChat(chat, x, origin);
         // What its picker's model is a pick against when it starts: the session's when it came, kept when it is edited.
-        chat.QueuedOn.TryAdd(x.Id, CurrentModel(chat.Session));
+        if (!chat.IsChild) chat.QueuedOn.TryAdd(x.Id, CurrentModel(chat.Session));
         ConsumeQueued(chat);
         Sync(chat.Session);
     }
@@ -596,7 +601,7 @@ internal sealed partial class AhpFace
         ApplyChat(chat, new ChatTurnStartedAction { TurnId = turnId, StartedAt = AhpNames.Time(DateTimeOffset.UtcNow), Message = next.Message, QueuedMessageId = next.Id });
         model.ClientTurnStarted(turnId);
         Unread(chat.Session);
-        Prompt(chat, turnId, next.Message, chat.QueuedOn.Remove(next.Id, out var queuedOn) ? queuedOn : null);
+        Prompt(chat, turnId, next.Message, chat.IsChild ? null : (chat.QueuedOn.Remove(next.Id, out var queuedOn) ? queuedOn : null));
     }
 
     // ---------------------------------------------------------------- configuration

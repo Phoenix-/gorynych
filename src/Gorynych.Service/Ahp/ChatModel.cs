@@ -173,6 +173,55 @@ internal sealed class ChatModel(ChatState state)
         return Pending(turn!, toolCallId) is null ? null : turn;
     }
 
+    /// <summary>A synthetic spawn card: the child's chat, title and agent, under the tool call ID its origin names.</summary>
+    public readonly record struct SpawnCard(string ToolCallId, string ChatUri, string Title, string Agent);
+
+    /// <summary>
+    /// Puts the face's spawn cards into the open turn; with none open, into one face-owned completed turn of its own
+    /// (an empty agent message and the cards), as AHP lets a tool call live only in an active turn. A held user message
+    /// is flushed first, so the cards go into the turn it opens. Works in a replay too (<see cref="Emit"/> null).
+    /// </summary>
+    public void AddSpawnCards(IReadOnlyList<SpawnCard> cards, bool live)
+    {
+        if (cards.Count == 0) return;
+        if (held is not null) Flush(live);
+        if (turn is null)
+        {
+            var now = Now();
+            StartTurn($"spawn-{cards[0].ToolCallId}", new Message { Text = "", Origin = new MessageOrigin { Kind = MessageKind.Agent } },
+                live ? AhpNames.Time(now) : ReplayTime, now, live, promptId: null, unmarked: false);
+            foreach (var card in cards) SpawnCardPart(card);
+            EndTurn(null, null, live);
+            return;
+        }
+        foreach (var card in cards) SpawnCardPart(card);
+    }
+
+    void SpawnCardPart(SpawnCard card)
+    {
+        partId = partKind = partMessage = null; // a tool call breaks the message before it
+        var title = $"Spawned {card.Title}";
+        var turnId = turn!;
+        Apply(new ChatToolCallStartAction { TurnId = turnId, ToolCallId = card.ToolCallId, ToolName = "spawn", DisplayName = title, Intention = title });
+        Apply(new ChatToolCallReadyAction
+        {
+            TurnId = turnId, ToolCallId = card.ToolCallId, InvocationMessage = StringOrMarkdown.FromPlain(title),
+            Confirmed = ToolCallConfirmationReason.NotNeeded,
+        });
+        Apply(new ChatToolCallCompleteAction
+        {
+            TurnId = turnId, ToolCallId = card.ToolCallId,
+            Result = new ToolCallResult
+            {
+                Success = true, PastTenseMessage = StringOrMarkdown.FromPlain(title),
+                Content = [new ToolResultContent(new ToolResultSubagentContent
+                {
+                    Type = ToolResultContentType.Subagent, Resource = card.ChatUri, Title = card.Title, AgentName = card.Agent,
+                })],
+            },
+        });
+    }
+
     /// <summary>The tool call waiting for confirmation, by its turn and ID; null for none.</summary>
     public ToolCallPendingConfirmationState? Pending(string turnId, string toolCallId) =>
         State.ActiveTurn is { } active && active.Id == turnId
