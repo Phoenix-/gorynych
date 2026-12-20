@@ -188,11 +188,11 @@ describes: a host speaks AHP to its clients and ACP to its agents.
   `capabilities.multipleChats: {}` without `fork` or `sideChat`, as the probe's host advertised
   when the window showed its child chats. VS Code 1.145.2 needs it: its sessions bundle shows a
   session's chats beyond the default one only when the agent has `multipleChats`, or when a chat's
-  `origin` is `tool` or `sideChat`, and children are `user` chats until step 4 ([Children](#children)).
-  The capability also makes the window offer New Nested Session (Ctrl+T) and Show Chat Tabs on
-  each session; the face refuses `createChat`. Once children are `tool` chats the capability can
-  go, and the offer with it. Step 1 also checks whether the window treats the names `claude` and
-  `codex` as its own built-in providers; if it does, they become `gorynych-<name>`.
+  `origin` is `tool` or `sideChat` ([Children](#children)). The capability also makes the window
+  offer New Nested Session (Ctrl+T) and Show Chat Tabs on each session; the face refuses
+  `createChat`. Children are now `tool` chats; the capability is kept for now and can go if a live
+  check shows `tool` chats need no such capability. Step 1 also checks whether the window treats
+  the names `claude` and `codex` as its own built-in providers; if it does, they become `gorynych-<name>`.
 - `config`: clients may dispatch `root/configChanged` (VS Code pushes its settings there); the
   face keeps the values in memory and acts on none.
 - `terminals`: the face's terminals (below), kept with `root/terminalsChanged`. No `activeSessions`.
@@ -229,7 +229,7 @@ honoured up to 200. A `SessionSummary`:
 | `title` | `title`; for a session without one (DSH lists none, a Kimi session before its first prompt) `<the agent's display name> session <id8>`, `<id8>` the first eight characters of its ID after a word that only names its kind (Kimi's `session_`), the same each time: VS Code shows an empty title as `Session <id8>` at first and as a blank row after later updates (live check) |
 | `status` | activity bits (below), plus `IsRead` and `IsArchived` |
 | `workingDirectories` | `[cwd]` |
-| `createdAt`, `modifiedAt` | until the conductor reports a creation time: `createdAt` the first `updatedAt` the face saw (it keeps it, rather than move it with each change), `modifiedAt` the latest of `updatedAt` and its chats' times. A session whose agent says no time is as old as can be (the Unix epoch), not as new as the moment the service first saw it, which made old sessions look new and sort first (live check); DSH's adapter says the time DSH last wrote the session |
+| `createdAt`, `modifiedAt` | `createdAt` from `_meta["gorynych/createdAt"]` when the conductor sends it in the list; before that it was the first `updatedAt` the face saw (it keeps it, rather than move it with each change). `modifiedAt` the latest of `updatedAt` and its chats' times. A session whose agent says no time is as old as can be (the Unix epoch), not as new as the moment the service first saw it, which made old sessions look new and sort first (live check); DSH's adapter says the time DSH last wrote the session |
 | `chats`, `defaultChat` | the session's own chat first, then its descendants' chats; the own chat is the default |
 | `_meta` | `gorynych/sessionId`, `gorynych/agent` |
 
@@ -353,8 +353,8 @@ Client actions on a chat: `chat/isReadChanged` and `chat/draftChanged` are appli
 `chat/isArchivedChanged` on a child's chat archives the child; from step 2 the turns, queued
 messages, confirmations and answers of [step 2](#step-2-working-in-sessions); everything else is
 refused (`This chat is read-only` in a read-only chat, else `This chat takes no such change`). A chat
-is `full`, except a child's (until step 4) and a read-only session's (`gorynych/interactivity`); in
-step 1 every chat was read-only.
+is `full`, except a session its agent opened read-only (`gorynych/interactivity`, a child's own
+session too when it says so); in step 1 every chat was read-only.
 
 ## Children
 
@@ -367,15 +367,37 @@ window opens such a chat from its card and prompts it when it is not read-only.
   "Origin"). The spawning tool call carries the same edge forward as a `subagent` result whose
   `resource` is the worker's chat; the host keeps both ends consistent. The window opens a worker
   from its card, so a grandchild opens from its parent's chat as a child does from the root's.
-- Its `ChatSummary` has the child's title and status. Built so far (steps 1 and 2): its `origin`
-  is `{kind: "user"}`, which names no parent, so every descendant of a root shows one level under
-  it, nested under its session in the list and as a read-only tab (live check of step 1), because
-  the agents advertise `multipleChats` ([Root channel](#root-channel)). A user cannot tell a
-  grandchild from a child there. The [MVP](#mvp) replaces this with `tool` origins.
+- A child's `ChatSummary` and `ChatState` have the child's title and status and a `tool` origin:
+  `{kind: "tool", chat: <its parent's chat>, toolCallId: "gorynych-child-<its session ID>"}`. The
+  parent chat is the root's own chat, or another child's chat for a grandchild, so the tree keeps
+  its depth (the child's parent session ID is `gorynych/parentSessionId` from the list).
+- **The card.** The edge from the parent's side is a completed synthetic tool call in the parent's
+  chat: the same `toolCallId`, `toolName: "spawn"`, display and invocation "Spawned `<child's
+  title>`", `success: true`, and one `subagent` result content whose `resource` is the child's
+  chat, with its title and agent name. ACP tells the face only that a session has a parent, not
+  which tool call made it, so the card claims no more than that.
+  - AHP lets a tool call live only in an open turn (`chat/toolCallStart` on a closed turn or with
+    no turn open is a no-op). Where the parent's chat has a turn open, the card goes into that
+    turn; otherwise the face opens one completed turn of its own (an empty `agent` message and the
+    card): one per child when it appears live, and on a replay one turn for all its direct children
+    not carded yet, ordered by `gorynych/createdAt` then chat URI. A held user message is flushed
+    first and the card goes into the turn it opens. A child is carded once while its parent chat
+    stays open.
+  - If the parent's chat is not open, no card exists until it is opened; the origin already names
+    the parent chat and card ID. An archived parent keeps the edge; a deleted parent leaves its
+    child as a root session of its own. A later title change or deletion does not change a card
+    already in an open chat; a reload rebuilds it from the list.
+- A child's chat is `full` unless its own session says read-only: its prompt, queued message and
+  cancel go to the child's own session (`chat.SessionId`), not its root's. It is loaded and closed
+  on its own, as a session's own chat is (a subscription opens it; two minutes without a client
+  closes it). Approvals and forms of the child's session are shown in the child's chat and its
+  root session's `inputNeeded`. The face keeps no options or model for a child chat and sets none
+  for its prompts.
 - The probe saw only `tool` chats, which stay out of the session's tabs until opened from their
   card.
 - A child of another agent than its root: AHP 1.0.0 has no per-chat `provider` (1.1.0 adds it,
-  and VS Code honoured it even at 1.0.0 in the probe). Settled in step 4.
+  and VS Code honoured it even at 1.0.0 in the probe). Its prompt still goes to its own session's
+  agent; the provider and options shown remain the root's. Settled in step 4.
 
 ## What the conductor adds
 
@@ -397,6 +419,8 @@ Small additions to the ACP side, each in [service-protocol.md](service-protocol.
   others get `$/cancel_request`.
 - **Step 4.** The spawn's tool call ID recorded with the child (`gorynych/parentToolCallId`)
   where the conductor can tell it.
+- **MVP part 2 (built on `omp/ahp-tree`).** `gorynych/createdAt` on `SessionInfo._meta` in
+  `session/list`, from the overlay's `SessionRecord.CreatedAt`.
 
 ## MVP
 
@@ -426,11 +450,11 @@ Its parts, each a branch closed by a live check:
    so the depth is kept. The card is a synthetic tool call the face puts into the parent's chat,
    "Spawned `<child's title>`", whose result is a `subagent` block naming the child's chat. ACP tells
    the face only that a session has a parent (`gorynych/parentSessionId`), not which tool call made
-   it, so the card claims no more than that: this is parity with the ACP face. Where the card goes
-   for a child the face meets while building its parent's chat from history, and for one that
-   appears while no turn of the parent runs, is settled in the part's diagnosis. Child chats become
-   `full`, a prompt going to the child's own session; `multipleChats` goes if the live check shows
-   `tool` chats need no such capability.
+   it, so the card claims no more than that: this is parity with the ACP face. A card goes into the
+   parent's open turn; with none open, into one completed face-owned turn (one per live child, one
+   for all replayed children in `gorynych/createdAt` order). Child chats are `full`, a prompt going
+   to the child's own session; `multipleChats` is kept for now. **Built on `omp/ahp-tree`, live
+   check to come.**
 3. **Steering.** A `chat/pendingMessageSet` of kind steering goes to the conductor as a steer into
    the running turn where its agent takes one, else it stays the next turn, as now.
 

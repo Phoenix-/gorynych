@@ -175,7 +175,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
     }
 
     sealed record Listed(string Id, string Agent, string Title, string Cwd, string UpdatedAt, bool Archived, string? Parent,
-        string? AhpUri = null, bool ReadOnly = false, string? Reason = null);
+        string? AhpUri = null, bool ReadOnly = false, string? Reason = null, string? CreatedAt = null);
 
     /// <summary>Every session of every agent, archived ones too, every page.</summary>
     async Task<List<Listed>> ReadListAsync(CancellationToken ct)
@@ -199,7 +199,8 @@ internal sealed partial class AhpFace : IAsyncDisposable
                     AhpNames.Text(meta?[GorynychProtocol.MetaParentSessionId]),
                     AhpNames.Text(meta?[GorynychProtocol.MetaAhpUri]) is { } uri && AhpNames.IsSessionUri(uri) ? uri : null,
                     AhpNames.Text(meta?[GorynychProtocol.MetaInteractivity]) == GorynychProtocol.InteractivityReadOnly,
-                    AhpNames.Text(meta?[GorynychProtocol.MetaInteractivityReason])));
+                    AhpNames.Text(meta?[GorynychProtocol.MetaInteractivityReason]),
+                    AhpNames.Time(AhpNames.Text(meta?[GorynychProtocol.MetaCreatedAt]))));
             }
             cursor = AhpNames.Text(answer?["nextCursor"]);
             if (cursor is null) break;
@@ -427,6 +428,8 @@ internal sealed partial class AhpFace : IAsyncDisposable
         public string Title = "";
         public string Cwd = "";
         public string UpdatedAt = "";
+        public string CreatedAt = "";
+        public string? ParentId; // the Gorynych session ID of the parent whose chat spawned this child
         public bool Archived;
         public bool IsRead = true;
         public ChatModel? Model;
@@ -440,7 +443,11 @@ internal sealed partial class AhpFace : IAsyncDisposable
         public List<(string Name, string? Description)> Commands = []; // its agent's commands, for completions
         public string? Offered; // the session's model as the face last put it in the chat's draft
         public readonly Dictionary<string, string?> QueuedOn = new(StringComparer.Ordinal); // a waiting message -> the session's model when it came
+        public readonly HashSet<string> Cards = new(StringComparer.Ordinal); // child spawn cards put into the model now
     }
+
+    /// <summary>The tool call ID of a child's spawn card in its parent's chat; its <c>tool</c> origin names the same one.</summary>
+    internal static string ChildToolCallId(string childSessionId) => "gorynych-child-" + childSessionId;
 
     /// <summary>Takes the conductor's list: sessions and children that came, went or changed, said to the clients.</summary>
     void ApplyList(List<Listed> list)
@@ -479,6 +486,8 @@ internal sealed partial class AhpFace : IAsyncDisposable
             if (chatsById.TryGetValue(l.Id, out var chat)) UpdateChat(chat, l);
             else AddChild(s, l, quiet: added.Contains(s));
         }
+        // A child that appeared under an open chat gets its spawn card: in the turn open there, else in a face-owned completed one.
+        foreach (var chat in chats.Values.ToList()) SyncCards(chat, live: true);
         foreach (var s in added)
         {
             s.Sent = Summary(s);
@@ -513,7 +522,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
         // A session an AHP client created goes by the URI it chose.
         var s = new FaceSession(l.AhpUri ?? AhpNames.SessionUri(l.Id), l.Id)
         {
-            Agent = l.Agent, Title = title, Cwd = l.Cwd, UpdatedAt = l.UpdatedAt, CreatedAt = l.UpdatedAt, Archived = l.Archived, BaseSeq = serverSeq,
+            Agent = l.Agent, Title = title, Cwd = l.Cwd, UpdatedAt = l.UpdatedAt, CreatedAt = l.CreatedAt ?? l.UpdatedAt, Archived = l.Archived, BaseSeq = serverSeq,
         };
         var own = new FaceChat(AhpNames.ChatOf(s.Uri), l.Id, s)
         {
@@ -540,6 +549,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
         s.UpdatedAt = l.UpdatedAt;
         s.Chats[0].UpdatedAt = l.UpdatedAt;
         s.Cwd = l.Cwd;
+        if (l.CreatedAt is { } created) s.CreatedAt = created;
         if (TitleOf(l) is var title && title != s.Title) SetTitle(s.Chats[0], title);
         if (l.Archived != s.Archived) SetArchived(s.Chats[0], l.Archived);
         // The list says a read-only session so, and nothing of one that is not: an open one learns a change from its updates.
@@ -558,7 +568,11 @@ internal sealed partial class AhpFace : IAsyncDisposable
 
     void AddChild(FaceSession s, Listed l, bool quiet)
     {
-        var chat = new FaceChat(AhpNames.ChatUri(l.Id), l.Id, s) { Agent = l.Agent, Title = TitleOf(l), Cwd = l.Cwd, UpdatedAt = l.UpdatedAt, Archived = l.Archived };
+        var chat = new FaceChat(AhpNames.ChatUri(l.Id), l.Id, s)
+        {
+            Agent = l.Agent, Title = TitleOf(l), Cwd = l.Cwd, UpdatedAt = l.UpdatedAt, CreatedAt = l.CreatedAt ?? l.UpdatedAt,
+            ParentId = l.Parent, Archived = l.Archived, ReadOnly = l.ReadOnly, ReadOnlyReason = l.ReadOnly ? l.Reason : null,
+        };
         chats[chat.Uri] = chat;
         chatsById[l.Id] = chat;
         s.Chats.Add(chat);
@@ -570,8 +584,12 @@ internal sealed partial class AhpFace : IAsyncDisposable
     {
         chat.UpdatedAt = l.UpdatedAt;
         chat.Cwd = l.Cwd;
+        if (l.CreatedAt is { } created) chat.CreatedAt = created;
+        if (l.Parent is { } parent) chat.ParentId = parent;
         if (TitleOf(l) is var title && title != chat.Title) SetTitle(chat, title);
         if (l.Archived != chat.Archived) SetArchived(chat, l.Archived);
+        if (l.ReadOnly) SetReadOnly(chat, true, l.Reason);
+        else if (chat.Model is null) SetReadOnly(chat, false, null);
     }
 
     void RemoveChild(FaceChat chat, bool quiet)
@@ -590,6 +608,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
         // What the agent asked of it here can no longer be shown: it is answered as cancelled, as by a client that goes.
         foreach (var ask in requests.Values.Where(r => r.Chat == chat || (r.Chat is null && r.SessionId == chat.SessionId)).ToList()) Resolve(ask, ask.Cancelled());
         chat.QueuedOn.Clear(); // the face's queue goes with its chat model
+        chat.Cards.Clear();
         if (chat.Model is not { } model) return;
         chat.Model = null;
         if (close && chat.SessionId.Length > 0) LetGo(chat.SessionId, model);
@@ -643,8 +662,8 @@ internal sealed partial class AhpFace : IAsyncDisposable
         }
     }
 
-    /// <summary>A chat a client may prompt (<c>full</c>), or watch only: a child until step 4, and a session its agent opened for reading only.</summary>
-    static ChatInteractivity InteractivityOf(FaceChat chat) => chat.IsChild || chat.ReadOnly ? ChatInteractivity.ReadOnly : ChatInteractivity.Full;
+    /// <summary>A chat a client may prompt (<c>full</c>), or watch only: a session its agent opened for reading only (a child too if its own session is).</summary>
+    static ChatInteractivity InteractivityOf(FaceChat chat) => chat.ReadOnly ? ChatInteractivity.ReadOnly : ChatInteractivity.Full;
 
     void SetArchived(FaceChat chat, bool archived)
     {
@@ -677,11 +696,38 @@ internal sealed partial class AhpFace : IAsyncDisposable
     ChatSummary ChatSummaryOf(FaceChat chat) => new()
     {
         Resource = chat.Uri, Title = chat.Title, Status = StatusOf(chat), Activity = chat.Model?.State.Activity, ModifiedAt = ModifiedOf(chat),
-        Origin = UserOrigin(), Interactivity = InteractivityOf(chat),
+        Origin = OriginOf(chat), Interactivity = InteractivityOf(chat),
         WorkingDirectories = AhpNames.FileUri(chat.Cwd) is { } folder ? [folder] : null,
     };
 
     static ChatOrigin UserOrigin() => new(new ChatOriginUser { Kind = "user" });
+
+    /// <summary>A chat's origin: a child names its parent's chat and the synthetic spawn card, a session's own chat is the user's.</summary>
+    ChatOrigin OriginOf(FaceChat chat)
+    {
+        if (!chat.IsChild) return UserOrigin();
+        var parentId = chat.ParentId ?? "";
+        var parentChat = chatsById.TryGetValue(parentId, out var parent) ? parent.Uri : AhpNames.ChatUri(parentId);
+        return new ChatOrigin(new ChatOriginTool { Kind = "tool", Chat = parentChat, ToolCallId = ChildToolCallId(chat.SessionId) });
+    }
+
+    /// <summary>
+    /// Puts a spawn card for each direct child of <paramref name="chat"/> that has none into its model: in the open
+    /// turn, else in one face-owned completed turn (ordered by the children's creation time, then URI). During a replay
+    /// <see cref="ChatModel.Emit"/> is null, so the cards only build the state, as the replay's own actions do.
+    /// </summary>
+    void SyncCards(FaceChat chat, bool live)
+    {
+        if (chat.Model is not { } model) return;
+        var missing = chat.Session.Chats
+            .Where(c => c.IsChild && c.ParentId == chat.SessionId && !chat.Cards.Contains(ChildToolCallId(c.SessionId)))
+            .OrderBy(c => c.CreatedAt, StringComparer.Ordinal).ThenBy(c => c.Uri, StringComparer.Ordinal)
+            .ToList();
+        if (missing.Count == 0) return;
+        var cards = missing.Select(c => new ChatModel.SpawnCard(ChildToolCallId(c.SessionId), c.Uri, c.Title, c.Agent)).ToList();
+        model.AddSpawnCards(cards, live);
+        foreach (var c in missing) chat.Cards.Add(ChildToolCallId(c.SessionId));
+    }
 
     /// <summary>A session's status: its chats' activity (input needed, then running, then an error, else idle), and its own read and archive bits.</summary>
     SessionStatus SessionStatusOf(FaceSession s)
@@ -705,7 +751,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
         CreatedAt = s.CreatedAt, ModifiedAt = s.Chats.Select(ModifiedOf).Aggregate(s.UpdatedAt, Later),
         Chats = [.. s.Chats.Select(c => new SessionChatSummary
         {
-            Resource = c.Uri, Title = c.Title, Origin = UserOrigin(), Interactivity = InteractivityOf(c), Status = StatusOf(c),
+            Resource = c.Uri, Title = c.Title, Origin = OriginOf(c), Interactivity = InteractivityOf(c), Status = StatusOf(c),
         })],
         DefaultChat = s.Chats[0].Uri,
         Meta = MetaOf(s),
@@ -887,8 +933,10 @@ internal sealed partial class AhpFace : IAsyncDisposable
                 LetGo(chat.SessionId, model);
                 return;
             }
-            model.Emit = action => EmitChat(chat, action);
+            chat.Cards.Clear();
             chat.Model = model;
+            SyncCards(chat, live: false); // no Emit yet: the cards are part of the replayed state, as its own actions are
+            model.Emit = action => EmitChat(chat, action);
             chat.BaseSeq = serverSeq;
             chat.Unwatched = DateTimeOffset.UtcNow;
             // The session's state: its agent's options, and whether a client may prompt it.
@@ -901,13 +949,13 @@ internal sealed partial class AhpFace : IAsyncDisposable
         }
     }
 
-    static ChatState NewChatState(FaceChat chat)
+    ChatState NewChatState(FaceChat chat)
     {
         var state = new ChatState
         {
             Resource = chat.Uri, Title = chat.Title,
             Status = SessionStatus.Idle | (chat.IsRead ? SessionStatus.IsRead : 0) | (chat.IsChild && chat.Archived ? SessionStatus.IsArchived : 0),
-            ModifiedAt = chat.UpdatedAt, Origin = UserOrigin(), Turns = [],
+            ModifiedAt = chat.UpdatedAt, Origin = OriginOf(chat), Turns = [],
             WorkingDirectories = AhpNames.FileUri(chat.Cwd) is { } folder ? [folder] : null,
         };
         Interactive(chat, state);
@@ -955,6 +1003,7 @@ internal sealed partial class AhpFace : IAsyncDisposable
                 chat.IsRead = (model.State.Status & SessionStatus.IsRead) != 0;
                 chat.Model = null;
                 chat.QueuedOn.Clear();
+                chat.Cards.Clear();
                 Close(chat.SessionId);
                 ServiceLog.Info($"ahp: closed {chat.SessionId}, which no AHP client had open");
                 // A session created here and never prompted is a draft: the conductor discards it on its close.

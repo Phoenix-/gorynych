@@ -457,7 +457,7 @@ public sealed partial class AhpFaceTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task AChild_IsAReadOnlyChatInItsRootsSession()
+    public async Task AChild_IsAFullChat_WithAToolOrigin_AndItsParentsCard()
     {
         await using var rig = await Rig.StartAsync(before: async r =>
         {
@@ -468,25 +468,63 @@ public sealed partial class AhpFaceTests
         await using var vscode = await rig.ConnectAsync();
         await LinkHarness.Until(() => vscode.ListAsync().Result.Items.Count == 2, "both listed");
         var sessionUri = AhpNames.SessionUri(parent);
+        var parentChatUri = AhpNames.ChatOf(sessionUri);
         await vscode.SubscribeAsync(sessionUri);
+        await vscode.SubscribeAsync(parentChatUri);
 
         rig.Service.Store.Update(child, "kimi", r => r.ParentSessionId = parent); // as spawn_session records it
 
         await LinkHarness.Until(() => vscode.Of<SessionChatAddedAction>(sessionUri).Length == 1, "the child is a chat of its root's session");
         await LinkHarness.Until(() => vscode.Events().Any(e => e.Event is SubscriptionEventSessionRemoved r && r.Params.Session == AhpNames.SessionUri(child)),
             "and no session of its own");
+        var cardId = AhpFace.ChildToolCallId(child);
+        await LinkHarness.Until(() => vscode.Of<ChatToolCallCompleteAction>(parentChatUri).Any(a => a.ToolCallId == cardId), "the parent's card");
+        var added = vscode.Of<SessionChatAddedAction>(sessionUri).Single().Summary;
+        var addedOrigin = (ChatOriginTool)added.Origin!.Value!;
+        Assert.AreEqual(AhpNames.ChatUri(child), added.Resource);
+        Assert.AreEqual("tool", addedOrigin.Kind);
+        Assert.AreEqual(parentChatUri, addedOrigin.Chat);
+        Assert.AreEqual(cardId, addedOrigin.ToolCallId);
+        Assert.AreEqual(ChatInteractivity.Full, added.Interactivity);
+
         var list = await vscode.ListAsync();
         var item = list.Items.Single();
-        CollectionAssert.AreEqual(new[] { AhpNames.ChatUri(parent), AhpNames.ChatUri(child) }, item.Chats!.Select(c => c.Resource).ToArray());
-        Assert.AreEqual(AhpNames.ChatUri(parent), item.DefaultChat);
+        CollectionAssert.AreEqual(new[] { parentChatUri, AhpNames.ChatUri(child) }, item.Chats!.Select(c => c.Resource).ToArray());
+        Assert.AreEqual(parentChatUri, item.DefaultChat);
+        Assert.AreEqual(ChatInteractivity.Full, item.Chats!.Single(c => c.Resource == AhpNames.ChatUri(child)).Interactivity);
         var chat = (await vscode.SubscribeAsync(AhpNames.ChatUri(child))).State.Chat!;
         Assert.AreEqual("Do the part", chat.Turns.Single().Message.Text);
-        Assert.AreEqual(ChatInteractivity.ReadOnly, chat.Interactivity);
+        Assert.AreEqual(ChatInteractivity.Full, chat.Interactivity);
+        var origin = (ChatOriginTool)chat.Origin!.Value!;
+        Assert.AreEqual("tool", origin.Kind);
+        Assert.AreEqual(parentChatUri, origin.Chat);
+        Assert.AreEqual(cardId, origin.ToolCallId);
+
+        // The parent's card: a completed spawn tool call with a subagent block naming the child's chat.
+        var parentChat = (await vscode.SubscribeAsync(parentChatUri)).State.Chat!;
+        var card = CardOf(parentChat, cardId);
+        Assert.IsTrue(card.Success);
+        Assert.AreEqual("spawn", card.ToolName);
+        Assert.AreEqual("Spawned Do the part", card.DisplayName);
+        var subagent = (ToolResultSubagentContent)card.Content!.Single().Value!;
+        Assert.AreEqual(ToolResultContentType.Subagent, subagent.Type);
+        Assert.AreEqual(AhpNames.ChatUri(child), subagent.Resource);
+        Assert.AreEqual("Do the part", subagent.Title);
+        Assert.AreEqual("kimi", subagent.AgentName);
 
         // Archiving the child's chat archives the child.
         await vscode.Client.DispatchAsync(AhpNames.ChatUri(child), new StateAction(new ChatIsArchivedChangedAction { IsArchived = true }), null, CancellationToken.None);
         await LinkHarness.Until(() => rig.Service.Store.Get(child)!.Archived, "the child archived");
         await LinkHarness.Until(() => vscode.Actions(AhpNames.ChatUri(child)).Any(a => a.Action.Value is ChatIsArchivedChangedAction && a.Origin is not null), "echoed");
+    }
+
+    /// <summary>The completed tool call a chat's turns or active turn hold, by its ID.</summary>
+    static ToolCallCompletedState CardOf(ChatState chat, string toolCallId)
+    {
+        var parts = chat.Turns.SelectMany(t => t.ResponseParts).ToList();
+        if (chat.ActiveTurn is { } active) parts.AddRange(active.ResponseParts);
+        return parts.Select(p => p.Value).OfType<ToolCallResponsePart>().Select(p => p.ToolCall.Value).OfType<ToolCallCompletedState>()
+            .Single(c => c.ToolCallId == toolCallId);
     }
 
     [TestMethod]

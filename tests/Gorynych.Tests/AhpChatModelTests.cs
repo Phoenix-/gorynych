@@ -334,6 +334,111 @@ public sealed partial class AhpChatModelTests
         Assert.IsFalse(model.Busy);
     }
 
+    static ChatModel.SpawnCard Card(string childId, string title = "Worker", string agent = "kimi") =>
+        new($"gorynych-child-{childId}", $"ahp-chat:/{childId}", title, agent);
+
+    [TestMethod]
+    public void ASpawnCardInAnOpenTurn_IsAToolCallInThatTurn_AndBreaksTheTextBeforeIt()
+    {
+        var model = Model();
+        model.Take(User("Go", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: true);
+        model.Flush(live: true);
+        model.Take(Agent("Before", "a1"), live: true);
+        model.AddSpawnCards([Card("c1")], live: true);
+        model.Take(Agent("After", "a1"), live: true);
+        model.Take(End("t1"), live: true);
+
+        var parts = model.State.Turns.Single().ResponseParts.Select(p => p.Value).ToList();
+        Assert.AreEqual(3, parts.Count);
+        Assert.AreEqual("Before", ((MarkdownResponsePart)parts[0]!).Content);
+        var tool = (ToolCallCompletedState)((ToolCallResponsePart)parts[1]!).ToolCall.Value!;
+        Assert.AreEqual("gorynych-child-c1", tool.ToolCallId);
+        Assert.AreEqual("spawn", tool.ToolName);
+        Assert.AreEqual("Spawned Worker", tool.DisplayName);
+        Assert.IsTrue(tool.Success);
+        var subagent = (ToolResultSubagentContent)tool.Content!.Single().Value!;
+        Assert.AreEqual(ToolResultContentType.Subagent, subagent.Type);
+        Assert.AreEqual("ahp-chat:/c1", subagent.Resource);
+        Assert.AreEqual("Worker", subagent.Title);
+        Assert.AreEqual("kimi", subagent.AgentName);
+        Assert.AreEqual("After", ((MarkdownResponsePart)parts[2]!).Content);
+        Assert.IsFalse(model.Busy);
+    }
+
+    [TestMethod]
+    public void ANotHeldUserMessage_OpensItsTurn_AndTheSpawnCardGoesIntoIt()
+    {
+        var model = Model();
+        model.Take(User("Hello", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: true);
+        Assert.IsTrue(model.Holding, "the user message is held");
+        model.AddSpawnCards([Card("c1")], live: true);
+
+        Assert.IsFalse(model.Holding, "the held message was flushed first");
+        Assert.AreEqual("t1", model.OpenTurn);
+        Assert.AreEqual("Hello", model.State.ActiveTurn!.Message.Text);
+        Assert.AreEqual("gorynych-child-c1", ((ToolCallCompletedState)((ToolCallResponsePart)model.State.ActiveTurn.ResponseParts.Single().Value!).ToolCall.Value!).ToolCallId);
+        Assert.AreEqual(0, model.State.Turns.Count, "no face-owned turn was added");
+    }
+
+    [TestMethod]
+    public void ASpawnCardWithNoOpenTurn_IsOneFaceOwnedCompletedTurn()
+    {
+        var model = Model();
+        model.Take(User("One", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: true);
+        model.Flush(live: true);
+        model.Take(End("t1"), live: true);
+        model.AddSpawnCards([Card("c1"), Card("c2")], live: true);
+
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.IsFalse(model.Busy);
+        var cardTurn = model.State.Turns[1];
+        Assert.AreEqual(TurnState.Complete, cardTurn.State);
+        Assert.AreEqual("", cardTurn.Message.Text);
+        Assert.AreEqual(MessageKind.Agent, cardTurn.Message.Origin.Kind);
+        Assert.AreEqual(2, cardTurn.ResponseParts.Count);
+        Assert.AreEqual("gorynych-child-c1", ((ToolCallCompletedState)((ToolCallResponsePart)cardTurn.ResponseParts[0].Value!).ToolCall.Value!).ToolCallId);
+        Assert.AreEqual("gorynych-child-c2", ((ToolCallCompletedState)((ToolCallResponsePart)cardTurn.ResponseParts[1].Value!).ToolCall.Value!).ToolCallId);
+        CollectionAssert.AreEqual(new[]
+        {
+            "ChatTurnStarted", "ChatToolCallStart", "ChatToolCallReady", "ChatToolCallComplete",
+            "ChatToolCallStart", "ChatToolCallReady", "ChatToolCallComplete", "ChatTurnComplete",
+        }, Types(model).TakeLast(8).ToArray());
+    }
+
+    [TestMethod]
+    public void ASpawnCardInAReplay_BecomesPartOfTheReplayedState_AtTheReplaysTime()
+    {
+        var model = Model(live: false);
+        model.Take(User("One", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: false);
+        model.Take(Agent("1", "a1"), live: false);
+        model.Take(End("t1"), live: false);
+        model.EndOpenTurn(live: false);
+        model.AddSpawnCards([Card("c1")], live: false);
+
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.IsFalse(model.Busy);
+        var cardTurn = model.State.Turns[1];
+        Assert.AreEqual("2026-11-13T09:00:00.000Z", cardTurn.StartedAt);
+        Assert.AreEqual(TurnState.Complete, cardTurn.State);
+        var tool = (ToolCallCompletedState)((ToolCallResponsePart)cardTurn.ResponseParts.Single().Value!).ToolCall.Value!;
+        Assert.AreEqual("gorynych-child-c1", tool.ToolCallId);
+        Assert.AreEqual("ahp-chat:/c1", ((ToolResultSubagentContent)tool.Content!.Single().Value!).Resource);
+    }
+
+    [TestMethod]
+    public void ASpawnCardInAReplayOfARunningTurn_GoesIntoThatTurn()
+    {
+        var model = Model(live: false);
+        model.Take(User("One", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: false);
+        model.Take(Agent("Working", "a1"), live: false);
+        model.AddSpawnCards([Card("c1")], live: false);
+
+        Assert.AreEqual("t1", model.OpenTurn);
+        Assert.AreEqual(0, model.State.Turns.Count);
+        Assert.AreEqual(2, model.State.ActiveTurn!.ResponseParts.Count);
+        Assert.AreEqual("gorynych-child-c1", ((ToolCallCompletedState)((ToolCallResponsePart)model.State.ActiveTurn.ResponseParts[1].Value!).ToolCall.Value!).ToolCallId);
+    }
+
     [TestMethod]
     public void ALiveTurn_HasItsTimeAndDuration()
     {
