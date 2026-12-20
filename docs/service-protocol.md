@@ -1649,9 +1649,10 @@ named every message, are never merged) and then drops the oldest entries down to
 quarters of the limit. A rewrite also collapses superseded tool-call snapshots: ACP replaces
 `content` and `rawOutput` whole, so in an older `tool_call` or `tool_call_update` of one
 `toolCallId` that sets a field a newer update sets again, the service drops that field and keeps
-the row, its position and its other metadata; the newest occurrence of each field stays. A
-client replaying the journal ends with the same final tool-call state. Once it has dropped any,
-or a catch-up could not keep all that the agent's own history gained
+the row, its position and its other metadata; the newest occurrence of each field stays. Tool-call
+IDs are scoped to the routed session, and a `tool_call` starts a new call even when it reuses an
+earlier ID. A client replaying the journal ends with the same final tool-call state. Once it has
+dropped any, or a catch-up could not keep all that the agent's own history gained
 ([History made outside Gorynych](#history-made-outside-gorynych)), a marker file next to it
 (`<journal>.trimmed`) says so, for `_gorynych/read`'s `trimmed`. A line torn by a crash is
 dropped when the journal is read back.

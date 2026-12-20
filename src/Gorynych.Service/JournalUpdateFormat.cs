@@ -95,7 +95,7 @@ internal static class JournalUpdateFormat
 
     // One file can contain notifications addressed to different child sessions. Resolve IDs
     // within the routed session, the same scope they have when sent to an ACP client.
-    static string Route(JsonObject update) =>
+    internal static string Route(JsonObject update) =>
         update["_meta"] is JsonObject ? SubagentRouting.SessionOf(update) ?? "" : "";
 
     internal sealed class Writer

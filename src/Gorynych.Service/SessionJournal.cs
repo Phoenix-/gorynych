@@ -218,10 +218,19 @@ public sealed partial class SessionJournal
                 }
                 else
                 {
+                    var bytes = Encoding.UTF8.GetBytes(string.Concat(added.Select(l => l + "\n")));
                     // Emit the batch in one write; managed writers serialize position assignment and append.
                     using var output = new FileStream(path, FileMode.Append, FileAccess.Write,
-                        FileShare.ReadWrite | FileShare.Delete, bufferSize: 8192);
-                    WriteJournalLines(output, added, output.Length == 0);
+                        FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+                    if (output.Length == 0)
+                    {
+                        var preamble = Encoding.UTF8.GetPreamble();
+                        var complete = new byte[preamble.Length + bytes.Length];
+                        preamble.CopyTo(complete, 0);
+                        bytes.CopyTo(complete, preamble.Length);
+                        bytes = complete;
+                    }
+                    output.Write(bytes);
                 }
                 RememberVersion(held);
             }
@@ -1144,15 +1153,18 @@ public sealed partial class SessionJournal
         if (pending is not null) merged.Add(pending.ToJsonString(LineOptions));
         // ACP replaces content and rawOutput whole: an older update of the same tool call that
         // sets a field a newer update sets again carries nothing a client can see. Keep the row
-        // and its position, and keep the newest occurrence of each field.
-        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+        // and its position, and keep the newest occurrence of each field. IDs are scoped per
+        // routed session, and a tool_call starts a new call even if it reuses an earlier ID.
+        var seen = new Dictionary<(string Route, string Id), int>();
         var collapsedAny = false;
         for (var i = merged.Count - 1; i >= 0; i--)
         {
             if (TryParse(merged[i]) is not JsonObject row) continue;
-            if (JournalUpdateFormat.V1Kind(row) is not ("tool_call" or "tool_call_update")) continue;
+            var kind = JournalUpdateFormat.V1Kind(row);
+            if (kind is not ("tool_call" or "tool_call_update")) continue;
             if (StringValue(row["toolCallId"]) is not { Length: > 0 } id) continue;
-            var flags = seen.GetValueOrDefault(id);
+            var key = (JournalUpdateFormat.Route(row), id);
+            var flags = seen.GetValueOrDefault(key);
             var changed = false;
             if (row.ContainsKey("content"))
             {
@@ -1164,12 +1176,13 @@ public sealed partial class SessionJournal
                 if ((flags & 2) != 0) { row.Remove("rawOutput"); changed = true; }
                 else flags |= 2;
             }
-            if (flags != 0) seen[id] = flags;
             if (changed)
             {
                 merged[i] = row.ToJsonString(LineOptions);
                 collapsedAny = true;
             }
+            if (kind == "tool_call") seen.Remove(key);
+            else if (flags != 0) seen[key] = flags;
         }
         if (!mergedAny && !collapsedAny) return false;
         all.Clear();

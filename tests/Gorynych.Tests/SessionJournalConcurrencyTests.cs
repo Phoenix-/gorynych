@@ -749,6 +749,109 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
+    public async Task ConcurrentLegacyAppendNeverSplitsALargeAppend()
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        var journal = new SessionJournal(path, 100);
+        var running = new ManualResetEventSlim();
+        var legacyLines = 0;
+        Task? legacy = null;
+        const int size = 32 * 1024 * 1024;
+        journal.BeforeWrite = updates =>
+        {
+            if (!updates.Any(u => (string?)u["messageId"] == "large")) return;
+            legacy = Task.Run(() =>
+            {
+                running.Set();
+                // An older writer does not take our lock; it appends once the append is underway.
+                while (!File.Exists(path) || new FileInfo(path).Length < 32768) Thread.Yield();
+                using var output = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+                output.Write(Encoding.UTF8.GetBytes("{\"sessionUpdate\":\"plan\",\"oldwriter\":true}\n"));
+                Interlocked.Increment(ref legacyLines);
+            });
+            Assert.IsTrue(running.Wait(TimeSpan.FromSeconds(10)), "legacy writer running");
+        };
+        journal.Append(new JsonObject { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "large",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = new string('x', size) } });
+        await legacy!.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.AreEqual(1, Volatile.Read(ref legacyLines));
+        var parsed = File.ReadAllLines(path).Where(l => l.Length > 0)
+            .Select(l => JsonNode.Parse(l)?.AsObject()).ToList();
+        Assert.IsTrue(parsed.Any(r => (string?)r?["messageId"] == "large" &&
+            ((string?)r["content"]?["text"])?.Length == size), "the large append is one intact line");
+        Assert.IsTrue(parsed.Any(r => (bool?)r?["oldwriter"] == true), "the legacy append is one intact line");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void CollapseScopesToolCallIdsPerRoutedSession(bool writeV2Records)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        JsonObject RootStart() { var row = ToolUpdate("1", "root-start", "root-trace", "in_progress"); row["sessionUpdate"] = "tool_call"; return row; }
+        JsonObject ChildStart()
+        {
+            var row = ToolUpdate("1", "child-start", "child-start-trace", "in_progress");
+            row["sessionUpdate"] = "tool_call";
+            SubagentRouting.SetSession(row, "child-a");
+            return row;
+        }
+        JsonObject ChildUpdate()
+        {
+            var row = ToolUpdate("1", "child-final", "child-trace", "completed");
+            SubagentRouting.SetSession(row, "child-a");
+            return row;
+        }
+        var rows = new JsonNode[]
+        {
+            RootStart(), ToolUpdate("1", "root-final", null, "completed"),
+            ChildStart(), ChildUpdate(),
+        };
+        var journal = new SessionJournal(path, 100, writeV2Records);
+        journal.Replace(rows, DateTimeOffset.UtcNow, null, false);
+        var replay = new SessionJournal(path, 100, writeV2Records).ReadAll();
+
+        Assert.IsFalse(replay[0].AsObject().ContainsKey("content"), "root start content is superseded by the root's later update");
+        Assert.AreEqual("root-trace", (string?)replay[0]["rawOutput"]?["details"]?["trace"], "the child's rawOutput must not strip the root's");
+        Assert.AreEqual("root-final", (string?)replay[1]["content"]?[0]?["content"]?["text"], "the child's content must not strip the root's");
+        Assert.IsFalse(replay[2].AsObject().ContainsKey("content"));
+        Assert.IsFalse(replay[2].AsObject().ContainsKey("rawOutput"));
+        Assert.AreEqual("child-final", (string?)replay[3]["content"]?[0]?["content"]?["text"]);
+        Assert.AreEqual("child-trace", (string?)replay[3]["rawOutput"]?["details"]?["trace"]);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void CollapseDoesNotCarryToolCallFieldsAcrossReusedIds(bool writeV2Records)
+    {
+        var path = Path.Combine(TestDirs.New(), "journal.jsonl");
+        JsonObject Start(string content, string rawOutput)
+        {
+            var row = ToolUpdate("1", content, rawOutput, "in_progress");
+            row["sessionUpdate"] = "tool_call";
+            return row;
+        }
+        var rows = new JsonNode[]
+        {
+            Start("first-start", "first-start-trace"), ToolUpdate("1", "first-final", "first-trace", "completed"),
+            Start("second-start", "second-start-trace"), ToolUpdate("1", "second-final", "second-trace", "completed"),
+        };
+        var journal = new SessionJournal(path, 100, writeV2Records);
+        journal.Replace(rows, DateTimeOffset.UtcNow, null, false);
+        var replay = new SessionJournal(path, 100, writeV2Records).ReadAll();
+
+        Assert.IsFalse(replay[0].AsObject().ContainsKey("content"));
+        Assert.IsFalse(replay[0].AsObject().ContainsKey("rawOutput"));
+        Assert.AreEqual("first-final", (string?)replay[1]["content"]?[0]?["content"]?["text"]);
+        Assert.AreEqual("first-trace", (string?)replay[1]["rawOutput"]?["details"]?["trace"]);
+        Assert.IsFalse(replay[2].AsObject().ContainsKey("content"));
+        Assert.IsFalse(replay[2].AsObject().ContainsKey("rawOutput"));
+        Assert.AreEqual("second-final", (string?)replay[3]["content"]?[0]?["content"]?["text"]);
+        Assert.AreEqual("second-trace", (string?)replay[3]["rawOutput"]?["details"]?["trace"]);
+    }
+
+    [TestMethod]
     public void ByteTrimDoesNotOverwriteAnOlderWritersAppend()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
