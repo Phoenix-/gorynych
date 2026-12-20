@@ -5,8 +5,8 @@ at its next safe input boundary (normally after running tools finish) and carrie
 instead of waiting for the turn's end or being cancelled. This file specifies steering end to end: the wire protocol,
 the conductor, the adapters, the Zed fork and the AHP face. **Status:** specified on
 13 November 2026, reviewed against upstream ACP on 14 November 2026. Building-it stages 1 and 2
-are built (service, adapter hosts and resumable link; Claude headless and Codex); stages 3 and 4
-(the Zed fork and the AHP face) are still planned and are not advertised by this work.
+are built (service, adapter hosts and resumable link; Claude headless and Codex), and stage 3 (the
+Zed fork); the AHP face (stage 4) is built on `omp/ahp-steer`, its live check to come.
 
 Why: today a message sent mid-turn in Zed either waits in its queue for the turn's end or, with
 "Send Now", cancels the turn (`session/cancel`, then a new prompt), which throws away the
@@ -436,17 +436,23 @@ AHP has steering in its state model: `chat/pendingMessageSet` with `kind: "steer
 steering message per chat, replaced on each set) and `chat/pendingMessageRemoved`, which the host
 dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md#step-2-working-in-sessions):
 
-- A steering message while a turn runs is sent with `_session/steering` (opted in).
-  `injected`: the face removes it (`chat/pendingMessageRemoved`) and shows it in the running turn.
-  `promptRequired`: it becomes the next turn, as a queued message. Not supported or refused: it
-  stays pending and is sent when the turn ends.
-- An uncertain result is shown as an error without automatic submission. An in-flight steering
-  entry cannot also be flushed by the ordinary queue. If the AHP pending slot is replaced while
-  delivery is in flight, its old request's result must not remove or submit the replacement;
-  retain the identity of the entry that was sent. Replacing a slot does not retract an already
-  accepted steer.
-- Whether VS Code's Agents window sends steering messages to a remote host is checked in that
-  step's live check before this is built.
+- A steering message while a turn runs, in a chat whose agent steers (the `gorynych/steering` of
+  its `session/new` or `session/load` answer), is sent with `_session/steering` (opted in, the open
+  turn's prompt ID as `gorynych/promptId`). `injected`: the face removes it (a server-originated
+  `chat/pendingMessageRemoved`), completes the running turn and opens one turn of its own with the
+  message (`queuedMessageId`, same prompt ID) — AHP 1.0.0 has no user message inside a running turn,
+  and a replay of the journal builds the same two turns from the steered user message; VS Code
+  1.148 links its pending-message handoff to that turn. `promptRequired`: it becomes the next turn,
+  as a queued message. A refusal (`notSupported`, `turnNotSteerable`): it stays pending and is sent
+  when the turn ends; the chat remembers `notSupported` and sends no more steers.
+- An uncertain result removes the pending entry without automatic submission and shows a
+  `systemNotification` response part in the open turn (logged only when no turn runs). An in-flight
+  steering entry cannot be flushed by the ordinary queue or removed by a client, and its result
+  decides. If the AHP pending slot is replaced while delivery is in flight, its old request's
+  result must not remove or submit the replacement; an accepted old steer still opens its turn.
+  Replacing a slot does not retract an already accepted steer.
+- Built on `omp/ahp-steer`; whether VS Code's Agents window sends steering messages to a remote host
+  and how it renders the promoted turn is checked in that branch's live check.
 
 ## Building it
 
@@ -484,7 +490,8 @@ dispatches when it consumes the message. In step 2 of the [AHP face](ahp-face.md
    and the final reply included the steered marker. Fresh ACP clients then reloaded both sessions
    with `session/load`: each steered user message appeared exactly once, with the final reply
    retained. This history check exercised ACP replay; a separate GUI reopen was not automated.
-4. **The AHP face — planned**, with its step 2, including pending-slot replacement during delivery.
+4. **The AHP face — built on `omp/ahp-steer`**, live check to come, with its step 2, including
+   pending-slot replacement during delivery.
 5. **Steered mail — built** ([messaging.md](messaging.md#steer-or-queue)). The v1
    `InsertMessageAsync`, mail-tool `delivery`, batching, queue fallbacks, report list and unread
    detection on hosts with P7 are built. `claude-acp` and

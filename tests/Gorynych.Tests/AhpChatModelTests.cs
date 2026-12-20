@@ -334,6 +334,102 @@ public sealed partial class AhpChatModelTests
         Assert.IsFalse(model.Busy);
     }
 
+    [TestMethod]
+    public void AnAcceptedSteer_EndsTheOpenTurn_AndOpensItsOwn_WithTheSamePromptId()
+    {
+        var model = Model();
+        model.Take(User("Go", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: true);
+        model.Flush(live: true);
+        model.Take(Agent("Working", "a1"), live: true);
+        Assert.AreEqual("t1", model.PromptId);
+
+        var steer = new Message { Text = "Change course", Origin = new MessageOrigin { Kind = MessageKind.User } };
+        model.SteerAccepted(model.PromptId, steer, "steer-1", live: true);
+
+        Assert.AreEqual(1, model.State.Turns.Count);
+        Assert.AreEqual("t1", model.State.Turns[0].Id);
+        Assert.AreEqual(TurnState.Complete, model.State.Turns[0].State);
+        Assert.AreEqual("Working", ((MarkdownResponsePart)model.State.Turns[0].ResponseParts.Single().Value!).Content);
+        Assert.AreEqual("steer-1", model.OpenTurn);
+        Assert.AreEqual("t1", model.PromptId, "the prompt's end mark still ends the turn open");
+        Assert.AreEqual("Change course", model.State.ActiveTurn!.Message.Text);
+        CollectionAssert.AreEqual(new[] { "ChatTurnComplete", "ChatTurnStarted" }, Types(model).TakeLast(2).ToArray());
+        var started = (ChatTurnStartedAction)model.Applied![^1].Value!;
+        Assert.AreEqual("steer-1", started.TurnId);
+        Assert.AreEqual("steer-1", started.QueuedMessageId);
+
+        model.Take(Agent("Done", "a2"), live: true);
+        model.Take(End("t1"), live: true);
+        Assert.IsNull(model.OpenTurn);
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.IsTrue(model.State.Turns.All(t => t.State == TurnState.Complete));
+        Assert.AreEqual("Done", ((MarkdownResponsePart)model.State.Turns[1].ResponseParts.Single().Value!).Content);
+    }
+
+    [TestMethod]
+    public void AnAcceptedSteer_WithTheTurnAlreadyEnded_IsOneCompletedTurn()
+    {
+        var model = Model();
+        model.Take(User("Go", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: true);
+        model.Flush(live: true);
+        model.Take(Agent("Done", "a1"), live: true);
+        model.Take(End("t1"), live: true);
+        Assert.IsNull(model.OpenTurn);
+
+        var steer = new Message { Text = "Too late", Origin = new MessageOrigin { Kind = MessageKind.User } };
+        model.SteerAccepted("t1", steer, "steer-1", live: true);
+
+        Assert.IsNull(model.OpenTurn);
+        Assert.IsFalse(model.Busy);
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.AreEqual("steer-1", model.State.Turns[1].Id);
+        Assert.AreEqual("Too late", model.State.Turns[1].Message.Text);
+        Assert.AreEqual(TurnState.Complete, model.State.Turns[1].State);
+        Assert.IsEmpty(model.State.Turns[1].ResponseParts);
+        var started = model.Applied!.Select(a => a.Value).OfType<ChatTurnStartedAction>().Last();
+        Assert.AreEqual("steer-1", started.QueuedMessageId);
+    }
+
+    [TestMethod]
+    public void ASteeredJournalMessage_InAReplay_IsItsOwnTurn_AndThePromptsEndMarkEndsIt()
+    {
+        var model = Model(live: false);
+        model.Take(User("Go", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: false);
+        model.Take(Agent("Before", "a1"), live: false);
+        model.Take(User("Steer", "steer-guid", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1", [GorynychProtocol.MetaSteered] = true }), live: false);
+        model.Take(Agent("After", "a2"), live: false);
+        model.Take(End("t1"), live: false);
+
+        Assert.IsNull(model.OpenTurn);
+        Assert.IsFalse(model.Busy);
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.IsTrue(model.State.Turns.All(t => t.State == TurnState.Complete));
+        Assert.AreEqual("Before", ((MarkdownResponsePart)model.State.Turns[0].ResponseParts.Single().Value!).Content);
+        Assert.AreEqual("t1#2", model.State.Turns[1].Id);
+        Assert.AreEqual("Steer", model.State.Turns[1].Message.Text);
+        Assert.AreEqual(MessageKind.User, model.State.Turns[1].Message.Origin.Kind);
+        Assert.AreEqual("After", ((MarkdownResponsePart)model.State.Turns[1].ResponseParts.Single().Value!).Content);
+    }
+
+    [TestMethod]
+    public void ANotice_IsASystemNotificationPartInTheOpenTurn_AndTheTextAfterItIsASeparatePart()
+    {
+        var model = Model();
+        model.Take(User("Go", "u1", new JsonObject { [GorynychProtocol.MetaPromptId] = "t1" }), live: true);
+        model.Flush(live: true);
+        model.Take(Agent("Before", "a1"), live: true);
+        model.Notice("Steering delivery is unknown");
+        model.Take(Agent("After", "a1"), live: true);
+
+        var parts = model.State.ActiveTurn!.ResponseParts.Select(p => p.Value).ToList();
+        Assert.AreEqual(3, parts.Count);
+        var notice = (SystemNotificationResponsePart)parts[1]!;
+        Assert.AreEqual(ResponsePartKind.SystemNotification, notice.Kind);
+        StringAssert.Contains(SystemTextJsonAhpSerializer.Default.SerializeToElement(notice).GetRawText(), "Steering delivery is unknown");
+        Assert.AreEqual("Before", ((MarkdownResponsePart)parts[0]!).Content);
+        Assert.AreEqual("After", ((MarkdownResponsePart)parts[2]!).Content);
+    }
+
     static ChatModel.SpawnCard Card(string childId, string title = "Worker", string agent = "kimi") =>
         new($"gorynych-child-{childId}", $"ahp-chat:/{childId}", title, agent);
 

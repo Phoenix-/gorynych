@@ -602,7 +602,7 @@ sealed class LifecycleAgent
                         ["info"] = new JsonObject { ["name"] = name, ["version"] = "2" },
                         ["capabilities"] = new JsonObject { ["session"] = new JsonObject { ["title"] = StandardTitle ? new JsonObject() : null } },
                     };
-                    return AcpJson.ToNode(new InitializeResponse
+                    var initialized = AcpJson.ToNode(new InitializeResponse
                     {
                         ProtocolVersion = 1,
                         AgentCapabilities = new AgentCapabilities
@@ -626,7 +626,14 @@ sealed class LifecycleAgent
                             },
                         },
                         AgentInfo = new Implementation { Name = name, Version = "1" },
-                    });
+                    })!.AsObject();
+                    if (Steers)
+                    {
+                        var meta = initialized["_meta"] as JsonObject ?? [];
+                        initialized["_meta"] = meta;
+                        meta[GorynychProtocol.MetaSteering] = new JsonObject { ["supported"] = true };
+                    }
+                    return initialized;
                 case AcpMethods.Agent.SessionNew:
                     var id = $"{name}-{Interlocked.Increment(ref next)}";
                     lock (sessions) sessions.Add(id);
@@ -730,6 +737,14 @@ sealed class LifecycleAgent
                     if (!Running) throw new JsonRpcException(JsonRpcException.InvalidRequest, "The Claude session is not running.");
                     lock (Notes) Notes.Add(req.Params!.DeepClone().AsObject());
                     return new JsonObject();
+                case GorynychProtocol.MethodSteering:
+                {
+                    var steerText = string.Join("\n\n", (req.Params?["prompt"] as JsonArray ?? []).OfType<JsonObject>()
+                        .Select(b => (string?)b["type"] == "text" ? (string?)b["text"] ?? "" : null).OfType<string>());
+                    lock (SteeringCalls) SteeringCalls.Add((sessionId!, steerText, req.Params?["_meta"]?.DeepClone()));
+                    if (OnSteer is { } onSteer) return await onSteer(agent, req);
+                    return AcpSteering.Result(AcpSteering.Injected);
+                }
                 case AcpMethods.Agent.SessionDelete when canDelete:
                     if (BeforeDelete is { } beforeDelete) await beforeDelete(sessionId!);
                     if (notFoundOnDelete) throw new JsonRpcException(JsonRpcException.ResourceNotFound, "no such session");
@@ -844,6 +859,15 @@ sealed class LifecycleAgent
 
     /// <summary>Chunks a prompt answers with instead of <see cref="Answer"/>, sent as given (so without a messageId unless they have one).</summary>
     public List<SessionUpdate>? AnswerUpdates { get; set; }
+
+    /// <summary>Advertises and takes <c>_session/steering</c>.</summary>
+    public bool Steers { get; set; }
+
+    /// <summary>Each <c>_session/steering</c> request's session, joined text and <c>_meta</c>, in arrival order.</summary>
+    public List<(string SessionId, string Text, JsonNode? Meta)> SteeringCalls { get; } = [];
+
+    /// <summary>Answers <c>_session/steering</c> (default: <c>injected</c>).</summary>
+    public Func<ScriptedAgent, JsonRpcRequest, Task<JsonNode?>>? OnSteer { get; set; }
 
     /// <summary>Takes <c>_gorynych/note</c> as Claude's channel does; otherwise the agent does not know the method, like Kimi.</summary>
     public bool HasChannel { get; set; }

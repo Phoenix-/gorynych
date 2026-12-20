@@ -435,7 +435,7 @@ What the face supports, by importance, with what is left:
 | Tier | Built | Left for the MVP | Later, on need |
 | --- | --- | --- | --- |
 | Read | list, history, live stream, archive, reconnect and replay | a live re-check on current `main` | activity of a session the face has not opened |
-| Work | create and delete, prompt, cancel, queue, approvals and forms, model and options, slash commands | a steering message as a real steer ([steering.md](steering.md)), not the next turn | one approval for both faces (step 3); a diff as `fileEdit`, so an approved call's card stays; rename, once renaming is native |
+| Work | create and delete, prompt, cancel, queue and steering, approvals and forms, model and options, slash commands | | one approval for both faces (step 3); a diff as `fileEdit`, so an approved call's card stays; rename, once renaming is native |
 | Tree | children as read-only chats one level under the root | children as `tool` chats at their true depth, promptable | the spawn's real tool call as the edge |
 | Another machine | works in the probe through `ssh -L` | | documented (step 5) |
 
@@ -464,7 +464,8 @@ Its parts, each a branch closed by a live check:
    their cards); a child spawned in a turn that ended before the face saw the child gets its card
    in a face turn after that turn's answer.
 3. **Steering.** A `chat/pendingMessageSet` of kind steering goes to the conductor as a steer into
-   the running turn where its agent takes one, else it stays the next turn, as now.
+   the running turn where its agent takes one, else it stays the next turn, as now. **Built on
+   `omp/ahp-steer`, live check to come.**
 
 **Part 1 done: live re-check, 19 December 2026** (VS Code 1.148.0, installed build 44e058b, the
 user's real service with `ahp: on`, an isolated `--user-data-dir`). The window still offers AHP
@@ -665,12 +666,31 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
   - Queued and steering messages (`chat/pendingMessageSet`) stay in the chat (with the session's model
     then, for their own model's sake, above), and the face starts the
     next when no turn runs: `chat/pendingMessageRemoved`, then `chat/turnStarted` with `queuedMessageId`,
-    then the prompt; a steering message first (the face cannot put one into a running turn, so it goes
-    next), then the queue in order, after a turn however it ended. The face holds them rather than send
+    then the prompt; a steering message first, then the queue in order, after a turn however it ended.
+    The face holds them rather than send
     each at once for the conductor's queue: a prompt waiting there for the turn before it cannot be
     withdrawn, and a `session/cancel` cancels every prompt its client sent before it, so a cancel in
     VS Code would take its queued messages with it. `chat/pendingMessageRemoved` and
     `chat/queuedMessagesReordered` from a client change the queue.
+  - A steering message set while a turn runs in a chat whose agent steers (the `gorynych/steering` of
+    its `session/new` or `session/load` answer) goes into that turn as `_session/steering` with
+    `idleBehavior: "promptRequired"` and the open turn's prompt ID as `gorynych/promptId`, written in
+    the session's order after its prompt ([steering.md](steering.md)):
+    - `injected`: the pending entry is removed (a server-originated `chat/pendingMessageRemoved`),
+      the running turn completes, and the message opens its own turn with the pending ID as
+      `queuedMessageId` and the same prompt ID. AHP 1.0.0 has no user message inside a running turn,
+      and a replay of the journal builds the same two turns from the steered user message. If the
+      turn's end mark ended it already, one completed turn carries the message.
+    - `promptRequired`: it becomes the next turn, as a queued one (`ConsumeQueued`), once.
+    - a refusal (`notSupported`, `turnNotSteerable`): it stays pending and runs at the turn's end;
+      `notSupported` also turns steering off for that chat, so later steering messages wait as before.
+    - an uncertain result (`-32603`, a lost response, a connection failure): the pending entry is
+      removed and it is never resubmitted; a `systemNotification` part in the open turn says delivery
+      is unknown (logged only when no turn runs).
+    While a steer is in flight its pending entry is not taken by the ordinary queue at the turn's end
+    and a client's `chat/pendingMessageRemoved` for it is refused (`The message is being delivered to
+    the running turn`); its result decides. A result for a replaced entry does not remove or submit
+    the replacement; accepted, the old message still opens its turn. A child chat steers its own session.
   - Slash commands: `completions` on a chat whose text up to the cursor is `/` and the start of a word
     gives the agent's commands (its `available_commands_update`) whose names begin so: `insertText`
     `/<name> `, the range from the start to the cursor, and a `simple` attachment labelled `/<name>`
