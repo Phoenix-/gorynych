@@ -1437,8 +1437,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>Journals an update, runs <paramref name="remember"/>, and sends it to the attached clients.</summary>
     /// <param name="journal">False sends it without journaling it.</param>
+    /// <param name="tolerateJournalFailure">For live agent updates: log a journal failure and still deliver the update.</param>
     public async Task PublishAsync(JsonObject update, ClientConnection? except, Action remember, bool journal = true,
-        JsonRpcConnection? stateSource = null, bool historical = false)
+        JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false)
     {
         await gate.WaitAsync();
         try
@@ -1469,6 +1470,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     JournalUpdateFormat.TurnState(update) is { } terminal)
                     await SendV2StateUnderGateAsync(terminal, nonIdleOnly: true);
                 throw;
+            }
+            catch (Exception e) when (journal && endingPrompt is null && tolerateJournalFailure &&
+                e is IOException or UnauthorizedAccessException or OutOfMemoryException)
+            {
+                // A journal fault must not take the live update from the agent or the clients.
+                // The position was assigned before the failed write and may be assigned again
+                // after the journal reloads, so do not advertise it on this unjournaled update.
+                ServiceLog.Warn($"{SessionId}: journal append failed; delivering the update without it: {e.Message}");
+                if (update["_meta"] is JsonObject meta && meta.Remove(GorynychProtocol.MetaPosition) && meta.Count == 0)
+                    update.Remove("_meta");
+                model = null;
             }
             finally
             {

@@ -41,6 +41,7 @@ public sealed class ConductorOptions
     /// </summary>
     internal SessionDefaults? SessionDefaults { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
+    public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
     public int ListPageSize { get; init; } = 50;
 
@@ -1740,7 +1741,7 @@ public sealed partial class Conductor : IAsyncDisposable
     string JournalPath(string sessionId) => Path.Combine(journalDirectory, SessionJournal.FileNameFor(sessionId));
 
     SessionJournal NewJournal(string sessionId) =>
-        new(JournalPath(sessionId), options.JournalMaxEntries, writeV2Records: options.WriteV2JournalRecords);
+        new(JournalPath(sessionId), options.JournalMaxEntries, writeV2Records: options.WriteV2JournalRecords, maxJournalBytes: options.JournalMaxBytes);
 
     internal AgentHost HostOf(SessionRecord record) =>
         agents.TryGetValue(record.Agent, out var host)
@@ -1892,7 +1893,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (currentSnapshot || liveState || !feed.CollectReplay(update, source?.NotificationFrameBytes ?? 0))
                     await feed.PublishAsync(update, except: null, () => { }, journal: !currentSnapshot,
-                        stateSource: source, historical: historical);
+                        stateSource: source, historical: historical, tolerateJournalFailure: true);
                 return;
             }
             if (options.Hosts is null && feed.HasSteeringInFlight
@@ -2032,7 +2033,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!feed.IsRepeatedTitle(update))
             {
                 feed.CaptureTurnText(update);
-                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update));
+                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true);
             }
             if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
             SetMark(feed, mark);

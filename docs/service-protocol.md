@@ -1646,19 +1646,29 @@ the client's `gorynych/promptId` when it gave one; it is not a turn's prompt and
 opened; read back, it keeps the last one only, and is rewritten so once. Past the limit (default 5000 entries) the journal merges consecutive text chunks of one
 message (the same `messageId`; chunks without one, from journals written before the service
 named every message, are never merged) and then drops the oldest entries down to three
-quarters of the limit. Once it has dropped any, or a catch-up could not keep all that the
-agent's own history gained ([History made outside Gorynych](#history-made-outside-gorynych)), a
-marker file next to it (`<journal>.trimmed`) says so, for `_gorynych/read`'s `trimmed`. A line torn by a crash is dropped
-when the journal is read back.
+quarters of the limit. A rewrite also collapses superseded tool-call snapshots: ACP replaces
+`content` and `rawOutput` whole, so in an older `tool_call` or `tool_call_update` of one
+`toolCallId` that sets a field a newer update sets again, the service drops that field and keeps
+the row, its position and its other metadata; the newest occurrence of each field stays. Tool-call
+IDs are scoped to the routed session, and a `tool_call` starts a new call even when it reuses an
+earlier ID. A client replaying the journal ends with the same final tool-call state. Once it has
+dropped any, or a catch-up could not keep all that the agent's own history gained
+([History made outside Gorynych](#history-made-outside-gorynych)), a marker file next to it
+(`<journal>.trimmed`) says so, for `_gorynych/read`'s `trimmed`. A line torn by a crash is
+dropped when the journal is read back.
 
-Each journal also has a 32 MiB byte target. When an append or compaction exceeds it, the service
-replaces the oldest image and audio content blocks with ACP text placeholders saying what was
-removed and its size, until it fits. The newest media is kept as long as it fits. Text, tool
-inputs and other non-media data are not removed for this target; if those alone exceed it, the
-journal can remain larger. Eviction changes only the journal copy, so clients attached live and
-the agent still receive the original media. Replay reads the placeholders the journal holds.
-The target applies to the current journal, not retained `.before` history files. The existing
-entry-count limit still applies independently.
+Each journal also has a 32 MiB media byte target and a 128 MiB total byte limit. A rewrite
+runs in this order: merge text chunks and collapse tool-call snapshots, evict media, trim by
+entry count, then trim by total bytes. Media eviction replaces the oldest image and audio
+content blocks with ACP text placeholders saying what was removed and its size, until the media
+target fits; the newest media is kept as long as it fits. Eviction changes only the journal
+copy, so clients attached live and the agent still receive the original media. Replay reads the
+placeholders the journal holds. When the total byte limit is exceeded after media eviction, the
+oldest entries are dropped until it fits or only the newest entry remains (which may itself
+exceed the limit). Both limits apply to the current journal, not retained `.before` history
+files, and the existing entry-count limit still applies independently. A failed append of a
+live agent update is logged and the update still reaches attached clients without a position;
+durable prompt inserts, prompt-end marks and recovery records still fail their operation.
 
 Every entry has its **position**, `_meta["gorynych/position"]`, a number written as a string that
 grows with each entry appended and is never given twice; clients get it on every update, live

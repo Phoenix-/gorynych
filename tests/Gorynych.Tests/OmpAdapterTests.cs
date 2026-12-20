@@ -137,7 +137,7 @@ public sealed class OmpAdapterTests
                 Launch = async (path, ct) =>
                 {
                     Assert.AreEqual(Path.Combine(Data, "gorynych.yml"), path);
-                    Assert.AreEqual("mcp:\n  shared: false\n", File.ReadAllText(path));
+                    Assert.AreEqual(OmpLaunch.Overlay, File.ReadAllText(path));
                     var fake = new FakeOmp(Store);
                     lock (Agents) Agents.Add(fake);
                     return await fake.LaunchAsync();
@@ -158,7 +158,7 @@ public sealed class OmpAdapterTests
     [TestMethod]
     public void LaunchModes_KeepPoliciesAndAppendPeerInstructions()
     {
-        Assert.AreEqual("mcp:\n  shared: false\n", OmpLaunch.Overlay);
+        Assert.AreEqual("mcp:\n  shared: false\ndisplay:\n  shellVisualization: false\n", OmpLaunch.Overlay);
         Assert.IsFalse(OmpLaunch.Overlay.Contains("approval", StringComparison.Ordinal));
         var path = Path.Combine("data", "gorynych.yml");
         var asking = OmpLaunch.Arguments(path, "Peer text");

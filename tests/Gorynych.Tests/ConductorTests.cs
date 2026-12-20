@@ -369,6 +369,42 @@ public sealed class ConductorTests
         Assert.AreEqual(string.Concat(Enumerable.Range(0, 40).Select(i => $"{i} ")), text, "no streamed text is lost");
         Assert.AreEqual("tool_call", (string?)entries[^1]["sessionUpdate"]);
     }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FailedJournalAppendStillDeliversAgentUpdateLive(bool outOfMemory)
+    {
+        var adapter = Echo();
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var created = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("fake"));
+        var session = created.SessionId;
+        var feed = conductor.Feed(session);
+        feed.Journal.BeforeWrite = updates =>
+        {
+            if (updates.Any(u => (string?)u["sessionUpdate"] == "agent_message_chunk"))
+                throw outOfMemory ? new OutOfMemoryException("injected") : new IOException("injected");
+        };
+
+        var first = await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, Prompt(session, "first journal"));
+        Assert.AreEqual(StopReason.EndTurn, first.StopReason);
+        await LinkHarness.Until(() => client.Text().Contains("echo:first journal", StringComparison.Ordinal),
+            "the agent update reaches the client despite the journal failure");
+        var failed = client.Snapshot().Last(u => (string?)u["sessionUpdate"] == "agent_message_chunk");
+        Assert.IsNull(failed["_meta"]?[GorynychProtocol.MetaPosition], "the failed append's position is not advertised");
+        Assert.IsFalse(feed.Journal.ReadAll().OfType<JsonObject>().Any(u =>
+            ((string?)u["content"]?["text"])?.Contains("echo:first journal", StringComparison.Ordinal) == true),
+            "the failed update is not in the journal");
+
+        feed.Journal.BeforeWrite = null;
+        var second = await client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt, Prompt(session, "second journal"));
+        Assert.AreEqual(StopReason.EndTurn, second.StopReason);
+        await LinkHarness.Until(() => client.Text().Contains("echo:second journal", StringComparison.Ordinal), "the following update is delivered");
+        var rows = feed.Journal.ReadAll().OfType<JsonObject>().ToList();
+        CollectionAssert.AreEqual(Enumerable.Range(1, rows.Count).Select(i => (long)i).ToArray(),
+            rows.Select(SessionJournal.PositionOf).ToArray());
+    }
 }
 
 /// <summary>

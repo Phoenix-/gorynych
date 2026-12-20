@@ -4,7 +4,8 @@ namespace Gorynych.Adapters.Omp;
 internal static class OmpLaunch
 {
     // Shared MCP servers can escape the agent process tree via omp's shared daemon.
-    public const string Overlay = "mcp:\n  shared: false\n";
+    // The shell visualization trace is resent with every bash tool_call_update in ACP.
+    public const string Overlay = "mcp:\n  shared: false\ndisplay:\n  shellVisualization: false\n";
 
     public const string PeerToolNames =
         "The Gorynych MCP tools are available as bash commands named mcp__gorynych_<tool>, " +
