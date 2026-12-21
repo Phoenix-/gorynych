@@ -478,7 +478,8 @@ public sealed class OutsideTests
         await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = archived, ["archived"] = true });
 
         var (list, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", [])));
-        StringAssert.StartsWith(list, $"session_id=\"{target}\"", "no caller line: the asker is no session");
+        StringAssert.StartsWith(list, PeersServer.StatusLegend + "\n", "no caller line: the asker is no session");
+        StringAssert.Contains(list, $"session_id=\"{target}\"");
         Assert.IsFalse(list.Contains(archived, StringComparison.Ordinal));
         StringAssert.EndsWith(list, "\n1 archived session is not shown; pass include_archived: true to list it.");
         var (matched, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", new JsonObject { ["query"] = "FLAKY" })));

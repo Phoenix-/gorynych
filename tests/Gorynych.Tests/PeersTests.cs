@@ -116,16 +116,25 @@ public sealed class PeersTests
         Assert.AreEqual(30, first["sessions"]!.AsArray().Count);
         Assert.AreEqual(6, (int)first["remaining"]!);
         var cursor = (string)first["nextCursor"]!;
+        var firstText = PeersServer.ListAgentsText(first);
+        StringAssert.Contains(firstText, PeersServer.StatusLegend);
+        StringAssert.EndsWith(firstText, $"6 more; pass cursor: {cursor} for the next page, or query to filter by title.");
         var second = PeerListing.Page(Listing(), "named", cursor, false);
         Assert.AreEqual(6, second["sessions"]!.AsArray().Count);
         Assert.AreEqual(36, first["sessions"]!.AsArray().Concat(second["sessions"]!.AsArray()).Select(r => (string)r!["session_id"]!).Distinct().Count());
         var remote = PeerListing.Page(Listing(), "remote-", null, false);
         var rendered = PeersServer.ListAgentsText(remote);
         StringAssert.Contains(rendered, "Machine work: unreachable since yesterday (stale)\n");
+        StringAssert.Contains(rendered, PeersServer.StatusLegend);
+        StringAssert.Contains(rendered, "Remote sessions: send_message reaches these sessions; pass machine if the session_id is ambiguous.");
+        StringAssert.Contains(PeersServer.ListAgentsText(remote, outside: true), "Remote sessions: outside send_message reaches local sessions only.");
         StringAssert.Contains(rendered, "title=\"NAMED remote\\nline\"");
         StringAssert.Contains(rendered, "updated_at=2026-12-21T10:00:00Z");
         StringAssert.Contains(rendered, "parent_session_id=\"p\"");
         Assert.IsFalse(rendered.Contains("=null", StringComparison.Ordinal));
+        var empty = PeersServer.ListAgentsText(PeerListing.Page(Listing(), "no-match", null, false));
+        Assert.IsFalse(empty.Contains(PeersServer.StatusLegend, StringComparison.Ordinal));
+        Assert.IsFalse(empty.Contains("Remote sessions:", StringComparison.Ordinal));
         Assert.ThrowsExactly<Gorynych.Acp.JsonRpc.JsonRpcException>(() => PeerListing.Page(Listing(), "other", cursor, false));
         Assert.ThrowsExactly<Gorynych.Acp.JsonRpc.JsonRpcException>(() => PeerListing.Page(Listing(), "named", "bad!", false));
     }

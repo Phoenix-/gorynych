@@ -476,9 +476,9 @@ public static class PeersServer
     /// may hold an older schema. The JSON keeps non-ASCII titles and the <c>+</c> of a time as they are.
     /// </summary>
     /// <param name="empty">What stands for an empty list.</param>
-    internal static string ListAgentsText(JsonNode? peers, string empty = NoOtherSession)
+    internal static string ListAgentsText(JsonNode? peers, string empty = NoOtherSession, bool outside = false)
     {
-        if ((bool?)peers?["paged"] == true) return PagedAgentsText(peers, empty);
+        if ((bool?)peers?["paged"] == true) return PagedAgentsText(peers, empty, outside);
         var text = new StringBuilder();
         if ((string?)peers?["caller"] is { } caller) text.Append(YouAre(caller, (string?)peers?["callerParent"])).Append('\n');
         if (peers?["sessions"] is JsonArray { Count: > 0 } sessions)
@@ -500,7 +500,7 @@ public static class PeersServer
         return text.ToString();
     }
 
-    static string PagedAgentsText(JsonNode peers, string empty)
+    static string PagedAgentsText(JsonNode peers, string empty, bool outside)
     {
         var text = new StringBuilder();
         if ((string?)peers["caller"] is { } caller) text.AppendLine(YouAre(caller, (string?)peers["callerParent"]));
@@ -510,6 +510,10 @@ public static class PeersServer
                 .Append((bool?)machine["stale"] == true ? " (stale)" : "").Append('\n');
         var rows = peers["sessions"] as JsonArray ?? [];
         if (rows.Count == 0) text.Append((bool?)peers["filtered"] == true ? "No sessions match query." : empty).Append('\n');
+        else text.Append(StatusLegend).Append('\n');
+        if (rows.OfType<JsonObject>().Any(row => row["machine"] is not null))
+            text.Append(outside ? "Remote sessions: outside send_message reaches local sessions only.\n" :
+                "Remote sessions: send_message reaches these sessions; pass machine if the session_id is ambiguous.\n");
         foreach (var row in rows.OfType<JsonObject>())
         {
             var fields = new List<string>();
@@ -523,7 +527,7 @@ public static class PeersServer
             text.AppendJoin(' ', fields).Append('\n');
         }
         if ((int?)peers["hiddenArchived"] is int hidden and > 0) text.Append(ArchivedNotShown(hidden)).Append('\n');
-        if ((string?)peers["nextCursor"] is { } cursor) text.Append((int?)peers["remaining"]).Append(" more; pass cursor: ").Append(cursor).Append('\n');
+        if ((string?)peers["nextCursor"] is { } cursor) text.Append((int?)peers["remaining"]).Append(" more; pass cursor: ").Append(cursor).Append(" for the next page, or query to filter by title.\n");
         return text.ToString().TrimEnd('\r', '\n');
     }
 
