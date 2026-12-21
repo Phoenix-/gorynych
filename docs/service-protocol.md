@@ -397,6 +397,17 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `_gorynych/steer_accepted` | notification, host → conductor, `{sessionId, messageId, promptId?, origin, prompt, outcome}` | an accepted `_session/steering` result, numbered and kept in the host's existing replay buffer before its answer: the next conductor journals it once, before the owning turn's end marker ([Adapter hosts](#adapter-hosts)) |
 | `gorynych/hostSeq` | `_meta` of a session's update, of `_gorynych/turn_ended` and of `_gorynych/steer_accepted`, host → conductor; kept in the journal for an update or an accepted steer | `"<hostId>/<n>"`: its place in its host's stream. A session's cursor is the newest its journal has from that host; never sent to clients |
 
+For a client advertising `subagents`, the service projects incoming session mail as an ACP
+`session_message` followed by a `session_message_chunk`, on live delivery, replay and
+`_gorynych/read`. The journal retains its `user_message_chunk`. The message carries the
+original metadata, the recipient session ID, and the known `gorynych/fromSessionId` as
+sender (for a spawn, `gorynych/parentSessionId` is the fallback). Unknown senders are
+omitted. Each chunk repeats the message patch without content and then appends its content.
+This applies to `peer`, `spawn` and `report` origins, and to `channel` or `live` entries with
+a known `gorynych/fromSessionId`; other channel input and user prompts retain their original
+form. Clients without the capability receive the journal form. Native routed subagent updates
+are unchanged. This projection does not add an outgoing view.
+
 ## Default session configuration
 
 Gorynych owns the per-agent defaults for new sessions. They live in its own data folder, never in

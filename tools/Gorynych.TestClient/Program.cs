@@ -43,6 +43,7 @@ var offer = AcpJson.ToNode(new InitializeRequest
     {
         Fs = new FileSystemCapabilities { ReadTextFile = false, WriteTextFile = false },
         Terminal = false,
+        Subagents = new SubagentCapabilities(),
         Elicitation = new ElicitationCapabilities { Form = new ElicitationFormCapabilities() },
     },
     ClientInfo = new Implementation { Name = "gorynych-test", Version = "0.1.0" },
@@ -362,6 +363,12 @@ sealed class FeedPrinter
                 case "user_message_chunk":
                     var origin = (string?)u["_meta"]?[GorynychProtocol.MetaOrigin];
                     Line($"> {(origin is null ? "" : $"[{origin}] ")}{(string?)u["content"]?["text"]}");
+                    break;
+                case "session_message":
+                    Line($"  [session message] from {(string?)u["senderSessionId"] ?? "unknown"} to {(string?)u["recipientSessionId"] ?? "unknown"}");
+                    break;
+                case "session_message_chunk":
+                    Stream("session-message", "  ", (string?)u["content"]?["text"] ?? "");
                     break;
                 case "tool_call":
                     Line($"  [tool] {(string?)u["title"]} ({(string?)u["kind"]}, {(string?)u["status"]}) #{Short((string?)u["toolCallId"])}");
