@@ -57,40 +57,46 @@ internal sealed class SqliteUiMetadataBackend(string path)
 
     internal void Save(JsonObject before, JsonObject after, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
-        if (uncertain) throw new IOException("UI metadata commit outcome is unknown; restart to recover");
-        var candidate = Guid.NewGuid().ToString("N");
-        using var db = StorageDatabase.Open(path); using var tx = db.BeginTransaction(deferred: false);
-        if ((StorageDatabase.Scalar(db, "SELECT write_id FROM ui_state WHERE id=1", tx) as string) != writeId)
-            throw new InvalidOperationException("UI metadata changed outside this store; restart to reload");
-        SyncMap(db, tx, "ui_sessions", "session_id", before["sessions"]!.AsObject(), after["sessions"]!.AsObject());
-        SyncMap(db, tx, "ui_groups", "group_id", before["groups"]!.AsObject(), after["groups"]!.AsObject());
-        var oldAliases = before["legacyGroups"] as JsonObject ?? new JsonObject();
-        var newAliases = after["legacyGroups"] as JsonObject ?? new JsonObject();
-        foreach (var project in oldAliases.Select(p => p.Key).Union(newAliases.Select(p => p.Key), StringComparer.Ordinal))
-            SyncAliases(db, tx, project, oldAliases[project] as JsonObject ?? new JsonObject(), newAliases[project] as JsonObject ?? new JsonObject());
-        var header = after.DeepClone().AsObject(); header.Remove("sessions"); header.Remove("groups");
-        var projectNames = new JsonObject(); foreach (var (project, _) in newAliases) projectNames[project] = new JsonObject();
-        header["legacyGroups"] = projectNames;
-        using (var cmd = db.CreateCommand())
+        using var timing = new StorageTiming("ui.save");
+        try
         {
-            cmd.Transaction = tx; cmd.CommandText = "INSERT INTO ui_state VALUES(1,$json,$write) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,write_id=excluded.write_id";
-            cmd.Parameters.AddWithValue("$json", header.ToJsonString(AcpJson.TextOptions)); cmd.Parameters.AddWithValue("$write", candidate); cmd.ExecuteNonQuery();
-        }
-        beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke();
-        try { tx.Commit(); writeId = candidate; }
-        catch
-        {
-            uncertain = true;
-            try
+            if (uncertain) throw new IOException("UI metadata commit outcome is unknown; restart to recover");
+            var candidate = Guid.NewGuid().ToString("N");
+            var db = StorageDatabase.Open(path, timing: timing); using var tx = db.BeginTransaction(deferred: false); timing.Mark("begin");
+            if ((StorageDatabase.Scalar(db, "SELECT write_id FROM ui_state WHERE id=1", tx) as string) != writeId)
+                throw new InvalidOperationException("UI metadata changed outside this store; restart to reload");
+            SyncMap(db, tx, "ui_sessions", "session_id", before["sessions"]!.AsObject(), after["sessions"]!.AsObject());
+            SyncMap(db, tx, "ui_groups", "group_id", before["groups"]!.AsObject(), after["groups"]!.AsObject());
+            var oldAliases = before["legacyGroups"] as JsonObject ?? new JsonObject();
+            var newAliases = after["legacyGroups"] as JsonObject ?? new JsonObject();
+            foreach (var project in oldAliases.Select(p => p.Key).Union(newAliases.Select(p => p.Key), StringComparer.Ordinal))
+                SyncAliases(db, tx, project, oldAliases[project] as JsonObject ?? new JsonObject(), newAliases[project] as JsonObject ?? new JsonObject());
+            var header = after.DeepClone().AsObject(); header.Remove("sessions"); header.Remove("groups");
+            var projectNames = new JsonObject(); foreach (var (project, _) in newAliases) projectNames[project] = new JsonObject();
+            header["legacyGroups"] = projectNames;
+            using (var cmd = db.CreateCommand())
             {
-                tx.Dispose(); db.Dispose(); using var fresh = StorageDatabase.Open(path);
-                var observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM ui_state WHERE id=1") as string;
-                if (observed == candidate) { writeId = candidate; uncertain = false; return; }
-                if (observed == writeId) uncertain = false;
+                cmd.Transaction = tx; cmd.CommandText = "INSERT INTO ui_state VALUES(1,$json,$write) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,write_id=excluded.write_id";
+                cmd.Parameters.AddWithValue("$json", header.ToJsonString(AcpJson.TextOptions)); cmd.Parameters.AddWithValue("$write", candidate); cmd.ExecuteNonQuery();
             }
-            catch { }
-            throw;
+            beforeCommit?.Invoke(db, tx); BeforeCommitForTests?.Invoke();
+            try { timing.Mark("work"); tx.Commit(); timing.Mark("commit"); writeId = candidate; }
+            catch (Exception error)
+            {
+                timing.Failed(error);
+                uncertain = true;
+                try
+                {
+                    tx.Dispose(); timing.Close(); using var fresh = StorageDatabase.Open(path);
+                    var observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM ui_state WHERE id=1") as string;
+                    if (observed == candidate) { writeId = candidate; uncertain = false; return; }
+                    if (observed == writeId) uncertain = false;
+                }
+                catch { }
+                throw;
+            }
         }
+        catch (Exception error) { timing.Failed(error); throw; }
     }
 
     static void SyncMap(SqliteConnection db, SqliteTransaction tx, string table, string column, JsonObject before, JsonObject after)

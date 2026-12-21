@@ -103,49 +103,55 @@ internal sealed class SqliteMailboxBackend(string path, TimeProvider? clock = nu
 
     internal void Save(JsonObject before, JsonObject after, Action<SqliteConnection, SqliteTransaction>? beforeCommit = null)
     {
-        if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
-        var candidate = Guid.NewGuid().ToString("N");
-        using var db = StorageDatabase.Open(path);
-        using var tx = db.BeginTransaction(deferred: false);
-        var current = StorageDatabase.Scalar(db, "SELECT write_id FROM mailbox_state WHERE id=1", tx) as string;
-        if (current != writeId) throw new InvalidOperationException("Mailbox state changed outside this store; restart to reload");
-        SyncEntries(db, tx, before["entries"]!.AsArray(), after["entries"]!.AsArray(), clock.GetUtcNow());
-        SyncAssignments(db, tx, before["assignments"]!.AsObject(), after["assignments"]!.AsObject());
-        SyncMap(db, tx, "machine_receipts", before["machineReceipts"]!.AsObject(), after["machineReceipts"]!.AsObject());
-        SyncMap(db, tx, "machine_outbounds", before["machineOutbounds"]!.AsObject(), after["machineOutbounds"]!.AsObject());
-        SyncMap(db, tx, "hold_notice_ledger", before["holdNoticeLedger"]!.AsObject(), after["holdNoticeLedger"]!.AsObject());
-        using (var state = db.CreateCommand())
+        using var timing = new StorageTiming("mailbox.save");
+        try
         {
-            state.Transaction = tx;
-            state.CommandText = "INSERT INTO mailbox_state VALUES(1,$next,$trim,$peer,$write) ON CONFLICT(id) DO UPDATE SET next_sequence=excluded.next_sequence,trimmed_through=excluded.trimmed_through,peer_incarnation=excluded.peer_incarnation,write_id=excluded.write_id";
-            state.Parameters.AddWithValue("$next", (long)after["next"]!); state.Parameters.AddWithValue("$trim", (long)after["trimmedThrough"]!);
-            state.Parameters.AddWithValue("$peer", (object?)(string?)after["peerMailboxIncarnation"] ?? DBNull.Value);
-            state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
-        }
-        beforeCommit?.Invoke(db, tx);
-        if (BeforeHoldNoticeCommitForTests is { } inject && after["holdNoticeLedger"]!.AsObject().Count != 0) inject();
-        BeforeCommitForTests?.Invoke();
-        try { tx.Commit(); AfterCommitForTests?.Invoke(); writeId = candidate; }
-        catch
-        {
-            // End the old transaction/connection before asking SQLite which commit survived.
-            uncertain = true;
-            try
+            if (uncertain) throw new IOException("Mailbox commit outcome is unknown; restart to recover");
+            var candidate = Guid.NewGuid().ToString("N");
+            var db = StorageDatabase.Open(path, timing: timing);
+            using var tx = db.BeginTransaction(deferred: false); timing.Mark("begin");
+            var current = StorageDatabase.Scalar(db, "SELECT write_id FROM mailbox_state WHERE id=1", tx) as string;
+            if (current != writeId) throw new InvalidOperationException("Mailbox state changed outside this store; restart to reload");
+            SyncEntries(db, tx, before["entries"]!.AsArray(), after["entries"]!.AsArray(), clock.GetUtcNow());
+            SyncAssignments(db, tx, before["assignments"]!.AsObject(), after["assignments"]!.AsObject());
+            SyncMap(db, tx, "machine_receipts", before["machineReceipts"]!.AsObject(), after["machineReceipts"]!.AsObject());
+            SyncMap(db, tx, "machine_outbounds", before["machineOutbounds"]!.AsObject(), after["machineOutbounds"]!.AsObject());
+            SyncMap(db, tx, "hold_notice_ledger", before["holdNoticeLedger"]!.AsObject(), after["holdNoticeLedger"]!.AsObject());
+            using (var state = db.CreateCommand())
             {
-                tx.Dispose(); db.Dispose();
-                string? observed;
-                if (ReadCommitIdentityForTests is not null) observed = ReadCommitIdentityForTests();
-                else
-                {
-                    using var fresh = StorageDatabase.Open(path);
-                    observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM mailbox_state WHERE id=1") as string;
-                }
-                if (observed == candidate) { writeId = candidate; uncertain = false; return; }
-                if (observed == writeId) uncertain = false;
+                state.Transaction = tx;
+                state.CommandText = "INSERT INTO mailbox_state VALUES(1,$next,$trim,$peer,$write) ON CONFLICT(id) DO UPDATE SET next_sequence=excluded.next_sequence,trimmed_through=excluded.trimmed_through,peer_incarnation=excluded.peer_incarnation,write_id=excluded.write_id";
+                state.Parameters.AddWithValue("$next", (long)after["next"]!); state.Parameters.AddWithValue("$trim", (long)after["trimmedThrough"]!);
+                state.Parameters.AddWithValue("$peer", (object?)(string?)after["peerMailboxIncarnation"] ?? DBNull.Value);
+                state.Parameters.AddWithValue("$write", candidate); state.ExecuteNonQuery();
             }
-            catch { }
-            throw;
+            beforeCommit?.Invoke(db, tx);
+            if (BeforeHoldNoticeCommitForTests is { } inject && after["holdNoticeLedger"]!.AsObject().Count != 0) inject();
+            BeforeCommitForTests?.Invoke();
+            try { timing.Mark("work"); tx.Commit(); timing.Mark("commit"); AfterCommitForTests?.Invoke(); writeId = candidate; }
+            catch (Exception error)
+            {
+                timing.Failed(error);
+                // End the old transaction/connection before asking SQLite which commit survived.
+                uncertain = true;
+                try
+                {
+                    tx.Dispose(); timing.Close();
+                    string? observed;
+                    if (ReadCommitIdentityForTests is not null) observed = ReadCommitIdentityForTests();
+                    else
+                    {
+                        using var fresh = StorageDatabase.Open(path);
+                        observed = StorageDatabase.Scalar(fresh, "SELECT write_id FROM mailbox_state WHERE id=1") as string;
+                    }
+                    if (observed == candidate) { writeId = candidate; uncertain = false; return; }
+                    if (observed == writeId) uncertain = false;
+                }
+                catch { }
+                throw;
+            }
         }
+        catch (Exception error) { timing.Failed(error); throw; }
     }
 
     static void SyncEntries(SqliteConnection db, SqliteTransaction tx, JsonArray before, JsonArray after, DateTimeOffset nowUtc)
