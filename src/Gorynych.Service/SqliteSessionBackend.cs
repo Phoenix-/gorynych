@@ -124,92 +124,103 @@ internal sealed class SqliteSessionBackend(string path)
 
     internal List<SessionRecord> ReadAll(string? sessionId = null, bool readOnly = false)
     {
-        using var db = readOnly ? StorageDatabase.OpenReadOnly(path) : StorageDatabase.Open(path);
-        using var tx = db.BeginTransaction(deferred: true);
-        var records = new List<SessionRecord>();
-        using (var command = db.CreateCommand())
+        using var timing = new StorageTiming("sessions.read");
+        try
         {
-            command.Transaction = tx;
-            command.CommandText = sessionId is null ? "SELECT record_json FROM sessions ORDER BY rowid" :
-                "SELECT record_json FROM sessions WHERE session_id=$id";
-            if (sessionId is not null) command.Parameters.AddWithValue("$id", sessionId);
-            using var reader = command.ExecuteReader();
-            while (reader.Read())
-                records.Add(JsonSerializer.Deserialize(reader.GetString(0), ServiceJsonContext.Default.SessionRecord)
-                    ?? throw new InvalidDataException("Invalid SQLite session record"));
+            var db = readOnly ? StorageDatabase.OpenReadOnly(path, timing: timing) : StorageDatabase.Open(path, timing: timing);
+            using var tx = db.BeginTransaction(deferred: true); timing.Mark("begin");
+            var records = new List<SessionRecord>();
+            using (var command = db.CreateCommand())
+            {
+                command.Transaction = tx;
+                command.CommandText = sessionId is null ? "SELECT record_json FROM sessions ORDER BY rowid" :
+                    "SELECT record_json FROM sessions WHERE session_id=$id";
+                if (sessionId is not null) command.Parameters.AddWithValue("$id", sessionId);
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                    records.Add(JsonSerializer.Deserialize(reader.GetString(0), ServiceJsonContext.Default.SessionRecord)
+                        ?? throw new InvalidDataException("Invalid SQLite session record"));
+            }
+            foreach (var record in records)
+            {
+                using var assignment = db.CreateCommand(); assignment.Transaction = tx;
+                assignment.CommandText = "SELECT assignment_id, payload_json FROM spawn_assignments WHERE child_id=$child";
+                assignment.Parameters.AddWithValue("$child", record.SessionId);
+                using var reader = assignment.ExecuteReader();
+                if (!reader.Read()) continue;
+                var id = reader.GetString(0);
+                var payload = JsonNode.Parse(reader.GetString(1))?.AsObject() ?? throw new InvalidDataException("Invalid spawn assignment");
+                reader.Close();
+                var operations = new JsonObject();
+                using var ops = db.CreateCommand(); ops.Transaction = tx;
+                ops.CommandText = "SELECT operation_id, receipt_json FROM assignment_operations WHERE source='spawn' AND assignment_id=$id ORDER BY expected_revision,operation_id";
+                ops.Parameters.AddWithValue("$id", id);
+                using var rows = ops.ExecuteReader();
+                while (rows.Read()) operations.Add(rows.GetString(0), JsonNode.Parse(rows.GetString(1)));
+                if (payload["operations"] is JsonObject) payload["operations"] = operations;
+                record.SpawnAssignment = payload;
+            }
+            timing.Mark("work"); tx.Commit(); timing.Mark("commit");
+            return records.OrderBy(record => record.CreatedAt).ToList();
         }
-        foreach (var record in records)
-        {
-            using var assignment = db.CreateCommand(); assignment.Transaction = tx;
-            assignment.CommandText = "SELECT assignment_id, payload_json FROM spawn_assignments WHERE child_id=$child";
-            assignment.Parameters.AddWithValue("$child", record.SessionId);
-            using var reader = assignment.ExecuteReader();
-            if (!reader.Read()) continue;
-            var id = reader.GetString(0);
-            var payload = JsonNode.Parse(reader.GetString(1))?.AsObject() ?? throw new InvalidDataException("Invalid spawn assignment");
-            reader.Close();
-            var operations = new JsonObject();
-            using var ops = db.CreateCommand(); ops.Transaction = tx;
-            ops.CommandText = "SELECT operation_id, receipt_json FROM assignment_operations WHERE source='spawn' AND assignment_id=$id ORDER BY expected_revision,operation_id";
-            ops.Parameters.AddWithValue("$id", id);
-            using var rows = ops.ExecuteReader();
-            while (rows.Read()) operations.Add(rows.GetString(0), JsonNode.Parse(rows.GetString(1)));
-            if (payload["operations"] is JsonObject) payload["operations"] = operations;
-            record.SpawnAssignment = payload;
-        }
-        tx.Commit();
-        return records.OrderBy(record => record.CreatedAt).ToList();
+        catch (Exception error) { timing.Failed(error); throw; }
     }
 
     internal void Write(IEnumerable<SessionRecord> records, IEnumerable<string> deleted)
     {
         lock (writeGate)
         {
-            EnsureCertain();
-            string? before = null;
-            var writeId = Guid.NewGuid().ToString("N");
-            var commitAttempted = false;
+            using var timing = new StorageTiming("sessions.write");
             try
             {
-                using var db = StorageDatabase.Open(path);
-                using var tx = db.BeginTransaction(deferred: false);
-                before = StorageDatabase.Scalar(db, "SELECT write_id FROM sessions_commit_marker WHERE id=1", tx) as string;
-                foreach (var id in deleted) Delete(db, tx, id);
-                foreach (var record in records) Put(db, tx, record);
-                using (var marker = db.CreateCommand())
-                {
-                    marker.Transaction = tx;
-                    marker.CommandText = "INSERT INTO sessions_commit_marker(id,write_id) VALUES(1,$id) ON CONFLICT(id) DO UPDATE SET write_id=excluded.write_id";
-                    marker.Parameters.AddWithValue("$id", writeId); marker.ExecuteNonQuery();
-                }
-                commitAttempted = true;
-                tx.Commit();
-                AfterCommitForTests?.Invoke();
-                return;
-            }
-            catch (Exception error) when (error is SqliteException or IOException or InvalidOperationException)
-            {
-                if (!commitAttempted) throw new IOException("SQLite sessions could not be saved", error);
-                string? observed;
+                EnsureCertain();
+                string? before = null;
+                var writeId = Guid.NewGuid().ToString("N");
+                var commitAttempted = false;
                 try
                 {
-                    if (ReadMarkerForTests is not null) observed = ReadMarkerForTests();
-                    else
+                    var db = StorageDatabase.Open(path, timing: timing);
+                    using var tx = db.BeginTransaction(deferred: false); timing.Mark("begin");
+                    before = StorageDatabase.Scalar(db, "SELECT write_id FROM sessions_commit_marker WHERE id=1", tx) as string;
+                    foreach (var id in deleted) Delete(db, tx, id);
+                    foreach (var record in records) Put(db, tx, record);
+                    using (var marker = db.CreateCommand())
                     {
-                        using var verify = StorageDatabase.Open(path);
-                        observed = StorageDatabase.Scalar(verify, "SELECT write_id FROM sessions_commit_marker WHERE id=1") as string;
+                        marker.Transaction = tx;
+                        marker.CommandText = "INSERT INTO sessions_commit_marker(id,write_id) VALUES(1,$id) ON CONFLICT(id) DO UPDATE SET write_id=excluded.write_id";
+                        marker.Parameters.AddWithValue("$id", writeId); marker.ExecuteNonQuery();
                     }
+                    commitAttempted = true;
+                    timing.Mark("work"); tx.Commit(); timing.Mark("commit");
+                    AfterCommitForTests?.Invoke();
+                    return;
                 }
-                catch (Exception check) when (check is SqliteException or IOException or InvalidOperationException)
+                catch (Exception error) when (error is SqliteException or IOException or InvalidOperationException)
                 {
+                    timing.Failed(error); timing.Close();
+                    if (!commitAttempted) throw new IOException("SQLite sessions could not be saved", error);
+                    string? observed;
+                    try
+                    {
+                        if (ReadMarkerForTests is not null) observed = ReadMarkerForTests();
+                        else
+                        {
+                            using var verify = StorageDatabase.Open(path);
+                            observed = StorageDatabase.Scalar(verify, "SELECT write_id FROM sessions_commit_marker WHERE id=1") as string;
+                        }
+                    }
+                    catch (Exception check) when (check is SqliteException or IOException or InvalidOperationException)
+                    {
+                        uncertain = true;
+                        throw new IOException("SQLite sessions commit outcome is uncertain; restart the service to recover", check);
+                    }
+                    if (observed == writeId) return;
+                    if (observed == before) throw new IOException("SQLite sessions transaction did not commit", error);
                     uncertain = true;
-                    throw new IOException("SQLite sessions commit outcome is uncertain; restart the service to recover", check);
+                    throw new IOException("SQLite sessions commit outcome is uncertain; restart the service to recover", error);
                 }
-                if (observed == writeId) return;
-                if (observed == before) throw new IOException("SQLite sessions transaction did not commit", error);
-                uncertain = true;
-                throw new IOException("SQLite sessions commit outcome is uncertain; restart the service to recover", error);
             }
+            catch (Exception error) { timing.Failed(error); throw; }
         }
     }
 

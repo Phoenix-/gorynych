@@ -11,7 +11,7 @@ internal static class StorageDatabase
         return true;
     });
 
-    internal static SqliteConnection OpenReadOnly(string path, int timeoutSeconds = 5)
+    internal static SqliteConnection OpenReadOnly(string path, int timeoutSeconds = 5, StorageTiming? timing = null)
     {
         _ = Provider.Value;
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -20,14 +20,17 @@ internal static class StorageDatabase
         }.ToString());
         try
         {
+            timing?.Own(db);
             db.Open();
+            timing?.Mark("open");
             CheckVersion(db, Convert.ToInt32(Scalar(db, "PRAGMA user_version")));
+            timing?.Mark("setup");
             return db;
         }
-        catch { db.Dispose(); throw; }
+        catch { if (timing is null) db.Dispose(); throw; }
     }
 
-    internal static SqliteConnection Open(string path, int timeoutSeconds = 5)
+    internal static SqliteConnection Open(string path, int timeoutSeconds = 5, StorageTiming? timing = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutSeconds);
         var timeoutMs = checked(timeoutSeconds * 1000);
@@ -48,7 +51,9 @@ internal static class StorageDatabase
         var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = timeoutSeconds }.ToString());
         try
         {
+            timing?.Own(db);
             db.Open();
+            timing?.Mark("open");
             Execute(db, $"PRAGMA busy_timeout={timeoutMs}");
             // Check compatibility before changing journal mode or touching domain tables.
             var existingVersion = Convert.ToInt32(Scalar(db, "PRAGMA user_version"));
@@ -147,9 +152,10 @@ internal static class StorageDatabase
                     """, transaction);
                 transaction.Commit();
             }
+            timing?.Mark("setup");
             return db;
         }
-        catch { db.Dispose(); throw; }
+        catch { if (timing is null) db.Dispose(); throw; }
     }
 
     static void CheckVersion(SqliteConnection db, int version, SqliteTransaction? transaction = null)
