@@ -265,7 +265,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             return true;
         }
     }
-    readonly SemaphoreSlim gate = new(1, 1);
+    readonly FeedGate gate = new(sessionId);
     readonly Lock clientsGate = new();
     readonly List<ClientConnection> clients = [];
     TaskCompletionSource clientAttached = new(TaskCreationOptions.RunContinuationsAsynchronously);

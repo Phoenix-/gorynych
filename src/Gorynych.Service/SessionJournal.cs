@@ -43,6 +43,9 @@ public sealed partial class SessionJournal
     public const long DefaultMaxJournalBytes = 128L * 1024 * 1024;
     // Rollback restores binaries. Enable the new writer only after the rollback target can read v2.
     internal const bool WriteV2RecordsByDefault = false;
+    // Enable only after the rollback target includes the terminal delta reader.
+    internal const bool WriteTerminalDeltasByDefault = false;
+    internal bool WriteTerminalDeltas { get; set; } = WriteTerminalDeltasByDefault;
     readonly bool writeV2Records;
     readonly long maxBytes;
     readonly long maxJournalBytes;
@@ -52,6 +55,7 @@ public sealed partial class SessionJournal
     internal Action? AfterReplaceBackupForTests { get; set; }
     internal Action? BeforeReplacePublishForTests { get; set; }
     internal Action? MediaScanForTests { get; set; }
+    internal Action? CompactionForTests { get; set; }
     internal Action? SharingContentionForTests { get; set; }
     internal Action? TurnPresenceChanged { get; set; }
     List<string>? lines;
@@ -61,6 +65,7 @@ public sealed partial class SessionJournal
     DateTime loadedWriteTime;
     bool activeTail;
     int mediaCount;
+    long terminalCandidateBytes = -1; // bytes of candidate snapshots since the last rewrite
     bool turns;
     long last; // the newest entry's position; valid once loaded
 
@@ -180,13 +185,22 @@ public sealed partial class SessionJournal
                 var countExceeded = all.Count > maxEntries;
                 var projectedBytes = Math.Max(0, loadedLength) + added.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
                 if (loadedLength <= 0) projectedBytes += Encoding.UTF8.GetPreamble().Length;
-                var needsCompaction = countExceeded || projectedBytes > maxJournalBytes || (projectedBytes > maxBytes && mediaCount > 0);
+                if (WriteTerminalDeltas)
+                {
+                    if (terminalCandidateBytes < 0)
+                        terminalCandidateBytes = all.Take(priorCount).Sum(line => IsTerminalCandidate(TryParse(line)) ? (long)Encoding.UTF8.GetByteCount(line) + 1 : 0);
+                    for (var i = 0; i < normalized.Count; i++)
+                        if (IsTerminalCandidate(normalized[i])) terminalCandidateBytes += Encoding.UTF8.GetByteCount(added[i]) + 1L;
+                }
+                var terminalCandidate = WriteTerminalDeltas && terminalCandidateBytes >= maxBytes;
+                var needsCompaction = countExceeded || projectedBytes > maxJournalBytes || (projectedBytes > maxBytes && (mediaCount > 0 || terminalCandidate));
                 List<string>? compacted = null;
                 var compactTrimmed = false;
                 if (needsCompaction)
                 {
                     var candidate = new List<string>(all);
                     var compactChanged = Compact(candidate, countExceeded, writeMarker: false, out compactTrimmed);
+                    terminalCandidateBytes = 0;
                     if (countExceeded || compactChanged) compacted = candidate;
                 }
                 if (compacted is not null)
@@ -238,7 +252,7 @@ public sealed partial class SessionJournal
             {
                 // The write may have failed before or after touching disk. Do not advertise the
                 // speculative in-memory rows; the next read reconciles the actual journal.
-                lines = null; encoder = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
+                lines = null; encoder = null; loadedRevision = null; mediaCount = 0; terminalCandidateBytes = -1; last = 0; turns = false;
                 throw;
             }
             changed = hadTurns != turns;
@@ -295,15 +309,17 @@ public sealed partial class SessionJournal
         public IEnumerable<JsonNode> V1()
         {
             var reader = new JournalUpdateFormat.V1Reader();
+            var terminal = new JournalTerminalDelta();
             foreach (var line in lines)
-                if (TryParse(line) is { } row) yield return reader.Project(row);
+                if (TryParse(line) is { } row) yield return reader.Project(terminal.Read(row));
         }
 
         public IEnumerable<JsonObject> Model()
         {
             var reader = new JournalUpdateFormat.ModelReader();
+            var terminal = new JournalTerminalDelta();
             foreach (var line in lines)
-                if (TryParse(line) is JsonObject row) yield return reader.Read(row);
+                if (TryParse(line) is JsonObject row) yield return reader.Read((JsonObject)terminal.Read(row));
         }
     }
 
@@ -311,7 +327,8 @@ public sealed partial class SessionJournal
     {
         if (ReadSnapshot() is { } snapshot) return snapshot;
         using var held = JournalLock();
-        return Load(held).Select(TryParse).OfType<JsonNode>().ToList();
+        var terminal = new JournalTerminalDelta();
+        return Load(held).Select(TryParse).OfType<JsonNode>().Select(terminal.Read).ToList();
     }
 
     static List<JsonNode> ProjectV1(IEnumerable<JsonNode> rows, long? after = null)
@@ -385,7 +402,8 @@ public sealed partial class SessionJournal
                 if (IsCommands(node) && ++commands > 1) return null;
                 rows.Add(node);
             }
-            return rows;
+            var terminal = new JournalTerminalDelta();
+            return rows.Select(terminal.Read).ToList();
         }
         return null;
     }
@@ -492,6 +510,7 @@ public sealed partial class SessionJournal
             lines = null;
             encoder = null;
             loadedRevision = null;
+            terminalCandidateBytes = -1;
             turns = false;
             last = 0;
             mark = null;
@@ -630,13 +649,14 @@ public sealed partial class SessionJournal
                 if (trimmed || compactTrimmed) WriteTrimmedMarker();
                 lines = all;
                 encoder = null;
+                terminalCandidateBytes = 0;
                 mediaCount = all.Sum(line => CountMedia(TryParse(line)));
                 RememberVersion(held);
                 changed = hadTurns != turns;
             }
             catch
             {
-                lines = null; encoder = null; loadedRevision = null; mediaCount = 0; last = 0; turns = false;
+                lines = null; encoder = null; loadedRevision = null; mediaCount = 0; terminalCandidateBytes = -1; last = 0; turns = false;
                 throw;
             }
         }
@@ -890,6 +910,7 @@ public sealed partial class SessionJournal
         turns = false;
         activeTail = false;
         mediaCount = 0;
+        terminalCandidateBytes = -1;
         loadedRevision = null;
         if (rawLines.Count == 0 && !endsWithNewline)
         {
@@ -1114,6 +1135,7 @@ public sealed partial class SessionJournal
     /// </summary>
     bool Compact(List<string> all, bool countTriggered, bool writeMarker, out bool trimmed)
     {
+        CompactionForTests?.Invoke();
         var changed = MergeTextAndCollapseTools(all);
         changed |= EvictMedia(all);
         trimmed = false;
@@ -1123,13 +1145,61 @@ public sealed partial class SessionJournal
             var drop = Math.Min(all.Count - keep, all.Count - 1);
             if (drop > 0)
             {
-                all.RemoveRange(0, drop);
+                RewriteTerminalLines(all, drop, WriteTerminalDeltas);
                 trimmed = true;
                 changed = true;
             }
         }
-        if (TrimByBytes(all)) { trimmed = true; changed = true; }
+        // Encode after count trimming so the first retained snapshot is always a base.
+        if (WriteTerminalDeltas || HasTerminalDeltas(all)) changed |= RewriteTerminalLines(all, 0, WriteTerminalDeltas);
+        while (true)
+        {
+            var beforeTrim = new List<string>(all);
+            if (!TrimByBytes(all)) break;
+            var drop = beforeTrim.Count - all.Count;
+            RewriteTerminalLines(beforeTrim, drop, WriteTerminalDeltas);
+            all.Clear();
+            all.AddRange(beforeTrim);
+            trimmed = true;
+            changed = true;
+        }
         if (trimmed && writeMarker) WriteTrimmedMarker();
+        return changed;
+    }
+
+    static bool IsTerminalCandidate(JsonNode? row)
+    {
+        if (row is not JsonObject obj || obj["_meta"] is not JsonObject meta ||
+            meta[SessionFeed.TerminalProjection] is not JsonObject projection ||
+            !JournalTerminalDelta.IsTrue(projection["delta"]) || JournalTerminalDelta.IsTrue(projection["replace"]) ||
+            meta["terminal_output"]?["data"] is not JsonValue data || !data.TryGetValue<string>(out _)) return false;
+        return true;
+    }
+
+    static bool HasTerminalDeltas(List<string> lines) =>
+        lines.Any(line => line.Contains("\"gorynych/journalTerminalDelta\"", StringComparison.Ordinal));
+
+    // Decode and re-encode one row at a time; discarded rows still feed the decoder so
+    // the first retained row becomes a base without retaining expanded snapshots in RAM.
+    static bool RewriteTerminalLines(List<string> lines, int drop, bool encode)
+    {
+        if (!encode && !HasTerminalDeltas(lines))
+        {
+            if (drop > 0) lines.RemoveRange(0, drop);
+            return drop > 0;
+        }
+        var decoder = new JournalTerminalDelta();
+        var encoder = new JournalTerminalDelta();
+        var changed = false;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (TryParse(lines[i]) is not { } row) continue;
+            row = decoder.Read(row);
+            if (i < drop) continue;
+            var transformed = (encode ? encoder.Write(row) : row).ToJsonString(LineOptions);
+            if (transformed != lines[i]) { lines[i] = transformed; changed = true; }
+        }
+        if (drop > 0) { lines.RemoveRange(0, drop); changed = true; }
         return changed;
     }
 

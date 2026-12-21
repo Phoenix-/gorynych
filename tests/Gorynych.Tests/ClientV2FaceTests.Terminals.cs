@@ -8,6 +8,38 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    public async Task TrimmedTerminalReplayStartsWithRetainedSnapshot()
+    {
+        var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = Session },
+            _ => new JsonObject(),
+        }));
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2);
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() });
+        var row = new JsonObject
+        {
+            ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "t",
+            ["_meta"] = new JsonObject
+            {
+                ["terminal_output"] = new JsonObject { ["terminal_id"] = "t", ["data"] = new string('a', 188) },
+                ["gorynych/terminalProjection"] = new JsonObject { ["data"] = new string('a', 94), ["delta"] = true },
+            },
+        };
+        await service.Feed(Session).PublishAsync(row, null, () => { });
+        await LinkHarness.Until(() => client.Rows.Any(x => (string?)x["sessionUpdate"] == "terminal_output_chunk"), "live terminal suffix");
+        var live = client.Rows.Single(x => (string?)x["sessionUpdate"] == "terminal_output_chunk");
+        Assert.AreEqual(94, Convert.FromBase64String((string)live["data"]!).Length);
+        await using var replay = await ConnectAsync(service, 2);
+        await replay.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session, ["replayFrom"] = new JsonObject { ["type"] = "start" } });
+        var output = replay.Rows.Single(x => x["output"] is not null);
+        Assert.AreEqual(188, Convert.FromBase64String((string)output["output"]!["data"]!).Length);
+        Assert.IsFalse(replay.Rows.Any(x => (string?)x["sessionUpdate"] == "terminal_output_chunk"));
+    }
+
+    [TestMethod]
     public async Task NativeSnapshotReplacementReachesLiveAndReplayAsReplacement()
     {
         var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch

@@ -124,7 +124,7 @@ internal sealed partial class SessionFeed
     async Task<long> ReplayClientAsync(ClientConnection client, bool codex, bool fullLoad, long? after,
         JsonRpcConnection? source, CancellationToken ct, SessionOpenTiming timing)
     {
-        using (timing.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct);
+        using (timing.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct, "ReplaySnapshot");
         SessionJournal.ReplaySnapshot snapshot;
         var tail = new ReplayTail();
         bool wasAttached;
@@ -173,6 +173,7 @@ internal sealed partial class SessionFeed
                 }
                 else
                 {
+                    var terminalBase = fullLoad || after == 0 ? new ReplayTerminalBase() : null;
                     if (fullLoad || after is not null || client.TakesSubagents)
                     {
                         if (!fullLoad && client.TakesSubagents && !await ReplayV1AssociationsAsync(client, snapshot.V1(), batch, ct, tail))
@@ -189,7 +190,8 @@ internal sealed partial class SessionFeed
                             }
                             if (!fullLoad && (after is null || SessionJournal.PositionOf(update) <= after.Value)) continue;
                             if (codex) RemoveLegacyCodexCommandLocation(update);
-                            if (!await SendUpdateAsync(client, update, batch: batch)) return snapshot.Position;
+                            var replayUpdate = terminalBase?.Apply(update, v2: false) ?? update;
+                            if (!await SendUpdateAsync(client, replayUpdate, batch: batch)) return snapshot.Position;
                             if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return snapshot.Position;
                         }
                     }
@@ -256,7 +258,7 @@ internal sealed partial class SessionFeed
             JsonObject? configuration = null;
             JsonNode? prepareCommands = null;
             bool rebuildCommands = false;
-            using (timing.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct);
+            using (timing.Measure(OpenPhase.Queue)) await gate.WaitAsync(ct, "ReplayHandoff");
             try
             {
                 using var phase = timing.Measure(OpenPhase.Journal);
