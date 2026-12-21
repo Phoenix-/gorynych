@@ -69,6 +69,9 @@ public sealed class UpstreamV2CloseTests
         var done = await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(10), ct));
         Assert.AreSame(dispose, done, "the projection did not close while its output was unread");
         await dispose;
+        // Closing cuts off the agent's remaining updates.
+        try { await flood.WaitAsync(ct); }
+        catch (IOException) { }
 
         async Task Ask(int id, string line)
         {
