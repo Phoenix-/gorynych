@@ -1696,6 +1696,23 @@ files, and the existing entry-count limit still applies independently. A failed 
 live agent update is logged and the update still reaches attached clients without a position;
 durable prompt inserts, prompt-end marks and recovery records still fail their operation.
 
+The journal reader also understands an internal terminal delta form, scoped by routed session,
+tool call and terminal. A full snapshot starts each retained sequence; subsequent verified prefix
+extensions may be stored as deltas. Replacement snapshots and unrecognized forms remain whole.
+Trimming rebases the first retained snapshot before writing. Replay reconstructs the original
+snapshots before projecting them to clients, including resumes after a position. A fresh terminal
+replay starts with the first retained full snapshot even when its original live projection was a
+suffix. The compact writer is currently disabled by `WriteTerminalDeltasByDefault`: enable it only
+after the rollback target contains this reader. When enabled, compaction can also run after the
+journal exceeds 32 MiB and serialized candidate terminal rows have accumulated 32 MiB since the
+last attempt, including JSON escaping. Until then, new and old journals keep their existing storage form.
+If the compact writer is later disabled, compaction preserves already compacted rows and rebases
+them incrementally after trimming; it does not encode new rows or expand the old journal on disk.
+
+Slow `SessionFeed` gate acquisitions and holds are logged with the session ID and operation once
+either reaches one second; interrupted slow waits are logged separately. The log contains timing
+and routing information, not update payloads. These diagnostics do not change gate timeouts.
+
 Every entry has its **position**, `_meta["gorynych/position"]`, a number written as a string that
 grows with each entry appended and is never given twice; clients get it on every update, live
 and on `session/load` ([The resumable link](#the-resumable-link)). An import that replaces the

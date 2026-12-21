@@ -54,6 +54,7 @@ internal sealed partial class SessionFeed
         CancellationToken ct, JsonRpcConnection.NotificationBatch batch, ReplayTail tail)
     {
         var messages = new HashSet<(string Session, string Kind, string Id)>();
+        var terminalBase = new ReplayTerminalBase();
         foreach (var row in rows)
         {
             ct.ThrowIfCancellationRequested();
@@ -70,7 +71,8 @@ internal sealed partial class SessionFeed
                 var initial = new JsonObject { ["sessionUpdate"] = kind[..^6], ["messageId"] = id, ["content"] = new JsonArray() };
                 if (!await SendV2UpdateAsync(client, initial, history: true, target: target, batch: batch)) return false;
             }
-            if (!await SendV2UpdateAsync(client, row, history: true, target: target, batch: batch)) return false;
+            var replayRow = (JsonObject)terminalBase.Apply(row, v2: true);
+            if (!await SendV2UpdateAsync(client, replayRow, history: true, target: target, batch: batch)) return false;
             if (batch.IsFull && !await FlushSnapshotAsync(client, batch)) return false;
             if (SubagentRouting.Announcement(row) is { } child && client.Subagents.RootOf(child) == SessionId)
                 replayed.Add(child);
