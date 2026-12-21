@@ -113,6 +113,8 @@ glad to help.
 - [Messaging](docs/messaging.md): how sessions talk to each other.
 - [External clients](docs/external-clients.md): Zed, another machine, agents outside Gorynych.
 - [Design](docs/design.md): the architecture, its decisions and the probes behind them.
+- [Similar solutions](docs/similar-solutions.md): T3 Code, herder, Orca, herdr and others, and
+  why Gorynych differs.
 - [Service protocol](docs/service-protocol.md), [adapter contract](docs/adapter-contract.md),
   [ACP types](docs/acp-types.md), [probes](research/probes/README.md).
 - [Development](docs/development.md): building, tests and console tools.

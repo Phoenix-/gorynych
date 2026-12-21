@@ -114,6 +114,8 @@ Claude Code и Codex поддерживаются полностью, Oh My Pi �
 - [Messaging](docs/messaging.md): как сессии общаются между собой.
 - [External clients](docs/external-clients.md): Zed, другая машина, агенты вне Горыныча.
 - [Design](docs/design.md): архитектура, решения и пробы, на которых они основаны.
+- [Similar solutions](docs/similar-solutions.md): T3 Code, herder, Orca, herdr и другие, и
+  чем от них отличается Горыныч (на английском).
 - [Service protocol](docs/service-protocol.md), [adapter contract](docs/adapter-contract.md),
   [ACP types](docs/acp-types.md), [probes](research/probes/README.md).
 - [Development](docs/development.md): сборка, тесты и консольные утилиты.
