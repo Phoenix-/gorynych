@@ -96,7 +96,32 @@ public sealed class PeersTests
 
         var peers = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodPeers, new JsonObject { ["token"] = token });
         CollectionAssert.AreEqual(new[] { "answering" }, peers!["sessions"]!.AsArray().Select(s => (string)s!["session_id"]!).ToArray(), "the asker does not see itself");
+        var route = new PeersServer.ServiceRoute(_ => Task.FromResult(client.Rpc), "fixture");
+        var invalid = await PeersServer.CallAsync(route, token, "list_agents", new JsonObject { ["cursor"] = "bad!" }, CancellationToken.None);
+        Assert.AreEqual(true, (bool?)invalid["isError"]);
+        StringAssert.Contains((string?)invalid["content"]?[0]?["text"], "Invalid cursor");
 
+    }
+
+    [TestMethod]
+    public void PeerPages_EqualTimesAndInvalidTimeAcrossBoundary()
+    {
+        JsonObject Listing()
+        {
+            var local = new JsonArray();
+            for (var i = 0; i < 30; i++)
+                local.Add(new JsonObject { ["session_id"] = $"local-{i:00}", ["updated_at"] = "2026-12-21T10:00:00Z" });
+            local.Add(new JsonObject { ["session_id"] = "invalid", ["updated_at"] = "not-a-date" });
+            return new JsonObject { ["sessions"] = local, ["remoteMachines"] = new JsonArray(new JsonObject
+            {
+                ["machine"] = "work", ["sessions"] = new JsonArray(new JsonObject { ["session_id"] = "remote", ["updated_at"] = "2026-12-21T10:00:00Z" })
+            }) };
+        }
+        var first = PeerListing.Page(Listing(), null, null, false);
+        var second = PeerListing.Page(Listing(), null, (string)first["nextCursor"]!, false);
+        var ids = first["sessions"]!.AsArray().Concat(second["sessions"]!.AsArray()).Select(r => (string)r!["session_id"]!).ToArray();
+        CollectionAssert.AreEqual(Enumerable.Range(0, 30).Select(i => $"local-{i:00}").Concat(new[] { "remote", "invalid" }).ToArray(), ids);
+        Assert.IsNull(second["nextCursor"]);
     }
 
     [TestMethod]

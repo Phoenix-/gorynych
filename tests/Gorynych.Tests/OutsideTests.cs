@@ -486,6 +486,9 @@ public sealed class OutsideTests
         StringAssert.Contains(matched, target);
         var (missing, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", new JsonObject { ["query"] = "no such title" })));
         StringAssert.Contains(missing, "No sessions match query.");
+        var (invalidCursor, invalidIsError) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", new JsonObject { ["cursor"] = "bad!" })));
+        Assert.IsTrue(invalidIsError);
+        StringAssert.Contains(invalidCursor, "Invalid cursor");
 
         var (badCursor, _) = ToolText(await McpAsync(zed, "tools/call", Call("read_session", new JsonObject { ["session_id"] = target, ["before"] = "zzz" })));
         Assert.AreEqual($"Gorynych could not do that: session_id {target} has no message \"zzz\". Pass before exactly as a previous read_session " +
