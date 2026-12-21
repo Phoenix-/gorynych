@@ -43,8 +43,8 @@ public sealed partial class SessionJournal
     public const long DefaultMaxJournalBytes = 128L * 1024 * 1024;
     // Rollback restores binaries. Enable the new writer only after the rollback target can read v2.
     internal const bool WriteV2RecordsByDefault = false;
-    // Enable only after the rollback target includes the terminal delta reader.
-    internal const bool WriteTerminalDeltasByDefault = false;
+    // Rollback requires a build that can read terminal deltas (PR #209 or later).
+    internal const bool WriteTerminalDeltasByDefault = true;
     internal bool WriteTerminalDeltas { get; set; } = WriteTerminalDeltasByDefault;
     readonly bool writeV2Records;
     readonly long maxBytes;
