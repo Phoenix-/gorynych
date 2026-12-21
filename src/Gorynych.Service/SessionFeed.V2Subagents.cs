@@ -64,10 +64,14 @@ internal sealed partial class SessionFeed
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
             if (kind is "user_message" or "agent_message" or "agent_thought" &&
                 UpdateMetadata.Text(row["messageId"]) is { } wholeId) messages.Add((target, kind, wholeId));
-            if (kind is not null && SessionJournal.IsChunkKind(kind) && UpdateMetadata.Text(row["messageId"]) is { } id &&
-                messages.Add((target, kind[..^6], id)))
+            var visible = V2ClientProjection.Update(row, history: true);
+            var projectedMail = visible is not null && target == SessionId &&
+                SessionMessageProjection.Project(visible, target, client.TakesSubagents).Count == 2;
+            var initialKind = projectedMail ? "session_message" : kind is not null && SessionJournal.IsChunkKind(kind) ? kind[..^6] : null;
+            if (initialKind is not null && UpdateMetadata.Text(row["messageId"]) is { } id &&
+                messages.Add((target, initialKind, id)))
             {
-                var initial = new JsonObject { ["sessionUpdate"] = kind[..^6], ["messageId"] = id, ["content"] = new JsonArray() };
+                var initial = new JsonObject { ["sessionUpdate"] = initialKind, ["messageId"] = id, ["content"] = new JsonArray() };
                 if (!await SendV2UpdateAsync(client, initial, history: true, target: target, batch: batch)) return false;
             }
             if (!await SendV2UpdateAsync(client, row, history: true, target: target, batch: batch)) return false;

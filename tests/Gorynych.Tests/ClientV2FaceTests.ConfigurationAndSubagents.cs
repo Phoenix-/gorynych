@@ -266,6 +266,29 @@ public sealed partial class ClientV2FaceTests
         allowChild.SetResult();
         await LinkHarness.Until(() => childClient.Rows.Any(row => (string?)row["stopReason"] == "end_turn"), "child finishes on its own stream");
 
+        await using var replayAgain = await ConnectAsync(service, 2, ct);
+        await replayAgain.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject
+        { ["sessionId"] = childId, ["replayFrom"] = new JsonObject { ["type"] = "start" } }, ct);
+        var messageId = (string)history[task].Update["messageId"]!;
+        var content = new System.Text.StringBuilder();
+        foreach (var replayRows in new[] { history.Select(r => r.Update), replayAgain.Rows.AsEnumerable() })
+        {
+            var messageRows = replayRows.Where(row => (string?)row["messageId"] == messageId).ToArray();
+            Assert.IsFalse(messageRows.Any(row => (string?)row["sessionUpdate"] is "user_message" or "user_message_chunk"));
+            Assert.AreEqual("session_message", (string?)messageRows[0]["sessionUpdate"]);
+            Assert.HasCount(0, messageRows[0]["content"]!.AsArray());
+            foreach (var row in messageRows)
+            {
+                if ((string?)row["sessionUpdate"] == "session_message" && row["content"] is JsonArray replacement)
+                {
+                    content.Clear();
+                    foreach (var block in replacement) content.Append((string?)block?["text"]);
+                }
+                else if ((string?)row["sessionUpdate"] == "session_message_chunk") content.Append((string?)row["content"]?["text"]);
+            }
+            Assert.AreEqual((string?)history[task].Update["content"]?["text"], content.ToString());
+        }
+
         child.Hold = true;
         await childClient.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("continue child", childId), ct);
         await LinkHarness.Until(() => childClient.Rows.Any(row => row["content"] is JsonObject block &&

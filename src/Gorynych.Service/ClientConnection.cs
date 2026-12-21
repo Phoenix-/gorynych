@@ -366,7 +366,7 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodArchive:
                 return await conductor.ArchiveAsync(request, ct);
             case GorynychProtocol.MethodRead:
-                return await conductor.ReadMethodAsync(request, ct, timing!);
+                return await conductor.ReadMethodAsync(request, ct, timing!, TakesSubagents);
             case GorynychProtocol.MethodMcpMessage:
                 return await conductor.Outside.HandleAsync(this, request, ct);
             case GorynychProtocol.MethodShutdown:

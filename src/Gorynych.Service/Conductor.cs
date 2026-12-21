@@ -6770,7 +6770,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary><c>_gorynych/read {sessionId, cursor?, limit?, thoughts?}</c> → <c>{updates, nextCursor?, total, inProgress, trimmed}</c>.</summary>
-    internal async Task<JsonNode?> ReadMethodAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming timing)
+    internal async Task<JsonNode?> ReadMethodAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming timing, bool takesSubagents)
     {
         var sessionId = (string?)request.Params?["sessionId"] ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "sessionId is required");
         var cursor = (string?)request.Params?["cursor"];
@@ -6791,7 +6791,8 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var result = new JsonObject
         {
-            ["updates"] = new JsonArray(read.Page.Updates.Select(u => (JsonNode)u).ToArray()),
+            ["updates"] = new JsonArray(read.Page.Updates.SelectMany(u =>
+                SessionMessageProjection.Project(u, sessionId, takesSubagents && SubagentRouting.SessionOf(u) is null)).Cast<JsonNode>().ToArray()),
             ["total"] = read.Page.Total,
             ["inProgress"] = read.InProgress,
             ["trimmed"] = read.Trimmed,

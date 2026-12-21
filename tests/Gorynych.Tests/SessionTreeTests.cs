@@ -699,6 +699,14 @@ public sealed class SessionTreeTests
         Assert.AreEqual((string?)asked["messageId"], (string?)incoming["messageId"]);
         var chunk = capable.Snapshot().Single(u => (string?)u["sessionUpdate"] == "session_message_chunk");
         Assert.IsTrue(JsonNode.DeepEquals(asked["content"], chunk["content"]));
+        var capablePage = await capable.Rpc.SendRequestAsync(GorynychProtocol.MethodRead, new JsonObject { ["sessionId"] = child });
+        var legacyPage = await other.Rpc.SendRequestAsync(GorynychProtocol.MethodRead, new JsonObject { ["sessionId"] = child });
+        var pageUpdates = capablePage!["updates"]!.AsArray();
+        var pageMail = pageUpdates.Single(u => (string?)u?["sessionUpdate"] == "session_message");
+        Assert.AreEqual(parent, (string?)pageMail?["senderSessionId"]);
+        Assert.IsTrue(pageUpdates.Any(u => (string?)u?["sessionUpdate"] == "session_message_chunk" && JsonNode.DeepEquals(u?["content"], asked["content"])));
+        Assert.IsTrue(legacyPage!["updates"]!.AsArray().Any(u => (string?)u?["sessionUpdate"] == "user_message_chunk" && JsonNode.DeepEquals(u?["content"], asked["content"])));
+        Assert.AreEqual((int?)legacyPage["total"], (int?)capablePage["total"]);
         foreach (var origin in new[] { "peer", "report" })
         {
             var id = "projection-" + origin;
