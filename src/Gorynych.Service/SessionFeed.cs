@@ -1849,6 +1849,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     internal static void ProjectTerminalOutput(JsonObject update, bool takesTerminalOutput)
     {
+        if (update["_meta"] is JsonObject privateMeta) privateMeta.Remove(JournalTerminalDelta.Marker);
         if (!takesTerminalOutput)
         {
             TerminalOutputFallback(update);

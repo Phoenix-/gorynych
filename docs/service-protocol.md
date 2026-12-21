@@ -1706,6 +1706,8 @@ suffix. The compact writer is currently disabled by `WriteTerminalDeltasByDefaul
 after the rollback target contains this reader. When enabled, compaction can also run after the
 journal exceeds 32 MiB and serialized candidate terminal rows have accumulated 32 MiB since the
 last attempt, including JSON escaping. Until then, new and old journals keep their existing storage form.
+If the compact writer is later disabled, compaction preserves already compacted rows and rebases
+them incrementally after trimming; it does not encode new rows or expand the old journal on disk.
 
 Slow `SessionFeed` gate acquisitions and holds are logged with the session ID and operation once
 either reaches one second; interrupted slow waits are logged separately. The log contains timing

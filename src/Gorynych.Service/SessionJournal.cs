@@ -188,7 +188,7 @@ public sealed partial class SessionJournal
                 if (WriteTerminalDeltas)
                 {
                     if (terminalCandidateBytes < 0)
-                        terminalCandidateBytes = all.Take(priorCount).Sum(line => IsTerminalCandidate(TryParse(line)) ? (long)Encoding.UTF8.GetByteCount(line) + 1 : 0);
+                        terminalCandidateBytes = all.Take(priorCount).Sum(line => line.Contains("\"gorynych/terminalProjection\"", StringComparison.Ordinal) && IsTerminalCandidate(TryParse(line)) ? (long)Encoding.UTF8.GetByteCount(line) + 1 : 0);
                     for (var i = 0; i < normalized.Count; i++)
                         if (IsTerminalCandidate(normalized[i])) terminalCandidateBytes += Encoding.UTF8.GetByteCount(added[i]) + 1L;
                 }
@@ -348,8 +348,9 @@ public sealed partial class SessionJournal
     {
         if (encoder is not null) return encoder;
         var writer = new JournalUpdateFormat.Writer();
+        var terminal = new JournalTerminalDelta();
         foreach (var line in rows)
-            if (TryParse(line) is JsonObject row) writer.Observe(row);
+            if (TryParse(line) is JsonObject row) writer.Observe((JsonObject)terminal.Read(row));
         return encoder = writer;
     }
 
@@ -1194,9 +1195,11 @@ public sealed partial class SessionJournal
         for (var i = 0; i < lines.Count; i++)
         {
             if (TryParse(lines[i]) is not { } row) continue;
+            var wasEncoded = row is JsonObject obj && obj["_meta"] is JsonObject meta && meta.ContainsKey(JournalTerminalDelta.Marker);
             row = decoder.Read(row);
             if (i < drop) continue;
-            var transformed = (encode ? encoder.Write(row) : row).ToJsonString(LineOptions);
+            if (!encode && !wasEncoded) encoder.Observe(row);
+            var transformed = (encode || wasEncoded ? encoder.Write(row) : row).ToJsonString(LineOptions);
             if (transformed != lines[i]) { lines[i] = transformed; changed = true; }
         }
         if (drop > 0) { lines.RemoveRange(0, drop); changed = true; }

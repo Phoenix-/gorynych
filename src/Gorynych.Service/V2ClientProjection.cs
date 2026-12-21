@@ -24,7 +24,7 @@ internal static class V2ClientProjection
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
         GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState,
         GorynychProtocol.MetaBackgroundWork, GorynychProtocol.MetaBackgroundKnown,
-        GorynychProtocol.MetaSubagentSnapshot, GorynychProtocol.MetaSubagentLiveState, "gorynych/v1Diff",
+        GorynychProtocol.MetaSubagentSnapshot, GorynychProtocol.MetaSubagentLiveState, "gorynych/v1Diff", JournalTerminalDelta.Marker,
     ];
 
     internal static JsonObject SessionRequest(JsonNode? parameters)

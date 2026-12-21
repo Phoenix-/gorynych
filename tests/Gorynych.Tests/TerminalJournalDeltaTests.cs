@@ -69,7 +69,14 @@ public sealed class TerminalJournalDeltaTests
             Assert.AreEqual(new string('x', checked((int)position * 94)), (string?)row["_meta"]?["terminal_output"]?["data"]);
         }
         var start = SessionJournal.PositionOf(rows[0]);
-        Assert.AreEqual(rows.Count - 1, journal.ReadAfter(start).Count);
+        var after = journal.ReadAfter(start);
+        Assert.AreEqual(rows.Count - 1, after.Count);
+        var resumed = after[0].DeepClone().AsObject();
+        SessionFeed.ProjectTerminalOutput(resumed, true);
+        Assert.AreEqual(94, ((string)resumed["_meta"]!["terminal_output_delta"]!["data"]!).Length);
+        var stale = journal.ReadAfter(1)[0].DeepClone().AsObject();
+        SessionFeed.ProjectTerminalOutput(stale, true);
+        Assert.AreEqual(94, ((string)stale["_meta"]!["terminal_output_delta"]!["data"]!).Length);
         Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
         var reopened = new SessionJournal(path, 20);
         Assert.AreEqual((string?)rows[^1]["_meta"]?["terminal_output"]?["data"], (string?)reopened.ReadAll()[^1]["_meta"]?["terminal_output"]?["data"]);
@@ -202,7 +209,83 @@ public sealed class TerminalJournalDeltaTests
         var journal = new SessionJournal(Path.Combine(TestDirs.New(), "untrusted.jsonl"), 100);
         var row = JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","_meta":{"terminal_output_delta":{"terminal_id":"t","data":"x"},"gorynych/journalTerminalDelta":{"delta":true}}}""")!;
         journal.Append(row);
-        Assert.IsNotNull(journal.ReadAll().Single());
-        Assert.IsNotNull(journal.CaptureReplay().V1().Single());
+        Assert.IsNull(journal.ReadAll().Single()["_meta"]?["gorynych/journalTerminalDelta"]);
+        Assert.IsNull(journal.CaptureReplay().V1().Single()["_meta"]?["gorynych/journalTerminalDelta"]);
+        Assert.IsNull(journal.CaptureReplay().Model().Single()["_meta"]?["gorynych/journalTerminalDelta"]);
+        var liveV1 = row.DeepClone().AsObject();
+        SessionFeed.ProjectTerminalOutput(liveV1, true);
+        Assert.IsNull(liveV1["_meta"]?["gorynych/journalTerminalDelta"]);
+        Assert.IsNull(V2ClientProjection.Update(row.AsObject(), false)?["_meta"]?["gorynych/journalTerminalDelta"]);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ReopenedEncoderObservesDecodedSnapshots(bool v2)
+    {
+        var path = Path.Combine(TestDirs.New(), "encoder.jsonl");
+        var journal = new SessionJournal(path, 1000, v2, 500, 100000) { WriteTerminalDeltas = true };
+        for (var i = 1; i <= 20; i++) journal.Append(Row(new string('x', i * 10), new string('x', 10)));
+        Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
+        // Force a rewrite immediately before the first status update.
+        journal.Replace(journal.ReadAll(), DateTimeOffset.UtcNow, null, false);
+        var afterCompaction = (JsonObject)journal.AppendModel([new JsonObject
+            { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "t", ["status"] = "in_progress" }]).Single();
+        Assert.IsTrue(afterCompaction["_meta"]!.AsObject().ContainsKey("terminal_output"));
+        Assert.IsNull(afterCompaction["_meta"]!["terminal_output"]);
+        Assert.IsFalse(afterCompaction["_meta"]!.AsObject().ContainsKey("gorynych/journalTerminalDelta"));
+        journal.Append(Row(new string('x', 210), new string('x', 10)));
+        journal.Replace(journal.ReadAll(), DateTimeOffset.UtcNow, null, false);
+        var reopened = new SessionJournal(path, 1000, v2, 500, 100000);
+        var status = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "t", ["status"] = "completed" };
+        var model = (JsonObject)reopened.AppendModel([status]).Single();
+        Assert.IsTrue(model["_meta"]!.AsObject().ContainsKey("terminal_output"));
+        Assert.IsNull(model["_meta"]!["terminal_output"]);
+        Assert.IsTrue(model["_meta"]!.AsObject().ContainsKey("gorynych/terminalProjection"));
+        Assert.IsNull(model["_meta"]!["gorynych/terminalProjection"]);
+        Assert.IsFalse(model["_meta"]!.AsObject().ContainsKey("gorynych/journalTerminalDelta"));
+        Assert.IsFalse(model["_meta"]!.AsObject().ContainsKey("terminal_output_delta"));
+        var replay = reopened.CaptureReplay().Model().ToArray();
+        Assert.IsFalse(V2ClientProjection.Terminals(replay[^1]).Any(row => row["data"] is not null || row["output"] is not null));
+    }
+
+    [TestMethod]
+    public void DisabledWriterKeepsExistingDeltasCompactAfterRebase()
+    {
+        var path = Path.Combine(TestDirs.New(), "rollback.jsonl");
+        var journal = new SessionJournal(path, 1000, false, 500, 1000000) { WriteTerminalDeltas = true };
+        for (var i = 1; i <= 60; i++) journal.Append(Row(new string('x', i * 100), new string('x', 100)));
+        var before = journal.Count;
+        Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
+        var reader = new SessionJournal(path, before + 1, false, 500, 1000000);
+        var fresh = Row("fresh", "fresh");
+        fresh["toolCallId"] = "fresh";
+        reader.Append(fresh);
+        reader.Append(new JsonObject { ["sessionUpdate"] = "notice", ["message"] = "two" });
+        Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
+        var rows = reader.ReadAll();
+        Assert.AreEqual((before + 1) * 3 / 4, rows.Count, "Only the expected count trim should run.");
+        Assert.AreEqual(new string('x', 6000), (string?)rows.Last(row => (string?)row["toolCallId"] == "t")["_meta"]?["terminal_output"]?["data"]);
+        Assert.IsFalse(File.ReadLines(path).Single(line => line.Contains("\"toolCallId\":\"fresh\"")).Contains("gorynych/journalTerminalDelta"));
+        Assert.IsTrue(new FileInfo(path).Length < 1000000);
+    }
+
+    [TestMethod]
+    public void RollbackCompactionDoesNotTrimExpandedHistoryByBytes()
+    {
+        var path = Path.Combine(TestDirs.New(), "rollback-large.jsonl");
+        var journal = new SessionJournal(path, 1000, false, 1000, 1000000) { WriteTerminalDeltas = true };
+        journal.AppendMany(Enumerable.Range(1, 400)
+            .Select(i => (JsonNode)Row(new string('x', i * 100), new string('x', 100))).ToArray());
+        Assert.AreEqual(400, journal.Count);
+        Assert.IsTrue(new FileInfo(path).Length < 1000000);
+        var rollback = new SessionJournal(path, 401, false, 1000, 1000000);
+        rollback.Append(new JsonObject { ["sessionUpdate"] = "notice", ["message"] = "one" });
+        rollback.Append(new JsonObject { ["sessionUpdate"] = "notice", ["message"] = "two" });
+        Assert.AreEqual(300, rollback.Count);
+        Assert.IsTrue(new FileInfo(path).Length < 1000000);
+        Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
+        var rows = rollback.ReadAll();
+        Assert.AreEqual(new string('x', 40000), (string?)rows.Last(row => row["toolCallId"] is not null)["_meta"]?["terminal_output"]?["data"]);
     }
 }

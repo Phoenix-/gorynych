@@ -6,11 +6,18 @@ namespace Gorynych.Service;
 // a rollback target never has to interpret this representation without support.
 internal sealed class JournalTerminalDelta
 {
-    const string Marker = "gorynych/journalTerminalDelta";
+    internal const string Marker = "gorynych/journalTerminalDelta";
     readonly Dictionary<(string Route, string Tool, string Terminal), string> snapshots = [];
 
-    internal JsonNode Read(JsonNode node) => Transform(node, false);
+    internal JsonNode Read(JsonNode node)
+    {
+        var result = Transform(node, false);
+        // Even malformed or orphaned private markers are never client metadata.
+        if (result is JsonObject row && row["_meta"] is JsonObject meta) meta.Remove(Marker);
+        return result;
+    }
     internal JsonNode Write(JsonNode node) => Transform(node, true);
+    internal void Observe(JsonNode node) => Write(node.DeepClone());
 
     JsonNode Transform(JsonNode node, bool encode)
     {
