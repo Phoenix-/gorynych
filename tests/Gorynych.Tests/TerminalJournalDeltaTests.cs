@@ -22,8 +22,8 @@ public sealed class TerminalJournalDeltaTests
         var updates = Enumerable.Range(1, 1545).Select(i => (JsonNode)Row(new string('x', i * 38), new string('x', 38))).ToArray();
         var baselinePath = Path.Combine(TestDirs.New(), "baseline.jsonl");
         var compactPath = Path.Combine(TestDirs.New(), "compact.jsonl");
-        var baseline = new SessionJournal(baselinePath, 3000);
-        var compact = new SessionJournal(compactPath, 3000) { WriteTerminalDeltas = true };
+        var baseline = new SessionJournal(baselinePath, 3000) { WriteTerminalDeltas = false };
+        var compact = new SessionJournal(compactPath, 3000);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         baseline.AppendMany(updates.Select(row => row.DeepClone()).ToArray());
         var baselineTime = clock.ElapsedMilliseconds;
@@ -194,10 +194,10 @@ public sealed class TerminalJournalDeltaTests
     public void ExistingJournalIsEligibleAfterWriterIsEnabled()
     {
         var path = Path.Combine(TestDirs.New(), "old.jsonl");
-        var journal = new SessionJournal(path, 1000, false, 1200, 100000);
+        var journal = new SessionJournal(path, 1000, false, 1200, 100000) { WriteTerminalDeltas = false };
         for (var i = 1; i <= 20; i++) journal.Append(Row(new string('x', i * 10), new string('x', 10)));
         Assert.IsFalse(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
-        var reopened = new SessionJournal(path, 1000, false, 1200, 100000) { WriteTerminalDeltas = true };
+        var reopened = new SessionJournal(path, 1000, false, 1200, 100000);
         reopened.Append(Row(new string('x', 210), new string('x', 10)));
         Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
         Assert.AreEqual(new string('x', 210), (string?)reopened.ReadAll()[^1]["_meta"]?["terminal_output"]?["data"]);
@@ -257,7 +257,7 @@ public sealed class TerminalJournalDeltaTests
         for (var i = 1; i <= 60; i++) journal.Append(Row(new string('x', i * 100), new string('x', 100)));
         var before = journal.Count;
         Assert.IsTrue(File.ReadAllText(path).Contains("gorynych/journalTerminalDelta"));
-        var reader = new SessionJournal(path, before + 1, false, 500, 1000000);
+        var reader = new SessionJournal(path, before + 1, false, 500, 1000000) { WriteTerminalDeltas = false };
         var fresh = Row("fresh", "fresh");
         fresh["toolCallId"] = "fresh";
         reader.Append(fresh);
@@ -279,7 +279,7 @@ public sealed class TerminalJournalDeltaTests
             .Select(i => (JsonNode)Row(new string('x', i * 100), new string('x', 100))).ToArray());
         Assert.AreEqual(400, journal.Count);
         Assert.IsTrue(new FileInfo(path).Length < 1000000);
-        var rollback = new SessionJournal(path, 401, false, 1000, 1000000);
+        var rollback = new SessionJournal(path, 401, false, 1000, 1000000) { WriteTerminalDeltas = false };
         rollback.Append(new JsonObject { ["sessionUpdate"] = "notice", ["message"] = "one" });
         rollback.Append(new JsonObject { ["sessionUpdate"] = "notice", ["message"] = "two" });
         Assert.AreEqual(300, rollback.Count);
