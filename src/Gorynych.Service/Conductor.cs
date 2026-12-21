@@ -5492,6 +5492,36 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal async Task<JsonNode?> SpawnAsync(JsonRpcRequest request, CancellationToken ct)
     {
+        var stage = new SpawnStage();
+        try { return await SpawnCoreAsync(request, stage, ct); }
+        catch (Exception e) when (LogSpawnFailure(request, stage, e)) { throw; }
+    }
+
+    /// <summary>How far a <c>_gorynych/spawn</c> got, for the log line when it fails.</summary>
+    sealed class SpawnStage
+    {
+        public string Name = "request";
+        public string? Parent;
+        public string? Child;
+    }
+
+    /// <summary>
+    /// Logs a failed spawn with its stage and the error as the answering side sent it, its data
+    /// included (an ACP adapter names the session it did not know in <c>data.sessionId</c>).
+    /// Always false: the exception goes on unchanged.
+    /// </summary>
+    static bool LogSpawnFailure(JsonRpcRequest request, SpawnStage stage, Exception e)
+    {
+        var error = e is JsonRpcException j
+            ? $"{j.Code} {j.Message}" + (j.ErrorData is null ? "" : $" data {j.ErrorData.ToJsonString()}")
+            : $"{e.GetType().Name}: {e.Message}";
+        ServiceLog.Warn($"{stage.Parent ?? "a session"}: spawning {(string?)request.Params?["agent"] ?? "an agent"} failed at {stage.Name}" +
+            (stage.Child is null ? "" : $" (child {stage.Child} dropped)") + $": {ServiceLog.Field(error, 600)}");
+        return false;
+    }
+
+    async Task<JsonNode?> SpawnCoreAsync(JsonRpcRequest request, SpawnStage stage, CancellationToken ct)
+    {
         if (Draining) throw Restarting();
         var token = (string?)request.Params?["_meta"]?[GorynychProtocol.MetaPeerToken];
         if (token is null || !peerTokens.TryGetValue(token, out var parentId))
@@ -5523,7 +5553,10 @@ public sealed partial class Conductor : IAsyncDisposable
             throw new JsonRpcException(JsonRpcException.InvalidParams,
                 $"No initiation \"{initiation}\". Pass \"{UserAsked}\" only when the user asked in this turn to start this session; otherwise \"{Proposal}\".");
 
+        stage.Parent = parentId;
+        stage.Name = "parent use";
         using var parentUse = await UseAsync(parentId, ct);
+        stage.Name = "checks";
         var parent = parentUse.Record;
         var cwd = ResolveFolder(parent.Cwd, (string?)request.Params?["cwd"]);
         // The user's own request, in their own turn, needs no second yes; anything else is asked.
@@ -5585,6 +5618,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The user declined to start the session." + AskedAnywayNote(askedAnyway));
             }
         }
+        stage.Name = "approval";
         if (mode is null) await ConfirmAsync(null);
         // The caller may have been deleted while the person decided.
         if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
@@ -5595,13 +5629,15 @@ public sealed partial class Conductor : IAsyncDisposable
         try
         {
             (childId, childConfig) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
-                ConfirmAsync, () => asks, assignmentId, ct);
+                ConfirmAsync, () => asks, assignmentId, stage, ct);
         }
         catch (Exception e)
         {
             await EndCardAsync(ToolCallStatus.Failed, $"Not started: {e.Message}");
             throw;
         }
+        stage.Child = null; // started: a later failure leaves it running
+        stage.Name = "result";
         await EndCardAsync(ToolCallStatus.Completed, $"Started {host.DisplayName} session {childId}.");
         ServiceLog.Info($"{parent.Agent} {parent.SessionId}: spawned {host.Name} session {childId} in {cwd}" + (asks ? "" : ", as the user asked"));
         var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId, ["agent"] = host.Name };
@@ -5847,10 +5883,11 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     async Task<(string Id, JsonObject Config)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
         bool report, string? mode, IReadOnlyList<SessionConfigChoice> configChoices,
-        Func<JsonObject?, Task> confirm, Func<bool> approved, string assignmentId,
+        Func<JsonObject?, Task> confirm, Func<bool> approved, string assignmentId, SpawnStage stage,
         CancellationToken ct)
     {
         using var operation = RegisterAgentOperation(host.Name);
+        stage.Name = "agent start";
         var rpc = await host.OpenTargetAsync(null, ct);
         var token = NewToken();
         // Not cancelled with the spawn: the agent may create the session anyway, and only its answer names it.
@@ -5859,6 +5896,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var newSession = new NewSessionRequest { Cwd = cwd, McpServers = WithPeers([], token, PeerProofSupported(host, rpc)), SystemPrompt = SystemPromptFor(host) };
         newSession.Meta = PeerMetaFor(host, newSession.Meta);
         RequireConfigOptions(newSession, configChoices);
+        stage.Name = "session/new";
         var creating = await rpc.StartRequestAsync(AcpMethods.Agent.SessionNew, AcpJson.ToNode(newSession),
             CancellationToken.None);
         JsonNode? created;
@@ -5898,6 +5936,8 @@ public sealed partial class Conductor : IAsyncDisposable
         SessionRecord record;
         try
         {
+            stage.Child = id;
+            stage.Name = "setup";
             MarkSpawnPending(host, id, cwd);
             feed = Feed(id);
             await feed.TurnGate.WaitAsync(ct);
@@ -5910,6 +5950,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 // Model first, then effort/thinking checked against the model it now runs; no
                 // prompt runs until every value is confirmed.
+                stage.Name = "config options";
                 var state = await ApplyConfigOptionsAsync(host, rpc, id, configChoices,
                     created as JsonObject ?? new JsonObject(), ct);
                 feed.CaptureState(state);
@@ -5923,8 +5964,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 rec.TitleSource = SpawnTitle;
             });
             SaveCurrentUpstreamConfig(host.Name, id, feed);
+            stage.Name = "mode";
             if (mode is not null) await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
+            stage.Name = "approval";
             await confirm(feed.State());
+            stage.Name = "publish";
             if (store.Get(parent.SessionId) is not { Deleted: false })
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
             ct.ThrowIfCancellationRequested();
@@ -5940,7 +5984,9 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             await feed.PublishAsync(info, except: null, () => { });
             // Listed from here: announced as added, with its parent and name in the one change.
+            stage.Name = "commit";
             record = store.CommitSpawnAssignment(id, assignmentId, prompt, approved(), parent.SessionId);
+            stage.Name = "title";
             if (title is not null && (host.CanSetStandardTitleOn(rpc) || host.CanSetTitle)) await SetNativeTitleAsync(host, rpc, id, title);
         }
         catch
