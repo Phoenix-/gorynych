@@ -360,6 +360,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 // Stopped, not only closed: else it would try again until it is an orphan, and keep the
                 // adapter's mutex, so that no host of this service's could start meanwhile.
                 ServiceLog.Warn($"{name}: a host was refused, and stopped: {refusal}");
+                // The greeting's PID is not trusted until its token has been verified.
+                if (HostNames.SameToken(Text(said["token"]), options.HostToken))
+                    HostStopWatchdog.Arm(pid, AgentHost.ProcessStartedAt(pid), name);
                 try { await rpc.SendRequestAsync(GorynychProtocol.MethodHostStop, new JsonObject()).WaitAsync(TimeSpan.FromSeconds(2)); }
                 catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException) { }
                 await rpc.DisposeAsync();

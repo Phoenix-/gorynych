@@ -37,6 +37,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
         connection.Start();
 
         var service = link.ClientEnd;
+        var closeGate = new object();
+        Task? closeTask = null;
         return new AgentInstance(service.Input, service.Output, RelayExitAsync(),
             async () =>
             {
@@ -54,11 +56,23 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
             await CloseLocalAsync();
         }
 
-        async Task CloseLocalAsync()
+        Task CloseLocalAsync()
+        {
+            lock (closeGate) return closeTask ??= CloseCoreAsync();
+        }
+
+        async Task CloseCoreAsync()
         {
             connection.StopReading();
-            try { await connection.FlushSteeringOnCloseAsync(); }
+            var flush = connection.FlushSteeringOnCloseAsync();
+            try
+            {
+                if (await Task.WhenAny(flush, Task.Delay(TimeSpan.FromSeconds(2))) != flush)
+                    ServiceLog.Warn($"{name}: abandoning held steering updates on close: the link did not drain");
+            }
             finally { await local.DisposeAsync(); }
+            try { await flush; }
+            catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException) { }
         }
     }
 }

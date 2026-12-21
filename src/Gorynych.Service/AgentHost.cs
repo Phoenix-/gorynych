@@ -530,6 +530,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             // This conductor ended its turns when it went: they cannot be taken back now.
             ServiceLog.Warn($"{Name}: host {hello.HostId} came back after this service saw it go; stopped");
+            HostStopWatchdog.Arm(hello.ProcessId, ProcessStartedAt(hello.ProcessId), Name);
             try { await rpc.SendRequestAsync(GorynychProtocol.MethodHostStop, new JsonObject(), ct).WaitAsync(TimeSpan.FromSeconds(5), ct); }
             catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException) { }
             return false;
@@ -866,6 +867,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     internal async Task StopAsync(HostLink link, string why)
     {
         ServiceLog.Info($"{Name}: host {link.HostId} ({SlotName(link.Slot)}) stopped: {why}");
+        HostStopWatchdog.Arm(link.ProcessId, link.ProcessStart, Name);
         try { await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostStop, new JsonObject()).WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException) { }
         await link.Rpc.DisposeAsync();
@@ -1115,11 +1117,14 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         foreach (var link in all)
         {
             if (link.HostId is not null)
+            {
+                HostStopWatchdog.Arm(link.ProcessId, link.ProcessStart, Name);
                 try { await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostStop, new JsonObject()).WaitAsync(TimeSpan.FromSeconds(5)); }
                 catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException)
                 {
                     ServiceLog.Warn($"{Name}: host {link.HostId} did not take its stop: {e.Message}");
                 }
+            }
             await link.Rpc.DisposeAsync();
         }
         if (running is not null)
