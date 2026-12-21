@@ -346,6 +346,7 @@ public sealed class ArchiveTests
             "mcp__gorynych__read_report", "mcp__gorynych__list_reports",
             "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks",
             "mcp__gorynych__archive_session", "mcp__gorynych__restore_session", "mcp__gorynych__spawn_session",
+            "mcp__gorynych__get_session_options",
         }, ChannelHost.PreAllowedTools.ToArray());
         CollectionAssert.AreEquivalent(ChannelHost.PreAllowedTools.Where(t => t != "mcp__gorynych__spawn_session").ToArray(), ChannelHost.AllowedTools);
     }

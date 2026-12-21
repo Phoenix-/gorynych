@@ -370,7 +370,7 @@ The planned SQLite migration of the overlay and other service state is specified
 Every session gets a `gorynych` MCP server through ACP's `mcpServers`:
 `Gorynych.Service peers --pipe <pipe> --token <token>`, with a random token per session that
 tells the service who is calling. Its tools: `list_agents`, `send_message`, `reply_message`,
-`spawn_session`, `archive_session` and `restore_session`. The asynchronous mailbox,
+`get_session_options`, `spawn_session`, `archive_session` and `restore_session`. The asynchronous mailbox,
 automatic wake, external pull reception and recovery are specified in [messaging.md](messaging.md).
 All **done**; the exact texts agents see are
 in [service-protocol.md](service-protocol.md#what-agents-are-told).
@@ -418,8 +418,9 @@ parent with its final message, unless the spawn said `report: false`. A spawn is
 the agent says the user asked for it (`initiation: user_asked`) and the turn began with the
 user's own prompt, with no other session's text (a question, a report) come into it; the answer
 is never "always".
-The child starts in its agent's default mode unless `spawn_session` supplies an explicit
-native `mode`; it never inherits the parent's mode. A requested mode is applied and checked
+Child permissions follow the explicit `mode`, the user's `childMode`, an available
+Gorynych recommendation, then the native default, in that order. The child never
+inherits the parent's mode. The service checks the new session's choices and applies the mode
 before the first prompt. Full access from a caller without it requires confirmation even for
 `user_asked`, combined with the spawn in one card. Details:
 [service-protocol.md](service-protocol.md#child-sessions).

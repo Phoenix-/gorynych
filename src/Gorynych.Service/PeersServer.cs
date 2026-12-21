@@ -66,7 +66,7 @@ public static class PeersServer
         {
             "initialize" => Initialize(req, peers, channelUrl is not null),
             "ping" => new JsonObject(),
-            "tools/list" => new JsonObject { ["tools"] = new JsonArray(Tools(peers, await OfferedAgentsAsync(pipe, token, offeredAgents, ct))) },
+            "tools/list" => await ListToolsAsync(pipe, token, offeredAgents, ct),
             "tools/call" when req.Params?["name"] is JsonValue name && name.TryGetValue<string>(out var requested) &&
                 requested is "read_report" or "list_reports" && req.Params?["arguments"] is not null && req.Params?["arguments"] is not JsonObject
                 => Text("Report arguments must be an object", error: true),
@@ -87,21 +87,27 @@ public static class PeersServer
         return 0;
     }
 
-    internal static async Task<IReadOnlyList<string>?> OfferedAgentsAsync(string? pipe, string? token, IReadOnlyList<string>? fallback, CancellationToken ct)
+    internal static async Task<JsonObject> ListToolsAsync(string? pipe, string? token, IReadOnlyList<string>? fallback, CancellationToken ct)
     {
-        if (pipe is null || token is null) return fallback;
+        var (agents, hints) = await OfferedAgentsAsync(pipe, token, fallback, ct);
+        return new JsonObject { ["tools"] = new JsonArray(Tools(pipe is not null && token is not null, agents, hints)) };
+    }
+
+    internal static async Task<(IReadOnlyList<string>? Agents, string? Hints)> OfferedAgentsAsync(string? pipe, string? token, IReadOnlyList<string>? fallback, CancellationToken ct)
+    {
+        if (pipe is null || token is null) return (fallback, null);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(2));
         try
         {
             var result = await RequestAsync(new ServiceRoute(c => ConnectAsync(pipe, c), pipe), GorynychProtocol.MethodPeers,
-                new JsonObject { ["token"] = token, ["offeredOnly"] = true }, timeout.Token);
-            return result?["offeredAgents"] is JsonArray agents ? agents.Select(a => (string)a!).ToArray() : fallback;
+                new JsonObject { ["token"] = token, ["offeredOnly"] = true, ["discoverOptions"] = true }, timeout.Token);
+            return (result?["offeredAgents"] is JsonArray agents ? agents.Select(a => (string)a!).ToArray() : fallback, (string?)result?["modeHints"]);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return fallback; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return (fallback, null); }
         catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException)
         {
-            return fallback;
+            return (fallback, null);
         }
     }
 
@@ -406,6 +412,16 @@ public static class PeersServer
                     }, ct);
                     return Text((string?)result?["text"] ?? (archive ? "archived" : "restored"));
                 }
+                case "get_session_options" when pipe is not null && token is not null:
+                {
+                    if (args?["agent"] is not JsonValue agent || !agent.TryGetValue<string>(out var name) || string.IsNullOrWhiteSpace(name))
+                        return Text("agent is required", error: true);
+                    var preview = await RequestAsync(route!, GorynychProtocol.MethodPeers, new JsonObject
+                    {
+                        ["token"] = token, ["discoverOptions"] = true, ["agent"] = name, ["cwd"] = args?["cwd"]?.DeepClone(),
+                    }, ct);
+                    return preview?["availability"] is null ? Text("Session options unavailable", error: true) : Text(preview.ToJsonString());
+                }
                 case "spawn_session" when pipe is not null && token is not null:
                 {
                     var agent = (string?)args?["agent"];
@@ -561,7 +577,7 @@ public static class PeersServer
         ["isError"] = error,
     };
 
-    internal static JsonNode[] Tools(bool peers, IReadOnlyList<string>? offeredAgents = null)
+    internal static JsonNode[] Tools(bool peers, IReadOnlyList<string>? offeredAgents = null, string? modeHints = null)
     {
         if (!peers) return [];
         var list = new JsonObject
@@ -657,7 +673,11 @@ public static class PeersServer
                     ["prompt"] = new JsonObject { ["type"] = "string", ["description"] = "the first prompt: the task, with the context the agent needs" },
                     ["cwd"] = new JsonObject { ["type"] = "string", ["description"] = "the folder to work in; default: this session's folder; a relative path is taken from it" },
                     ["title"] = new JsonObject { ["type"] = "string", ["description"] = "a short name for the session in the user's list" },
-                    ["mode"] = new JsonObject { ["type"] = "string", ["description"] = "Choose a native permission mode for the task. Codex: read-only for review; auto for coding in cwd; auto-review for work reading outside cwd or using network (Codex's reviewer handles approval requests). codex-acp: read-only, workspace-write, agent or agent-full-access; it does not accept Codex's auto mode. Claude: plan for review; acceptEdits for edits, or auto when supported for broader work; commands can still require approval. DSH: read-only for review (edits ask; no builds/tests); full-access for builds or broader work. Kimi: use its advertised native modes; availability and approvals depend on Kimi. Full access from a caller without it requires user confirmation, even with user_asked. Unsupported modes fail with available IDs. Omit to use Gorynych's child default if configured, otherwise the agent's own default; never inherited." },
+                    ["mode"] = new JsonObject { ["type"] = "string", ["description"] =
+                        "Omit mode unless the user explicitly requests a different permission level. Gorynych selects the default automatically. " +
+                        "Do not downgrade permissions for read-only tasks. Express task restrictions in the child prompt. " +
+                        "Full access from a caller without it requires user confirmation. Use get_session_options for a specific workspace." +
+                        (string.IsNullOrEmpty(modeHints) ? "" : "\n" + modeHints) },
                     ["config_options"] = new JsonObject
                     {
                         ["type"] = "object",
@@ -771,7 +791,23 @@ public static class PeersServer
         updateProperties["report_id"] = new JsonObject { ["type"] = "string", ["description"] = "optional retained report for this assignment, only with completed" };
         var updateAssignment = AssignmentTool("update_assignment", "The child records completed, blocked, failed or open; the parent may complete or cancel. Identify the assignment by session_id or assignment_id, and use outcome or status. Generation, expected_revision and operation_id are optional; pass them for an explicit retry identity.",
             updateProperties, new JsonArray());
-        return [list, send, spawn, stop, archive, restore, replyMessage, readReport, listReports,
+        var getOptions = new JsonObject
+        {
+            ["name"] = "get_session_options",
+            ["description"] = "Preview child permissions and model-related config_options for spawn_session without creating a session. " +
+                "Use the mode IDs and config option value IDs. Unavailable options may be known only after creation.",
+            ["inputSchema"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["agent"] = spawn["inputSchema"]!["properties"]!["agent"]!.DeepClone(),
+                    ["cwd"] = spawn["inputSchema"]!["properties"]!["cwd"]!.DeepClone(),
+                },
+                ["required"] = new JsonArray("agent"),
+            },
+        };
+        return [list, send, spawn, getOptions, stop, archive, restore, replyMessage, readReport, listReports,
             listAssignments, readAssignment, updateAssignment];
     }
 }

@@ -136,6 +136,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
 
     /// <summary>The adapter-wide connection when it runs, or null: never starts it (unlike <see cref="GetAsync"/>).</summary>
     public JsonRpcConnection? Running => General?.Rpc;
+    internal HostLink? OptionsLink => General;
 
     /// <summary>The ID of the adapter-wide host of the current generation, if one is connected.</summary>
     public string? HostId => General?.HostId;

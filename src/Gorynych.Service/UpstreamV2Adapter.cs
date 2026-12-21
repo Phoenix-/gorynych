@@ -151,6 +151,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 var response = await upstream.SendRequestAsync(Initialize,
                     UpstreamAcpHandshake.OfferReadCursors(request.Params!.DeepClone().AsObject()), ct);
                 ReadCapabilities(response?["_meta"]);
+                if (response is JsonObject legacy)
+                    UpstreamAcp.MarkOptions(legacy, legacy["agentCapabilities"]?["sessionCapabilities"]?["options"] is JsonObject);
                 return AdvertiseCatchUp(response);
             }
             var meta = v1.ClientCapabilities?.Meta?.DeepClone().AsObject();
@@ -182,6 +184,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
+            UpstreamAcp.MarkOptions(projected!.AsObject(), selected.SupportsOptions);
             Volatile.Write(ref handshake, selected);
             ServiceLog.Info($"{name}: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
             return AdvertiseCatchUp(projected);
@@ -235,6 +238,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             case AcpMethods.Agent.SessionLoad when sessionId is not null:
                 return await LoadAsync(Session(sessionId), parameters!, request, ct);
+            case "session/options":
+                return UpstreamV2Projection.ConfigResult(await upstream.SendRequestAsync(request.Method, parameters, ct));
             case AcpMethods.Agent.SessionSetConfigOption:
             case AcpMethods.Agent.SessionSetMode:
             case "session/set_model":

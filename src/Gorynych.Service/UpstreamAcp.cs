@@ -6,6 +6,14 @@ namespace Gorynych.Service;
 
 internal static class UpstreamAcp
 {
+    internal const string OptionsCapability = "gorynych/upstreamSessionOptions";
+
+    internal static void MarkOptions(JsonObject response, bool supported)
+    {
+        if (supported) (response["_meta"] ??= new JsonObject())[OptionsCapability] = true;
+        else (response["_meta"] as JsonObject)?.Remove(OptionsCapability);
+    }
+
     public static void MarkFullAccess(string agent, JsonNode? state)
     {
         var full = agent switch { "claude-acp" => "bypassPermissions", "codex-acp" => "agent-full-access", _ => null };

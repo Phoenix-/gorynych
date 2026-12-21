@@ -113,7 +113,7 @@ public sealed class OfferedAgentsTests
         var listener = PipeListener.RunAsync(conductor, pipe, stop.Token);
         try
         {
-            var actual = await PeersServer.OfferedAgentsAsync(pipe, "old-token", ["codex"], CancellationToken.None);
+            var (actual, _) = await PeersServer.OfferedAgentsAsync(pipe, "old-token", ["codex"], CancellationToken.None);
             CollectionAssert.AreEqual(new[] { "codex-acp" }, actual!.ToArray());
         }
         finally { stop.Cancel(); await listener; }

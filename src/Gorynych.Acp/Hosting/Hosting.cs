@@ -478,6 +478,7 @@ public static class GorynychProtocol
     public static readonly IReadOnlyList<string> PeerTools =
     [
         "mcp__gorynych__list_agents",
+        "mcp__gorynych__get_session_options",
         "mcp__gorynych__send_message", "mcp__gorynych__reply_message", "mcp__gorynych__stop_session",
         "mcp__gorynych__list_assignments", "mcp__gorynych__read_assignment", "mcp__gorynych__update_assignment", "mcp__gorynych__list_background_tasks",
         "mcp__gorynych__read_report", "mcp__gorynych__list_reports",

@@ -19,6 +19,13 @@ public sealed class OmpAdapterOptions
 
 public sealed class OmpAdapter(OmpAdapterOptions options) : IAgentAdapter
 {
+    public static System.Text.Json.Nodes.JsonObject ChildPermissions()
+    {
+        var state = new System.Text.Json.Nodes.JsonObject();
+        OmpModes.AddTo(state, OmpModes.ReadOnly);
+        return state;
+    }
+
     public static readonly string[] CheckedVersions = Gorynych.Acp.Hosting.CheckedVersions.Omp;
     internal static string? VersionWarning(string? version) =>
         version is not null && CheckedVersions.Contains(version, StringComparer.Ordinal) ? null :

@@ -9,6 +9,8 @@ namespace Gorynych.Service;
 /// <summary>Negotiates the protocol for a new upstream ACP connection before any session request.</summary>
 internal abstract record UpstreamAcpHandshake
 {
+    // The pinned generated schemas predate session/options.
+    internal bool SupportsOptions { get; init; }
     internal sealed record Version1(InitializeResponse Response) : UpstreamAcpHandshake;
     internal sealed record Version2(V2.InitializeResponse Response) : UpstreamAcpHandshake;
 
@@ -63,11 +65,13 @@ internal abstract record UpstreamAcpHandshake
         if (reply is JsonObject result && result["protocolVersion"] is JsonValue field && field.TryGetValue<int>(out var version))
         {
             if (version == AcpMethods.ProtocolVersion)
-                return new Version1(AcpJson.FromNode<InitializeResponse>(result)!);
+                return new Version1(AcpJson.FromNode<InitializeResponse>(result)!)
+                { SupportsOptions = result["agentCapabilities"]?["sessionCapabilities"]?["options"] is JsonObject };
             if (version == V2.AcpMethods.ProtocolVersion && version == requested)
             {
                 var response = result.Deserialize(V2.AcpV2JsonContext.Default.InitializeResponse)!;
-                if (response.Info is not null) return new Version2(response);
+                if (response.Info is not null) return new Version2(response)
+                { SupportsOptions = result["capabilities"]?["session"]?["options"] is JsonObject };
             }
         }
         throw new JsonRpcException(JsonRpcException.InternalError, "Upstream initialize returned an invalid protocol version or response.");

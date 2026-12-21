@@ -20,6 +20,38 @@ public sealed class UpstreamV2ConnectionTests
     static JsonObject Object(string json) => JsonNode.Parse(json)!.AsObject();
 
     [TestMethod]
+    [DataRow(false, 1)]
+    [DataRow(true, 1)]
+    [DataRow(true, 2)]
+    public async Task OptionsCapabilitySurvivesHandshakeAndPreviewUsesLegacyIds(bool preferV2, int version)
+    {
+        var (clientRpc, localRpc) = Link();
+        var (upstreamRpc, fakeRpc) = Link();
+        await using var client = clientRpc;
+        await using var local = localRpc;
+        await using var upstream = upstreamRpc;
+        await using var fake = fakeRpc;
+        fake.RequestHandler = (req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => Object(version == 2
+                ? """{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{"options":{}}}}"""
+                : """{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"options":{}}}}"""),
+            "session/options" => Object(version == 2
+                ? """{"configOptions":[{"configId":"mode","category":"mode","type":"select","options":[]}]}"""
+                : """{"configOptions":[{"id":"mode","category":"mode","type":"select","options":[]}]}"""),
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method)
+        });
+        fake.Start();
+        new UpstreamV2Connection(local, upstream, "codex-acp", preferV2: preferV2).Start();
+        client.Start();
+        var init = await client.RequestAsync<InitializeRequest, InitializeResponse>("initialize",
+            new InitializeRequest { ProtocolVersion = 1, ClientInfo = new Implementation { Name = "test", Version = "1" } });
+        Assert.AreEqual(true, (bool?)init.Meta?[UpstreamAcp.OptionsCapability]);
+        var preview = await client.SendRequestAsync("session/options", new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() });
+        Assert.AreEqual("mode", (string?)preview?["configOptions"]?[0]?["id"]);
+    }
+
+    [TestMethod]
     public async Task NativeV2TitleCapabilityAndSetterAreProjected()
     {
         var (clientRpc, localRpc) = Link();

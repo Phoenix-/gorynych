@@ -432,10 +432,11 @@ nothing changes the native configuration of any agent.
   checks. A mode in `configOptions` is refused, so a model default cannot
   smuggle a permission change.
 - **Child mode.** An optional per-agent `childMode` string in the same file supplies the native
-  permission mode for spawned children when `mode` is omitted. An explicit `mode` wins; without
-  either, the native default remains. The selected mode is validated and confirmed before the
+  permission mode for spawned children when `mode` is omitted. An explicit `mode` wins.
+  Without either, the service uses an available [child recommendation](#child-sessions)
+  or keeps the native default. The selected mode is validated and confirmed before the
   first prompt, with the same full-access confirmation as an explicit mode. GUI sessions and
-  resumed sessions are unaffected. For example: `{"agents":{"codex":{"childMode":"auto-review"}}}`.
+  resumed sessions are unaffected. For example, `{"agents":{"codex-acp":{"childMode":"agent"}}}`.
 - **Precedence.** An explicit choice (a client's `_meta["gorynych/configOptions"]` on
   `session/new`, or a spawn's `config_options`) beats the service's per-agent default for the
   same option; the per-agent default beats the harness's own choice. A client that changes an
@@ -695,17 +696,35 @@ caller cancellation or closure of its MCP connection also withdraws the pending 
 deadline covers harnesses that abandon a tool call without sending cancellation.
 
 `mode` is an optional, non-empty native permission mode ID of the target adapter. It is never
-inherited or translated from the caller. For example, a DSH coder can request `full-access`;
-its default `read-only` permits approved file edits but no builds or tests. The tool schema
-describes the built-in adapters' modes; an unsupported value fails with the available IDs.
-Omitting `mode` uses the service's per-agent `childMode`, if configured, otherwise the agent's own default.
-For a review, use Codex `read-only`, Claude `plan`, or DSH `read-only`. For coding in the
-folder, Codex `auto` or Claude `acceptEdits` permits edits while retaining native approval
-behavior. For reads outside the folder or network work, Codex `auto-review` sends approval
-requests to Codex's automatic reviewer; Claude `auto`, when supported, may still ask. DSH
-needs `full-access` for builds and tests. Kimi exposes its own native choices; availability
-and approval behavior depend on Kimi. Full access from a restricted caller requires user
-confirmation, even when the spawn was user-requested.
+inherited or translated from the caller. The tool asks the parent to omit it unless the user
+explicitly requests a different permission level and to put review constraints in the prompt.
+The first applicable choice wins:
+
+1. The explicit `mode` in the spawn request.
+2. The user's `agents.<agent>.childMode` in `session-defaults.json`.
+3. Gorynych's recommended default, `agent` (Auto review) on `codex-acp` or `auto` on
+   `claude-acp`, only if uniquely advertised and not marked full access.
+4. The native default. In particular, OMP keeps Ask unless overridden.
+
+An unsupported explicit or configured ID fails with the available IDs. Only a missing or
+ambiguous recommendation falls back automatically. A failed switch still fails the spawn.
+Full access from a restricted caller requires user confirmation even for a user-requested spawn.
+
+The managed peers server includes workspace permission hints in `tools/list`. Its
+`get_session_options {agent, cwd?}` tool resolves the folder like `spawn_session` and returns
+`agent`, `modes` (IDs, names and descriptions), `default_mode`, `default_source`,
+`config_options` (model-related choices keyed by ID, or null) and `availability`.
+The preview describes native choices before applying model overrides. OMP supplies only
+its adapter-owned permissions. Unavailable previews can still show an unverified configured
+default. Discovery does not create sessions or start stopped hosts.
+
+The peers process uses `_gorynych/peers` with `discoverOptions: true`, the caller token and
+either `offeredOnly: true` for hints or an agent and optional cwd for details. Running upstream
+hosts preserve the negotiated [ACP session/options](https://agentclientprotocol.com/protocol/v1/session-config-options)
+capability in `_meta["gorynych/upstreamSessionOptions"]` across the internal v1 connection.
+Only advertising hosts receive the request. The conductor shares previews for up to one minute
+per host connection and workspace (32 entries). A slow preview may miss the tool list deadline.
+Spawn always checks the actual child's state after applying model choices.
 
 For a cancelled hosted turn, the report header and `read_report` include `cancelReason`:
 `client`, `parent` or `service` when the host recorded that origin for a cancel sent to this exact active
@@ -735,7 +754,7 @@ model is one JSON-encoded string, for example
 confirmed effective values are returned as `config_options` in the MCP result (`config` in
 `_gorynych/spawn`), alongside `session_id` and an optional `note`.
 
-With an explicit `mode` or configured `childMode`, the service first prepares an unpublished draft with `session/new`,
+With an explicit `mode`, configured `childMode` or candidate recommendation, the service first prepares an unpublished draft with `session/new`,
 reads its native choices (a select config option of category `mode`, including grouped values,
 or legacy `modes`), and applies the choice through `session/set_config_option` using its actual
 config ID, or `session/set_mode`. The config-option response must confirm the selected value;
@@ -778,7 +797,7 @@ Without an explicit or configured child mode, the service
    another agent's text may have put it there; a `user_asked` spawn that is asked all the same
    is not an error;
 2. to ask, shows the spawn in the calling session as a `tool_call` (kind `other`, the prompt and
-   the folder and permissions (`Agent defaults` when mode is omitted) as content, and for a `user_asked` spawn `The agent says you asked for this;
+   the folder and permissions (`Agent defaults` when no mode is selected) as content, and for a `user_asked` spawn `The agent says you asked for this;
    Gorynych asks you all the same, as <why>.`) and asks the person with
    `session/request_permission` on that session: `Start` (`allow_once`) or `Don't start`
    (`reject_once`), never "always". Without a client attached the question waits for one, like
@@ -790,7 +809,7 @@ Without an explicit or configured child mode, the service
    caller's), with the peers server like any session and no mode: the child starts in its
    agent's default mode (Claude's `--permission-mode` default, DSH's `read-only`, the user's own
    Codex defaults), without inheriting the caller's full access; it then applies `config_options`
-   and, when given, the explicit native `mode`, model first, and confirms each value before the
+   and the resolved native mode, model first, and confirms each value before the
    child is published or prompted ([Default session configuration](#default-session-configuration)).
    If the native default is full access and the caller lacks full access, the service asks
    for explicit confirmation of that mode before publishing or prompting the child. Any

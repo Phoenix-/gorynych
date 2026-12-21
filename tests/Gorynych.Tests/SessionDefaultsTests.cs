@@ -336,6 +336,78 @@ public sealed class SessionDefaultsTests
     }
 
     [TestMethod]
+    [DataRow("codex-acp", "agent", null, null, "agent")]
+    [DataRow("claude-acp", "auto", null, null, "auto")]
+    [DataRow("claude-acp", "other", null, null, null)]
+    [DataRow("codex-acp", "agent", "ask", null, "ask")]
+    [DataRow("codex-acp", "agent", "ask", "agent", "agent")]
+    public async Task Spawn_ResolvesOnlyAdvertisedRecommendations(string name, string extra, string? configured, string? requested, string? expected)
+    {
+        var agent = new ConfigAgent(name) { ExtraMode = extra };
+        var defaults = configured is null ? null : SessionDefaults.Parse(
+            new JsonObject { ["agents"] = new JsonObject { [name] = new JsonObject { ["childMode"] = configured } } }.ToJsonString());
+        await using var conductor = ConductorFor(TestDirs.New(), agent, defaults, peers: true);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var parent = (string)(await NewAsync(client, name))!["sessionId"]!;
+        Assert.AreEqual(0, agent.Sets(parent).Length);
+        var args = new JsonObject { ["agent"] = name, ["prompt"] = "review" };
+        if (requested is not null) args["mode"] = requested;
+        var child = (string)(await SpawnAsync(client, agent, parent, args))!["sessionId"]!;
+        Assert.AreEqual(expected, agent.Sets(child).SingleOrDefault().Value);
+    }
+
+    [TestMethod]
+    public async Task PeerOptions_CachePreviewAndShowOnlyOneDefault()
+    {
+        var agent = new ConfigAgent("codex-acp") { ExtraMode = "agent" };
+        await using var conductor = ConductorFor(TestDirs.New(), agent, peers: true);
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var parent = (string)(await NewAsync(client, "codex-acp"))!["sessionId"]!;
+        var token = agent.TokenOf(parent);
+        var hints = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodPeers, new JsonObject
+        {
+            ["token"] = token, ["discoverOptions"] = true, ["offeredOnly"] = true
+        });
+        StringAssert.Contains((string?)hints!["modeHints"], "agent (Automatic) [recommended default]");
+        var result = await PeersServer.CallAsync(new PeersServer.ServiceRoute(_ => Task.FromResult(client.Rpc), "fixture"),
+            token, "get_session_options", new JsonObject { ["agent"] = "codex-acp" }, CancellationToken.None);
+        var preview = JsonNode.Parse((string)result["content"]![0]!["text"]!)!;
+        Assert.AreEqual("agent", (string?)preview["default_mode"]);
+        Assert.IsNotNull(preview["config_options"]?["model"]);
+        Assert.IsNull(preview["config_options"]?["mode"]);
+        Assert.AreEqual(1, agent.Previews);
+    }
+
+    [TestMethod]
+    public void RecommendationRejectsAmbiguousAndFullAccessChoices()
+    {
+        var state = JsonNode.Parse("""
+            {"configOptions":[{"type":"select","id":"permissions","category":"mode",
+                "options":[{"group":"normal","options":[{"value":"agent","name":"Auto review"}]}]}]}
+            """)!.AsObject();
+        var values = state["configOptions"]![0]!["options"]![0]!["options"]!.AsArray();
+        Assert.AreEqual("agent", Conductor.RecommendedMode("codex-acp", state));
+        values.Add(values[0]!.DeepClone());
+        Assert.IsNull(Conductor.RecommendedMode("codex-acp", state));
+        values.RemoveAt(1);
+        values[0]!["_meta"] = new JsonObject { [GorynychProtocol.MetaFullAccess] = true };
+        Assert.IsNull(Conductor.RecommendedMode("codex-acp", state));
+    }
+
+    [TestMethod]
+    public void OmpPermissions_UseAdapterModesWithoutRecommendingFullAccess()
+    {
+        var state = Gorynych.Adapters.Omp.OmpAdapter.ChildPermissions();
+        var native = Conductor.DescribeOptions("omp", state, null);
+        Assert.AreEqual("default", (string?)native["default_mode"]);
+        Assert.AreEqual("native", (string?)native["default_source"]);
+        Assert.IsNull(native["config_options"]);
+        var configured = Conductor.ModeHint(Conductor.DescribeOptions("omp", state, "full-access"));
+        StringAssert.Contains(configured, "full-access (Full access) [configured default]");
+        Assert.IsFalse(configured.Contains("native default"));
+    }
+
+    [TestMethod]
     public async Task Spawn_UsesChildModeDefaultAndExplicitModeWins()
     {
         var agent = new ConfigAgent();
@@ -537,9 +609,25 @@ public sealed class SessionDefaultsTests
         readonly Dictionary<string, string> tokens = new(StringComparer.Ordinal);
         int next;
 
-        public ConfigAgent()
+        public ConfigAgent(string name = "agent")
         {
-            Adapter = new ScriptedAdapter("agent", HandleAsync);
+            Adapter = new ScriptedAdapter(name, HandleAsync);
+        }
+
+        public string? ExtraMode { get; init; }
+        public int Previews;
+
+        JsonNode? Initialize()
+        {
+            var init = ScriptedAgent.Init(list: true, resume: true, load: true, close: true, delete: true);
+            if (ExtraMode is not null) UpstreamAcp.MarkOptions(init!.AsObject(), true);
+            return init;
+        }
+
+        JsonNode Preview()
+        {
+            Interlocked.Increment(ref Previews);
+            return new JsonObject { ["configOptions"] = Options(new State()) };
         }
 
         /// <summary>DSH's model value: one opaque JSON-encoded provider/model pair.</summary>
@@ -596,7 +684,8 @@ public sealed class SessionDefaultsTests
 
         Task<JsonNode?> HandleAsync(ScriptedAgent agent, JsonRpcRequest request, CancellationToken ct) => request.Method switch
         {
-            AcpMethods.Agent.Initialize => Task.FromResult(ScriptedAgent.Init(list: true, resume: true, load: true, close: true, delete: true)),
+            AcpMethods.Agent.Initialize => Task.FromResult(Initialize()),
+            "session/options" => Task.FromResult<JsonNode?>(Preview()),
             AcpMethods.Agent.SessionNew => Task.FromResult<JsonNode?>(New(request)),
             AcpMethods.Agent.SessionSetConfigOption => Task.FromResult<JsonNode?>(Set(request)),
             AcpMethods.Agent.SessionPrompt => Task.FromResult<JsonNode?>(Prompt(request)),
@@ -657,7 +746,7 @@ public sealed class SessionDefaultsTests
                         state.Context = value;
                         break;
                     case "mode":
-                        if (value is not ("ask" or "full-access"))
+                        if (value is not ("ask" or "full-access") && value != ExtraMode)
                             throw new JsonRpcException(JsonRpcException.InvalidParams, $"no mode {value}");
                         state.Mode = value;
                         break;
@@ -727,6 +816,8 @@ public sealed class SessionDefaultsTests
         JsonArray Options(State state)
         {
             var options = AllOptions(state);
+            if (ExtraMode is { } mode)
+                options[3]!["options"]!.AsArray().Add((JsonNode)new JsonObject { ["value"] = mode, ["name"] = "Automatic" });
             if (HideEffortForSmallModel && state.Model == "small")
                 options.RemoveAt(2);
             return options;

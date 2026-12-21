@@ -2542,6 +2542,7 @@ public sealed partial class Conductor : IAsyncDisposable
             throw Unavailable(host.Name);
         }
         var token = NewToken();
+        using var discovery = OpeningWorkspace(token, request.Cwd);
         var managedPeer = options.PeerServerCommand is { Count: > 0 } && !HasClientPeerServer(request.McpServers) && PeerProofSupported(host, rpc);
         request.McpServers = WithPeers(request.McpServers, token, managedPeer);
         request.SystemPrompt = SystemPromptFor(host);
@@ -5488,7 +5489,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// the calling session, unless the user asked for the session themselves (below); then creates a
     /// session in the chosen agent with the caller as its parent and starts its first prompt in the
     /// background. Returns the new session's ID at once. A spawned session is never a draft; it
-    /// starts in the requested native mode, or its agent's default, whatever the caller's.
+    /// starts with its own resolved permission mode, independent of the caller's.
     /// </summary>
     internal async Task<JsonNode?> SpawnAsync(JsonRpcRequest request, CancellationToken ct)
     {
@@ -5539,9 +5540,11 @@ public sealed partial class Conductor : IAsyncDisposable
         if (request.Params is JsonObject spawnParams && spawnParams.ContainsKey("mode"))
         {
             if (spawnParams["mode"] is not JsonValue modeValue || !modeValue.TryGetValue<string>(out mode) || string.IsNullOrWhiteSpace(mode))
-                throw new JsonRpcException(JsonRpcException.InvalidParams, "mode must be a non-empty native permission mode ID, or omitted for the agent's defaults.");
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "mode must be a non-empty native permission mode ID, or omitted for the child default.");
         }
         mode ??= options.SessionDefaults?.ChildModeFor(host.Name);
+        // Only a new child's actual choices can authorize a recommendation.
+        var confirmBeforeCreation = mode is null && Recommendation(host.Name) is null;
         // model and model-related native options only: shape is checked here, availability against
         // the child's own advertised options after session/new. An explicit choice beats the
         // service's per-agent default for the same option.
@@ -5570,13 +5573,13 @@ public sealed partial class Conductor : IAsyncDisposable
             cardEnded = true;
             await EndSpawnCardAsync(parentUse.Feed, parent, callId, status, text);
         }
-        async Task ConfirmAsync(JsonObject? childState)
+        async Task ConfirmAsync(JsonObject? childState, string? selectedMode)
         {
             if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
             var elevated = childState is not null && IsFullAccess(childState) && !InFullAccess(parentId);
             // Default-mode spawns already passed the normal spawn check before session/new.
-            if (mode is null && childState is not null && !elevated) return;
+            if (confirmBeforeCreation && childState is not null && !elevated) return;
             askedAnyway = initiation == UserAsked ? WhyAskedAnyway(parentUse.Feed) : null;
             asks = initiation == Proposal || askedAnyway is not null || elevated;
             if (elevated && initiation == UserAsked)
@@ -5592,7 +5595,7 @@ public sealed partial class Conductor : IAsyncDisposable
             approvalWait.CancelAfter(options.SpawnApprovalTimeout);
             try
             {
-                outcome = await AskToSpawnAsync(parentUse.Feed, parent, callId, what, host, cwd, prompt, title, mode, childState, configChoices, why, approvalWait.Token);
+                outcome = await AskToSpawnAsync(parentUse.Feed, parent, callId, what, host, cwd, prompt, title, selectedMode, childState, configChoices, why, approvalWait.Token);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && approvalWait.IsCancellationRequested)
             {
@@ -5619,7 +5622,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
         }
         stage.Name = "approval";
-        if (mode is null) await ConfirmAsync(null);
+        if (confirmBeforeCreation) await ConfirmAsync(null, null);
         // The caller may have been deleted while the person decided.
         if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
@@ -5883,15 +5886,16 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     async Task<(string Id, JsonObject Config)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
         bool report, string? mode, IReadOnlyList<SessionConfigChoice> configChoices,
-        Func<JsonObject?, Task> confirm, Func<bool> approved, string assignmentId, SpawnStage stage,
+        Func<JsonObject?, string?, Task> confirm, Func<bool> approved, string assignmentId, SpawnStage stage,
         CancellationToken ct)
     {
         using var operation = RegisterAgentOperation(host.Name);
         stage.Name = "agent start";
         var rpc = await host.OpenTargetAsync(null, ct);
         var token = NewToken();
+        using var discovery = OpeningWorkspace(token, cwd);
         // Not cancelled with the spawn: the agent may create the session anyway, and only its answer names it.
-        // Session setup uses the agent's defaults. Config options and an explicit mode are applied
+        // Session setup uses the agent's defaults. Config options and the selected mode are applied
         // and checked before publishing or prompting it.
         var newSession = new NewSessionRequest { Cwd = cwd, McpServers = WithPeers([], token, PeerProofSupported(host, rpc)), SystemPrompt = SystemPromptFor(host) };
         newSession.Meta = PeerMetaFor(host, newSession.Meta);
@@ -5965,9 +5969,10 @@ public sealed partial class Conductor : IAsyncDisposable
             });
             SaveCurrentUpstreamConfig(host.Name, id, feed);
             stage.Name = "mode";
+            mode ??= RecommendedMode(host.Name, feed.State());
             if (mode is not null) await SetChildModeAsync(rpc, id, feed, mode, host.Name, ct);
             stage.Name = "approval";
-            await confirm(feed.State());
+            await confirm(feed.State(), mode);
             stage.Name = "publish";
             if (store.Get(parent.SessionId) is not { Deleted: false })
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
@@ -6888,6 +6893,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal Task<JsonObject> PeersAsync(JsonRpcRequest request, CancellationToken ct)
     {
+        if (request.Params?["discoverOptions"] is JsonValue discover && discover.TryGetValue<bool>(out var enabled) && enabled)
+            return DiscoverOptionsAsync(request.Params.AsObject(), ct);
         if ((bool?)request.Params?["offeredOnly"] == true)
             return Task.FromResult(new JsonObject { ["offeredAgents"] = new JsonArray(OfferedAgents.Select(a => (JsonNode?)JsonValue.Create(a)).ToArray()) });
         var token = (string?)request.Params?["token"];
