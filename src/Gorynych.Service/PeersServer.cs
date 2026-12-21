@@ -375,6 +375,9 @@ public static class PeersServer
                 {
                     var query = new JsonObject { ["token"] = token };
                     if (args?["include_archived"] is JsonValue all && all.TryGetValue<bool>(out var include) && include) query["includeArchived"] = true;
+                    query["paged"] = true;
+                    foreach (var name in new[] { "query", "cursor" })
+                        if (args?[name] is { } value) query[name] = value.DeepClone();
                     return Text(ListAgentsText(await RequestAsync(route!, GorynychProtocol.MethodPeers, query, ct)));
                 }
                 case "stop_session" when pipe is not null && token is not null:
@@ -473,8 +476,9 @@ public static class PeersServer
     /// may hold an older schema. The JSON keeps non-ASCII titles and the <c>+</c> of a time as they are.
     /// </summary>
     /// <param name="empty">What stands for an empty list.</param>
-    internal static string ListAgentsText(JsonNode? peers, string empty = NoOtherSession)
+    internal static string ListAgentsText(JsonNode? peers, string empty = NoOtherSession, bool outside = false)
     {
+        if ((bool?)peers?["paged"] == true) return PagedAgentsText(peers, empty, outside);
         var text = new StringBuilder();
         if ((string?)peers?["caller"] is { } caller) text.Append(YouAre(caller, (string?)peers?["callerParent"])).Append('\n');
         if (peers?["sessions"] is JsonArray { Count: > 0 } sessions)
@@ -494,6 +498,37 @@ public static class PeersServer
             }
         }
         return text.ToString();
+    }
+
+    static string PagedAgentsText(JsonNode peers, string empty, bool outside)
+    {
+        var text = new StringBuilder();
+        if ((string?)peers["caller"] is { } caller) text.AppendLine(YouAre(caller, (string?)peers["callerParent"]));
+        foreach (var machine in (peers["remoteMachines"] as JsonArray ?? []).OfType<JsonObject>())
+            text.Append("Machine ").Append((string?)machine["machine"]).Append(": ")
+                .Append((bool?)machine["connected"] == true ? "connected" : "unreachable since " + (string?)machine["since"])
+                .Append((bool?)machine["stale"] == true ? " (stale)" : "").Append('\n');
+        var rows = peers["sessions"] as JsonArray ?? [];
+        if (rows.Count == 0) text.Append((bool?)peers["filtered"] == true ? "No sessions match query." : empty).Append('\n');
+        else text.Append(StatusLegend).Append('\n');
+        if (rows.OfType<JsonObject>().Any(row => row["machine"] is not null))
+            text.Append(outside ? "Remote sessions: outside send_message reaches local sessions only.\n" :
+                "Remote sessions: send_message reaches these sessions; pass machine if the session_id is ambiguous.\n");
+        foreach (var row in rows.OfType<JsonObject>())
+        {
+            var fields = new List<string>();
+            foreach (var name in new[] { "session_id", "agent", "status", "title", "cwd", "updated_at", "parent_session_id", "open_elsewhere", "archived", "machine" })
+            {
+                if (row[name] is not { } value) continue;
+                if (name == "updated_at" && DateTimeOffset.TryParse((string?)value, out var time))
+                    fields.Add(name + "=" + time.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture));
+                else fields.Add(name + "=" + value.ToJsonString(AcpJson.TextOptions));
+            }
+            text.AppendJoin(' ', fields).Append('\n');
+        }
+        if ((int?)peers["hiddenArchived"] is int hidden and > 0) text.Append(ArchivedNotShown(hidden)).Append('\n');
+        if ((string?)peers["nextCursor"] is { } cursor) text.Append((int?)peers["remaining"]).Append(" more; pass cursor: ").Append(cursor).Append(" for the next page, or query to filter by title.\n");
+        return text.ToString().TrimEnd('\r', '\n');
     }
 
     /// <summary>What <c>list_agents</c> shows instead of an empty list.</summary>
@@ -533,6 +568,7 @@ public static class PeersServer
         {
             ["name"] = "list_agents",
             ["description"] = "List the user's other coding-agent sessions in Gorynych that you can reach with send_message. " +
+                "A session the user names is a Gorynych session; look it up here with query. Results are ordered newest first, 30 per page; pass cursor for the next page with the same query and include_archived. " +
                 "The result's first line names this session, which the list leaves out: \"You are session_id ...\", the ID for this " +
                 "session itself, for example for archive_session. Each entry has session_id, agent, title, cwd, status, updated_at and " +
                 "parent_session_id (set when another session started it with spawn_session), and open_elsewhere when another app, " +
@@ -548,6 +584,8 @@ public static class PeersServer
                 ["properties"] = new JsonObject
                 {
                     ["include_archived"] = new JsonObject { ["type"] = "boolean", ["description"] = "also list archived sessions, marked archived: true; default false" },
+                    ["query"] = new JsonObject { ["type"] = "string", ["description"] = "case-insensitive title substring or session_id prefix, including remote sessions" },
+                    ["cursor"] = new JsonObject { ["type"] = "string", ["description"] = "opaque cursor from the previous page" },
                 },
             },
         };

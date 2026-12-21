@@ -478,10 +478,17 @@ public sealed class OutsideTests
         await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = archived, ["archived"] = true });
 
         var (list, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", [])));
-        StringAssert.StartsWith(list, PeersServer.StatusLegend + "\n[", "no caller line: the asker is no session");
-        StringAssert.Contains(list, $"\"session_id\": \"{target}\"");
+        StringAssert.StartsWith(list, PeersServer.StatusLegend + "\n", "no caller line: the asker is no session");
+        StringAssert.Contains(list, $"session_id=\"{target}\"");
         Assert.IsFalse(list.Contains(archived, StringComparison.Ordinal));
-        StringAssert.EndsWith(list, "]\n1 archived session is not shown; pass include_archived: true to list it.");
+        StringAssert.EndsWith(list, "\n1 archived session is not shown; pass include_archived: true to list it.");
+        var (matched, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", new JsonObject { ["query"] = "FLAKY" })));
+        StringAssert.Contains(matched, target);
+        var (missing, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", new JsonObject { ["query"] = "no such title" })));
+        StringAssert.Contains(missing, "No sessions match query.");
+        var (invalidCursor, invalidIsError) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", new JsonObject { ["cursor"] = "bad!" })));
+        Assert.IsTrue(invalidIsError);
+        StringAssert.Contains(invalidCursor, "Invalid cursor");
 
         var (badCursor, _) = ToolText(await McpAsync(zed, "tools/call", Call("read_session", new JsonObject { ["session_id"] = target, ["before"] = "zzz" })));
         Assert.AreEqual($"Gorynych could not do that: session_id {target} has no message \"zzz\". Pass before exactly as a previous read_session " +
@@ -500,8 +507,8 @@ public sealed class OutsideTests
 
         await NewPromptedAsync(zed, "kimi", "Почини тест + обнови план");
         var (list, _) = ToolText(await McpAsync(zed, "tools/call", Call("list_sessions", [])));
-        StringAssert.Contains(list, "\"title\": \"Почини тест + обнови план\"");
-        StringAssert.Contains(list, "+00:00\"", "the time's offset as it is");
+        StringAssert.Contains(list, "title=\"Почини тест + обнови план\"");
+        StringAssert.Contains(list, "Z", "the time is in UTC");
         Assert.IsFalse(list.Contains("\\u", StringComparison.Ordinal), list);
     }
 

@@ -96,7 +96,72 @@ public sealed class PeersTests
 
         var peers = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodPeers, new JsonObject { ["token"] = token });
         CollectionAssert.AreEqual(new[] { "answering" }, peers!["sessions"]!.AsArray().Select(s => (string)s!["session_id"]!).ToArray(), "the asker does not see itself");
+        var route = new PeersServer.ServiceRoute(_ => Task.FromResult(client.Rpc), "fixture");
+        var invalid = await PeersServer.CallAsync(route, token, "list_agents", new JsonObject { ["cursor"] = "bad!" }, CancellationToken.None);
+        Assert.AreEqual(true, (bool?)invalid["isError"]);
+        StringAssert.Contains((string?)invalid["content"]?[0]?["text"], "Invalid cursor");
 
+    }
+
+    [TestMethod]
+    public void PeerPages_EqualTimesAndInvalidTimeAcrossBoundary()
+    {
+        JsonObject Listing()
+        {
+            var local = new JsonArray();
+            for (var i = 0; i < 30; i++)
+                local.Add(new JsonObject { ["session_id"] = $"local-{i:00}", ["updated_at"] = "2026-12-21T10:00:00Z" });
+            local.Add(new JsonObject { ["session_id"] = "invalid", ["updated_at"] = "not-a-date" });
+            return new JsonObject { ["sessions"] = local, ["remoteMachines"] = new JsonArray(new JsonObject
+            {
+                ["machine"] = "work", ["sessions"] = new JsonArray(new JsonObject { ["session_id"] = "remote", ["updated_at"] = "2026-12-21T10:00:00Z" })
+            }) };
+        }
+        var first = PeerListing.Page(Listing(), null, null, false);
+        var second = PeerListing.Page(Listing(), null, (string)first["nextCursor"]!, false);
+        var ids = first["sessions"]!.AsArray().Concat(second["sessions"]!.AsArray()).Select(r => (string)r!["session_id"]!).ToArray();
+        CollectionAssert.AreEqual(Enumerable.Range(0, 30).Select(i => $"local-{i:00}").Concat(new[] { "remote", "invalid" }).ToArray(), ids);
+        Assert.IsNull(second["nextCursor"]);
+    }
+
+    [TestMethod]
+    public void PeerPages_FilterAndPageLocalAndRemoteTogether()
+    {
+        JsonObject Listing()
+        {
+            var local = new JsonArray();
+            for (var i = 0; i < 35; i++) local.Add(new JsonObject { ["session_id"] = $"local-{i:00}", ["title"] = "Named task", ["updated_at"] = $"2026-12-21T10:{i:00}:00+00:00" });
+            return new JsonObject { ["sessions"] = local, ["remoteMachines"] = new JsonArray(new JsonObject
+            {
+                ["machine"] = "work", ["connected"] = false, ["stale"] = true, ["since"] = "yesterday",
+                ["sessions"] = new JsonArray(new JsonObject { ["session_id"] = "remote-1", ["title"] = "NAMED remote\nline", ["updated_at"] = "2026-12-21T11:00:00.123+01:00", ["parent"] = "p" })
+            }) };
+        }
+        var first = PeerListing.Page(Listing(), "named", null, false);
+        Assert.AreEqual(30, first["sessions"]!.AsArray().Count);
+        Assert.AreEqual(6, (int)first["remaining"]!);
+        var cursor = (string)first["nextCursor"]!;
+        var firstText = PeersServer.ListAgentsText(first);
+        StringAssert.Contains(firstText, PeersServer.StatusLegend);
+        StringAssert.EndsWith(firstText, $"6 more; pass cursor: {cursor} for the next page, or query to filter by title.");
+        var second = PeerListing.Page(Listing(), "named", cursor, false);
+        Assert.AreEqual(6, second["sessions"]!.AsArray().Count);
+        Assert.AreEqual(36, first["sessions"]!.AsArray().Concat(second["sessions"]!.AsArray()).Select(r => (string)r!["session_id"]!).Distinct().Count());
+        var remote = PeerListing.Page(Listing(), "remote-", null, false);
+        var rendered = PeersServer.ListAgentsText(remote);
+        StringAssert.Contains(rendered, "Machine work: unreachable since yesterday (stale)\n");
+        StringAssert.Contains(rendered, PeersServer.StatusLegend);
+        StringAssert.Contains(rendered, "Remote sessions: send_message reaches these sessions; pass machine if the session_id is ambiguous.");
+        StringAssert.Contains(PeersServer.ListAgentsText(remote, outside: true), "Remote sessions: outside send_message reaches local sessions only.");
+        StringAssert.Contains(rendered, "title=\"NAMED remote\\nline\"");
+        StringAssert.Contains(rendered, "updated_at=2026-12-21T10:00:00Z");
+        StringAssert.Contains(rendered, "parent_session_id=\"p\"");
+        Assert.IsFalse(rendered.Contains("=null", StringComparison.Ordinal));
+        var empty = PeersServer.ListAgentsText(PeerListing.Page(Listing(), "no-match", null, false));
+        Assert.IsFalse(empty.Contains(PeersServer.StatusLegend, StringComparison.Ordinal));
+        Assert.IsFalse(empty.Contains("Remote sessions:", StringComparison.Ordinal));
+        Assert.ThrowsExactly<Gorynych.Acp.JsonRpc.JsonRpcException>(() => PeerListing.Page(Listing(), "other", cursor, false));
+        Assert.ThrowsExactly<Gorynych.Acp.JsonRpc.JsonRpcException>(() => PeerListing.Page(Listing(), "named", "bad!", false));
     }
 
     [TestMethod]

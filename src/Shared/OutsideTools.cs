@@ -103,6 +103,7 @@ internal static class OutsideTools
         {
             ["name"] = "list_sessions",
             ["description"] = "List the user's coding-agent sessions in Gorynych, which runs Claude, Codex, Kimi and DeepSeek sessions on this machine. " +
+                "Use query to find a session the user names. Results are ordered newest first, 30 per page; pass cursor with the same query and include_archived to continue. " +
                 "Pass a session_id to read_session to see what that session said, or to send_message to message it. Each entry has " +
                 "session_id, agent, title, cwd, status, updated_at and parent_session_id (set when another session started it with " +
                 "spawn_session), and open_elsewhere when another app, such as Codex Desktop, has the session open: it cannot be asked " +
@@ -117,6 +118,8 @@ internal static class OutsideTools
                 ["properties"] = new JsonObject
                 {
                     ["include_archived"] = new JsonObject { ["type"] = "boolean", ["description"] = "also list archived sessions, marked archived: true; default false" },
+                    ["query"] = new JsonObject { ["type"] = "string", ["description"] = "case-insensitive title substring or session_id prefix, including remote sessions" },
+                    ["cursor"] = new JsonObject { ["type"] = "string", ["description"] = "opaque cursor from the previous page" },
                 },
             },
         },

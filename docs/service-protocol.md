@@ -378,7 +378,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `_gorynych/restart` | method, `{wait?, timeoutSeconds?, force?}` → `{restarted: true, processId, waitedSeconds, cancelledTurns}` or `{restarted: false, processId, waitedSeconds, running: [{sessionId, agent, title}]}`; with hosts always `{restarted: true, processId, waitedSeconds, cancelledTurns: 0, turnsInHosts}` | asks the service to exit for an update without breaking its clients' work; without hosts, called off when turns outlast the wait, unless `force` ([The resumable link](#the-resumable-link)); with hosts, it waits for no turn ([Adapter hosts](#adapter-hosts)) |
 | `_gorynych/restarting` | notification to clients, `{restart}` | the service has begun restart number `restart`: a client on the link holds its new prompts |
 | `_gorynych/restart_aborted` | notification to clients, `{restart}` | that restart is called off and new turns start again: a client on the link sends this service what it held |
-| `_gorynych/peers` | method, `{token, includeArchived?, offeredOnly?}` → `{sessions}` or `{offeredAgents}` | With `offeredOnly: true`, returns the current offered agent names without enumerating sessions. Otherwise, the sessions the session behind `token` can ask: the others that have history (not drafts, not deleted, and titled or with a turn in the journal), open ones first, then the newest; with agent, title, folder, `status` (`open` when its agent has it loaded now, `saved` when not, the words of ACP's draft session-status RFD), `parent_session_id`. Archived ones only with `includeArchived: true`, and then every entry has `archived`. With a known token, `caller` names that session as `session_id <id> (<agent>, "<title>")`, and `callerParent` the session that started it with `spawn_session`, when there is one. Without `includeArchived`, `hiddenArchived` counts the archived sessions left out (never the caller) |
+| `_gorynych/peers` | method, `{token, includeArchived?, offeredOnly?, paged?, query?, cursor?}` → `{sessions}` or `{offeredAgents}` | With `offeredOnly: true`, returns the current offered agent names without enumerating sessions. Otherwise, the sessions the session behind `token` can ask: the others that have history (not drafts, not deleted, and titled or with a turn in the journal), open ones first, then the newest in the unpaged response; with agent, title, folder, `status` (`open` when its agent has it loaded now, `saved` when not, the words of ACP's draft session-status RFD), `parent_session_id`. Archived ones only with `includeArchived: true`, and then every entry has `archived`. With a known token, `caller` names that session as `session_id <id> (<agent>, "<title>")`, and `callerParent` the session that started it with `spawn_session`, when there is one. Without `includeArchived`, `hiddenArchived` counts the archived sessions left out (never the caller). The opt-in paged response is described below. |
 | `_gorynych/archive` | method, `{sessionId, archived}` → `{}` | sets the session's archive flag (see [Archive](#archive)); from the peers server, with its token, the result also has `text`, what the agent is told |
 | `_gorynych/spawn` | method, `{agent, prompt, cwd?, title?, mode?, config_options?, report?, initiation?}` → `{sessionId, assignmentId, config?, note?}` | starts a child of the calling session after asking the person where required (see [Child sessions](#child-sessions)); `config` holds the model-related values the child's agent confirmed; accepted only with a session's peer token |
 | `_gorynych/set_title` | method, service → adapter, `{sessionId, title}` → `{}` | writes a session's native title; only for an adapter that advertises `gorynych/setTitle` (Codex and Claude headless), for a `spawn_session` name. It also cancels an in-flight generated title, so the person's name wins |
@@ -540,11 +540,18 @@ handshake and refreshes the directory; no transitive forwarding is allowed.
   are coalesced for one second. The directory includes the service's non-archived local sessions with history (not drafts or deleted, and titled or with a journaled turn), the same as local list_agents except for its caller-self exclusion; it does
   not export outside mailboxes, drafts, deleted or archived sessions.
 
-`list_agents` and the outside server's `list_sessions` add a separate remote block with a
-`machine` field per entry and a reachability line per machine. The local portion and its archived
-option are unchanged. Remote snapshots never include entries that were archived when fetched;
+`list_agents` and the outside server's `list_sessions` accept `query` (case-insensitive title
+substring or session ID prefix), `cursor`, and `include_archived`. They combine local and remote
+sessions, order by update time descending, then machine and session ID ordinally, and return 30
+compact lines per page. Each remote machine's reachability and staleness is shown before the rows.
+Pass the opaque cursor with the same query and archive option to continue; the list is live, so
+changes between pages can move entries. Remote snapshots never include entries that were archived when fetched;
 an offline stale snapshot can of course predate a later archive. Managed `send_message` now
 addresses remote sessions. Outside mailboxes do not send across machines.
+
+`_gorynych/peers` retains its unpaged result for existing callers. With `paged: true`, it accepts
+`query` and `cursor` and returns the combined page in `sessions`, machine notices in
+`remoteMachines`, and `remaining` plus `nextCursor` when another page exists.
 
 * `_gorynych/peer/send {sessionId, text, from: {sessionId, agent, title, machine, fullAccess?},
   inReplyTo?, _meta: {"gorynych/idempotencyKey": <key>, "gorynych/originMessageId"?: <id>,
