@@ -1944,7 +1944,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             for (var index = content.Count - 1; index >= 0; index--)
                 if ((string?)content[index]?["type"] == "session") content.RemoveAt(index);
         if (outgoing is JsonObject objectUpdate) ProjectTerminalOutput(objectUpdate, client.TakesTerminalOutput);
-        if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(outgoing), batch)) return false;
+        if (outgoing is JsonObject projected)
+        {
+            foreach (var part in SessionMessageProjection.Project(projected, SessionId, client.TakesSubagents && target is null))
+                if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(part), batch)) return false;
+        }
+        else if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(outgoing), batch)) return false;
         if (SubagentRouting.Announcement(update) is { } child)
             client.Subagents.Announce(target ?? SessionId, child, SessionId);
         return true;
@@ -2167,7 +2172,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             FilterV2Background(client, update);
             if (!client.RememberV2State(target, update) && update["stopReason"] is null && !snapshot) return true;
         }
-        var sent = await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(update, target), batch);
+        var sent = true;
+        foreach (var part in SessionMessageProjection.Project(update, target, client.TakesSubagents && target == SessionId))
+            if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(part, target), batch)) { sent = false; break; }
         if (sent && SubagentRouting.Announcement(update) is { } child &&
             client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId) &&
             !history && !snapshot)

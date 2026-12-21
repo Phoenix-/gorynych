@@ -353,6 +353,17 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/replay` | `session/resume` result `_meta`, adapter → service | what was replayed: `{"from": "mark" \| "start", "mark": "<new mark>"}` |
 | `gorynych/historyMark` | `session/prompt` result `_meta`; the `_meta` of the update that ends a turn of the agent's own (`gorynych/agentTurn: "ended"`) | the adapter's opaque mark of how far into its own history the journal now goes |
 | `gorynych/sender` | `user_message_chunk._meta` | who asked, for example `peer_claude`, `parent_claude` for a spawn, `child_kimi` for a report, `outside_claude-code` for an agent outside Gorynych (`outside_<client name>`): a label for GUIs only; the text the agent gets names the session by its ID instead (see [What agents are told](#what-agents-are-told)) |
+
+For a client advertising `subagents`, the service projects incoming session mail as an ACP
+`session_message` followed by a `session_message_chunk`, on live delivery and replay. The
+journal retains its `user_message_chunk`. The message carries the original metadata, the
+recipient session ID, and the known `gorynych/fromSessionId` as sender (for a spawn, the
+known `gorynych/parentSessionId` is the fallback). Unknown senders are omitted. Each chunk
+repeats the message patch without content and then appends its content. This applies to
+`peer`, `spawn` and `report` origins, and to `channel` or `live` entries with a known
+`gorynych/fromSessionId`; other channel input and user prompts retain their original form.
+Clients without the capability receive the journal form. Native routed subagent updates
+are unchanged. This projection does not add an outgoing view.
 | `gorynych/outside` | `_meta` of `_gorynych/mcp_message` | the host: `client` (MCP `clientInfo`), `folder`, `hostSessionId` (see [Agents outside Gorynych](#agents-outside-gorynych)) |
 | `gorynych/fromSessionId` | `user_message_chunk._meta` of a message or a report delivered as a turn | the session that sent the message, or the child that reports |
 | `gorynych/reclaim` | next to `gorynych/askId` | `true`: the answer to that question, not the question again; a question the service does not know, or that another session asked, fails with `data: {"gorynych/askLost": true}`; one still being answered is waited for |

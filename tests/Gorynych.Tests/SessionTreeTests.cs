@@ -691,6 +691,28 @@ public sealed class SessionTreeTests
         Assert.IsFalse(string.IsNullOrEmpty((string?)asked["messageId"]), "the service names the first prompt it writes");
         StringAssert.StartsWith((string?)asked["content"]!["text"], $"[Task from parent session_id {parent} · assignment_id {assignment}]\nFix the flaky test\n\n[About this session · ", "the journal keeps what the agent got");
         Assert.AreEqual("ok", other.Text());
+        await using var capable = await TestClient.ConnectAsync(conductor, "subagents", subagents: true);
+        await capable.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = child, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
+        var incoming = capable.Snapshot().Single(u => (string?)u["sessionUpdate"] == "session_message");
+        Assert.AreEqual(parent, (string?)incoming["senderSessionId"]);
+        Assert.AreEqual(child, (string?)incoming["recipientSessionId"]);
+        Assert.AreEqual((string?)asked["messageId"], (string?)incoming["messageId"]);
+        var chunk = capable.Snapshot().Single(u => (string?)u["sessionUpdate"] == "session_message_chunk");
+        Assert.IsTrue(JsonNode.DeepEquals(asked["content"], chunk["content"]));
+        foreach (var origin in new[] { "peer", "report" })
+        {
+            var id = "projection-" + origin;
+            await conductor.Feed(child).PublishAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = "hello" },
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaOrigin] = origin,
+                    [GorynychProtocol.MetaSteered] = origin == "peer", [GorynychProtocol.MetaPromptId] = id },
+            }, except: null, remember: () => { });
+            await Until(() => capable.Snapshot().Any(u => (string?)u["sessionUpdate"] == "session_message_chunk" && (string?)u["messageId"] == id), "projected live mail");
+            Assert.IsFalse(capable.Snapshot().Single(u => (string?)u["sessionUpdate"] == "session_message" && (string?)u["messageId"] == id).ContainsKey("senderSessionId"));
+            await Until(() => other.Snapshot().Any(u => (string?)u["sessionUpdate"] == "user_message_chunk" && (string?)u["messageId"] == id), "legacy live mail");
+        }
     }
 
     [TestMethod]
