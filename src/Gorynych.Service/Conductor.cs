@@ -6893,8 +6893,13 @@ public sealed partial class Conductor : IAsyncDisposable
         var token = (string?)request.Params?["token"];
         var self = token is not null && peerTokens.TryGetValue(token, out var sid) ? sid : null;
         var includeArchived = request.Params?["includeArchived"] is JsonValue all && all.TryGetValue<bool>(out var include) && include;
-        return PeerListAsync(self, includeArchived, ct);
+        return (bool?)request.Params?["paged"] == true
+            ? PeerPageAsync(self, includeArchived, (string?)request.Params?["query"], (string?)request.Params?["cursor"], ct)
+            : PeerListAsync(self, includeArchived, ct);
     }
+
+    internal async Task<JsonObject> PeerPageAsync(string? self, bool includeArchived, string? query, string? cursor, CancellationToken ct) =>
+        PeerListing.Page(await PeerListAsync(self, includeArchived, ct), query, cursor, includeArchived);
 
     /// <summary>
     /// The list of <see cref="PeersAsync"/>; for an agent outside Gorynych (no <paramref name="self"/>)

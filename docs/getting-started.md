@@ -337,7 +337,7 @@ More in [adapters.md](adapters.md#deepseek-harness).
 
 Every session gets a `gorynych` MCP server with these tools:
 
-- `list_agents`: see the other sessions.
+- `list_agents`: see the other sessions; use `query` to find a session by title or ID prefix and `cursor` to continue through pages.
 - `send_message`: send and return after durable acceptance; replies arrive separately and
   automatically wake the sender. The one exception is a session
   that is not in full access asking one that is (Claude's, Codex's or DeepSeek's

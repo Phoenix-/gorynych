@@ -164,7 +164,7 @@ internal sealed class OutsideService(Conductor conductor)
     async Task<string> ListSessionsAsync(JsonObject args, CancellationToken ct)
     {
         var includeArchived = args["include_archived"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
-        return PeersServer.ListAgentsText(await conductor.PeerListAsync(self: null, includeArchived, ct), empty: NoSession);
+        return PeersServer.ListAgentsText(await conductor.PeerPageAsync(self: null, includeArchived, Text(args, "query"), Text(args, "cursor"), ct), empty: NoSession);
     }
 
     async Task<string> ReadSessionAsync(JsonObject args, CancellationToken ct)

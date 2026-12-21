@@ -100,6 +100,37 @@ public sealed class PeersTests
     }
 
     [TestMethod]
+    public void PeerPages_FilterAndPageLocalAndRemoteTogether()
+    {
+        JsonObject Listing()
+        {
+            var local = new JsonArray();
+            for (var i = 0; i < 35; i++) local.Add(new JsonObject { ["session_id"] = $"local-{i:00}", ["title"] = "Named task", ["updated_at"] = $"2026-12-21T10:{i:00}:00+00:00" });
+            return new JsonObject { ["sessions"] = local, ["remoteMachines"] = new JsonArray(new JsonObject
+            {
+                ["machine"] = "work", ["connected"] = false, ["stale"] = true, ["since"] = "yesterday",
+                ["sessions"] = new JsonArray(new JsonObject { ["session_id"] = "remote-1", ["title"] = "NAMED remote\nline", ["updated_at"] = "2026-12-21T11:00:00.123+01:00", ["parent"] = "p" })
+            }) };
+        }
+        var first = PeerListing.Page(Listing(), "named", null, false);
+        Assert.AreEqual(30, first["sessions"]!.AsArray().Count);
+        Assert.AreEqual(6, (int)first["remaining"]!);
+        var cursor = (string)first["nextCursor"]!;
+        var second = PeerListing.Page(Listing(), "named", cursor, false);
+        Assert.AreEqual(6, second["sessions"]!.AsArray().Count);
+        Assert.AreEqual(36, first["sessions"]!.AsArray().Concat(second["sessions"]!.AsArray()).Select(r => (string)r!["session_id"]!).Distinct().Count());
+        var remote = PeerListing.Page(Listing(), "remote-", null, false);
+        var rendered = PeersServer.ListAgentsText(remote);
+        StringAssert.Contains(rendered, "Machine work: unreachable since yesterday (stale)\n");
+        StringAssert.Contains(rendered, "title=\"NAMED remote\\nline\"");
+        StringAssert.Contains(rendered, "updated_at=2026-12-21T10:00:00Z");
+        StringAssert.Contains(rendered, "parent_session_id=\"p\"");
+        Assert.IsFalse(rendered.Contains("=null", StringComparison.Ordinal));
+        Assert.ThrowsExactly<Gorynych.Acp.JsonRpc.JsonRpcException>(() => PeerListing.Page(Listing(), "other", cursor, false));
+        Assert.ThrowsExactly<Gorynych.Acp.JsonRpc.JsonRpcException>(() => PeerListing.Page(Listing(), "named", "bad!", false));
+    }
+
+    [TestMethod]
     public void ListAgents_KeepsTitlesAndTimesAsTheyAre_AndSaysWhenTheListIsEmpty()
     {
         var text = PeersServer.ListAgentsText(new JsonObject
