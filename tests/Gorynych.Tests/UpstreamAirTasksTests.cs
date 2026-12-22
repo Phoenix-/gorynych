@@ -608,10 +608,12 @@ public sealed class UpstreamAirTasksTests
             var feed = service.Feed(Session);
             Assert.IsTrue(feed.HasBackgroundWork);
             Assert.IsNull(Known(service), "v2 ignores the AIR task inventory");
+            Assert.AreEqual(scheduleOnly ? "armed" : "unknown", service.ObserveContinuation(Session).State());
 
             await Send(agent, Background(null));
             await LinkHarness.Until(() => feed.Activity.Snapshot()["background"] is null, "null reports unknown");
             Assert.IsTrue(feed.HasBackgroundWork);
+            Assert.AreEqual("unknown", service.ObserveContinuation(Session).State(), "a retained hold is not a wake");
             await Send(agent, Background(live.DeepClone().AsArray()));
             await LinkHarness.Until(() => JsonNode.DeepEquals(live, feed.Activity.Snapshot()["background"]), "known snapshot restored");
             await Send(agent, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle" });

@@ -173,6 +173,8 @@ public sealed class ConductorReportDeliveryTests
         await UntilReport(service, id, item => item.Status == "completed", "report delivered");
         var prompt = agent.Prompts.Single(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
         StringAssert.Contains(prompt, id); StringAssert.Contains(prompt, "read_report"); StringAssert.Contains(prompt, "assignment");
+        StringAssert.Contains(prompt, "Child session continuation at report preparation: unknown");
+        Assert.AreEqual(prompt, service.ReportEnvelope(id, child));
         var preview = prompt[(prompt.IndexOf('\n') + 1)..];
         Assert.IsTrue(preview.Length <= 2000); Assert.IsFalse(char.IsHighSurrogate(preview[^1]));
         Assert.AreEqual(parent, service.ReportStorage.GetReport(id).Delivery!.Parent);

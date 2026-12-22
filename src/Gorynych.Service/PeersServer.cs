@@ -779,7 +779,7 @@ public static class PeersServer
             new JsonObject { ["cursor"] = new JsonObject { ["type"] = "string" }, ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 100 } }, new JsonArray());
         JsonObject IdentityProperties() => new() { ["source"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("spawn", "delegation") },
             ["session_id"] = new JsonObject { ["type"] = "string", ["description"] = "child session ID" }, ["assignment_id"] = new JsonObject { ["type"] = "string" }, ["assignmentId"] = new JsonObject { ["type"] = "string", ["description"] = "alias for assignment_id" } };
-        var readAssignment = AssignmentTool("read_assignment", "Read one retained assignment and its diagnostic by session_id or assignment_id (assignmentId is also accepted). Supply source if the identity is ambiguous. A turn ending does not complete it.",
+        var readAssignment = AssignmentTool("read_assignment", "Read one retained assignment and its diagnostic by session_id or assignment_id (assignmentId is also accepted). Supply source if the identity is ambiguous. A turn ending does not complete it. diagnostic.sessionActivity.continuation describes possible session wakes, without guaranteeing that this assignment will continue.",
             IdentityProperties(), new JsonArray());
         var updateProperties = IdentityProperties();
         updateProperties["generation"] = new JsonObject { ["type"] = "string", ["description"] = "exact generation returned by read_assignment or list_assignments" };

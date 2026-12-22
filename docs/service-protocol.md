@@ -2595,6 +2595,17 @@ During reattach the conductor accepts bounded evidence from the exact authentica
 
 ### Passive assignment diagnostics
 
+`diagnostic.sessionActivity.continuation` is a session-only observation at
+read time. Report reads and listings can carry the earlier observation in
+`delivery.continuation`. Its `state` is `pending` for an observed eligible
+queued message, `armed` for a Claude ACP schedule, or `unknown` without
+sufficient evidence. `mailbox` can independently be `none`, `pending` or
+`unknown`. Only the eligible queue is covered. `restriction` can be `held`,
+`stopped`, `requires_action` or null. A restriction prevents a positive
+session prediction. The boolean fields `backgroundObserved`,
+`scheduleObserved` and `ompAsyncObserved` describe positive evidence only.
+See [continuation semantics](continuation-semantics.md#implemented-scope).
+
 `_gorynych/read_assignment` and `_gorynych/list_assignments` expose participant-scoped `diagnostic`. ACP advertises `gorynych/assignmentDiagnostics` in `_meta`. `reasonCode` is `terminal_completed`, `terminal_failed`, `terminal_cancelled`, `explicit_blocked`, `assignment_status_unknown`, `assignment_queued`, `assignment_handoff_unconfirmed`, `assignment_delivery_failed`, `assignment_delivery_unknown` or `no_correlated_execution`.
 
 `execution` is `unknown`: no current evidence here correlates an active native turn with the exact assignment source, ID and generation. `sessionActivity` is a separate, unverified session-only observation; it is not assignment execution. Missing routes and an unconfirmed idle default report unknown. This projection neither asserts abandonment nor authorizes wake-up. No timer, polling loop, native input or assignment transition is added.

@@ -226,7 +226,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             var needed = tasks is null ? backgroundUse : tasks.Count > 0;
             if (needed && !backgroundUse) { EnterUse(); backgroundUse = true; }
             var clearKnown = replacesKnown && tasks is not null;
-            Activity.ReportBackground(tasks, clearKnown);
+            Activity.ReportBackground(tasks, clearKnown, observedFrom);
             completeBackgroundRoute = tasks is { Count: 0 } && stream is not null ? observedFrom : null;
             completeBackgroundStream = completeBackgroundRoute is null ? null : stream;
             var released = !needed && backgroundUse || clearKnown && knownBackgroundUse;

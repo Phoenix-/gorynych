@@ -254,10 +254,11 @@ public sealed partial class Conductor
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(info.ReportId, "Parent adapter is stopped or under maintenance"); return true; }
                     if (feed.ReadOnly is { } readOnly) { reports.PendingDeliveryReason(info.ReportId, DeliveryReason("Parent is read-only: " + readOnly.Reason)); return true; }
                     if (feed.OpenedReadOnly || HostOf(parent).RouteOf(parentId) != link) return false;
-                    var text = ReportEnvelope(info.ReportId, info.Identity.Child);
+                    var continuation = info.Delivery is null ? ObserveContinuation(info.Identity.Child) : info.Delivery.Continuation;
+                    var text = ReportEnvelope(info.ReportId, info.Identity.Child, continuation);
                     var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
                     claim = reports.ClaimDelivery(info.ReportId, parentId, hostId, generation, "note", digest,
-                        link.ProcessId > 0 ? link.ProcessId : null, link.ProcessStart);
+                        link.ProcessId > 0 ? link.ProcessId : null, link.ProcessStart, continuation);
                     markedBefore = feed.MarkOtherSessionText(out markVersion);
                     reports.StartDelivery(info.ReportId, claim.AttemptId); started = true;
                     response = await link.Rpc.StartRequestAsync(GorynychProtocol.MethodHostReportNote,
@@ -456,8 +457,9 @@ public sealed partial class Conductor
                     if (parent.Archived) { reports.PendingDeliveryReason(id, "Intended parent is archived; restore it to continue"); return; }
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(id, "Parent adapter is stopped or under maintenance"); return; }
                     var route = HostOf(parent).RouteOf(parentId);
-                    claim = reports.ClaimDelivery(id, parentId, route?.HostId, route?.Generation?.Key);
-                    var text = ReportEnvelope(id, info.Identity.Child);
+                    claim = reports.ClaimDelivery(id, parentId, route?.HostId, route?.Generation?.Key,
+                        continuation: ObserveContinuation(info.Identity.Child));
+                    var text = ReportEnvelope(id, info.Identity.Child, claim.Continuation);
                     var sender = store.Get(info.Identity.Child) is { } source ? "child_" + source.Agent : "child_agent";
                     var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "report", [GorynychProtocol.MetaSender] = sender,
                         [GorynychProtocol.MetaFromSessionId] = info.Identity.Child, [GorynychProtocol.MetaPromptId] = claim.PromptId,

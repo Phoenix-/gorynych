@@ -1819,7 +1819,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         if ((string?)snapshot["foreground"] is { } foreground) await NativeActivityAsync(restoredFeed, foreground, source);
                         if (options.AcpV2 && source is not null && snapshot["upstreamForeground"] is JsonObject upstream)
                             await restoredFeed.ObserveUpstreamForegroundAsync(upstream, source);
-                        if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped);
+                        if (snapshot.ContainsKey("background")) NativeBackground(host, restoredFeed, snapshot["background"], snapshot["backgroundProcessExited"] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped, source);
                         if (snapshot.ContainsKey("backgroundKnown")) NativeKnownBackground(host, restoredFeed, snapshot["backgroundKnown"]);
                         if (snapshot["agentTurn"] is JsonValue value && value.TryGetValue<bool>(out var active))
                             if (AgentTurn(restoredFeed, new JsonObject { ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = active ? "started" : "ended",
@@ -1943,7 +1943,9 @@ public sealed partial class Conductor : IAsyncDisposable
                     host.ObserveBackgroundEvidence(sessionId, source, activityMeta[GorynychProtocol.MetaHostBackgroundEvidence], feed);
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork))
                     NativeBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundWork], activityMeta[GorynychProtocol.MetaBackgroundProcessExited] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
-                        ReferenceEquals(host.RouteOf(sessionId)?.Rpc, source) ? source : null,
+                        // A resume snapshot can precede route publication. Check its source at read time.
+                        source,
+                        ReferenceEquals(host.RouteOf(sessionId)?.Rpc, source) &&
                         activityMeta[GorynychProtocol.MetaBackgroundCompleteStream] is JsonValue stream && stream.TryGetValue<string>(out var token) &&
                             Guid.TryParseExact(token, "N", out _) ? token : null);
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
@@ -2014,6 +2016,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
                 return; // the agent's history, replayed for a catch-up (OpenAsync)
             }
+            if (host.Name == "omp" && source is not null && TextOf(update["sessionUpdate"]) == "tool_call_update" &&
+                !feed.IsHistoryImport(source) && host.RouteOf(sessionId)?.Rpc == source)
+                feed.Activity.ObserveOmpJob(source, update);
             if (SessionJournal.IsCommands(update))
             {
                 await feed.PublishCommandsAsync(update); // the session's state, not its history, nor activity

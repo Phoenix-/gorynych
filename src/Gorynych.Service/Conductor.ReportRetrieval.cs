@@ -23,6 +23,7 @@ public sealed partial class Conductor
         ["hostGeneration"] = delivery.HostGeneration, ["dispatchStarted"] = delivery.DispatchStarted,
         ["receiptAckPending"] = delivery.ReceiptAckPending, ["receiptConflict"] = delivery.ReceiptConflict,
         ["receiptReleaseReason"] = delivery.ReceiptReleaseReason,
+        ["continuation"] = delivery.Continuation?.Diagnostic(),
     };
 
     static (string? Cursor, int Limit) ReportQuery(JsonRpcRequest request, bool read)
@@ -139,7 +140,7 @@ public sealed partial class Conductor
     }
 
     // Both queued and receipt-backed live delivery use the same bounded envelope.
-    internal string ReportEnvelope(string id, string peer)
+    internal string ReportEnvelope(string id, string peer, ContinuationEvidence? continuation = null)
     {
         var page = reports.Read(id, peer, limit: 16384);
         var preview = reports.Preview(id, peer);
@@ -152,6 +153,8 @@ public sealed partial class Conductor
         var origin = page.Identity.Cause == ReportCause.Native
             ? "The agent started this turn itself, not in reply to a parent message. " : "";
         if (page.SharedSteerUnconfirmed) origin += "Your message was journaled into this peer-started turn; its receipt by the agent is not confirmed. ";
+        if ((page.Delivery?.Continuation ?? continuation) is { } observation)
+            origin += observation.Guidance();
         if (page.Identity.AssignmentOutcome is { } assignmentOutcome)
             origin += $"Assignment outcome: {assignmentOutcome}; summary: {page.Identity.AssignmentSummary}. ";
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " + origin +

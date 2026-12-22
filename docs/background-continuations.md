@@ -149,6 +149,13 @@ a `woken` receipt and positive `hasWakeAfterTurn()` before any model call.
 An eligible child can also keep a run open and finish without another call.
 Treat run liveness, model activation and forwarding as separate observations.
 
+The conductor observes live root `tool_call_update.rawOutput.details.async`
+with a nonempty `jobId` and `state: "running"` during a prompt. It records
+only that such a job was seen, bound to the connection. Starting a new
+foreground interval clears the observation. Neither a job ID nor a claim
+that the job remains active is exposed. Parent reports and assignment
+diagnostics surface this limitation without changing idle cleanup.
+
 Before enabling autonomous wakes, the bridge would need a session-lifetime
 forwarder and explicit rules for lifting deferral. Subscribe separately to
 job, child, queue and scheduler changes. AIR could project observed tasks

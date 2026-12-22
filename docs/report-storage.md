@@ -14,13 +14,20 @@ forced orphan exit; the next conductor delivers the pending outbox item.
 
 For an observed self-started Claude headless or Claude ACP v1 AIR turn with an open
 parent assignment, the conductor also captures the final text at its end. A failed
-turn is delivered; a successful turn with observed background or queued child work
-is retained without a wake. Unknown background evidence permits delivery. A matching
+turn or an explicit assignment outcome remains eligible for delivery. A successful
+intermediate turn with observed background or queued child work is retained without
+a wake. Unknown background evidence permits delivery. A matching
 accepted parent message observed in the turn suppresses the report. The native report
 identity can include the exact assignment generation and an outcome recorded during
 the turn. These captures use the bounded observed text and say when it may be incomplete.
 The host's independent orphan capture remains limited to interruptions: normal native
 capture currently requires the conductor to observe both turn boundaries.
+
+The parent delivery claim may carry a bounded continuation observation. It is
+captured before the queued prompt or live note, independently of the immutable
+result. A retry of the same attempt preserves the observation so the journaled
+prompt and the live note digest remain reproducible. Older claims can omit it.
+No job IDs, tool text or timer prompts are copied into this field.
 
 Assignment reads expose the most recently reserved published, non-legacy report with the exact
 assignment ID, generation, parent and child, including direct user turns linked to an open

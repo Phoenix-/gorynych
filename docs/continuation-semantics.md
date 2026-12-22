@@ -1,8 +1,33 @@
 # Will this assignment continue?
 
-Design proposal, 22 December 2026. No protocol change is enabled by this
-document. [Current observations and probes](background-continuations.md)
-describe what each adapter can establish today.
+Design and implementation status, 22 December 2026.
+[Current observations and probes](background-continuations.md) describe
+what each adapter can establish today.
+
+## Implemented scope
+
+The conductor reports **session-level** evidence at delivery preparation
+and exposes a fresh assessment through [assignment diagnostics](service-protocol.md#passive-assignment-diagnostics).
+It does not claim that a particular result has an observer. The narrower
+assignment and result scopes below remain design goals.
+
+* An eligible queued local mailbox head gives `pending`. Steering, in-flight
+  handoff, remote origin and outstanding consent do not establish this.
+* A live Claude ACP snapshot with `_claude/scheduled` on the current route
+  gives `armed`. A terminal or a retained resource hold alone gives no such
+  assurance. An unconfirmed wake observed by the adapter need not have an ID.
+* An empty eligible mailbox gives `none` for that producer alone. No adapter
+  currently establishes complete negative coverage across all producers.
+  The combined state stays `unknown` without positive evidence.
+* A hold, adapter stop or required input takes priority. No status releases
+  a hold, prompts a model or changes an assignment.
+* A structured OMP running job seen during the latest observed prompt adds a
+  warning about delayed results. This observation is neither an inventory nor
+  an instruction to keep a process loaded.
+
+Delivery records preserve these observations for retries. A live read can
+therefore differ from a report. A queued delivery remains subject to ordinary
+admission and error handling. No timing or delivery guarantee is implied.
 
 ## The question at handoff
 
@@ -130,8 +155,8 @@ No new watchdog, polling prompt or scheduler is proposed.
 
 ## Reports and clients
 
-1. Capture the assessment alongside the turn boundary. Keep the original result
-   and assignment outcome intact. A stored report describes that boundary.
+1. Keep the original result and assignment outcome intact. Distinguish the
+   turn boundary from a later observation at delivery preparation.
 2. Before presenting a delayed report, distinguish historical evidence from
    current knowledge. A newer generation, a consumed result or a retired host
    invalidates advice to wait based on the old observation. If a refresh would
@@ -198,7 +223,7 @@ holds ahead of passive activity.
 For a future implementation use existing [ACP extension points](https://agentclientprotocol.com/protocol/extensibility)
 and negotiated activity snapshots. Leave standard foreground and background
 semantics intact. Older peers keep existing behavior. No new method, serialized
-enum or capability is assigned here. First verify the evidence each adapter
+ACP enum or capability is assigned here. First verify the evidence each adapter
 can provide and how clients preserve it through projection.
 
 ## Acceptance cases
