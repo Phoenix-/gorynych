@@ -27,7 +27,8 @@ internal static class SetupCommand
         }
         else output.WriteLine("Diagnosis skipped.");
 
-        var defaultPlan = SetupPlan.Build(checks, noNpm: options.NoNpm);
+        var bundled = Gorynych.Adapters.Upstream.AdapterBundle.Current is not null;
+        var defaultPlan = SetupPlan.Build(checks, noNpm: options.NoNpm, bundled: bundled);
         var available = defaultPlan.Agents.Where(a => a.Available).Select(a => a.Name).ToArray();
         var suggested = defaultPlan.Selected.ToArray();
         output.WriteLine("Available agents: " + (available.Length == 0 ? "none detected" : string.Join(", ", available)));
@@ -36,7 +37,7 @@ internal static class SetupCommand
             selected = await ChooseAsync(input, output, suggested, ct);
         var plan = selected is { Count: 0 }
             ? new SetupPlan.Plan(defaultPlan.Agents, [], [])
-            : SetupPlan.Build(checks, selected, options.NoNpm);
+            : SetupPlan.Build(checks, selected, options.NoNpm, bundled: bundled);
         output.WriteLine("Selected agents: " + (plan.Selected.Count == 0 ? "none" : string.Join(", ", plan.Selected)));
         foreach (var agent in plan.Agents.Where(a => plan.Selected.Contains(a.Name) && !a.Available))
             output.WriteLine($"warning: {agent.Harness} was not detected for {agent.Name}.");

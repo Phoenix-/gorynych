@@ -1,5 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><IsAotCompatible>true</IsAotCompatible></PropertyGroup>
+  <PropertyGroup Condition="'$(RequireAdapterBundle)' == 'true'">
+    <DefineConstants>$(DefineConstants);REQUIRE_ADAPTER_BUNDLE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Gorynych.Acp\Gorynych.Acp.csproj" />
     <InternalsVisibleTo Include="Gorynych.Tests" />

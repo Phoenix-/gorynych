@@ -108,11 +108,14 @@ internal static class UpdateCommand
             }
 
             var disk = HostGeneration.OnDisk(serviceEntry);
-            var blockers = Blockers(status, directory, package.Files);
-            var upToDate = (status?.Build is { } runningBuild && runningBuild == package.Build)
-                || (status is null && disk.Build == package.Build);
+            // Unchanged bundles can be in use by live hosts. Leave their files in place.
+            var files = package.Files.Where(f => !SameAdapterFile(directory, f)).ToArray();
+            var blockers = Blockers(status, directory, files);
+            var upToDate = !files.Any(f => f.RelativePath.StartsWith("adapters/", StringComparison.Ordinal)) &&
+                ((status?.Build is { } runningBuild && runningBuild == package.Build)
+                || (status is null && disk.Build == package.Build));
             var plan = new UpdatePlan(source, directory, package.ServiceEntry, package, status, disk.Version, disk.Build,
-                status?.Hosts == true, upToDate, blockers, package.Files, package.Files.Sum(f => f.Length));
+                status?.Hosts == true, upToDate, blockers, files, package.Files.Sum(f => f.Length));
             PrintPlan(plan);
             if (dryRun)
             {
@@ -141,6 +144,21 @@ internal static class UpdateCommand
                 return FailedExitCode;
             }
         }
+    }
+
+    static bool SameAdapterFile(string directory, PackageFile file)
+    {
+        if (!file.RelativePath.StartsWith("adapters/", StringComparison.Ordinal)) return false;
+        var target = Path.Combine(directory, file.RelativePath);
+        try
+        {
+            if (!File.Exists(target) || new FileInfo(target).Length != file.Length) return false;
+            using var current = File.OpenRead(target);
+            using var incoming = File.OpenRead(file.FullPath);
+            return System.Security.Cryptography.SHA256.HashData(current).AsSpan()
+                .SequenceEqual(System.Security.Cryptography.SHA256.HashData(incoming));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     static string? InferInstall(ServiceInfo? status)

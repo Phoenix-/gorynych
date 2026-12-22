@@ -1383,10 +1383,11 @@ ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclien
 
 ## Claude ACP (preview)
 
-`claude-acp` runs the upstream `claude-agent-acp` executable from PATH, or from
-`--claude-acp-executable`, over stdio. It sets `CLAUDE_CODE_EXECUTABLE` to the installed
+`claude-acp` runs the bundled Phoenix- fork (0.119.1-gorynych.2) with private Node.js on Windows.
+`--claude-acp-executable` takes precedence. Unbundled builds use `claude-agent-acp` on PATH.
+The service sets `CLAUDE_CODE_EXECUTABLE` to the installed
 `claude` on PATH (Claude Code 2.1.328 or newer is required). Startup warns, without refusing,
-when the bounded version check does not identify the checked version, 0.117.1.
+when the bounded version check does not identify the checked version (0.117.1 for upstream).
 
 For its v1 connection the service declares AIR `asyncTasks`, `loadReplayEnd`, and
 `terminal_output`, but not `terminal_output_delta`. The installed 0.117.1 renderer
@@ -1423,10 +1424,11 @@ carry `parentToolUseId` where available and must not be attributed to the parent
 
 ## Codex ACP (preview)
 
-`codex-acp` runs the upstream `codex-acp` executable from PATH, or from
-`--codex-acp-executable`, over stdio. It sets `CODEX_PATH` to the installed `codex` on PATH,
+`codex-acp` runs the bundled Phoenix- fork (2.16.2-gorynych.1) with private Node.js on Windows.
+`--codex-acp-executable` takes precedence. Unbundled builds use `codex-acp` on PATH.
+The service sets `CODEX_PATH` to the installed `codex` on PATH,
 so upstream does not choose its bundled executable. Startup warns, without refusing, when
-its bounded version check does not identify the checked version, 2.15.0.
+its bounded version check does not identify the checked version (2.15.0 for upstream).
 
 This is an early preview. The service removes persistent exec-policy, network-policy and
 MCP approval choices, while retaining known turn- and session-scoped choices. It recognizes

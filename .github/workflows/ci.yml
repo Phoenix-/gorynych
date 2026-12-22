@@ -87,12 +87,19 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - name: Install locked adapter dependencies
+        working-directory: tools/adapter-bundle
+        run: npm ci --omit=optional --ignore-scripts --no-bin-links --no-audit --no-fund
       - name: Publish
         shell: pwsh
         run: |
           # Native AOT finds the MSVC linker through vswhere.
           $env:PATH += ";${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
-          dotnet publish src/Gorynych.Service -c Release -r win-x64 -p:PublishAot=true -o publish/Gorynych
+          dotnet publish src/Gorynych.Service -c Release -r win-x64 -p:PublishAot=true -p:RequireAdapterBundle=true -o publish/Gorynych
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish src/Gorynych.Outside -c Release -r win-x64 -p:PublishAot=true -o publish/Gorynych/outside
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -102,6 +109,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ChildItem publish/Gorynych -Recurse -Include *.pdb | Remove-Item
           Copy-Item LICENSE publish/Gorynych/
+          node tools/adapter-bundle/build.mjs publish/Gorynych
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # The folder itself goes in, so the zip unpacks to Gorynych\.
           Compress-Archive -Path publish/Gorynych -DestinationPath $env:ASSET
           $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path (Get-Location) $env:ASSET))
@@ -109,6 +118,10 @@ jobs:
             $utility = $zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'Gorynych/tools/gorynych-adopt-claude.exe' }
             if (-not $utility -or $utility.Length -eq 0) { throw 'The Windows package is missing gorynych-adopt-claude.exe' }
           } finally { $zip.Dispose() }
+          $smoke = Join-Path $env:RUNNER_TEMP 'test install'
+          [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $env:ASSET).Path, $smoke)
+          node tools/adapter-bundle/smoke.mjs (Join-Path $smoke Gorynych)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $assets = @((Get-ChildItem -File -Filter '*.zip')) + @(Get-Item install/install.ps1)
           $sums = foreach ($asset in $assets) {
             "{0}  {1}" -f (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $asset.Name

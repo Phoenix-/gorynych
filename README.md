@@ -77,7 +77,7 @@ Harness still work but get no new features ([harness support](docs/harness-suppo
 
 On Windows 10 1809 or later, x64:
 
-1. **The agents.** Install [Node.js](https://nodejs.org/en/download), then
+1. **The agents.** Install
    [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) and/or
    [Codex CLI](https://developers.openai.com/codex/cli). Log in and check that each works on its
    own.
@@ -85,11 +85,10 @@ On Windows 10 1809 or later, x64:
    ```powershell
    irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 | iex
    ```
-   The installer puts Gorynych in `%LOCALAPPDATA%\Programs\Gorynych` and then asks, step by
-   step, to:
-   - install the checked versions of the ACP adapters,
-     [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) and
-     [`codex-acp`](https://github.com/agentclientprotocol/codex-acp);
+   The Windows archive includes a private Node.js runtime and the
+   [Claude](https://github.com/Phoenix-/claude-agent-acp) and
+   [Codex](https://github.com/Phoenix-/codex-acp) ACP forks. They need no global npm install.
+   The installer puts Gorynych in `%LOCALAPPDATA%\Programs\Gorynych` and offers to
    - register a logon task that starts the service;
    - download the [Zed fork](https://github.com/Phoenix-/zed/releases/tag/nightly), add the
      `Gorynych: …` agents to its settings, and enable ACP v2 for all ACP agents in the fork

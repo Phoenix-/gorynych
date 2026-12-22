@@ -14,12 +14,20 @@ internal static class DoctorCommand
     static readonly string[] Names = ["claude", "codex", "node", "npm", "claude-agent-acp", "codex-acp", "kimi", "dsh", "omp"];
 
     internal static async Task<IReadOnlyList<Check>> CheckAsync(Func<string, string?> find,
-        Func<string, string, CancellationToken, Task<string?>> probe, CancellationToken ct = default)
+        Func<string, string, CancellationToken, Task<string?>> probe, CancellationToken ct = default,
+        AdapterBundle? bundle = null)
     {
         var result = new List<Check>();
         foreach (var name in Names)
         {
-            var path = find(name);
+            if (bundle is not null && name == "npm") continue;
+            var bundled = bundle is not null && name is "node" or "claude-agent-acp" or "codex-acp";
+            var path = bundled ? name == "node" ? bundle!.Node : bundle!.Entry(name) : find(name);
+            if (bundled && !File.Exists(path))
+            {
+                result.Add(new(name, "missing", path, null, "Incomplete adapter bundle. Reinstall Gorynych."));
+                continue;
+            }
             if (path is null)
             {
                 result.Add(name is "kimi" or "dsh" or "omp"
@@ -32,7 +40,7 @@ internal static class DoctorCommand
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
             { version = null; }
             if (version is null) { result.Add(new(name, "warn", path, null, "Could not determine version.")); continue; }
-            var checkedSet = name switch
+            var checkedSet = bundled ? [AdapterBundle.Version(name)] : name switch
             {
                 "claude" => CheckedVersions.Claude, "codex" => CheckedVersions.Codex,
                 "kimi" => CheckedVersions.Kimi, "dsh" => CheckedVersions.Dsh, "omp" => CheckedVersions.Omp,
@@ -57,7 +65,8 @@ internal static class DoctorCommand
         if (name == "dsh" && DshAdapter.FindPackage() is { } package) return DshAdapter.VersionOf(package);
         var script = OperatingSystem.IsWindows() && (path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
         if (name == "omp" && !script) return await OmpAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct);
-        if (name is "claude-agent-acp" or "codex-acp") return await UpstreamAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct);
+        if (name is "claude-agent-acp" or "codex-acp")
+            return await UpstreamAdapter.ReadVersionAsync(path, Environment.CurrentDirectory, ct, AdapterBundle.Current?.Node);
         var info = VersionStartInfo(path, OperatingSystem.IsWindows(), Environment.GetEnvironmentVariable("ComSpec"));
         using var process = Process.Start(info);
         if (process is null) return null;
@@ -120,7 +129,7 @@ internal static class DoctorCommand
 
     internal static async Task<IReadOnlyList<Check>> CollectAsync()
     {
-        var checks = (await CheckAsync(ExecutableLocator.Find, ProbeAsync)).ToList();
+        var checks = (await CheckAsync(ExecutableLocator.Find, ProbeAsync, bundle: AdapterBundle.Current)).ToList();
         try { checks.AddRange(await DoctorEnvironment.CheckAsync()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Security.SecurityException)
         { checks.Add(new("gorynych", "warn", null, null, "Cannot inspect installation: " + e.Message)); }

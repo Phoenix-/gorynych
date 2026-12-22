@@ -78,7 +78,7 @@ Claude Code и Codex поддерживаются полностью, Oh My Pi �
 
 На Windows 10 1809 или новее, x64:
 
-1. **Агенты.** Установите [Node.js](https://nodejs.org/en/download), затем
+1. **Агенты.** Установите
    [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) и/или
    [Codex CLI](https://developers.openai.com/codex/cli). Залогиньтесь и проверьте, что каждый
    работает сам по себе.
@@ -86,10 +86,10 @@ Claude Code и Codex поддерживаются полностью, Oh My Pi �
    ```powershell
    irm https://github.com/Phoenix-/gorynych/releases/download/nightly/install.ps1 | iex
    ```
-   Установщик кладёт Горыныча в `%LOCALAPPDATA%\Programs\Gorynych` и по шагам предлагает:
-   - установить проверенные версии ACP-адаптеров
-     [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) и
-     [`codex-acp`](https://github.com/agentclientprotocol/codex-acp);
+   В архив для Windows входят собственная копия Node.js и форки ACP-адаптеров
+   [Claude](https://github.com/Phoenix-/claude-agent-acp) и
+   [Codex](https://github.com/Phoenix-/codex-acp). Глобальная установка через npm не нужна.
+   Установщик кладёт Горыныча в `%LOCALAPPDATA%\Programs\Gorynych` и предлагает
    - зарегистрировать задачу, запускающую сервис при входе в систему;
    - скачать [форк Zed](https://github.com/Phoenix-/zed/releases/tag/nightly), добавить в его
      настройки агентов `Gorynych: …` и включить ACP v2 для всех ACP-агентов форка, если флаг

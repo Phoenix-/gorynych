@@ -21,7 +21,7 @@ internal static class SetupPlan
     ];
 
     internal static Plan Build(IReadOnlyList<DoctorCommand.Check> checks, IReadOnlyList<string>? requested = null,
-        bool noNpm = false, bool? windows = null)
+        bool noNpm = false, bool? windows = null, bool bundled = false)
     {
         bool Found(string name) => checks.Any(c => c.Name == name && c.Path is not null && c.Status != "missing");
         var choices = Definitions.Select(d => new Agent(d.Name, d.Harness, Found(d.Harness), d.Default && Found(d.Harness))).ToArray();
@@ -36,6 +36,7 @@ internal static class SetupPlan
             selected = requested.ToArray();
         }
 
+        if (bundled) return new(choices, selected, []);
         var actions = new List<NpmAction>();
         foreach (var name in selected)
         {
