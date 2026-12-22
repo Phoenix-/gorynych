@@ -196,12 +196,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      `-32800`, its correlated mailbox entries fail definitively with a notice to the sender.
      An inserted prompt remains part of the cancelled turn. The on-disk writer stays v1.
 
-     **Steering on a negotiated v2 connection is unavailable.** Claude ACP 0.115.0
-     offers no insert-only operation in v2. The service advertises steering per session
-     route and refuses it definitively on those v2 connections, so mail takes the
-     ordinary queue. V1 connections retain steering, including after a negotiated
-     fallback. Turning this flag on by default waits for [ACP #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261)
-     and upstream support for insert-only delivery.
+     **Steering follows the negotiated capability.** The bundled Claude ACP
+     0.119.2-gorynych.2 advertises `_meta.steering.supported` on v2. The service
+     forwards `_session/steering` with `idleBehavior: "promptRequired"` so a late
+     steer cannot start a turn. On connections without this extension (including
+     Claude ACP 0.115.0 on v2), steering stays unavailable and mail uses the queue.
    - 3b (implemented): Hosted `claude-acp` negotiates P7 on ACP v2 when peer-turn replies
      are enabled. The bound foreground `idle` follows projected updates and seals the
      turn. Report text comes from the bound prompt's foreground updates. Reply receipts

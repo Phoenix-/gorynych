@@ -180,7 +180,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             var projected = selected switch
             {
                 UpstreamAcpHandshake.Version1 one => AcpJson.ToNode(one.Response),
-                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal, preserveSteering: name == "codex-acp"),
+                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal),
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
