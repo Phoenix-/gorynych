@@ -148,7 +148,7 @@ public sealed class AdapterHost
         this.agent = agent;
         this.connect = connect;
         this.options = options;
-        if (UpstreamAirTasks.Supports(options.Adapter)) airTasks = new(options.Adapter);
+        if (UpstreamAirTasks.ObservesAir(options.Adapter)) airTasks = new(options.Adapter);
     }
 
     public string HostId => options.HostId;
@@ -1080,7 +1080,7 @@ public sealed class AdapterHost
             airTasks?.AutonomousTurn(airSession) is { } airTurn)
         {
             capturedAirTurn = airTurn;
-            _ = StopAirTurnAsync(airSession, airTurn);
+            if (options.Adapter == "claude-acp") _ = StopAirTurnAsync(airSession, airTurn);
         }
         string? cancelSession = null, cancelOrigin = null;
         if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } cancelled)
@@ -1370,6 +1370,7 @@ public sealed class AdapterHost
                     if (capabilities["_meta"] is not JsonObject metadata) capabilities["_meta"] = metadata = new JsonObject();
                     metadata["jetbrains"] = UpstreamAirTasks.ClientMeta(options.Adapter)!["jetbrains"]!.DeepClone();
                     if (options.Adapter == "claude-acp") metadata["terminal_output"] = true;
+                    if (options.Adapter == "omp") metadata["omp/asyncJobTurns"] = true;
                 }
                 if (known is null && !forward)
                 {

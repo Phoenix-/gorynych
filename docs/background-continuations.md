@@ -129,6 +129,27 @@ successful output reached the next request in an active turn or the next
 explicit prompt while idle. The failing hook's stderr marker was absent.
 Auxiliary requests for suggestions or titles do not prove result consumption.
 
+### OMP late result turns
+
+An ACP v1 host can represent an agent-initiated turn with the
+[AIR async tasks convention](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.119.1/docs/air-extensions.md#autonomous-turn).
+For OMP the host advertises both AIR v1 `asyncTasks` and
+`clientCapabilities._meta["omp/asyncJobTurns"]: true`. The latter opts in to
+model calls for waking job results delivered after the prompt returns.
+The OMP fork requires both capabilities. Stock OMP ignores the opt-in.
+
+Only live `taskType: "turn"` announcements with an `autonomous-turn-` ID
+open a turn. A matching terminal state closes it. Stop uses `session/cancel`.
+The extension supplies no job inventory, cannot keep a sleeping process loaded
+before a result arrives, and does not change IRC or scheduler behavior.
+A past tool result still does not establish a future wake.
+
+A hosted probe on Windows with the OMP patch on `02ff784275` and an in-memory
+model returned `end_turn`, then registered a waking job that failed. The client
+received the start marker, the failure message, the second assistant answer and
+the end marker, then the service returned to idle. The same NDJSON probe
+without the opt-in retained the failure for the next prompt.
+
 ### OMP prompt boundary
 
 OMP 19.6.1 at `e9f058d0dc`, 22 December 2026. A source build ran the real

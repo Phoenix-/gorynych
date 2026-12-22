@@ -30,9 +30,12 @@ internal sealed class UpstreamAirTasks(string agent)
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
+    // OMP supplies a live turn boundary only. It has no baseline for background work.
+    internal static bool ObservesAir(string agent) => agent == "omp" || Supports(agent);
+
     internal static JsonObject? ClientMeta(string agent)
     {
-        if (!Supports(agent)) return null;
+        if (!ObservesAir(agent)) return null;
         var meta = new JsonObject
         {
             ["jetbrains"] = new JsonObject
@@ -45,6 +48,7 @@ internal sealed class UpstreamAirTasks(string agent)
             },
         };
         if (agent == "claude-acp") meta["terminal_output"] = true;
+        if (agent == "omp") meta["omp/asyncJobTurns"] = true;
         return meta;
     }
 
@@ -87,7 +91,7 @@ internal sealed class UpstreamAirTasks(string agent)
                 if (importing) replayEnded.Add(sessionId);
                 return false;
             }
-            return agent != "claude-acp" || !importing || replayEnded.Contains(sessionId);
+            return !importing || agent == "codex-acp" || agent == "claude-acp" && replayEnded.Contains(sessionId);
         }
     }
 
@@ -99,19 +103,25 @@ internal sealed class UpstreamAirTasks(string agent)
         lock (gate)
         {
             var kind = Text(update["sessionUpdate"]);
-            if (agent == "claude-acp" && kind == "async_task_spawned" &&
+            if (agent is ("claude-acp" or "omp") && kind == "async_task_spawned" &&
                 Text(update["taskType"]) == "turn" && id.StartsWith("autonomous-turn-", StringComparison.Ordinal))
             {
                 if (autonomousTurns.ContainsKey(sessionId)) return null;
                 autonomousTurns[sessionId] = (id, ++nextTurnGeneration);
                 return NativeTurn("started", null);
             }
-            if (agent == "claude-acp" && autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId.Id)
+            if (autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId.Id)
             {
                 if (kind != "async_task_state_update" || Text(update["state"]) is not ("completed" or "failed" or "stopped")) return null;
                 autonomousTurns.Remove(sessionId);
-                return NativeTurn("ended", Text(update["state"]) == "failed" ? "failed" : null);
+                return NativeTurn("ended", Text(update["state"]) switch
+                {
+                    "failed" => "failed",
+                    "stopped" when agent == "omp" => "cancelled",
+                    _ => null
+                });
             }
+            if (agent == "omp") return null;
             sessions.TryGetValue(sessionId, out var tasks);
             if (kind == "async_task_spawned")
             {
@@ -168,7 +178,7 @@ internal sealed class UpstreamAirTasks(string agent)
     {
         lock (gate)
         {
-            if (agent == "claude-acp" && !verifiedImports.Contains(sessionId)) return null;
+            if (agent == "omp" || agent == "claude-acp" && !verifiedImports.Contains(sessionId)) return null;
             var references = new JsonArray();
             if (!sessions.TryGetValue(sessionId, out var tasks)) return references;
             var tools = new HashSet<string>(StringComparer.Ordinal);
