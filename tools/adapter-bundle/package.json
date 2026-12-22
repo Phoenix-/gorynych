@@ -3,6 +3,6 @@
   "private": true,
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "https://github.com/Phoenix-/claude-agent-acp/releases/download/v0.119.2-gorynych.2/claude-agent-acp.tgz",
-    "@agentclientprotocol/codex-acp": "https://github.com/Phoenix-/codex-acp/releases/download/v2.16.2-gorynych.2/codex-acp.tgz"
+    "@agentclientprotocol/codex-acp": "https://github.com/Phoenix-/codex-acp/releases/download/v2.17.0-gorynych.1/codex-acp.tgz"
   }
 }
