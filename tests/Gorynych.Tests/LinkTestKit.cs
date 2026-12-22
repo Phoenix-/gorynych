@@ -65,6 +65,7 @@ sealed class TurnAgent(string name) : IAgentAdapter
 
     /// <summary>How many steering requests reached the agent: a lost answer is never a reason to send one again.</summary>
     public int SteersCount;
+    public Func<JsonNode?>? SteerResult { get; set; }
 
     /// <summary>Put in the IDs of its sessions (<c>turns-&lt;tag&gt;1</c>), so the service log of tests that run at once tells them apart.</summary>
     public string Tag { get; init; } = "";
@@ -160,6 +161,7 @@ sealed class TurnAgent(string name) : IAgentAdapter
                 return new JsonObject();
             case GorynychProtocol.MethodSteering:
                 Interlocked.Increment(ref SteersCount);
+                if (SteerResult is not null) return SteerResult();
                 return AcpSteering.Result(AcpSteering.Injected);
             case AcpMethods.Agent.SessionClose:
                 var closing = (string?)req.Params?["sessionId"] ?? "";

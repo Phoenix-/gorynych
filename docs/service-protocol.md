@@ -2498,8 +2498,17 @@ remain pending with a bounded reason. Delivery prompts carry `gorynych/origin: r
 `gorynych/reportDelivery` correlation, never producer `gorynych/reportId`. Their preview is at
 most 2000 UTF-16 units without splitting a scalar; the full retained body is read via read_report.
 
-The service uses a live report note for a receipt-capable headless Claude host; other routes use
-queued report turns. A no-input proof from the original attempt permits queued fallback. An
+For a running `codex` or `codex-acp` parent advertising steering, a fresh report uses
+route `steer` with `idleBehavior: "promptRequired"`. The journal records the report's
+message ID, origin, sender, delivery attempt and steered flag in the existing turn.
+Completion records adapter acceptance. It does not imply the parent acted on the report.
+On restart, a matching journal entry or replayed host acceptance settles an interrupted
+attempt. An ambiguous handoff stays uncertain without automatic resend. A definite
+refusal or idle response allows a queued report turn. Explicit mailbox delivery options
+do not change this policy.
+
+The service uses a live report note for a receipt-capable headless Claude host. Other
+routes use queued report turns. A no-input proof from the original attempt permits queued fallback. An
 ambiguous note handoff remains uncertain and is never replayed blindly.
 In-process and unsupported legacy hosts capture only the bounded text actually observed and mark
 it explicitly incomplete. If a spawned session's first prompt is proven never dispatched, its

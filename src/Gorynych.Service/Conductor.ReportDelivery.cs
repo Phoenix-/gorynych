@@ -9,6 +9,86 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
+    async Task<bool> TrySteerReportAsync(ReportInfo info, SessionUse use, JsonRpcConnection rpc, CancellationToken ct)
+    {
+        var feed = use.Feed;
+        var id = info.ReportId;
+        var parentId = info.Identity.Parent!;
+        var host = HostOf(use.Record);
+        bool Busy() => feed.TurnGate.CurrentCount == 0 || feed.AgentTurnRunning;
+        // A previously journaled queued prompt must keep its original recovery path.
+        if (info.Delivery is not null || use.Record.Agent is not ("codex" or "codex-acp") ||
+            !Busy() || !host.SteersOn(rpc)) return false;
+
+        var recipient = TakeLiveRecipient(parentId);
+        bool held = false, slot = false, started = false;
+        ReportDeliveryClaim? claim = null;
+        try
+        {
+            await recipient.Gate.WaitAsync(ct); held = true;
+            await reportDeliverySlots.WaitAsync(ct); slot = true;
+            var route = host.RouteOf(parentId);
+            if (route?.Rpc != rpc || !Busy()) return false;
+            claim = reports.ClaimDelivery(id, parentId, route.HostId, route.Generation?.Key,
+                "steer", continuation: ObserveContinuation(info.Identity.Child));
+            var envelope = ReportEnvelope(id, info.Identity.Child, claim.Continuation);
+            var meta = ReportMetadata(info, claim);
+            bool markedBefore = true; long version = 0;
+            // Called under ForwardGate immediately before the pinned write.
+            bool Start()
+            {
+                if (Draining || feed.Retired || feed.ReadOnly is not null || feed.OpenedReadOnly ||
+                    store.Get(parentId) is not { Deleted: false, Archived: false, Hold: null } ||
+                    IsStopping(use.Record.Agent)) return false;
+                reports.StartDelivery(id, claim.AttemptId);
+                started = true;
+                markedBefore = feed.MarkOtherSessionText(out version);
+                return true;
+            }
+            var result = await InsertMessageOnRouteAsync(new InsertRequest(parentId,
+                [new TextContent { Text = envelope }], claim.MessageId, new ReportInsertOrigin(),
+                InsertIdleBehavior.PromptRequired, Meta: meta), use, rpc, Start, ct);
+            if (result.Outcome is InsertOutcome.Injected or InsertOutcome.StartedNewTurn)
+            {
+                reports.SettleReportSteer(id, parentId, claim.AttemptId, injected: true);
+                return true;
+            }
+            if (started && result.Outcome == InsertOutcome.Uncertain)
+            {
+                reports.SetDisposition(id, "uncertain", "Report steer may have reached the agent; no automatic replay");
+                return true;
+            }
+            if (started)
+            {
+                reports.SettleReportSteer(id, parentId, claim.AttemptId, injected: false);
+                feed.UnmarkOtherSessionText(markedBefore, version);
+            }
+            else reports.ReleaseUnstartedDelivery(id, claim.AttemptId);
+            return false;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (claim is null) throw;
+            if (!started) reports.ReleaseUnstartedDelivery(id, claim.AttemptId, "Report steer did not start");
+            else reports.SetDisposition(id, "uncertain", "Report steer interrupted after handoff; no automatic replay");
+            return started;
+        }
+        finally
+        {
+            if (slot) reportDeliverySlots.Release();
+            if (held) recipient.Gate.Release();
+            ReleaseLiveRecipient(parentId, recipient);
+        }
+    }
+
+    JsonObject ReportMetadata(ReportInfo info, ReportDeliveryClaim claim) => new()
+    {
+        [GorynychProtocol.MetaOrigin] = "report",
+        [GorynychProtocol.MetaSender] = store.Get(info.Identity.Child) is { } source ? "child_" + source.Agent : "child_agent",
+        [GorynychProtocol.MetaFromSessionId] = info.Identity.Child,
+        [GorynychProtocol.MetaReportDelivery] = new JsonObject { ["reportId"] = info.ReportId, ["attemptId"] = claim.AttemptId },
+    };
+
     readonly ConcurrentDictionary<string, byte> reportDeliveryWorkers = new(StringComparer.Ordinal);
     readonly SemaphoreSlim reportDeliverySlots = new(8, 8);
     readonly Lock liveReportGate = new();
@@ -195,6 +275,7 @@ public sealed partial class Conductor
             Volatile.Write(ref reportRecoveryFailure, "A settled report note has newer contradictory or pending native evidence; review is required");
             return;
         }
+
         if (info.Status is "claimed" or "accepted")
             reports.SetDisposition(id, "uncertain", "Native report note is awaiting matching receipt; no automatic replay");
         if (info.Status is not ("completed" or "failed") || !reports.NoteNeedsAck(id, parent, hostId, generation, claim.AttemptId)) return;
@@ -387,6 +468,21 @@ public sealed partial class Conductor
             await ReconcileReportNoteAsync(info, note, ct);
             return;
         }
+        // A crash can land between the accepted insertion's journal append and
+        // settlement. The host can also replay that insertion after startup.
+        if (info.Status is "claimed" or "uncertain" && info.Delivery is { Route: "steer", DispatchStarted: true } steer)
+        {
+            var accepted = Feed(steer.Parent).Journal.ReadAll().OfType<JsonObject>().Any(row =>
+                (string?)row["sessionUpdate"] == "user_message_chunk" && (string?)row["messageId"] == steer.MessageId &&
+                (bool?)row["_meta"]?[GorynychProtocol.MetaSteered] == true &&
+                (string?)row["_meta"]?[GorynychProtocol.MetaOrigin] == "report" &&
+                (string?)row["_meta"]?[GorynychProtocol.MetaReportDelivery]?["reportId"] == id &&
+                (string?)row["_meta"]?[GorynychProtocol.MetaReportDelivery]?["attemptId"] == steer.AttemptId);
+            if (accepted) reports.SettleReportSteer(id, steer.Parent, steer.AttemptId, injected: true);
+            else if (info.Status == "claimed")
+                reports.SetDisposition(id, "uncertain", "Report steer interrupted after handoff; no automatic replay");
+            return;
+        }
         if (info.Status is "claimed" or "accepted")
         {
             if (info.Status == "claimed" && info.Delivery is { DispatchStarted: false } unstarted)
@@ -433,6 +529,7 @@ public sealed partial class Conductor
             using var held = use;
             var feed = use.Feed;
             if (info.Delivery?.Route != "note" && await TryLiveReportNoteAsync(info, use, ct)) return;
+            if (await TrySteerReportAsync(info, use, rpc, ct)) return;
             if (feed.TurnGate.CurrentCount == 0) reports.PendingDeliveryReason(id, "Parent has an active turn; delivery is queued");
             await feed.TurnGate.WaitAsync(ct);
             feed.Activity.Begin();
@@ -460,10 +557,8 @@ public sealed partial class Conductor
                     claim = reports.ClaimDelivery(id, parentId, route?.HostId, route?.Generation?.Key,
                         continuation: ObserveContinuation(info.Identity.Child));
                     var text = ReportEnvelope(id, info.Identity.Child, claim.Continuation);
-                    var sender = store.Get(info.Identity.Child) is { } source ? "child_" + source.Agent : "child_agent";
-                    var meta = new JsonObject { [GorynychProtocol.MetaOrigin] = "report", [GorynychProtocol.MetaSender] = sender,
-                        [GorynychProtocol.MetaFromSessionId] = info.Identity.Child, [GorynychProtocol.MetaPromptId] = claim.PromptId,
-                        [GorynychProtocol.MetaReportDelivery] = new JsonObject { ["reportId"] = id, ["attemptId"] = claim.AttemptId } };
+                    var meta = ReportMetadata(info, claim);
+                    meta[GorynychProtocol.MetaPromptId] = claim.PromptId;
                     var block = new TextContent { Text = text };
                     // A definitely unstarted retry keeps the same prompt/message/attempt IDs;
                     // do not append another visible copy if the retained journal already has it.

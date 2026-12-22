@@ -704,7 +704,7 @@ internal sealed partial class ReportStore
         ContinuationEvidence? continuation = null)
     {
         ValidateId(id);
-        if (route is not ("queued" or "note") || (route == "note" &&
+        if (route is not ("queued" or "note" or "steer") || (route == "note" &&
             (hostId is null || hostGeneration is null || envelopeDigest is null || envelopeDigest.Length != 64 ||
              !envelopeDigest.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'))))
             throw new ArgumentException("Invalid report delivery route or digest");
@@ -751,6 +751,28 @@ internal sealed partial class ReportStore
             item["delivery"]!["dispatchStarted"] = true; Save(entries);
         }
     }
+    // Only a definite no-input response can return a started steer to pending.
+    internal void SettleReportSteer(string id, string parent, string attempt, bool injected)
+    {
+        using (AcquireManifest())
+        {
+            var entries = Load(); var item = Find(entries, id);
+            var delivery = item["delivery"];
+            if ((string?)delivery?["route"] != "steer" || (string?)delivery?["attemptId"] != attempt ||
+                (string?)item["identity"]?["parent"] != parent || (bool?)delivery?["dispatchStarted"] != true)
+                throw new InvalidOperationException("Report steer claim is not current");
+            var status = (string?)item["status"];
+            if (injected && status == "completed") return;
+            if (status != "claimed" && !(injected && status == "uncertain"))
+                throw new InvalidOperationException("Report steer is not in flight");
+            item["status"] = injected ? "completed" : "pending";
+            item["reason"] = injected ? "Steering accepted by the adapter" : "Steering declined; queued for a separate turn";
+            if (injected) item["terminalAt"] = Now().ToUnixTimeMilliseconds();
+            else delivery!["dispatchStarted"] = false;
+            Save(entries);
+        }
+    }
+
     internal void ReleaseUnstartedDelivery(string id, string attempt, string? reason = null)
     {
         if (reason is not null && Utf8.GetByteCount(reason) > ReportCapture.ReasonBytes) throw new ArgumentException("Disposition reason is too long");

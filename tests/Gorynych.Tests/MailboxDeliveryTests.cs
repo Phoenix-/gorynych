@@ -1098,12 +1098,13 @@ public sealed class MailboxDeliveryTests
     }
 
     [TestMethod]
-    [DataRow("injected")]
-    [DataRow("promptRequired")]
-    [DataRow("refused")]
-    [DataRow("uncertain")]
+    [DataRow("injected", false)]
+    [DataRow("injected", true)]
+    [DataRow("promptRequired", false)]
+    [DataRow("refused", false)]
+    [DataRow("uncertain", false)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task SteeredMail_RunningTurn_HandlesOutcomeWithoutDuplicate(string outcome)
+    public async Task SteeredMail_RunningTurn_HandlesOutcomeWithoutDuplicate(string outcome, bool childDefault)
     {
         var sender = new Peer("alpha"); var target = new Peer("beta") { SupportsSteer = true };
         target.Steer = _ => outcome switch
@@ -1122,7 +1123,8 @@ public sealed class MailboxDeliveryTests
         try
         {
             await started.Task.WaitAsync(Wait);
-            var receipt = await Send(client, sender, target.Id, "correction", "steer-id", delivery: "steer");
+            if (childDefault) service.Store.Update(sender.Id, "alpha", r => r.ParentSessionId = target.Id);
+            var receipt = await Send(client, sender, target.Id, "correction", "steer-id", delivery: childDefault ? null : "steer");
             Assert.AreEqual("steer", (string?)receipt?["delivery"]);
             await LinkHarness.Until(() => !target.Steers.IsEmpty, "steer reached adapter").WaitAsync(Wait);
             if (outcome is "injected" or "uncertain")
@@ -1203,6 +1205,8 @@ public sealed class MailboxDeliveryTests
         }
         var reply = await Send(client, child, "child-default", "reply", "reply-default", reply: true);
         Assert.AreEqual("steer", (string?)reply?["delivery"]);
+        var queued = await Send(client, child, parent.Id, "separate", "child-explicit", delivery: "queue");
+        Assert.AreEqual("queue", (string?)queued?["delivery"]);
     }
 
     [TestMethod]

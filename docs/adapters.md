@@ -1034,8 +1034,6 @@ close, delete and shutdown. The service asks once per session (the overlay keeps
 ### Not done yet
 
 - Images and embedded resources in prompts.
-- A live-note path through `turn/steer` (a child's report into the parent's running turn); steering
-  itself is built ([steering.md](steering.md#codex)).
 - Pre-allowing tools, for every harness at once.
 - `thread/settings/update` (experimental) to apply an option before the next turn.
 

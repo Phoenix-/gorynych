@@ -4006,6 +4006,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal abstract record InsertOrigin;
     internal sealed record ClientInsertOrigin(ClientConnection Client, long Sequence) : InsertOrigin;
     internal sealed record MailboxInsertOrigin(string MessageReference) : InsertOrigin;
+    internal sealed record ReportInsertOrigin : InsertOrigin;
     internal enum InsertIdleBehavior { PromptRequired, StartTurn }
     internal enum InsertOutcome { Injected, StartedNewTurn, PromptRequired, Refused, Uncertain, RouteChanged }
     internal sealed record InsertRequest(string SessionId, List<ContentBlock> Blocks, string MessageId,
@@ -4080,13 +4081,13 @@ public sealed partial class Conductor : IAsyncDisposable
             ["prompt"] = new JsonArray(request.Blocks.Select(b => AcpJson.ToNode<ContentBlock>(b)).ToArray()),
         };
         var meta = forwarded["_meta"] as JsonObject ?? request.Meta?.DeepClone().AsObject() ?? [];
-        // Only conductor-created mailbox insertions may supply journal provenance.
+        // Only conductor-created mailbox and report insertions may supply journal provenance.
         meta.Remove(SteerMailboxMeta);
-        if (request.Origin is MailboxInsertOrigin && request.Meta is { } mailboxMeta)
+        if (request.Origin is (MailboxInsertOrigin or ReportInsertOrigin) && request.Meta is { } mailboxMeta)
         {
             var provenance = new JsonObject();
             foreach (var name in new[] { GorynychProtocol.MetaMailboxMessage, GorynychProtocol.MetaOrigin,
-                GorynychProtocol.MetaSender, GorynychProtocol.MetaFromSessionId })
+                GorynychProtocol.MetaSender, GorynychProtocol.MetaFromSessionId, GorynychProtocol.MetaReportDelivery })
                 if (mailboxMeta[name] is { } value) provenance[name] = value.DeepClone();
             meta[SteerMailboxMeta] = provenance;
         }
@@ -4294,6 +4295,9 @@ public sealed partial class Conductor : IAsyncDisposable
         var key = callback is not null ? callback.IdempotencyKey
             : TextOf((record["mailboxMeta"] as JsonObject)?[GorynychProtocol.MetaMailboxMessage]);
         await PublishSteeredAsync(feed, steering, messageId, hostSeq, except, new(evidence, key), callback);
+        if (record["mailboxMeta"]?[GorynychProtocol.MetaReportDelivery]?["reportId"] is JsonValue report &&
+            report.TryGetValue<string>(out var reportId) && messageId == "report-" + reportId)
+            QueueReportDelivery(reportId);
     }
 
     /// <summary>

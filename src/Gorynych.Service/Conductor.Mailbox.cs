@@ -345,8 +345,9 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "No retained message with this ID was addressed to you.");
         var target = reply ? original!.Value.Sender : targetOrMessage;
         var forcedQueue = delegation && !spawnContinuation || target.StartsWith("outside:", StringComparison.Ordinal);
+        var toParent = !reply && store.Get(sender) is { Deleted: false } source && source.ParentSessionId == target;
         var delivery = forcedQueue
-            ? "queue" : requestedDelivery ?? (reply || parentMessage || spawnContinuation ? "steer" : "queue");
+            ? "queue" : requestedDelivery ?? (reply || parentMessage || spawnContinuation || toParent ? "steer" : "queue");
         string? queueReason = forcedQueue ? "forced" : null;
         if (sender == target) throw new JsonRpcException(JsonRpcException.InvalidParams, "Send to another session, not yourself.");
         if (!reply && target.StartsWith("outside:", StringComparison.Ordinal))

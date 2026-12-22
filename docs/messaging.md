@@ -71,10 +71,14 @@ The defaults follow the sender's relation to the recipient:
 
 | Message | Default | Why |
 | --- | --- | --- |
-| `send_message` to the sender's own immediate child | `steer` | the child's work is the parent's assignment; a correction is about that work |
+| `send_message` between an immediate parent and child, in either direction | `steer` | corrections and progress updates belong to the work in progress |
 | `reply_message` | `steer` | the recipient asked; its running work is usually waiting for the answer |
 | any other `send_message`, from a session or an outside agent | `queue` | a new request from someone else gets its own turn and its own [peer-turn result](delegation-and-task-lifecycle.md#peer-turn-results) |
-| a machine peer's message, a service notice, a coordinator inbox batch, a child's report | `queue`, not selectable | unchanged by this work; a report into the parent's running turn is the separate live-note path ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)) |
+| a machine peer's message, a service notice, a coordinator inbox batch | `queue`, not selectable | separate service turns |
+
+Automatic child reports have their own delivery policy. A busy Codex parent can receive
+the report through steering, and headless Claude can receive a live report note.
+See [report delivery](service-protocol.md#reports).
 
 A sender may still pass `steer` to a peer, saying the message concerns the recipient's
 current work. The message then has no turn of its own, so it gets no automatic peer-turn
