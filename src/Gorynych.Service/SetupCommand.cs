@@ -165,25 +165,26 @@ internal static class SetupCommand
             {
                 try
                 {
-                    var existing = await actions.FindZedAsync(ct);
-                    forkFound = existing is not null;
-                    var portable = actions.Windows && existing is not null && !actions.ZedInstalled(existing);
-                    var migrate = portable && string.Equals(Path.GetFullPath(Path.GetDirectoryName(existing!)!),
-                        Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase);
-                    if (actions.Windows && existing is not null)
-                        output.WriteLine(portable ? "Zed fork is portable: " + existing + "; update it manually." : "Zed fork already installed: " + existing);
-                    if (actions.Windows && (existing is null || migrate))
+                    var found = (await actions.FindZedAsync(ct)).Where(c => c.Path is not null).ToArray();
+                    forkFound = found.Length > 0;
+                    var installed = found.FirstOrDefault(c => (string?)c.Details?["kind"] == "installed");
+                    var portable = found.Where(c => (string?)c.Details?["kind"] == "portable").Select(c => c.Path!).ToArray();
+                    if (actions.Windows && installed is not null) output.WriteLine("Zed fork already installed: " + installed.Path);
+                    if (actions.Windows && installed is null)
                     {
+                        var migrateInPlace = portable.Any(p => string.Equals(Path.GetFullPath(Path.GetDirectoryName(p)!), Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase));
                         output.WriteLine("Download the Zed fork nightly and install to " + actions.ZedDestination);
-                        if (defaults || await ConfirmAsync(input, output, portable ? "Migrate the portable Zed fork" : "Download and install the Zed fork", true, ct))
+                        if (defaults || await ConfirmAsync(input, output, portable.Length > 0 ? "Migrate to the installed Zed fork" : "Download and install the Zed fork", true, ct))
                         {
-                            var result = await actions.InstallZedAsync(portable, output, ct);
+                            var result = await actions.InstallZedAsync(migrateInPlace, output, ct);
                             if (result.Error is not null) { output.WriteLine(result.Error); return result.Code; }
-                            changed = true; output.WriteLine("Zed fork installed.");
-                            forkFound = true;
+                            changed = true; output.WriteLine("Zed fork installed."); forkFound = true;
+                            portable = portable.Where(p => !string.Equals(Path.GetFullPath(Path.GetDirectoryName(p)!), Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase)).ToArray();
                         }
-                        else output.WriteLine("Zed fork skipped.");
+                        else { output.WriteLine("Zed fork skipped."); portable = []; }
                     }
+                    if (actions.Windows && (installed is not null || forkFound))
+                        foreach (var copy in portable) output.WriteLine("Portable Zed fork can be deleted: " + copy);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
                 {

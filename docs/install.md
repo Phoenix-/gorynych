@@ -119,8 +119,9 @@ brackets:
 5. **Zed fork.** If it is not found, offer to download and verify the nightly installer from
    [Phoenix-/zed](https://github.com/Phoenix-/zed/releases/tag/nightly). It installs to
    `%LOCALAPPDATA%\Programs\Zed Gorynych`, creates a Start menu shortcut and updates itself.
-   Setup offers to migrate a portable fork in that folder; close Zed first. A portable fork
-   elsewhere is reported and must be updated manually. Stock Zed is not replaced.
+   Setup detects an installed fork independently of portable copies. If only portable copies
+   exist, setup offers migration; the standard folder is upgraded in place. Copies elsewhere
+   are left untouched and can be deleted after installation. Close Zed first. Stock Zed is not replaced.
 6. **Zed entries.** Offer to add the chosen agents to Zed's `settings.json` as
    `Gorynych: <Agent>` entries. When the Phoenix fork is detected or just installed, the same
    prompt offers to set `feature_flags.acp-beta` to `"on"` if absent. This enables ACP v2
