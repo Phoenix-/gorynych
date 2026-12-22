@@ -158,7 +158,7 @@ public sealed class OmpAdapterTests
     [TestMethod]
     public void LaunchModes_KeepPoliciesAndAppendPeerInstructions()
     {
-        Assert.AreEqual("mcp:\n  shared: false\ndisplay:\n  shellVisualization: false\n", OmpLaunch.Overlay);
+        Assert.AreEqual("mcp:\n  shared: false\ndisplay:\n  shellVisualization: false\nacp:\n  asyncJobTurns: true\n", OmpLaunch.Overlay);
         Assert.IsFalse(OmpLaunch.Overlay.Contains("approval", StringComparison.Ordinal));
         var path = Path.Combine("data", "gorynych.yml");
         var asking = OmpLaunch.Arguments(path, "Peer text");

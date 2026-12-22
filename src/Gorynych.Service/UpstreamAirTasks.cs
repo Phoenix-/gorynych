@@ -48,7 +48,6 @@ internal sealed class UpstreamAirTasks(string agent)
             },
         };
         if (agent == "claude-acp") meta["terminal_output"] = true;
-        if (agent == "omp") meta["omp/asyncJobTurns"] = true;
         return meta;
     }
 

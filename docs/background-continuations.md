@@ -133,10 +133,11 @@ Auxiliary requests for suggestions or titles do not prove result consumption.
 
 An ACP v1 host can represent an agent-initiated turn with the
 [AIR async tasks convention](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.119.1/docs/air-extensions.md#autonomous-turn).
-For OMP the host advertises both AIR v1 `asyncTasks` and
-`clientCapabilities._meta["omp/asyncJobTurns"]: true`. The latter opts in to
-model calls for waking job results delivered after the prompt returns.
-The OMP fork requires both capabilities. Stock OMP ignores the opt-in.
+Gorynych advertises JetBrains Air v1 `asyncTasks` in the client capabilities.
+The OMP fork confirms it in `initialize.result._meta.jetbrains.air` when the
+operator enables `acp.asyncJobTurns` (off by default). Gorynych enables it
+in the per-launch `--config` overlay. Project settings and client metadata
+alone cannot authorize extra model calls. Clients need no OMP-specific field.
 
 Only live `taskType: "turn"` announcements with an `autonomous-turn-` ID
 open a turn. A matching terminal state closes it. Stop uses `session/cancel`.

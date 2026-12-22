@@ -98,7 +98,7 @@ public sealed class UpstreamAirTasksTests
         switch (req.Method)
         {
             case AcpMethods.Agent.Initialize:
-                if (name == "omp") Assert.IsTrue((bool?)req.Params?["clientCapabilities"]?["_meta"]?["omp/asyncJobTurns"] == true);
+                if (name == "omp") Assert.IsNull(req.Params?["clientCapabilities"]?["_meta"]?["omp/asyncJobTurns"]);
                 var air = req.Params?["clientCapabilities"]?["_meta"]?["jetbrains"]?["air"];
                 Assert.AreEqual(1, (int?)air?["version"]);
                 Assert.IsTrue(air?["capabilities"] is JsonArray caps && caps.Any(v => (string?)v == "asyncTasks"));
