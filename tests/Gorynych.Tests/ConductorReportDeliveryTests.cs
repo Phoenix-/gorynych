@@ -140,6 +140,54 @@ public sealed class ConductorReportDeliveryTests
     }
 
     [TestMethod]
+    [DataRow("spawn")]
+    [DataRow("delegation")]
+    public async Task ReportShowsMatchingAssignmentStatusIndependentlyOfScheduledWork(string source)
+    {
+        var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
+        await service.StartupReportRecovery.WaitAsync(Wait);
+        const string assignment = "during-prompt";
+        string generation;
+        if (source == "spawn")
+        {
+            service.Store.CommitSpawnAssignment(child, assignment);
+            generation = (string)service.Store.FindSpawnAssignment(assignment, child)!["generation"]!;
+        }
+        else
+        {
+            service.ReplyMailbox.Accept(assignment, parent, child, "work", delegation: true);
+            service.ReplyMailbox.MarkStarted(assignment, child); service.ReplyMailbox.MarkDelivered(assignment, child);
+            generation = (string)service.ReplyMailbox.FindAssignment(assignment, child)!["generation"]!;
+        }
+        var identity = new ReportIdentity("prompt:work", child, parent, source == "spawn" ? ReportCause.Spawn : ReportCause.Delegation,
+            "prompt-work", assignment, "message", AssignmentGeneration: generation);
+        var id = service.ReportStorage.Reserve(identity).ReportId;
+        Assert.IsNull(service.ReportAssignmentStatus(identity));
+        if (source == "spawn")
+            service.Store.TransitionSpawnAssignment(child, assignment, child, 1, "finish", "completed", "private summary", generation: generation);
+        else
+            service.ReplyMailbox.TransitionAssignmentWithChange(assignment, child, 1, "finish", "completed", "private summary", generation: generation);
+        Assert.IsNull(service.ReportAssignmentStatus(identity with { AssignmentGeneration = "other" }));
+        Assert.IsNull(service.ReportAssignmentStatus(identity with { Parent = "other" }));
+        Assert.IsNull(service.ReportAssignmentStatus(identity with { Child = "other" }));
+        using (var capture = service.ReportStorage.OpenCapture(id))
+        { capture.Append("answer"); capture.Seal("ended"); service.ReportStorage.Commit(id, capture); }
+        service.ReportStorage.AcknowledgeProducer(id);
+        var claim = service.ReportStorage.ClaimDelivery(id, parent, null, null, continuation: ContinuationEvidence.Schedule,
+            assignmentStatus: service.ReportAssignmentStatus(identity));
+        Assert.AreEqual("completed", claim.AssignmentStatus);
+        var text = service.ReportEnvelope(id, child);
+        StringAssert.Contains(text, "Assignment status at report preparation: completed");
+        StringAssert.Contains(text, "continuation at report preparation: armed");
+        Assert.IsFalse(text.Contains("not assignment completion") || text.Contains("private summary"));
+        Assert.AreEqual(text, service.ReportEnvelope(id, child, ContinuationEvidence.Unknown, "cancelled"));
+    }
+
+    [TestMethod]
     public async Task HeldParentDoesNotReceiveReportUntilPrompt()
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);

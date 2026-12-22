@@ -24,6 +24,7 @@ public sealed partial class Conductor
         ["receiptAckPending"] = delivery.ReceiptAckPending, ["receiptConflict"] = delivery.ReceiptConflict,
         ["receiptReleaseReason"] = delivery.ReceiptReleaseReason,
         ["continuation"] = delivery.Continuation?.Diagnostic(),
+        ["assignmentStatus"] = delivery.AssignmentStatus,
     };
 
     static (string? Cursor, int Limit) ReportQuery(JsonRpcRequest request, bool read)
@@ -139,8 +140,26 @@ public sealed partial class Conductor
         }
     }
 
+    // A service-started turn reserves its report before the child can close the
+    // assignment. Freeze the independently recorded state on the delivery attempt.
+    internal string? ReportAssignmentStatus(ReportIdentity identity)
+    {
+        if (identity.AssignmentOutcome is not null || identity.AssignmentId is not { } id ||
+            identity.AssignmentGeneration is not { } generation || identity.Parent is not { } parent) return null;
+        try
+        {
+            var state = store.Get(identity.Child)?.SpawnAssignment;
+            if ((string?)state?["assignmentId"] != id) state = mailbox.FindAssignment(id, parent);
+            if ((string?)state?["generation"] != generation || (string?)state?["parent"] != parent ||
+                (string?)state?["child"] != identity.Child) return null;
+            return (string?)state?["status"] is "completed" or "failed" or "blocked" or "cancelled" ? (string?)state["status"] : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or
+            ArgumentException or KeyNotFoundException or System.Text.Json.JsonException) { return null; }
+    }
+
     // Both queued and receipt-backed live delivery use the same bounded envelope.
-    internal string ReportEnvelope(string id, string peer, ContinuationEvidence? continuation = null)
+    internal string ReportEnvelope(string id, string peer, ContinuationEvidence? continuation = null, string? assignmentStatus = null)
     {
         var page = reports.Read(id, peer, limit: 16384);
         var preview = reports.Preview(id, peer);
@@ -153,12 +172,16 @@ public sealed partial class Conductor
         var origin = page.Identity.Cause == ReportCause.Native
             ? "The agent started this turn itself, not in reply to a parent message. " : "";
         if (page.SharedSteerUnconfirmed) origin += "Your message was journaled into this peer-started turn; its receipt by the agent is not confirmed. ";
+        var status = page.Delivery is null ? assignmentStatus : page.Delivery.AssignmentStatus;
+        if (status is not null)
+            origin += $"Assignment status at report preparation: {status}. Use read_assignment for the current status and summary. ";
         if ((page.Delivery?.Continuation ?? continuation) is { } observation)
             origin += observation.Guidance();
         if (page.Identity.AssignmentOutcome is { } assignmentOutcome)
             origin += $"Assignment outcome: {assignmentOutcome}; summary: {page.Identity.AssignmentSummary}. ";
         return $"[Report · from session_id {page.Identity.Child} · your child session · report_id {id}] " + origin +
-            $"Per-turn result; not assignment completion. Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +
+            (status is null ? "Per-turn result; not assignment completion. " : "Per-turn result. ") +
+            $"Cause: {page.Identity.Cause}; assignment: {page.Identity.AssignmentId ?? "unknown"}; " +
             $"message: {page.Identity.MessageId ?? "unknown"}; native outcome: {page.NativeOutcome}; " +
             (page.NativeOutcome is "cancelled" or "interrupted" ? $"cancelReason: {page.CancelReason}; " : "") + $"native error: {page.Error ?? "none"}. " +
             inserted + $"Has text: {preview.HasText}; preview truncated: {preview.Truncated}; " +

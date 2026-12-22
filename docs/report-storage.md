@@ -29,6 +29,15 @@ result. A retry of the same attempt preserves the observation so the journaled
 prompt and the live note digest remain reproducible. Older claims can omit it.
 No job IDs, tool text or timer prompts are copied into this field.
 
+For a report without a captured assignment outcome, the delivery attempt can
+also record `assignmentStatus` (completed, failed, blocked or cancelled).
+The lookup matches the retained assignment ID, generation, parent and child.
+A child can close its assignment during the service-started turn, after report
+reservation. The parent then sees the recorded status alongside session-wide
+continuation evidence, even if a separate timer is still armed. No assignment
+summary is copied. Read the assignment for current state. Queued, steered and
+live-note retries reuse the original snapshot, including its absence.
+
 Assignment reads expose the most recently reserved published, non-legacy report with the exact
 assignment ID, generation, parent and child, including direct user turns linked to an open
 spawn assignment. A reserved but unpublished report is not returned. This projection does not
