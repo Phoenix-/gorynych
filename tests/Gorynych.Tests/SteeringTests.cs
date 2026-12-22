@@ -259,7 +259,7 @@ public sealed class SteeringTests
         await using var client = await TestClient.ConnectAsync(conductor);
         var parent = await NewAsync(client, "claude-acp"); var child = await NewAsync(client, "claude-acp");
         conductor.Store.Update(child, "claude-acp", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        conductor.Store.Update(parent, "claude-acp", r => r.Archived = true);
+        conductor.Store.Update(parent, "claude-acp", r => r.Hold = new SessionHold());
         var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = child, Prompt = [new TextContent { Text = "work" }] });
         try
@@ -312,7 +312,7 @@ public sealed class SteeringTests
         await using var client = await TestClient.ConnectAsync(conductor);
         var parent = await NewAsync(client, name); var child = await NewAsync(client, name);
         conductor.Store.Update(child, name, r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        conductor.Store.Update(parent, name, r => r.Archived = true);
+        conductor.Store.Update(parent, name, r => r.Hold = new SessionHold());
         conductor.BeforeSteerJournalCallbackForTests = () =>
         {
             release.TrySetResult(); inCallback.TrySetResult();
@@ -392,7 +392,7 @@ public sealed class SteeringTests
         hosts.Service = conductor;
         await using var client = await TestClient.ConnectAsync(conductor);
         var parent = await NewAsync(client, "claude");
-        conductor.Store.Update(parent, "claude", r => r.Archived = true);
+        conductor.Store.Update(parent, "claude", r => r.Hold = new SessionHold());
         var firstChild = await NewAsync(client, "claude");
         var secondChild = await NewAsync(client, "claude");
         foreach (var child in new[] { firstChild, secondChild })

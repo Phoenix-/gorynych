@@ -101,7 +101,7 @@ public sealed partial class Conductor
     {
         try
         {
-            int pending = 0, blocked = 0, uncertain = 0, failed = 0, archived = 0, unavailable = 0, ackPending = 0, receiptConflict = 0;
+            int pending = 0, blocked = 0, uncertain = 0, failed = 0, unavailable = 0, ackPending = 0, receiptConflict = 0;
             var reasons = new JsonArray();
             string? cursor = null;
             do
@@ -116,7 +116,6 @@ public sealed partial class Conductor
                         pending++;
                         var recipient = report.Identity.Parent is { } parentId ? store.Get(parentId) : null;
                         if (recipient is null || recipient.Deleted) { blocked++; unavailable++; }
-                        else if (recipient.Archived) { blocked++; archived++; }
                     }
                     else if (report.Status == "uncertain") uncertain++;
                     else if (report.Status == "failed") failed++;
@@ -130,7 +129,7 @@ public sealed partial class Conductor
                 }
             } while (cursor is not null);
             return new JsonObject { ["pending"] = pending, ["blocked"] = blocked, ["uncertain"] = uncertain, ["failed"] = failed,
-                ["blockedReasons"] = new JsonObject { ["recipientArchived"] = archived, ["recipientUnavailable"] = unavailable }, ["reasons"] = reasons,
+                ["blockedReasons"] = new JsonObject { ["recipientArchived"] = 0, ["recipientUnavailable"] = unavailable }, ["reasons"] = reasons,
                 ["receiptAckPending"] = ackPending, ["receiptConflict"] = receiptConflict,
                 ["note"] = "Live note completion requires matching native receipt evidence; unresolved handoffs are not replayed." };
         }

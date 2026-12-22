@@ -220,7 +220,7 @@ public sealed class AssignmentDiagnosticsTests
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = report; });
-        service.Store.Update(parent, "kimi", r => r.Archived = true);
+        service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold());
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         agent.BeforePrompt = async id => { if (id == child) { entered.TrySetResult(); await release.Task.WaitAsync(Wait); } };
@@ -307,7 +307,7 @@ public sealed class AssignmentDiagnosticsTests
         {
             var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
             service.Store.Update(child, "codex", r => { r.ParentSessionId = parent; r.ReportToParent = false; });
-            service.Store.Update(parent, "codex", r => r.Archived = true);
+            service.Store.Update(parent, "codex", r => r.Hold = new SessionHold());
             var token = service.Store.Get(parent)!.PeerToken;
             async Task<JsonNode?> Read() => await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment,
                 new JsonObject { ["source"] = "delegation", ["assignmentId"] = "strict-idle", ["_meta"] = new JsonObject

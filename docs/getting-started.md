@@ -350,7 +350,7 @@ Every session gets a `gorynych` MCP server with these tools:
   you first, in the asking session's thread.
 - `reply_message`: reply to a received message; no reply is required for every message.
 - `archive_session` and `restore_session`: hide a session from the lists or bring it back,
-  without asking you; nothing in it is lost.
+  without asking you. New prompts, local messages and child reports automatically bring it back.
 - `spawn_session`: start a child session in another agent. When you ask for it yourself, in
   your own message, it starts right away; any other spawn (one the agent proposes, or one in a
   turn that another session's question or report came into) you approve first. The child starts in its agent's default

@@ -834,7 +834,7 @@ public sealed partial class ClientV2FaceTests
         await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
         await using var client = await ConnectAsync(service, 2, ct);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
-        service.Store.Update("parent", "claude", record => record.Archived = true);
+        service.Store.Update("parent", "claude", record => record.Hold = new SessionHold());
         service.Store.Update(Session, "claude", record => { record.ParentSessionId = "parent"; record.ReportToParent = true; });
         service.ReportStorage.BeforePublishForTests = _ => throw new IOException("report reserve fault");
 
@@ -934,7 +934,7 @@ public sealed partial class ClientV2FaceTests
         await using var client = await ConnectAsync(service, 2, ct);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
             new JsonObject { ["cwd"] = Path.GetTempPath(), ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name } }, ct);
-        service.Store.Update("parent", name, r => { r.Archived = true; r.Draft = false; });
+        service.Store.Update("parent", name, r => { r.Hold = new SessionHold(); r.Draft = false; });
         service.Store.Update(Session, name, r => { r.ParentSessionId = "parent"; r.ReportToParent = true; r.Draft = false; });
 
         var host = service.Agents[name];

@@ -423,6 +423,12 @@ public sealed partial class Conductor
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException) { throw MailboxInputError(e); }
         finally { forward?.Release(); }
+        // The message is durable. A visibility update must not strand it or invite a resend.
+        if (recipientHost is not null)
+        {
+            try { await RestoreForInputAsync(Feed(target), CancellationToken.None); }
+            catch (Exception e) { ServiceLog.Warn($"{target}: could not restore after accepting mail: {e.Message}"); }
+        }
         QueueMailbox(target);
         if ((string?)mailbox.Find(requestId)?["delivery"] == "steer") QueueMailboxSteer(target);
         var accepted = mailbox.Find(requestId);
@@ -652,7 +658,7 @@ public sealed partial class Conductor
     }
 
     IReadOnlyList<JsonObject> ReadManagedQueue(string recipient, int limit) =>
-        mailbox.ReadManagedQueue(recipient, limit, includeNotices: store.Get(recipient)?.Archived != true);
+        mailbox.ReadManagedQueue(recipient, limit);
 
     sealed class PeerAdmissionDeferredException : Exception;
 
@@ -793,6 +799,7 @@ public sealed partial class Conductor
         var sender = (string)item["sender"]!;
         var id = (string)item["id"]!;
         using var use = await UseAsync(recipient, ct);
+        if (item["machineOrigin"] is null) await RestoreForInputAsync(use.Feed, ct);
         var rpc = (await EnsureLiveAsync(use.Record, ct)).Item1;
         var feed = use.Feed;
         {
@@ -965,7 +972,7 @@ public sealed partial class Conductor
             {
                 BeforeCoordinatorArchiveWaitForTests?.Invoke();
                 await archiveGate.WaitAsync(ct); archiveHeld = true;
-                if (store.Get(recipient)?.Archived == true) return;
+                await SetArchivedLockedAsync(feed, false);
             }
             if (!forwardHeld) { await feed.ForwardGate.WaitAsync(ct); forwardHeld = true; }
             try

@@ -22,7 +22,7 @@ public sealed class DirectReportDeliveryTests
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var other = await HostTests.NewSession(client);
         await HostTests.Prompt(client, parent, "parent");
-        service.Store.Update(parent, "kimi", r => r.Archived = true);
+        service.Store.Update(parent, "kimi", r => r.Hold = new SessionHold());
         var spawned = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSpawn, new JsonObject { ["agent"] = "kimi", ["prompt"] = "first",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent] } }).WaitAsync(Wait);
         var child = (string)spawned!["sessionId"]!; var assignment = (string)spawned["assignmentId"]!;
@@ -73,17 +73,18 @@ public sealed class DirectReportDeliveryTests
         var directory = TestDirs.New(); var agent = new TurnAgent("turns");
         var first = TestDirs.Conductor(directory, agent); var client = await TestClient.ConnectAsync(first);
         var grandparent = await HostTests.NewSession(client); var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        first.Store.Update(grandparent, "turns", r => r.Archived = true);
-        first.Store.Update(parent, "turns", r => { r.Archived = true; r.ParentSessionId = grandparent; r.ReportToParent = true; });
+        first.Store.Update(grandparent, "turns", r => r.Hold = new SessionHold());
+        first.Store.Update(parent, "turns", r => { r.Hold = new SessionHold(); r.ParentSessionId = grandparent; r.ReportToParent = true; });
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         await HostTests.Prompt(client, child, "direct restart work");
         var id = first.ReportStorage.List(child).Items.Single().ReportId;
-        await Until(() => first.ReportStorage.GetReport(id).DispositionReason?.Contains("archived") == true, "parent blocked");
+        await Until(() => first.ReportStorage.GetReport(id).DispositionReason?.Contains("held") == true, "parent blocked");
         await first.DisposeAsync(); await client.DisposeAsync();
         await using var next = TestDirs.Conductor(directory, agent);
         await using var nextClient = await TestClient.ConnectAsync(next);
         Assert.AreEqual("pending", next.ReportStorage.GetReport(id).Status);
-        await nextClient.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
+        next.Store.Update(parent, "turns", r => r.Hold = null);
+        next.QueueReportDeliveries(parent);
         await Until(() => next.ReportStorage.GetReport(id).Status == "completed", "direct report delivered after restart");
         Assert.AreEqual(0, next.ReportStorage.List(grandparent).Items.Count, "delivery is not a new child report");
         Assert.AreEqual(1, agent.Prompts.Count(x => x == "direct restart work"));
@@ -97,7 +98,7 @@ public sealed class DirectReportDeliveryTests
         var agent = new TurnAgent("turns"); await using var service = TestDirs.Conductor(TestDirs.New(), agent);
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         var nativeError = oversized ? new string('x', 600) : "native direct failure";
         agent.During = (_, _, _) => Task.FromException(new JsonRpcException(JsonRpcException.InternalError, nativeError));
@@ -118,7 +119,7 @@ public sealed class DirectReportDeliveryTests
         var directory = TestDirs.New(); var agent = new TurnAgent("turns");
         var first = TestDirs.Conductor(directory, agent); var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        first.Store.Update(parent, "turns", r => { r.Archived = true; r.Draft = false; });
+        first.Store.Update(parent, "turns", r => { r.Hold = new SessionHold(); r.Draft = false; });
         first.Store.Update(child, "turns", r => { r.Draft = false; r.ParentSessionId = parent; r.ReportToParent = true; });
         first.Store.Flush();
         first.Feed(child).Journal.BeforeWrite = updates =>
@@ -152,7 +153,7 @@ public sealed class DirectReportDeliveryTests
         var agent = new TurnAgent("turns"); await using var service = TestDirs.Conductor(TestDirs.New(), agent);
         Assert.IsNull(service.Hosts); await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         service.ReportStorage.BeforePublishForTests = _ => throw new IOException("reserve fault");
         await Assert.ThrowsExactlyAsync<JsonRpcException>(async () => await HostTests.Prompt(client, child, "blocked").WaitAsync(Wait));

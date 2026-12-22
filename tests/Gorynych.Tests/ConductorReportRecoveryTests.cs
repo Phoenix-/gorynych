@@ -18,7 +18,7 @@ public sealed class ConductorReportRecoveryTests
     {
         var directory = TestDirs.New();
         var sessions = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json")));
-        sessions.Update("parent", "turns", r => { r.Archived = true; r.Cwd = directory; });
+        sessions.Update("parent", "turns", r => { r.Hold = new SessionHold(); r.Cwd = directory; });
         sessions.Update("child", "turns", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; r.Cwd = directory; });
         sessions.Flush();
         var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(directory, "mailbox.json")));
@@ -92,7 +92,7 @@ public sealed class ConductorReportRecoveryTests
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         var prompt = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = child,
             ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }) });
         await LinkHarness.Until(() => agent.Prompts.Contains("work"), "native turn started").WaitAsync(Wait);
@@ -135,7 +135,7 @@ public sealed class ConductorReportRecoveryTests
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         var prompt = HostTests.Prompt(client, child, "busy");
         try
         {
@@ -159,7 +159,7 @@ public sealed class ConductorReportRecoveryTests
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         var prompt = HostTests.Prompt(client, child, "work");
         await LinkHarness.Until(() => agent.Prompts.Contains("work"), "native turn started").WaitAsync(Wait);
         var id = first.ReportStorage.Recoverable().Items.Single().ReportId;
@@ -228,7 +228,7 @@ public sealed class ConductorReportRecoveryTests
         var sessions = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json")));
         var reports = ReportStore.ForDataDirectory(directory);
         const string child = "probe-child", parent = "probe-parent", prompt = "probe-prompt";
-        sessions.Update(parent, "turns", r => { r.Archived = true; r.Cwd = Path.GetTempPath(); });
+        sessions.Update(parent, "turns", r => { r.Hold = new SessionHold(); r.Cwd = Path.GetTempPath(); });
         sessions.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; r.Cwd = Path.GetTempPath(); });
         sessions.Flush();
         var hostId = "probe-" + Guid.NewGuid().ToString("N");
@@ -314,7 +314,7 @@ public sealed class ConductorReportRecoveryTests
         var first = hosts.Conductor(directory, agent); hosts.Service = first; var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         if (journalFault)
             first.Feed(child).Journal.BeforeWrite = updates =>
             {
@@ -350,7 +350,7 @@ public sealed class ConductorReportRecoveryTests
         var first = hosts.Conductor(directory, agent); hosts.Service = first; var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         agent.During = (_, _, _) =>
         {
             first.ReportStorage.BeforePublishForTests = rows =>
@@ -382,7 +382,7 @@ public sealed class ConductorReportRecoveryTests
         await using var service = hosts.Conductor(directory, agent); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service);
         var grandparent = await HostTests.NewSession(client); var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        service.Store.Update(grandparent, "turns", r => r.Archived = true);
+        service.Store.Update(grandparent, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(parent, "turns", r => { r.ParentSessionId = grandparent; r.ReportToParent = true; });
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -416,7 +416,7 @@ public sealed class ConductorReportRecoveryTests
         var hosts = new InProcessHosts(_ => agent) { CaptureReports = false };
         var first = hosts.Conductor(directory, agent); hosts.Service = first; var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         var rpc = first.Agents["turns"].RouteOf(child)!.Rpc;
         var oldPrompt = rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = child,
@@ -444,7 +444,7 @@ public sealed class ConductorReportRecoveryTests
             Hosts = hosts, HostToken = InProcessHosts.Token, JournalMaxEntries = 16 }, [agent]);
         var first = NewService(); hosts.Service = first; var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         await HostTests.Prompt(client, child, "work").WaitAsync(Wait);
         var report = first.ReportStorage.List(child).Items.Single(); Assert.IsTrue(report.EndJournaled);
@@ -467,7 +467,7 @@ public sealed class ConductorReportRecoveryTests
         await using var service = hosts.Conductor(directory, agent); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         agent.During = (_, _, _) =>
         {
@@ -640,7 +640,7 @@ public sealed class ConductorReportRecoveryTests
         await using var service = hosts.Conductor(directory, agent); hosts.Service = service;
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         service.Store.Flush();
         // This second conductor has its own empty admittedReports and independent store instance.
@@ -713,7 +713,7 @@ public sealed class ConductorReportRecoveryTests
         var first = new Conductor(new ConductorOptions { DataDirectory = directory, ServiceId = "note-process" }, [agent]);
         await first.BackgroundTurnsIdleAsync().WaitAsync(Wait);
         const string child = "probe-child", parent = "probe-parent";
-        first.Store.Update(parent, "turns", r => { r.Archived = true; r.Draft = false; r.Cwd = Path.GetTempPath(); });
+        first.Store.Update(parent, "turns", r => { r.Hold = new SessionHold(); r.Draft = false; r.Cwd = Path.GetTempPath(); });
         first.Store.Update(child, "turns", r => { r.Draft = false; r.Cwd = Path.GetTempPath(); });
         var id = first.ReportStorage.Reserve(new ReportIdentity("note-process-" + settled, child, parent, ReportCause.User, "source")).ReportId;
         using (var capture = first.ReportStorage.OpenCapture(id)) { capture.Append("immutable host result"); capture.Seal("ended"); first.ReportStorage.Commit(id, capture); }
