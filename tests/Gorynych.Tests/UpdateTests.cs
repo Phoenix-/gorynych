@@ -108,6 +108,21 @@ public sealed class UpdateTests
             TestDirs.New(), hooks, CancellationToken.None);
 
     [TestMethod]
+    public async Task UnchangedAdapterFilesStayInPlaceAndDamagedOnesAreRepaired()
+    {
+        var install = NewInstall();
+        var root = Directory.CreateDirectory(Path.Combine(install, "adapters", "revision")).FullName;
+        var node = Path.Combine(root, "node.exe");
+        File.WriteAllBytes(node, [1]);
+        File.WriteAllBytes(Path.Combine(root, "entry.js"), [2]);
+        var package = Package(extra: new() { ["adapters/revision/node.exe"] = [1], ["adapters/revision/entry.js"] = [3] });
+        using var held = File.OpenRead(node);
+        Assert.AreEqual(0, await Run(package, install, NoService()));
+        Assert.AreEqual(0, Directory.GetFiles(root, "node.exe.*.old").Length);
+        Assert.AreEqual(3, (int)File.ReadAllBytes(Path.Combine(root, "entry.js"))[0]);
+    }
+
+    [TestMethod]
     public async Task RefusedRestart_KeepsTheUpdatedFiles()
     {
         var install = NewInstall();

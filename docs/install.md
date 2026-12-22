@@ -2,11 +2,27 @@
 
 **Status:** `doctor`, `setup` and the Windows one-command installation script are built.
 
-Why: since the agents moved to the upstream ACP adapters, a working setup takes several
-manual steps spread over [getting-started.md](getting-started.md). You install Gorynych from a
-zip, register the logon task, install Node and two npm adapters at checked versions, install the
-Zed fork, and add the agent entries to Zed. Each step can fail in its own way: an outdated
-service, a missing adapter, a stuck RDP session that keeps the logon task from starting.
+The Windows x64 archive includes the Phoenix- Claude and Codex ACP forks, their dependencies
+and private Node.js under `adapters/<revision>`. The native CLIs still come from PATH.
+See [getting started](getting-started.md) for the manual steps.
+
+CI publishes the Windows service with `-p:RequireAdapterBundle=true`. Even if the entire
+`adapters` folder is missing, the distribution reports a damaged installation and skips npm.
+CI runs `npm ci --omit=optional --ignore-scripts --no-bin-links` in `tools/adapter-bundle`.
+The lockfile pins the GitHub release archives and their transitive dependencies by integrity.
+`build.mjs` verifies the Node archive SHA256 and copies the runtime, license and production
+files without the optional CLI binaries. To refresh, update the release URLs and lockfile
+or the Node version and digest, then synchronize the pins in `CheckedVersions.cs`.
+The revision uses the first 16 hex digits of SHA256 over the Node version, LF and LF-normalized
+lockfile. Updates reuse identical files and retain earlier revisions for live hosts.
+CI extracts the finished zip and checks doctor and ACP initialization with fake CLIs and an empty PATH.
+Each revision contains `THIRD-PARTY-NOTICES.md` and the original license files. The npm packages
+for Standard Webhooks and the Codex launcher omit files from their source trees. Review the
+supplemental copies in `tools/adapter-bundle` when changing those versions. The build checks
+the pins and license files, and the smoke test verifies the links after extraction.
+Earlier revisions are retained even after rollback cleanup. A host may still need files from
+its own revision after a service restart. Cleanup does not infer that a folder is unused
+from the absence of a running Node process.
 
 ## Shape
 
@@ -63,8 +79,9 @@ Run `Gorynych.Service doctor` for the local installation, harnesses, clients and
 session, or add `--json` for a JSON object with a `checks` array. `--verbose` includes the
 logon task arguments in text output; JSON always includes them. Checks are read-only and
 never inspect authentication. Windows-only checks are reported as `skip` on other systems.
-Doctor asks the service for read-only status with a bounded deadline and reads npm's version
-from its package metadata without starting npm. Zed discovery checks known install folders and
+Doctor asks the service for read-only status with a bounded deadline. It probes the private
+Node and adapters and skips npm in a bundled installation. Without a bundle it reads npm's
+version from package metadata. Zed discovery checks known install folders and
 a bounded set of running processes. A missing registered task
 executable is reported as a failure.
 
@@ -105,7 +122,8 @@ brackets:
    settings only after the service has recognized the folder; otherwise it skips the settings write
    and leaves the task allowlist in place. It refuses a relative task `--data` because the task's working directory may differ.
    An empty selection leaves the file alone; a service restart applies changes.
-3. **Adapters.** For a chosen ACP agent whose adapter is missing or at another version, offer
+3. **Adapters.** Bundled installations skip npm even if diagnosis was skipped or a file is missing.
+   Only builds without the bundle offer the following for missing or outdated adapters:
    `npm install -g <package>@<checked version>`, run on Windows by Node directly with npm-cli.js,
    preferring node.exe next to npm.cmd and falling back to PATH,
    so PowerShell's execution policy does not matter. Without Node, say so and print the adapter command for later.

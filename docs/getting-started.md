@@ -16,12 +16,12 @@ The installer checks the nightly archive's checksum and installs or updates Gory
 agents to use. It defaults to Claude ACP and Codex ACP when their harnesses are found; Kimi,
 DeepSeek Harness and Oh My Pi can also be chosen when found. It first offers to add the selection
 to the service's `settings.json`, preserving existing agents and other settings; a service restart
-applies this selection. It then offers to install the checked npm adapters, register or update the
+applies this selection. It then offers to register or update the
 logon task, download the Zed fork, and add entries to Zed's settings. If the fork is found or
 installed, the Zed settings offer also enables `acp-beta` when it is absent, allowing ACP v2
 negotiation for all ACP agents; an explicit value is preserved. Finally, setup offers to start the
-service through the task and run doctor again. Setup does
-not install Node.js or manage agent authentication.
+service through the task and run doctor again. The archive includes private Node.js and both
+ACP adapters. Setup leaves global npm packages and agent authentication alone.
 
 Check the result at any time:
 
@@ -124,7 +124,11 @@ options while preserving its other settings. See [the task and its options](exte
 
 ### Install the ACP adapters
 
-If Node.js and npm are missing, install them from [Node.js](https://nodejs.org/en/download), then
+The Windows distribution already includes both forks. Install the native CLIs on PATH.
+Use `--claude-acp-executable` or `--codex-acp-executable` to override a bundled adapter.
+The private runtime is for these two adapters only.
+
+For **source builds without the bundle**, install [Node.js](https://nodejs.org/en/download) and npm, then
 open a fresh terminal. Run these commands for the agents you want. The checked adapter versions below come from the
 [shared version table](../src/Gorynych.Acp/Hosting/CheckedVersions.cs); `claude-acp` also needs
 Claude Code 2.1.328 or newer.
@@ -265,7 +269,8 @@ disconnected session or reboot, then run setup or doctor again. See
 
 Approvals, questions and the agent's answers come into the thread as with any ACP agent.
 
-The default Claude ACP and Codex ACP entries use the upstream adapters. Their current preview
+The default Claude ACP and Codex ACP entries use the bundled forks in the Windows distribution
+and adapters from PATH in unbundled builds. Their current preview
 behavior is documented under [Claude ACP](adapters.md#claude-acp-preview) and
 [Codex ACP](adapters.md#codex-acp-preview). The following Claude and Codex details apply to the
 alternative native `claude` and `codex` adapters, selected explicitly with those agent names.
@@ -410,7 +415,8 @@ answer arrives whole ([service-protocol.md](service-protocol.md#adapter-hosts)).
 
 ### With `update`
 
-`Gorynych.Service update` updates only Gorynych. It never updates a harness, including the npm
+`Gorynych.Service update` updates Gorynych, including bundled adapters and their private runtime.
+It never updates a harness, including the npm
 Codex CLI, and it never changes an agent's configuration or authentication.
 
 ```powershell

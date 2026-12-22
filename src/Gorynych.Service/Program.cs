@@ -403,7 +403,7 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
 static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirectory, string name)
 {
     var adapter = new UpstreamAdapter(name, options.UpstreamExecutable(name),
-        Path.Combine(dataDirectory, name), ServiceLog.Info);
+        Path.Combine(dataDirectory, name), ServiceLog.Info, AdapterBundle.Current);
     return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name));
 }
 

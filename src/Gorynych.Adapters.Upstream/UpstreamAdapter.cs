@@ -6,8 +6,10 @@ using Gorynych.Acp.Hosting;
 namespace Gorynych.Adapters.Upstream;
 
 /// <summary>Runs an upstream ACP agent on stdio with the person's installed native CLI.</summary>
-public sealed class UpstreamAdapter(string name, string? executable, string dataDirectory, Action<string>? log = null) : IAgentAdapter, IGenerationIdentity
+public sealed class UpstreamAdapter(string name, string? executable, string dataDirectory, Action<string>? log = null,
+    AdapterBundle? bundle = null) : IAgentAdapter, IGenerationIdentity
 {
+    readonly AdapterBundle? bundled = executable is null ? bundle : null;
     public string Name => name;
     public string DisplayName => name == "claude-acp" ? "Claude ACP (preview)" : "Codex ACP (preview)";
     public Gorynych.Acp.PromptCapabilities PromptCapabilities => new() { Image = true, Audio = false, EmbeddedContext = true };
@@ -29,7 +31,7 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
             candidateIdentity = sample;
         }
     }
-    public string? Resolve() => executable is null ? ExecutableLocator.Find(Bin) : Path.GetFullPath(executable);
+    public string? Resolve() => executable is null ? bundled?.Entry(Bin) ?? ExecutableLocator.Find(Bin) : Path.GetFullPath(executable);
 
     // npm bin shims are stable across updates; include the actual package entry and metadata.
     internal string? ReadIdentity()
@@ -102,11 +104,14 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
     }
 
 
-    static ProcessStartInfo StartInfo(string path, string cwd, bool version = false)
+    internal static ProcessStartInfo StartInfo(string path, string cwd, string? node, bool version = false)
     {
         var script = OperatingSystem.IsWindows() && (path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
-        var javascript = OperatingSystem.IsWindows() && path.EndsWith(".js", StringComparison.OrdinalIgnoreCase);
-        var psi = new ProcessStartInfo(script ? Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe" : javascript ? ExecutableLocator.Find("node") ?? throw new InvalidOperationException("node was not found on PATH") : path)
+        var javascript = node is not null || OperatingSystem.IsWindows() && path.EndsWith(".js", StringComparison.OrdinalIgnoreCase);
+        var program = script ? Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe" :
+            javascript ? node ?? ExecutableLocator.Find("node") ?? throw new InvalidOperationException("node was not found on PATH") :
+            path;
+        var psi = new ProcessStartInfo(program)
         {
             WorkingDirectory = cwd, RedirectStandardInput = true, RedirectStandardOutput = true,
             RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
@@ -126,10 +131,13 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
         var path = Resolve() ?? throw new InvalidOperationException(Bin + " was not found on PATH");
         var native = ExecutableLocator.Find(name == "claude-acp" ? "claude" : "codex")
             ?? throw new InvalidOperationException((name == "claude-acp" ? "claude" : "codex") + " was not found on PATH");
-        var version = await ReadVersionAsync(path, dataDirectory, ct);
-        var expected = name == "claude-acp" ? CheckedVersions.ClaudeAcp : CheckedVersions.CodexAcp;
+        if (bundled is not null && (!File.Exists(path) || !File.Exists(bundled.Node)))
+            throw new InvalidOperationException("Incomplete adapter bundle. Reinstall Gorynych.");
+        var version = await ReadVersionAsync(path, dataDirectory, ct, bundled?.Node);
+        var expected = bundled is not null ? AdapterBundle.Version(Bin) :
+            name == "claude-acp" ? CheckedVersions.ClaudeAcp : CheckedVersions.CodexAcp;
         log?.Invoke($"{name}: version {version ?? "unknown"}" + (version == expected ? "" : $"; warning: checked against {expected}"));
-        var psi = StartInfo(path, dataDirectory);
+        var psi = StartInfo(path, dataDirectory, bundled?.Node);
         psi.Environment[name == "claude-acp" ? "CLAUDE_CODE_EXECUTABLE" : "CODEX_PATH"] = native;
         var contained = ContainedProcess.Start(psi);
         var process = contained.Process;
@@ -144,14 +152,16 @@ public sealed class UpstreamAdapter(string name, string? executable, string data
         }) { NativeProcessId = process.Id };
     }
 
-    public static async Task<string?> ReadVersionAsync(string path, string cwd, CancellationToken ct)
+    public static async Task<string?> ReadVersionAsync(string path, string cwd, CancellationToken ct, string? node = null)
     {
         try
         {
-            var psi = StartInfo(path, cwd, version: true);
+            var psi = StartInfo(path, cwd, node, version: true);
             using var process = Process.Start(psi);
             if (process is null) return null;
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            // Loading a freshly extracted module tree can take longer on the first scan.
+            timeout.CancelAfter(TimeSpan.FromSeconds(node is null ? 5 : 15));
             try
             {
                 var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
