@@ -2371,7 +2371,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
                     return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                 return answer;
-            }, ct);
+            }, ct, root is null ? null : sessionId);
         }
         finally
         {

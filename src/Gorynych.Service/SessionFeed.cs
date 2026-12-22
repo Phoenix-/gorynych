@@ -1185,7 +1185,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     /// <summary>One logical question, with an independent cancellable RPC per recipient.</summary>
-    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask, CancellationToken ct)
+    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask, CancellationToken ct, string? childId = null)
     {
         var active = new Dictionary<ClientConnection, (object Generation, CancellationTokenSource Stop, Task<T> Answer)>();
         var failed = new Dictionary<ClientConnection, (object Generation, Exception Error)>();
@@ -1210,16 +1210,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 Dictionary<ClientConnection, object> targets;
                 lock (clientsGate)
                 {
-                    if (retired) throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Session {SessionId} was deleted");
+                    if (retired) throw new JsonRpcException(JsonRpcException.InvalidRequest, $"Session {SessionId} was deleted");
                     var open = clients.Where(c => !c.Rpc.IsClosed && c.TakesRequests).ToArray();
                     // A plain client's synthetic decline for a free-text form must
                     // never beat a real form. Use the compatibility path only as a last resort.
                     var native = open.Where(c => c.Accepts(method)).ToArray();
-                    targets = (native.Length > 0 ? native : open).ToDictionary(c => c, c => attachments[c]);
+                    var eligible = native.Length > 0 ? native : open;
+                    // Prefer clients that can show the actual child over root-only fallbacks.
+                    if (childId is not null)
+                    {
+                        var exact = eligible.Where(c => c.Subagents.RootOf(childId) == SessionId).ToArray();
+                        if (exact.Length > 0) eligible = exact;
+                    }
+                    targets = eligible.ToDictionary(c => c, c => attachments[c]);
                     // Never duplicate unrelated client operations (e.g. writes).
                     if (method is not (AcpMethods.Client.SessionRequestPermission or AcpMethods.Client.ElicitationCreate) && targets.Count > 1)
                     {
-                        var single = targets.Keys.FirstOrDefault(active.ContainsKey) ?? open[^1];
+                        var single = targets.Keys.FirstOrDefault(active.ContainsKey) ?? eligible[^1];
                         targets = new() { [single] = attachments[single] };
                     }
                     changed = clientsChanged.Task;
