@@ -473,12 +473,11 @@ public sealed partial class Conductor
         // settlement. The host can also replay that insertion after startup.
         if (info.Status is "claimed" or "uncertain" && info.Delivery is { Route: "steer", DispatchStarted: true } steer)
         {
-            var accepted = Feed(steer.Parent).Journal.ReadAll().OfType<JsonObject>().Any(row =>
-                (string?)row["sessionUpdate"] == "user_message_chunk" && (string?)row["messageId"] == steer.MessageId &&
-                (bool?)row["_meta"]?[GorynychProtocol.MetaSteered] == true &&
-                (string?)row["_meta"]?[GorynychProtocol.MetaOrigin] == "report" &&
-                (string?)row["_meta"]?[GorynychProtocol.MetaReportDelivery]?["reportId"] == id &&
-                (string?)row["_meta"]?[GorynychProtocol.MetaReportDelivery]?["attemptId"] == steer.AttemptId);
+            var accepted = Feed(steer.Parent).Journal.RootEvents(steer.Parent).Any(item =>
+                item.IsSteeredInput && item.MessageId == steer.MessageId &&
+                item.Row["_meta"] is JsonObject meta && (string?)meta[GorynychProtocol.MetaOrigin] == "report" &&
+                (string?)meta[GorynychProtocol.MetaReportDelivery]?["reportId"] == id &&
+                (string?)meta[GorynychProtocol.MetaReportDelivery]?["attemptId"] == steer.AttemptId);
             if (accepted) reports.SettleReportSteer(id, steer.Parent, steer.AttemptId, injected: true);
             else if (info.Status == "claimed")
                 reports.SetDisposition(id, "uncertain", "Report steer interrupted after handoff; no automatic replay");
@@ -563,8 +562,7 @@ public sealed partial class Conductor
                     var block = new TextContent { Text = text };
                     // A definitely unstarted retry keeps the same prompt/message/attempt IDs;
                     // do not append another visible copy if the retained journal already has it.
-                    if (!feed.Journal.ReadAll().OfType<JsonObject>().Any(row => (string?)row["messageId"] == claim.MessageId &&
-                        (string?)row["sessionUpdate"] == "user_message_chunk"))
+                    if (feed.Journal.InputPosition(feed.SessionId, claim.MessageId, steered: false) is null)
                         await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
                             { Content = block, MessageId = claim.MessageId, Meta = meta.DeepClone().AsObject() })!.AsObject(), except: null, () => store.Touch(parentId));
                     Task<JsonNode?> response;

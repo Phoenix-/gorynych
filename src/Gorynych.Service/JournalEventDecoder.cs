@@ -13,6 +13,16 @@ internal readonly record struct JournalEvent(
     JournalMessageKind MessageKind, string? MessageId, string? Sender, string? Recipient,
     JsonObject? Insertion)
 {
+    // A native session_message can be a transcript-only view. Only service input
+    // provides recovery evidence, even if a native view has the same message ID.
+    internal bool IsInput => (MessageKind is JournalMessageKind.User or JournalMessageKind.Incoming) &&
+        (UpdateMetadata.Text(Row["sessionUpdate"]) is "user_message_chunk" or "user_message" || Insertion is not null);
+    internal bool IsSteeredInput => IsInput && (Insertion is not null ||
+        (Row["_meta"] as JsonObject)?[GorynychProtocol.MetaSteered] is JsonValue flag &&
+        flag.TryGetValue<bool>(out var value) && value);
+    internal bool IsAgentStep => MessageKind is JournalMessageKind.Agent or JournalMessageKind.Thought ||
+        JournalUpdateFormat.V1Kind(Row) == "tool_call";
+
     internal long Position => SessionJournal.PositionOf(Row);
     internal string? PromptId => UpdateMetadata.Text((Row["_meta"] as JsonObject)?[GorynychProtocol.MetaPromptId]);
     internal JsonObject? State => JournalUpdateFormat.TurnState(Row);

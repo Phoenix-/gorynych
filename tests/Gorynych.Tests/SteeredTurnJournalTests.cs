@@ -80,4 +80,85 @@ public sealed class SteeredTurnJournalTests
         Assert.IsNull(feed.AgentStepAfter("9999", turn));
         Assert.IsNull(feed.AgentStepAfter(position, turn with { PromptId = "other" }));
     }
+    static JsonObject Routed(JsonObject row)
+    {
+        row["_meta"]![SubagentRouting.MetaSession] = "child";
+        return row;
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void RecoveryIgnoresChildAndOutgoingViewsWithCollidingIds(bool versioned)
+    {
+        var path = Path.Combine(TestDirs.New(), "routes.jsonl");
+        var journal = new SessionJournal(path, 100, versioned);
+        var child = Routed(Row("user_message_chunk", steered: true, hostSeq: "host/2"));
+        child["messageId"] = "same";
+        var outgoing = Row("session_message", steered: true, hostSeq: "host/3");
+        outgoing["messageId"] = "same";
+        outgoing["senderSessionId"] = "root";
+        outgoing["recipientSessionId"] = "child";
+        journal.AppendMany([Row("user_message_chunk", "p"), child, outgoing,
+            Routed(Row("session_info_update", "p", "host/4", end: true))]);
+
+        var feed = new SessionFeed("root", new SessionJournal(path, 100));
+        Assert.IsFalse(feed.HasSteeredMessage("same"));
+        Assert.IsFalse(feed.HasEndMark("p"));
+        Assert.IsNull(journal.InputPosition("root", "same", steered: false));
+        var steer = Row("user_message_chunk", "own-steer-id", "host/5", steered: true);
+        steer["messageId"] = "same";
+        journal.AppendMany([steer, Routed(Row("agent_message_chunk", hostSeq: "host/6")),
+            Routed(Row("session_info_update", "p", "host/7", end: true)),
+            Row("session_info_update", "p", "host/8", end: true)]);
+        feed = new SessionFeed("root", new SessionJournal(path, 100));
+        var turn = new SessionFeed.AgentTurnBoundary("p", "host", true);
+        Assert.IsTrue(feed.HasSteeredMessage("same"));
+        Assert.IsTrue(feed.HasEndMark("p"));
+        Assert.AreEqual("5", journal.InputPosition("root", "same", steered: true));
+        Assert.IsNull(feed.AgentStepAfter("2", turn));
+        Assert.IsNull(feed.AgentStepAfter("3", turn));
+        Assert.AreEqual(false, feed.AgentStepAfter("5", turn), "a child step cannot prove the parent read its input");
+    }
+
+    [TestMethod]
+    public void AnotherExecutionOrConflictingStepCannotProveUnread()
+    {
+        foreach (var conflicting in new[] { Row("user_message_chunk", "other"), Row("agent_message_chunk", "other", "host/6") })
+        {
+            var journal = new SessionJournal(Path.Combine(TestDirs.New(), "other.jsonl"), 100);
+            journal.AppendMany([Row("user_message_chunk", "p"), Row("user_message_chunk", hostSeq: "host/5", steered: true),
+                conflicting, Row("session_info_update", "p", "host/7", end: true)]);
+            Assert.IsNull(new SessionFeed("root", journal).AgentStepAfter("2", new("p", "host", true)));
+        }
+    }
+
+    [TestMethod]
+    public void NativeEchoWithIdenticalTextIsNeitherAcceptanceNorAnAgentStep()
+    {
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "echo.jsonl"), 100);
+        var steer = Row("user_message_chunk", hostSeq: "host/5", steered: true);
+        steer["messageId"] = "service";
+        steer["content"] = new JsonObject { ["type"] = "text", ["text"] = "again" };
+        var echo = Row("user_message_chunk", hostSeq: "host/6");
+        echo["messageId"] = "native";
+        echo["content"] = steer["content"]!.DeepClone();
+        journal.AppendMany([Row("user_message_chunk", "p"), steer, echo,
+            Row("session_info_update", "p", "host/7", end: true)]);
+        var feed = new SessionFeed("root", journal);
+        Assert.IsTrue(feed.HasSteeredMessage("service"));
+        Assert.IsFalse(feed.HasSteeredMessage("native"));
+        Assert.AreEqual(false, feed.AgentStepAfter("2", new("p", "host", true)));
+        Assert.IsNull(feed.AgentStepAfter("3", new("p", "host", true)));
+    }
+
+    [TestMethod]
+    public void TrimmedEndIsStillDurableButAnonymousSteerCannotSupplyAnId()
+    {
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "end.jsonl"), 100);
+        journal.AppendMany([Row("user_message_chunk", steered: true), Row("session_info_update", "p", end: true)]);
+        journal.MarkTrimmed();
+        Assert.IsEmpty(journal.SteeredMessageIds());
+        Assert.IsTrue(journal.EndMarkedPromptIds().Contains("p"));
+    }
 }

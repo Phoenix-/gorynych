@@ -4170,9 +4170,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (request.Origin is not ClientInsertOrigin clientOrigin)
                     throw new InvalidOperationException("Starting a legacy idle turn requires a client origin.");
                 await StartIdleTurnAsync(clientOrigin.Client, steering, messageId, clientOrigin.Sequence, ct);
-                var promptPosition = feed.Journal.ReadAll().OfType<JsonObject>()
-                    .Where(row => (string?)row["messageId"] == messageId && (string?)row["sessionUpdate"] == "user_message_chunk")
-                    .Select(row => (string?)row["_meta"]?[GorynychProtocol.MetaPosition]).FirstOrDefault();
+                var promptPosition = feed.Journal.InputPosition(feed.SessionId, messageId, steered: false);
                 return new(InsertOutcome.StartedNewTurn, messageId, promptPosition,
                     PromptId: request.PromptId ?? ServicePromptId(messageId));
             default:

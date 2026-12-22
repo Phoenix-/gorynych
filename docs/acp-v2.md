@@ -431,9 +431,13 @@ identity. A caller must still check host sequence and complete turn evidence
 before making a recovery decision.
 
 Append and replacement discard incoming top-level `_gorynychJournal` before
-encoding. Repair keeps existing markers. The default writer, wire projections
-and recovery queries otherwise retain their existing formats and semantics.
-Version 3 storage and consumer migration remain proposals.
+encoding. Repair keeps existing markers. The default writer and wire formats
+are unchanged. Recovery now uses decoded events for accepted steering IDs,
+prompt end marks, input positions, report retries and ordered unread checks.
+Only the root route can supply this evidence. A native session message or
+an outgoing link patch cannot stand in for acceptance. A durable end mark
+still suppresses duplicate completion if its start has already been trimmed.
+Version 3 storage, native history matching and face migration remain proposals.
 
 ## Open questions
 

@@ -131,6 +131,11 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   ([steering.md](steering.md#codex)). If a turn ends with no agent step after a message inserted
   into it, the mailbox delivers that message again as an ordinary turn, marked as an unread
   message rather than as a new one, with the same message ID so it is journaled and reported once.
+  The check uses the owning session's decoded execution, the insertion position
+  and a matching ordered host terminal. A routed child's steps and end marks
+  belong to that child. A missing insertion, conflicting boundary, trimmed journal
+  or unplaceable step without positive evidence leaves the result unknown.
+  Only a proven absence of a subsequent step triggers automatic redelivery.
   Each entry in an unread batch follows the current delivery approval rules. A declined entry is
   settled individually, including when a graceful restart is draining. The batch stays queued
   while the service retries a transient write failure for that entry. The remaining entries are

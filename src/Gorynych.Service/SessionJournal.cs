@@ -261,18 +261,29 @@ public sealed partial class SessionJournal
         return normalized;
     }
 
-    /// <summary>The <c>messageId</c>s of steered messages the journal already holds, for recovery's one entry.</summary>
-    public HashSet<string> SteeredMessageIds() => ReadAll().OfType<JsonObject>()
-        .Where(e => (string?)e["sessionUpdate"] == "user_message_chunk"
-            && e["_meta"]?[Gorynych.Acp.Hosting.GorynychProtocol.MetaSteered] is JsonValue v && v.TryGetValue<bool>(out var steered) && steered)
-        .Select(e => (string?)e["messageId"]).OfType<string>().ToHashSet(StringComparer.Ordinal);
+    // Recovery belongs to the owning session. Routed previews can reuse all its IDs.
+    // Keep ReadModel's snapshot and lock behavior, without a second v1 conversion.
+    internal IEnumerable<JournalEvent> RootEvents(string sessionId)
+    {
+        var decoder = new JournalEventDecoder(sessionId);
+        foreach (var row in ReadModel())
+            if (JournalUpdateFormat.Route(row).Length == 0)
+                yield return decoder.Decode(row);
+    }
 
-    /// <summary>The prompts whose end the journal has the mark of.</summary>
-    public HashSet<string> EndMarkedPromptIds() => ReadAll().OfType<JsonObject>()
-        .Select(e => e["_meta"] is JsonObject meta && meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaAgentTurn] is JsonValue t
-            && t.TryGetValue<string>(out var turn) && turn == "ended" && meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaPromptId] is JsonValue v
-            && v.TryGetValue<string>(out var id) ? id : null)
-        .OfType<string>().ToHashSet(StringComparer.Ordinal);
+    internal string? InputPosition(string sessionId, string messageId, bool steered) =>
+        RootEvents(sessionId).Where(e => e.MessageId == messageId && e.IsInput && e.IsSteeredInput == steered)
+            .Select(e => FormatPosition(e.Position)).FirstOrDefault();
+
+    /// <summary>The <c>messageId</c>s of steered messages the journal already holds, for recovery's one entry.</summary>
+    public HashSet<string> SteeredMessageIds() => SteeredMessageIds("");
+
+    internal HashSet<string> SteeredMessageIds(string sessionId) => RootEvents(sessionId)
+        .Where(e => e.IsSteeredInput).Select(e => e.MessageId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>The prompts whose end the journal has the mark of, even after trimming their start.</summary>
+    public HashSet<string> EndMarkedPromptIds() => RootEvents("")
+        .Where(e => e.Boundary == JournalBoundary.End).Select(e => e.PromptId).OfType<string>().ToHashSet(StringComparer.Ordinal);
 
     // V1 view for current clients and readers such as HistoryCatchUp. Keep the disk shape
     // private so its marker, metadata tombstones and generated legacy IDs do not reach them.
