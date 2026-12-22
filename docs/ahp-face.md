@@ -18,8 +18,10 @@ describes: a host speaks AHP to its clients and ACP to its agents.
 
 ## Version and library
 
-- **AHP 1.0.0**, the current release (`spec/v1.0.0`, 2 October 2026; checked again on 13
-  November 2026: no newer release, `main` at `a768e74` says 1.1.0 unreleased). VS Code 1.145.2
+- **AHP 1.0.0** is the local pin (`spec/v1.0.0`, 2 October 2026).
+  [Upstream](https://github.com/microsoft/agent-host-protocol/releases) has since
+  released spec 1.1.0. Its [automation runs](background-continuations.md#what-ends)
+  are outside this face. VS Code 1.145.2
   offers `["1.0.0", "0.10.0", "0.9.0"]`, and 1.1.0 only behind the setting
   `chat.agentHost.multipleChatProviders.enabled`.
 - The face speaks 1.0.0 and nothing else: an `initialize` that does not offer it gets

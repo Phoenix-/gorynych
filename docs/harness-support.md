@@ -1,5 +1,8 @@
 # Harness support
 
+See also [background continuations](background-continuations.md) for the
+per-feature evidence behind idle cleanup and automatic follow-up.
+
 What Gorynych needs from a coding-agent harness, why, and how well each supported harness
 provides it. The features are defined independently of any harness and grouped into tiers;
 each harness is then checked against every feature, and a tier's light follows from those

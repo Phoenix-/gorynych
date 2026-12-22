@@ -33,7 +33,8 @@ internal sealed record ReportInfo(string ReportId, ReportIdentity Identity, stri
     bool EndJournaled = false, string? Outcome = null, string? Error = null, bool? HasText = null,
     string? IncompleteReason = null, string? CaptureConfidenceReason = null, long? TotalBytes = null,
     ReportDeliveryClaim? Delivery = null, PeerProducerEvidence? PeerEvidence = null,
-    string? PeerMailboxIncarnation = null, bool PeerMailboxAck = false, bool ExactProducerExit = false);
+    string? PeerMailboxIncarnation = null, bool PeerMailboxAck = false, bool ExactProducerExit = false,
+    bool StoredOnly = false);
 internal sealed record ReportListPage(IReadOnlyList<ReportInfo> Items, string? NextCursor);
 internal sealed record ReportInventorySnapshot(string? Text, IReadOnlyList<ReportInfo> Items);
 internal sealed record ReportPreview(string Text, bool Truncated, bool HasText, string? IncompleteReason);
@@ -213,7 +214,8 @@ internal sealed partial class ReportStore
         (string?)item["producerEvidence"], (string?)item["producerFailure"], (string?)item["producerOutcome"], (string?)item["producerError"],
         (bool?)item["endJournaled"] == true, ReportTerminalOutcome.Normalize((string?)item["outcome"]), (string?)item["error"], (bool?)item["hasText"],
         (string?)item["incompleteReason"], (string?)item["captureConfidenceReason"], (long?)item["bodyBytes"], DeliveryFrom(item["delivery"], (string?)item["identity"]?["parent"]), PeerEvidenceFrom(item["producerPeerEvidence"]),
-        (string?)item["peerMailboxIncarnation"], (bool?)item["peerMailboxAck"] == true, (bool?)item["exactProducerExit"] == true);
+        (string?)item["peerMailboxIncarnation"], (bool?)item["peerMailboxAck"] == true, (bool?)item["exactProducerExit"] == true,
+        (bool?)item["storedOnly"] == true);
     static PeerProducerEvidence? PeerEvidenceFrom(JsonNode? node)
     {
         if (node is null) return null;
