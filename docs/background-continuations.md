@@ -134,15 +134,19 @@ Auxiliary requests for suggestions or titles do not prove result consumption.
 An ACP v1 host can represent an agent-initiated turn with the
 [AIR async tasks convention](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.119.1/docs/air-extensions.md#autonomous-turn).
 Gorynych advertises JetBrains Air v1 `asyncTasks` in the client capabilities.
-The OMP fork confirms it in `initialize.result._meta.jetbrains.air` when the
-operator enables `acp.asyncJobTurns` (off by default). Gorynych enables it
+The OMP fork confirms it in `initialize.result._meta.jetbrains.air` even
+when autonomous calls are disabled. The operator controls those calls
+with `acp.asyncJobTurns` (off by default). Gorynych enables it
 in the per-launch `--config` overlay. Project settings and client metadata
 alone cannot authorize extra model calls. Clients need no OMP-specific field.
 
 Only live `taskType: "turn"` announcements with an `autonomous-turn-` ID
 open a turn. A matching terminal state closes it. Stop uses `session/cancel`.
-The extension supplies no job inventory, cannot keep a sleeping process loaded
-before a result arrives, and does not change IRC or scheduler behavior.
+OMP reports owned running jobs and pending result deliveries as Air tasks.
+Passive jobs also keep a detached session loaded. The session can unload
+after the last observed task and any autonomous turn have ended. Task IDs
+are opaque. Air supplies no complete inventory or guarantee of future wake.
+No changes apply to IRC or the scheduler.
 A past tool result still does not establish a future wake.
 
 A hosted probe on Windows with the OMP patch on `02ff784275` and an in-memory
@@ -150,6 +154,15 @@ model returned `end_turn`, then registered a waking job that failed. The client
 received the start marker, the failure message, the second assistant answer and
 the end marker, then the service returned to idle. The same NDJSON probe
 without the opt-in retained the failure for the next prompt.
+
+In a detached Windows probe with a local model, the client disconnected after
+the prompt returned. At 65 seconds only a passive job held the session past
+the 60-second cleanup floor. A waking job started at 70 seconds, the passive
+job settled at 73 seconds and the waking job failed at 82 seconds. The model
+received the failure without a client prompt. The use count fell to zero and
+the service unloaded the session about 143 seconds after disconnect.
+This exercises work after the prompt returns. A blocking OMP `wait()` inside
+an open prompt is a separate case covered by the foreground session use.
 
 ### OMP prompt boundary
 

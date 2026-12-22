@@ -30,7 +30,7 @@ internal sealed class UpstreamAirTasks(string agent)
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
-    // OMP supplies a live turn boundary only. It has no baseline for background work.
+    // OMP supplies live jobs and turn boundaries, with no complete baseline.
     internal static bool ObservesAir(string agent) => agent == "omp" || Supports(agent);
 
     internal static JsonObject? ClientMeta(string agent)
@@ -120,7 +120,6 @@ internal sealed class UpstreamAirTasks(string agent)
                     _ => null
                 });
             }
-            if (agent == "omp") return null;
             sessions.TryGetValue(sessionId, out var tasks);
             if (kind == "async_task_spawned")
             {

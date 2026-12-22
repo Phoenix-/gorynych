@@ -14,7 +14,7 @@ public sealed class UpstreamAirTasksTests
     const string Session = "shared-air";
 
     [TestMethod]
-    public async Task HostedOmpJobTurnUsesSessionCancelAndHasNoTaskInventory()
+    public async Task HostedOmpJobTurnUsesSessionCancelAndDoesNotInventAJob()
     {
         var adapter = Adapter("omp");
         var hosts = new InProcessHosts(_ => adapter);
@@ -30,6 +30,29 @@ public sealed class UpstreamAirTasksTests
         await Send(adapter.Current!, State(id, "stopped"));
         await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "OMP turn stopped");
         lock (adapter.Methods) Assert.IsFalse(adapter.Methods.Contains("_session/async_task/stop"));
+    }
+
+    [TestMethod]
+    public async Task HostedOmpKeepsObservedJobsSeparateFromAutonomousTurns()
+    {
+        var adapter = Adapter("omp");
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
+        Add(service, "omp");
+        await using var client = await TestClient.ConnectAsync(service, agent: "omp");
+        await Load(client);
+        Assert.IsNull(Known(service));
+        await Send(adapter.Current!, Spawn("shell-opaque", "shell", null));
+        await Send(adapter.Current!, Spawn("omp-job-worker", "task", null));
+        await LinkHarness.Until(() => Known(service) == 2, "two jobs");
+        Assert.IsFalse(service.Feed(Session).AgentTurnRunning);
+        await Send(adapter.Current!, State("shell-opaque", "completed"));
+        await LinkHarness.Until(() => Known(service) == 1, "one job");
+        await Send(adapter.Current!, Spawn("autonomous-turn-worker", "turn", null));
+        await Send(adapter.Current!, State("omp-job-worker", "failed"));
+        await LinkHarness.Until(() => Known(service) == 0 && service.Feed(Session).AgentTurnRunning, "handoff");
+        await Send(adapter.Current!, State("autonomous-turn-worker", "completed"));
+        await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "released");
     }
 
     [TestMethod]
