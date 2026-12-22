@@ -35,6 +35,29 @@ internal sealed class UpstreamV2SteerBuffer
         return steer;
     }
 
+    // Before the reply, any new native user ID could belong to an outstanding request.
+    // Once identified, the session's ordinary prompt mapping handles all later chunks.
+    public Candidate? OnIdentifiedUpdate(JsonObject update, Func<string, bool> canMatch)
+    {
+        if (steers.Count == 0 || UpdateMetadata.Text(update["sessionUpdate"]) != "user_message_chunk" ||
+            UpdateMetadata.Text(update["messageId"]) is not { Length: > 0 } id) return null;
+        if (candidates.TryGetValue(id, out var existing)) return existing;
+        if (!canMatch(id) || candidates.Count >= 128) return null;
+        return candidates[id] = new Candidate(id, [.. steers]);
+    }
+
+    public void OnIdentifiedResult(Steer steer, string? nativeId, Action<string, string> remember)
+    {
+        if (nativeId is { Length: > 0 })
+        {
+            remember(nativeId, steer.MessageId);
+            if (candidates.TryGetValue(nativeId, out var echo) && echo.Matches.Contains(steer))
+                echo.Suppress = true;
+        }
+        Remove(steer);
+        if (steers.Count == 0) candidates.Clear();
+    }
+
     public void OnResult(Steer steer, bool injected, Action<string, string> remember)
     {
         if (!steers.Contains(steer)) return;
