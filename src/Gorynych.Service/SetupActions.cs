@@ -15,8 +15,8 @@ internal interface ISetupActions
     Task<DoctorEnvironment.TaskInfo> ReadTaskAsync(CancellationToken ct);
     string[] ParseTaskArguments(string? arguments);
     (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current);
-    Task<string?> FindZedAsync(CancellationToken ct);
-    bool ZedInstalled(string path);
+    Task<IReadOnlyList<DoctorCommand.Check>> FindZedAsync(CancellationToken ct);
+
     Task<ZedDownload.Result> InstallZedAsync(bool migrate, TextWriter output, CancellationToken ct);
     string SettingsPath { get; }
     string? ReadSettings();
@@ -231,14 +231,12 @@ internal sealed class SystemSetupActions : ISetupActions
         ? LogonTask.Update(GorynychProtocol.DefaultPipeName, current.Executable!, current.Arguments, arguments, executable, current.RegistrationTrigger)
         : LogonTask.Install(GorynychProtocol.DefaultPipeName, executable, arguments);
 
-    public async Task<string?> FindZedAsync(CancellationToken ct)
+    public async Task<IReadOnlyList<DoctorCommand.Check>> FindZedAsync(CancellationToken ct)
     {
-        var checks = await DoctorClients.CheckAsync();
-        var check = checks.Single(c => c.Name == "zed-gorynych");
-        if (check.Status == "warn" && check.Path is null) throw new InvalidOperationException(check.Hint ?? "Zed discovery is incomplete");
-        return check.Path;
+        var checks = (await DoctorClients.CheckAsync()).Where(c => c.Name == "zed-gorynych").ToArray();
+        if (checks.Any(c => c.Status == "warn" && c.Path is null)) throw new InvalidOperationException("Zed discovery is incomplete");
+        return checks;
     }
 
-    public bool ZedInstalled(string path) => File.Exists(Path.Combine(Path.GetDirectoryName(path)!, "gorynych-installed"));
     public Task<ZedDownload.Result> InstallZedAsync(bool migrate, TextWriter output, CancellationToken ct) => ZedDownload.InstallAsync(migrate, output, ct);
 }

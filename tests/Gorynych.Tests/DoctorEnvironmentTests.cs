@@ -22,6 +22,28 @@ public sealed class DoctorEnvironmentTests
         StringAssert.Contains(installed.Version!, "installed");
     }
     [TestMethod]
+    public void RegistryInstallationAndPortableCopiesAreIndependent()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var local = Path.Combine(Path.GetTempPath(), "doctor-zed");
+        var portable = Path.Combine(local, "Programs", "Zed Gorynych", "zed.exe");
+        var other = Path.Combine(local, "other", "zed-gorynych", "zed.exe");
+        var installDir = Path.Combine(local, "custom-install");
+        var installed = Path.Combine(installDir, "zed.exe");
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { portable, other, installed };
+        var checks = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1", [other], installLocation: installDir)
+            .Where(c => c.Name == "zed-gorynych").ToArray();
+        Assert.AreEqual(3, checks.Length);
+        Assert.AreEqual(installed, checks[0].Path);
+        StringAssert.Contains(checks[0].Version!, "installed");
+        Assert.AreEqual(2, checks.Count(c => c.Version!.Contains("portable")));
+        files.Remove(installed);
+        checks = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1", [other], installLocation: installDir)
+            .Where(c => c.Name == "zed-gorynych").ToArray();
+        Assert.AreEqual(2, checks.Length);
+        Assert.IsTrue(checks.All(c => c.Version!.Contains("portable")));
+    }
+    [TestMethod]
     public void SessionsDescribeServiceSessionAndOtherUsersSessions()
     {
         var check = DoctorWindowsSessions.Describe(0, [new(2, "Active"), new(3, "Disconnected")], null);

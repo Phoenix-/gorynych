@@ -57,10 +57,11 @@ internal static class DoctorClients
 
     internal static IReadOnlyList<DoctorCommand.Check> Check(string local, string appData,
         Func<string, bool> exists, Func<string, string> read, Func<string, string?> version,
-        IEnumerable<string>? runningPaths = null, bool macOS = false, string? userHome = null, string? settingsPath = null)
+        IEnumerable<string>? runningPaths = null, bool macOS = false, string? userHome = null, string? settingsPath = null, string? installLocation = null)
     {
         var executableNames = OperatingSystem.IsWindows() ? new[] { "zed.exe", "zed-gorynych.exe" } : new[] { "zed", "zed-gorynych" };
         var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(installLocation)) candidates.Add(Path.Combine(installLocation, "zed.exe"));
         void AddFolder(string root) { foreach (var name in executableNames) candidates.Add(Path.Combine(root, name)); }
         AddFolder(Path.Combine(local, "Programs", "Zed Gorynych"));
         AddFolder(Path.Combine(local, "Programs", "zed-gorynych"));
@@ -85,8 +86,13 @@ internal static class DoctorClients
             return false;
         }
         var foundPaths = candidates.Where(exists).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray();
-        var fork = foundPaths.FirstOrDefault(IsFork);
-        var stock = foundPaths.FirstOrDefault(exe => !IsFork(exe));
+        var installedExe = string.IsNullOrWhiteSpace(installLocation) ? null : Path.Combine(installLocation, "zed.exe");
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var forks = foundPaths.Where(p => IsFork(p) || comparer.Equals(p, installedExe)).ToArray();
+        bool IsInstalled(string p) => comparer.Equals(p, installedExe) || exists(Path.Combine(Path.GetDirectoryName(p)!, "gorynych-installed"));
+        var installed = forks.FirstOrDefault(IsInstalled);
+        var fork = installed ?? forks.FirstOrDefault();
+        var stock = foundPaths.FirstOrDefault(exe => !forks.Contains(exe, comparer));
         var checks = new List<DoctorCommand.Check>();
         void Client(string name, string? exe)
         {
@@ -98,13 +104,15 @@ internal static class DoctorClients
                 return;
             }
             var v = VersionOf(exe); if (string.IsNullOrWhiteSpace(v)) v = null;
-            var portable = name == "zed-gorynych" && OperatingSystem.IsWindows() && !exists(Path.Combine(Path.GetDirectoryName(exe)!, "gorynych-installed"));
+            var portable = name == "zed-gorynych" && OperatingSystem.IsWindows() && !IsInstalled(exe);
             var kind = name == "zed-gorynych" && OperatingSystem.IsWindows() ? (portable ? "portable" : "installed") : null;
             var hint = v is null ? "Version or commit is unavailable." : null;
             if (portable) hint = (hint is null ? "" : hint + " ") + "Portable fork updates manually.";
             checks.Add(new(name, v is null ? "warn" : "ok", exe, kind is null ? v : (v is null ? kind : v + " (" + kind + ")"), hint));
         }
-        Client("zed-gorynych", fork); Client("zed", stock);
+        Client("zed-gorynych", fork);
+        foreach (var other in forks.Where(p => !comparer.Equals(p, fork))) Client("zed-gorynych", other);
+        Client("zed", stock);
         var settings = settingsPath ?? Path.Combine(appData, OperatingSystem.IsWindows() ? "Zed" : "zed", "settings.json");
         const string acpBetaHint = "Run setup to enable ACP v2.";
         if (!exists(settings))
@@ -170,6 +178,13 @@ internal static class DoctorClients
         catch (TimeoutException) { return new([], true); }
     }
 
+    static string? ReadInstallLocation()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{EEA10A57-3BF1-4920-BDDD-31ACDBAB55A1}_is1");
+        return key?.GetValue("InstallLocation") as string;
+    }
+
     internal static async Task<IReadOnlyList<DoctorCommand.Check>> CheckAsync()
     {
         var scan = await RunningZedAsync(RunningZed);
@@ -178,7 +193,7 @@ internal static class DoctorClients
         {
             try { var info = FileVersionInfo.GetVersionInfo(p); return info.ProductVersion ?? info.FileVersion; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { return null; }
-        }, scan.Paths, OperatingSystem.IsMacOS(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), SettingsPath());
+        }, scan.Paths, OperatingSystem.IsMacOS(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), SettingsPath(), ReadInstallLocation());
         return scan.Incomplete ? checks.Select(c => c.Name is "zed" or "zed-gorynych" && c.Status == "missing"
             ? c with { Status = "warn", Hint = "Process scan was incomplete; the client may still be running." } : c).ToArray() : checks;
     }

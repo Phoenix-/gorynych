@@ -315,6 +315,8 @@ public sealed class SetupActionsTests
         public List<string> Calls = [];
         public string? Zed;
         public bool ZedIsInstalled = true;
+        public bool MigrateInPlace;
+        public DoctorCommand.Check[]? ZedChecks;
         public string? NpmError;
         public bool HasNpmNode() => true;
         public DoctorEnvironment.TaskInfo Task = new(false, null, null, null, null);
@@ -329,10 +331,9 @@ public sealed class SetupActionsTests
         public string[] ParseTaskArguments(string? arguments) => Parsed;
         public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current)
         { Calls.Add("task:" + string.Join(' ', arguments)); InstalledExecutable = executable; Task = new(true, executable, string.Join(' ', arguments), null, 0, true); return (0, ""); }
-        public System.Threading.Tasks.Task<string?> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult(Zed);
-        public bool ZedInstalled(string path) => ZedIsInstalled;
+        public System.Threading.Tasks.Task<IReadOnlyList<DoctorCommand.Check>> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(ZedChecks ?? (Zed is null ? [] : [new("zed-gorynych", "ok", Zed, ZedIsInstalled ? "installed" : "portable", null)]));
         public System.Threading.Tasks.Task<ZedDownload.Result> InstallZedAsync(bool migrate, TextWriter output, CancellationToken ct)
-        { Calls.Add("zed"); return System.Threading.Tasks.Task.FromResult(new ZedDownload.Result(0, null)); }
+        { Calls.Add("zed"); MigrateInPlace = migrate; return System.Threading.Tasks.Task.FromResult(new ZedDownload.Result(0, null)); }
     }
 
     [TestMethod]
@@ -452,7 +453,7 @@ public sealed class SetupActionsTests
     }
 
     [TestMethod]
-    public async Task PortableMigrationOnlyForStandardFolder()
+    public async Task PortableMigrationFromAnyFolder()
     {
         foreach (var standard in new[] { true, false })
         {
@@ -462,10 +463,25 @@ public sealed class SetupActionsTests
             var code = await SetupCommand.RunCoreAsync(new(true, true, true, false, true, []), new StringReader(""), output, false,
                 _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]), actions: fake);
             Assert.AreEqual(0, code);
-            Assert.AreEqual(standard, fake.Calls.Contains("zed"));
-            StringAssert.Contains(output.ToString(), "portable");
-            StringAssert.Contains(output.ToString(), fake.Zed);
+            Assert.IsTrue(fake.Calls.Contains("zed"));
+            Assert.AreEqual(standard, fake.MigrateInPlace);
+            if (!standard) StringAssert.Contains(output.ToString(), fake.Zed);
         }
+    }
+
+    [TestMethod]
+    public async Task InstalledForkSkipsInstallerAndReportsPortableCopies()
+    {
+        var fake = new Fake { ZedChecks = [new("zed-gorynych", "ok", "/portable/zed.exe", "portable", null),
+            new("zed-gorynych", "ok", "/installed/zed.exe", "installed", null)] };
+        var output = new StringWriter();
+        var code = await SetupCommand.RunCoreAsync(new(true, true, true, false, true, []), new StringReader(""), output, false,
+            _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]), actions: fake);
+        Assert.AreEqual(0, code);
+        Assert.IsFalse(fake.Calls.Contains("zed"));
+        StringAssert.Contains(output.ToString(), "already installed");
+        StringAssert.Contains(output.ToString(), "/portable/zed.exe");
+        StringAssert.Contains(output.ToString(), "can be deleted");
     }
 
     [TestMethod]
@@ -478,7 +494,7 @@ public sealed class SetupActionsTests
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]), actions: fake);
         Assert.AreEqual(0, code);
         Assert.IsFalse(fake.Calls.Contains("zed"));
-        StringAssert.Contains(output.ToString(), "Migrate the portable Zed fork");
+        StringAssert.Contains(output.ToString(), "Migrate to the installed Zed fork");
     }
 
     [TestMethod]
