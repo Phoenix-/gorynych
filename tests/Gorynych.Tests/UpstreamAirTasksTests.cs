@@ -329,6 +329,47 @@ public sealed class UpstreamAirTasksTests
     }
 
     [TestMethod]
+    [DataRow("spawn", "completed", true)]
+    [DataRow("spawn", "blocked", false)]
+    [DataRow("delegation", "failed", true)]
+    [DataRow("delegation", "completed", false)]
+    public async Task NativeAssignmentOutcomeReachesParentDespiteOtherWork(string source, string outcome, bool background)
+    {
+        var adapter = Adapter("claude-acp");
+        await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
+        Add(service, "claude-acp");
+        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
+        service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
+        if (source == "spawn") service.Store.CommitSpawnAssignment(Session, "air-assignment");
+        else service.ReplyMailbox.Accept("air-assignment", "parent", Session, "work", delegation: true, coordinatorLifecycle: true);
+        await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp");
+        await Load(client);
+        var agent = adapter.Current!;
+        if (background)
+        {
+            await Send(agent, Spawn("shell", "shell", "call"));
+            await LinkHarness.Until(() => Known(service) == 1, "unrelated background shell");
+        }
+        await Send(agent, Spawn("autonomous-turn-result", "turn", null));
+        await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Any(u =>
+            (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "started"), "turn start journaled");
+        if (!background) service.ReplyMailbox.Accept("other", "parent", Session, "queued work");
+        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodUpdateAssignment, new JsonObject {
+            ["source"] = source, ["assignmentId"] = "air-assignment", ["outcome"] = outcome, ["summary"] = "build checked",
+            ["operationId"] = "finish", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = service.Store.Get(Session)!.PeerToken! } });
+        await Send(agent, State("autonomous-turn-result", "completed"));
+        await LinkHarness.Until(() => service.ReportStorage.List(Session).Items.Any(x => x.ProducerAck), "published outcome");
+        var report = service.ReportStorage.List(Session).Items.Single(x => x.Identity.Cause == ReportCause.Native);
+        Assert.AreEqual(outcome, report.Identity.AssignmentOutcome);
+        Assert.AreEqual("pending", report.Status);
+        service.Store.Update("parent", "claude-acp", r => r.Archived = false);
+        service.ReconcileSpawnParentNotices("parent");
+        service.QueueReportDeliveries("parent");
+        await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent received outcome");
+        Assert.AreEqual(0, service.ReplyMailbox.Read("parent", 0, 20).Count, "no duplicate fallback");
+    }
+
+    [TestMethod]
     [DataRow("summary")]
     [DataRow("delegation")]
     [DataRow("send")]
@@ -497,15 +538,18 @@ public sealed class UpstreamAirTasksTests
     }
 
     [TestMethod]
-    [DataRow("claude-acp")]
-    [DataRow("codex-acp")]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task HostedV2BackgroundSnapshotKeepsDetachedSessionOnItsOldHostUntilCleared(string name)
+    public async Task HostedV2BackgroundSnapshotKeepsDetachedSessionOnItsOldHostUntilCleared(string name, bool scheduleOnly)
     {
         var dir = TestDirs.New();
-        var live = new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = "bash-terminal" },
-            Tool("workflow"), new JsonObject { ["type"] = "subagent", ["sessionId"] = "child" },
-            new JsonObject { ["type"] = "_future" });
+        var live = scheduleOnly
+            ? new JsonArray(new JsonObject { ["type"] = "_claude/scheduled", ["scheduleId"] = "check-build" })
+            : new JsonArray(new JsonObject { ["type"] = "terminal", ["terminalId"] = "bash-terminal" },
+                Tool("workflow"), new JsonObject { ["type"] = "subagent", ["sessionId"] = "child" },
+                new JsonObject { ["type"] = "_future" });
         var native = new ScriptedAdapter(name, async (agent, req, _) =>
         {
             switch (req.Method)
@@ -564,10 +608,12 @@ public sealed class UpstreamAirTasksTests
             var feed = service.Feed(Session);
             Assert.IsTrue(feed.HasBackgroundWork);
             Assert.IsNull(Known(service), "v2 ignores the AIR task inventory");
+            Assert.AreEqual(scheduleOnly ? "armed" : "unknown", service.ObserveContinuation(Session).State());
 
             await Send(agent, Background(null));
             await LinkHarness.Until(() => feed.Activity.Snapshot()["background"] is null, "null reports unknown");
             Assert.IsTrue(feed.HasBackgroundWork);
+            Assert.AreEqual("unknown", service.ObserveContinuation(Session).State(), "a retained hold is not a wake");
             await Send(agent, Background(live.DeepClone().AsArray()));
             await LinkHarness.Until(() => JsonNode.DeepEquals(live, feed.Activity.Snapshot()["background"]), "known snapshot restored");
             await Send(agent, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle" });

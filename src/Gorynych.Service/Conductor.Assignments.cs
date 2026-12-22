@@ -80,6 +80,8 @@ public sealed partial class Conductor
             if (activity["background"] is JsonArray full && full.Count > 0 || activity["backgroundKnown"] is JsonArray partial && partial.Count > 0)
                 observed["background"] = "present";
         }
+        if ((string?)assignment["child"] is { } recipient)
+            observed["continuation"] = ObserveContinuation(recipient).Diagnostic();
         // Read both ephemeral facts together while route publication/removal is excluded.
         // The assignment itself remains the participant-scoped durable snapshot read above.
         (bool Terminal, bool LoadedIdle) proof = (false, false);

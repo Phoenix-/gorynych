@@ -16,7 +16,7 @@ internal sealed record ReportIdentity(string TurnKey, string Child, string? Pare
 internal sealed record ReportDeliveryClaim(string AttemptId, string Parent, string MessageId, string PromptId,
     string Route, string? HostId, string? HostGeneration, bool DispatchStarted = false,
     bool? ReceiptAckPending = null, bool? ReceiptConflict = null, int? HostProcessId = null, string? HostProcessStart = null,
-    string? ReceiptReleaseReason = null);
+    string? ReceiptReleaseReason = null, ContinuationEvidence? Continuation = null);
 // Created only by a negotiated trusted producing host; null means unknown, never no-reply.
 internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, string Stream, string? AcceptedMessageId);
 internal sealed record ReportReceipt(string ReportId, string Status, bool Created = false);
@@ -33,7 +33,8 @@ internal sealed record ReportInfo(string ReportId, ReportIdentity Identity, stri
     bool EndJournaled = false, string? Outcome = null, string? Error = null, bool? HasText = null,
     string? IncompleteReason = null, string? CaptureConfidenceReason = null, long? TotalBytes = null,
     ReportDeliveryClaim? Delivery = null, PeerProducerEvidence? PeerEvidence = null,
-    string? PeerMailboxIncarnation = null, bool PeerMailboxAck = false, bool ExactProducerExit = false);
+    string? PeerMailboxIncarnation = null, bool PeerMailboxAck = false, bool ExactProducerExit = false,
+    bool StoredOnly = false);
 internal sealed record ReportListPage(IReadOnlyList<ReportInfo> Items, string? NextCursor);
 internal sealed record ReportInventorySnapshot(string? Text, IReadOnlyList<ReportInfo> Items);
 internal sealed record ReportPreview(string Text, bool Truncated, bool HasText, string? IncompleteReason);
@@ -213,7 +214,8 @@ internal sealed partial class ReportStore
         (string?)item["producerEvidence"], (string?)item["producerFailure"], (string?)item["producerOutcome"], (string?)item["producerError"],
         (bool?)item["endJournaled"] == true, ReportTerminalOutcome.Normalize((string?)item["outcome"]), (string?)item["error"], (bool?)item["hasText"],
         (string?)item["incompleteReason"], (string?)item["captureConfidenceReason"], (long?)item["bodyBytes"], DeliveryFrom(item["delivery"], (string?)item["identity"]?["parent"]), PeerEvidenceFrom(item["producerPeerEvidence"]),
-        (string?)item["peerMailboxIncarnation"], (bool?)item["peerMailboxAck"] == true, (bool?)item["exactProducerExit"] == true);
+        (string?)item["peerMailboxIncarnation"], (bool?)item["peerMailboxAck"] == true, (bool?)item["exactProducerExit"] == true,
+        (bool?)item["storedOnly"] == true);
     static PeerProducerEvidence? PeerEvidenceFrom(JsonNode? node)
     {
         if (node is null) return null;
@@ -247,7 +249,8 @@ internal sealed partial class ReportStore
             (bool?)value["nativeReceipt"]?["cancelReceiptPending"] == true : null,
         (int?)value["hostProcessId"], (string?)value["hostProcessStart"],
         (long?)value["hostExitReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["hostExitReleasedRevision"] is not null ? "confirmed_host_exit" :
-        (long?)value["ledgerAbsentReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["ledgerAbsentReleasedRevision"] is not null ? "ledger_not_retained" : null);
+        (long?)value["ledgerAbsentReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["ledgerAbsentReleasedRevision"] is not null ? "ledger_not_retained" : null,
+        (ContinuationEvidence?)(int?)value["continuation"]);
     JsonArray Load()
     {
         var parsed = sqlite.ParseCount;
@@ -697,7 +700,8 @@ internal sealed partial class ReportStore
     // One bounded claim is part of the same COW manifest as the immutable result. A retry can
     // release it only before the durable dispatch-start marker; no full envelope is duplicated.
     internal ReportDeliveryClaim ClaimDelivery(string id, string parent, string? hostId, string? hostGeneration,
-        string route = "queued", string? envelopeDigest = null, int? hostProcessId = null, string? hostProcessStart = null)
+        string route = "queued", string? envelopeDigest = null, int? hostProcessId = null, string? hostProcessStart = null,
+        ContinuationEvidence? continuation = null)
     {
         ValidateId(id);
         if (route is not ("queued" or "note") || (route == "note" &&
@@ -724,13 +728,15 @@ internal sealed partial class ReportStore
             }
             var attempt = provenNote ? Guid.NewGuid().ToString("N") : (string?)previous?["attemptId"] ?? Guid.NewGuid().ToString("N");
             var message = "report-" + id;
+            if (previous is not null && !provenNote) continuation = (ContinuationEvidence?)(int?)previous["continuation"];
             var claim = new ReportDeliveryClaim(attempt, parent, message, "service-" + message, route, hostId, hostGeneration,
-                HostProcessId: hostProcessId, HostProcessStart: hostProcessStart);
+                HostProcessId: hostProcessId, HostProcessStart: hostProcessStart, Continuation: continuation);
             item["delivery"] = new JsonObject { ["attemptId"] = claim.AttemptId,
                 ["messageId"] = message, ["promptId"] = claim.PromptId, ["route"] = claim.Route,
                 ["hostId"] = hostId, ["hostGeneration"] = hostGeneration, ["dispatchStarted"] = false,
                 ["hostProcessId"] = hostProcessId, ["hostProcessStart"] = hostProcessStart,
                 ["envelopeDigest"] = envelopeDigest, ["previousNoteProof"] = proof };
+            if (continuation is not null) item["delivery"]!["continuation"] = (int)continuation;
             item["status"] = "claimed"; item["reason"] = null; Save(entries); return claim;
         }
     }

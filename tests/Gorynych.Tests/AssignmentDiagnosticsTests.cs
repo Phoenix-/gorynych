@@ -14,6 +14,69 @@ public sealed class AssignmentDiagnosticsTests
     static readonly TimeSpan Wait = TimeSpan.FromSeconds(20);
 
     [TestMethod]
+    public async Task OmpAsyncObservationIsBoundToLivePromptAndDoesNotPin()
+    {
+        var agent = new LifecycleAgent("omp", canDelete: true);
+        await using var service = TestDirs.Conductor(TestDirs.New(), agent.Adapter);
+        await using var client = await TestClient.ConnectAsync(service, agent: "omp");
+        var child = await HostTests.NewSession(client);
+        var feed = service.Feed(child);
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<JsonNode?> Prompt() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject {
+            ["sessionId"] = child, ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }) });
+        agent.BeforePrompt = async id =>
+        {
+            await agent.Adapter.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+            {
+                ["sessionId"] = id, ["update"] = new JsonObject { ["sessionUpdate"] = "tool_call_update",
+                    ["toolCallId"] = "tool", ["status"] = "completed", ["rawOutput"] = new JsonObject {
+                        ["details"] = new JsonObject { ["async"] = new JsonObject {
+                            ["state"] = "running", ["jobId"] = "private-job-id", ["type"] = "bash" } } } }
+            });
+            sent.TrySetResult();
+            await release.Task.WaitAsync(Wait);
+        };
+        var prompt = Prompt();
+        try
+        {
+            await sent.Task.WaitAsync(Wait);
+            await LinkHarness.Until(() => service.ObserveContinuation(child).HasFlag(ContinuationEvidence.OmpAsync), "OMP job");
+        }
+        finally { release.TrySetResult(); }
+        await prompt.WaitAsync(Wait);
+        var observed = service.ObserveContinuation(child);
+        Assert.AreEqual("unknown", observed.State());
+        Assert.AreEqual("none", (string?)observed.Diagnostic()["mailbox"]);
+        StringAssert.Contains(observed.Guidance(), "OMP");
+        Assert.IsFalse(observed.Guidance().Contains("private-job-id", StringComparison.Ordinal));
+        Assert.IsFalse(feed.HasBackgroundWork);
+        agent.BeforePrompt = null;
+        await Prompt().WaitAsync(Wait);
+        Assert.IsFalse(service.ObserveContinuation(child).HasFlag(ContinuationEvidence.OmpAsync));
+    }
+
+    [TestMethod]
+    public async Task QueueIsPendingOnlyBeforeHandoffAndOutsideHolds()
+    {
+        var agent = new TurnAgent("turns");
+        await using var service = TestDirs.Conductor(TestDirs.New(), agent);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client);
+        var child = await HostTests.NewSession(client);
+        service.ReplyMailbox.Accept("next", parent, child, "work", delivery: "queue");
+        Assert.AreEqual("pending", service.ObserveContinuation(child).State());
+        service.Store.Update(child, "turns", r => r.Hold = new SessionHold { Owner = "user", Since = DateTimeOffset.UtcNow });
+        Assert.AreEqual("held", (string?)service.ObserveContinuation(child).Diagnostic()["restriction"]);
+        service.Store.Update(child, "turns", r => r.Hold = null);
+        Assert.IsTrue(service.ReplyMailbox.TryMarkStarted("next", child));
+        Assert.AreEqual("unknown", service.ObserveContinuation(child).State());
+        service.ReplyMailbox.MarkDelivered("next", child);
+        Assert.AreEqual("none", (string?)service.ObserveContinuation(child).Diagnostic()["mailbox"]);
+        Assert.AreEqual("unknown", service.ObserveContinuation(child).State());
+    }
+
+    [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
     public async Task PassiveDiagnosticsDoNotAttributeUnrelatedWorkAndSurviveRestart()
     {
@@ -58,6 +121,7 @@ public sealed class AssignmentDiagnosticsTests
                 Assert.AreEqual(false, (bool?)mcpRead["isError"]);
                 var body = JsonNode.Parse((string)mcpRead["content"]![0]!["text"]!)!;
                 Assert.AreEqual("no_correlated_execution", (string?)body["diagnostic"]!["reasonCode"]);
+                Assert.AreEqual("session_only", (string?)body["diagnostic"]!["sessionActivity"]!["continuation"]!["scope"]);
                 var denied = await PeersServer.CallAsync(managedRoute, agent.Tokens[outsider], "read_assignment",
                     new JsonObject { ["source"] = "delegation", ["assignment_id"] = "a" }, CancellationToken.None).WaitAsync(Wait);
                 Assert.AreEqual(true, (bool?)denied["isError"]);

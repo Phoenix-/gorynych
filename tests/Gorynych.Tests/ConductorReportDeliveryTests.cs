@@ -28,16 +28,18 @@ public sealed class ConductorReportDeliveryTests
     static int ReportPrompts(TurnAgent agent) => agent.Prompts.Count(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
 
     [TestMethod]
-    [DataRow("spawn")]
-    [DataRow("delegation")]
-    public async Task RestartDoesNotWakeForUnacknowledgedStoredOnlyNativeReport(string source)
+    [DataRow("spawn", false)]
+    [DataRow("spawn", true)]
+    [DataRow("delegation", false)]
+    [DataRow("delegation", true)]
+    public async Task RestartKeepsFallbackForStoredOnlyNativeOutcome(string source, bool acknowledged)
     {
         var dir = TestDirs.New(); var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
         var first = hosts.Conductor(dir, agent); hosts.Service = first;
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         first.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        // Leave the deliberately unacknowledged report for the next conductor's recovery.
+        // Simulate an older conductor stopping before it settled the outcome notice.
         await first.StartupReportRecovery.WaitAsync(Wait);
         string generation;
         if (source == "spawn")
@@ -57,14 +59,18 @@ public sealed class ConductorReportDeliveryTests
             AssignmentId: "stored-outcome", AssignmentGeneration: generation, AssignmentOutcome: "completed", AssignmentSummary: "done", AssignmentRevision: 2)).ReportId;
         using (var capture = first.ReportStorage.OpenCapture(id))
         { capture.Append("waiting"); capture.Seal("ended"); first.ReportStorage.Commit(id, capture, storedOnly: true); }
-        Assert.IsFalse(first.ReportStorage.GetReport(id).ProducerAck);
+        if (acknowledged) first.ReportStorage.AcknowledgeProducer(id);
+        Assert.AreEqual(acknowledged, first.ReportStorage.GetReport(id).ProducerAck);
         await HostTests.RestartAsync(first); hosts.Service = null;
         await first.DisposeAsync(); await client.DisposeAsync(); hosts.BreakAll();
         await using var next = hosts.Conductor(dir, agent); hosts.Service = next;
         await UntilReport(next, id, item => item.ProducerAck, "stored-only native capture acknowledged");
         Assert.AreEqual("retained", next.ReportStorage.GetReport(id).Status);
-        Assert.AreEqual(0, next.ReplyMailbox.Read(parent, 0, 20).Count, "fallback must not be queued");
-        Assert.AreEqual(0, ReportPrompts(agent), "the parent was not woken");
+        await Until(() => agent.Prompts.Any(p => p.Contains("[Assignment outcome", StringComparison.Ordinal) &&
+            p.Contains("stored-outcome", StringComparison.Ordinal)), "fallback delivered");
+        next.ReconcileSpawnParentNotices(parent);
+        Assert.AreEqual(1, next.ReplyMailbox.Read(parent, 0, 20).Count);
+        Assert.AreEqual(0, ReportPrompts(agent), "stored-only report must not also wake the parent");
     }
 
     [TestMethod]
@@ -167,6 +173,8 @@ public sealed class ConductorReportDeliveryTests
         await UntilReport(service, id, item => item.Status == "completed", "report delivered");
         var prompt = agent.Prompts.Single(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
         StringAssert.Contains(prompt, id); StringAssert.Contains(prompt, "read_report"); StringAssert.Contains(prompt, "assignment");
+        StringAssert.Contains(prompt, "Child session continuation at report preparation: unknown");
+        Assert.AreEqual(prompt, service.ReportEnvelope(id, child));
         var preview = prompt[(prompt.IndexOf('\n') + 1)..];
         Assert.IsTrue(preview.Length <= 2000); Assert.IsFalse(char.IsHighSurrogate(preview[^1]));
         Assert.AreEqual(parent, service.ReportStorage.GetReport(id).Delivery!.Parent);
@@ -388,6 +396,8 @@ public sealed class ConductorReportDeliveryTests
         var agent = new TurnAgent("turns"); await using var service = TestDirs.Conductor(TestDirs.New(), agent);
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var other = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        // Startup recovery could otherwise release the hand-built claim before StartDelivery.
+        await service.StartupReportRecovery.WaitAsync(Wait);
         var id = Seed(service, child, parent, "result", "strict-terminal");
         var claim = service.ReportStorage.ClaimDelivery(id, parent, "host-id", "generation");
         service.ReportStorage.StartDelivery(id, claim.AttemptId);

@@ -21,6 +21,11 @@ public sealed partial class Conductor
         return recovered;
     }
 
+    // Older conductors could store an outcome without scheduling delivery. Recover
+    // the producer ACK, but leave the pending notice responsible for the wake.
+    bool ReportCarriesNotice(string? id) =>
+        id is not null && RecoverPublishedLocalNative(reports.GetReport(id)) is { ProducerAck: true, StoredOnly: false };
+
     bool RetainReportWhenNoticeAlreadyQueued(ReportInfo report)
     {
         var identity = report.Identity;
@@ -68,8 +73,7 @@ public sealed partial class Conductor
                     try
                     {
                         var latest = reports.LatestAssignmentReport(assignment, generation, target, child.SessionId, "spawn", outcome, summary, revision);
-                        if (latest is not null && RecoverPublishedLocalNative(reports.GetReport(latest)) is { ProducerAck: true } published && published.Identity is { } recorded &&
-                            recorded.AssignmentOutcome == outcome && recorded.AssignmentSummary == summary)
+                        if (ReportCarriesNotice(latest))
                         {
                             store.CompleteSpawnParentNotice(child.SessionId, assignment, generation, "report", revision: revision);
                             continue;
@@ -97,8 +101,7 @@ public sealed partial class Conductor
                 try
                 {
                     var latest = reports.LatestAssignmentReport(assignment, generation, target, child, "delegation", outcome, summary, revision);
-                    var carried = latest is not null && RecoverPublishedLocalNative(reports.GetReport(latest)) is { ProducerAck: true } published && published.Identity is { } recorded &&
-                        recorded.AssignmentOutcome == outcome && recorded.AssignmentSummary == summary;
+                    var carried = ReportCarriesNotice(latest);
                     if (mailbox.ResolveAssignmentParentNotice(assignment, generation, carried ? "report" : "notice", revision: revision) && !carried)
                         QueueMailbox(target);
                 }

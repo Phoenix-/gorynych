@@ -126,7 +126,8 @@ public sealed partial class Conductor
                 var background = activity["background"] is JsonArray full && full.Count > 0 ||
                     activity["backgroundKnown"] is JsonArray partial && partial.Count > 0;
                 var queued = mailbox.Read(report.Child, 0, 1, pendingOnly: true).Count != 0;
-                reports.Commit(id, capture, storedOnly: !interrupted && !failed && (background || queued));
+                // This report discharges the outcome notice below, even if other work remains.
+                reports.Commit(id, capture, storedOnly: outcome is null && !interrupted && !failed && (background || queued));
             }
             reports.AcknowledgeProducer(id);
             if (report.Assignment is not null && report.Generation is not null && outcome is not null &&

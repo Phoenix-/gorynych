@@ -5,6 +5,9 @@ turn another client or the service starts. This extension uses ACP v1's `_meta`
 and custom-notification extension points, with the aggregate foreground semantics
 of ACP v2's `state_update`. It does not change v1 prompt responses or negotiate v2.
 
+For the distinction between live resources and the next agent turn, see
+[background continuations and the adapter matrix](background-continuations.md).
+
 ## Wire contract
 
 The service advertises `agentCapabilities._meta["gorynych/sessionState"]: 1`.

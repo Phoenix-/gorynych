@@ -1000,14 +1000,16 @@ public sealed class ReportStoreTests
         var reopened = new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024);
         Assert.AreEqual("pending", reopened.GetReport(id).Status); Assert.IsNull(reopened.GetReport(id).Delivery);
         Assert.ThrowsExactly<InvalidOperationException>(() => reopened.ClaimDelivery(id, "other", null, null));
-        var claim = reopened.ClaimDelivery(id, "parent", new string('\u0001', 128), new string('\u0002', 256));
+        var claim = reopened.ClaimDelivery(id, "parent", new string('\u0001', 128), new string('\u0002', 256),
+            continuation: ContinuationEvidence.Schedule);
         Assert.AreEqual("claimed", reopened.GetReport(id).Status); Assert.AreEqual(claim, reopened.GetReport(id).Delivery);
         reopened.BeforePublishForTests = _ => throw new IOException("dispatch marker fault");
         Assert.ThrowsExactly<IOException>(() => reopened.StartDelivery(id, claim.AttemptId));
         Assert.IsFalse(new ReportStore(directory, bodyLimit: 1024, totalLimit: 1024 * 1024).GetReport(id).Delivery!.DispatchStarted);
         reopened.BeforePublishForTests = null;
         reopened.ReleaseUnstartedDelivery(id, claim.AttemptId, new string('\u0003', 512));
-        var second = reopened.ClaimDelivery(id, "parent", "host", "generation");
+        var second = reopened.ClaimDelivery(id, "parent", "host", "generation", continuation: ContinuationEvidence.Queued);
+        Assert.AreEqual(ContinuationEvidence.Schedule, second.Continuation, "same attempt keeps its original envelope");
         reopened.StartDelivery(id, second.AttemptId);
         Assert.ThrowsExactly<InvalidOperationException>(() => reopened.ReleaseUnstartedDelivery(id, second.AttemptId));
         reopened.SetDisposition(id, "uncertain", new string('\u0004', 512));

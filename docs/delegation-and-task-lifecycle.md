@@ -102,6 +102,9 @@ Settlement and any outbound message share a mailbox COW commit. The exact source
 Windows tests exercise the ordinary service executable, its separate AdapterHost, FakeClaude and the managed MCP server, including an accepted explicit reply, an automatic result, fallback and uncertain recovery. An isolated Windows smoke with Claude Code 2.1.302 also confirmed that an accepted reply suppresses the automatic result and that the versioned pre-accept refusal is preserved in native output and yields one automatic result.
 ## Reports for self-started turns
 
+The [continuation proposal](continuation-semantics.md) evaluates when a
+specific result can wake its recipient. The rules below describe current delivery.
+
 The conductor captures self-started turns from Claude headless's `gorynych/agentTurn`
 markers and Claude ACP v1's AIR `autonomous-turn` tasks. It binds an open parent
 assignment and includes a terminal outcome, summary and revision observed during the
@@ -112,16 +115,20 @@ incomplete. Published conductor-owned captures are acknowledged on recovery.
 
 An accepted `send_message` or `reply_message` to the parent suppresses the report only
 when the tool evidence and mailbox receipt identify that message in the native turn.
-Unknown evidence does not suppress it. Successful turns with positively observed
-background work or queued child work are retained without waking the parent; unknown or
-partial background evidence permits a wake. Failed turns wake even with background work.
+Unknown evidence does not suppress it. Successful intermediate turns without an
+assignment outcome are retained without waking the parent when there is positively
+observed background work or queued child work. Failed turns and reports carrying
+an explicit completed, blocked or failed outcome remain eligible for delivery
+even when work remains. The ordinary deduplication rules still apply.
 The AIR task representing the autonomous turn itself is not background work. Clearing
 background work does not later deliver an intermediate report.
 
 A terminal `update_assignment` outside a service-started turn has a durable fallback
 notice, keyed by assignment, generation and revision. It is reconciled on startup and
 mailbox pumping and is suppressed when the matching acknowledged native report carries
-the outcome. A report that arrives after its matching notice was queued is retained
+the outcome for delivery. A legacy stored-only report cannot settle a pending
+notice, even after its producer is acknowledged. Recovery does not reopen notices
+already settled by a previous version. A report that arrives after its matching notice was queued is retained
 without another wake. See [report storage](report-storage.md) and [messaging](messaging.md).
 
 Codex, Kimi, DSH and omp do not have this native report capture; their terminal
