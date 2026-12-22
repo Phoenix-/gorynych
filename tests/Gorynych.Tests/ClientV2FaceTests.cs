@@ -335,7 +335,8 @@ public sealed partial class ClientV2FaceTests
         await asked.Task.WaitAsync(ct);
         if (refusedFirst)
         {
-            await using var shared = await TestClient.ConnectAsync(service);
+            // Keep the second attachment passive so its default answer cannot withdraw the V2 approval.
+            await using var shared = await TestClient.ConnectAsync(service, takesRequests: false);
             await shared.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session }, ct);
             service.Feed(Session).PinBackground();
             var failed = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(
