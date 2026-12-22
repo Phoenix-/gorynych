@@ -42,6 +42,10 @@ internal static class JournalUpdateFormat
         row[Marker] is JsonObject format && format[Version] is JsonValue value &&
         value.TryGetValue<int>(out var version) && version == 2 ? format : null;
 
+    internal static bool HasGeneratedId(JsonObject row) => FormatOf(row)?.ContainsKey(GeneratedId) == true;
+
+    internal static JsonObject? InsertionOf(JsonObject row) => FormatOf(row)?[Insertion] as JsonObject;
+
     public static string? V1Kind(JsonObject row) =>
         UpdateMetadata.Text(FormatOf(row)?[LegacyKind]) ?? UpdateMetadata.Text(row["sessionUpdate"]);
 

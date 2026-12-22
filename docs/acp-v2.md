@@ -420,6 +420,21 @@ with the v2 writer enabled. The default v1 writer leaves the original bytes on d
 and loses the private evidence and key on reload. V1 replay omits the private record
 even when it reads a v2 journal.
 
+### Reading session events
+
+The first [session events](session-events.md) implementation decodes ordered
+model rows from a replay snapshot or committed append. Use one decoder per
+stream. It tracks execution starts and session message participants per route.
+A start position is meaningful only in that journal incarnation. An unmatched
+end has no start reference. Generated display IDs cannot establish delivery
+identity. A caller must still check host sequence and complete turn evidence
+before making a recovery decision.
+
+Append and replacement discard incoming top-level `_gorynychJournal` before
+encoding. Repair keeps existing markers. The default writer, wire projections
+and recovery queries otherwise retain their existing formats and semantics.
+Version 3 storage and consumer migration remain proposals.
+
 ## Open questions
 
 - How much of 2b a v1 client can see: held prompts and insertion acknowledgements have no v1

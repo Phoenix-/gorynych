@@ -172,7 +172,7 @@ public sealed partial class SessionJournal
             {
                 var priorCount = all.Count;
                 foreach (var update in updates)
-                    if (update is JsonObject o) SetPosition(o, ++last);
+                    if (update is JsonObject o) PrepareIncoming(o, ++last);
                 var writer = EncoderFor(all);
                 normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
                 var added = SerializeRows(writeV2Records ? normalized : updates);
@@ -314,6 +314,12 @@ public sealed partial class SessionJournal
                 if (TryParse(line) is { } row) yield return reader.Project(terminal.Read(row));
         }
 
+        internal IEnumerable<JournalEvent> Events(string sessionId)
+        {
+            var decoder = new JournalEventDecoder(sessionId);
+            foreach (var row in Model()) yield return decoder.Decode(row);
+        }
+
         public IEnumerable<JsonObject> Model()
         {
             var reader = new JournalUpdateFormat.ModelReader();
@@ -443,6 +449,14 @@ public sealed partial class SessionJournal
 
     /// <summary>A position as clients get it: an opaque string.</summary>
     public static string FormatPosition(long position) => position.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    // Only the journal writer may introduce format hints. Repair of existing rows
+    // uses SetPosition directly and must retain the stored discriminator.
+    static void PrepareIncoming(JsonObject entry, long position)
+    {
+        entry.Remove(JournalUpdateFormat.Marker);
+        SetPosition(entry, position);
+    }
 
     static void SetPosition(JsonObject entry, long position)
     {
@@ -603,7 +617,7 @@ public sealed partial class SessionJournal
                 }
                 var list = entries.ToList();
                 foreach (var entry in list)
-                    if (entry is JsonObject o) SetPosition(o, ++last);
+                    if (entry is JsonObject o) PrepareIncoming(o, ++last);
                 held.AdvanceRevision();
                 if (guard is not null)
                 {
