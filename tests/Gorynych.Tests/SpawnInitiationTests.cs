@@ -81,6 +81,34 @@ public sealed class SpawnInitiationTests
         _ => Task.FromResult<RequestPermissionOutcome>(new SelectedPermissionOutcome { OptionId = "start" });
 
     [TestMethod]
+    public async Task SharedSpawnDeclineWithdrawsOtherCardAndLateStartDoesNothing()
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false);
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(claude.Adapter, kimi.Adapter);
+        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
+        var parent = await NewPromptedAsync(zed, "claude", "Coordinate");
+        await using var code = await TestClient.ConnectAsync(conductor, "code");
+        await code.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+            AcpJson.ToNode(new LoadSessionRequest { SessionId = parent, Cwd = Cwd, McpServers = [] }));
+        var first = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<RequestPermissionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        zed.Approve = _ => first.Task;
+        code.Approve = _ => second.Task;
+        var call = SpawnAsync(zed, claude.Tokens[parent], "proposal");
+        await Until(() => SpawnCards(code).Length == 1 && SpawnCards(zed).Length == 1, "both spawn cards");
+        first.SetResult(new SelectedPermissionOutcome { OptionId = "decline" });
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => call.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Until(() => code.Withdrawn == 1, "withdrawn sibling request");
+        second.SetResult(new SelectedPermissionOutcome { OptionId = "start" });
+        // A catalog query would itself start every adapter. Only resume the parent.
+        await code.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+            AcpJson.ToNode(new ResumeSessionRequest { SessionId = parent, Cwd = Cwd }));
+        Assert.AreEqual(0, kimi.Adapter.Starts);
+        Assert.IsEmpty(kimi.Prompts);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task WithdrawnApprovalCannotStartChildAfterLateApproval(bool cancel)

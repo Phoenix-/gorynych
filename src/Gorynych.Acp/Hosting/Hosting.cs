@@ -110,6 +110,9 @@ public static class GorynychProtocol
     /// </summary>
     public const string MetaRequests = "gorynych/requests";
 
+    /// <summary>Version 1 delivers permissions and forms to eligible clients concurrently.</summary>
+    public const string CapSharedRequests = "gorynych/sharedRequests";
+
     /// <summary>In the AHP face's <c>SessionSummary._meta</c>: the Gorynych session ID of an AHP session (docs/ahp-face.md).</summary>
     public const string MetaSessionId = "gorynych/sessionId";
 

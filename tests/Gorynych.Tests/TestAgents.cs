@@ -156,7 +156,7 @@ sealed class TestClient : IAsyncDisposable
 
     /// <param name="agent">Scopes the connection to one agent, as the stdio bridge does.</param>
     /// <param name="notices">It shows ACP's <c>notice</c> session updates (<c>clientCapabilities.session.notices</c>).</param>
-    public static async Task<TestClient> ConnectAsync(Conductor conductor, string name = "test-client", bool forms = true, string? agent = null, bool notices = false, bool subagents = false, bool terminalOutput = false, bool serviceGroups = false)
+    public static async Task<TestClient> ConnectAsync(Conductor conductor, string name = "test-client", bool forms = true, string? agent = null, bool notices = false, bool subagents = false, bool terminalOutput = false, bool serviceGroups = false, bool takesRequests = true)
     {
         var link = new DuplexLink();
         var (si, so) = link.AgentEnd;
@@ -191,6 +191,8 @@ sealed class TestClient : IAsyncDisposable
             return AcpJson.ToNode(new RequestPermissionResponse { Outcome = await client.Approve(r) });
         };
         client.Rpc.Start();
+        var meta = agent is null ? null : new JsonObject { [GorynychProtocol.MetaAgent] = agent };
+        if (!takesRequests) (meta ??= new JsonObject())[GorynychProtocol.MetaRequests] = false;
         client.Initialized = await client.Rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, new InitializeRequest
         {
             ProtocolVersion = 1,
@@ -203,7 +205,7 @@ sealed class TestClient : IAsyncDisposable
                     Meta = terminalOutput || serviceGroups ? new JsonObject { ["terminal_output"] = terminalOutput, [GorynychProtocol.CapServiceGroups] = serviceGroups } : null,
                 }
                 : null,
-            Meta = agent is null ? null : new JsonObject { [GorynychProtocol.MetaAgent] = agent },
+            Meta = meta,
         });
         return client;
     }

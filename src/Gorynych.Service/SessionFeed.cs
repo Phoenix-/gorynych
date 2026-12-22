@@ -268,7 +268,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     readonly FeedGate gate = new(sessionId);
     readonly Lock clientsGate = new();
     readonly List<ClientConnection> clients = [];
-    TaskCompletionSource clientAttached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    TaskCompletionSource clientsChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
     int pendingRequests;
 
     static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(15);
@@ -926,8 +926,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             retired = true;
             clients.Clear();
+            attachments.Clear();
             unanswered.Clear();
-            signal = clientAttached;
+            signal = clientsChanged;
         }
         signal.TrySetResult();
         StopIdle();
@@ -1125,22 +1126,19 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate) return clients.Where(c => !c.Rpc.IsClosed).ToArray();
     }
 
-    /// <summary>Attaches a client; it becomes the first choice for the session's requests, and holds the session.</summary>
+    /// <summary>Attaches a client and notifies outstanding requests.</summary>
     public void Attach(ClientConnection client)
     {
-        TaskCompletionSource signal;
         lock (clientsGate)
         {
             if (retired) return;
             clients.Remove(client);
             clients.Add(client);
             CancelDiscardAfterClose();
-            signal = clientAttached;
-            clientAttached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (attachments.TryAdd(client, new object())) ClientsChanged();
         }
         client.Hold(SessionId);
         StopIdle();
-        signal.TrySetResult();
     }
 
     /// <summary>Detaches for an explicit close and, if this was the last client, atomically requests its discard generation.</summary>
@@ -1149,6 +1147,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             clients.Remove(client);
+            if (attachments.Remove(client)) ClientsChanged();
             unanswered.Remove(client);
             return clients.Any(c => !c.Rpc.IsClosed) ? 0 : RequestDiscardAfterClose();
         }
@@ -1157,12 +1156,16 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="notify">False for a close or a disconnect, which deal with the session themselves; otherwise
     /// <see cref="LastClientLeft"/> runs when this detach leaves no client attached.</param>
     /// <returns>True when the client was attached.</returns>
-    public bool Detach(ClientConnection client, bool notify = true)
+    public bool Detach(ClientConnection client, bool notify = true) => Detach(client, notify, null);
+
+    bool Detach(ClientConnection client, bool notify, object? generation)
     {
         bool detached, none;
         lock (clientsGate)
         {
+            if (generation is not null && attachments.GetValueOrDefault(client) != generation) return false;
             detached = clients.Remove(client);
+            if (attachments.Remove(client)) ClientsChanged();
             unanswered.Remove(client);
             none = !clients.Any(c => !c.Rpc.IsClosed);
         }
@@ -1170,34 +1173,100 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         return detached;
     }
 
-    /// <summary>
-    /// Returns the most recently attached client, preferring one that <paramref name="prefer"/>s
-    /// the request, waiting for one if none is attached.
-    /// </summary>
-    public async Task<ClientConnection> WaitForClientAsync(Func<ClientConnection, bool> prefer, CancellationToken ct)
+    // One entry per attachment, not per resume. A detach followed immediately by
+    // reattaching the same connection must still invalidate the old response.
+    readonly Dictionary<ClientConnection, object> attachments = [];
+
+    void ClientsChanged()
     {
+        var signal = clientsChanged;
+        clientsChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        signal.TrySetResult(); // continuations run outside clientsGate
+    }
+
+    /// <summary>One logical question, with an independent cancellable RPC per recipient.</summary>
+    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask, CancellationToken ct)
+    {
+        var active = new Dictionary<ClientConnection, (object Generation, CancellationTokenSource Stop, Task<T> Answer)>();
+        var failed = new Dictionary<ClientConnection, (object Generation, Exception Error)>();
+        void Withdraw(ClientConnection client)
+        {
+            var copy = active[client];
+            active.Remove(client);
+            copy.Stop.Cancel();
+            copy.Stop.Dispose();
+            // The connection may still be unwinding its write or v2 foreground cleanup.
+            _ = copy.Answer.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
         Interlocked.Increment(ref pendingRequests);
         try
         {
             while (true)
             {
-                Task wait;
+                ct.ThrowIfCancellationRequested();
+                Task changed;
+                Dictionary<ClientConnection, object> targets;
                 lock (clientsGate)
                 {
                     if (retired) throw new JsonRpcException(JsonRpcException.ResourceNotFound, $"Session {SessionId} was deleted");
-                    // A client that takes no requests (gorynych/requests: false) is as none.
-                    var open = clients.Where(c => !c.Rpc.IsClosed && c.TakesRequests).ToList();
-                    var live = open.LastOrDefault(prefer) ?? open.LastOrDefault();
-                    if (live is not null) return live;
-                    wait = clientAttached.Task;
+                    var open = clients.Where(c => !c.Rpc.IsClosed && c.TakesRequests).ToArray();
+                    // A plain client's synthetic decline for a free-text form must
+                    // never beat a real form. Use the compatibility path only as a last resort.
+                    var native = open.Where(c => c.Accepts(method)).ToArray();
+                    targets = (native.Length > 0 ? native : open).ToDictionary(c => c, c => attachments[c]);
+                    // Never duplicate unrelated client operations (e.g. writes).
+                    if (method is not (AcpMethods.Client.SessionRequestPermission or AcpMethods.Client.ElicitationCreate) && targets.Count > 1)
+                    {
+                        var single = targets.Keys.FirstOrDefault(active.ContainsKey) ?? open[^1];
+                        targets = new() { [single] = attachments[single] };
+                    }
+                    changed = clientsChanged.Task;
                 }
-                await wait.WaitAsync(ct);
+                foreach (var (client, copy) in active.ToArray())
+                    if (targets.GetValueOrDefault(client) != copy.Generation) Withdraw(client);
+                foreach (var client in failed.Keys.ToArray())
+                    if (targets.GetValueOrDefault(client) != failed[client].Generation) failed.Remove(client);
+
+                foreach (var (client, generation) in targets)
+                {
+                    if (active.ContainsKey(client) || failed.ContainsKey(client)) continue;
+                    var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    active.Add(client, (generation, stop, InvokeAsync(client, stop.Token)));
+                }
+                if (active.Count == 0 && failed.Count > 0) throw failed.Values.First().Error;
+                var completed = await Task.WhenAny(active.Values.Select(x => (Task)x.Answer).Append(changed)).WaitAsync(ct);
+                if (completed == changed) continue;
+                var winner = active.First(pair => pair.Value.Answer == completed);
+                var recipient = winner.Key;
+                active.Remove(recipient);
+                winner.Value.Stop.Dispose();
+                try
+                {
+                    var answer = await winner.Value.Answer;
+                    ct.ThrowIfCancellationRequested();
+                    lock (clientsGate)
+                    {
+                        if (attachments.GetValueOrDefault(recipient) == winner.Value.Generation) return answer;
+                    }
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested)
+                {
+                    if (e is IOException or TimeoutException or OperationCanceledException)
+                        Detach(recipient, true, winner.Value.Generation);
+                    else
+                        failed[recipient] = (winner.Value.Generation, e);
+                }
             }
         }
         finally
         {
+            foreach (var client in active.Keys.ToArray()) Withdraw(client);
             Interlocked.Decrement(ref pendingRequests);
         }
+
+        async Task<T> InvokeAsync(ClientConnection client, CancellationToken token) => await ask(client, token);
     }
 
     string? lastTitle;

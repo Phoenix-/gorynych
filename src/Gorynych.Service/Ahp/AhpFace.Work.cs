@@ -70,10 +70,10 @@ internal sealed partial class AhpFace
     }
 
     /// <summary>
-    /// What an agent asks of the face, which the conductor routes to it as to any client that takes requests (the
-    /// client attached last): an approval (<c>session/request_permission</c>) or a form (<c>elicitation/create</c>).
+    /// What an agent asks of the face, which the conductor routes to it as to any client that takes requests:
+    /// an approval (<c>session/request_permission</c>) or a form (<c>elicitation/create</c>).
     /// Shown in the session's chat and its <c>inputNeeded</c>, answered by a client's action; withdrawn here when the
-    /// agent withdraws it.
+    /// agent withdraws it or another client answers.
     /// </summary>
     async Task<JsonNode?> OnAcpRequestAsync(AcpJsonRpcRequest request, CancellationToken ct)
     {
