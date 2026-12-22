@@ -108,7 +108,8 @@ internal static class DoctorClients
             var kind = name == "zed-gorynych" && OperatingSystem.IsWindows() ? (portable ? "portable" : "installed") : null;
             var hint = v is null ? "Version or commit is unavailable." : null;
             if (portable) hint = (hint is null ? "" : hint + " ") + "Portable fork updates manually.";
-            checks.Add(new(name, v is null ? "warn" : "ok", exe, kind is null ? v : (v is null ? kind : v + " (" + kind + ")"), hint));
+            checks.Add(new(name, v is null ? "warn" : "ok", exe, kind is null ? v : (v is null ? kind : v + " (" + kind + ")"), hint,
+                kind is null ? null : new JsonObject { ["kind"] = kind }));
         }
         Client("zed-gorynych", fork);
         foreach (var other in forks.Where(p => !comparer.Equals(p, fork))) Client("zed-gorynych", other);

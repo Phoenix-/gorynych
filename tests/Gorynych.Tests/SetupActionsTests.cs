@@ -1,5 +1,6 @@
 using Gorynych.Acp.Hosting;
 using Gorynych.Service;
+using System.Text.Json.Nodes;
 
 namespace Gorynych.Tests;
 
@@ -331,7 +332,7 @@ public sealed class SetupActionsTests
         public string[] ParseTaskArguments(string? arguments) => Parsed;
         public (int Code, string Output) InstallTask(string executable, IReadOnlyList<string> arguments, DoctorEnvironment.TaskInfo current)
         { Calls.Add("task:" + string.Join(' ', arguments)); InstalledExecutable = executable; Task = new(true, executable, string.Join(' ', arguments), null, 0, true); return (0, ""); }
-        public System.Threading.Tasks.Task<IReadOnlyList<DoctorCommand.Check>> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(ZedChecks ?? (Zed is null ? [] : [new("zed-gorynych", "ok", Zed, ZedIsInstalled ? "installed" : "portable", null)]));
+        public System.Threading.Tasks.Task<IReadOnlyList<DoctorCommand.Check>> FindZedAsync(CancellationToken ct) => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>(ZedChecks ?? (Zed is null ? [] : [new("zed-gorynych", "ok", Zed, "version", null, new JsonObject { ["kind"] = ZedIsInstalled ? "installed" : "portable" })]));
         public System.Threading.Tasks.Task<ZedDownload.Result> InstallZedAsync(bool migrate, TextWriter output, CancellationToken ct)
         { Calls.Add("zed"); MigrateInPlace = migrate; return System.Threading.Tasks.Task.FromResult(new ZedDownload.Result(0, null)); }
     }
@@ -472,8 +473,8 @@ public sealed class SetupActionsTests
     [TestMethod]
     public async Task InstalledForkSkipsInstallerAndReportsPortableCopies()
     {
-        var fake = new Fake { ZedChecks = [new("zed-gorynych", "ok", "/portable/zed.exe", "portable", null),
-            new("zed-gorynych", "ok", "/installed/zed.exe", "installed", null)] };
+        var fake = new Fake { ZedChecks = [new("zed-gorynych", "ok", "/portable/zed.exe", "misleading (installed)", null, new JsonObject { ["kind"] = "portable" }),
+            new("zed-gorynych", "ok", "/installed/zed.exe", "misleading (portable)", null, new JsonObject { ["kind"] = "installed" })] };
         var output = new StringWriter();
         var code = await SetupCommand.RunCoreAsync(new(true, true, true, false, true, []), new StringReader(""), output, false,
             _ => System.Threading.Tasks.Task.FromResult<IReadOnlyList<DoctorCommand.Check>>([]), actions: fake);

@@ -167,13 +167,12 @@ internal static class SetupCommand
                 {
                     var found = (await actions.FindZedAsync(ct)).Where(c => c.Path is not null).ToArray();
                     forkFound = found.Length > 0;
-                    var installed = found.FirstOrDefault(c => c.Version == "installed" || c.Version?.EndsWith(" (installed)", StringComparison.Ordinal) == true);
-                    var portable = found.Where(c => c.Version == "portable" || c.Version?.EndsWith(" (portable)", StringComparison.Ordinal) == true).Select(c => c.Path!).ToArray();
+                    var installed = found.FirstOrDefault(c => (string?)c.Details?["kind"] == "installed");
+                    var portable = found.Where(c => (string?)c.Details?["kind"] == "portable").Select(c => c.Path!).ToArray();
                     if (actions.Windows && installed is not null) output.WriteLine("Zed fork already installed: " + installed.Path);
                     if (actions.Windows && installed is null)
                     {
                         var migrateInPlace = portable.Any(p => string.Equals(Path.GetFullPath(Path.GetDirectoryName(p)!), Path.GetFullPath(actions.ZedDestination), StringComparison.OrdinalIgnoreCase));
-                        if (portable.Length > 0) output.WriteLine("Migrate to the installed Zed fork.");
                         output.WriteLine("Download the Zed fork nightly and install to " + actions.ZedDestination);
                         if (defaults || await ConfirmAsync(input, output, portable.Length > 0 ? "Migrate to the installed Zed fork" : "Download and install the Zed fork", true, ct))
                         {

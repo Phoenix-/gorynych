@@ -16,10 +16,12 @@ public sealed class DoctorEnvironmentTests
         var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { exe };
         var portable = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1").Single(c => c.Name == "zed-gorynych");
         StringAssert.Contains(portable.Version!, "portable");
+        Assert.AreEqual("portable", (string?)portable.Details?["kind"]);
         StringAssert.Contains(portable.Hint!, "manually");
         files.Add(marker);
         var installed = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1").Single(c => c.Name == "zed-gorynych");
         StringAssert.Contains(installed.Version!, "installed");
+        Assert.AreEqual("installed", (string?)installed.Details?["kind"]);
     }
     [TestMethod]
     public void RegistryInstallationAndPortableCopiesAreIndependent()
@@ -36,12 +38,12 @@ public sealed class DoctorEnvironmentTests
         Assert.AreEqual(3, checks.Length);
         Assert.AreEqual(installed, checks[0].Path);
         StringAssert.Contains(checks[0].Version!, "installed");
-        Assert.AreEqual(2, checks.Count(c => c.Version!.Contains("portable")));
+        Assert.AreEqual(2, checks.Count(c => (string?)c.Details?["kind"] == "portable"));
         files.Remove(installed);
         checks = DoctorClients.Check(local, "app", files.Contains, _ => "", _ => "1", [other], installLocation: installDir)
             .Where(c => c.Name == "zed-gorynych").ToArray();
         Assert.AreEqual(2, checks.Length);
-        Assert.IsTrue(checks.All(c => c.Version!.Contains("portable")));
+        Assert.IsTrue(checks.All(c => (string?)c.Details?["kind"] == "portable"));
     }
     [TestMethod]
     public void SessionsDescribeServiceSessionAndOtherUsersSessions()
