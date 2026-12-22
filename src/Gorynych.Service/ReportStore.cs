@@ -16,7 +16,7 @@ internal sealed record ReportIdentity(string TurnKey, string Child, string? Pare
 internal sealed record ReportDeliveryClaim(string AttemptId, string Parent, string MessageId, string PromptId,
     string Route, string? HostId, string? HostGeneration, bool DispatchStarted = false,
     bool? ReceiptAckPending = null, bool? ReceiptConflict = null, int? HostProcessId = null, string? HostProcessStart = null,
-    string? ReceiptReleaseReason = null, ContinuationEvidence? Continuation = null);
+    string? ReceiptReleaseReason = null, ContinuationEvidence? Continuation = null, string? AssignmentStatus = null);
 // Created only by a negotiated trusted producing host; null means unknown, never no-reply.
 internal sealed record PeerProducerEvidence(string PromptId, string NativeUuid, string Stream, string? AcceptedMessageId);
 internal sealed record ReportReceipt(string ReportId, string Status, bool Created = false);
@@ -250,7 +250,7 @@ internal sealed partial class ReportStore
         (int?)value["hostProcessId"], (string?)value["hostProcessStart"],
         (long?)value["hostExitReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["hostExitReleasedRevision"] is not null ? "confirmed_host_exit" :
         (long?)value["ledgerAbsentReleasedRevision"] == (long?)value["settledReceiptRevision"] && value["ledgerAbsentReleasedRevision"] is not null ? "ledger_not_retained" : null,
-        (ContinuationEvidence?)(int?)value["continuation"]);
+        (ContinuationEvidence?)(int?)value["continuation"], (string?)value["assignmentStatus"]);
     JsonArray Load()
     {
         var parsed = sqlite.ParseCount;
@@ -701,7 +701,7 @@ internal sealed partial class ReportStore
     // release it only before the durable dispatch-start marker; no full envelope is duplicated.
     internal ReportDeliveryClaim ClaimDelivery(string id, string parent, string? hostId, string? hostGeneration,
         string route = "queued", string? envelopeDigest = null, int? hostProcessId = null, string? hostProcessStart = null,
-        ContinuationEvidence? continuation = null)
+        ContinuationEvidence? continuation = null, string? assignmentStatus = null)
     {
         ValidateId(id);
         if (route is not ("queued" or "note" or "steer") || (route == "note" &&
@@ -728,14 +728,20 @@ internal sealed partial class ReportStore
             }
             var attempt = provenNote ? Guid.NewGuid().ToString("N") : (string?)previous?["attemptId"] ?? Guid.NewGuid().ToString("N");
             var message = "report-" + id;
-            if (previous is not null && !provenNote) continuation = (ContinuationEvidence?)(int?)previous["continuation"];
+            if (previous is not null && !provenNote)
+            {
+                continuation = (ContinuationEvidence?)(int?)previous["continuation"];
+                assignmentStatus = (string?)previous["assignmentStatus"];
+            }
+            if (assignmentStatus is not ("completed" or "failed" or "blocked" or "cancelled")) assignmentStatus = null;
             var claim = new ReportDeliveryClaim(attempt, parent, message, "service-" + message, route, hostId, hostGeneration,
-                HostProcessId: hostProcessId, HostProcessStart: hostProcessStart, Continuation: continuation);
+                HostProcessId: hostProcessId, HostProcessStart: hostProcessStart, Continuation: continuation, AssignmentStatus: assignmentStatus);
             item["delivery"] = new JsonObject { ["attemptId"] = claim.AttemptId,
                 ["messageId"] = message, ["promptId"] = claim.PromptId, ["route"] = claim.Route,
                 ["hostId"] = hostId, ["hostGeneration"] = hostGeneration, ["dispatchStarted"] = false,
                 ["hostProcessId"] = hostProcessId, ["hostProcessStart"] = hostProcessStart,
                 ["envelopeDigest"] = envelopeDigest, ["previousNoteProof"] = proof };
+            if (assignmentStatus is not null) item["delivery"]!["assignmentStatus"] = assignmentStatus;
             if (continuation is not null) item["delivery"]!["continuation"] = (int)continuation;
             item["status"] = "claimed"; item["reason"] = null; Save(entries); return claim;
         }

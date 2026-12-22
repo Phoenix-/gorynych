@@ -30,8 +30,8 @@ public sealed partial class Conductor
             var route = host.RouteOf(parentId);
             if (route?.Rpc != rpc || !Busy()) return false;
             claim = reports.ClaimDelivery(id, parentId, route.HostId, route.Generation?.Key,
-                "steer", continuation: ObserveContinuation(info.Identity.Child));
-            var envelope = ReportEnvelope(id, info.Identity.Child, claim.Continuation);
+                "steer", continuation: ObserveContinuation(info.Identity.Child), assignmentStatus: ReportAssignmentStatus(info.Identity));
+            var envelope = ReportEnvelope(id, info.Identity.Child, claim.Continuation, claim.AssignmentStatus);
             var meta = ReportMetadata(info, claim);
             bool markedBefore = true; long version = 0;
             // Called under ForwardGate immediately before the pinned write.
@@ -336,10 +336,11 @@ public sealed partial class Conductor
                     if (feed.ReadOnly is { } readOnly) { reports.PendingDeliveryReason(info.ReportId, DeliveryReason("Parent is read-only: " + readOnly.Reason)); return true; }
                     if (feed.OpenedReadOnly || HostOf(parent).RouteOf(parentId) != link) return false;
                     var continuation = info.Delivery is null ? ObserveContinuation(info.Identity.Child) : info.Delivery.Continuation;
-                    var text = ReportEnvelope(info.ReportId, info.Identity.Child, continuation);
+                    var assignmentStatus = info.Delivery is null ? ReportAssignmentStatus(info.Identity) : info.Delivery.AssignmentStatus;
+                    var text = ReportEnvelope(info.ReportId, info.Identity.Child, continuation, assignmentStatus);
                     var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
                     claim = reports.ClaimDelivery(info.ReportId, parentId, hostId, generation, "note", digest,
-                        link.ProcessId > 0 ? link.ProcessId : null, link.ProcessStart, continuation);
+                        link.ProcessId > 0 ? link.ProcessId : null, link.ProcessStart, continuation, assignmentStatus);
                     markedBefore = feed.MarkOtherSessionText(out markVersion);
                     reports.StartDelivery(info.ReportId, claim.AttemptId); started = true;
                     response = await link.Rpc.StartRequestAsync(GorynychProtocol.MethodHostReportNote,
@@ -555,8 +556,8 @@ public sealed partial class Conductor
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(id, "Parent adapter is stopped or under maintenance"); return; }
                     var route = HostOf(parent).RouteOf(parentId);
                     claim = reports.ClaimDelivery(id, parentId, route?.HostId, route?.Generation?.Key,
-                        continuation: ObserveContinuation(info.Identity.Child));
-                    var text = ReportEnvelope(id, info.Identity.Child, claim.Continuation);
+                        continuation: ObserveContinuation(info.Identity.Child), assignmentStatus: ReportAssignmentStatus(info.Identity));
+                    var text = ReportEnvelope(id, info.Identity.Child, claim.Continuation, claim.AssignmentStatus);
                     var meta = ReportMetadata(info, claim);
                     meta[GorynychProtocol.MetaPromptId] = claim.PromptId;
                     var block = new TextContent { Text = text };
