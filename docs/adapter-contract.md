@@ -390,7 +390,8 @@ after it has taken the message for the running turn (Queue admission, not model 
 
 ## 6. Service turns and peer messages
 
-Mailbox messages and child reports use normal queued `session/prompt` turns, with
+Mailbox messages and child reports can join a running turn through
+[steering](steering.md) (reports on Codex only) or use queued `session/prompt` turns, with
 `_meta` correlation where applicable. A session not loaded is opened first and may be
 unloaded after its idle time. Archived sessions remain archived. Acceptance is durable,
 not proof of native processing; see [messaging.md](messaging.md).

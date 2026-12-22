@@ -211,7 +211,7 @@ API in this work.
 ### Steered mail
 
 Agents steer each other through the mailbox: `send_message` and `reply_message` with
-`delivery: "steer"`, the default from a parent to its own child and for a reply
+`delivery: "steer"`, the default between an immediate parent and child in either direction and for a reply
 ([messaging.md](messaging.md#steer-or-queue)). The conductor does it with the same core as the
 client's `_session/steering`, moved out of the client request handler into one primitive:
 
@@ -237,8 +237,9 @@ which a message accepted just before the last step is lost from the report or st
 unobserved turn ([oh-my-pi#16490](https://github.com/can1357/oh-my-pi/issues/16490) is that
 bug in another harness).
 
-A child's report into its parent's running turn is not steered mail. It stays on the live-note
-path ([adapter-contract.md](adapter-contract.md#64-the-live-note-path)).
+Automatic reports use the report outbox. For a busy `codex` or `codex-acp` parent the
+outbox uses the same insert-only steering operation with report provenance. Headless
+Claude keeps its [report-note path](service-protocol.md#headless-claude-report-note-receipts-c2).
 
 ## The adapters
 
@@ -328,8 +329,7 @@ these rules on top (they go into [adapter-contract.md](adapter-contract.md) when
 - Codex's user message items are not echoed already ([adapters.md](adapters.md#prompts-and-turns-2)).
 - `TurnSteerParams` and `TurnSteerResponse` come from `tools/Gorynych.CodexGen` (only the method
   name is generated today).
-- The same call later gives Codex a live-note path: reports into a parent's running turn
-  ([adapters.md](adapters.md#not-done-yet-1)). It is not part of this work.
+- The same call delivers a child's report into a running Codex parent turn.
 
 **Source check (14 November 2026).** The repository's schema baseline, Codex `rust-v0.167.0`,
 resolves to commit `086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a`. Its full TUI already uses the

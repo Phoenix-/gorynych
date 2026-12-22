@@ -408,6 +408,8 @@ sequenceDiagram
   C-->>S: turn ends
   alt a running Claude parent (headless, or the TUI with its channel)
     S->>P: _gorynych/note, a user message on stdin (or a channel message of kind report)
+  else a running Codex parent with steering
+    S->>P: _session/steering (promptRequired when idle)
   else otherwise
     S->>P: a report turn
   end

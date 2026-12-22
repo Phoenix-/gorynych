@@ -218,6 +218,47 @@ public sealed class ConductorReportDeliveryTests
     }
 
     [TestMethod]
+    [DataRow("codex-acp", "injected")]
+    [DataRow("codex", "injected")]
+    [DataRow("codex-acp", "idle")]
+    [DataRow("codex-acp", "unknown")]
+    public async Task BusyCodexParentSteersReportOnce(string name, string outcome)
+    {
+        var agent = new TurnAgent(name) { Hold = true, Steers = true };
+        if (outcome == "idle") agent.SteerResult = () => AcpSteering.PromptRequiredResult();
+        if (outcome == "unknown") agent.SteerResult = () => new JsonObject();
+        var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
+        var running = HostTests.Prompt(client, parent, "busy");
+        await Until(() => agent.Prompts.Contains("busy"), "busy started");
+        var id = Seed(service, child, parent, "result"); service.QueueReportDeliveries();
+        try
+        {
+            await Until(() => agent.SteersCount == 1, "report steer");
+            var status = outcome switch { "idle" => "pending", "unknown" => "uncertain", _ => "completed" };
+            await UntilReport(service, id, item => item.Status == status, "steer settled during busy turn");
+            Assert.AreEqual("steer", service.ReportStorage.GetReport(id).Delivery?.Route);
+            Assert.AreEqual(0, ReportPrompts(agent));
+            Assert.IsFalse(running.IsCompleted);
+            if (outcome == "injected")
+            {
+                var row = service.Feed(parent).Journal.ReadAll().OfType<JsonObject>().Single(r => (string?)r["messageId"] == "report-" + id);
+                Assert.AreEqual("report", (string?)row["_meta"]?[GorynychProtocol.MetaOrigin]);
+                Assert.AreEqual(child, (string?)row["_meta"]?[GorynychProtocol.MetaFromSessionId]);
+                Assert.IsTrue((bool?)row["_meta"]?[GorynychProtocol.MetaSteered] == true);
+                StringAssert.Contains((string)row["content"]!["text"]!, "result");
+            }
+        }
+        finally { agent.Release(); await running.WaitAsync(Wait); }
+        service.QueueReportDeliveries();
+        await Until(() => !service.ReportDeliveryRunning(id), "report worker settled");
+        Assert.AreEqual(outcome == "idle" ? 1 : 0, ReportPrompts(agent));
+        Assert.AreEqual(1, agent.SteersCount);
+    }
+
+    [TestMethod]
     public async Task BusyParentDefersClaimUntilItsTurnEnds()
     {
         var agent = new TurnAgent("turns") { Hold = true }; var hosts = new InProcessHosts(_ => agent);
@@ -251,9 +292,11 @@ public sealed class ConductorReportDeliveryTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task RestartRecoversUnstartedClaimAndNeverReplaysStartedClaim(bool started)
+    [DataRow(false, "queued", false)]
+    [DataRow(true, "queued", false)]
+    [DataRow(true, "steer", false)]
+    [DataRow(true, "steer", true)]
+    public async Task RestartRecoversUnstartedClaimAndNeverReplaysStartedClaim(bool started, string route, bool matching)
     {
         var dir = TestDirs.New(); var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
         var first = hosts.Conductor(dir, agent); hosts.Service = first;
@@ -262,16 +305,29 @@ public sealed class ConductorReportDeliveryTests
         await HostTests.Prompt(client, parent, "warmup");
         serviceArchive(first, parent);
         var id = Seed(first, child, parent, "restart result", "restart-" + started);
-        var claim = first.ReportStorage.ClaimDelivery(id, parent, "host", "generation");
+        var claim = first.ReportStorage.ClaimDelivery(id, parent, "host", "generation", route);
         if (started) first.ReportStorage.StartDelivery(id, claim.AttemptId);
+        if (route == "steer")
+            first.Feed(parent).Journal.Append(new JsonObject
+            {
+                ["sessionUpdate"] = "user_message_chunk", ["messageId"] = claim.MessageId,
+                ["content"] = new JsonObject { ["type"] = "text", ["text"] = "restart result" },
+                ["_meta"] = new JsonObject
+                {
+                    [GorynychProtocol.MetaSteered] = true, [GorynychProtocol.MetaOrigin] = "report",
+                    [GorynychProtocol.MetaReportDelivery] = new JsonObject
+                    { ["reportId"] = id, ["attemptId"] = matching ? claim.AttemptId : "stale" },
+                },
+            });
         await HostTests.RestartAsync(first); hosts.Service = null;
         await first.DisposeAsync(); await client.DisposeAsync(); hosts.BreakAll();
         await using var next = hosts.Conductor(dir, agent); hosts.Service = next;
         if (started)
         {
-            await UntilReport(next, id, x => x.Status == "uncertain", "started claim uncertain");
+            var expected = matching ? "completed" : "uncertain";
+            await UntilReport(next, id, x => x.Status == expected, "started claim recovered");
             Assert.AreEqual(0, ReportPrompts(agent));
-            next.QueueReportDeliveries(); Assert.AreEqual("uncertain", next.ReportStorage.GetReport(id).Status);
+            next.QueueReportDeliveries(); Assert.AreEqual(expected, next.ReportStorage.GetReport(id).Status);
         }
         else
         {
