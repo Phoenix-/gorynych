@@ -30,7 +30,7 @@ internal sealed class UpstreamAirTasks(string agent)
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
-    // OMP supplies live jobs and turn boundaries, with no complete baseline.
+    // OMP supplies live jobs, with no complete baseline.
     internal static bool ObservesAir(string agent) => agent == "omp" || Supports(agent);
 
     internal static JsonObject? ClientMeta(string agent)
@@ -102,23 +102,18 @@ internal sealed class UpstreamAirTasks(string agent)
         lock (gate)
         {
             var kind = Text(update["sessionUpdate"]);
-            if (agent is ("claude-acp" or "omp") && kind == "async_task_spawned" &&
+            if (agent == "claude-acp" && kind == "async_task_spawned" &&
                 Text(update["taskType"]) == "turn" && id.StartsWith("autonomous-turn-", StringComparison.Ordinal))
             {
                 if (autonomousTurns.ContainsKey(sessionId)) return null;
                 autonomousTurns[sessionId] = (id, ++nextTurnGeneration);
                 return NativeTurn("started", null);
             }
-            if (autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId.Id)
+            if (agent == "claude-acp" && autonomousTurns.TryGetValue(sessionId, out var turnId) && id == turnId.Id)
             {
                 if (kind != "async_task_state_update" || Text(update["state"]) is not ("completed" or "failed" or "stopped")) return null;
                 autonomousTurns.Remove(sessionId);
-                return NativeTurn("ended", Text(update["state"]) switch
-                {
-                    "failed" => "failed",
-                    "stopped" when agent == "omp" => "cancelled",
-                    _ => null
-                });
+                return NativeTurn("ended", Text(update["state"]) == "failed" ? "failed" : null);
             }
             sessions.TryGetValue(sessionId, out var tasks);
             if (kind == "async_task_spawned")

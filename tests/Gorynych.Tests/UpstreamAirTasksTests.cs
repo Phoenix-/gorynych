@@ -14,26 +14,7 @@ public sealed class UpstreamAirTasksTests
     const string Session = "shared-air";
 
     [TestMethod]
-    public async Task HostedOmpJobTurnUsesSessionCancelAndDoesNotInventAJob()
-    {
-        var adapter = Adapter("omp");
-        var hosts = new InProcessHosts(_ => adapter);
-        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
-        Add(service, "omp");
-        await using var client = await TestClient.ConnectAsync(service, agent: "omp");
-        await Load(client);
-        const string id = "autonomous-turn-test";
-        await Send(adapter.Current!, Spawn(id, "turn", null));
-        await LinkHarness.Until(() => service.Feed(Session).AgentTurnRunning, "OMP turn started");
-        Assert.IsNull(Known(service));
-        await service.CancelSessionAsync(Session, new JsonObject { ["sessionId"] = Session });
-        await Send(adapter.Current!, State(id, "stopped"));
-        await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "OMP turn stopped");
-        lock (adapter.Methods) Assert.IsFalse(adapter.Methods.Contains("_session/async_task/stop"));
-    }
-
-    [TestMethod]
-    public async Task HostedOmpKeepsObservedJobsSeparateFromAutonomousTurns()
+    public async Task HostedOmpKeepsObservedJobsUntilTheLastTerminalUpdate()
     {
         var adapter = Adapter("omp");
         var hosts = new InProcessHosts(_ => adapter);
@@ -48,11 +29,9 @@ public sealed class UpstreamAirTasksTests
         Assert.IsFalse(service.Feed(Session).AgentTurnRunning);
         await Send(adapter.Current!, State("shell-opaque", "completed"));
         await LinkHarness.Until(() => Known(service) == 1, "one job");
-        await Send(adapter.Current!, Spawn("autonomous-turn-worker", "turn", null));
         await Send(adapter.Current!, State("omp-job-worker", "failed"));
-        await LinkHarness.Until(() => Known(service) == 0 && service.Feed(Session).AgentTurnRunning, "handoff");
-        await Send(adapter.Current!, State("autonomous-turn-worker", "completed"));
-        await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "released");
+        await LinkHarness.Until(() => Known(service) == 0 && !service.Feed(Session).HasBackgroundWork, "released");
+        Assert.IsFalse(service.Feed(Session).AgentTurnRunning);
     }
 
     [TestMethod]
@@ -121,7 +100,6 @@ public sealed class UpstreamAirTasksTests
         switch (req.Method)
         {
             case AcpMethods.Agent.Initialize:
-                if (name == "omp") Assert.IsNull(req.Params?["clientCapabilities"]?["_meta"]?["omp/asyncJobTurns"]);
                 var air = req.Params?["clientCapabilities"]?["_meta"]?["jetbrains"]?["air"];
                 Assert.AreEqual(1, (int?)air?["version"]);
                 Assert.IsTrue(air?["capabilities"] is JsonArray caps && caps.Any(v => (string?)v == "asyncTasks"));
