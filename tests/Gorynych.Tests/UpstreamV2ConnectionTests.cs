@@ -92,9 +92,10 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task MapsNativePromptPermissionCancelAndReplay(bool idleBeforeAcknowledgement)
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task MapsNativePromptPermissionCancelAndReplay(bool idleBeforeAcknowledgement, bool steers)
     {
         var (clientRpc, localRpc) = Link();
         var (upstreamRpc, fakeRpc) = Link();
@@ -139,7 +140,12 @@ public sealed class UpstreamV2ConnectionTests
             {
                 case "initialize":
                     nativeVersions.Enqueue((int)req.Params!["protocolVersion"]!);
-                    return Object("""{"protocolVersion":2,"info":{"name":"fake-claude","version":"fake"},"capabilities":{"session":{"prompt":{"image":{}}}}}""");
+                    var initResponse = Object("""{"protocolVersion":2,"info":{"name":"fake-claude","version":"fake"},"capabilities":{"session":{"prompt":{"image":{}}}}}""");
+                    if (steers) initResponse["_meta"] = Object("""{"steering":{"supported":true}}""");
+                    return initResponse;
+                case GorynychProtocol.MethodSteering:
+                    Assert.AreEqual("promptRequired", (string?)req.Params?["_meta"]?["steering"]?["idleBehavior"]);
+                    return Object("""{"outcome":"injected"}""");
                 case "session/new":
                     Assert.AreEqual("stdio", (string?)req.Params?["mcpServers"]?[0]?["type"]);
                     return Object("""{"sessionId":"session","configOptions":[{"type":"select","configId":"mode","category":"mode","name":"Mode","currentValue":"default","options":[{"value":"default","name":"Manual"}]}]}""");
@@ -208,7 +214,7 @@ public sealed class UpstreamV2ConnectionTests
             new InitializeRequest { ProtocolVersion = 1, ClientInfo = new Implementation { Name = "test", Version = "1" } }, ct);
         Assert.AreEqual(1, (int)init.ProtocolVersion);
         Assert.IsTrue(init.AgentCapabilities?.LoadSession == true);
-        Assert.IsFalse(AcpSteering.Supports(init));
+        Assert.AreEqual(steers, AcpSteering.Supports(init));
         CollectionAssert.AreEqual(new[] { 2 }, nativeVersions.ToArray());
 
         var opened = await client.SendRequestAsync("session/new",
@@ -224,9 +230,17 @@ public sealed class UpstreamV2ConnectionTests
         await asked.Task.WaitAsync(ct);
         if (!idleBeforeAcknowledgement) await acknowledged.Task.WaitAsync(ct);
         Assert.IsFalse(prompt.IsCompleted);
-        var steer = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.SendRequestAsync(
-            GorynychProtocol.MethodSteering, Object("""{"sessionId":"session"}"""), ct));
-        Assert.AreEqual("notSupported", (string?)steer.ErrorData?[GorynychProtocol.MetaSteerRefused]);
+        var steer = client.SendRequestAsync(GorynychProtocol.MethodSteering, Object("""
+            {"sessionId":"session","prompt":[{"type":"text","text":"adjust"}],
+             "_meta":{"gorynych/messageId":"adjust-id","steering":{"idleBehavior":"promptRequired"}}}
+            """), ct);
+        if (steers)
+            Assert.AreEqual("injected", (string?)(await steer)?["outcome"]);
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => steer);
+            Assert.AreEqual("notSupported", (string?)error.ErrorData?[GorynychProtocol.MetaSteerRefused]);
+        }
         Assert.AreEqual(1, nativePromptCount);
         await client.SendNotificationAsync("session/cancel", Object("""{"sessionId":"session"}"""));
         Assert.AreEqual("cancelled", (string?)(await prompt)?["stopReason"]);
