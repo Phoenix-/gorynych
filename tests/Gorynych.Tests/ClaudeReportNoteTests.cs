@@ -1148,7 +1148,7 @@ public sealed partial class ClaudeHeadlessTests
 
     [TestMethod]
     [Timeout(120_000, CooperativeCancellation = true)]
-    public async Task ArchivedLiveParentIsNotWokenAndRestoreDeliversOnce()
+    public async Task LiveNoteRestoresArchivedParentOnce()
     {
         var dir = TestDirs.New(); var adapter = new ClaudeAdapter(Options(dir, liveNotes: true, fetchCatalog: false));
         var hosts = new InProcessHosts(_ => adapter); await using var service = hosts.Conductor(dir, adapter); hosts.Service = service;
@@ -1158,10 +1158,8 @@ public sealed partial class ClaudeHeadlessTests
         var store = service.ReportStorage; var id = store.Reserve(new ReportIdentity("live-archive", "child", parent, ReportCause.User, "source")).ReportId;
         using (var capture = store.OpenCapture(id)) { capture.Append("archive result"); capture.Seal("ended"); store.Commit(id, capture); }
         store.AcknowledgeProducer(id); service.QueueReportDeliveries(parent);
-        await LinkHarness.Until(() => store.GetReport(id).DispositionReason?.Contains("archived") == true, "archive blocks delivery").WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length);
-        service.Store.Update(parent, "claude", record => record.Archived = false); service.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => store.GetReport(id).Status == "completed", "restored recipient receives report").WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.IsFalse(service.Store.Get(parent)!.Archived);
         Assert.AreEqual("note", store.GetReport(id).Delivery?.Route);
         Assert.AreEqual(before + 1, TestDirs.FakeInputLines(input).Length);
     }
@@ -1206,9 +1204,10 @@ public sealed partial class ClaudeHeadlessTests
             service.Store.Update(parent, "claude", record => { if (deleted) record.Deleted = true; else record.Archived = true; });
             feed.ForwardGate.Release(); held = false;
             await LinkHarness.Until(() => deleted ? store.GetReport(id).Status == "failed" :
-                store.GetReport(id).Status == "pending" && store.GetReport(id).DispositionReason?.Contains("archived") == true,
+                store.GetReport(id).Status == "completed",
                 "changed recipient state handled").WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.AreEqual(before, TestDirs.FakeInputLines(input).Length, "changed recipient state prevented native input");
+            Assert.AreEqual(deleted ? before : before + 1, TestDirs.FakeInputLines(input).Length);
+            if (!deleted) Assert.IsFalse(service.Store.Get(parent)!.Archived);
         }
         finally { if (held) feed.ForwardGate.Release(); }
     }

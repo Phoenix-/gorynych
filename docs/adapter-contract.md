@@ -393,7 +393,7 @@ after it has taken the message for the running turn (Queue admission, not model 
 Mailbox messages and child reports can join a running turn through
 [steering](steering.md) (reports on Codex only) or use queued `session/prompt` turns, with
 `_meta` correlation where applicable. A session not loaded is opened first and may be
-unloaded after its idle time. Archived sessions remain archived. Acceptance is durable,
+unloaded after its idle time. Local messages restore archived sessions. Acceptance is durable,
 not proof of native processing; see [messaging.md](messaging.md).
 
 The service supplies each session its own `gorynych` MCP server in `session/new`,
@@ -531,7 +531,7 @@ synchronous opinion and reply methods have been removed.
 
 Gorynych's archive is a flag in the service's overlay
 ([service-protocol.md](service-protocol.md#archive)): an archived session is left out of the
-lists but works as before, and archiving closes nothing. No adapter is asked to do anything for
+default lists until new input restores it. Archiving closes nothing. No adapter is asked to do anything for
 it, and the service never writes a harness's files for it.
 
 ACP has a draft RFD, [Session Archive and Unarchive](https://agentclientprotocol.com/rfds/session-archive)

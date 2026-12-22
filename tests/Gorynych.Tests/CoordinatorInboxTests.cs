@@ -373,7 +373,7 @@ public sealed class CoordinatorInboxTests
             child = (await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                 new NewSessionRequest { Cwd = Path.GetTempPath() })).SessionId;
             // These represent established sessions with an existing assignment, not disposable drafts.
-            first.Store.Update(parent, "kimi", r => { r.Draft = false; r.Archived = true; }, durable: true);
+            first.Store.Update(parent, "kimi", r => { r.Draft = false; r.Hold = new SessionHold(); }, durable: true);
             first.Store.Update(child, "kimi", r => r.Draft = false, durable: true);
             var box = first.ReplyMailbox; box.Accept("restart-task", parent, child, "work", delegation: true, coordinatorLifecycle: true);
             box.MarkStarted("restart-task", child); box.MarkDelivered("restart-task", child);
@@ -385,7 +385,8 @@ public sealed class CoordinatorInboxTests
         var notice = reopened.ReplyMailbox.ReadManagedQueue(parent, 8).Single();
         Assert.AreEqual("unsupervised", (string?)notice["kind"]);
         lock (agent.Prompts) Assert.AreEqual(0, agent.Prompts.Count(p => p.SessionId == parent));
-        await next.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
+        reopened.Store.Update(parent, "kimi", r => r.Hold = null);
+        reopened.QueueMailbox(parent);
         await LinkHarness.Until(() => reopened.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "fallback after restore").WaitAsync(Wait);
         lock (agent.Prompts) Assert.AreEqual(1, agent.Prompts.Count(p => p.SessionId == parent));
         Assert.AreEqual("open", (string?)reopened.ReplyMailbox.FindAssignment("restart-task", parent)!["status"]);
@@ -402,25 +403,29 @@ public sealed class CoordinatorInboxTests
         hosts.Service = service; await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "kimi", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
-        service.Store.Update(parent, "kimi", r => r.Archived = true);
+        // Let the report enrich the pending notice before delivery races the producer.
+        service.Store.Update(parent, "kimi", r => { r.Archived = true; r.Hold = new SessionHold(); });
         await LegacyDelegationFixture.AcceptAsync(service, new JsonObject { ["sessionId"] = child, ["text"] = "work",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent],
                 [GorynychProtocol.MetaMessageRequestId] = "retained-task" } });
         await LinkHarness.Until(() => service.ReportStorage.List(child).Items.Any(r => r.Identity.AssignmentId == "retained-task" &&
             r.ProducerAck && r.Status == "retained"), "retained report").WaitAsync(Wait);
         var report = service.ReportStorage.List(child).Items.Single(r => r.Identity.AssignmentId == "retained-task");
-        await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 1, "terminal fallback recorded").WaitAsync(Wait);
+        await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue(parent, 8)
+            .Any(n => (string?)n["reportId"] == report.ReportId), "notice linked to report").WaitAsync(Wait);
         var view = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodReadAssignment, new JsonObject {
             ["source"] = "delegation", ["assignmentId"] = "retained-task",
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = agent.Tokens[parent] } });
         Assert.AreEqual(report.ReportId, (string?)view!["latestReportId"]);
         StringAssert.Contains(service.ReportStorage.Read(report.ReportId, parent).Text, "full retained report");
         Assert.AreEqual("retained", service.ReportStorage.GetReport(report.ReportId).Status);
-        Assert.AreEqual(0, agent.Prompts.Count(p => p.Item1 == parent), "archived parent was not woken by report");
         Assert.AreEqual("queued", (string?)view["outcomeNotification"]!["delivery"]);
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
-        await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "restored notice delivered").WaitAsync(Wait);
-        Assert.AreEqual(1, agent.Prompts.Count(p => p.Item1 == parent), "restore emits one notice, not a second report wake");
+        Assert.IsTrue(service.Store.Get(parent)!.Archived);
+        service.Store.Update(parent, "kimi", r => r.Hold = null);
+        service.QueueMailbox(parent);
+        await LinkHarness.Until(() => service.ReplyMailbox.ReadManagedQueue(parent, 8).Count == 0, "notice delivered").WaitAsync(Wait);
+        Assert.IsFalse(service.Store.Get(parent)!.Archived);
+        Assert.AreEqual(1, agent.Prompts.Count(p => p.Item1 == parent), "one notice without a second report wake");
         StringAssert.Contains(agent.Prompts.Single(p => p.Item1 == parent).Item2, report.ReportId);
     }
 

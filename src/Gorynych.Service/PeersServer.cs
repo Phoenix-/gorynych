@@ -712,7 +712,7 @@ public static class PeersServer
             ["name"] = "archive_session",
             ["description"] = "Archive one of the user's coding-agent sessions, this one included: Gorynych hides it from list_agents and " +
                 "from the user's session list. Archiving is not deleting: the session keeps all its history, send_message still reaches it, " +
-                "and the user can still open and prompt it; restore_session brings it back. " +
+                "and new prompts, messages and child reports bring it back automatically. " +
                 "Use it when the user asks you to archive or tidy up sessions.",
             ["inputSchema"] = new JsonObject
             {

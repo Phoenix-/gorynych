@@ -27,8 +27,7 @@ outcome and summary; its stable identity makes admission retryable. If a native 
 being captured, reconciliation waits for it: a report carrying the outcome or an accepted
 message to the parent replaces the notice. If a notice was already queued, a later native
 report carrying the same outcome is retained without a second wake. A service-started turn
-continues to use its existing report and coordinator paths. An archived parent retains the
-notice until restored. For a full-access parent, the notice gives the outcome and asks it
+continues to use its existing report and coordinator paths. Delivery of the notice automatically restores an archived parent. For a full-access parent, the notice gives the outcome and asks it
 to read the summary with `read_assignment`, as for other coordinator notices.
 
 ## The parent's authority

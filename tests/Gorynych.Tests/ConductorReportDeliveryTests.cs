@@ -82,7 +82,7 @@ public sealed class ConductorReportDeliveryTests
         var first = hosts.Conductor(dir, agent); hosts.Service = first;
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        first.Store.Update(parent, "turns", r => r.Archived = true);
+        first.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         // The constructor's tracked inventory can recover a report in this conductor too.
         // Finish it before seeding the deliberately unacknowledged restart fixture.
         await first.StartupReportRecovery.WaitAsync(Wait);
@@ -98,7 +98,8 @@ public sealed class ConductorReportDeliveryTests
         if (!storedOnly)
         {
             await using var restored = await TestClient.ConnectAsync(next);
-            await restored.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
+            next.Store.Update(parent, "turns", r => r.Hold = null);
+            next.QueueReportDeliveries(parent);
             await UntilReport(next, id, item => item.Status == "completed", "native report delivered after recovery");
         }
     }
@@ -205,7 +206,7 @@ public sealed class ConductorReportDeliveryTests
     }
 
     [TestMethod]
-    public async Task ArchivedParentIsNotWokenAndRestoreDeliversOriginalParentOnce()
+    public async Task ReportRestoresAndDeliversToOriginalParentOnce()
     {
         var agent = new TurnAgent("turns"); var hosts = new InProcessHosts(_ => agent);
         await using var service = hosts.Conductor(TestDirs.New(), agent); hosts.Service = service;
@@ -215,10 +216,8 @@ public sealed class ConductorReportDeliveryTests
         service.Store.Update(child, "turns", r => { r.ParentSessionId = other; r.ReportToParent = true; });
         var id = Seed(service, child, parent, new string('x', 1999) + "😀tail");
         service.QueueReportDeliveries();
-        await Until(() => service.ReportStorage.GetReport(id).DispositionReason?.Contains("archived") == true, "archived blocked");
-        Assert.AreEqual(0, ReportPrompts(agent)); Assert.AreEqual("pending", service.ReportStorage.GetReport(id).Status);
-        await client.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
         await UntilReport(service, id, item => item.Status == "completed", "report delivered");
+        Assert.IsFalse(service.Store.Get(parent)!.Archived);
         var prompt = agent.Prompts.Single(p => p.StartsWith("[Report ·", StringComparison.Ordinal));
         StringAssert.Contains(prompt, id); StringAssert.Contains(prompt, "read_report"); StringAssert.Contains(prompt, "assignment");
         StringAssert.Contains(prompt, "Child session continuation at report preparation: unknown");
@@ -330,7 +329,7 @@ public sealed class ConductorReportDeliveryTests
         await using var service = TestDirs.Conductor(TestDirs.New(), agent);
         await using var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
         await HostTests.Prompt(client, child, "work").WaitAsync(Wait);
         var info = service.ReportStorage.List(child).Items.Single();
@@ -351,7 +350,7 @@ public sealed class ConductorReportDeliveryTests
         var client = await TestClient.ConnectAsync(first);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         await HostTests.Prompt(client, parent, "warmup");
-        serviceArchive(first, parent);
+        HoldParent(first, parent);
         var id = Seed(first, child, parent, "restart result", "restart-" + started);
         var claim = first.ReportStorage.ClaimDelivery(id, parent, "host", "generation", route);
         if (started) first.ReportStorage.StartDelivery(id, claim.AttemptId);
@@ -381,11 +380,12 @@ public sealed class ConductorReportDeliveryTests
         {
             await UntilReport(next, id, x => x.Status == "pending", "unstarted claim released");
             await using var restoredClient = await TestClient.ConnectAsync(next);
-            await restoredClient.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
+            next.Store.Update(parent, "turns", r => r.Hold = null);
+            next.QueueReportDeliveries(parent);
             await UntilReport(next, id, x => x.Status == "completed", "restored report delivered");
             Assert.AreEqual(1, ReportPrompts(agent));
         }
-        static void serviceArchive(Conductor service, string parent) => service.Store.Update(parent, "turns", r => r.Archived = true);
+        static void HoldParent(Conductor service, string parent) => service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
     }
 
     [TestMethod]
@@ -674,7 +674,7 @@ public sealed class ConductorReportDeliveryTests
         try
         {
             var grandparent = await HostTests.NewSession(client); var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
-            first.Store.Update(grandparent, "turns", r => r.Archived = true);
+            first.Store.Update(grandparent, "turns", r => r.Hold = new SessionHold());
             first.Store.Update(parent, "turns", r => { r.ParentSessionId = grandparent; r.ReportToParent = true; });
             var id = Seed(first, child, parent, "adopted report", "adoption");
             first.QueueReportDeliveries();

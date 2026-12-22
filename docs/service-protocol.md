@@ -916,7 +916,7 @@ completion. The queued report contains a bounded preview, report ID and `read_re
 the parent may use `send_message` for further already-authorized work or ordinary discussion. Report-only turns do not report recursively.
 
 Queued reports use durable attempt identity before
-native handoff. An archived parent remains pending without being woken; restore retries it. A
+native handoff. Delivery automatically restores an archived parent. A
 deleted parent produces a durable failed disposition while the child retains read access. An
 ambiguous handoff remains uncertain and is not blindly replayed. Receipt-capable running headless
 Claude also supports live delivery as described below. See
@@ -1456,9 +1456,9 @@ every agent, and the service never writes an agent's own files for it.
 - `_gorynych/archive {sessionId, archived}` → `{}` sets or clears it. It is idempotent, and an
   unknown or deleted session fails with `-32002`. It is only a flag: nothing is closed,
   cancelled or unloaded, and a turn under way goes on.
-- Nothing clears it on its own: not a prompt from the user, not a question from another
-  session, not a new title from the agent. Only `_gorynych/archive` (from a client, or from the
-  peer tools `archive_session` and `restore_session`) changes it.
+- A new user prompt, an accepted local message or reply, or delivery of a child report
+  or assignment notice restores the recipient automatically. Opening history, title changes
+  and progress or completion of the current turn leave the flag alone. Explicit holds still apply.
 - `session/list` leaves archived sessions out, as Codex and Kimi do in their own lists; with
   `_meta["gorynych/includeArchived"]: true` in the request it includes them, each with
   `_meta["gorynych/archived"]: true`. The key is absent for a session that is not archived.
@@ -1470,8 +1470,7 @@ every agent, and the service never writes an agent's own files for it.
   journal holding only this update would prevent.
 - An archived session is asked, prompted, opened and spawned from as before. `list_agents`
   leaves it out unless `include_archived` is true, and so do the hint lists in the peer tools'
-  errors; `send_message` reaches it all the same and leaves it archived.
-- A report to an archived parent remains pending until restore ([Reports](#reports)).
+  errors. A local sender can still address it by ID. Remote peers cannot target archived sessions.
 
 ## Unloading idle sessions
 
@@ -2425,8 +2424,8 @@ remain distinct. The durable result represents one turn and does not imply assig
 
 The queued delivery envelope includes the report ID, completeness and truncation, and a
 scalar-safe preview of at most 2000 UTF-16 units with `read_report` guidance. Status
-`_meta["gorynych/reportDelivery"]` supplies bounded aggregate dispositions and archived/unavailable
-recipient counts, pending receipt ACKs and receipt conflicts.
+`_meta["gorynych/reportDelivery"]` supplies bounded aggregate dispositions and unavailable
+recipient counts (the legacy `recipientArchived` count stays zero), pending receipt ACKs and receipt conflicts.
 
 ### Headless Claude report-note receipts (iteration 2, C2)
 
@@ -2495,7 +2494,7 @@ it. An older terminal must match the unresolved started delivery's parent, promp
 attempt; it settles only that delivery, without changing the newer turn's mark or adopted state.
 Other replayed updates retain their usual deduplication. If the bounded host buffer has already
 evicted that terminal, disposition remains uncertain and the prompt is not resent.
-Archived recipients stay pending and are not opened by the pump; restore schedules delivery.
+The pump restores archived recipients automatically.
 Deleted recipients get durable failed disposition; unavailable/read-only/maintenance recipients
 remain pending with a bounded reason. Delivery prompts carry `gorynych/origin: report` and
 `gorynych/reportDelivery` correlation, never producer `gorynych/reportId`. Their preview is at

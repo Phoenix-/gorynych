@@ -38,7 +38,7 @@ public sealed partial class Conductor
             bool Start()
             {
                 if (Draining || feed.Retired || feed.ReadOnly is not null || feed.OpenedReadOnly ||
-                    store.Get(parentId) is not { Deleted: false, Archived: false, Hold: null } ||
+                    store.Get(parentId) is not { Deleted: false, Hold: null } ||
                     IsStopping(use.Record.Agent)) return false;
                 reports.StartDelivery(id, claim.AttemptId);
                 started = true;
@@ -331,10 +331,10 @@ public sealed partial class Conductor
                     if (parent is null) { reports.PendingDeliveryReason(info.ReportId, "Intended parent is unavailable"); return true; }
                     if (parent.Deleted) { reports.SetDisposition(info.ReportId, "failed", "Intended parent was deleted"); return true; }
                     if (parent.Hold is not null) { reports.PendingDeliveryReason(info.ReportId, "Parent is held"); return true; }
-                    if (parent.Archived) { reports.PendingDeliveryReason(info.ReportId, "Intended parent is archived; restore it to continue"); return true; }
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(info.ReportId, "Parent adapter is stopped or under maintenance"); return true; }
                     if (feed.ReadOnly is { } readOnly) { reports.PendingDeliveryReason(info.ReportId, DeliveryReason("Parent is read-only: " + readOnly.Reason)); return true; }
                     if (feed.OpenedReadOnly || HostOf(parent).RouteOf(parentId) != link) return false;
+                    await SetArchivedLockedAsync(feed, false);
                     var continuation = info.Delivery is null ? ObserveContinuation(info.Identity.Child) : info.Delivery.Continuation;
                     var assignmentStatus = info.Delivery is null ? ReportAssignmentStatus(info.Identity) : info.Delivery.AssignmentStatus;
                     var text = ReportEnvelope(info.ReportId, info.Identity.Child, continuation, assignmentStatus);
@@ -504,7 +504,6 @@ public sealed partial class Conductor
         if (parent is null) { reports.PendingDeliveryReason(id, "Intended parent is unavailable"); return; }
         if (parent.Deleted) { reports.SetDisposition(id, "failed", "Intended parent was deleted"); return; }
         if (parent.Hold is not null) { reports.PendingDeliveryReason(id, "Parent is held"); return; }
-        if (parent.Archived) { reports.PendingDeliveryReason(id, "Intended parent is archived; restore it to continue"); return; }
         if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(id, "Parent adapter is stopped or under maintenance"); return; }
         if (feeds.TryGetValue(parentId, out var currentFeed) && currentFeed.ReadOnly is { } state)
         { reports.PendingDeliveryReason(id, DeliveryReason("Parent is read-only: " + state.Reason)); return; }
@@ -512,22 +511,9 @@ public sealed partial class Conductor
         ReportDeliveryClaim? claim = null; var started = false;
         try
         {
-            SessionUse use;
-            JsonRpcConnection rpc;
-            // Do not begin an open while an archive operation is making the parent hidden.
-            await archiveGate.WaitAsync(ct);
-            try
-            {
-                parent = store.Get(parentId);
-                if (parent is null) { reports.PendingDeliveryReason(id, "Intended parent is unavailable"); return; }
-                if (parent.Deleted) { reports.SetDisposition(id, "failed", "Intended parent was deleted"); return; }
-                if (parent.Archived) { reports.PendingDeliveryReason(id, "Intended parent is archived; restore it to continue"); return; }
-                use = await UseAsync(parentId, ct);
-                try { (rpc, _) = await EnsureLiveAsync(use.Record, ct); }
-                catch { use.Dispose(); throw; }
-            }
-            finally { archiveGate.Release(); }
-            using var held = use;
+            using var use = await UseAsync(parentId, ct);
+            await RestoreForInputAsync(use.Feed, ct);
+            var (rpc, _) = await EnsureLiveAsync(use.Record, ct);
             var feed = use.Feed;
             if (info.Delivery?.Route != "note" && await TryLiveReportNoteAsync(info, use, ct)) return;
             if (await TrySteerReportAsync(info, use, rpc, ct)) return;
@@ -552,8 +538,8 @@ public sealed partial class Conductor
                     if (parent is null) { reports.PendingDeliveryReason(id, "Intended parent is unavailable"); return; }
                     if (parent.Deleted) { reports.SetDisposition(id, "failed", "Intended parent was deleted"); return; }
                     if (parent.Hold is not null) { reports.PendingDeliveryReason(id, "Parent is held"); return; }
-                    if (parent.Archived) { reports.PendingDeliveryReason(id, "Intended parent is archived; restore it to continue"); return; }
                     if (IsStopping(parent.Agent)) { reports.PendingDeliveryReason(id, "Parent adapter is stopped or under maintenance"); return; }
+                    await SetArchivedLockedAsync(feed, false);
                     var route = HostOf(parent).RouteOf(parentId);
                     claim = reports.ClaimDelivery(id, parentId, route?.HostId, route?.Generation?.Key,
                         continuation: ObserveContinuation(info.Identity.Child), assignmentStatus: ReportAssignmentStatus(info.Identity));
