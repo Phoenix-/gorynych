@@ -375,13 +375,16 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             {
                 if (Journal.Trimmed || item.ExecutionStart != start || item.PromptId != turn.PromptId ||
                     !HostPosition(item.Row, turn.HostId, out var endSequence) || endSequence <= insertSequence) return null;
-                if (firstStep < endSequence) return true;
+                // A step recorded inside the interval but sequenced at or past its
+                // terminal cannot prove absence of work. Only a clean empty interval can.
+                if (firstStep is { } step) return step < endSequence ? true : null;
                 return unknownStep ? null : false;
             }
             if (!item.IsAgentStep) continue;
-            if (item.ExecutionStart != start || !HostPosition(item.Row, turn.HostId, out var sequence))
+            if (item.ExecutionStart != start || !HostPosition(item.Row, turn.HostId, out var sequence) ||
+                sequence <= insertSequence)
                 unknownStep = true;
-            else if (sequence > insertSequence && (firstStep is null || sequence < firstStep))
+            else if (firstStep is null || sequence < firstStep)
                 firstStep = sequence;
         }
         return null;

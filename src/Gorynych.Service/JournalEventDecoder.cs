@@ -20,8 +20,9 @@ internal readonly record struct JournalEvent(
     internal bool IsSteeredInput => IsInput && (Insertion is not null ||
         (Row["_meta"] as JsonObject)?[GorynychProtocol.MetaSteered] is JsonValue flag &&
         flag.TryGetValue<bool>(out var value) && value);
-    internal bool IsAgentStep => MessageKind is JournalMessageKind.Agent or JournalMessageKind.Thought ||
-        JournalUpdateFormat.V1Kind(Row) == "tool_call";
+    // A whole-message upsert can replace earlier content without a new model step.
+    internal bool IsAgentStep => JournalUpdateFormat.V1Kind(Row) is
+        "agent_message_chunk" or "agent_thought_chunk" or "tool_call";
 
     internal long Position => SessionJournal.PositionOf(Row);
     internal string? PromptId => UpdateMetadata.Text((Row["_meta"] as JsonObject)?[GorynychProtocol.MetaPromptId]);

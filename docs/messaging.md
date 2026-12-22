@@ -135,6 +135,10 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   and a matching ordered host terminal. A routed child's steps and end marks
   belong to that child. A missing insertion, conflicting boundary, trimmed journal
   or unplaceable step without positive evidence leaves the result unknown.
+  A step requires an agent message chunk, thought chunk or initial tool call
+  strictly between the insertion and terminal host sequence numbers. Usage,
+  a native user echo and whole-message replacements do not count. A step
+  outside those bounds in the journal interval cannot prove the message unread.
   Only a proven absence of a subsequent step triggers automatic redelivery.
   Each entry in an unread batch follows the current delivery approval rules. A declined entry is
   settled individually, including when a graceful restart is draining. The batch stays queued

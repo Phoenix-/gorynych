@@ -153,6 +153,50 @@ public sealed class SteeredTurnJournalTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void CodexSteerUsageAndNativeLandingStayInsideTheOwningExecution(bool versioned)
+    {
+        var path = Path.Combine(TestDirs.New(), "landing.jsonl");
+        var journal = new SessionJournal(path, 100, versioned);
+        var accepted = Row("user_message_chunk", "steer-prompt", "host/27322", steered: true);
+        accepted["messageId"] = "service";
+        accepted["content"] = new JsonObject { ["type"] = "text", ["text"] = "same input" };
+        var landing = Row("user_message_chunk", hostSeq: "host/27324");
+        landing["messageId"] = "native";
+        landing["content"] = accepted["content"]!.DeepClone();
+        journal.AppendMany([Row("user_message_chunk", "outer"), accepted,
+            Row("usage_update", hostSeq: "host/27323"), landing, Row("tool_call", hostSeq: "host/27325")]);
+        var turn = new SessionFeed.AgentTurnBoundary("outer", "host", true);
+        Assert.IsNull(new SessionFeed("root", journal).AgentStepAfter("2", turn));
+        journal.Append(Row("session_info_update", "outer", "host/27326", end: true));
+
+        var reopened = new SessionJournal(path, 100);
+        var feed = new SessionFeed("root", reopened);
+        var events = reopened.RootEvents("root").ToArray();
+        Assert.AreEqual("service", events.Single(e => e.IsSteeredInput).MessageId);
+        Assert.AreEqual("native", events[3].MessageId);
+        Assert.AreEqual(JournalBoundary.None, events[3].Boundary);
+        Assert.AreEqual(5L, events.Single(e => e.IsAgentStep).Position);
+        Assert.AreEqual(true, feed.AgentStepAfter("2", turn));
+        Assert.IsNull(feed.AgentStepAfter("2", turn with { PromptId = "steer-prompt" }));
+        Assert.IsNull(feed.AgentStepAfter("4", turn));
+    }
+
+    [TestMethod]
+    [DataRow("host/4")]
+    [DataRow("host/5")]
+    [DataRow("host/7")]
+    [DataRow("host/8")]
+    public void ContradictoryHostOrderCannotTriggerUnreadDelivery(string stepSequence)
+    {
+        var journal = new SessionJournal(Path.Combine(TestDirs.New(), "order.jsonl"), 100);
+        journal.AppendMany([Row("user_message_chunk", "p"), Row("user_message_chunk", hostSeq: "host/5", steered: true),
+            Row("tool_call", hostSeq: stepSequence), Row("session_info_update", "p", "host/7", end: true)]);
+        Assert.IsNull(new SessionFeed("root", journal).AgentStepAfter("2", new("p", "host", true)));
+    }
+
+    [TestMethod]
     public void TrimmedEndIsStillDurableButAnonymousSteerCannotSupplyAnId()
     {
         var journal = new SessionJournal(Path.Combine(TestDirs.New(), "end.jsonl"), 100);
