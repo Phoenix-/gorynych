@@ -877,9 +877,9 @@ What an AHP face would take, checked on 10 November 2026:
   - `ChatInteractivity`: `gorynych/interactivity`;
   - browsing the host's files (`resourceList`, `defaultDirectory`, and `environment.pathStyle`
     for Windows paths): what ACP lacks to pick a folder on another machine.
-- **Different, not missing.** An approval is a piece of state that every client sees, and the
-  first answer wins. The service gives it to the session's most recently attached client and
-  moves it on if that client leaves.
+- **Shared approvals.** Each eligible client receives its own request. The first answer
+  wins and the conductor withdraws outstanding copies. Forms follow the same rule among
+  clients that support them. Passive observers can opt out.
 - **Ours either way.** Messages and child sessions between agents (`_gorynych/send_message`,
   `_gorynych/spawn`, the `gorynych` MCP server): AHP leaves agent-to-agent talk out. Managing
   the service (`_gorynych/restart` and the like), for which AHP reserves an `x-` prefix on

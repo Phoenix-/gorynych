@@ -281,20 +281,22 @@ differ (Kimi may report `C:/Users/x` for the folder Zed calls `C:\Users\x`), and
 that compares folders as text would see two projects. Other casing is kept as the agent gave
 it.
 
-Agent → client requests go to the most recently attached client of the session that takes
-them (a client whose `initialize` `_meta` says `gorynych/requests: false` takes none, and a request
-waits for another client as if none were attached):
-`session/request_permission` (an approval) to any client; `elicitation/create` (a form,
-such as Claude's questions) preferably to a client that declared
-`clientCapabilities.elicitation.form`. A client without forms gets each choice field as a
-`session/request_permission` with the answers as options plus `Skip`; a form with free text
-is declined for it. Toward its adapters the service declares form elicitation, since it
-relays or translates them. If none is attached the request waits; if
-the client disconnects before answering it goes to the next one. So an approval raised
-while the GUI is closed appears when the GUI loads the session again, right after the
-replay; meanwhile the session stays loaded in its agent
-([Unloading idle sessions](#unloading-idle-sessions)). When the agent withdraws the request
-(`$/cancel_request`), it is withdrawn from the client too.
+The service advertises shared requests with `agentCapabilities._meta["gorynych/sharedRequests"] = 1`.
+An approval (`session/request_permission`) goes to every attached client that takes requests,
+including clients that attach while it is pending. This includes approvals raised by the
+service itself. A client's `initialize` with `_meta["gorynych/requests"] = false` opts out.
+A form (`elicitation/create`) goes to all such clients advertising
+`clientCapabilities.elicitation.form`. Only while none support forms does the service
+translate choice fields to permissions with a Skip option. Free text cannot be translated
+and falls back to a decline.
+
+Each recipient gets a separate ACP request on its own connection. The first response
+(including decline or cancel) settles the question. The service withdraws outstanding
+copies with `$/cancel_request` and ignores late replies. Agent withdrawal cancels all
+copies. A client detaching drops only its copy. A repeated resume on the same connection
+does not duplicate it. With no recipient the question waits and keeps the session loaded.
+A transport failure or JSON-RPC error from one recipient does not override an answer
+from another. If all eligible recipients return errors, the agent receives an error.
 
 A client that stops reading for 15 seconds is disconnected, so one stuck GUI cannot stall
 the agent whose updates it is not taking. Notifications that belong to no session
@@ -338,6 +340,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/turn` | `session/load` and `session/resume` result `_meta` | `running` while a turn of the session runs or a client's prompt waits for one, else `idle` |
 | `gorynych/prompts` | `session/load` and `session/resume` result `_meta` | the `gorynych/promptId`s of the session's prompts still in progress |
 | `gorynych/promptId` | `session/prompt` params `_meta`, client → service; the `_meta` of the prompt's `user_message_chunk`; the mark of its end | the ID a client on the link gives its prompt; a prompt without one gets `prompt-<uuid>`, the service's own, also in the prompt the agent gets; for a turn the service starts itself (a message, a report, a spawned session's first prompt delivered as a turn), `service-<messageId>`; so every turn's end is marked |
+| `gorynych/sharedRequests` | service `agentCapabilities._meta` | `1`: concurrent delivery of approvals and forms, first response wins |
 | `gorynych/requests` | a client's `initialize` params `_meta` | `false`: the client takes no agent → client request (approval, form); the service routes none to it (the AHP face took none in its [step 1](ahp-face.md#step-1-reading); from step 2 it takes them) |
 | `gorynych/stopReason` | the `_meta` of the mark that ends a prompt's turn (`gorynych/agentTurn: "ended"` with `gorynych/promptId`) | the turn's ACP stop reason |
 | `gorynych/backgroundWork` | adapter `session_info_update._meta` | live array of background tasks or null for unknown; see [session activity](session-activity.md) |
@@ -1785,8 +1788,8 @@ draft.
   on its `user_message_chunk`, the prompt the agent gets and the mark of its end; a client on the
   link drops the marks of prompts it did not send. A client that shows turns (the AHP face) so
   sees the end of each turn it saw begin.
-- **Questions asked again.** An approval or a form waiting for a client goes to the next one
-  that attaches ([Standard methods](#standard-methods)), so a client that resumes the session is
+- **Questions asked again.** An approval or a form waiting for a client goes to eligible clients
+  as they attach ([Standard methods](#standard-methods)), so a client that resumes the session is
   asked again, under a new request ID.
 
 **Restart.** `_gorynych/restart {wait?, timeoutSeconds?, force?}`, which the `restart` command

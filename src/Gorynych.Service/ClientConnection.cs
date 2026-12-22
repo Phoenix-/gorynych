@@ -94,6 +94,7 @@ internal sealed class ClientConnection
         var approval = foregroundCandidate && nativeRoot is null ? await feed.BeginV2ApprovalAsync(toolId, terminalId) : null;
         try
         {
+            ct.ThrowIfCancellationRequested();
             if (!IsV2) return await Rpc.SendRequestAsync(method, parameters, ct);
             if (method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
                 V2ClientProjection.Permission(permission, toolId is null ? null : feed.ToolTitle(toolId));
@@ -575,6 +576,7 @@ internal sealed class ClientConnection
         flags[GorynychProtocol.CapAssignmentDiagnostics] = true;
         flags[GorynychProtocol.CapLink] = GorynychProtocol.LinkVersion;
         flags[GorynychProtocol.MetaSessionState] = 1;
+        flags[GorynychProtocol.CapSharedRequests] = 1;
         return flags;
     }
 

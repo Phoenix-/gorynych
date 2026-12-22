@@ -2293,9 +2293,8 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Relays a request from an agent (an approval, an elicitation) to a client attached to
-    /// its session. With no client attached it waits for one; if the client goes away before
-    /// answering, the request goes to the next one.
+    /// Relays an approval or form independently to every eligible client of the session.
+    /// A client may join or leave while the agent is waiting for the first answer.
     /// </summary>
     internal async Task<JsonNode?> OnAgentRequestAsync(AgentHost host, JsonRpcRequest request, CancellationToken ct, JsonRpcConnection? source = null)
     {
@@ -2338,49 +2337,41 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { feed.LifeGate.Release(); }
         try
         {
-            string? fallbackFormId = null;
-            while (true)
+            var fallbackFormId = SessionFeed.NewMessageId();
+            return await feed.AskClientsAsync(request.Method, async (client, token) =>
             {
-                var client = await feed.WaitForClientAsync(
-                    c => c.Accepts(request.Method) && (root is null || c.Subagents.RootOf(sessionId) == root), ct);
-                try
+                var outgoing = filteredPermission is null ? request : request with { Params = filteredPermission };
+                if (root is not null && client.Subagents.RootOf(sessionId) != feed.SessionId)
                 {
-                    var outgoing = filteredPermission is null ? request : request with { Params = filteredPermission };
-                    if (root is not null && client.Subagents.RootOf(sessionId) != feed.SessionId)
+                    if (client.IsV2)
                     {
-                        if (client.IsV2)
-                        {
-                            await feed.AnnounceV2RequestTargetAsync(client, subagents.LineageOf(sessionId));
-                            if (client.Subagents.RootOf(sessionId) != feed.SessionId)
-                                throw new JsonRpcException(JsonRpcException.InvalidRequest, "The native child session is no longer available.");
-                        }
-                        else if (outgoing.Params is JsonObject original)
-                        {
-                            var fallback = (JsonObject)original.DeepClone();
-                            fallback["sessionId"] = root;
-                            outgoing = outgoing with { Params = fallback };
-                        }
+                        await feed.AnnounceV2RequestTargetAsync(client, subagents.LineageOf(sessionId));
+                        if (client.Subagents.RootOf(sessionId) != feed.SessionId)
+                            throw new JsonRpcException(JsonRpcException.InvalidRequest, "The native child session is no longer available.");
                     }
-                    if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
-                        return await FormFallback.AskAsync(client, outgoing, fallbackFormId ??= SessionFeed.NewMessageId(), ct);
-                    var parameters = outgoing.Params?.DeepClone();
-                    if (host.Name == "claude-acp" && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject upstreamCall)
+                    else if (outgoing.Params is JsonObject original)
                     {
-                        var toolId = (string?)upstreamCall["toolCallId"];
-                        UpstreamClaudeTerminal.Normalize(upstreamCall, store.Get(sessionId)?.Cwd, toolId is null ? null : feed.ClaudeToolName(toolId));
+                        var fallback = (JsonObject)original.DeepClone();
+                        fallback["sessionId"] = root;
+                        outgoing = outgoing with { Params = fallback };
                     }
-                    if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
-                        SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
-                    var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, ct, foregroundCandidate: root is null);
-                    if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
-                        return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
-                    return answer;
                 }
-                catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
+                token.ThrowIfCancellationRequested();
+                if (outgoing.Method == AcpMethods.Client.ElicitationCreate && !client.Accepts(outgoing.Method))
+                    return await FormFallback.AskAsync(client, outgoing, fallbackFormId, token);
+                var parameters = outgoing.Params?.DeepClone();
+                if (host.Name == "claude-acp" && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject upstreamCall)
                 {
-                    feed.Detach(client);
+                    var toolId = (string?)upstreamCall["toolCallId"];
+                    UpstreamClaudeTerminal.Normalize(upstreamCall, store.Get(sessionId)?.Cwd, toolId is null ? null : feed.ClaudeToolName(toolId));
                 }
-            }
+                if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
+                    SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
+                var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, token, foregroundCandidate: root is null);
+                if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
+                    return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
+                return answer;
+            }, ct, root is null ? null : sessionId);
         }
         finally
         {
@@ -5771,8 +5762,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>
     /// Shows something the service does for a session's agent as a tool call in that session's
     /// thread, and asks the person there with <c>session/request_permission</c> (allow once or
-    /// reject, never always). Waits for a client if none is attached, and asks the next one if a
-    /// client goes away before answering.
+    /// reject, never always). Waits for an eligible client and shares the question until answered.
     /// </summary>
     async Task<RequestPermissionOutcome> AskPersonAsync(SessionFeed feed, SessionRecord caller, string callId, string what, JsonObject input, string text,
         PermissionOption allow, PermissionOption decline, CancellationToken ct)
@@ -5793,20 +5783,8 @@ public sealed partial class Conductor : IAsyncDisposable
             ToolCall = new ToolCallUpdate { ToolCallId = callId, Title = what, Kind = ToolKind.Other, Status = ToolCallStatus.Pending, RawInput = input },
             Options = [allow, decline],
         };
-        while (true)
-        {
-            var client = await feed.WaitForClientAsync(_ => true, ct);
-            try
-            {
-                // A withdrawn request (ct) sends the client $/cancel_request for this request.
-                var answer = await client.AskPermissionAsync(ask, ct);
-                return answer.Outcome;
-            }
-            catch (Exception e) when (e is IOException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
-            {
-                feed.Detach(client); // gone before answering: ask the next one
-            }
-        }
+        return await feed.AskClientsAsync(AcpMethods.Client.SessionRequestPermission,
+            async (client, token) => (await client.AskPermissionAsync(ask, token)).Outcome, ct);
     }
 
     /// <summary>

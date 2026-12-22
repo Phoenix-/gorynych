@@ -218,7 +218,7 @@ public sealed class ConductorTests
         await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
         await using var withForms = await TestClient.ConnectAsync(conductor, "gui");
         var sessionId = (await withForms.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("fake"))).SessionId;
-        // A second client without form support attaches later, so it would be the first choice.
+        // A client without forms must not race a synthetic answer against a real form.
         await using var plain = await TestClient.ConnectAsync(conductor, "plain", forms: false);
         await plain.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
             AcpJson.ToNode(new ResumeSessionRequest { SessionId = sessionId, Cwd = Path.GetTempPath() }));
@@ -227,6 +227,137 @@ public sealed class ConductorTests
         CollectionAssert.AreEqual(new[] { "Red" }, answers);
         Assert.AreEqual(1, withForms.Forms.Count);
         Assert.AreEqual(0, plain.Forms.Count);
+        Assert.IsEmpty(plain.Approvals);
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task SharedQuestion_FirstResponseWithdrawsOtherCopy(bool form, bool joinLate)
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var withdrawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendAnswer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answers = new List<string?>();
+        var method = form ? AcpMethods.Client.ElicitationCreate : AcpMethods.Client.SessionRequestPermission;
+        var adapter = Echo(onPrompt: async (agent, p, token) =>
+        {
+            var args = JsonNode.Parse(form
+                ? """{"mode":"form","message":"Color","requestedSchema":{"type":"object","properties":{"color":{"type":"string"}}}}"""
+                : """{"toolCall":{"toolCallId":"t","title":"Read"},"options":[{"optionId":"no","kind":"reject_once","name":"Reject"}]}""")!.AsObject();
+            args["sessionId"] = p.SessionId;
+            var result = await agent.Rpc.SendRequestAsync(method, args, token);
+            answers.Add(form ? (string?)result?["content"]?["color"] : (string?)result?["outcome"]?["optionId"]);
+        });
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), adapter);
+        await using var first = await TestClient.ConnectAsync(conductor, "first");
+        await using var second = await TestClient.ConnectAsync(conductor, "second");
+        await using var passive = await TestClient.ConnectAsync(conductor, "observer", takesRequests: false);
+        var id = (await first.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("fake"), ct)).SessionId;
+        Task Resume(TestClient client) => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+            AcpJson.ToNode(new ResumeSessionRequest { SessionId = id, Cwd = Path.GetTempPath() }), ct);
+        first.Rpc.RequestHandler = async (request, token) =>
+        {
+            Assert.AreEqual(method, request.Method);
+            arrived.SetResult();
+            using var registration = token.Register(() => withdrawn.TrySetResult());
+            await sendAnswer.Task.WaitAsync(ct);
+            return JsonNode.Parse(form ? """{"action":"decline"}""" : """{"outcome":{"outcome":"cancelled"}}""");
+        };
+        second.Rpc.RequestHandler = async (request, token) =>
+        {
+            Assert.AreEqual(method, request.Method);
+            received.SetResult();
+            await arrived.Task.WaitAsync(ct);
+            return JsonNode.Parse(form ? """{"action":"accept","content":{"color":"red"}}""" : """{"outcome":{"outcome":"selected","optionId":"no"}}""");
+        };
+        if (!joinLate) await Resume(second);
+        await Resume(passive);
+        var prompt = first.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, AcpJson.ToNode(Prompt(id, "go")), ct);
+        await arrived.Task.WaitAsync(ct);
+        if (joinLate)
+        {
+            await Resume(first); // repeated attachment must not duplicate a live request
+            await Resume(second);
+        }
+        await received.Task.WaitAsync(ct);
+        await withdrawn.Task.WaitAsync(ct);
+        sendAnswer.TrySetResult();
+        await prompt.WaitAsync(ct);
+        CollectionAssert.AreEqual(new[] { form ? "red" : "no" }, answers);
+        Assert.IsEmpty(passive.Forms);
+        Assert.IsEmpty(passive.Approvals);
+    }
+
+    [TestMethod]
+    [DataRow("answer")]
+    [DataRow("close")]
+    [DataRow("error")]
+    [DataRow("withdraw")]
+    public async Task SharedApproval_FirstClientCanAnswerWhileSecondLeavesOrFails(string scenario)
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        var ct = limit.Token;
+        await using var conductor = TestDirs.Conductor(TestDirs.New(), Echo());
+        await using var first = await TestClient.ConnectAsync(conductor, "first");
+        await using var second = await TestClient.ConnectAsync(conductor, "second");
+        Assert.AreEqual(1, (int?)first.Initialized?.AgentCapabilities?.Meta?[GorynychProtocol.CapSharedRequests]);
+        var id = (await first.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew, New("fake"), ct)).SessionId;
+        await second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+            AcpJson.ToNode(new ResumeSessionRequest { SessionId = id, Cwd = Path.GetTempPath() }), ct);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var arrived = new CountdownEvent(2);
+        var withdrawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstWithdrawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.Rpc.RequestHandler = async (_, token) =>
+        {
+            arrived.Signal();
+            try { await release.Task.WaitAsync(token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { firstWithdrawn.TrySetResult(); throw; }
+            return JsonNode.Parse("""{"outcome":{"outcome":"selected","optionId":"no"}}""");
+        };
+        second.Rpc.RequestHandler = async (_, token) =>
+        {
+            arrived.Signal();
+            if (scenario == "error") throw new JsonRpcException(JsonRpcException.MethodNotFound, "unsupported");
+            try { await Task.Delay(Timeout.Infinite, token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { withdrawn.TrySetResult(); throw; }
+            return null;
+        };
+        using var ask = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var feed = conductor.Feed(id);
+        var request = new RequestPermissionRequest
+        {
+            SessionId = id,
+            ToolCall = new ToolCallUpdate { ToolCallId = "t", Title = "Run" },
+            Options = [new PermissionOption { OptionId = "no", Name = "Deny", Kind = PermissionOptionKind.RejectOnce }],
+        };
+        var answer = feed.AskClientsAsync(AcpMethods.Client.SessionRequestPermission,
+            (client, token) => client.AskPermissionAsync(request, token), ask.Token);
+        arrived.Wait(ct);
+        if (scenario == "close")
+        {
+            await second.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id }, ct);
+            await withdrawn.Task.WaitAsync(ct);
+        }
+        if (scenario == "withdraw")
+        {
+            ask.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => answer);
+            await firstWithdrawn.Task.WaitAsync(ct);
+        }
+        else
+        {
+            release.SetResult();
+            Assert.AreEqual("no", ((SelectedPermissionOutcome)(await answer.WaitAsync(ct)).Outcome).OptionId);
+        }
+        if (scenario != "error") await withdrawn.Task.WaitAsync(ct);
+        Assert.AreEqual(0, feed.PendingRequests);
     }
 
     [TestMethod]

@@ -512,7 +512,7 @@ started on 13 November and left unfinished. The work is kept on the branch
 
 `main` has moved a long way since then (adapter hosts, reports, messaging), so a restart means
 re-implementing step 3 on current `main` with that branch as a reference, not rebasing it. The
-[MVP](#mvp) does not wait for it. Until then a request still goes to the client attached last.
+[MVP](#mvp) does not wait for it. The conductor now implements shared requests independently of that branch.
 
 ### Step 1: reading
 
@@ -727,7 +727,7 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
 - **Chats** are `full`, except a child's (until step 4) and a session's its agent opened for reading
   only ([Chats](#chats)). `multipleChats` stays: the step-1 check showed children vanish without it.
 - **The terminal**: one that says the host has no shell ([Root channel](#root-channel)).
-- **Limits of this step.** A request goes to the client attached last (step 3). A diff is still text.
+- **Limits of this step.** Shared requests are covered by step 3. A diff is still text.
   - An approved tool call leaves VS Code's chat once it completes (L2). The window gives a tool call
     that waits for confirmation `presentation: "hiddenAfterComplete"` (its bundle's `rue`), and on
     completion clears it only for content it renders itself: a terminal, file edits (`fileEdit`), a
@@ -772,7 +772,7 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
 
 ### Step 3: one approval for both faces
 
-The conductor's step-3 addition, and its AHP side: an approval stays one piece of state that
+The current conductor shares requests across both faces: an approval stays one piece of state that
 every AHP client sees, and the ACP clients get it too; the first answer from either face settles
 it. The same change lets two Zed windows on one session both see an approval.
 

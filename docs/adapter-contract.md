@@ -464,8 +464,8 @@ synchronous opinion and reply methods have been removed.
   go to `~/.codex/rules/default.rules`, and MCP's `persist: always`). `allow_always` then means
   "for this session". (Codex) An option ID the adapter did not offer MUST count as a refusal,
   never as an approval. (Codex) The service
-  relays each to the client that attached to the session last, waits while none is attached,
-  and asks the next client if one goes away before answering.
+  relays each to all eligible clients, waits while none is attached, and withdraws pending
+  copies after the first response. A disconnected recipient does not decide the outcome.
 - ACP lets a permission request name its tool call by `toolCallId` alone. The adapter SHOULD
   send the tool call's title and input with the request (DSH's adapter fills them from the
   earlier `tool_call`). The service's pre-allow also matches a bare request by the title the call
