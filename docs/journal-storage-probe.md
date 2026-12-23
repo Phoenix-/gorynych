@@ -134,3 +134,20 @@ SQLite recovered the baseline before commit and both rows after commit,
 during a reader-blocked checkpoint and after checkpoint completion.
 All four integrity checks passed. This covers process exit only. Power loss,
 cross-store atomicity, live takeover and migration rollback remain untested.
+
+## Reader rollback rehearsal
+
+Run `dotnet run -c Release --project tools/Gorynych.JournalProbe -- $copies --rollback`
+on offline inputs. This mode uses two scratch copies per session. Both undergo
+normal legacy position repair. The control appends three v1 messages with
+identical text and distinct IDs. The other copy appends v2, receives a torn
+tail, appends v1 through the original reader instance, then switches to v2
+again. At each step a fresh reader checks the position, row count, original
+lines after repair, last marker and ordered digests of both the v1 projection
+and the internal model against the control.
+
+All 18 comparisons passed on the six samples above at service revision
+c0219fe including main through #231. The entry limit was raised to isolate
+writer changes from eviction. Both writer modes use the same compatible
+reader build. This exercise cannot validate rollback to a binary predating
+that reader. Keep v1 writes enabled by default through the reader release.

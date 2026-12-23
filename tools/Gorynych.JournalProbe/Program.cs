@@ -13,21 +13,25 @@ if (args is ["--exit-probe", var stage])
     AbruptExit(stage);
     return;
 }
+var rollbackOnly = args is [_, "--rollback"];
 var readsOnly = args is [_, "--reads-only"];
 var stagger = args is [_, "--stagger"];
-if ((!stagger && !readsOnly && args.Length != 1) || !Directory.Exists(args[0]))
+if ((!rollbackOnly && !stagger && !readsOnly && args.Length != 1) || !Directory.Exists(args[0]))
     throw new ArgumentException("Supply a directory of offline JSONL copies.");
 var output = Directory.CreateTempSubdirectory("journal-probe-").FullName;
 Console.WriteLine($"scratch {output}");
-if (!readsOnly && !stagger) CheckRecovery();
+if (!rollbackOnly && !readsOnly && !stagger) CheckRecovery();
 var samples = new List<string>();
 using (var version = StorageDatabase.Open(Path.Combine(output, "version.db")))
     Console.WriteLine($"sqlite {StorageDatabase.Scalar(version, "SELECT sqlite_version()")}");
-foreach (var input in Directory.GetFiles(args[0], "*.jsonl").Order(StringComparer.Ordinal))
+var inputs = Directory.GetFiles(args[0], "*.jsonl");
+if (inputs.Length == 0) throw new InvalidDataException("No journals");
+foreach (var input in inputs.Order(StringComparer.Ordinal))
 {
     var label = Path.GetFileNameWithoutExtension(input);
     var file = Path.Combine(output, label + ".jsonl");
     File.Copy(input, file);
+    if (rollbackOnly) { Rollback(file, label); continue; }
     var journal = new SessionJournal(file, 1000000);
     // A bare copy lacks its revision sidecar. A normal append initializes it
     // and lets the production JSONL reader reuse its snapshot on warm runs.
@@ -117,6 +121,7 @@ foreach (var input in Directory.GetFiles(args[0], "*.jsonl").Order(StringCompare
     Console.WriteLine($"cut {label} {rewrite:F3} {cut:F3} {checkpointed:F3} {peakFile} {peakSql} {Space(dbPath)}");
     samples.AddRange(rows.Take(rows.Length - 1));
 }
+if (rollbackOnly) return;
 if (samples.Count == 0) throw new InvalidDataException("No journals");
 if (readsOnly) return;
 var streamRows = Enumerable.Range(0, 400).Select(i => samples[i * samples.Count / 400]).ToArray();
@@ -137,7 +142,50 @@ static IEnumerable<JsonObject> StreamModel(SqliteConnection db)
         yield return model.Read((JsonObject)terminal.Read(JsonNode.Parse(reader.GetString(0))!));
 }
 
-static string Digest(IEnumerable<JsonObject> rows)
+static void Rollback(string file, string label)
+{
+    // Isolate writer compatibility from retention. The inputs may already exceed
+    // today's entry limit. Let both copies perform normal legacy position repair.
+    const int limit = 1000000;
+    var control = file + ".control";
+    File.Copy(file, control);
+    var baseline = new SessionJournal(control, limit);
+    var rollback = new SessionJournal(file, limit);
+    var start = rollback.CaptureReplay().Position;
+    var prefix = File.ReadAllLines(file);
+    if (start != baseline.CaptureReplay().Position || !prefix.SequenceEqual(File.ReadLines(control)))
+        throw new InvalidDataException("Initial repair mismatch");
+
+    static JsonObject Message(int i) => new()
+    {
+        ["sessionUpdate"] = "user_message_chunk",
+        ["messageId"] = $"probe-{i}",
+        ["content"] = new JsonObject { ["type"] = "text", ["text"] = "repeated probe input" }
+    };
+    for (int i = 1; i <= 3; i++)
+    {
+        baseline.Append(Message(i));
+        if (i == 2)
+        {
+            File.AppendAllText(file, "{\"sessionUpdate\":");
+            rollback.Append(Message(i));
+        }
+        else new SessionJournal(file, limit, writeV2Records: true).Append(Message(i));
+
+        var snapshot = new SessionJournal(file, limit).CaptureReplay();
+        var expected = baseline.CaptureReplay();
+        var rows = File.ReadAllLines(file);
+        if (snapshot.Position != start + i || rows.Length != prefix.Length + i ||
+            !prefix.SequenceEqual(rows.Take(prefix.Length)) ||
+            JsonNode.Parse(rows[^1])!.AsObject().ContainsKey(JournalUpdateFormat.Marker) != (i != 2) ||
+            Digest(snapshot.V1()) != Digest(expected.V1()) ||
+            Digest(snapshot.Model()) != Digest(expected.Model()))
+            throw new InvalidDataException($"Rollback mismatch at step {i}");
+    }
+    Console.WriteLine($"rollback {label} {prefix.Length} ok");
+}
+
+static string Digest(IEnumerable<JsonNode> rows)
 {
     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     foreach (var row in rows) hash.AppendData(Encoding.UTF8.GetBytes(row.ToJsonString() + "\n"));
