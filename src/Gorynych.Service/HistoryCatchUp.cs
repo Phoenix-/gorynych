@@ -125,6 +125,24 @@ internal static class HistoryCatchUp
         if (lastAgent is { } last)
         {
             var at = history.FindIndex(u => AnchorId(u) == AnchorId(last));
+            // Buffered replies from an old host can follow a newer answer in the journal.
+            // In a full replay use the furthest shared answer in native order. Otherwise
+            // local prompts with fresh native IDs reappear without their already-known replies.
+            if (at >= 0 && replayed == Replayed.All && (string?)last["sessionUpdate"] == "agent_message_chunk")
+            {
+                for (var i = history.Count - 1; i > at; i--)
+                {
+                    var candidate = history[i];
+                    if ((string?)candidate["sessionUpdate"] != "agent_message_chunk" ||
+                        AnchorId(candidate) is not { } id || !known.Contains(id)) continue;
+                    if (id != AnchorId(last))
+                    {
+                        last = candidate;
+                        at = history.FindIndex(u => AnchorId(u) == id);
+                    }
+                    break;
+                }
+            }
             if (at >= 0)
             {
                 var key = AnchorId(last);

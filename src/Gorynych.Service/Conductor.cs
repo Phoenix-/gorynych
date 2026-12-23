@@ -1725,10 +1725,10 @@ public sealed partial class Conductor : IAsyncDisposable
                 {
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
-                    KeptHostSeen = store.Get(id)?.HostSeen,
                     ReplayClock = options.Time,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
+                feed.RestoreHostCursors(store.Get(id));
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
             });
@@ -5071,6 +5071,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 r.HostOf = null;
                 r.HostSlot = null;
                 r.HostSeen = null;
+                r.OtherHostSeen = null;
             }, durable: true) ?? throw NotFound(record.SessionId);
             feed.ClearConfiguration();
             return switched;
@@ -5088,6 +5089,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 r.HostOf = record.HostOf;
                 r.HostSlot = record.HostSlot;
                 r.HostSeen = record.HostSeen;
+                r.OtherHostSeen = record.OtherHostSeen;
             });
             throw new JsonRpcException(JsonRpcException.InternalError, $"Could not save the session owner: {e.Message}");
         }
@@ -7252,6 +7254,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (feed.Retired || store.Get(feed.SessionId) is not { } record) continue;
                 var seen = feed.LastTakenFromHost ?? record.HostSeen;
+                var others = feed.OtherHostCursors(seen);
                 // Kept before and not settled in this run (no host of the adapter came), and those that
                 // reached a host in this run; but none whose end is marked. A shutdown stops the hosts,
                 // so its turns end there: those that left no mark are ended by the next service.
@@ -7261,8 +7264,16 @@ public sealed partial class Conductor : IAsyncDisposable
                 // And the host it is open in, which the next service waits for before it opens it anywhere else.
                 var hostOf = openIn.TryGetValue(feed.SessionId, out var link) ? link.HostId : left is null ? null : record.HostOf;
                 var hostSlot = link is not null ? link.Slot : left is null ? null : record.HostSlot;
-                if (record.HostSeen != seen || !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
-                    store.Update(feed.SessionId, record.Agent, r => { r.HostSeen = seen; r.HostPrompts = left; r.HostOf = hostOf; r.HostSlot = hostSlot; });
+                if (record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
+                    !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
+                    store.Update(feed.SessionId, record.Agent, r =>
+                    {
+                        r.HostSeen = seen;
+                        r.OtherHostSeen = others;
+                        r.HostPrompts = left;
+                        r.HostOf = hostOf;
+                        r.HostSlot = hostSlot;
+                    });
             }
         await StopMailboxAsync();
         if (options.SessionCleanExit is { } markClean)

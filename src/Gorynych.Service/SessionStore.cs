@@ -94,6 +94,10 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? HostSeen { get; set; }
 
+    /// <summary>Other hosts can still replay buffered updates after a session moves.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? OtherHostSeen { get; set; }
+
     /// <summary>
     /// The <c>gorynych/promptId</c>s of the turns that went on in the adapter's host when the service
     /// exited for a restart. The next service ends those its host no longer has (it died, or exited
@@ -492,7 +496,8 @@ public sealed partial class SessionStore
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,
-        HostSeen = r.HostSeen, HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],
+        HostSeen = r.HostSeen, OtherHostSeen = r.OtherHostSeen is null ? null : [.. r.OtherHostSeen],
+        HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],
         HostOf = r.HostOf, HostSlot = r.HostSlot, AhpUri = r.AhpUri,
     };
 }

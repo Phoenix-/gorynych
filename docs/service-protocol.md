@@ -1246,7 +1246,9 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   service first looks for where the journal ends in the history:
   - by the ID of the journal's last part of a turn from the agent, from that part's first update
     in the history (a tool call's later updates, such as the one that ends it, then pass by what
-    the journal has);
+    the journal has). If that part is an agent message and a later message in the native history
+    is already in the journal, the last shared agent message in native order takes precedence.
+    This handles an older host replaying a buffered answer after a more recent one;
   - else by the user messages' text, compared without white space (an empty text, a prompt of
     only an image, is never compared): the journal's as the start of the history's, else its
     last three in a row, else two, else the last alone (a compaction may keep only the end),
@@ -1991,8 +1993,10 @@ in the params' `_meta` of a `_gorynych/turn_ended`. The journal keeps it with th
 merged chunk keeps the newest), and the conductor takes each number once: what comes at or before
 the session's cursor is dropped. Some updates it takes without journaling them with their number:
 the agent's own history that a catch-up collects, a repeated title, the list of commands. So at
-exit the service also keeps, in the overlay, the newest number it took for each session
-(`hostSeen`), and the cursor is the newer of the two. Clients never see the numbers. So whatever
+exit the service also keeps, in the overlay, the newest number it took for each session and host
+(`hostSeen` for the latest host, `otherHostSeen` for earlier ones that may still replay buffered
+updates after a move). Each host uses the newer of its journal and overlay positions.
+Clients never see the numbers. So whatever
 happens between conductors, the journal misses no update and doubles none, and a client resuming
 after its position gets each once. After a crash of the service, which keeps nothing at exit, a
 catch-up's updates may come once more.
