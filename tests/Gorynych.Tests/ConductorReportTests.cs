@@ -17,7 +17,7 @@ public sealed class ConductorReportTests
         var client = await TestClient.ConnectAsync(service);
         var parent = await HostTests.NewSession(client); var child = await HostTests.NewSession(client);
         service.Store.Update(child, "turns", r => { r.ParentSessionId = parent; r.ReportToParent = true; r.SpawnAssignmentId = "older-assignment"; });
-        service.Store.Update(parent, "turns", r => r.Archived = true);
+        service.Store.Update(parent, "turns", r => r.Hold = new SessionHold());
         return (service, hosts, agent, client, parent, child);
     }
     static bool MailboxHasError(string directory, string id)
@@ -43,7 +43,7 @@ public sealed class ConductorReportTests
             try
             {
                 var peer = await HostTests.NewSession(client);
-                service.Store.Update(peer, "turns", r => r.Archived = true);
+                service.Store.Update(peer, "turns", r => r.Hold = new SessionHold());
                 service.Store.Update(child, "turns", r => { r.Draft = false; r.SpawnAssignmentId = null; });
                 service.Store.CommitSpawnAssignment(child, "race-assignment");
                 var generation = (string)service.Store.FindSpawnAssignment("race-assignment", parent)!["generation"]!;
@@ -75,7 +75,8 @@ public sealed class ConductorReportTests
                 Assert.AreEqual("completed", twin.Identity.AssignmentOutcome);
                 Assert.AreEqual(2L, twin.Identity.AssignmentRevision);
                 Assert.AreEqual(1, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
-                await client.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
+                service.Store.Update(parent, "turns", r => r.Hold = null);
+                service.QueueMailbox(parent);
                 await LinkHarness.Until(() => service.ReplyMailbox.Read(parent, 0, 20, false).Any(e => e["assignmentOutcomeNotice"] is not null && (bool?)e["delivered"] == true), "outcome notice delivered").WaitAsync(Wait);
                 Assert.IsFalse(agent.Prompts.Any(p => p.Contains(twin.ReportId, StringComparison.Ordinal)));
             }
@@ -92,7 +93,7 @@ public sealed class ConductorReportTests
         await using (service) await using (client)
         {
             var peer = await HostTests.NewSession(client);
-            service.Store.Update(peer, "turns", r => r.Archived = true);
+            service.Store.Update(peer, "turns", r => r.Hold = new SessionHold());
             service.Store.Update(child, "turns", r => r.SpawnAssignmentId = null);
             service.Store.CommitSpawnAssignment(child, "shared-assignment");
             var generation = (string)service.Store.FindSpawnAssignment("shared-assignment", parent)!["generation"]!;
@@ -116,7 +117,7 @@ public sealed class ConductorReportTests
             Assert.AreEqual(hasPeerProof ? 1 : 0, service.ReplyMailbox.Read(peer, 0, 20, false).Count(e => (bool?)e["peerAutoReply"] == true));
             if (!hasPeerProof) Assert.AreEqual("outcome_unknown", (string?)service.ReplyMailbox.Find(route.MessageId)?["peerTurn"]?["state"]);
             Assert.IsTrue(service.ReportStorage.Read(twin.ReportId, parent).SharedSteerUnconfirmed);
-            service.Store.Update(parent, "turns", r => r.Archived = false);
+            service.Store.Update(parent, "turns", r => r.Hold = null);
             service.QueueReportDeliveries(parent);
             await LinkHarness.Until(() => service.ReportStorage.GetReport(twin.ReportId).Status == "completed", "parent report delivered").WaitAsync(Wait);
             Assert.AreEqual(1, agent.Prompts.Count(p => p.Contains(twin.ReportId, StringComparison.Ordinal)));
@@ -130,7 +131,7 @@ public sealed class ConductorReportTests
         var data = TestDirs.New();
         var (service, hosts, agent, client, parent, child) = await Rig(data: data);
         var peer = await HostTests.NewSession(client);
-        service.Store.Update(peer, "turns", r => r.Archived = true);
+        service.Store.Update(peer, "turns", r => r.Hold = new SessionHold());
         service.Store.Update(child, "turns", r => r.SpawnAssignmentId = null);
         service.Store.CommitSpawnAssignment(child, "restart-assignment");
         var generation = (string)service.Store.FindSpawnAssignment("restart-assignment", parent)!["generation"]!;
@@ -157,7 +158,7 @@ public sealed class ConductorReportTests
         Assert.AreEqual("completed", restoredTwin.Identity.AssignmentOutcome);
         Assert.AreEqual("restart result", restoredTwin.Identity.AssignmentSummary);
         Assert.AreEqual(2L, restoredTwin.Identity.AssignmentRevision);
-        reopened.Store.Update(parent, "turns", r => r.Archived = false);
+        reopened.Store.Update(parent, "turns", r => r.Hold = null);
         reopened.QueueReportDeliveries(parent);
         await LinkHarness.Until(() => reopened.ReportStorage.GetReport(twin.ReportId).Status == "completed", "parent report delivered after restart").WaitAsync(Wait);
         Assert.AreEqual(1, agent.Prompts.Count(p => p.Contains(twin.ReportId, StringComparison.Ordinal)));
@@ -341,7 +342,7 @@ public sealed class ConductorReportTests
         var (service, _, agent, client, parent, child) = await Rig();
         await using (service) await using (client)
         {
-            service.Store.Update(parent, "turns", r => { r.Archived = false; r.ParentSessionId = "grandparent"; r.ReportToParent = true; });
+            service.Store.Update(parent, "turns", r => { r.Hold = null; r.ParentSessionId = "grandparent"; r.ReportToParent = true; });
             await Prompt(client, child).WaitAsync(Wait);
             await LinkHarness.Until(() => agent.Prompts.Any(p => p.StartsWith("[Report", StringComparison.Ordinal)), "parent report prompt").WaitAsync(Wait);
             await LinkHarness.Until(() => !service.Feed(parent).TurnRunning, "parent report end").WaitAsync(Wait);
@@ -708,7 +709,7 @@ public sealed class ConductorReportTests
             Assert.AreEqual(info.ReportId, (string?)listed!["items"]![0]!["reportId"]);
             Assert.IsNull(listed["items"]![0]!["text"]);
             var status = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject());
-            Assert.AreEqual(1, (int?)status!["_meta"]!["gorynych/reportDelivery"]!["blocked"]);
+            Assert.AreEqual(0, (int?)status!["_meta"]!["gorynych/reportDelivery"]!["blockedReasons"]!["recipientArchived"]);
             var preview = service.ReportEnvelope(info.ReportId, parent);
             StringAssert.Contains(preview, "read_report"); StringAssert.Contains(preview, info.ReportId);
             StringAssert.Contains(preview, "preview truncated: True");

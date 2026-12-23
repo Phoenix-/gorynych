@@ -111,7 +111,7 @@ public sealed class AssignmentApiTests
         var messages = service.ReplyMailbox.ReadManagedQueue(parent, 20);
         if (serviceTurn) { Assert.AreEqual(0, messages.Count); return; }
         Assert.AreEqual(1, messages.Count);
-        Assert.AreEqual(0, service.ReplyMailbox.ReadManagedQueue(parent, 20, includeNotices: false).Count, "archived parents do not receive service notices");
+        Assert.AreEqual(0, service.ReplyMailbox.ReadManagedQueue(parent, 20, includeNotices: false).Count, "callers can exclude service notices");
         StringAssert.Contains((string)messages[0]["text"]!, "result is ready");
         StringAssert.Contains((string)messages[0]["text"]!, outcome);
         Assert.AreEqual("sent", (string?)service.Store.Get(child)?.SpawnAssignment?["parentNotices"]?[generation + ":2"]?["state"]);

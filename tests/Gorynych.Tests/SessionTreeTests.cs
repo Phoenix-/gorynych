@@ -1066,8 +1066,8 @@ public sealed class SessionTreeTests
             var result = next.ReportStorage.Read(reserved.ReportId, child);
             Assert.AreEqual("not_started", result.Outcome); Assert.AreEqual("failed before native dispatch", result.Error);
             Assert.IsFalse(result.HasText); Assert.AreEqual(0, next.ReportStorage.Recoverable().Items.Count);
-            await nextClient.Rpc.SendRequestAsync(GorynychProtocol.MethodArchive, new JsonObject { ["sessionId"] = parent, ["archived"] = false });
             await Until(() => next.ReportStorage.GetReport(reserved.ReportId).Status == "completed", "restored parent received one failure report");
+            Assert.IsFalse(next.Store.Get(parent)!.Archived);
             await next.ReconcileReportInventoryAsync();
             Assert.AreEqual(reserved.ReportId, next.ReportStorage.List(child).Items.Single().ReportId);
             Assert.AreEqual(1, Reports(claude, parent).Length); Assert.AreEqual(0, Prompts(kimi, child).Length);

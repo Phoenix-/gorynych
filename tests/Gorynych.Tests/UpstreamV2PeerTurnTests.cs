@@ -291,6 +291,37 @@ public sealed class UpstreamV2PeerTurnTests
         Assert.AreEqual(!(flag && v2), AcpSteering.Supports(link.Info));
     }
 
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task LoadedClaudeSessionExposesNegotiatedSteeringToClients(bool supported)
+    {
+        const string session = "loaded-claude";
+        var init = Row("""{"protocolVersion":2,"info":{"name":"fake-claude","version":"2"},"capabilities":{"session":{}}}""");
+        if (supported) init["_meta"] = Row("""{"steering":{"supported":true}}""");
+        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        {
+            if (req.Method == "initialize") return init.DeepClone();
+            if (req.Method != "session/resume") throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            await agent.Rpc.SendNotificationAsync("session/update", new JsonObject
+            {
+                ["sessionId"] = session, ["update"] = new JsonObject { ["sessionUpdate"] = "replay_complete" },
+            });
+            return new JsonObject();
+        });
+        var adapter = new ProjectedAdapter(native);
+        var hosts = new InProcessHosts(_ => adapter) { Generations = true };
+        await using var service = hosts.Conductor(TestDirs.New(), adapter);
+        hosts.Service = service;
+        service.Store.Update(session, Name, record => record.Cwd = Path.GetTempPath());
+        await using var client = await TestClient.ConnectAsync(service, agent: Name);
+        var loaded = await client.Rpc.SendRequestAsync("session/load", new JsonObject
+        {
+            ["sessionId"] = session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+        }).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.AreEqual(supported, (bool?)loaded?["_meta"]?[GorynychProtocol.MetaSessionSteering]);
+    }
+
     sealed class ProjectedAdapter(IAgentAdapter native) : IAgentAdapter
     {
         public string Name => native.Name;

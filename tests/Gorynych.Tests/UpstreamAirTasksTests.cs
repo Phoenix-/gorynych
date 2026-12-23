@@ -256,7 +256,7 @@ public sealed class UpstreamAirTasksTests
         var adapter = Adapter("claude-acp");
         await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
         Add(service, "claude-acp");
-        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
+        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Hold = new SessionHold(); });
         service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
         service.Store.CommitSpawnAssignment(Session, "empty-failure");
         await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp"); await Load(client);
@@ -270,7 +270,7 @@ public sealed class UpstreamAirTasksTests
         await LinkHarness.Until(() => service.ReportStorage.List(Session).Items.Any(x => x.Identity.Cause == ReportCause.Native && x.Status == "pending"), "failed native report");
         var report = service.ReportStorage.List(Session).Items.Single(x => x.Identity.Cause == ReportCause.Native);
         Assert.AreEqual("failed", report.Outcome); Assert.AreEqual(false, report.HasText);
-        service.Store.Update("parent", "claude-acp", r => r.Archived = false); service.QueueReportDeliveries("parent");
+        service.Store.Update("parent", "claude-acp", r => r.Hold = null); service.QueueReportDeliveries("parent");
         await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent received failure");
     }
 
@@ -288,7 +288,7 @@ public sealed class UpstreamAirTasksTests
         var dir = TestDirs.New(); var hosts = new InProcessHosts(_ => adapter);
         await using var service = hosted ? hosts.Conductor(dir, adapter) : TestDirs.Conductor(dir, adapter); hosts.Service = service;
         Add(service, "claude-acp");
-        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
+        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Hold = new SessionHold(); });
         service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
         service.Store.CommitSpawnAssignment(Session, "air-assignment");
         await using var client = await TestClient.ConnectAsync(service, agent: "claude-acp");
@@ -311,7 +311,7 @@ public sealed class UpstreamAirTasksTests
         Assert.AreEqual("native result", service.ReportStorage.Read(report.ReportId, "parent").Text);
         if (expected == "pending")
         {
-            service.Store.Update("parent", "claude-acp", r => r.Archived = false);
+            service.Store.Update("parent", "claude-acp", r => r.Hold = null);
             service.QueueReportDeliveries("parent");
             await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent received report");
         }
@@ -322,7 +322,7 @@ public sealed class UpstreamAirTasksTests
                 await Send(agent, State("shell", "completed"));
                 await LinkHarness.Until(() => Known(service) == 0, "background cleared");
             }
-            service.Store.Update("parent", "claude-acp", r => r.Archived = false);
+            service.Store.Update("parent", "claude-acp", r => r.Hold = null);
             service.QueueReportDeliveries("parent");
             Assert.AreEqual("retained", service.ReportStorage.GetReport(report.ReportId).Status);
         }
@@ -338,7 +338,7 @@ public sealed class UpstreamAirTasksTests
         var adapter = Adapter("claude-acp");
         await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
         Add(service, "claude-acp");
-        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
+        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Hold = new SessionHold(); });
         service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
         if (source == "spawn") service.Store.CommitSpawnAssignment(Session, "air-assignment");
         else service.ReplyMailbox.Accept("air-assignment", "parent", Session, "work", delegation: true, coordinatorLifecycle: true);
@@ -362,7 +362,7 @@ public sealed class UpstreamAirTasksTests
         var report = service.ReportStorage.List(Session).Items.Single(x => x.Identity.Cause == ReportCause.Native);
         Assert.AreEqual(outcome, report.Identity.AssignmentOutcome);
         Assert.AreEqual("pending", report.Status);
-        service.Store.Update("parent", "claude-acp", r => r.Archived = false);
+        service.Store.Update("parent", "claude-acp", r => r.Hold = null);
         service.ReconcileSpawnParentNotices("parent");
         service.QueueReportDeliveries("parent");
         await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent received outcome");
@@ -383,7 +383,7 @@ public sealed class UpstreamAirTasksTests
         var adapter = Adapter("claude-acp");
         await using var service = TestDirs.Conductor(TestDirs.New(), adapter);
         Add(service, "claude-acp");
-        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Archived = true; });
+        service.Store.Update("parent", "claude-acp", r => { r.Cwd = Path.GetTempPath(); r.Hold = new SessionHold(); });
         service.Store.Update(Session, "claude-acp", r => { r.ParentSessionId = "parent"; r.ReportToParent = true; });
         if (mode == "delegation") service.ReplyMailbox.Accept("air-assignment", "parent", Session, "work", delegation: true, coordinatorLifecycle: true);
         else service.Store.CommitSpawnAssignment(Session, "air-assignment");

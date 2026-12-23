@@ -1819,7 +1819,33 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     string? lastTaken; // under clientsGate
 
     /// <summary>What the service that ran before took from a host for this session (<see cref="SessionRecord.HostSeen"/>).</summary>
-    public string? KeptHostSeen { get; init; }
+    readonly Dictionary<string, long> keptCursors = new(StringComparer.Ordinal);
+
+    internal void RestoreHostCursors(SessionRecord? record)
+    {
+        void Keep(string? stamp)
+        {
+            if (SessionJournal.TryParseHostSeq(stamp, out var host, out var number))
+                keptCursors[host] = Math.Max(keptCursors.GetValueOrDefault(host), number);
+        }
+        Keep(record?.HostSeen);
+        if (record?.OtherHostSeen is { } others)
+            foreach (var stamp in others) Keep(stamp);
+    }
+
+    // Called after host disconnect. Keep the last host in the original field for older services.
+    internal List<string>? OtherHostCursors(string? latest)
+    {
+        lock (clientsGate)
+        {
+            var cursors = new Dictionary<string, long>(keptCursors, StringComparer.Ordinal);
+            foreach (var (host, number) in hostSeen)
+                if (number > 0) cursors[host] = number;
+            if (SessionJournal.TryParseHostSeq(latest, out var current, out _)) cursors.Remove(current);
+            return cursors.Count == 0 ? null : cursors.OrderBy(p => p.Key, StringComparer.Ordinal)
+                .Select(p => FormattableString.Invariant($"{p.Key}/{p.Value}")).ToList();
+        }
+    }
 
     /// <summary>The newest place taken from a host in this run, <c>"&lt;hostId&gt;/&lt;n&gt;"</c>, which the record keeps at exit.</summary>
     public string? LastTakenFromHost
@@ -1837,9 +1863,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             if (hostSeen.TryGetValue(hostId, out var seen)) return seen;
-            var cursor = Journal.LastHostSeq(hostId);
-            if (KeptHostSeen is { } kept && SessionJournal.TryParseHostSeq(kept, out var keptHost, out var keptNumber) && keptHost == hostId)
-                cursor = Math.Max(cursor, keptNumber);
+            var cursor = Math.Max(Journal.LastHostSeq(hostId), keptCursors.GetValueOrDefault(hostId));
             hostSeen[hostId] = cursor;
             return cursor;
         }

@@ -504,9 +504,9 @@ On Claude ACP 0.117.1, a busy v2 `session/prompt` steers natively. `steeringPrio
 `next` at the next tool boundary, `later` while a permission or elicitation is open, and
 `now` only for interrupt commands. V1 `_session/steering` uses the same priority, so normal
 steers no longer abort generation. An idle v2 prompt starts a turn, and the v2 router exposes
-neither `_session/steering` nor `_meta.steering`. Gorynych keeps Claude ACP on v1 while
-[upstream PR #1682](https://github.com/agentclientprotocol/claude-agent-acp/pull/1682) for
-insert-only steering (`idleBehavior: "promptRequired"`) is open.
+neither `_session/steering` nor `_meta.steering` in that version. The bundled
+0.119.2-gorynych.2 fork advertises the extension on v2 and supports insert-only
+steering (`idleBehavior: "promptRequired"`). Gorynych exposes it per connection.
 
 In a live v1 probe of Claude Agent ACP 0.117.1, a second adapter process held the session
 through `session/load`. With `sessionWriterGuard` declared, the open returned `-32600`,

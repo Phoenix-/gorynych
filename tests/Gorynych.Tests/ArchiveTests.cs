@@ -166,7 +166,7 @@ public sealed class ArchiveTests
     }
 
     [TestMethod]
-    public async Task Archive_IsOnlyAFlag_NothingIsClosed_AndNothingButArchiveClearsIt()
+    public async Task Archive_IsOnlyAFlag_NothingIsClosed_AndPromptRestoresVisibility()
     {
         var kimi = new LifecycleAgent("kimi", canDelete: true);
         var claude = new LifecycleAgent("claude", canDelete: false) { HasChannel = true };
@@ -183,14 +183,14 @@ public sealed class ArchiveTests
         CollectionAssert.AreEqual(calls, kimi.CallsFor(archivedKimi), "archiving sends the agent nothing");
         Assert.IsTrue(conductor.Agents["kimi"].IsLive(archivedKimi), "and leaves the session open in it");
 
-        // The user prompts it, another session asks it (as a turn, and through Claude's channel), its agent renames it.
+        // Only the prompted session returns to the default list.
         await PromptAsync(zed, archivedKimi, "One more thing");
         await kimi.Adapter.Current!.Update(archivedKimi, new SessionInfoUpdate { Title = "Renamed by Kimi" });
         await Until(() => conductor.Store.Get(archivedKimi)!.Title == "Renamed by Kimi", "the new title");
 
-        Assert.IsTrue(conductor.Store.Get(archivedKimi)!.Archived, "still archived");
+        Assert.IsFalse(conductor.Store.Get(archivedKimi)!.Archived);
         Assert.IsTrue(conductor.Store.Get(archivedClaude)!.Archived, "still archived");
-        CollectionAssert.AreEqual(new[] { asker }, Ids(await ListAsync(zed)));
+        CollectionAssert.AreEquivalent(new[] { asker, archivedKimi }, Ids(await ListAsync(zed)));
 
         var unknown = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => ArchiveAsync(zed, "no-such-session", true));
         Assert.AreEqual(JsonRpcException.ResourceNotFound, unknown.Code);
@@ -308,8 +308,8 @@ public sealed class ArchiveTests
         var self = $"session_id {asker} (claude, \"Coordinate the release\") (this session)";
 
         Assert.AreEqual($"Archived {who}. It is now hidden from list_agents and from the user's session list; nothing in it is lost. " +
-            "send_message still reaches it, and restore_session brings it back.", Text(await ArchiveAsync(zed, other, true, token)));
-        Assert.AreEqual($"{who} was already archived, so nothing changed. send_message still reaches it, and restore_session brings it back.",
+            "New prompts, messages and child reports bring it back automatically.", Text(await ArchiveAsync(zed, other, true, token)));
+        Assert.AreEqual($"{who} was already archived, so nothing changed. New prompts, messages and child reports bring it back automatically.",
             Text(await ArchiveAsync(zed, other, true, token)));
         Assert.AreEqual($"Restored {who}. It is back in list_agents and in the user's session list.", Text(await ArchiveAsync(zed, other, false, token)));
         Assert.AreEqual($"{who} is not archived, so nothing changed. It is in list_agents and in the user's session list.",
@@ -351,10 +351,56 @@ public sealed class ArchiveTests
         CollectionAssert.AreEquivalent(ChannelHost.PreAllowedTools.Where(t => t != "mcp__gorynych__spawn_session").ToArray(), ChannelHost.AllowedTools);
     }
 
+    [TestMethod]
+    public async Task FinishingTheCurrentTurnKeepsTheSessionArchived()
+    {
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(null, kimi.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var id = await NewPromptedAsync(client, "kimi", "Plan");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        kimi.BeforePrompt = _ => { started.TrySetResult(); return release.Task; };
+        var running = PromptAsync(client, id, "Continue");
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await ArchiveAsync(client, id, true);
+        }
+        finally { release.TrySetResult(); }
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsTrue(conductor.Store.Get(id)!.Archived);
+        CollectionAssert.AreEqual(new bool?[] { true }, ArchiveFlags(client, id));
+    }
+
+    [TestMethod]
+    public async Task HistoryKeepsArchiveAndLocalMessagesRestoreBothRecipients()
+    {
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(null, kimi.Adapter);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        var sender = await NewPromptedAsync(client, "kimi", "Plan");
+        var target = await NewPromptedAsync(client, "kimi", "Review");
+        await ArchiveAsync(client, target, true);
+        await using var reader = await TestClient.ConnectAsync(conductor, "reader");
+        await reader.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad,
+            new JsonObject { ["sessionId"] = target, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() });
+        Assert.IsTrue(conductor.Store.Get(target)!.Archived);
+
+        await conductor.AcceptMailboxAsync(sender, target, "Question", "question", false, CancellationToken.None);
+        Assert.IsFalse(conductor.Store.Get(target)!.Archived);
+        await Until(() => (bool?)conductor.ReplyMailbox.Find("question")?["delivered"] == true, "question delivered");
+        await ArchiveAsync(client, sender, true);
+        await conductor.AcceptMailboxAsync(target, "question", "Answer", "answer", true, CancellationToken.None);
+        Assert.IsFalse(conductor.Store.Get(sender)!.Archived);
+        CollectionAssert.AreEquivalent(new[] { sender, target }, Ids(await ListAsync(client)));
+        await Until(() => ArchiveFlags(reader, target).LastOrDefault() == false, "reader observes restore");
+    }
+
     // ---------------------------------------------------------------- reports
 
     [TestMethod]
-    public async Task Report_ToArchivedOriginalParent_RemainsPendingAndIsDeliveredOnceAfterRestore()
+    public async Task Report_ToArchivedOriginalParent_RestoresAndDeliversOnce()
     {
         var kimi = new LifecycleAgent("kimi", canDelete: true);
         var claude = new LifecycleAgent("claude", canDelete: false) { HasChannel = true };
@@ -370,43 +416,31 @@ public sealed class ArchiveTests
         var kimiSpawn = await SpawnAsync(zed, kimi.Tokens[kimiParent], "claude", "Write the notes");
         var claudeSpawn = await SpawnAsync(zed, claude.Tokens[claudeParent], "kimi", "Fix the flaky test");
         var toKimi = (string)kimiSpawn!["sessionId"]!; var toClaude = (string)claudeSpawn!["sessionId"]!;
-        await Until(() => conductor.ReportStorage.List(toKimi).Items.Any(x => x.Identity.Cause == ReportCause.Spawn && x.ProducerAck && x.Status == "pending" && x.DispositionReason?.Contains("archived") == true) &&
-            conductor.ReportStorage.List(toClaude).Items.Any(x => x.Identity.Cause == ReportCause.Spawn && x.ProducerAck && x.Status == "pending" && x.DispositionReason?.Contains("archived") == true),
-            "both archived parents retain blocked reports", TimeSpan.FromSeconds(20));
+        await Until(() => conductor.ReportStorage.List(toKimi).Items.Any(x => x.Identity.Cause == ReportCause.Spawn && x.ProducerAck && x.Status == "completed") &&
+            conductor.ReportStorage.List(toClaude).Items.Any(x => x.Identity.Cause == ReportCause.Spawn && x.ProducerAck && x.Status == "completed"),
+            "both archived parents receive their reports", TimeSpan.FromSeconds(20));
         var kimiReport = conductor.ReportStorage.List(toKimi).Items.Single(x => x.Identity.Cause == ReportCause.Spawn);
         var claudeReport = conductor.ReportStorage.List(toClaude).Items.Single(x => x.Identity.Cause == ReportCause.Spawn);
         Assert.AreEqual(kimiParent, kimiReport.Identity.Parent); Assert.AreEqual(claudeParent, claudeReport.Identity.Parent);
         Assert.AreEqual((string?)kimiSpawn["assignmentId"], kimiReport.Identity.AssignmentId);
         Assert.AreEqual((string?)claudeSpawn["assignmentId"], claudeReport.Identity.AssignmentId);
-        CollectionAssert.AreEqual(new[] { "Coordinate the release" }, Prompts(kimi, kimiParent), "archived Kimi receives no report turn");
-        CollectionAssert.AreEqual(new[] { "Plan the docs" }, Prompts(claude, claudeParent), "archived Claude receives no report turn");
-        Assert.AreEqual(0, claude.Notes.Count, "archived Claude receives no channel note");
-
-        // The immutable original parent remains authorized to inspect the saved result while archived.
+        Assert.IsFalse(conductor.Store.Get(kimiParent)!.Archived);
+        Assert.IsFalse(conductor.Store.Get(claudeParent)!.Archived);
         async Task<JsonNode?> Read(string id, string token) => await zed.Rpc.SendRequestAsync(GorynychProtocol.MethodReadReport,
             new JsonObject { ["reportId"] = id, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = token } });
         var kimiSaved = await Read(kimiReport.ReportId, kimi.Tokens[kimiParent]);
         var claudeSaved = await Read(claudeReport.ReportId, claude.Tokens[claudeParent]);
-        Assert.AreEqual(kimiParent, (string?)kimiSaved!["identity"]?["parent"]); Assert.AreEqual("pending", (string?)kimiSaved["deliveryStatus"]);
-        Assert.AreEqual(claudeParent, (string?)claudeSaved!["identity"]?["parent"]); Assert.AreEqual("pending", (string?)claudeSaved["deliveryStatus"]);
+        Assert.AreEqual(kimiParent, (string?)kimiSaved!["identity"]?["parent"]); Assert.AreEqual("completed", (string?)kimiSaved["deliveryStatus"]);
+        Assert.AreEqual(claudeParent, (string?)claudeSaved!["identity"]?["parent"]); Assert.AreEqual("completed", (string?)claudeSaved["deliveryStatus"]);
         Assert.AreEqual("ok", (string?)kimiSaved["text"]); Assert.AreEqual("ok", (string?)claudeSaved["text"]);
         StringAssert.Contains((string?)kimiSaved["incompleteReason"], "In-process");
         StringAssert.Contains((string?)claudeSaved["incompleteReason"], "In-process");
 
-        // A later relationship change must not redirect either already-published report.
-        conductor.Store.Update(toKimi, "claude", r => r.ParentSessionId = claudeParent);
-        conductor.Store.Update(toClaude, "kimi", r => r.ParentSessionId = kimiParent);
-        await ArchiveAsync(zed, kimiParent, false);
-        await Until(() => conductor.ReportStorage.GetReport(kimiReport.ReportId).Status == "completed", "first original parent receives its saved report", TimeSpan.FromSeconds(20));
-        Assert.AreEqual("pending", conductor.ReportStorage.GetReport(claudeReport.ReportId).Status, "the other original parent is still archived");
-        CollectionAssert.AreEqual(new[] { "Plan the docs" }, Prompts(claude, claudeParent));
         var kimiDelivery = conductor.ReportStorage.GetReport(kimiReport.ReportId).Delivery!;
         Assert.AreEqual("queued", kimiDelivery.Route); Assert.AreEqual(kimiParent, kimiDelivery.Parent);
         var kimiReports = Prompts(kimi, kimiParent).Where(x => x.Contains($"report_id {kimiReport.ReportId}", StringComparison.Ordinal)).ToArray();
         Assert.AreEqual(1, kimiReports.Length); StringAssert.Contains(kimiReports[0], toKimi);
 
-        await ArchiveAsync(zed, claudeParent, false);
-        await Until(() => conductor.ReportStorage.GetReport(claudeReport.ReportId).Status == "completed", "second original parent receives its saved report", TimeSpan.FromSeconds(20));
         var claudeDelivery = conductor.ReportStorage.GetReport(claudeReport.ReportId).Delivery!;
         Assert.AreEqual("queued", claudeDelivery.Route, "direct legacy HasChannel does not provide durable note receipts");
         Assert.AreEqual(claudeParent, claudeDelivery.Parent);

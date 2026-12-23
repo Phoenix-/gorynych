@@ -827,7 +827,9 @@ public sealed class HostTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task WhatAServiceTookWithoutJournalingIt_IsNotSentToTheNextOneAgain()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WhatAServiceTookWithoutJournalingIt_IsNotSentToTheNextOneAgain(bool moved)
     {
         var agent = new TurnAgent("turns");
         var hosts = new InProcessHosts(_ => agent);
@@ -853,9 +855,10 @@ public sealed class HostTests
             // The list of commands is the session's state, not its history: taken, and not journaled.
             await Update(7, new JsonObject { ["sessionUpdate"] = "available_commands_update", ["availableCommands"] = new JsonArray() });
             await LinkHarness.Until(() => service.Store.Get("s1")?.Title == "Tests", "the title");
-            await Task.Delay(200);
+            await LinkHarness.Until(() => service.Feed("s1").HostCursor("old-host") == 7, "the commands taken");
             Assert.AreEqual(6, service.Feed("s1").Journal.LastHostSeq("old-host"), "the journal ends at the title");
             await Prompt(gui, "s1", "keep it").WaitAsync(Wait); // no draft, which goes with its client
+            if (moved) Assert.IsTrue(service.Feed("s1").TakeFromHost("new-host/2"));
         }
         await RestartAsync(service);
         hosts.Service = null;
@@ -885,6 +888,13 @@ public sealed class HostTests
         });
         await LinkHarness.Until(() => after is not null, "the replay asked for");
         Assert.AreEqual(7, (long)after!["s1"]!, "after what the old service took, though its journal ends at 6");
+        if (moved)
+        {
+            var feed = next.Feed("s1");
+            Assert.IsFalse(feed.TakeFromHost("old-host/7"));
+            Assert.IsFalse(feed.TakeFromHost("new-host/2"));
+            Assert.IsTrue(feed.TakeFromHost("old-host/8"));
+        }
     }
 
     [TestMethod]

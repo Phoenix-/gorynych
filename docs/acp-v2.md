@@ -196,12 +196,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      `-32800`, its correlated mailbox entries fail definitively with a notice to the sender.
      An inserted prompt remains part of the cancelled turn. The on-disk writer stays v1.
 
-     **Steering on a negotiated v2 connection is unavailable.** Claude ACP 0.115.0
-     offers no insert-only operation in v2. The service advertises steering per session
-     route and refuses it definitively on those v2 connections, so mail takes the
-     ordinary queue. V1 connections retain steering, including after a negotiated
-     fallback. Turning this flag on by default waits for [ACP #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261)
-     and upstream support for insert-only delivery.
+     **Steering follows the negotiated capability.** The bundled Claude ACP
+     0.119.2-gorynych.2 advertises `_meta.steering.supported` on v2. The service
+     forwards `_session/steering` with `idleBehavior: "promptRequired"` so a late
+     steer cannot start a turn. On connections without this extension (including
+     Claude ACP 0.115.0 on v2), steering stays unavailable and mail uses the queue.
    - 3b (implemented): Hosted `claude-acp` negotiates P7 on ACP v2 when peer-turn replies
      are enabled. The bound foreground `idle` follows projected updates and seals the
      turn. Report text comes from the bound prompt's foreground updates. Reply receipts
@@ -233,13 +232,18 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      current child and background state again after its load or resume answer.
      Codex ACP 2.13.0 retains [insert-only steering](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/steering.md)
      through its advertised `_session/steering` extension with `idleBehavior: "promptRequired"`.
-     Gorynych matches steering echoes by content in the active turn. It forwards held
-     updates in order after at most two seconds or when the upstream connection closes.
-     The steering response has no message ID, and the echo uses the ordinary user
-     message format. If an accepted steer never arrives, an independent native message
-     with identical blocks can be mistaken for its echo. Reliable correlation requires
-     Codex ACP to return the message ID in the steering response. P7 stays off
-     pending [codex-acp#849](https://github.com/agentclientprotocol/codex-acp/issues/849).
+     For Codex ACP v2 the bridge offers `capabilities._meta["gorynych/steeringMessageId"]: true`
+     and checks for the same flag in the initialize result's top-level `_meta`.
+     When negotiated, an `injected` reply carries the native user message ID in
+     `_meta["gorynych/steeringMessageId"]`. The bridge maps it to the conductor's
+     message ID. It holds early user chunks and following updates in order until the
+     reply, subject to the queue bound and connection teardown. Later chunks with
+     that ID are suppressed immediately. Identical text under another ID is independent.
+     This extension reports admission, unlike standard v2 prompt insertion.
+     Older adapters omit the flag. For them the bridge still compares content
+     in the active turn and releases unresolved updates after two seconds or on
+     close. A delayed boundary can expose a duplicate, and an independent identical
+     message can be mistaken for an echo.
      The journal writer stays v1.
 4. **v2 client face** (decisions 3 and 4).
    - **4a (implemented).** Per-connection handshake, `session/new`, prompt insertion

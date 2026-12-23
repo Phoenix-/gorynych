@@ -98,6 +98,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, TitleResponseBoundary> titleResponses = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
+    const string SteeringMessageId = "gorynych/steeringMessageId";
+    bool steeringMessageIds;
     bool v2Steering;
     bool steeringClosing;
     static readonly TimeSpan SteerHoldLimit = TimeSpan.FromSeconds(2);
@@ -162,6 +164,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 jetbrains.Remove("air");
                 if (jetbrains.Count == 0) meta.Remove("jetbrains");
             }
+            if (name == "codex-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
@@ -180,10 +183,15 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             var projected = selected switch
             {
                 UpstreamAcpHandshake.Version1 one => AcpJson.ToNode(one.Response),
-                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal, preserveSteering: name == "codex-acp"),
+                UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal),
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
+            if (v2Steering && projected?["_meta"] is JsonObject extensions)
+            {
+                steeringMessageIds = extensions[SteeringMessageId] is JsonValue flag && flag.TryGetValue<bool>(out var ids) && ids;
+                extensions.Remove(SteeringMessageId);
+            }
             UpstreamAcp.MarkOptions(projected!.AsObject(), selected.SupportsOptions);
             Volatile.Write(ref handshake, selected);
             ServiceLog.Info($"{name}: negotiated upstream ACP v{(IsV2 ? 2 : 1)}");
@@ -344,23 +352,32 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             // Start the decision on the wire reader so the next update can't overtake it.
             var response = await upstream.StartRequestWithResultObserverAsync(request.Method, request.Params, reply =>
-                flush = CompleteAsync(reply is JsonObject && UpdateMetadata.Text(reply["outcome"]) == AcpSteering.Injected), ct);
+                flush = CompleteAsync(reply as JsonObject), ct);
             result = await response;
         }
         catch
         {
-            await CompleteAsync(injected: false);
+            await CompleteAsync(null);
             throw;
         }
         await flush;
         return result;
 
-        async Task CompleteAsync(bool injected)
+        async Task CompleteAsync(JsonObject? reply)
         {
             await projectionGate.WaitAsync();
             try
             {
-                session.Steering.OnResult(steer, injected, session.RememberSteerEcho);
+                var injected = UpdateMetadata.Text(reply?["outcome"]) == AcpSteering.Injected;
+                if (steeringMessageIds)
+                {
+                    var meta = reply?["_meta"] as JsonObject;
+                    var nativeId = UpdateMetadata.Text(meta?[SteeringMessageId]);
+                    meta?.Remove(SteeringMessageId);
+                    if (meta is { Count: 0 }) reply!.Remove("_meta");
+                    session.Steering.OnIdentifiedResult(steer, injected ? nativeId : null, session.RememberSteerEcho);
+                }
+                else session.Steering.OnResult(steer, injected, session.RememberSteerEcho);
                 await DrainSteeringAsync(session.Steering);
             }
             finally { projectionGate.Release(); }
@@ -370,7 +387,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     async Task DrainSteeringAsync(UpstreamV2SteerBuffer buffer)
     {
         await buffer.DrainAsync(SendUpdateAsync);
-        if (!steeringClosing && buffer.BeginHold() is { } token)
+        if (!steeringMessageIds && !steeringClosing && buffer.BeginHold() is { } token)
             _ = ReleaseSteeringAfterDelayAsync(buffer, token);
     }
 
@@ -564,7 +581,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var projectSubagents = name == "codex-acp";
         var ownerReopening = projectSubagents && owner is not null && sessions.TryGetValue(owner, out var rootSession) && rootSession.Reopening;
         var steering = v2Steering && !steeringClosing ? Session(owner ?? id).Steering : null;
-        var candidate = owner is null ? steering?.OnRootUpdate(update, session.CanMatchSteerEcho, session.RememberSteerEcho) : null;
+        var candidate = owner is not null ? null : steeringMessageIds
+            ? steering?.OnIdentifiedUpdate(update, session.CanMatchSteerEcho)
+            : steering?.OnRootUpdate(update, session.CanMatchSteerEcho, session.RememberSteerEcho);
         foreach (var projection in session.Updates(update, emitBackground: owner is null, projectSubagents,
             ownerReopening, classifySteerChunk: candidate is not null))
         {

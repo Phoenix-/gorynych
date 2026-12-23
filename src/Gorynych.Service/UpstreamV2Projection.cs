@@ -15,7 +15,7 @@ internal static class UpstreamV2Projection
     internal static bool IsNegotiated(JsonNode? meta) =>
         meta?[MetaNegotiatedV2] is JsonValue value && value.TryGetValue<bool>(out var negotiated) && negotiated;
 
-    internal static JsonObject Initialize(V2.InitializeResponse response, bool peerTerminal, bool preserveSteering)
+    internal static JsonObject Initialize(V2.InitializeResponse response, bool peerTerminal)
     {
         var native = JsonSerializer.SerializeToNode(response, V2.AcpV2JsonContext.Default.InitializeResponse)!.AsObject();
         var legacy = new JsonObject
@@ -25,7 +25,6 @@ internal static class UpstreamV2Projection
             ["authMethods"] = native["authMethods"]?.DeepClone(),
         };
         var visible = (native["_meta"] as JsonObject)?.DeepClone().AsObject() ?? new JsonObject();
-        if (!preserveSteering) visible.Remove(GorynychProtocol.MetaSteering);
         visible.Remove(GorynychProtocol.CapPeerTerminalAdapter);
         visible.Remove(GorynychProtocol.CapPeerTerminalReceiver);
         visible[MetaNegotiatedV2] = true;

@@ -17,6 +17,30 @@ namespace Gorynych.Tests;
 [TestClass]
 public sealed class HistoryCatchUpTests
 {
+    [TestMethod]
+    public void FullReplayAfterLateOldHostAnswerDoesNotRepeatTheQuestion()
+    {
+        var old = Agent("old answer", "a1");
+        var answer = Agent("current answer", "a2");
+        JsonNode[] journal = [User("question", "local"), answer, old];
+        JsonObject[] replay = [old, User("question", "native"), answer];
+        Assert.AreEqual(HistoryCatchUp.Kind.Nothing, HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Codex ACP").Kind);
+        var plan = HistoryCatchUp.Make(journal, [.. replay, User("question", "again"), Agent("new answer", "a3")], HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(2, plan.Updates.Count);
+        Assert.AreEqual("again", (string?)plan.Updates[0]["messageId"]);
+    }
+
+    [TestMethod]
+    public void FullReplayAfterLateOldHostAnswerCompletesTheNewerPartialMessage()
+    {
+        var old = Agent("old answer", "a1");
+        JsonNode[] journal = [User("question", "local"), Agent("part", "a2"), old];
+        JsonObject[] replay = [old, User("question", "native"), Agent("part", "a2"), Agent(" two", "a2")];
+        var plan = HistoryCatchUp.Make(journal, replay, HistoryCatchUp.Replayed.All, "Codex ACP");
+        Assert.AreEqual(1, plan.Updates.Count);
+        Assert.AreEqual(" two", (string?)plan.Updates[0]["content"]?["text"]);
+    }
+
     static JsonObject Compact(string id, string kind = "compaction_update") => new() { ["sessionUpdate"] = kind, ["compactionId"] = id };
 
     static JsonObject Compaction(string id, string status) { var c = Compact(id); c["status"] = status; return c; }

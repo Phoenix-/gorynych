@@ -1725,10 +1725,10 @@ public sealed partial class Conductor : IAsyncDisposable
                 {
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
-                    KeptHostSeen = store.Get(id)?.HostSeen,
                     ReplayClock = options.Time,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
+                feed.RestoreHostCursors(store.Get(id));
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
             });
@@ -4159,6 +4159,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     ServiceLog.Warn($"{host.Name} {steering.SessionId}: the adapter started a turn despite idleBehavior promptRequired; its message is kept as accepted, and is not sent again");
                 var journaled = await PublishSteeredAsync(feed, steering, messageId, hostSeq: null, except: request.Except,
                     new(JournalUpdateFormat.InsertionEvidence.Response, request.IdempotencyKey), journalCallback);
+                if (request.Origin is ClientInsertOrigin) await RestoreForInputAsync(feed, CancellationToken.None);
                 if (journalCallback.Failure is { } journalFailure)
                     throw new IOException("Steered message was journaled but its delivery metadata could not be saved.", journalFailure);
                 return new(outcome == AcpSteering.Injected ? InsertOutcome.Injected : InsertOutcome.StartedNewTurn,
@@ -4442,6 +4443,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"This session's agent does not support {unsupported} prompt content.");
                 }
             }
+            await RestoreForInputAsync(feed, ct);
             if (record.ParentSessionId is null) return await PromptTurnAsync(client, request, prompt, record, rpc, feed, turnKey, handed, cancelled, localCommand, messageId, handedSignal, ct, insertion);
             // A spawned session reports the end of the turn to its parent.
             feed.BeginTurnText(ReportLimit + 1);
@@ -5067,6 +5069,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 r.HostOf = null;
                 r.HostSlot = null;
                 r.HostSeen = null;
+                r.OtherHostSeen = null;
             }, durable: true) ?? throw NotFound(record.SessionId);
             feed.ClearConfiguration();
             return switched;
@@ -5084,6 +5087,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 r.HostOf = record.HostOf;
                 r.HostSlot = record.HostSlot;
                 r.HostSeen = record.HostSeen;
+                r.OtherHostSeen = record.OtherHostSeen;
             });
             throw new JsonRpcException(JsonRpcException.InternalError, $"Could not save the session owner: {e.Message}");
         }
@@ -6329,8 +6333,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     /// <summary>
     /// After a turn of a spawned session (its first one, or one a client prompted; not report turns): unless its spawn said otherwise, tells its parent in the background
-    /// that the turn ended, with the child's ID, title and final message. A report to an archived
-    /// parent remains pending until restore.
+    /// that the turn ended, with the child's ID, title and final message.
     /// </summary>
     void ReportTurnEnd(string childId, string outcome, string finalMessage)
     {
@@ -6526,8 +6529,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>
     /// <c>_gorynych/archive {sessionId, archived}</c>, from a client or from the peers server's
     /// <c>archive_session</c> and <c>restore_session</c>: sets the session's archive flag in the
-    /// overlay. Idempotent. Only a flag: nothing is closed, cancelled or unloaded, and nothing
-    /// else ever clears it. A change is announced as <c>updated</c> at once and published to the
+    /// overlay. Idempotent. Only a flag: nothing is closed, cancelled or unloaded, and new
+    /// input restores visibility. A change is announced as <c>updated</c> at once and published to the
     /// session's clients as a <c>session_info_update</c> with the flag in <c>_meta</c>. A call
     /// with a peer token also gets <c>text</c> for the agent.
     /// </summary>
@@ -6552,36 +6555,43 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         using (use)
         {
+            await archiveGate.WaitAsync(ct);
             SessionRecord record;
             bool changed;
-            await archiveGate.WaitAsync(ct);
-            try
-            {
-                record = store.Get(target) is { Deleted: false } now ? now : throw NotFound(target);
-                changed = record.Archived != archived;
-                if (changed)
-                {
-                    record = store.Update(target, record.Agent, r => r.Archived = archived) ?? throw NotFound(target);
-                    var info = new JsonObject
-                    {
-                        ["sessionUpdate"] = "session_info_update",
-                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaArchived] = archived },
-                    };
-                    // A session the service has never journaled gets its history from its agent at its
-                    // first load (LoadAsync); a journal holding only this would hide that history.
-                    await use.Feed.PublishAsync(info, except: null, () => { }, journal: use.Feed.Journal.Count > 0);
-                }
-            }
-            finally
-            {
-                archiveGate.Release();
-            }
+            try { (record, changed) = await SetArchivedLockedAsync(use.Feed, archived); }
+            finally { archiveGate.Release(); }
             if (changed) ServiceLog.Info($"{record.Agent} {target}: {(archived ? "archived" : "restored")}{(from is null ? "" : $" by {from}")}");
             if (changed && !archived) { QueueReportDeliveries(target); QueueMailbox(target); }
             var result = new JsonObject();
             if (from is not null) result["text"] = ArchiveText(record, archived, changed, self: from == target);
             return result;
         }
+    }
+
+    async Task RestoreForInputAsync(SessionFeed feed, CancellationToken ct)
+    {
+        if (store.Get(feed.SessionId)?.Archived != true) return;
+        await archiveGate.WaitAsync(ct);
+        try { await SetArchivedLockedAsync(feed, false); }
+        finally { archiveGate.Release(); }
+    }
+
+    // Caller holds archiveGate through publication so observers see changes in storage order.
+    async Task<(SessionRecord Record, bool Changed)> SetArchivedLockedAsync(SessionFeed feed, bool archived)
+    {
+        var target = feed.SessionId;
+        var record = store.Get(target) is { Deleted: false } now ? now : throw NotFound(target);
+        if (record.Archived == archived) return (record, false);
+        record = store.Update(target, record.Agent, r => r.Archived = archived) ?? throw NotFound(target);
+        var info = new JsonObject
+        {
+            ["sessionUpdate"] = "session_info_update",
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaArchived] = archived },
+        };
+        // A session the service has never journaled gets its history from its agent at its
+        // first load (LoadAsync); a journal holding only this would hide that history.
+        await feed.PublishAsync(info, except: null, () => { }, journal: feed.Journal.Count > 0);
+        return (record, true);
     }
 
     /// <summary>What <c>archive_session</c> and <c>restore_session</c> tell the agent: which session, and what it means now.</summary>
@@ -6591,8 +6601,8 @@ public sealed partial class Conductor : IAsyncDisposable
         return (archived, changed) switch
         {
             (true, true) => $"Archived {who}. It is now hidden from list_agents and from the user's session list; nothing in it is lost. " +
-                "send_message still reaches it, and restore_session brings it back.",
-            (true, false) => $"{who} was already archived, so nothing changed. send_message still reaches it, and restore_session brings it back.",
+                "New prompts, messages and child reports bring it back automatically.",
+            (true, false) => $"{who} was already archived, so nothing changed. New prompts, messages and child reports bring it back automatically.",
             (false, true) => $"Restored {who}. It is back in list_agents and in the user's session list.",
             (false, false) => $"{who} is not archived, so nothing changed. It is in list_agents and in the user's session list.",
         };
@@ -7241,6 +7251,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (feed.Retired || store.Get(feed.SessionId) is not { } record) continue;
                 var seen = feed.LastTakenFromHost ?? record.HostSeen;
+                var others = feed.OtherHostCursors(seen);
                 // Kept before and not settled in this run (no host of the adapter came), and those that
                 // reached a host in this run; but none whose end is marked. A shutdown stops the hosts,
                 // so its turns end there: those that left no mark are ended by the next service.
@@ -7250,8 +7261,16 @@ public sealed partial class Conductor : IAsyncDisposable
                 // And the host it is open in, which the next service waits for before it opens it anywhere else.
                 var hostOf = openIn.TryGetValue(feed.SessionId, out var link) ? link.HostId : left is null ? null : record.HostOf;
                 var hostSlot = link is not null ? link.Slot : left is null ? null : record.HostSlot;
-                if (record.HostSeen != seen || !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
-                    store.Update(feed.SessionId, record.Agent, r => { r.HostSeen = seen; r.HostPrompts = left; r.HostOf = hostOf; r.HostSlot = hostSlot; });
+                if (record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
+                    !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
+                    store.Update(feed.SessionId, record.Agent, r =>
+                    {
+                        r.HostSeen = seen;
+                        r.OtherHostSeen = others;
+                        r.HostPrompts = left;
+                        r.HostOf = hostOf;
+                        r.HostSlot = hostSlot;
+                    });
             }
         await StopMailboxAsync();
         if (options.SessionCleanExit is { } markClean)

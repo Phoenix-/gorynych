@@ -479,7 +479,7 @@ public sealed partial class ClaudeHeadlessTests
         {
             await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
             await Until(() => service.Feed(child).HasBackgroundWork);
-            service.Store.Update(parent, "claude", r => r.Archived = true);
+            service.Store.Update(parent, "claude", r => r.Hold = new SessionHold());
             service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
             service.Store.CommitSpawnAssignment(child, "native-assignment");
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
@@ -489,7 +489,7 @@ public sealed partial class ClaudeHeadlessTests
             var report = service.ReportStorage.List(child).Items.Single(x => x.Identity.Cause == ReportCause.Native);
             Assert.AreEqual("native-assignment", report.Identity.AssignmentId);
             Assert.AreEqual("ended", report.Outcome);
-            service.Store.Update(parent, "claude", r => r.Archived = false);
+            service.Store.Update(parent, "claude", r => r.Hold = null);
             service.QueueReportDeliveries(parent);
             await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent receives native report");
         }
@@ -523,7 +523,7 @@ public sealed partial class ClaudeHeadlessTests
         {
             await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
             await Until(() => service.Feed(child).HasBackgroundWork);
-            service.Store.Update(parent, "claude", r => r.Archived = true);
+            service.Store.Update(parent, "claude", r => r.Hold = new SessionHold());
             service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
             if (mailbox is not null)
             {
@@ -562,7 +562,7 @@ public sealed partial class ClaudeHeadlessTests
             Assert.AreEqual(close ? "service" : "client", page.CancelReason);
             StringAssert.Contains(service.ReportEnvelope(report.ReportId, parent), "The agent started this turn itself, not in reply to a parent message.");
             StringAssert.Contains(service.ReportEnvelope(report.ReportId, parent), "native outcome: interrupted; cancelReason: " + (close ? "service" : "client"));
-            service.Store.Update(parent, "claude", r => r.Archived = false);
+            service.Store.Update(parent, "claude", r => r.Hold = null);
             service.QueueReportDeliveries(parent);
             await LinkHarness.Until(() => service.ReportStorage.GetReport(report.ReportId).Status == "completed", "parent receives the report");
         }
@@ -699,7 +699,7 @@ public sealed partial class ClaudeHeadlessTests
                 child = await NewAsync(client, dir);
                 await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
                 await Until(() => service.Feed(child).HasBackgroundWork);
-                service.Store.Update(parent, "claude", r => r.Archived = true);
+                service.Store.Update(parent, "claude", r => r.Hold = new SessionHold());
                 service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
                 File.WriteAllText(Path.Combine(dir, "release-background"), "");
                 await Until(() => service.Feed(child).AgentTurnRunning);
@@ -737,7 +737,7 @@ public sealed partial class ClaudeHeadlessTests
             child = await NewAsync(client, dir);
             await PromptAsync(client, child, "background snapshot probe delayed self task on your own");
             await Until(() => service.Feed(child).HasBackgroundWork);
-            service.Store.Update(parent, "claude", r => r.Archived = true);
+            service.Store.Update(parent, "claude", r => r.Hold = new SessionHold());
             service.Store.Update(child, "claude", r => { r.ParentSessionId = parent; r.ReportToParent = true; });
             File.WriteAllText(Path.Combine(dir, "release-background"), "");
             await Until(() => service.Feed(child).AgentTurnRunning);
