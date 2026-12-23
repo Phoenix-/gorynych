@@ -424,6 +424,27 @@ with the v2 writer enabled. The default v1 writer leaves the original bytes on d
 and loses the private evidence and key on reload. V1 replay omits the private record
 even when it reads a v2 journal.
 
+### Reading session events
+
+The first [session events](session-events.md) implementation decodes ordered
+model rows from a replay snapshot or committed append. Use one decoder per
+stream. It tracks execution starts and session message participants per route.
+A start position is meaningful only in that journal incarnation. An unmatched
+end has no start reference. Generated display IDs cannot establish delivery
+identity. A caller must still check host sequence and complete turn evidence
+before making a recovery decision.
+
+Append and replacement discard incoming top-level `_gorynychJournal` before
+encoding. Repair keeps existing markers. The default writer and wire formats
+are unchanged. Recovery now uses decoded events for accepted steering IDs,
+prompt end marks, input positions, report retries and ordered unread checks.
+Only the root route can supply this evidence. A native session message or
+an outgoing link patch cannot stand in for acceptance. A durable end mark
+still suppresses duplicate completion if its start has already been trimmed.
+On history replacement, a matching input can retain service provenance and
+steering acceptance under the [history rules](service-protocol.md#history-made-outside-gorynych).
+Version 3 storage and face migration remain proposals.
+
 ## Open questions
 
 - How much of 2b a v1 client can see: held prompts and insertion acknowledgements have no v1

@@ -375,8 +375,11 @@ internal sealed class ChatModel(ChatState state)
         held = null;
         settling = false; // the session runs one turn at a time: a cancelled one before it is over
         settlingPrompt = null;
-        // A later user message of the same prompt carries no prompt ID of its own (a steered mailbox message): it is the open turn's.
-        var promptId = AhpNames.Text(h.Meta?[GorynychProtocol.MetaPromptId]) ?? turnPromptId;
+        // An insertion can carry its own request ID. Keep the visible segment's ID
+        // separate from the execution whose end mark closes it, even for autonomous work.
+        var inserted = h.Meta?[GorynychProtocol.MetaSteered] is JsonValue flag && flag.TryGetValue<bool>(out var value) && value;
+        var promptId = inserted && turn is not null ? turnPromptId
+            : AhpNames.Text(h.Meta?[GorynychProtocol.MetaPromptId]) ?? turnPromptId;
         if (turn is not null) EndTurn(null, null, live); // a new message ends the turn before it
         StartTurn(h.TurnId, Message(h.Text.ToString(), h.Meta), h.StartedAt, h.Start, live, promptId, unmarked: false);
     }
@@ -453,10 +456,13 @@ internal sealed class ChatModel(ChatState state)
         switch (AhpNames.Text(meta?[GorynychProtocol.MetaAgentTurn]))
         {
             case "started":
+                var owner = AhpNames.Text(meta?[GorynychProtocol.MetaPromptId]);
+                if (turn is not null && owner is not null && owner == turnPromptId) break;
                 settling = false;
                 settlingPrompt = null;
                 if (turn is not null) EndTurn(null, null, live);
                 EnsureTurn(update, live, marked: true);
+                turnPromptId = owner;
                 break;
             // The end of a turn a client cancelled: it is over in its agent too, and so is its tail.
             case "ended" when settling && AhpNames.Text(meta![GorynychProtocol.MetaPromptId]) == settlingPrompt:

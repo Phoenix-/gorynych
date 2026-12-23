@@ -358,25 +358,93 @@ internal static class HistoryCatchUp
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaOrigin] = NoticeOrigin, [GorynychProtocol.MetaNotice] = HistoryRewritten },
             },
         };
-        // The journal's user messages by text, for an agent that replays them without the journal's IDs.
-        var userIds = new Dictionary<string, Queue<string>>(StringComparer.Ordinal);
-        foreach (var m in Messages(journal.OfType<JsonObject>().Where(e => !IsNotice(e)).ToList()))
-            if (m.Kind == "user_message_chunk" && m.Id is { } id && m.Text.Length > 0)
-            {
-                if (!userIds.TryGetValue(m.Text, out var ids)) userIds[m.Text] = ids = new();
-                ids.Enqueue(id);
-            }
         var copy = history.Select(u => (JsonObject)u.DeepClone()).ToList();
-        foreach (var m in Messages(copy))
-        {
-            if (copy[m.Start]["messageId"] is not null) continue;
-            var id = m.Kind == "user_message_chunk" && userIds.TryGetValue(m.Text, out var ids) && ids.Count > 0
-                ? ids.Dequeue()
-                : SessionFeed.NewMessageId();
-            for (var i = m.Start; i < m.End; i++) copy[i]["messageId"] = id;
-        }
+        RestoreInputIdentity(journal.OfType<JsonObject>().ToList(), copy);
         entries.AddRange(copy.Select(Native));
         return new Plan(Kind.Replace, entries, dropped, why);
+    }
+
+    // A replacement is a new history. Never transplant position, host sequence,
+    // prompt ownership, turn boundaries or adapter-specific metadata into it.
+    static readonly string[] InputFacts =
+    [
+        GorynychProtocol.MetaOrigin, GorynychProtocol.MetaSender, GorynychProtocol.MetaFromSessionId,
+        GorynychProtocol.MetaParentSessionId, GorynychProtocol.MetaMailboxMessage,
+        GorynychProtocol.MetaAssignmentId, GorynychProtocol.MetaReportDelivery, GorynychProtocol.MetaSteered,
+    ];
+
+    static bool HasInputFacts(JsonObject row) => row["_meta"] is JsonObject meta &&
+        (JournalEventDecoder.IsIncoming(meta, out _) ||
+         meta[GorynychProtocol.MetaSteered] is JsonValue flag && flag.TryGetValue<bool>(out var value) && value);
+
+    static void RestoreInputIdentity(List<JsonObject> journal, List<JsonObject> copy)
+    {
+        var replay = Messages(copy);
+        var supplied = replay.Where(m => m.Id is not null).ToLookup(m => m.Id!, StringComparer.Ordinal);
+        var userIds = new Dictionary<string, Queue<string>>(StringComparer.Ordinal);
+        foreach (var group in Messages(journal).Where(m => m.Kind == "user_message_chunk" && m.Id is { Length: > 0 })
+                     .GroupBy(m => m.Id!, StringComparer.Ordinal))
+        {
+            // Disjoint occurrences cannot safely identify one input.
+            if (group.Count() != 1) continue;
+            var saved = group.First();
+            if (IsNotice(journal[saved.Start])) continue;
+            if (supplied.Contains(group.Key))
+            {
+                var matches = supplied[group.Key];
+                if (matches.Count() == 1 && matches.First() is { Kind: "user_message_chunk" } target &&
+                    HasInputFacts(journal[saved.Start]))
+                    RestoreFacts(journal.GetRange(saved.Start, saved.End - saved.Start),
+                        copy.GetRange(target.Start, target.End - target.Start));
+                continue;
+            }
+
+            // Preserve the existing text fallback for anonymous ordinary prompts only.
+            // A copied delivery ID alone can suppress a later report retry.
+            if (saved.Text.Length == 0 || journal.GetRange(saved.Start, saved.End - saved.Start).Any(HasInputFacts)) continue;
+            if (!userIds.TryGetValue(saved.Text, out var ids)) userIds[saved.Text] = ids = new();
+            ids.Enqueue(group.Key);
+        }
+        foreach (var m in replay)
+        {
+            if (m.Id is not null) continue;
+            var id = m.Kind == "user_message_chunk" && userIds.TryGetValue(m.Text, out var ids) && ids.Count > 0
+                ? ids.Dequeue() : SessionFeed.NewMessageId();
+            for (var i = m.Start; i < m.End; i++) copy[i]["messageId"] = id;
+        }
+    }
+
+    static void RestoreFacts(List<JsonObject> saved, List<JsonObject> replay)
+    {
+        // IDs may survive an edit. Require identical content, allowing text rechunking
+        // but no whitespace normalization or substitution for missing media.
+        static bool PlainText(JsonObject row) => row["content"] is JsonObject block &&
+            block.Count == 2 && UpdateMetadata.Text(block["type"]) == "text" && UpdateMetadata.Text(block["text"]) is not null;
+        static string Text(List<JsonObject> rows) => string.Concat(rows.Select(row => (string?)row["content"]!["text"]));
+        if (saved.All(PlainText) && replay.All(PlainText))
+        {
+            if (Text(saved) != Text(replay)) return;
+        }
+        else if (saved.Count != replay.Count || !saved.Zip(replay).All(pair =>
+            pair.First["content"] is JsonObject block && JsonNode.DeepEquals(block, pair.Second["content"]))) return;
+
+        var source = saved[0]["_meta"]!.AsObject();
+        foreach (var key in InputFacts)
+        {
+            if (saved.Any(row => !JsonNode.DeepEquals(row["_meta"]?[key], source[key]))) return;
+            foreach (var row in replay)
+            {
+                if (row["_meta"]?[key] is not { } existing) continue;
+                if (key == GorynychProtocol.MetaOrigin && UpdateMetadata.Text(existing) == NativeOrigin) continue;
+                if (!JsonNode.DeepEquals(existing, source[key])) return;
+            }
+        }
+        foreach (var row in replay)
+        {
+            if (row["_meta"] is not JsonObject meta) row["_meta"] = meta = [];
+            foreach (var key in InputFacts)
+                if (source[key] is { } value) meta[key] = value.DeepClone();
+        }
     }
 
     /// <summary>

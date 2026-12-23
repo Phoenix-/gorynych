@@ -172,7 +172,7 @@ public sealed partial class SessionJournal
             {
                 var priorCount = all.Count;
                 foreach (var update in updates)
-                    if (update is JsonObject o) SetPosition(o, ++last);
+                    if (update is JsonObject o) PrepareIncoming(o, ++last);
                 var writer = EncoderFor(all);
                 normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
                 var added = SerializeRows(writeV2Records ? normalized : updates);
@@ -261,18 +261,29 @@ public sealed partial class SessionJournal
         return normalized;
     }
 
-    /// <summary>The <c>messageId</c>s of steered messages the journal already holds, for recovery's one entry.</summary>
-    public HashSet<string> SteeredMessageIds() => ReadAll().OfType<JsonObject>()
-        .Where(e => (string?)e["sessionUpdate"] == "user_message_chunk"
-            && e["_meta"]?[Gorynych.Acp.Hosting.GorynychProtocol.MetaSteered] is JsonValue v && v.TryGetValue<bool>(out var steered) && steered)
-        .Select(e => (string?)e["messageId"]).OfType<string>().ToHashSet(StringComparer.Ordinal);
+    // Recovery belongs to the owning session. Routed previews can reuse all its IDs.
+    // Keep ReadModel's snapshot and lock behavior, without a second v1 conversion.
+    internal IEnumerable<JournalEvent> RootEvents(string sessionId)
+    {
+        var decoder = new JournalEventDecoder(sessionId);
+        foreach (var row in ReadModel())
+            if (JournalUpdateFormat.Route(row).Length == 0)
+                yield return decoder.Decode(row);
+    }
 
-    /// <summary>The prompts whose end the journal has the mark of.</summary>
-    public HashSet<string> EndMarkedPromptIds() => ReadAll().OfType<JsonObject>()
-        .Select(e => e["_meta"] is JsonObject meta && meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaAgentTurn] is JsonValue t
-            && t.TryGetValue<string>(out var turn) && turn == "ended" && meta[Gorynych.Acp.Hosting.GorynychProtocol.MetaPromptId] is JsonValue v
-            && v.TryGetValue<string>(out var id) ? id : null)
-        .OfType<string>().ToHashSet(StringComparer.Ordinal);
+    internal string? InputPosition(string sessionId, string messageId, bool steered) =>
+        RootEvents(sessionId).Where(e => e.MessageId == messageId && e.IsInput && e.IsSteeredInput == steered)
+            .Select(e => FormatPosition(e.Position)).FirstOrDefault();
+
+    /// <summary>The <c>messageId</c>s of steered messages the journal already holds, for recovery's one entry.</summary>
+    public HashSet<string> SteeredMessageIds() => SteeredMessageIds("");
+
+    internal HashSet<string> SteeredMessageIds(string sessionId) => RootEvents(sessionId)
+        .Where(e => e.IsSteeredInput).Select(e => e.MessageId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>The prompts whose end the journal has the mark of, even after trimming their start.</summary>
+    public HashSet<string> EndMarkedPromptIds() => RootEvents("")
+        .Where(e => e.Boundary == JournalBoundary.End).Select(e => e.PromptId).OfType<string>().ToHashSet(StringComparer.Ordinal);
 
     // V1 view for current clients and readers such as HistoryCatchUp. Keep the disk shape
     // private so its marker, metadata tombstones and generated legacy IDs do not reach them.
@@ -312,6 +323,12 @@ public sealed partial class SessionJournal
             var terminal = new JournalTerminalDelta();
             foreach (var line in lines)
                 if (TryParse(line) is { } row) yield return reader.Project(terminal.Read(row));
+        }
+
+        internal IEnumerable<JournalEvent> Events(string sessionId)
+        {
+            var decoder = new JournalEventDecoder(sessionId);
+            foreach (var row in Model()) yield return decoder.Decode(row);
         }
 
         public IEnumerable<JsonObject> Model()
@@ -443,6 +460,14 @@ public sealed partial class SessionJournal
 
     /// <summary>A position as clients get it: an opaque string.</summary>
     public static string FormatPosition(long position) => position.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    // Only the journal writer may introduce format hints. Repair of existing rows
+    // uses SetPosition directly and must retain the stored discriminator.
+    static void PrepareIncoming(JsonObject entry, long position)
+    {
+        entry.Remove(JournalUpdateFormat.Marker);
+        SetPosition(entry, position);
+    }
 
     static void SetPosition(JsonObject entry, long position)
     {
@@ -603,7 +628,7 @@ public sealed partial class SessionJournal
                 }
                 var list = entries.ToList();
                 foreach (var entry in list)
-                    if (entry is JsonObject o) SetPosition(o, ++last);
+                    if (entry is JsonObject o) PrepareIncoming(o, ++last);
                 held.AdvanceRevision();
                 if (guard is not null)
                 {
@@ -937,6 +962,8 @@ public sealed partial class SessionJournal
         {
             if (l.Length == 0) continue;
             if (TryParse(l) is not { } node) { dropped = true; continue; } // a line torn by a crash
+            // Validate the entire snapshot before any repair can rewrite the file.
+            if (node is JsonObject record) JournalUpdateFormat.StoredFormatOf(record);
             turns |= IsTurn(node);
             if (IsCommands(node)) lists.Add(lines.Count);
             lines.Add(l);
@@ -1302,6 +1329,16 @@ public sealed partial class SessionJournal
         if (!IsTextChunk(next)) return false;
         if ((string?)into["sessionUpdate"] != (string?)next["sessionUpdate"]) return false;
         if ((string?)into["messageId"] is not { } id || (string?)next["messageId"] != id) return false;
+        // The journal may be the only cursor source after a crash. A merged row
+        // has room for one host stamp, so never discard another host's watermark.
+        var priorStamp = into["_meta"]?[HostSeqKey];
+        var nextStamp = next["_meta"]?[HostSeqKey];
+        if (priorStamp is not null || nextStamp is not null)
+        {
+            if (!TryParseHostSeq(StringValue(priorStamp), out var priorHost, out var priorNumber) ||
+                !TryParseHostSeq(StringValue(nextStamp), out var nextHost, out var nextNumber) ||
+                priorHost != nextHost || nextNumber < priorNumber) return false;
+        }
         if (!JsonNode.DeepEquals(OwnMeta(into["_meta"]), OwnMeta(next["_meta"]))) return false;
         into["content"]!["text"] = (string?)into["content"]!["text"] + (string?)next["content"]!["text"];
         if (PositionOf(next) is > 0 and var position) SetPosition(into, position);

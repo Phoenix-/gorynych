@@ -401,9 +401,14 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/hostSeq` | `_meta` of a session's update, of `_gorynych/turn_ended` and of `_gorynych/steer_accepted`, host → conductor; kept in the journal for an update or an accepted steer | `"<hostId>/<n>"`: its place in its host's stream. A session's cursor is the newest its journal has from that host; never sent to clients |
 
 For a client advertising `subagents`, the service projects incoming session mail as an ACP
-`session_message` followed by a `session_message_chunk`, on live delivery, replay and
-`_gorynych/read`. The journal retains its `user_message_chunk`. The message carries the
-original metadata, the recipient session ID, and the known `gorynych/fromSessionId` as
+`session_message` followed by a `session_message_chunk` on live delivery and replay.
+The v1 resume position travels only on the chunk. A reconnect after the header repeats
+the metadata patch and delivers the missing block. V2 full replay resets the session
+message once before appending its blocks. A page from `_gorynych/read` already contains
+the folded text, so it sends one `session_message` with a content array after applying
+the same budget, count and cursor as the legacy view. The journal retains its
+`user_message_chunk`. The message carries the public metadata, the recipient session
+ID, and the known `gorynych/fromSessionId` as
 sender (for a spawn, `gorynych/parentSessionId` is the fallback). Unknown senders are
 omitted. Each chunk repeats the message patch without content and then appends its content.
 This applies to `peer`, `spawn` and `report` origins, and to `channel` or `live` entries with
@@ -1269,7 +1274,13 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   `_meta["gorynych/origin"]: "notice"` and `"gorynych/notice": "historyRewritten"`, whose text
   starts `[Gorynych: <agent>'s own history of this session no longer holds what this session
   showed before …]`, followed by the agent's history as it is now. Messages that are still there
-  keep their `messageId`. The journal it replaces is kept next to it as
+  keep their `messageId`. Text fallback for anonymous ordinary prompts never borrows a mail
+  or steering ID or one supplied elsewhere in the replay. A unique matching input ID and
+  identical content allow restoring the sender, mailbox, assignment, report attempt and
+  steering metadata when these facts agree across the blocks and with the replay. Plain
+  text may be split differently. Rich blocks must match individually. The service never
+  copies old positions, host sequences or prompt ownership into the replacement.
+  The journal it replaces is kept next to it as
   `<journal>.<UTC time>-<n>.before`, the last three, and deleted with the session. The new mark
   is written after the journal is published, so a failed publication does not advance it. A crash
   between publication and the mark can cause the history to be imported again. The notice is the
@@ -1990,7 +2001,7 @@ host counts no more.
 **Numbers.** The host numbers what its agent sends for a session, each `session/update` and each
 `_gorynych/turn_ended`, with `gorynych/hostSeq` `"<hostId>/<n>"`: in the update's own `_meta`, and
 in the params' `_meta` of a `_gorynych/turn_ended`. The journal keeps it with the update (a
-merged chunk keeps the newest), and the conductor takes each number once: what comes at or before
+merged chunk keeps the newest within one host stream, never across hosts), and the conductor takes each number once: what comes at or before
 the session's cursor is dropped. Some updates it takes without journaling them with their number:
 the agent's own history that a catch-up collects, a repeated title, the list of commands. So at
 exit the service also keeps, in the overlay, the newest number it took for each session and host

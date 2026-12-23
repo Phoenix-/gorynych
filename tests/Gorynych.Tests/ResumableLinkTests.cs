@@ -20,6 +20,39 @@ public sealed class ResumableLinkTests
 
     static Conductor Service(string data, IAgentAdapter agent) => TestDirs.Conductor(data, agent);
 
+    [TestMethod]
+    public async Task V1MailHeaderAloneDoesNotCheckpointItsContent()
+    {
+        using var limit = new CancellationTokenSource(Wait);
+        await using var service = Service(TestDirs.New(), new TurnAgent("turns"));
+        await using var client = new LinkHarness(service);
+        await client.Zed.SendRequestAsync(AcpMethods.Agent.Initialize,
+            JsonNode.Parse("""{"protocolVersion":1,"clientCapabilities":{"subagents":{}}}"""), limit.Token);
+        var session = await client.NewSessionAsync();
+        Task Publish(string text) => service.Feed(session).PublishAsync(new JsonObject
+        {
+            ["sessionUpdate"] = "user_message_chunk", ["messageId"] = "mail",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaOrigin] = "peer" },
+        }, except: null, remember: () => { });
+        string[] Blocks()
+        {
+            lock (client.Updates)
+                return client.Updates.Where(row => (string?)row["sessionUpdate"] == "session_message_chunk")
+                    .Select(row => (string)row["content"]!["text"]!).ToArray();
+        }
+        await Publish("first");
+        await LinkHarness.Until(() => Blocks().Length == 1, "the first mail block");
+        client.Current.HoldBackFromLink(line => line.Contains("session_message_chunk", StringComparison.Ordinal));
+        await Publish("second");
+        await LinkHarness.Until(() => client.Kinds().Count(k => k == "session_message") == 2, "the second header");
+        CollectionAssert.AreEqual(new[] { "first" }, Blocks());
+        client.Break();
+        await LinkHarness.Until(() => client.Log().Contains("connected again"), "the bridge resumed after the header");
+        await LinkHarness.Until(() => Blocks().Length >= 2, "the missing mail block");
+        CollectionAssert.AreEqual(new[] { "first", "second" }, Blocks());
+    }
+
     static void NoBreakSeen(LinkHarness zed)
     {
         StringAssert.DoesNotMatch(zed.Log(), new System.Text.RegularExpressions.Regex("zed: .*unknown id"), "Zed got no answer it did not ask for (a second initialize)");

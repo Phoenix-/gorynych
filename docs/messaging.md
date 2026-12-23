@@ -116,8 +116,9 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 - **Acceptance.** `injected` marks the mailbox entry delivered (insertion as acceptance, as in
   the ACP v2 prompt lifecycle). The journal gets one `user_message_chunk` with
   `gorynych/mailboxMessage`, the sender fields of a queued message and `gorynych/steered: true`.
-  Clients advertising `subagents` see this journal entry as a `session_message` and
-  `session_message_chunk`; other clients see the original user chunk. The same client
+  Clients advertising `subagents` see a `session_message` and `session_message_chunk`
+  on the stream and one whole `session_message` in a history page. Other clients
+  see the original user chunk. The same client
   projection applies to queued mail, spawn prompts and report turns, including replay.
   A lost or malformed answer is an uncertain delivery, reported like an interrupted
   handoff and not replayed.
@@ -131,6 +132,18 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   ([steering.md](steering.md#codex)). If a turn ends with no agent step after a message inserted
   into it, the mailbox delivers that message again as an ordinary turn, marked as an unread
   message rather than as a new one, with the same message ID so it is journaled and reported once.
+  The check uses the owning session's decoded execution, the insertion position
+  and a matching ordered host terminal. A routed child's steps and end marks
+  belong to that child. A missing insertion, conflicting boundary, trimmed journal
+  or unplaceable step without positive evidence leaves the result unknown.
+  A step requires an agent message chunk, thought chunk or initial tool call
+  strictly between the insertion and terminal host sequence numbers. Usage,
+  a native user echo and whole-message replacements do not count. A step
+  outside those bounds in the journal interval cannot prove the message unread.
+  During reconnect or session load, catch-up can publish an earlier buffered
+  step after a live steering acceptance. Treat that ordering as ambiguous.
+  Log the affected mailbox IDs when a check settles as unknown.
+  Only a proven absence of a subsequent step triggers automatic redelivery.
   Each entry in an unread batch follows the current delivery approval rules. A declined entry is
   settled individually, including when a graceful restart is draining. The batch stays queued
   while the service retries a transient write failure for that entry. The remaining entries are

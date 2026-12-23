@@ -318,9 +318,11 @@ into a fresh state without `serverSeq`; only live actions are numbered.
   one; a late mark of a turn a newer one ended already ends nothing. It ends it so: its
   `gorynych/stopReason` `cancelled` as `chat/turnCancelled`, `gorynych/error` as `chat/error`
   with an error part (`errorType` the code, `message`), any other as `chat/turnComplete`. A new
-  user message ends a turn still open as complete, and a later user message of the same prompt
-  without a `gorynych/promptId` of its own (a steered mailbox message) takes the open turn's
-  prompt ID, so the prompt's end mark ends the turn it opens; a load whose answer says
+  user message ends a turn still open as complete. A later input without a prompt ID
+  inherits the open turn's prompt ID. An input marked `gorynych/steered` also inherits
+  the execution owner even when it carries its own request ID. Its visible segment
+  still has its own ID. A standalone start for unread redelivery keeps its prompt
+  ID and repeated starts for that open prompt are ignored. A load whose answer says
   `gorynych/turn: "idle"` ends one too. At a turn's end the face clears the chat's `activity`; AHP's reducer
   itself cancels a tool call still running then.
 - Every turn the face sees begin has a mark of its end: a client's prompt (Zed's bridge gives each

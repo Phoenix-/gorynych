@@ -42,6 +42,19 @@ internal static class JournalUpdateFormat
         row[Marker] is JsonObject format && format[Version] is JsonValue value &&
         value.TryGetValue<int>(out var version) && version == 2 ? format : null;
 
+    // Only the absence of the private marker identifies a legacy record. External
+    // updates are sanitized at ingress and must never select the on-disk format.
+    internal static JsonObject? StoredFormatOf(JsonObject row)
+    {
+        if (!row.ContainsKey(Marker)) return null;
+        return FormatOf(row) ?? throw new InvalidDataException(
+            "Unsupported or malformed journal record version. Open the journal with a compatible reader.");
+    }
+
+    internal static bool HasGeneratedId(JsonObject row) => FormatOf(row)?.ContainsKey(GeneratedId) == true;
+
+    internal static JsonObject? InsertionOf(JsonObject row) => FormatOf(row)?[Insertion] as JsonObject;
+
     public static string? V1Kind(JsonObject row) =>
         UpdateMetadata.Text(FormatOf(row)?[LegacyKind]) ?? UpdateMetadata.Text(row["sessionUpdate"]);
 
@@ -160,7 +173,7 @@ internal static class JournalUpdateFormat
 
         public JsonObject Read(JsonObject row)
         {
-            if (FormatOf(row) is not { } format) return upgrade.Encode(row);
+            if (StoredFormatOf(row) is not { } format) return upgrade.Encode(row);
             upgrade.Observe(row);
             AddInsertion(row, format, details: null); // early v2 rows have no insertion evidence
             return row;

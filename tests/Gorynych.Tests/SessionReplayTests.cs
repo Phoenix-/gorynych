@@ -23,9 +23,9 @@ public sealed class SessionReplayTests
         ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
     };
 
-    static Conductor Service(int entries = 5000, Action<JsonRpcRequest>? onRequest = null, TimeProvider? time = null) => new(new ConductorOptions
+    static Conductor Service(int entries = 5000, Action<JsonRpcRequest>? onRequest = null, TimeProvider? time = null, string? directory = null) => new(new ConductorOptions
     {
-        DataDirectory = TestDirs.New(), ServiceId = "replay-test", AcpV2 = true, JournalMaxEntries = entries, Time = time ?? TimeProvider.System,
+        DataDirectory = directory ?? TestDirs.New(), ServiceId = "replay-test", AcpV2 = true, JournalMaxEntries = entries, Time = time ?? TimeProvider.System,
     }, [new ScriptedAdapter("fake", (_, request, _) =>
     {
         onRequest?.Invoke(request);
@@ -36,6 +36,30 @@ public sealed class SessionReplayTests
             _ => new JsonObject(),
         });
     })]);
+
+    [TestMethod]
+    public async Task UnsupportedJournalDoesNotBlockPeerListingOrOtherHostCursors()
+    {
+        var directory = TestDirs.New();
+        await using var conductor = Service(directory: directory);
+        foreach (var id in new[] { "future", Session })
+            conductor.Store.Update(id, "fake", row => row.Cwd = Path.GetTempPath());
+        var update = Update("healthy", "m");
+        update["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = "host/7" };
+        conductor.Feed(Session).Journal.Append(update);
+        var path = Path.Combine(directory, "journal", SessionJournal.FileNameFor("future"));
+        const string future = """{"sessionUpdate":"plan","_gorynychJournal":{"version":3}}""";
+        File.WriteAllText(path, future);
+
+        var peers = conductor.PeerSessions(null)["sessions"]!.AsArray();
+        CollectionAssert.AreEquivalent(new[] { "future", Session },
+            peers.Select(row => (string?)row!["session_id"]).ToArray());
+        var cursors = conductor.HostCursors("host", ["future", Session]);
+        Assert.AreEqual(0L, (long)cursors["future"]!);
+        Assert.AreEqual(7L, (long)cursors[Session]!);
+        Assert.ThrowsExactly<InvalidDataException>(() => conductor.Feed("future").Journal.ReadAll());
+        Assert.AreEqual(future, File.ReadAllText(path));
+    }
 
     [TestMethod]
     [DataRow(false, false)]

@@ -67,7 +67,7 @@ internal sealed partial class SessionFeed
                 UpdateMetadata.Text(row["messageId"]) is { } wholeId) messages.Add((target, kind, wholeId));
             var visible = V2ClientProjection.Update(row, history: true);
             var projectedMail = visible is not null && target == SessionId &&
-                SessionMessageProjection.Project(visible, target, client.TakesSubagents).Count == 2;
+                client.TakesSubagents && SessionMessageProjection.IsIncomingChunk(visible, out _);
             var initialKind = projectedMail ? "session_message" : kind is not null && SessionJournal.IsChunkKind(kind) ? kind[..^6] : null;
             if (initialKind is not null && UpdateMetadata.Text(row["messageId"]) is { } id &&
                 messages.Add((target, initialKind, id)))

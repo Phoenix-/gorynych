@@ -704,7 +704,10 @@ public sealed class SessionTreeTests
         var pageUpdates = capablePage!["updates"]!.AsArray();
         var pageMail = pageUpdates.Single(u => (string?)u?["sessionUpdate"] == "session_message");
         Assert.AreEqual(parent, (string?)pageMail?["senderSessionId"]);
-        Assert.IsTrue(pageUpdates.Any(u => (string?)u?["sessionUpdate"] == "session_message_chunk" && JsonNode.DeepEquals(u?["content"], asked["content"])));
+        Assert.IsTrue(JsonNode.DeepEquals(pageMail!["content"]!.AsArray().Single(), asked["content"]));
+        Assert.IsFalse(pageUpdates.Any(u => (string?)u?["sessionUpdate"] == "session_message_chunk"));
+        Assert.IsNull(incoming["_meta"]?[GorynychProtocol.MetaPosition]);
+        Assert.AreEqual((string?)asked["_meta"]![GorynychProtocol.MetaPosition], (string?)chunk["_meta"]![GorynychProtocol.MetaPosition]);
         Assert.IsTrue(legacyPage!["updates"]!.AsArray().Any(u => (string?)u?["sessionUpdate"] == "user_message_chunk" && JsonNode.DeepEquals(u?["content"], asked["content"])));
         Assert.AreEqual((int?)legacyPage["total"], (int?)capablePage["total"]);
         foreach (var origin in new[] { "peer", "report" })

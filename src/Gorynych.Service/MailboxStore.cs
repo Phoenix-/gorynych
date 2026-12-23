@@ -462,10 +462,11 @@ internal sealed partial class MailboxStore
     // Settle all members of one insertion together. Unknown must not cause replay.
     internal void SettleSteerReadCheck(string recipient, string batchId, bool? agentStepAfter)
     {
+        JsonObject[] rows;
         lock (gate)
         {
             var copy = PrepareEntryChanges();
-            var rows = SqliteBatchRows(recipient, batchId).Where(e => (string?)e["recipient"] == recipient &&
+            rows = SqliteBatchRows(recipient, batchId).Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && e["readCheck"] is JsonObject).ToArray();
             if (rows.Length == 0) return;
             foreach (var original in rows)
@@ -481,6 +482,9 @@ internal sealed partial class MailboxStore
             }
             Save(copy, next);
         }
+        if (agentStepAfter is null)
+            foreach (var row in rows)
+                ServiceLog.Warn($"{recipient}: steer read status unknown for mailbox entry {row["id"]}; no automatic redelivery");
     }
 
     internal long TrimmedThrough { get { lock (gate) return trimmedThrough; } }
