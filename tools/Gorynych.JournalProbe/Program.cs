@@ -8,6 +8,11 @@ using Gorynych.Service;
 using Microsoft.Data.Sqlite;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+if (args is ["replay" or "compare", ..])
+{
+    Environment.ExitCode = OfflineJournals.Run(args);
+    return;
+}
 if (args is ["--exit-probe", var stage])
 {
     AbruptExit(stage);

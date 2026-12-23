@@ -21,6 +21,7 @@
     "acpV2": { "type": "boolean", "default": true, "description": "Enable the ACP v2 client face." },
     "upstreamAcpV2": { "default": ["codex-acp"], "description": "Upstream adapters offered v2; false disables it.", "oneOf": [{ "type": "boolean" }, { "type": "array", "minItems": 1, "items": { "enum": ["claude-acp", "codex-acp"] } }] },
     "noChannel": { "type": "boolean" },
+    "journalShadow": { "type": "boolean", "default": false, "description": "Mirror journal writes to a diagnostic v2 copy. Reads use the primary journal." },
     "noPeers": { "type": "boolean" },
     "ompExecutable": { "$ref": "#/$defs/text" },
     "claudeAcpExecutable": { "$ref": "#/$defs/text" },

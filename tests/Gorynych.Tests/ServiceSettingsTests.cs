@@ -22,6 +22,16 @@ public sealed class ServiceSettingsTests
         Assert.IsFalse(disabled.AcpV2);
         Assert.AreEqual(0, disabled.UpstreamAcpV2.Count);
     }
+    [TestMethod]
+    public void JournalShadowRequiresExplicitOptIn()
+    {
+        var plain = CommandLine.Parse([]);
+        Assert.IsFalse(ServiceSettings.Load(TestDirs.New(), plain).JournalShadow);
+        var dir = FileIn("""{"journalShadow":true}""");
+        Assert.IsTrue(ServiceSettings.Load(dir, plain).JournalShadow);
+        Assert.IsTrue(ServiceSettings.Load(TestDirs.New(), CommandLine.Parse(["--journal-shadow"])).JournalShadow);
+    }
+
     static string FileIn(string json)
     {
         var dir = TestDirs.New();
@@ -33,7 +43,7 @@ public sealed class ServiceSettingsTests
     [TestMethod]
     public void EveryServiceOptionIsMappedOrExplicitlyExcluded()
     {
-        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--acp-v2", "--upstream-acp-v2"];
+        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--acp-v2", "--upstream-acp-v2"];
         CollectionAssert.AreEquivalent(supported.Concat(ServiceSettings.Excluded.Where(x => x != "--console")).ToArray(), CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).ToArray());
         CollectionAssert.AreEquivalent(supported.Where(x => x != "--no-peer-turn-replies").ToArray(), ServiceSettings.Keys.Values.ToArray());
     }

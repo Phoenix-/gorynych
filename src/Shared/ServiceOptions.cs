@@ -36,6 +36,7 @@ internal sealed record ServiceOptions
     public string? ClaudeAcpExecutable { get; set; }
     public string? CodexAcpExecutable { get; set; }
     public HostsSetting Hosts { get; set; }
+    public bool JournalShadow { get; set; }
     public bool AcpV2 { get; set; } = true;
     public bool NoChannel { get; set; }
     public bool NoPeers { get; set; }

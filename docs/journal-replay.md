@@ -1,0 +1,190 @@
+# Journal replay and shadow writing
+
+The service reads the authoritative JSONL in `journal/`. Normal operation
+writes only that journal. For a diagnostic run, set `"journalShadow": true`
+in settings.json or pass `--journal-shadow` to the service on startup.
+This is opt-in. The diagnostic files contain conversation data and need
+the same access controls as the primary files.
+
+## Decision record for #207
+
+Accepted for the diagnostic stage on 23 December 2026. Based on the
+[reader release](https://github.com/Phoenix-/gorynych/pull/232). Keep the
+[default writer change](https://github.com/Phoenix-/gorynych/pull/233) in
+draft until a separate cutover decision.
+
+1. Keep one authority. Only the v1 primary drives reads, prompts, host
+   cursors and recovery. No fallback to a shadow. A shadow may contain a
+   legacy prefix, an incomplete operation or a different retention boundary.
+2. Mirror under the primary lease in a fixed lock order. This avoids an
+   additional durable queue and preserves order across conductor processes.
+   The cost is synchronous work on writes. Measure it before extending the
+   experiment. A diagnostic failure must never request a retry of an
+   already committed primary append.
+3. Use independent compaction. Checkpoints detect interrupted capture.
+   Reconstructed content and evidence of coverage are separate results.
+   Preserve inconclusive cases for investigation. Matching snapshots cannot
+   rule out a shared loss, so scripted ACP scenarios also check an oracle.
+4. Keep analysis offline. A change to comparison rules should be testable
+   against saved pairs without a service deployment. No full transcript
+   or SQLite export belongs in the repository.
+
+### Rollout and exit criteria
+
+Start with the setting absent. Verify the installed service build before
+adding the opt-in key. Enable one machine first, verify new pairs and
+reconnects, then enable the other. Check the newest checkpoint, storage
+growth and any stopped captures on each machine. Take snapshots during
+ordinary use, including after host changes and compaction.
+
+To stop capture, remove the opt-in setting and restart through the normal
+host-preserving management path. Remove the key before rolling back to a
+build whose settings parser predates it. Leave diagnostic files offline
+for comparison. Never promote them by renaming directories.
+
+Before proposing a read switch, investigate every unexplained mismatch,
+lag and gap, check user-visible latency and disk growth, and verify an
+explicit recovery strategy for each affected session. A read switch would
+need its own design for rollback, incomplete captures and sidecars.
+
+## Live capture
+
+On the first mirrored write to a session the service seeds
+`journal-shadow/<same filename>` with the existing prefix. Older rows in that
+prefix retain their encoding. Both writers then receive the same input and
+positions, including insertion evidence supplied to the append operation.
+The secondary uses the versioned writer. Each journal applies its own size
+limits and compaction. Reads, host recovery and acknowledgements always use
+the primary. No comparison runs on the live path.
+
+The primary lease orders paired writes. Shadow I/O is synchronous and adds
+latency, storage and temporary space for rewrites. A checkpoint records the
+pending operation and the final file stamps. The files are not committed
+atomically. If mirroring fails or a later write finds a stale checkpoint,
+the service logs the problem and stops mirroring that session rather than
+blindly appending past a gap. The primary remains usable. Disabling mirroring
+leaves prior diagnostic data in place. Session deletion attempts to remove
+both copies. After a gap, retain the evidence for inspection. Start a new
+capture with an empty diagnostic directory while the service is stopped.
+Check for orphaned shadows and backups after interrupted deletions or a
+cleanup warning. Handle them under the same retention policy as transcripts.
+
+A warm writer can reuse its own checkpoint if its length, modification time
+and both journal stamps still match. Pending intent has a distinct length.
+Restart and stamp changes force a fresh read. Only cooperating writers may
+modify these files. We deliberately avoid the standard 385 ms retry budget
+for each checkpoint under the primary lease. Monitor shadow stop warnings
+and count missing pairs, including failures caused by transient file locks.
+
+## Compare a capture
+
+Take a consistent offline snapshot of both directories, including
+`.shadow-state`, `.trimmed` and `.journal-revisions`. Use a filesystem snapshot
+or quiesce the service for the copy. A simple file-by-file copy during a turn
+can straddle writes. Keep the two directories distinct and preserve filenames.
+No SQLite database is needed for this comparison. It does not check the
+mailbox, receipts, live host state or service overlay.
+
+From the checkout run
+
+```powershell
+dotnet build tools/Gorynych.JournalProbe -c Release
+$probe = 'tools/Gorynych.JournalProbe'
+dotnet run --no-build -c Release --project $probe -- compare D:\snapshot\journal D:\snapshot\journal-shadow
+```
+
+The comparator reads isolated files without repair. It reconstructs terminal
+bases and v1 projections before comparing ordered updates, including routes,
+IDs, tool patches, metadata and boundaries. It joins adjacent matching text
+chunks with the same explicit ID. Where one side compacted a run, the
+other must still show compatible host order and the same final watermark.
+A superseded tool content or rawOutput field can be absent on one side if
+a later update replaces it within that same routed call. The final field
+remains significant. It cannot verify v2-only private evidence
+via a v1 view. A checkpoint is a consistency check, not a content digest.
+For relocated copies it checks lengths, trim markers and original revision
+bytes when available. It cannot prove the snapshot was atomic.
+
+- `equivalent` describes the reconstructed common representation. The output
+  boolean also requires a current checkpoint. `replayMatches` independently
+  reports whether the comparable logical updates match. Null means the
+  comparison could not be made. A shared gap can leave matching text without
+  establishing coverage.
+- `retention` means at least one history was trimmed. Inspect the common
+  suffix and the available overlap before interpreting a difference.
+- `gap` includes unexplained missing positions and unreadable rows.
+  A rewrite can leave an unexplained prefix even when both writers agree.
+- `mismatch` reports a logical difference. A cut through a message can also
+  produce a difference at the start of the common window.
+- Missing files and errors are reported separately. An untouched session
+  may have no shadow yet.
+
+Paired comparisons require matching end positions for logical updates.
+Independent test runs may use different chunk counts. `shadowV2Rows` and
+`firstV2Position` describe retained versioned rows, including any inherited
+versioned prefix. They measure format coverage, not new writes. Replay checks
+the current v1 projection, so shared converter bugs and v2-only facts need
+separate assertions. Readers allow concurrent writes and renames to avoid
+blocking the service on Windows. Only stable snapshots give valid results.
+
+Output is one JSON object per file on stdout with a summary on stderr.
+Filenames may identify sessions. Exit 0 requires all pairs to pass, 1 means
+at least one needs inspection, and 2 indicates bad arguments or no inputs.
+
+## Replay archived JSONL
+
+```powershell
+dotnet run --no-build -c Release --project $probe -- replay D:\snapshot\journal
+dotnet run --no-build -c Release --project $probe -- replay D:\snapshot\journal 64 32 5
+```
+
+Each input is decoded as retained history and fed into a new pair through
+the same production append path. Optional numbers set the entry limit
+(default 5000), batch size (128) and how often to reopen between batches
+(0 disables reopening). Each replay has fresh positions starting at one.
+Temporary output is removed after comparison. The input directory is read
+only. A replay cannot recover evicted rows, original RPC timing, command
+boundaries, replacement history or private facts absent from the source.
+
+## Scripted ACP
+
+[AcpScenarioReplayTests](../tests/Gorynych.Tests/AcpScenarioReplayTests.cs)
+drives client prompts separately from scripted agent notifications through
+a real conductor. It checks live replies and history after a restart against
+explicit expectations, then compares the two files. This independent check
+can detect a shared loss that comparing the writers alone would miss.
+The scenario uses a test ACP client and adapter without launching a harness.
+
+## Offline run on 23 December 2026
+
+Windows Release, revision 5272911. Fresh paired replay with a 5,000-entry
+limit, batches of 512 updates and reopening every four batches. All 615
+pairs had current checkpoints and equivalent reconstructed v1 replay.
+
+| Source | Files | Input rows | Primary JSONL bytes | Shadow JSONL bytes |
+|---|---:|---:|---:|---:|
+| Phoenix-PC | 470 | 910,706 | 1,985,017,815 | 2,029,533,676 |
+| R-PC-167 | 145 | 314,028 | 824,610,008 | 845,258,896 |
+
+The shadow JSONL output was 2.32% larger in aggregate. This is the size
+difference between writers on replayed inputs. Running both writers also
+retains the entire primary and adds checkpoints, backups and rewrite space.
+The inputs were individual copies of retained files. This run establishes
+neither original history completeness nor performance under live writes.
+
+A six-file stress run with 64 entries, batches of 32 and reopening every
+five batches found matching comparable updates in all six. Only one was
+fully equivalent. One had trimmed history and four had unexplained gaps
+in trimmed histories. Two further histories had matching replay but gaps
+when retested with batches of 1,024 and reopening every two batches.
+Keep these results inconclusive until a separate source proves coverage.
+
+## Warm append timings
+
+Phoenix-PC, Windows Release, two rounds per mode in ABBA order. Timed
+1,000 synchronous single-chunk appends per mode after excluding the first
+50 per round. One local run measured p50/p95/p99 of 0.41/0.56/0.68 ms
+for primary alone and 2.41/3.11/3.73 ms for paired writes with checkpoint
+reuse. Before reuse, paired median was 7.15 ms. These measurements exclude
+initial seeding, compaction, concurrency and end-to-end adapter latency.
+Monitor service memory as well, since active feeds can cache both histories.

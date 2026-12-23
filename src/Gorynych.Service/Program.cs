@@ -301,6 +301,7 @@ await using var conductor = new Conductor(new ConductorOptions
     DefaultAgent = options.DefaultAgent,
     OfferedAgents = options.Agents,
     PeerTurnReplies = options.PeerTurnReplies,
+    JournalShadow = options.JournalShadow,
     AcpV2 = options.AcpV2,
     SessionDefaults = sessionDefaults,
     UnloadAfter = options.UnloadAfter ?? ConductorOptions.DefaultUnloadAfter,
