@@ -116,8 +116,9 @@ steers a running subagent at its next step boundary and starts a turn for an idl
 - **Acceptance.** `injected` marks the mailbox entry delivered (insertion as acceptance, as in
   the ACP v2 prompt lifecycle). The journal gets one `user_message_chunk` with
   `gorynych/mailboxMessage`, the sender fields of a queued message and `gorynych/steered: true`.
-  Clients advertising `subagents` see this journal entry as a `session_message` and
-  `session_message_chunk`; other clients see the original user chunk. The same client
+  Clients advertising `subagents` see a `session_message` and `session_message_chunk`
+  on the stream and one whole `session_message` in a history page. Other clients
+  see the original user chunk. The same client
   projection applies to queued mail, spawn prompts and report turns, including replay.
   A lost or malformed answer is an uncertain delivery, reported like an interrupted
   handoff and not replayed.

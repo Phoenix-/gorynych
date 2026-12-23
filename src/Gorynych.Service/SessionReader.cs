@@ -18,7 +18,12 @@ internal static partial class SessionReader
 
     /// <summary>A page: its updates oldest first, and where it sits among the session's messages.</summary>
     /// <param name="First">The 1-based number of the page's oldest message; 0 when it has none.</param>
-    public sealed record Page(List<JsonObject> Updates, string? NextCursor, int Total, int First, int Count);
+    public sealed record Page(List<JsonObject> Updates, string? NextCursor, int Total, int First, int Count)
+    {
+        // Choose the wire view only after counting, clipping and cursor assignment.
+        internal JsonArray Project(string sessionId, bool takesSubagents) =>
+            new(Updates.Select(u => takesSubagents ? SessionMessageProjection.Whole(u, sessionId) : u.DeepClone()).ToArray());
+    }
 
     /// <summary>A cursor that names no message of the session.</summary>
     public sealed class UnknownCursorException(string cursor) : Exception($"no message \"{cursor}\"")

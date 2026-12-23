@@ -242,10 +242,10 @@ advance a durable cursor. Serialize replay through a captured high-water mark wi
 attachment to the live tail. Rebuild upsert and terminal bases from preceding
 records before projecting a suffix. Preserve hostSeq independently of journal position.
 
-The current SessionMessageProjection copies metadata to the header and sends
-the block separately. [ResumableLink](../src/Gorynych.Acp/Link/ResumableLink.cs)
-advances on receipt of the marked update. Losing the connection between header
-and content can therefore skip content. Test that exact cut on legacy rows.
+SessionMessageProjection now puts the v1 position on the content block only.
+[ResumableLink](../src/Gorynych.Acp/Link/ResumableLink.cs) advances on receipt
+of the marked update. A disconnect after the header repeats an idempotent patch
+before sending the missing block. Completed page entries use whole messages.
 ReadSnapshot checks strictly increasing physical positions. Never serialize
 two rows at the same position to implement a projection.
 

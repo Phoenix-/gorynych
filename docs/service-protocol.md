@@ -401,9 +401,14 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/hostSeq` | `_meta` of a session's update, of `_gorynych/turn_ended` and of `_gorynych/steer_accepted`, host → conductor; kept in the journal for an update or an accepted steer | `"<hostId>/<n>"`: its place in its host's stream. A session's cursor is the newest its journal has from that host; never sent to clients |
 
 For a client advertising `subagents`, the service projects incoming session mail as an ACP
-`session_message` followed by a `session_message_chunk`, on live delivery, replay and
-`_gorynych/read`. The journal retains its `user_message_chunk`. The message carries the
-original metadata, the recipient session ID, and the known `gorynych/fromSessionId` as
+`session_message` followed by a `session_message_chunk` on live delivery and replay.
+The v1 resume position travels only on the chunk. A reconnect after the header repeats
+the metadata patch and delivers the missing block. V2 full replay resets the session
+message once before appending its blocks. A page from `_gorynych/read` already contains
+the folded text, so it sends one `session_message` with a content array after applying
+the same budget, count and cursor as the legacy view. The journal retains its
+`user_message_chunk`. The message carries the public metadata, the recipient session
+ID, and the known `gorynych/fromSessionId` as
 sender (for a spawn, `gorynych/parentSessionId` is the fallback). Unknown senders are
 omitted. Each chunk repeats the message patch without content and then appends its content.
 This applies to `peer`, `spawn` and `report` origins, and to `channel` or `live` entries with

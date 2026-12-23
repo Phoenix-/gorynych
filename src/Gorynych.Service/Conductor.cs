@@ -6776,8 +6776,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var result = new JsonObject
         {
-            ["updates"] = new JsonArray(read.Page.Updates.SelectMany(u =>
-                SessionMessageProjection.Project(u, sessionId, takesSubagents && SubagentRouting.SessionOf(u) is null)).Cast<JsonNode>().ToArray()),
+            ["updates"] = read.Page.Project(sessionId, takesSubagents),
             ["total"] = read.Page.Total,
             ["inProgress"] = read.InProgress,
             ["trimmed"] = read.Trimmed,

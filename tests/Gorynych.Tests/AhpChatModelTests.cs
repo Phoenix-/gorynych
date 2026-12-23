@@ -548,4 +548,42 @@ public sealed partial class AhpChatModelTests
         Assert.AreEqual("2026-11-13T10:00:00.000Z", model.State.Turns[0].StartedAt);
         Assert.AreEqual(3000, model.State.Turns[0].Duration);
     }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SteerRequestIdDoesNotReplaceTheExecutionOwner(bool live)
+    {
+        var model = Model(live: live);
+        model.Take(User("Go", "first", new JsonObject { [GorynychProtocol.MetaPromptId] = "outer" }), live);
+        model.Take(User("Correction", "second", new JsonObject
+        {
+            [GorynychProtocol.MetaPromptId] = "insertion",
+            [GorynychProtocol.MetaSteered] = true,
+            [GorynychProtocol.MetaOrigin] = "peer",
+        }), live);
+        model.Take(End("insertion"), live);
+        Assert.AreEqual("outer", model.PromptId);
+        Assert.AreEqual("insertion", model.OpenTurn);
+        model.Take(End("outer", "cancelled"), live);
+        Assert.IsNull(model.OpenTurn);
+        Assert.AreEqual(2, model.State.Turns.Count);
+        Assert.AreEqual(MessageKind.Agent, model.State.Turns[1].Message.Origin.Kind);
+        Assert.AreEqual(TurnState.Cancelled, model.State.Turns[1].State);
+    }
+
+    [TestMethod]
+    public void StandaloneUnreadStartKeepsItsOwnerAcrossRepeatedMarks()
+    {
+        var model = Model(live: false);
+        var start = new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject
+        {
+            [GorynychProtocol.MetaAgentTurn] = "started", [GorynychProtocol.MetaPromptId] = "unread"
+        }};
+        model.Take(start, false);
+        model.Take(start, false);
+        model.Take(End("unread"), false);
+        Assert.IsNull(model.OpenTurn);
+        Assert.AreEqual(1, model.State.Turns.Count);
+    }
 }
