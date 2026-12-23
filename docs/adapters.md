@@ -1398,6 +1398,11 @@ until input arrives. A v2 client receives standard terminal events from the jour
 The 0.117.1 installed code was checked for these capabilities, the replay-end marker,
 and `systemPrompt` append handling; this is a code check, not a live version smoke.
 
+On its v2 connection the adapter names the tool only in the first frame's `name`, sends no
+`commandTitle` and no terminal cwd, and titles the call with its command. The service then takes
+the title from `rawInput.description`, remembers the tool name across sparse frames, and adds the
+session cwd to `terminal_info`.
+
 This is an early preview. The service removes durable permission choices such as
 `allow-with-updates` and Skill rules before pre-approval or display; Claude's
 `exit-plan-*` choices that set the current session's mode remain available. It supplies

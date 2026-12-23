@@ -1887,7 +1887,12 @@ public sealed partial class Conductor : IAsyncDisposable
         if (method == AcpMethods.Client.SessionUpdate)
         {
             if (@params!["update"] is not JsonObject update) return;
-            if (host.Name == "claude-acp") UpstreamClaudeTerminal.Normalize(update, store.Get(sessionId)?.Cwd);
+            if (host.Name == "claude-acp" && UpdateMetadata.Text(update["sessionUpdate"]) is "tool_call" or "tool_call_update")
+            {
+                var known = UpstreamClaudeTerminal.NeedsToolName(update) && UpdateMetadata.Text(update["toolCallId"]) is { } callId
+                    ? feed.ClaudeToolName(callId) : null;
+                UpstreamClaudeTerminal.Normalize(update, store.Get(sessionId)?.Cwd, known);
+            }
             UpstreamAcp.MarkFullAccess(host.Name, update);
             if (root is not null || SubagentRouting.IsPreview(update))
             {

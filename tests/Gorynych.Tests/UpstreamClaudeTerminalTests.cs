@@ -53,6 +53,25 @@ public sealed class UpstreamClaudeTerminalTests
     }
 
     [TestMethod]
+    public async Task V2PermissionFindsShellNameFromFirstFrame()
+    {
+        var agent = new ScriptedAdapter("claude-acp", (_, _, _) => Task.FromResult<JsonNode?>(ScriptedAgent.Init()));
+        await using var service = TestDirs.Conductor(TestDirs.New(), agent);
+        var feed = service.Feed("v2-tool");
+        await feed.PublishAsync(JsonNode.Parse("""{"sessionUpdate":"tool_call","toolCallId":"t","name":"Bash","title":"Terminal"}""")!.AsObject(), null, () => { });
+        Assert.AreEqual("Bash", feed.ClaudeToolName("t"));
+    }
+
+    [TestMethod]
+    public void DescriptionOfAnotherToolDoesNotBecomeTitle()
+    {
+        var tool = JsonNode.Parse("""{"toolCallId":"t","name":"Agent","title":"Agent","rawInput":{"description":"Find files","command":"x"}}""")!.AsObject();
+        UpstreamClaudeTerminal.Normalize(tool, Path.GetFullPath("."));
+        Assert.AreEqual("Agent", (string?)tool["title"]);
+        Assert.IsNull(tool["_meta"]);
+    }
+
+    [TestMethod]
     public void PermissionProducesCommandSubject()
     {
         var tool = JsonNode.Parse("""{"toolCallId":"t","title":"echo hi","rawInput":{"command":"echo hi"}}""")!.AsObject();

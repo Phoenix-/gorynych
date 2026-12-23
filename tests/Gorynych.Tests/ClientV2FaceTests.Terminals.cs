@@ -40,6 +40,49 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task ClaudeV2ShellCallShowsDescriptionCommandAndSessionDirectory()
+    {
+        var agent = new ScriptedAdapter("claude-acp", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            AcpMethods.Agent.Initialize => ScriptedAgent.Init(),
+            AcpMethods.Agent.SessionNew => new JsonObject { ["sessionId"] = Session },
+            _ => new JsonObject(),
+        }));
+        await using var service = new Conductor(new ConductorOptions { DataDirectory = TestDirs.New(), ServiceId = "test-service", AcpV2 = true }, [agent]);
+        await using var client = await ConnectAsync(service, 2, agent: "claude-acp");
+        var cwd = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+        await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = cwd });
+        // The frames of claude-agent-acp 0.119.2 on v2: the tool is named once, the description
+        // arrives last, and nothing carries commandTitle or a directory.
+        var updates = new UpstreamV2Updates();
+        foreach (var json in new[] {
+            """{"sessionUpdate":"terminal_update","terminalId":"t"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"t","name":"Bash","rawInput":{},"status":"pending","title":"Terminal","kind":"execute","content":[{"type":"terminal","terminalId":"t"}]}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t","command":"echo hi"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"t","rawInput":{"command":"echo hi"},"title":"echo hi"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"t","rawInput":{"command":"echo hi","description":"Say hello"}}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t","output":{"data":"aGk="},"exitStatus":{"exitCode":0}}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}""",
+        })
+            if (updates.Convert(JsonNode.Parse(json)!.AsObject()) is { } row)
+                await agent.Current!.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject { ["sessionId"] = Session, ["update"] = row });
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["status"] == "completed"), "shell call completed");
+        Check(client.Rows.ToArray());
+        await using var replay = await ConnectAsync(service, 2, agent: "claude-acp");
+        await replay.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject { ["sessionId"] = Session, ["replayFrom"] = new JsonObject { ["type"] = "start" } });
+        Check(replay.Rows.ToArray());
+
+        void Check(JsonObject[] rows)
+        {
+            Assert.AreEqual("Say hello", (string?)rows.Last(row => (string?)row["toolCallId"] == "t" && row["title"] is not null)["title"]);
+            var terminals = rows.Where(row => (string?)row["sessionUpdate"] == "terminal_update" && (string?)row["terminalId"] == "t").ToArray();
+            Assert.AreEqual("echo hi", (string?)terminals.Last(row => row.ContainsKey("command"))["command"]);
+            Assert.AreEqual(cwd, (string?)terminals.Last(row => row.ContainsKey("cwd"))["cwd"]);
+        }
+    }
+
+    [TestMethod]
     public async Task NativeSnapshotReplacementReachesLiveAndReplayAsReplacement()
     {
         var agent = new ScriptedAdapter("claude", (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch

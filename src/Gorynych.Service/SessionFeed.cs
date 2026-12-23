@@ -1344,11 +1344,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     internal string? ClaudeToolName(string toolCallId)
     {
-        var known = (string?)ToolIdentity(toolCallId)?["_meta"]?["claudeCode"]?["toolName"];
+        var known = UpstreamClaudeTerminal.ToolName(ToolIdentity(toolCallId));
         if (known is not null) return known;
         return Journal.ReadAll().OfType<JsonObject>().Reverse()
             .Where(row => (string?)row["toolCallId"] == toolCallId)
-            .Select(row => (string?)row["_meta"]?["claudeCode"]?["toolName"])
+            .Select(UpstreamClaudeTerminal.ToolName)
             .FirstOrDefault(name => name is not null);
     }
 
@@ -1366,6 +1366,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (!toolTitles.TryGetValue(id, out var saved) || (string?)update["sessionUpdate"] == "tool_call")
                 toolTitles[id] = saved = new JsonObject();
             if (update.ContainsKey("title")) saved["title"] = update["title"]?.DeepClone();
+            if (update.ContainsKey("name")) saved["name"] = IdentityValue(update["name"]);
             if (update.ContainsKey("rawInput"))
                 saved["rawInput"] = update["rawInput"] is JsonObject input
                     ? new JsonObject { ["server"] = IdentityValue(input["server"]), ["tool"] = IdentityValue(input["tool"]) } : null;
