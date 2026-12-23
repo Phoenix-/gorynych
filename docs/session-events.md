@@ -303,8 +303,10 @@ estimate. No transcript content is needed in fixtures.
 3. Ship a reader release first. While writing v1, companion facts exist only in
    memory. Defer durable turnId, cause, trigger lists and hidden payloads to the
    new writer. Exercise them on fixtures first. Reject private markers at external
-   ingress before persistence. Today's FormatOf recognizes only version 2 and
-   treats unknown versions as legacy. The reader release adds the version guard. Its default writer must preserve v1 bytes and
+   ingress before persistence. Only unmarked stored records are legacy. Load
+   validates every parsed marker before repairing the file, and the model reader
+   rejects unknown or malformed versions independently. The default writer must
+   preserve v1 bytes and
    round-trip mixed records through append, repair, replacement and compaction.
    Fail closed on an unsupported version before any rewrite. Preserve the original
    on corrupt or incomplete tails and use the existing lease and recovery path.

@@ -962,6 +962,8 @@ public sealed partial class SessionJournal
         {
             if (l.Length == 0) continue;
             if (TryParse(l) is not { } node) { dropped = true; continue; } // a line torn by a crash
+            // Validate the entire snapshot before any repair can rewrite the file.
+            if (node is JsonObject record) JournalUpdateFormat.StoredFormatOf(record);
             turns |= IsTurn(node);
             if (IsCommands(node)) lists.Add(lines.Count);
             lines.Add(l);
