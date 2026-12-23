@@ -96,3 +96,27 @@ a real conductor. It checks live replies and history after a restart against
 explicit expectations, then compares the two files. This independent check
 can detect a shared loss that comparing the writers alone would miss.
 The scenario uses a test ACP client and adapter without launching a harness.
+
+## Offline run on 23 December 2026
+
+Windows Release, revision 5272911. Fresh paired replay with a 5,000-entry
+limit, batches of 512 updates and reopening every four batches. All 615
+pairs had current checkpoints and equivalent reconstructed v1 replay.
+
+| Source | Files | Input rows | Primary JSONL bytes | Shadow JSONL bytes |
+|---|---:|---:|---:|---:|
+| Phoenix-PC | 470 | 910,706 | 1,985,017,815 | 2,029,533,676 |
+| R-PC-167 | 145 | 314,028 | 824,610,008 | 845,258,896 |
+
+The shadow JSONL output was 2.32% larger in aggregate. This is the size
+difference between writers on replayed inputs. Running both writers also
+retains the entire primary and adds checkpoints, backups and rewrite space.
+The inputs were individual copies of retained files. This run establishes
+neither original history completeness nor performance under live writes.
+
+A six-file stress run with 64 entries, batches of 32 and reopening every
+five batches found matching comparable updates in all six. Only one was
+fully equivalent. One had trimmed history and four had unexplained gaps
+in trimmed histories. Two further histories had matching replay but gaps
+when retested with batches of 1,024 and reopening every two batches.
+Keep these results inconclusive until a separate source proves coverage.
