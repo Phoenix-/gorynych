@@ -1,0 +1,208 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class JournalComparisonTests
+{
+    [TestMethod]
+    public void MixedFormatReplayAndChangedTextChunkingAreEquivalent()
+    {
+        var (primary, shadow) = Paths();
+        var v1 = new SessionJournal(primary, 100);
+        var v2 = new SessionJournal(shadow, 100, writeV2Records: true);
+        v1.AppendMany([Boundary("started"), Chunk("hello "), Chunk("world"), Tool(), ToolUpdate(), Boundary("ended")]);
+        v2.AppendMany([Boundary("started"), Chunk("hello world"), Tool()]);
+        new SessionJournal(shadow, 100).Append(ToolUpdate());
+        v2.Append(Boundary("ended"));
+
+        Assert.IsTrue(File.ReadAllText(shadow).Contains(JournalUpdateFormat.Marker, StringComparison.Ordinal));
+        AssertStatus(v1, v2, "equivalent");
+    }
+
+    [TestMethod]
+    public void ExplainsPositionGapsUsingCompactedTextAndSupersededCommands()
+    {
+        var (primary, shadow) = Paths();
+        Write(primary, (1, Commands("old")), (2, Chunk("one")), (3, Chunk("two")), (4, Commands("current")), (5, Tool()));
+        Write(shadow, (3, Chunk("onetwo")), (4, Commands("current")), (5, Tool()));
+
+        AssertStatus(primary, shadow, "equivalent");
+        AssertStatus(shadow, primary, "equivalent");
+        AssertStatus(shadow, shadow, "gap");
+    }
+
+    [TestMethod]
+    [DataRow("messageId")]
+    [DataRow("route")]
+    [DataRow("turn")]
+    [DataRow("toolId")]
+    [DataRow("toolResult")]
+    [DataRow("metadata")]
+    [DataRow("order")]
+    [DataRow("lag")]
+    [DataRow("extra")]
+    public void DetectsLogicalDifferencesWithoutExportingPayload(string fault)
+    {
+        var (primary, shadow) = Paths();
+        var v1 = new SessionJournal(primary, 100);
+        var v2 = new SessionJournal(shadow, 100, writeV2Records: true);
+        v1.AppendMany([Boundary("started"), Chunk("private transcript"), Tool(), ToolUpdate(), Boundary("ended")]);
+        var candidate = new List<JsonNode> { Boundary("started"), Chunk("private transcript"), Tool(), ToolUpdate(), Boundary("ended") };
+        switch (fault)
+        {
+            case "messageId": candidate[1]["messageId"] = "another"; break;
+            case "route": SubagentRouting.SetSession(candidate[1].AsObject(), "another"); break;
+            case "turn": candidate[4]["_meta"]![GorynychProtocol.MetaPromptId] = "another"; break;
+            case "toolId": candidate[2]["toolCallId"] = "another"; break;
+            case "toolResult": candidate[3]["rawOutput"] = "private result"; break;
+            case "metadata": candidate[3]["_meta"]!.AsObject().Remove("example/null"); break;
+            case "order": (candidate[2], candidate[3]) = (candidate[3], candidate[2]); break;
+            case "lag": candidate.RemoveAt(4); break;
+            case "extra": candidate.Add(Boundary("ended")); break;
+        }
+        v2.AppendMany(candidate);
+        var result = AssertStatus(v1, v2, "mismatch");
+        Assert.IsFalse(result.Detail!.Contains("private", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void AnonymousChunksRemainSeparate()
+    {
+        var (primary, shadow) = Paths();
+        var v1 = new SessionJournal(primary, 100);
+        var v2 = new SessionJournal(shadow, 100, writeV2Records: true);
+        v1.AppendMany([Chunk("one", null), Chunk("two", null)]);
+        v2.Append(Chunk("onetwo", null));
+        AssertStatus(v1, v2, "mismatch");
+    }
+
+    [TestMethod]
+    [DataRow(false, "retention")]
+    [DataRow(true, "mismatch")]
+    public void TrimmedJournalStillComparesCommonReplay(bool changed, string status)
+    {
+        var (primary, shadow) = Paths();
+        Write(primary, (1, Boundary("started")), (2, Chunk("answer")), (3, Tool()), (4, Boundary("ended")));
+        Write(shadow, (2, Chunk(changed ? "different" : "answer")), (3, Tool()), (4, Boundary("ended")));
+        File.WriteAllText(shadow + ".trimmed", "");
+        AssertStatus(primary, shadow, status);
+        AssertStatus(shadow, primary, status);
+    }
+
+    [TestMethod]
+    public void SameRetainedRowsWithAnUnexplainedHoleDoNotPass()
+    {
+        var (primary, shadow) = Paths();
+        Write(primary, (1, Boundary("started")), (3, Boundary("ended")));
+        File.Copy(primary, shadow);
+        AssertStatus(primary, shadow, "gap");
+    }
+
+    [TestMethod]
+    public void ComplementaryHolesInEqualTextRunsDoNotProveCoverage()
+    {
+        var (primary, shadow) = Paths();
+        Write(primary, (1, Chunk("one")), (3, Chunk("two")));
+        Write(shadow, (2, Chunk("one")), (3, Chunk("two")));
+        AssertStatus(primary, shadow, "gap");
+    }
+
+    [TestMethod]
+    public void TerminalDeltasAreComparedAsReconstructedSnapshots()
+    {
+        var (primary, shadow) = Paths();
+        static JsonObject Output(string text, string suffix) => new()
+        {
+            ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "tool",
+            ["_meta"] = new JsonObject
+            {
+                ["terminal_output"] = new JsonObject { ["terminal_id"] = "terminal", ["data"] = text },
+                ["gorynych/terminalProjection"] = new JsonObject { ["data"] = suffix, ["delta"] = true },
+            },
+        };
+        var start = Output("one", "one");
+        var end = Output("onetwo", "two");
+        var encoder = new JournalTerminalDelta();
+        encoder.Observe(start);
+        var encoded = encoder.Write(end.DeepClone()).AsObject();
+        Assert.IsTrue(encoded["_meta"]!.AsObject().ContainsKey(JournalTerminalDelta.Marker));
+        Write(primary, (1, start), (2, end));
+        Write(shadow, (1, start.DeepClone().AsObject()), (2, encoded));
+        AssertStatus(primary, shadow, "equivalent");
+    }
+
+    [TestMethod]
+    [DataRow("{\"private\":", false)]
+    [DataRow("{broken private row}", true)]
+    [DataRow("{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"1\"}}", true)]
+    [DataRow("{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"2\"},\"_gorynychJournal\":{\"version\":99}}", true)]
+    [DataRow("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"_meta\":{\"gorynych/position\":\"2\",\"terminal_output_delta\":{\"terminal_id\":\"t\",\"data\":\"private\"},\"gorynych/journalTerminalDelta\":{}}}", true)]
+    public void IncompleteOrUnreadableRowsDoNotPassOrTriggerRepair(string row, bool newline)
+    {
+        var (primary, shadow) = Paths();
+        Write(primary, (1, Chunk("answer")));
+        File.AppendAllText(primary, row + (newline ? "\n" : ""));
+        File.Copy(primary, shadow);
+        var original = File.ReadAllBytes(primary);
+
+        var result = AssertStatus(primary, shadow, "gap");
+        Assert.IsFalse(result.Detail!.Contains("private", StringComparison.Ordinal));
+        CollectionAssert.AreEqual(original, File.ReadAllBytes(primary));
+        CollectionAssert.AreEqual(original, File.ReadAllBytes(shadow));
+        Assert.AreEqual(2, Directory.GetFileSystemEntries(Path.GetDirectoryName(primary)!).Length);
+    }
+
+    static (string Primary, string Shadow) Paths()
+    {
+        var root = TestDirs.New();
+        return (Path.Combine(root, "primary.jsonl"), Path.Combine(root, "shadow.jsonl"));
+    }
+
+    static void Write(string path, params (long Position, JsonObject Update)[] rows)
+    {
+        foreach (var (position, row) in rows)
+        {
+            if (row["_meta"] is not JsonObject) row["_meta"] = new JsonObject();
+            row["_meta"]![GorynychProtocol.MetaPosition] = SessionJournal.FormatPosition(position);
+        }
+        File.WriteAllLines(path, rows.Select(row => row.Update.ToJsonString()));
+    }
+
+    static JournalComparison.Result AssertStatus(string primary, string shadow, string status) =>
+        AssertStatus(new SessionJournal(primary, 100), new SessionJournal(shadow, 100), status);
+
+    static JournalComparison.Result AssertStatus(SessionJournal primary, SessionJournal shadow, string status)
+    {
+        var result = JournalComparison.Compare(primary, shadow);
+        Assert.AreEqual(status, result.Status, result.Detail);
+        Assert.AreEqual(status == "equivalent", result.Equivalent);
+        return result;
+    }
+
+    static JsonObject Chunk(string text, string? id = "message") => new()
+    {
+        ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = id,
+        ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+    };
+
+    static JsonObject Boundary(string mark) => new()
+    {
+        ["sessionUpdate"] = "session_info_update",
+        ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgentTurn] = mark, [GorynychProtocol.MetaPromptId] = "prompt" },
+    };
+
+    static JsonObject Tool() => JsonNode.Parse(
+        """{"sessionUpdate":"tool_call","toolCallId":"tool","title":"Edit","_meta":{"example/seen":true},"content":[{"type":"diff","path":"file","oldText":"old","newText":"new"}]}""")!.AsObject();
+
+    static JsonObject ToolUpdate() => JsonNode.Parse(
+        """{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed","rawOutput":"result","_meta":{"example/null":null}}""")!.AsObject();
+
+    static JsonObject Commands(string name) => new()
+    {
+        ["sessionUpdate"] = "available_commands_update",
+        ["availableCommands"] = new JsonArray(new JsonObject { ["name"] = name, ["description"] = "A command" }),
+    };
+}
