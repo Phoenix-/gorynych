@@ -163,10 +163,12 @@ public sealed class CodexAcpV2Tests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedV2JournalsASteerIntoANativeTurnOnce(bool echoBeforeResult)
+    public async Task HostedV2JournalsASteerIntoANativeTurnOnce(bool echoBeforeResult, bool ids)
     {
         const string session = "codex-root";
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -176,9 +178,9 @@ public sealed class CodexAcpV2Tests
             ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
             ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
         });
-        static async Task SteerEcho(ScriptedAgent agent)
+        async Task SteerEcho(ScriptedAgent agent)
         {
-            await Echo(agent, "codex-steer-uuid", "steer the goal turn");
+            await Echo(agent, "codex-steer-uuid", ids ? "normalized" : "steer the goal turn");
             await Echo(agent, "codex-steer-uuid", "second block");
         }
 
@@ -187,12 +189,27 @@ public sealed class CodexAcpV2Tests
             switch (req.Method)
             {
                 case "initialize":
-                    return Initialize(steering: true);
+                    var init = Initialize(steering: true);
+                    if (ids)
+                    {
+                        Assert.IsTrue((bool?)req.Params?["capabilities"]?["_meta"]?["gorynych/steeringMessageId"] == true);
+                        init["_meta"]!["gorynych/steeringMessageId"] = true;
+                    }
+                    return init;
                 case "session/new":
                     return new JsonObject { ["sessionId"] = session };
                 case GorynychProtocol.MethodSteering:
-                    if (echoBeforeResult && (string?)req.Params?["prompt"]?[0]?["text"] == "steer the goal turn")
-                        await SteerEcho(agent);
+                    var first = (string?)req.Params?["prompt"]?[0]?["text"] == "steer the goal turn";
+                    if (echoBeforeResult && first) await SteerEcho(agent);
+                    if (ids)
+                    {
+                        if (!first) await Echo(agent, "independent", "dropped steer");
+                        return new JsonObject
+                        {
+                            ["outcome"] = "injected",
+                            ["_meta"] = new JsonObject { ["gorynych/steeringMessageId"] = first ? "codex-steer-uuid" : "never-landed" },
+                        };
+                    }
                     return Row("""{"outcome":"injected"}""");
                 default:
                     throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
@@ -231,7 +248,10 @@ public sealed class CodexAcpV2Tests
             "an independent native message with the same text still appears");
 
         var journal = service.Feed(session).Journal.ReadAll().Where(u => (string?)u["sessionUpdate"] == "user_message_chunk").ToArray();
-        CollectionAssert.AreEqual(new[] { "native input", "steer the goal turn", "second block", "dropped steer", "dropped steer" },
+        Assert.AreEqual(ids, journal.Any(u => (string?)u["messageId"] == "independent"));
+        CollectionAssert.AreEqual(ids
+            ? new[] { "native input", "steer the goal turn", "second block", "dropped steer", "dropped steer", "dropped steer" }
+            : new[] { "native input", "steer the goal turn", "second block", "dropped steer", "dropped steer" },
             journal.Select(u => (string?)u["content"]?["text"]).ToArray());
         var steered = journal.Where(u => (bool?)u["_meta"]?[GorynychProtocol.MetaSteered] == true).ToArray();
         Assert.HasCount(3, steered);
@@ -247,6 +267,8 @@ public sealed class CodexAcpV2Tests
     [DataRow("mismatch-after-injected", "injected", "native:first,agent:between,native:different,agent:done")]
     [DataRow("error", "error", "native:first,agent:between,native:second,agent:done")]
     [DataRow("turn-end", "injected", "native:first,agent:between,agent:done")]
+    [DataRow("missing-id", "injected", "native:first,agent:between,native:second,agent:done")]
+    [DataRow("rejected-id", "error", "native:first,agent:between,native:second,agent:done")]
     [DataRow("extra-block", "injected", "native:first,native:second,native:extra,agent:done")]
     [DataRow("match-across-injected", "injected", "agent:between,agent:done")]
     [Timeout(60000, CooperativeCancellation = true)]
@@ -266,7 +288,9 @@ public sealed class CodexAcpV2Tests
             switch (req.Method)
             {
                 case "initialize":
-                    return Initialize(steering: true);
+                    var init = Initialize(steering: true);
+                    if (scenario is "missing-id" or "rejected-id") init["_meta"]!["gorynych/steeringMessageId"] = true;
+                    return init;
                 case "session/new":
                     return new JsonObject { ["sessionId"] = session };
                 case GorynychProtocol.MethodSteering:
@@ -356,6 +380,7 @@ public sealed class CodexAcpV2Tests
 
     [TestMethod]
     [DataRow("timeout")]
+    [DataRow("identified")]
     [DataRow("upstream-eof")]
     [DataRow("host-exit")]
     [DataRow("dispose")]
@@ -367,6 +392,7 @@ public sealed class CodexAcpV2Tests
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
         var time = new ManualTime();
+        var admit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var nativeExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         static Task Chunk(ScriptedAgent agent, string owner, string id, string text, bool user = false) => Update(agent, owner, new JsonObject
         {
@@ -379,11 +405,19 @@ public sealed class CodexAcpV2Tests
             switch (req.Method)
             {
                 case "initialize":
-                    return Initialize(steering: true);
+                    var init = Initialize(steering: true);
+                    if (trigger == "identified") init["_meta"]!["gorynych/steeringMessageId"] = true;
+                    return init;
                 case "session/new":
                     return new JsonObject { ["sessionId"] = session };
                 case GorynychProtocol.MethodSteering:
                     await Chunk(agent, session, "native", "first", user: true);
+                    if (trigger == "identified")
+                    {
+                        await Chunk(agent, other, "witness", "ready");
+                        await admit.Task.WaitAsync(token);
+                        return Row("""{"outcome":"injected","_meta":{"gorynych/steeringMessageId":"native"}}""");
+                    }
                     await Chunk(agent, session, "agent", "after");
                     await Chunk(agent, other, "witness", "ready");
                     if (trigger == "timeout") await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -422,6 +456,22 @@ public sealed class CodexAcpV2Tests
              "_meta":{"gorynych/messageId":"service-steer","steering":{"idleBehavior":"promptRequired"}}}
             """), ct);
         await ready.Task.WaitAsync(ct);
+        if (trigger == "identified")
+        {
+            Assert.AreEqual(0, time.Waiting);
+            time.Advance(TimeSpan.FromSeconds(7));
+            admit.SetResult();
+            Assert.AreEqual("injected", (string?)(await steering)?["outcome"]);
+            await Chunk(agent, session, "native", "second", user: true);
+            await Chunk(agent, other, "witness", "still-open");
+            await stillOpen.Task.WaitAsync(ct);
+            Assert.AreEqual(0, time.Waiting);
+            time.Advance(TimeSpan.FromSeconds(7));
+            await Chunk(agent, session, "agent", "later");
+            await LinkHarness.Until(() => { lock (observed) return observed.Contains("agent:later"); }, "later output flows");
+            lock (observed) CollectionAssert.AreEqual(new[] { "agent:later" }, observed.ToArray());
+            return;
+        }
         Assert.AreEqual(1, time.Waiting);
         if (trigger != "timeout") Assert.AreEqual("injected", (string?)(await steering)?["outcome"]);
         lock (observed) Assert.HasCount(0, observed, "the ambiguous prefix is holding later updates");

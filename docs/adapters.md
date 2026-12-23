@@ -1424,7 +1424,7 @@ carry `parentToolUseId` where available and must not be attributed to the parent
 
 ## Codex ACP (preview)
 
-`codex-acp` runs the bundled Phoenix- fork (2.16.2-gorynych.2) with private Node.js on Windows.
+`codex-acp` runs the bundled Phoenix- fork (2.17.0-gorynych.1) with private Node.js on Windows.
 `--codex-acp-executable` takes precedence. Unbundled builds use `codex-acp` on PATH.
 The service sets `CODEX_PATH` to the installed `codex` on PATH,
 so upstream does not choose its bundled executable. Startup warns, without refusing, when
