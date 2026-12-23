@@ -203,6 +203,35 @@ only on verified identity, never on a recycled ID assigned by text matching.
 Keep ambiguous evidence available for recovery without attaching it to fresh
 native content. Preserve existing retention and deletion limits.
 
+## Replay after moving a session
+
+Keep three independent orders. Journal position orders committed transcript rows.
+Host sequence orders a single host's stream for this session. Native history order
+decides which shared answer anchors full catch-up. A delayed reply from an old
+host can be last in the journal and earlier in native history. Never sort the
+journal by host sequence or use that last arrival as proof of execution ownership.
+
+[PR 231](https://github.com/Phoenix-/gorynych/pull/231) keeps the latest host
+stamp in hostSeen and earlier hosts in otherHostSeen. Restore the greater of
+the retained journal and overlay values **for each host**. Advance each cursor
+atomically. A cursor can cover an unjournaled command list, so it cannot prove
+acceptance, completion or a step after insertion. A clean shutdown can save
+these extra cursors. A crash before that save can still replay such updates.
+
+While retained, adjacent text blocks may collapse only within one source stream
+with nondecreasing sequence, or when neither has a host stamp. Otherwise a single
+row would erase evidence needed to resume a different host. Trimming and native
+replacement can still discard a host's last row. Before a future storage cutover
+test recovery across those operations and keep durable per-host checkpoints
+separate from display retention. Retire a checkpoint only when its host can no
+longer replay. Track the number of retained hosts in the storage experiment.
+
+On full native replay prefer the furthest shared answer in native order when
+late replies reorder the tail. Compare its entire retained prefix for partial
+content. Preserve the distinct after-mark path, child route filtering and
+compaction weaving. Neither identical text nor a later host cursor establishes
+the identity of a new user input.
+
 ## Replay and crash boundaries
 
 Use the same ordered reduction for live and replay. Publish committed transcript

@@ -1327,6 +1327,16 @@ public sealed partial class SessionJournal
         if (!IsTextChunk(next)) return false;
         if ((string?)into["sessionUpdate"] != (string?)next["sessionUpdate"]) return false;
         if ((string?)into["messageId"] is not { } id || (string?)next["messageId"] != id) return false;
+        // The journal may be the only cursor source after a crash. A merged row
+        // has room for one host stamp, so never discard another host's watermark.
+        var priorStamp = into["_meta"]?[HostSeqKey];
+        var nextStamp = next["_meta"]?[HostSeqKey];
+        if (priorStamp is not null || nextStamp is not null)
+        {
+            if (!TryParseHostSeq(StringValue(priorStamp), out var priorHost, out var priorNumber) ||
+                !TryParseHostSeq(StringValue(nextStamp), out var nextHost, out var nextNumber) ||
+                priorHost != nextHost || nextNumber < priorNumber) return false;
+        }
         if (!JsonNode.DeepEquals(OwnMeta(into["_meta"]), OwnMeta(next["_meta"]))) return false;
         into["content"]!["text"] = (string?)into["content"]!["text"] + (string?)next["content"]!["text"];
         if (PositionOf(next) is > 0 and var position) SetPosition(into, position);

@@ -1852,10 +1852,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     public bool TakeFromHost(string hostSeq)
     {
         if (!SessionJournal.TryParseHostSeq(hostSeq, out var hostId, out var number)) return true;
-        var cursor = HostCursor(hostId);
         lock (clientsGate)
         {
-            if (number <= cursor) return false;
+            // Compare and advance under the same lock, including the first lazy read.
+            if (number <= HostCursor(hostId)) return false;
             hostSeen[hostId] = number;
             lastTaken = hostSeq;
             return true;

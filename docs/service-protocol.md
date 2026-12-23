@@ -1989,7 +1989,7 @@ host counts no more.
 **Numbers.** The host numbers what its agent sends for a session, each `session/update` and each
 `_gorynych/turn_ended`, with `gorynych/hostSeq` `"<hostId>/<n>"`: in the update's own `_meta`, and
 in the params' `_meta` of a `_gorynych/turn_ended`. The journal keeps it with the update (a
-merged chunk keeps the newest), and the conductor takes each number once: what comes at or before
+merged chunk keeps the newest within one host stream, never across hosts), and the conductor takes each number once: what comes at or before
 the session's cursor is dropped. Some updates it takes without journaling them with their number:
 the agent's own history that a catch-up collects, a repeated title, the list of commands. So at
 exit the service also keeps, in the overlay, the newest number it took for each session
