@@ -317,6 +317,9 @@ estimate. No transcript content is needed in fixtures.
 
 ## Storage experiment and delivery
 
+The [storage experiment](journal-storage-probe.md) supports keeping JSONL for
+#207. The following criteria also apply to any future backend comparison.
+
 Keep JSONL as the control. Compare it with tables in gorynych.db and a separate
 journal database. A shared database can commit local mail atomically but competes
 for the writer. A separate WAL isolates that load and retains the cross-store
@@ -351,5 +354,5 @@ Run the storage experiment independently of steps 1–3.
    one host insertion and one execution. Repeat with a declined item, a held
    recipient, a report and a spawn. Check the actual Zed and VS Code displays.
 
-The storage decision, exact byte encoding and any required bridge changes remain
-open until the probes. This proposal authorizes no conversion of existing data.
+Keep JSONL through rollout. Exact byte encoding and any required bridge changes
+remain open. This proposal authorizes no conversion of existing data.
