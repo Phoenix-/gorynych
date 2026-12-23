@@ -53,6 +53,28 @@ public sealed class AcpScenarioReplayTests
         CollectionAssert.AreEqual(Transcript(v1.Reopened), Transcript(v2.Reopened));
     }
 
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
+    public async Task DiagnosticWriterMatchesTheSameLiveAcpScenarioAfterRestart()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var options = new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "dual-test", JournalShadow = true,
+        };
+        var replay = await RunAsync(RepeatedTextAndTool(), options, limit.Token);
+        AssertRepeatedTextAndTool(replay);
+
+        var name = SessionJournal.FileNameFor(replay.SessionId);
+        var primary = Path.Combine(options.DataDirectory, "journal", name);
+        var shadow = Path.Combine(options.DataDirectory, "journal-shadow", name);
+        Assert.AreEqual(SessionJournal.ShadowStatus.Current, SessionJournal.CheckShadow(primary, shadow));
+        var comparison = JournalComparison.Compare(new SessionJournal(primary, 5000), new SessionJournal(shadow, 5000));
+        Assert.IsTrue(comparison.Equivalent, comparison.Detail);
+        Assert.IsTrue(File.ReadLines(shadow).All(line =>
+            (int?)JsonNode.Parse(line)![JournalUpdateFormat.Marker]?["version"] == 2));
+    }
+
     static async Task<Replay> RunAndCheckAsync(Turn[] scenario, bool writeV2, CancellationToken ct)
     {
         var options = new ConductorOptions
