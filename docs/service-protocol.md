@@ -101,7 +101,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp] [--agents <list>]
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
 [--claude-channels ask|accept|decline] [--omp-executable <path>] [--claude-acp-executable <path>]
-[--codex-acp-executable <path>] [--hosts on|off] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
+[--codex-acp-executable <path>] [--hosts on|off] [--journal-shadow] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
 [--ahp off|on|<port>] [--no-channel] [--no-peers] [--no-peer-turn-replies] [--console]`.
 
 Service options may be set in `<data>/settings.json`, a JSON object with camelCase keys corresponding
@@ -109,7 +109,7 @@ to the flags. `pipe`, `data` and `console` remain command-line only. The optiona
 reference [the schema](https://raw.githubusercontent.com/Phoenix-/gorynych/main/docs/schemas/service-settings.schema.json).
 `agents` is an array of names; `upstreamAcpV2` is a boolean or an array of upstream adapter names;
 `unloadAfter` is a number of minutes; `ahp` is `"off"`, `"on"` or an integer port. `acpV2`,
-`noChannel` and `noPeers` are booleans. Other keys are strings,
+`journalShadow`, `noChannel` and `noPeers` are booleans. Other keys are strings,
 including `defaultAgent`, `claudeModel`, `claudeTransport`, `claudeChannels`, `hosts`, the
 executable overrides. The schema lists all keys and allowed values.
 Explicit command-line options override file values and built-in defaults. Detached management

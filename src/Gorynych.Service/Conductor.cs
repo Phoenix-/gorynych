@@ -40,6 +40,7 @@ public sealed class ConductorOptions
     /// existing session is loaded or resumed. Null means none.
     /// </summary>
     internal SessionDefaults? SessionDefaults { get; init; }
+    public bool JournalShadow { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -1749,8 +1750,16 @@ public sealed partial class Conductor : IAsyncDisposable
 
     string JournalPath(string sessionId) => Path.Combine(journalDirectory, SessionJournal.FileNameFor(sessionId));
 
-    SessionJournal NewJournal(string sessionId) =>
-        new(JournalPath(sessionId), options.JournalMaxEntries, writeV2Records: options.WriteV2JournalRecords, maxJournalBytes: options.JournalMaxBytes);
+    string ShadowPath(string sessionId) =>
+        Path.Combine(options.DataDirectory, "journal-shadow", SessionJournal.FileNameFor(sessionId));
+
+    SessionJournal NewJournal(string sessionId)
+    {
+        var journal = new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries,
+            writeV2Records: options.WriteV2JournalRecords, maxJournalBytes: options.JournalMaxBytes);
+        if (options.JournalShadow) journal.EnableShadow(ShadowPath(sessionId));
+        return journal;
+    }
 
     internal AgentHost HostOf(SessionRecord record) =>
         agents.TryGetValue(record.Agent, out var host)
@@ -5392,7 +5401,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (sessionTokens.TryRemove(id, out var token)) peerTokens.TryRemove(token, out _);
         try
         {
-            feed.Journal.Delete();
+            feed.Journal.Delete(ShadowPath(id));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
