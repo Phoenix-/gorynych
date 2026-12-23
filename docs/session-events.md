@@ -190,8 +190,10 @@ Keep wire parsing at the edges.
 
 ### Native history replacement
 
-HistoryCatchUp.Rewritten currently carries IDs across a text match and marks
-unattributed input native. Retain the native sequence as authoritative for harness
+HistoryCatchUp.Rewritten now reserves explicit replay IDs before assigning display
+IDs by text to ordinary prompts. It restores incoming mail and steering facts on
+a unique ID and content match as described in the [protocol](service-protocol.md#history-made-outside-gorynych).
+The following treatment of service-only records is still proposed. Retain the native sequence as authoritative for harness
 content. Merge retained service-only facts separately on replacement, including
 outgoing views and links, even after mailbox expiry. Preserve their order at
 proven anchors. Keep unanchored service facts in original relative order in a

@@ -437,7 +437,9 @@ prompt end marks, input positions, report retries and ordered unread checks.
 Only the root route can supply this evidence. A native session message or
 an outgoing link patch cannot stand in for acceptance. A durable end mark
 still suppresses duplicate completion if its start has already been trimmed.
-Version 3 storage, native history matching and face migration remain proposals.
+On history replacement, a matching input can retain service provenance and
+steering acceptance under the [history rules](service-protocol.md#history-made-outside-gorynych).
+Version 3 storage and face migration remain proposals.
 
 ## Open questions
 

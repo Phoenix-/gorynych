@@ -1267,7 +1267,13 @@ The contract is in [adapter-contract.md §4](adapter-contract.md#4-opening-a-ses
   `_meta["gorynych/origin"]: "notice"` and `"gorynych/notice": "historyRewritten"`, whose text
   starts `[Gorynych: <agent>'s own history of this session no longer holds what this session
   showed before …]`, followed by the agent's history as it is now. Messages that are still there
-  keep their `messageId`. The journal it replaces is kept next to it as
+  keep their `messageId`. Text fallback for anonymous ordinary prompts never borrows a mail
+  or steering ID or one supplied elsewhere in the replay. A unique matching input ID and
+  identical content allow restoring the sender, mailbox, assignment, report attempt and
+  steering metadata when these facts agree across the blocks and with the replay. Plain
+  text may be split differently. Rich blocks must match individually. The service never
+  copies old positions, host sequences or prompt ownership into the replacement.
+  The journal it replaces is kept next to it as
   `<journal>.<UTC time>-<n>.before`, the last three, and deleted with the session. The new mark
   is written after the journal is published, so a failed publication does not advance it. A crash
   between publication and the mark can cause the history to be imported again. The notice is the
