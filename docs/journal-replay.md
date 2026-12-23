@@ -1,0 +1,98 @@
+# Journal replay and shadow writing
+
+The service reads the authoritative JSONL in `journal/`. Normal operation
+writes only that journal. For a diagnostic run, set `"journalShadow": true`
+in settings.json or pass `--journal-shadow` to the service on startup.
+This is opt-in. The diagnostic files contain conversation data and need
+the same access controls as the primary files.
+
+## Live capture
+
+On the first mirrored write to a session the service seeds
+`journal-shadow/<same filename>` with the existing prefix. Older rows in that
+prefix retain their encoding. Both writers then receive the same input and
+positions, including insertion evidence supplied to the append operation.
+The secondary uses the versioned writer. Each journal applies its own size
+limits and compaction. Reads, host recovery and acknowledgements always use
+the primary. No comparison runs on the live path.
+
+The primary lease orders paired writes. Shadow I/O is synchronous and adds
+latency, storage and temporary space for rewrites. A checkpoint records the
+pending operation and the final file stamps. The files are not committed
+atomically. If mirroring fails or a later write finds a stale checkpoint,
+the service logs the problem and stops mirroring that session rather than
+blindly appending past a gap. The primary remains usable. Disabling mirroring
+leaves prior diagnostic data in place. Session deletion attempts to remove
+both copies. After a gap, retain the evidence for inspection. Start a new
+capture with an empty diagnostic directory while the service is stopped.
+
+## Compare a capture
+
+Take a consistent offline snapshot of both directories, including
+`.shadow-state`, `.trimmed` and `.journal-revisions`. Use a filesystem snapshot
+or quiesce the service for the copy. A simple file-by-file copy during a turn
+can straddle writes. Keep the two directories distinct and preserve filenames.
+No SQLite database is needed for this comparison. It does not check the
+mailbox, receipts, live host state or service overlay.
+
+From the checkout run
+
+```powershell
+dotnet build tools/Gorynych.JournalProbe -c Release
+$probe = 'tools/Gorynych.JournalProbe'
+dotnet run --no-build -c Release --project $probe -- compare D:\snapshot\journal D:\snapshot\journal-shadow
+```
+
+The comparator reads isolated files without repair. It reconstructs terminal
+bases and v1 projections before comparing ordered updates, including routes,
+IDs, tool patches, metadata and boundaries. It joins adjacent matching text
+chunks with the same explicit ID. Where one side compacted a run, the
+other must still show compatible host order and the same final watermark.
+A superseded tool content or rawOutput field can be absent on one side if
+a later update replaces it within that same routed call. The final field
+remains significant. It cannot verify v2-only private evidence
+via a v1 view. A checkpoint is a consistency check, not a content digest.
+For relocated copies it checks lengths, trim markers and original revision
+bytes when available. It cannot prove the snapshot was atomic.
+
+- `equivalent` describes the reconstructed common representation. The output
+  boolean also requires a current checkpoint. `replayMatches` independently
+  reports whether the comparable logical updates match. Null means the
+  comparison could not be made. A shared gap can leave matching text without
+  establishing coverage.
+- `retention` means at least one history was trimmed. Inspect the common
+  suffix and the available overlap before interpreting a difference.
+- `gap` includes unexplained missing positions and unreadable rows.
+  A rewrite can leave an unexplained prefix even when both writers agree.
+- `mismatch` reports a logical difference. A cut through a message can also
+  produce a difference at the start of the common window.
+- Missing files and errors are reported separately. An untouched session
+  may have no shadow yet.
+
+Output is one JSON object per file on stdout with a summary on stderr.
+Filenames may identify sessions. Exit 0 requires all pairs to pass, 1 means
+at least one needs inspection, and 2 indicates bad arguments or no inputs.
+
+## Replay archived JSONL
+
+```powershell
+dotnet run --no-build -c Release --project $probe -- replay D:\snapshot\journal
+dotnet run --no-build -c Release --project $probe -- replay D:\snapshot\journal 64 32 5
+```
+
+Each input is decoded as retained history and fed into a new pair through
+the same production append path. Optional numbers set the entry limit
+(default 5000), batch size (128) and how often to reopen between batches
+(0 disables reopening). Each replay has fresh positions starting at one.
+Temporary output is removed after comparison. The input directory is read
+only. A replay cannot recover evicted rows, original RPC timing, command
+boundaries, replacement history or private facts absent from the source.
+
+## Scripted ACP
+
+[AcpScenarioReplayTests](../tests/Gorynych.Tests/AcpScenarioReplayTests.cs)
+drives client prompts separately from scripted agent notifications through
+a real conductor. It checks live replies and history after a restart against
+explicit expectations, then compares the two files. This independent check
+can detect a shared loss that comparing the writers alone would miss.
+The scenario uses a test ACP client and adapter without launching a harness.

@@ -370,6 +370,14 @@ Existing gaps may remain. Add sparse offsets only if seeking is expensive,
 and consider a rebuildable SQLite search index only if scans are too slow.
 Neither optimization should gate the initial reader.
 
+## Diagnostic rollout
+
+Keep the default writer at v1. The [offline replay and shadow writing
+guide](journal-replay.md) describes the optional capture used to check
+versioned writes before switching the source of truth. A successful
+comparison is evidence about the captured replay only. Authoritative reads
+and recovery never switch automatically.
+
 ## Storage experiment and delivery
 
 The [storage experiment](journal-storage-probe.md) supports keeping JSONL for

@@ -8,6 +8,54 @@ namespace Gorynych.Tests;
 public sealed class JournalComparisonTests
 {
     [TestMethod]
+    public void OnlySupersededWholeToolFieldsMayBeAbsent()
+    {
+        var (primary, shadow) = Paths();
+        var compact = Tool();
+        compact.Remove("content");
+        var replacement = ToolUpdate();
+        replacement["content"] = new JsonArray();
+        Write(primary, (1, Tool()), (2, replacement));
+        Write(shadow, (1, compact), (2, replacement));
+        AssertStatus(primary, shadow, "equivalent");
+        AssertStatus(shadow, primary, "equivalent");
+        Write(shadow, (1, compact), (2, ToolUpdate()));
+        AssertStatus(primary, shadow, "mismatch");
+
+        // A new call reusing the same ID cannot supersede the first call.
+        Write(primary, (1, Tool()), (2, Tool()));
+        Write(shadow, (1, compact), (2, Tool()));
+        AssertStatus(primary, shadow, "mismatch");
+        SubagentRouting.SetSession(replacement, "other");
+        Write(primary, (1, Tool()), (2, replacement));
+        Write(shadow, (1, compact), (2, replacement));
+        AssertStatus(primary, shadow, "mismatch");
+    }
+
+    [TestMethod]
+    public void CompactedHostChunksNeedTheSameFinalHostAndSequence()
+    {
+        var (primary, shadow) = Paths();
+        static JsonObject Stamped(string text, string stamp)
+        {
+            var row = Chunk(text);
+            row["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = stamp };
+            return row;
+        }
+        Write(primary, (1, Stamped("a", "h/1")), (2, Stamped("b", "h/2")));
+        Write(shadow, (2, Stamped("ab", "h/2")));
+        AssertStatus(primary, shadow, "equivalent");
+        AssertStatus(shadow, primary, "equivalent");
+        foreach (var stamp in new[] { "h/1", "other/2" })
+        {
+            Write(shadow, (2, Stamped("ab", stamp)));
+            Assert.AreEqual(false, JournalComparison.Compare(new(primary, 100), new(shadow, 100)).ReplayMatches);
+        }
+        Write(shadow, (1, Stamped("a", "h/0")), (2, Stamped("b", "h/2")));
+        AssertStatus(primary, shadow, "mismatch");
+    }
+
+    [TestMethod]
     public void MixedFormatReplayAndChangedTextChunkingAreEquivalent()
     {
         var (primary, shadow) = Paths();
@@ -99,6 +147,9 @@ public sealed class JournalComparisonTests
         Write(primary, (1, Boundary("started")), (3, Boundary("ended")));
         File.Copy(primary, shadow);
         AssertStatus(primary, shadow, "gap");
+        var result = JournalComparison.Compare(new SessionJournal(primary, 100), new SessionJournal(shadow, 100));
+        Assert.AreEqual(true, result.ReplayMatches);
+        Assert.IsFalse(result.Equivalent);
     }
 
     [TestMethod]

@@ -8,7 +8,7 @@ namespace Gorynych.Service;
 /// <summary>Compares the ordered ACP v1 replay of two isolated journal files.</summary>
 internal static class JournalComparison
 {
-    internal sealed record Result(bool Equivalent, string Status, string? Detail);
+    internal sealed record Result(bool Equivalent, string Status, string? Detail, bool? ReplayMatches = null);
 
     internal static Result Compare(SessionJournal primary, SessionJournal shadow)
     {
@@ -24,8 +24,10 @@ internal static class JournalComparison
         if (trimmed && first > Math.Min(left.LastPosition, right.LastPosition))
             return new(false, "retention", "No common retained replay.");
 
-        var a = Normalize(left, first);
-        var b = Normalize(right, first);
+        AlignSupersededFields(left, right);
+        AlignSupersededFields(right, left);
+        var a = Normalize(left, first, right);
+        var b = Normalize(right, first, left);
         var coveredA = new HashSet<long>();
         var coveredB = new HashSet<long>();
         int i = 0;
@@ -52,16 +54,16 @@ internal static class JournalComparison
         var mismatch = i < a.Runs.Count || i < b.Runs.Count;
         if (trimmed && mismatch) return Mismatch(i);
         if (HasGap(a, coveredA, first, left.LastPosition))
-            return new(false, "gap", "Primary journal has unexplained missing positions.");
+            return new(false, "gap", "Primary journal has unexplained missing positions.", !mismatch);
         if (HasGap(b, coveredB, first, right.LastPosition))
-            return new(false, "gap", "Shadow journal has unexplained missing positions.");
+            return new(false, "gap", "Shadow journal has unexplained missing positions.", !mismatch);
         if (mismatch) return Mismatch(i);
         return trimmed
-            ? new(false, "retention", "The common replay matches and at least one journal was trimmed.")
-            : new(true, "equivalent", null);
+            ? new(false, "retention", "The common replay matches and at least one journal was trimmed.", true)
+            : new(true, "equivalent", null, true);
     }
 
-    static Result Mismatch(int index) => new(false, "mismatch", $"Replay differs at logical update {index + 1}.");
+    static Result Mismatch(int index) => new(false, "mismatch", $"Replay differs at logical update {index + 1}.", false);
 
     static void CoverCompactedRun(Run compacted, Run witness, long previous, HashSet<long> covered)
     {
@@ -107,8 +109,57 @@ internal static class JournalComparison
         }
     }
 
-    static Normalized Normalize(Replay replay, long first)
+    // A rewrite may discard older whole-field snapshots. Permit an omission
+    // only when the same routed call replaces that field later. Preserve both
+    // values if they are present, and always compare the final assignment.
+    static void AlignSupersededFields(Replay source, Replay other)
     {
+        var opposite = other.Updates.ToDictionary(x => x.Position, x => x.Update);
+        var seen = new HashSet<(string Route, string Id, string Field)>();
+        for (int i = source.Updates.Count - 1; i >= 0; i--)
+        {
+            var (position, row) = source.Updates[i];
+            var kind = UpdateMetadata.Text(row["sessionUpdate"]);
+            if (kind is not ("tool_call" or "tool_call_update") ||
+                UpdateMetadata.Text(row["toolCallId"]) is not { Length: > 0 } id) continue;
+            var route = JournalUpdateFormat.Route(row);
+            foreach (var field in ToolSnapshots)
+            {
+                var key = (route, id, field);
+                if (row.ContainsKey(field) && !seen.Add(key) &&
+                    opposite.TryGetValue(position, out var peer) &&
+                    UpdateMetadata.Text(peer["sessionUpdate"]) == kind &&
+                    UpdateMetadata.Text(peer["toolCallId"]) == id &&
+                    JournalUpdateFormat.Route(peer) == route && !peer.ContainsKey(field))
+                    row.Remove(field);
+                if (kind == "tool_call") seen.Remove(key);
+            }
+        }
+    }
+
+    static readonly string[] ToolSnapshots = ["content", "rawOutput"];
+
+    // One writer can compact sooner. A missing chunk can be covered only by a
+    // matching run ending at the same host watermark. Keep comparing host
+    // stamps individually where both sides still have the original rows.
+    static bool SameChunk(JsonObject prior, JsonObject next, bool missing)
+    {
+        if (JsonNode.DeepEquals(prior, next)) return true;
+        if (!missing || prior["_meta"] is not JsonObject a || next["_meta"] is not JsonObject b ||
+            !SessionJournal.TryParseHostSeq(UpdateMetadata.Text(a[GorynychProtocol.MetaHostSeq]), out var host, out var from) ||
+            !SessionJournal.TryParseHostSeq(UpdateMetadata.Text(b[GorynychProtocol.MetaHostSeq]), out var other, out var to) ||
+            host != other || from > to) return false;
+
+        var candidate = prior.DeepClone().AsObject();
+        candidate["_meta"]![GorynychProtocol.MetaHostSeq] = b[GorynychProtocol.MetaHostSeq]!.DeepClone();
+        if (!JsonNode.DeepEquals(candidate, next)) return false;
+        a[GorynychProtocol.MetaHostSeq] = b[GorynychProtocol.MetaHostSeq]!.DeepClone();
+        return true;
+    }
+
+    static Normalized Normalize(Replay replay, long first, Replay other)
+    {
+        var otherPositions = other.Updates.Select(x => x.Position).ToHashSet();
         var runs = new List<Run>();
         var positions = new HashSet<long>();
         var superseded = new HashSet<long>();
@@ -127,7 +178,7 @@ internal static class JournalComparison
 
             var text = MergeableText(row);
             if (text is not null && runs.Count > 0 && runs[^1].Text is { } pending &&
-                JsonNode.DeepEquals(runs[^1].Update, row))
+                SameChunk(runs[^1].Update, row, !otherPositions.Contains(runs[^1].Last)))
             {
                 pending.Append(text);
                 runs[^1].Positions.Add(position);
