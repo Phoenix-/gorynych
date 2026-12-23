@@ -107,8 +107,32 @@ public sealed partial class SessionJournal
     public void MarkTrimmed()
     {
         lock (gate)
-            try { File.WriteAllText(TrimmedPath, ""); }
-            catch (IOException) { }
+        {
+            if (shadow is null || shadowStopped)
+            {
+                WriteTrimmedMarker();
+                return;
+            }
+            JournalLease held;
+            try { held = JournalLock(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                StopShadow(e);
+                WriteTrimmedMarker();
+                return;
+            }
+            using (held)
+            {
+                var mirror = BeginShadow();
+                try { WriteTrimmedMarker(); }
+                catch { AbortShadow(mirror); throw; }
+                FinishShadow(mirror, journal =>
+                {
+                    if (!Trimmed) throw new IOException("Primary trim marker was not written");
+                    journal.EnsureShadowTrimmed();
+                });
+            }
+        }
     }
 
     string TrimmedPath => path + ".trimmed";
@@ -157,7 +181,10 @@ public sealed partial class SessionJournal
         AppendModel(updates, insertion);
 
     // Return the committed in-memory rows for live v2 delivery even when the disk writer is v1.
-    internal IReadOnlyList<JsonNode> AppendModel(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion = null)
+    internal IReadOnlyList<JsonNode> AppendModel(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion = null) =>
+        AppendCore(updates, insertion);
+
+    IReadOnlyList<JsonNode> AppendCore(IReadOnlyList<JsonNode> updates, JournalUpdateFormat.InsertionDetails? insertion, long? committedPosition = null)
     {
         if (updates.Count == 0) return [];
         List<JsonNode> normalized;
@@ -168,11 +195,11 @@ public sealed partial class SessionJournal
             var all = Load(held);
             if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
+            var mirror = BeginShadow();
             try
             {
                 var priorCount = all.Count;
-                foreach (var update in updates)
-                    if (update is JsonObject o) PrepareIncoming(o, ++last);
+                PrepareBatch(updates, committedPosition);
                 var writer = EncoderFor(all);
                 normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
                 var added = SerializeRows(writeV2Records ? normalized : updates);
@@ -247,15 +274,29 @@ public sealed partial class SessionJournal
                     output.Write(bytes);
                 }
                 RememberVersion(held);
+                if (mirror is not null && compacted is null && loadedLength != projectedBytes)
+                {
+                    // A legacy writer can bypass the lease and append alongside us. The
+                    // primary keeps its normal behavior, but the pair can no longer agree.
+                    StopShadow(new IOException("Primary length changed outside the mirrored append"));
+                    mirror = null;
+                }
             }
             catch
             {
                 // The write may have failed before or after touching disk. Do not advertise the
                 // speculative in-memory rows; the next read reconciles the actual journal.
                 lines = null; encoder = null; loadedRevision = null; mediaCount = 0; terminalCandidateBytes = -1; last = 0; turns = false;
+                AbortShadow(mirror);
                 throw;
             }
             changed = hadTurns != turns;
+            if (mirror is not null)
+                FinishShadow(mirror, journal =>
+                {
+                    journal.AppendCore(updates, insertion, last);
+                    if (Trimmed) journal.EnsureShadowTrimmed();
+                }, (loadedLength, loadedWriteTime));
         }
         if (changed) TurnPresenceChanged?.Invoke();
         return normalized;
@@ -469,6 +510,19 @@ public sealed partial class SessionJournal
         SetPosition(entry, position);
     }
 
+    void PrepareBatch(IReadOnlyList<JsonNode> entries, long? committedPosition)
+    {
+        // A shadow receives the already-positioned input, even if its own retained
+        // history has a different byte cut or the replacement was empty.
+        if (committedPosition is { } position)
+        {
+            last = position;
+            return;
+        }
+        foreach (var entry in entries)
+            if (entry is JsonObject row) PrepareIncoming(row, ++last);
+    }
+
     static void SetPosition(JsonObject entry, long position)
     {
         if (entry["_meta"] is not JsonObject meta) entry["_meta"] = meta = [];
@@ -527,7 +581,9 @@ public sealed partial class SessionJournal
         catch (JsonException) { return null; }
     }
 
-    public void Delete()
+    public void Delete() => Delete(shadowPath: null);
+
+    internal void Delete(string? shadowPath)
     {
         lock (gate)
         {
@@ -547,6 +603,7 @@ public sealed partial class SessionJournal
             File.Delete(PromptReceiptPath);
             foreach (var kept in KeptHistories()) File.Delete(kept);
             held.RemoveRevisionAfterDelete();
+            DeleteShadow(shadowPath);
         }
     }
 
@@ -606,7 +663,10 @@ public sealed partial class SessionJournal
     /// says that the entries are only the end of the history. Every entry gets a new position past
     /// the old ones, on the object passed: the clients get them all again as new.
     /// </summary>
-    public void Replace(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed)
+    public void Replace(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed) =>
+        ReplaceCore(entries, now, mark, trimmed);
+
+    void ReplaceCore(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed, long? committedPosition = null)
     {
         bool changed;
         lock (gate)
@@ -615,6 +675,8 @@ public sealed partial class SessionJournal
             var prior = Load(held);
             if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
+            var mirror = BeginShadow();
+            List<JsonNode> list;
             try
             {
                 var exists = File.Exists(path);
@@ -626,9 +688,8 @@ public sealed partial class SessionJournal
                     if (!MatchesReplacement(check, prior))
                         throw new IOException("Journal changed before replacement");
                 }
-                var list = entries.ToList();
-                foreach (var entry in list)
-                    if (entry is JsonObject o) PrepareIncoming(o, ++last);
+                list = entries.ToList();
+                PrepareBatch(list, committedPosition);
                 held.AdvanceRevision();
                 if (guard is not null)
                 {
@@ -683,8 +744,15 @@ public sealed partial class SessionJournal
             catch
             {
                 lines = null; encoder = null; loadedRevision = null; mediaCount = 0; terminalCandidateBytes = -1; last = 0; turns = false;
+                AbortShadow(mirror);
                 throw;
             }
+            if (mirror is not null)
+                FinishShadow(mirror, journal =>
+                {
+                    journal.ReplaceCore(list, now, mark: null, trimmed, last);
+                    if (Trimmed || trimmed) journal.EnsureShadowTrimmed();
+                }, (loadedLength, loadedWriteTime));
         }
         if (changed) TurnPresenceChanged?.Invoke();
     }
