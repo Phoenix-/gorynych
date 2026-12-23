@@ -66,6 +66,15 @@ blindly appending past a gap. The primary remains usable. Disabling mirroring
 leaves prior diagnostic data in place. Session deletion attempts to remove
 both copies. After a gap, retain the evidence for inspection. Start a new
 capture with an empty diagnostic directory while the service is stopped.
+Check for orphaned shadows and backups after interrupted deletions or a
+cleanup warning. Handle them under the same retention policy as transcripts.
+
+A warm writer can reuse its own checkpoint if its length, modification time
+and both journal stamps still match. Pending intent has a distinct length.
+Restart and stamp changes force a fresh read. Only cooperating writers may
+modify these files. We deliberately avoid the standard 385 ms retry budget
+for each checkpoint under the primary lease. Monitor shadow stop warnings
+and count missing pairs, including failures caused by transient file locks.
 
 ## Compare a capture
 
@@ -109,6 +118,14 @@ bytes when available. It cannot prove the snapshot was atomic.
   produce a difference at the start of the common window.
 - Missing files and errors are reported separately. An untouched session
   may have no shadow yet.
+
+Paired comparisons require matching end positions for logical updates.
+Independent test runs may use different chunk counts. `shadowV2Rows` and
+`firstV2Position` describe retained versioned rows, including any inherited
+versioned prefix. They measure format coverage, not new writes. Replay checks
+the current v1 projection, so shared converter bugs and v2-only facts need
+separate assertions. Readers allow concurrent writes and renames to avoid
+blocking the service on Windows. Only stable snapshots give valid results.
 
 Output is one JSON object per file on stdout with a summary on stderr.
 Filenames may identify sessions. Exit 0 requires all pairs to pass, 1 means
@@ -161,3 +178,13 @@ fully equivalent. One had trimmed history and four had unexplained gaps
 in trimmed histories. Two further histories had matching replay but gaps
 when retested with batches of 1,024 and reopening every two batches.
 Keep these results inconclusive until a separate source proves coverage.
+
+## Warm append timings
+
+Phoenix-PC, Windows Release, two rounds per mode in ABBA order. Timed
+1,000 synchronous single-chunk appends per mode after excluding the first
+50 per round. One local run measured p50/p95/p99 of 0.41/0.56/0.68 ms
+for primary alone and 2.41/3.11/3.73 ms for paired writes with checkpoint
+reuse. Before reuse, paired median was 7.15 ms. These measurements exclude
+initial seeding, compaction, concurrency and end-to-end adapter latency.
+Monitor service memory as well, since active feeds can cache both histories.

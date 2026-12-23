@@ -68,6 +68,11 @@ public sealed class JournalComparisonTests
 
         Assert.IsTrue(File.ReadAllText(shadow).Contains(JournalUpdateFormat.Marker, StringComparison.Ordinal));
         AssertStatus(v1, v2, "equivalent");
+        var paired = JournalComparison.Compare(v1, v2, paired: true);
+        Assert.AreEqual("mismatch", paired.Status);
+        Assert.IsTrue(paired.ReplayMatches);
+        Assert.AreEqual(4, paired.ShadowV2Rows);
+        Assert.AreEqual(1L, paired.FirstV2Position);
     }
 
     [TestMethod]

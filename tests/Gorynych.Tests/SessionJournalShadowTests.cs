@@ -25,6 +25,39 @@ public sealed class SessionJournalShadowTests
         .Select(line => JsonNode.Parse(line)!).ToArray();
 
     [TestMethod]
+    public void PendingCheckpointInvalidatesWarmWriterEvenWithUnchangedTimestamp()
+    {
+        var (primary, shadow) = Paths();
+        var writer = new SessionJournal(primary, 100);
+        writer.EnableShadow(shadow);
+        writer.Append(Chunk("first"));
+        var state = shadow + ".shadow-state";
+        var stamp = File.GetLastWriteTimeUtc(state);
+        File.WriteAllText(state, "pending\n");
+        File.SetLastWriteTimeUtc(state, stamp);
+        writer.Append(Chunk("next"));
+        Assert.AreEqual(2, Rows(primary).Length);
+        Assert.AreEqual(1, Rows(shadow).Length);
+        Assert.AreEqual(Status.Lagging, SessionJournal.CheckShadow(primary, shadow));
+    }
+
+    [TestMethod]
+    public void WarmWriterResumesAfterAnotherInstanceCommits()
+    {
+        var (primary, shadow) = Paths();
+        var first = new SessionJournal(primary, 100);
+        var second = new SessionJournal(primary, 100);
+        first.EnableShadow(shadow);
+        second.EnableShadow(shadow);
+        first.Append(Chunk("first"));
+        second.Append(Chunk("other"));
+        first.Append(Chunk("again"));
+        Assert.AreEqual(Status.Current, SessionJournal.CheckShadow(primary, shadow));
+        Assert.AreEqual(3, Rows(shadow).Length);
+        Assert.IsTrue(JournalComparison.Compare(first, new SessionJournal(shadow, 100)).Equivalent);
+    }
+
+    [TestMethod]
     [DataRow("response")]
     [DataRow("recovered")]
     public void SeedPreservesPrimaryBytesAndNewRowsCarryInsertionEvidence(string evidence)

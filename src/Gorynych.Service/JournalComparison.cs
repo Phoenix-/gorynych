@@ -8,15 +8,21 @@ namespace Gorynych.Service;
 /// <summary>Compares the ordered ACP v1 replay of two isolated journal files.</summary>
 internal static class JournalComparison
 {
-    internal sealed record Result(bool Equivalent, string Status, string? Detail, bool? ReplayMatches = null);
+    internal sealed record Result(bool Equivalent, string Status, string? Detail, bool? ReplayMatches = null,
+        int? ShadowV2Rows = null, long? FirstV2Position = null);
 
-    internal static Result Compare(SessionJournal primary, SessionJournal shadow)
+    internal static Result Compare(SessionJournal primary, SessionJournal shadow, bool paired = false)
     {
         var left = Read(primary);
         if (left is null) return new(false, "gap", "Primary journal is incomplete or unreadable.");
         var right = Read(shadow);
         if (right is null) return new(false, "gap", "Shadow journal is incomplete or unreadable.");
 
+        return CompareReplay(left, right, paired) with { ShadowV2Rows = right.V2Rows, FirstV2Position = right.FirstV2 };
+    }
+
+    static Result CompareReplay(Replay left, Replay right, bool paired)
+    {
         var trimmed = left.Trimmed || right.Trimmed;
         // Retained journals still have their original positions. Project the whole available
         // stream before cutting it, so retained patch and terminal bases feed the v1 readers.
@@ -30,13 +36,14 @@ internal static class JournalComparison
         var b = Normalize(right, first, left);
         var coveredA = new HashSet<long>();
         var coveredB = new HashSet<long>();
+        bool shifted = false;
         int i = 0;
         for (; i < Math.Min(a.Runs.Count, b.Runs.Count); i++)
         {
             var x = a.Runs[i];
             var y = b.Runs[i];
             if (!JsonNode.DeepEquals(x.Update, y.Update)) break;
-            if (x.Last != y.Last) continue;
+            if (x.Last != y.Last) { shifted = true; continue; }
 
             // A compacted run stays at its last chunk's position. Use the other
             // copy's constituent chunks as evidence for what occupied missing slots.
@@ -58,6 +65,7 @@ internal static class JournalComparison
         if (HasGap(b, coveredB, first, right.LastPosition))
             return new(false, "gap", "Shadow journal has unexplained missing positions.", !mismatch);
         if (mismatch) return Mismatch(i);
+        if (paired && shifted) return new(false, "mismatch", "Paired replay positions differ.", true);
         return trimmed
             ? new(false, "retention", "The common replay matches and at least one journal was trimmed.", true)
             : new(true, "equivalent", null, true);
@@ -82,7 +90,7 @@ internal static class JournalComparison
     {
         try
         {
-            var (snapshot, terminalDeltas, trimmed) = journal.CaptureComparisonReplay();
+            var (snapshot, terminalDeltas, trimmed, v2Rows, firstV2) = journal.CaptureComparisonReplay();
             var updates = new List<LocatedUpdate>();
             foreach (var node in snapshot.V1())
             {
@@ -98,7 +106,7 @@ internal static class JournalComparison
                 updates.Add(new(position, row));
             }
             return (updates.Count == 0 ? 0 : updates[^1].Position) == snapshot.Position
-                ? new(updates, trimmed)
+                ? new(updates, trimmed, v2Rows, firstV2)
                 : null;
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or
@@ -206,7 +214,7 @@ internal static class JournalComparison
 
     sealed record LocatedUpdate(long Position, JsonObject Update);
 
-    sealed record Replay(List<LocatedUpdate> Updates, bool Trimmed)
+    sealed record Replay(List<LocatedUpdate> Updates, bool Trimmed, int V2Rows, long? FirstV2)
     {
         public long FirstPosition => Updates.Count == 0 ? 1 : Updates[0].Position;
         public long LastPosition => Updates.Count == 0 ? 0 : Updates[^1].Position;
@@ -224,20 +232,22 @@ public sealed partial class SessionJournal
 {
     // The usual capture repairs invalid rows and can erase evidence of a fault.
     // Compare isolated files without taking the writable journal lease.
-    internal (ReplaySnapshot Snapshot, HashSet<long> TerminalDeltas, bool Trimmed) CaptureComparisonReplay()
+    internal (ReplaySnapshot Snapshot, HashSet<long> TerminalDeltas, bool Trimmed, int V2Rows, long? FirstV2) CaptureComparisonReplay()
     {
         List<string> raw;
         bool terminated;
         try
         {
-            using var input = OpenJournal(FileAccess.Read, FileShare.Read);
+            using var input = OpenJournal(FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(input, new UTF8Encoding(true, true), detectEncodingFromByteOrderMarks: false);
             raw = ReadLines(reader, out terminated);
         }
-        catch (FileNotFoundException) { return (new(0, []), [], Trimmed); }
-        catch (DirectoryNotFoundException) { return (new(0, []), [], Trimmed); }
+        catch (FileNotFoundException) { return (new(0, []), [], Trimmed, 0, null); }
+        catch (DirectoryNotFoundException) { return (new(0, []), [], Trimmed, 0, null); }
 
         if (raw.Count > 0 && !terminated) throw new InvalidDataException("Uncommitted journal tail.");
+        int v2Rows = 0;
+        long? firstV2 = null;
         long last = 0;
         var terminalDeltas = new HashSet<long>();
         foreach (var line in raw)
@@ -249,8 +259,13 @@ public sealed partial class SessionJournal
             var position = PositionOf(row);
             if (position <= last) throw new InvalidDataException("Invalid journal position.");
             last = position;
+            if (JournalUpdateFormat.StoredFormatOf(row) is not null)
+            {
+                v2Rows++;
+                firstV2 ??= position;
+            }
             if (meta.ContainsKey(JournalTerminalDelta.Marker)) terminalDeltas.Add(position);
         }
-        return (new(last, raw.ToArray()), terminalDeltas, Trimmed);
+        return (new(last, raw.ToArray()), terminalDeltas, Trimmed, v2Rows, firstV2);
     }
 }

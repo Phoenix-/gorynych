@@ -62,13 +62,14 @@ internal static class OfflineJournals
             return new() { ["status"] = File.Exists(primary) ? "missing-shadow" : "missing-primary" };
         var checkpoint = copied ? SessionJournal.CheckShadowCopy(primary, shadow)
             : SessionJournal.CheckShadow(primary, shadow);
-        var result = JournalComparison.Compare(new SessionJournal(primary, 5000), new SessionJournal(shadow, 5000));
+        var result = JournalComparison.Compare(new SessionJournal(primary, 5000), new SessionJournal(shadow, 5000), paired: true);
         return new()
         {
             ["status"] = result.Status, ["detail"] = result.Detail,
             ["checkpoint"] = checkpoint.ToString(), ["replayMatches"] = result.ReplayMatches,
             ["primaryTrimmed"] = File.Exists(primary + ".trimmed"), ["shadowTrimmed"] = File.Exists(shadow + ".trimmed"),
             ["equivalent"] = result.Equivalent && checkpoint == SessionJournal.ShadowStatus.Current,
+            ["shadowV2Rows"] = result.ShadowV2Rows, ["firstV2Position"] = result.FirstV2Position,
             ["primaryBytes"] = new FileInfo(primary).Length, ["shadowBytes"] = new FileInfo(shadow).Length,
         };
     }
@@ -77,7 +78,7 @@ internal static class OfflineJournals
     {
         // Decode the entire retained prefix, including terminal bases, before
         // applying new retention. Never drop malformed rows as crash repair would.
-        using var source = File.OpenRead(input);
+        using var source = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         if (source.Length == 0) return new() { ["status"] = "empty" };
         source.Seek(-1, SeekOrigin.End);
         if (source.ReadByte() != '\n') return new() { ["status"] = "incomplete-tail" };

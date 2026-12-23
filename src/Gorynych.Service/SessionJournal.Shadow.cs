@@ -9,6 +9,7 @@ public sealed partial class SessionJournal
     SessionJournal? shadow;
     bool shadowStopped;
     bool shadowDirectoryChecked;
+    (long Length, DateTime WriteTime, string Text)? publishedCheckpoint;
 
     internal enum ShadowStatus { Uninitialized, Current, Lagging }
 
@@ -79,6 +80,18 @@ public sealed partial class SessionJournal
 
     ShadowStatus CheckShadow(SessionJournal journal, bool copied = false)
     {
+        // Avoid reopening a freshly published file for every streamed chunk.
+        // Our only non-final state ("pending") has a distinct length. A different
+        // process may finish a full checkpoint within the same timestamp tick:
+        // still validate both journal stamps, and reload on any discrepancy.
+        if (!copied && publishedCheckpoint is { } cached)
+        {
+            var info = new FileInfo(journal.ShadowStatePath);
+            if (info.Exists && info.Length == cached.Length && info.LastWriteTimeUtc == cached.WriteTime &&
+                cached.Text == ShadowCheckpoint(ShadowStamp(), journal.ShadowStamp()))
+                return ShadowStatus.Current;
+        }
+        publishedCheckpoint = null;
         var state = SharedFile.ReadText(journal.ShadowStatePath);
         if (state is null)
             return File.Exists(journal.path) || Directory.Exists(journal.path) || File.Exists(journal.TrimmedPath)
@@ -174,6 +187,8 @@ public sealed partial class SessionJournal
             if (primaryStamp != ShadowStamp()) throw new IOException("Primary changed during shadow publication");
             var checkpoint = ShadowCheckpoint(primaryStamp, journal.ShadowStamp());
             AtomicFile.WriteAllText(journal.ShadowStatePath, checkpoint, retry: false);
+            var info = new FileInfo(journal.ShadowStatePath);
+            publishedCheckpoint = (info.Length, info.LastWriteTimeUtc, checkpoint);
         }
         catch (Exception e) { StopShadow(e); }
     }
@@ -189,10 +204,10 @@ public sealed partial class SessionJournal
             StopShadow(new IOException("Primary mutation failed after the shadow intent was recorded"));
     }
 
-    void StopShadow(Exception e)
+    void StopShadow(Exception e, string reason = "stopped")
     {
         shadowStopped = true;
-        try { ServiceLog.Warn($"Journal shadow stopped for {Path.GetFileName(path)}: {ServiceLog.ExceptionText(e)}"); }
+        try { ServiceLog.Warn($"Journal shadow {reason} for {Path.GetFileName(path)}: {ServiceLog.ExceptionText(e)}"); }
         catch (Exception logError) when (logError is IOException or UnauthorizedAccessException or SecurityException) { }
     }
 
@@ -220,8 +235,9 @@ public sealed partial class SessionJournal
                 File.Delete(journal.ShadowStatePath + ".tmp");
                 File.Delete(journal.ShadowStatePath);
             }
+            publishedCheckpoint = null;
             shadowStopped = false;
         }
-        catch (Exception e) { StopShadow(e); }
+        catch (Exception e) { StopShadow(e, "cleanup failed"); }
     }
 }
