@@ -140,6 +140,9 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   strictly between the insertion and terminal host sequence numbers. Usage,
   a native user echo and whole-message replacements do not count. A step
   outside those bounds in the journal interval cannot prove the message unread.
+  During reconnect or session load, catch-up can publish an earlier buffered
+  step after a live steering acceptance. Treat that ordering as ambiguous.
+  Log the affected mailbox IDs when a check settles as unknown.
   Only a proven absence of a subsequent step triggers automatic redelivery.
   Each entry in an unread batch follows the current delivery approval rules. A declined entry is
   settled individually, including when a graceful restart is draining. The batch stays queued

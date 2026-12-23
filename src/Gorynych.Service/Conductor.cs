@@ -932,6 +932,12 @@ public sealed partial class Conductor : IAsyncDisposable
                                 subagents.Announce(SubagentRouting.SessionOf(update) ?? sessionId, child, sessionId);
                     after[sessionId] = replayParents is null || replayParents.Contains(sessionId) ? 0 : feed.HostCursor(hostId);
                 }
+                catch (InvalidDataException e)
+                {
+                    // Never acknowledge unseen events or disable recovery for other sessions.
+                    ServiceLog.Warn($"{sessionId}: cannot read host replay cursor: {e.Message}");
+                    after[sessionId] = 0L;
+                }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
                 { Volatile.Write(ref reportRecoveryFailure, "Report replay inventory failed: " + e.Message); after[sessionId] = 0; }
             }
@@ -5472,8 +5478,18 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Not a draft, not deleted, and either titled (every prompted session gets a title) or with a turn in its journal.</summary>
-    bool HasHistory(SessionRecord r) =>
-        !r.Draft && !r.Deleted && (!string.IsNullOrEmpty(r.Title) || JournalOf(r.SessionId).HasTurns);
+    bool HasHistory(SessionRecord r)
+    {
+        if (r.Draft || r.Deleted) return false;
+        if (!string.IsNullOrEmpty(r.Title)) return true;
+        try { return JournalOf(r.SessionId).HasTurns; }
+        catch (InvalidDataException e)
+        {
+            // Keep the session discoverable. Opening it reports the format error.
+            ServiceLog.Warn($"{r.SessionId}: cannot inspect journal history: {e.Message}");
+            return true;
+        }
+    }
 
     SessionJournal JournalOf(string sessionId) =>
         feeds.TryGetValue(sessionId, out var feed) ? feed.Journal : NewJournal(sessionId);
