@@ -315,6 +315,59 @@ estimate. No transcript content is needed in fixtures.
    compatibility floor before enabling outgoing mail. Keep old readers for cold
    sessions. No bulk rewrite on startup.
 
+## Scrollback and search
+
+Prioritize ACP v2 and AHP for new history features. Keep existing ACP v1
+behavior where practical. Missing v1 support for paging or search does not
+block either face. This priority leaves the on-disk v1 reader and the
+rollback requirements above intact.
+
+For #207 preserve the information needed to open a range of history. Archive
+storage, indexing and client UI are follow-up work. Keep the active journal
+bounded. Distinguish an older page available to read from a known gap in the
+record. Both can occur in the same session. Never clear recovery uncertainty
+just because more display history exists.
+
+Use one read-only view of a route at a captured high-water mark for three
+operations. These are service responsibilities, with no new wire methods
+defined here.
+
+- Read earlier turns, oldest first within a page. Restore terminal and patch
+  bases before presenting the page. Honor byte limits even for a single large
+  turn and mark any continuation explicitly.
+- Open a bounded window around a search hit without loading intervening pages.
+  Anchor by route, history generation and logical message identity, including
+  the occurrence when an ID alone is ambiguous. A stale hit after Replace or
+  eviction must never silently jump to a different message.
+- Search the retained conversation, including unloaded pages. Start with
+  literal substring matches in visible user, agent and session message text.
+  Join chunks before matching. Apply route and visibility rules before
+  producing snippets. Exclude hidden harness inputs, raw tool payloads and
+  thoughts. Report gaps and incomplete scans.
+
+Keep browsing independent of live replay and delivery cursors. For AHP use
+[fetchTurns and turnsNextCursor](https://microsoft.github.io/agent-host-protocol/reference/chat.html)
+for older pages. [ACP v2 replayFrom](https://agentclientprotocol.com/protocol/v2/session-setup)
+replays forward. Check for standard support before negotiating an extension
+with Zed for backward paging or search. Local find covers loaded entries only.
+
+### First experiment
+
+Scan JSONL directly on offline copies, with no index. Include long native
+histories where available and measure decoding separately from client rendering.
+Compare page and hit windows against full replay, including split messages,
+repeated text, a missing prefix and a concurrent append. Measure time to first
+hit, a full no-match scan, a jump near the beginning, cancellation latency,
+bytes read and peak memory. A fast initial tail display alone says little
+about the cost of searching the whole conversation.
+
+For longer retention, try immutable JSONL segments of completed turns with
+independent media limits. Verify the archive is durable before trimming the
+active prefix. Test crash recovery at that boundary, replacement and deletion.
+Existing gaps may remain. Add sparse offsets only if seeking is expensive,
+and consider a rebuildable SQLite search index only if scans are too slow.
+Neither optimization should gate the initial reader.
+
 ## Storage experiment and delivery
 
 The [storage experiment](journal-storage-probe.md) supports keeping JSONL for
