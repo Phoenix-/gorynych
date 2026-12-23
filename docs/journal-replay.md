@@ -6,6 +6,47 @@ in settings.json or pass `--journal-shadow` to the service on startup.
 This is opt-in. The diagnostic files contain conversation data and need
 the same access controls as the primary files.
 
+## Decision record for #207
+
+Accepted for the diagnostic stage on 23 December 2026. Based on the
+[reader release](https://github.com/Phoenix-/gorynych/pull/232). Keep the
+[default writer change](https://github.com/Phoenix-/gorynych/pull/233) in
+draft until a separate cutover decision.
+
+1. Keep one authority. Only the v1 primary drives reads, prompts, host
+   cursors and recovery. No fallback to a shadow. A shadow may contain a
+   legacy prefix, an incomplete operation or a different retention boundary.
+2. Mirror under the primary lease in a fixed lock order. This avoids an
+   additional durable queue and preserves order across conductor processes.
+   The cost is synchronous work on writes. Measure it before extending the
+   experiment. A diagnostic failure must never request a retry of an
+   already committed primary append.
+3. Use independent compaction. Checkpoints detect interrupted capture.
+   Reconstructed content and evidence of coverage are separate results.
+   Preserve inconclusive cases for investigation. Matching snapshots cannot
+   rule out a shared loss, so scripted ACP scenarios also check an oracle.
+4. Keep analysis offline. A change to comparison rules should be testable
+   against saved pairs without a service deployment. No full transcript
+   or SQLite export belongs in the repository.
+
+### Rollout and exit criteria
+
+Start with the setting absent. Verify the installed service build before
+adding the opt-in key. Enable one machine first, verify new pairs and
+reconnects, then enable the other. Check the newest checkpoint, storage
+growth and any stopped captures on each machine. Take snapshots during
+ordinary use, including after host changes and compaction.
+
+To stop capture, remove the opt-in setting and restart through the normal
+host-preserving management path. Remove the key before rolling back to a
+build whose settings parser predates it. Leave diagnostic files offline
+for comparison. Never promote them by renaming directories.
+
+Before proposing a read switch, investigate every unexplained mismatch,
+lag and gap, check user-visible latency and disk growth, and verify an
+explicit recovery strategy for each affected session. A read switch would
+need its own design for rollback, incomplete captures and sidecars.
+
 ## Live capture
 
 On the first mirrored write to a session the service seeds
