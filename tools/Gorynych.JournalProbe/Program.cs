@@ -149,8 +149,8 @@ static void Rollback(string file, string label)
     const int limit = 1000000;
     var control = file + ".control";
     File.Copy(file, control);
-    var baseline = new SessionJournal(control, limit);
-    var rollback = new SessionJournal(file, limit);
+    var baseline = new SessionJournal(control, limit, writeV2Records: false);
+    var rollback = new SessionJournal(file, limit, writeV2Records: false);
     var start = rollback.CaptureReplay().Position;
     var prefix = File.ReadAllLines(file);
     if (start != baseline.CaptureReplay().Position || !prefix.SequenceEqual(File.ReadLines(control)))
