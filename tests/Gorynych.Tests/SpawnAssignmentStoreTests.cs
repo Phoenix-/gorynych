@@ -202,6 +202,108 @@ public sealed class SpawnAssignmentStoreTests
     }
 
     [TestMethod]
+    public void OriginEnrichmentIsMonotonicAndIndependentOfContinuation()
+    {
+        var (store, path) = New();
+        var generation = (string)store.Get("child")!.SpawnAssignment!["generation"]!;
+        var initial = new SpawnOrigin("child", "parent", "assignment", generation, null, null, null, null);
+        Assert.AreEqual(initial, Open(path).ReadSpawnOrigin("child"));
+        store.TransitionSpawnAssignment("child", "assignment", "parent", 1, "cancel", "cancelled", "stop", generation: generation);
+        var next = store.ContinueSpawnAssignment("child", "parent");
+        Assert.AreNotEqual(generation, (string?)next["generation"]);
+        var tool = initial with { NativeToolCallId = "tool", ToolEvidenceSource = "rawOutput" };
+        Assert.AreEqual(SpawnOriginResult.Unknown, store.TryRecordSpawnOrigin(tool with { ToolEvidenceSource = null }));
+        Assert.AreEqual(SpawnOriginResult.Unknown, store.TryRecordSpawnOrigin(tool with { ChildId = "missing" }));
+        Assert.AreEqual(SpawnOriginResult.Recorded, store.TryRecordSpawnOrigin(tool));
+        Assert.AreEqual(SpawnOriginResult.AlreadyRecorded, store.TryRecordSpawnOrigin(initial));
+        Assert.AreEqual(SpawnOriginResult.AlreadyRecorded, store.TryRecordSpawnOrigin(tool));
+        var full = tool with { ParentRoute = "root", ParentExecutionId = "execution" };
+        foreach (var conflict in new[] { full with { ParentId = "other" }, full with { AssignmentId = "other" },
+            full with { Generation = (string)next["generation"]! }, full with { NativeToolCallId = "other" },
+            full with { ToolEvidenceSource = "other" } })
+            Assert.AreEqual(SpawnOriginResult.Conflict, store.TryRecordSpawnOrigin(conflict));
+        Assert.AreEqual(tool, Open(path).ReadSpawnOrigin("child"));
+        Assert.AreEqual(SpawnOriginResult.Recorded, store.TryRecordSpawnOrigin(initial with { ParentRoute = "root", ParentExecutionId = "execution" }));
+        Assert.AreEqual(full, Open(path).ReadSpawnOrigin("child"));
+    }
+
+    [TestMethod]
+    public void OriginWriteFailureRollsBackCreationAndEnrichment()
+    {
+        var dir = TestDirs.New();
+        var path = Path.Combine(dir, "sessions.json");
+        var store = Open(path);
+        store.Update("child", "fake", r => { r.Draft = true; r.ParentSessionId = "parent"; }, durable: true);
+        void Sql(string sql)
+        {
+            using var db = StorageDatabase.Open(Path.Combine(dir, "gorynych.db"));
+            StorageDatabase.Execute(db, sql);
+        }
+        Sql("CREATE TRIGGER fail_origin BEFORE INSERT ON spawn_origins BEGIN SELECT RAISE(ABORT,'fault'); END;");
+        Assert.ThrowsExactly<IOException>(() => store.CommitSpawnAssignment("child", "assignment"));
+        Assert.IsTrue(store.Get("child")!.Draft);
+        Assert.IsNull(Open(path).Get("child")!.SpawnAssignment);
+        Assert.IsNull(store.ReadSpawnOrigin("child"));
+        Sql("DROP TRIGGER fail_origin");
+        store.CommitSpawnAssignment("child", "assignment");
+        var original = store.ReadSpawnOrigin("child")!;
+        Sql("CREATE TRIGGER fail_update BEFORE UPDATE ON spawn_origins BEGIN SELECT RAISE(ABORT,'fault'); END;");
+        Assert.ThrowsExactly<IOException>(() => store.TryRecordSpawnOrigin(original with { ParentRoute = "root" }));
+        Assert.AreEqual(original, Open(path).ReadSpawnOrigin("child"));
+    }
+
+    [TestMethod]
+    public void ADeletedChildWithAnOutstandingAssignmentRemainsHiddenAfterLateEvidence()
+    {
+        var (store, path) = New();
+        var original = store.ReadSpawnOrigin("child")!;
+        store.Remove("child");
+        var recovered = Open(path);
+        var evidence = original with { NativeToolCallId = "tool", ToolEvidenceSource = "native" };
+        Assert.AreEqual(SpawnOriginResult.Recorded, recovered.TryRecordSpawnOrigin(evidence));
+        var after = Open(path);
+        Assert.IsTrue(after.Get("child")!.Deleted);
+        Assert.IsFalse(after.Get("child")!.Listed);
+        Assert.AreEqual("not_started", (string?)after.Get("child")!.SpawnAssignment!["delivery"]);
+        Assert.AreEqual(evidence, after.ReadSpawnOrigin("child", original.Generation));
+    }
+
+    [TestMethod]
+    public void HistoricalOriginCannotBecomeTheOriginOfAReusedChild()
+    {
+        var path = Path.Combine(TestDirs.New(), "sessions.json");
+        var store = OpenLimited(path);
+        store.Update("parent", "fake", _ => { });
+        void Spawn(string child, string assignment)
+        {
+            store.Update(child, "fake", r => r.ParentSessionId = "parent");
+            store.CommitSpawnAssignment(child, assignment);
+            store.TransitionSpawnAssignment(child, assignment, "parent", 1, "cancel", "cancelled", "stop",
+                generation: store.ReadSpawnOrigin(child)!.Generation);
+        }
+        Spawn("child", "same");
+        var original = store.ReadSpawnOrigin("child")!;
+        Spawn("other", "filler");
+        Assert.IsNull(store.Get("child")!.SpawnAssignment);
+        Assert.AreEqual(original, Open(path).ReadSpawnOrigin("child"));
+        store.Remove("child");
+        store = OpenLimited(path);
+        Assert.IsNull(store.Get("child"));
+        Assert.IsNull(store.ReadSpawnOrigin("child"));
+        Assert.AreEqual(original, store.ReadSpawnOrigin("child", original.Generation));
+        Spawn("child", "same");
+        var fresh = store.ReadSpawnOrigin("child")!;
+        Assert.AreNotEqual(original.Generation, fresh.Generation);
+        var late = original with { NativeToolCallId = "old", ToolEvidenceSource = "native" };
+        Assert.AreEqual(SpawnOriginResult.Recorded, store.TryRecordSpawnOrigin(late));
+        Assert.AreEqual(fresh, Open(path).ReadSpawnOrigin("child"));
+        Assert.AreEqual(late, store.ReadSpawnOrigin("child", original.Generation));
+        store.Remove("parent");
+        Assert.IsNull(Open(path).ReadSpawnOrigin("child", original.Generation));
+        Assert.AreEqual(fresh, store.ReadSpawnOrigin("child"));
+    }
+
+    [TestMethod]
     public void CapacityAndEvictionAreAtomicAndDoNotRecreateOldAssignments()
     {
         var path = Path.Combine(TestDirs.New(), "sessions.json");

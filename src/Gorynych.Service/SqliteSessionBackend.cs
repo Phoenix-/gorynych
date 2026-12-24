@@ -7,7 +7,7 @@ using Microsoft.Data.Sqlite;
 namespace Gorynych.Service;
 
 // Persistence only. SessionStore owns the state machine and its in-process ordering.
-internal sealed class SqliteSessionBackend(string path)
+internal sealed partial class SqliteSessionBackend(string path)
 {
     readonly Lock writeGate = new();
     volatile bool uncertain;
@@ -166,7 +166,7 @@ internal sealed class SqliteSessionBackend(string path)
         catch (Exception error) { timing.Failed(error); throw; }
     }
 
-    internal void Write(IEnumerable<SessionRecord> records, IEnumerable<string> deleted)
+    internal void Write(IEnumerable<SessionRecord> records, IEnumerable<string> deleted, SpawnOrigin? origin = null, bool enrich = false)
     {
         lock (writeGate)
         {
@@ -184,6 +184,7 @@ internal sealed class SqliteSessionBackend(string path)
                     before = StorageDatabase.Scalar(db, "SELECT write_id FROM sessions_commit_marker WHERE id=1", tx) as string;
                     foreach (var id in deleted) Delete(db, tx, id);
                     foreach (var record in records) Put(db, tx, record);
+                    if (origin is not null) PutOrigin(db, tx, origin, enrich);
                     using (var marker = db.CreateCommand())
                     {
                         marker.Transaction = tx;
