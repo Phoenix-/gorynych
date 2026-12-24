@@ -896,11 +896,13 @@ public sealed partial class Conductor : IAsyncDisposable
     /// A client that opens a read-only session is told why it takes no prompt, if it shows notices,
     /// once: not again on the same connection, nor after a reconnect when its link says it shows it.
     /// </summary>
-    static Task NoticeOnOpenAsync(SessionFeed feed, ClientConnection client)
+    static async Task NoticeOnOpenAsync(SessionFeed feed, ClientConnection client)
     {
         // Also writable again, when its link said it shows the session read-only: a change it missed.
         var state = feed.ReadOnly;
-        return client.Tell(feed.SessionId, state) && client.TakesNotices ? feed.SendLiveAsync(NoticeOf(state), c => ReferenceEquals(c, client)) : Task.CompletedTask;
+        if (client.Tell(feed.SessionId, state) && client.TakesNotices)
+            await feed.SendLiveAsync(NoticeOf(state), c => ReferenceEquals(c, client));
+        await feed.SendConfigWarningAsync();
     }
 
     /// <summary>For each session, its place in the host's stream: what the host sends again must follow it.</summary>
@@ -2972,37 +2974,6 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
-    async Task<JsonObject?> RestorePersistedUpstreamConfigAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
-        Dictionary<string, string> choices, JsonObject? opened, CancellationToken ct)
-    {
-        var state = opened?.DeepClone().AsObject() ?? new JsonObject();
-        foreach (var (id, value) in choices.OrderBy(pair => TextOf(ConfigOption(state, pair.Key)?["category"]) == "model" ? 0 : 1))
-        {
-            void Skip(string reason) => ServiceLog.Warn($"{host.Name} {sessionId}: could not restore {id} = {value}: {reason}");
-            var option = ConfigOption(state, id);
-            if (ReadOnlyOf(state["_meta"]) is not null) { Skip("the session opened read-only"); continue; }
-            if (option is null || TextOf(option["type"]) != "select" ||
-                !SessionConfigOptions.AllowedCategories.Contains(TextOf(option["category"]) ?? "") ||
-                !ConfigValues(option).Contains(value, StringComparer.Ordinal)) { Skip("the option or value is no longer offered"); continue; }
-            if (TextOf(option["currentValue"]) == value) continue;
-            if (!host.ApplyOpenState(sessionId, rpc, () => true)) { Skip("the host route changed"); return state; }
-            try
-            {
-                ct.ThrowIfCancellationRequested();
-                var pending = await rpc.StartRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
-                    new JsonObject { ["sessionId"] = sessionId, ["configId"] = id, ["value"] = value }, CancellationToken.None);
-                var answer = await pending;
-                if (answer is not JsonObject change || change["configOptions"] is not JsonArray next) { Skip("the adapter did not return configOptions"); continue; }
-                UpstreamAcp.MarkFullAccess(host.Name, change);
-                state["configOptions"] = next.DeepClone();
-                if (TextOf(ConfigOption(state, id)?["currentValue"]) != value) Skip("the adapter did not confirm the value");
-            }
-            catch (Exception e) when (e is IOException or JsonRpcException or TimeoutException or InvalidOperationException ||
-                e is OperationCanceledException && !ct.IsCancellationRequested) { Skip(e.Message); }
-        }
-        return state;
-    }
-
     static Dictionary<string, string[]> CaptureSwitchedModelChoices(JsonObject state) =>
         ConfigOptions(state)
             .Where(o => TextOf(o["type"]) == "select" && SessionConfigOptions.AllowedCategories.Contains(TextOf(o["category"]) ?? ""))
@@ -3073,47 +3044,83 @@ public sealed partial class Conductor : IAsyncDisposable
         return state;
     }
 
-    /// <summary>Restores the last observed upstream selections before a reopened session takes work.</summary>
-    async Task<JsonObject?> RestoreUpstreamConfigAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
-        JsonObject saved, JsonObject? opened, CancellationToken ct)
+    readonly record struct RestoreChoice(string Id, string Value, string? Category)
     {
-        if (host.Name is not ("claude-acp" or "codex-acp") || saved["configOptions"] is not JsonArray oldOptions) return opened;
-        var choices = oldOptions.OfType<JsonObject>()
-            .Where(o => (string?)o["type"] == "select" && (string?)o["id"] is { Length: > 0 } && (string?)o["currentValue"] is not null)
-            .OrderBy(o => (string?)o["category"] == "model" ? 0 : 1)
-            .Select(o => new SessionConfigChoice((string)o["id"]!, (string)o["currentValue"]!)).ToArray();
-        if (choices.Length == 0) return opened;
-        if (opened?["configOptions"] is not JsonArray)
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not report configOptions on reopen; saved choices could not be restored.");
-        var state = opened.DeepClone().AsObject();
-        foreach (var choice in choices)
-        {
-            if (!host.ApplyOpenState(sessionId, rpc, () => true))
-                throw new IOException("The session's host route changed while restoring configuration.");
-            var current = ConfigOption(state, choice.Id);
-            if ((string?)current?["currentValue"] == choice.Value) continue;
-            if (current is null || (string?)current["type"] != "select" || !ConfigValues(current).Contains(choice.Value, StringComparer.Ordinal))
-                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} cannot restore config option {choice.Id} = {choice.Value} on reopen.");
-            ct.ThrowIfCancellationRequested();
-            var pending = await rpc.StartRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
-                new JsonObject { ["sessionId"] = sessionId, ["configId"] = choice.Id, ["value"] = choice.Value }, CancellationToken.None);
-            var answer = await pending;
-            if (!host.ApplyOpenState(sessionId, rpc, () => true))
-                throw new IOException("The session's host route changed while restoring configuration.");
-            UpstreamAcp.MarkFullAccess(host.Name, answer);
-            if (answer?["configOptions"] is not JsonArray next)
-                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not report configOptions when restoring {choice.Id}.");
-            state["configOptions"] = next.DeepClone();
-            if ((string?)ConfigOption(state, choice.Id)?["currentValue"] != choice.Value)
-                throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not confirm the restored value of {choice.Id}.");
-        }
-        return state;
+        // Model changes can replace other options. Check permissions against the final settings.
+        public int Priority => Category == "mode" || Id == "mode" ? 2 : Category == "model" ? 0 : 1;
     }
 
-    async Task<JsonObject?> RestoreUpstreamConfigOrCloseAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
-        JsonObject saved, JsonObject? opened, CancellationToken ct)
+    /// <summary>Restores the last observed upstream selections before a reopened session takes work.</summary>
+    async Task<JsonObject> RestoreUpstreamConfigOrCloseAsync(AgentHost host, JsonRpcConnection rpc, string sessionId,
+        JsonObject? saved, Dictionary<string, string>? persisted, JsonObject? opened, List<string> warnings, CancellationToken ct)
     {
-        try { return await RestoreUpstreamConfigAsync(host, rpc, sessionId, saved, opened, ct); }
+        try
+        {
+            var state = opened?.DeepClone().AsObject() ?? new JsonObject();
+            var fromMemory = saved?["configOptions"] is JsonArray { Count: > 0 };
+            IEnumerable<RestoreChoice> choices = fromMemory
+                ? ConfigOptions(saved!).Where(o => TextOf(o["type"]) == "select" &&
+                    TextOf(o["id"]) is { Length: > 0 } && TextOf(o["currentValue"]) is not null)
+                    .Select(o => new RestoreChoice(TextOf(o["id"])!, TextOf(o["currentValue"])!, TextOf(o["category"])))
+                : persisted!.Select(p => new RestoreChoice(p.Key, p.Value, TextOf(ConfigOption(state, p.Key)?["category"])));
+
+            foreach (var (id, value, category) in choices.OrderBy(c => c.Priority))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!host.ApplyOpenState(sessionId, rpc, () => true))
+                    throw new IOException("The session's host route changed while restoring configuration.");
+                var option = ConfigOption(state, id);
+                var currentCategory = TextOf(option?["category"]);
+                var mode = fromMemory && (category == "mode" || id == "mode");
+                void Unavailable(string reason)
+                {
+                    if (mode)
+                        throw new JsonRpcException(JsonRpcException.InvalidRequest,
+                            $"{host.DisplayName} cannot restore permission mode {id} = {value} on reopen: {reason}");
+                    warnings.Add($"{id} = {value} ({reason})");
+                }
+
+                // Disk choices carry no permission authority. Never reinterpret a reused ID as a mode.
+                if (option is null || TextOf(option["type"]) != "select" ||
+                    (!fromMemory && !SessionConfigOptions.AllowedCategories.Contains(currentCategory ?? "")) ||
+                    (fromMemory && (category == "mode") != (currentCategory == "mode")))
+                {
+                    Unavailable("option no longer available");
+                    continue;
+                }
+                if (TextOf(option["currentValue"]) == value) continue;
+                if (!ConfigValues(option).Contains(value, StringComparer.Ordinal))
+                {
+                    Unavailable("value no longer available");
+                    continue;
+                }
+                JsonNode? answer;
+                try
+                {
+                    var pending = await rpc.StartRequestAsync(AcpMethods.Agent.SessionSetConfigOption,
+                        new JsonObject { ["sessionId"] = sessionId, ["configId"] = id, ["value"] = value }, CancellationToken.None);
+                    answer = await pending;
+                }
+                catch (JsonRpcException e) when (!mode && e.Code is JsonRpcException.InvalidRequest or
+                    JsonRpcException.InvalidParams or JsonRpcException.MethodNotFound)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Unavailable(e.Message);
+                    continue;
+                }
+                if (!host.ApplyOpenState(sessionId, rpc, () => true))
+                    throw new IOException("The session's host route changed while restoring configuration.");
+                UpstreamAcp.MarkFullAccess(host.Name, answer);
+                if (answer?["configOptions"] is not JsonArray next)
+                    throw new JsonRpcException(JsonRpcException.InvalidRequest, $"{host.DisplayName} did not report configOptions when restoring {id}.");
+                state["configOptions"] = next.DeepClone();
+                if (TextOf(ConfigOption(state, id)?["currentValue"]) != value)
+                    Unavailable("the agent did not confirm the value");
+            }
+            // Capture replaces the previous options only when the key is present.
+            if (fromMemory && state["configOptions"] is null) state["configOptions"] = new JsonArray();
+            return state;
+        }
         catch
         {
             if (host.CanClose)
@@ -3383,16 +3390,16 @@ public sealed partial class Conductor : IAsyncDisposable
         UpstreamAcp.MarkFullAccess(host.Name, opened);
         if (host.Name is ("claude-acp" or "codex-acp") && BeforeUpstreamConfigRestoreForTests is { } beforeRestore)
             await beforeRestore();
+        var restoreWarnings = new List<string>();
         var readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
         if (readOnly is null)
         {
             var restoreConfig = host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed);
             if (store.Get(record.SessionId)?.SwitchedOpenPending == true)
                 opened = await RestoreSwitchedModelChoicesAsync(host, rpc, record.SessionId, opened as JsonObject, ct);
-            else if (savedConfig?["configOptions"] is JsonArray { Count: > 0 } && restoreConfig)
-                opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, savedConfig, opened as JsonObject, ct);
-            else if (upstream && persisted is { Count: > 0 } && restoreConfig)
-                opened = await RestorePersistedUpstreamConfigAsync(host, rpc, record.SessionId, persisted, opened as JsonObject, ct);
+            else if (upstream && restoreConfig && (savedConfig?["configOptions"] is JsonArray { Count: > 0 } || persisted is { Count: > 0 }))
+                opened = await RestoreUpstreamConfigOrCloseAsync(host, rpc, record.SessionId, savedConfig, persisted,
+                    opened as JsonObject, restoreWarnings, ct);
             readOnly = ReadOnlyOf((opened as JsonObject)?["_meta"]);
         }
         var taken = false;
@@ -3439,6 +3446,16 @@ public sealed partial class Conductor : IAsyncDisposable
                 except: null, () => { }, journal: false);
         await SetInteractivityAsync(feed, readOnly, rpc);
         if (readOnly is null) CompleteSwitchedOpen(record);
+        if (restoreWarnings.Count > 0)
+        {
+            var summary = string.Join(", ", restoreWarnings);
+            ServiceLog.Warn($"{host.Name} {record.SessionId}: could not restore settings: {summary}");
+            await feed.SendConfigWarningAsync(AcpJson.ToNode<SessionUpdate>(new Notice
+            {
+                Severity = NoticeSeverity.Warning, Title = "Some session settings could not be restored",
+                Description = $"{summary}. Please review the agent's current settings."
+            })!.AsObject());
+        }
         return opened as JsonObject;
     }
 
