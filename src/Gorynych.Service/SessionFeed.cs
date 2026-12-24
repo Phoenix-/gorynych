@@ -525,6 +525,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>One resume or load of the session in its agent at a time.</summary>
     public SemaphoreSlim OpenGate { get; } = new(1, 1);
+    internal bool ProgressiveOpen { get; set; } // under OpenGate
 
     // Close timestamp for the next open of a Claude ACP session moved by this conductor.
     // Set and consumed under OpenGate, never persisted across restarts.

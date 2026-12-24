@@ -196,6 +196,7 @@ public sealed class UpstreamSessionReadTests
     sealed class ReadLink(AgentInstance instance, JsonRpcConnection rpc) : IAsyncDisposable
     {
         public ConcurrentQueue<string> Updates { get; } = new();
+        public readonly TaskCompletionSource Writable = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public static async Task<ReadLink> ConnectAsync(ScriptedAdapter adapter, ManualTime clock, CancellationToken ct,
             Func<string, bool?>? holder = null, bool preferV2 = false)
@@ -209,6 +210,8 @@ public sealed class UpstreamSessionReadTests
                 rpc.NotificationHandler = (_, args) =>
                 {
                     if ((string?)args?["update"]?["content"]?["text"] is { } text) link.Updates.Enqueue(text);
+                    if ((string?)args?["update"]?["_meta"]?[GorynychProtocol.MetaInteractivity] == GorynychProtocol.InteractivityFull)
+                        link.Writable.TrySetResult();
                     return Task.CompletedTask;
                 };
                 rpc.Start();
@@ -227,8 +230,8 @@ public sealed class UpstreamSessionReadTests
             }
         }
 
-        public Task<JsonNode?> OpenAsync(string id, CancellationToken ct) =>
-            rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = id, ["cwd"] = Cwd }, ct);
+        public Task<JsonNode?> OpenAsync(string id, CancellationToken ct, string? cwd = null) =>
+            rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject { ["sessionId"] = id, ["cwd"] = cwd ?? Cwd }, ct);
 
         public Task<JsonNode?> CloseAsync(string id, CancellationToken ct) =>
             rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = id }, ct);
@@ -249,6 +252,65 @@ public sealed class UpstreamSessionReadTests
         };
         if (v2) init["info"] = new JsonObject { ["name"] = "fake", ["version"] = "2" };
         return init;
+    }
+
+    [TestMethod]
+    [DataRow("claude-acp", true)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", true)]
+    public async Task MissingDirectoryRequiresAnExplicitRefusalAndRecoversAfterRestore(string name, bool v2)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var clock = new ManualTime();
+        var cwd = Path.Combine(Cwd, Guid.NewGuid().ToString("N"));
+        var reads = 0;
+        var adapter = new ScriptedAdapter(name, async (agent, request, ct) =>
+        {
+            if (request.Method == AcpMethods.Agent.Initialize) return ReadInitialization(v2);
+            if (request.Method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume)
+            {
+                var id = (string?)request.Params?["sessionId"];
+                if (id == "supported")
+                {
+                    if (v2)
+                        await agent.Rpc.SendNotificationAsync(AcpMethods.Client.SessionUpdate, new JsonObject
+                        {
+                            ["sessionId"] = id,
+                            ["update"] = new JsonObject { ["sessionUpdate"] = "replay_complete" },
+                        });
+                    return new JsonObject();
+                }
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "rejected",
+                    new JsonObject { ["cwd"] = id == "other" ? Cwd : cwd });
+            }
+            Assert.AreEqual("_session/read", request.Method);
+            Assert.AreEqual(cwd, (string?)request.Params?["cwd"]);
+            Interlocked.Increment(ref reads);
+            await ReplyAsync(agent, Session, "stored reply");
+            return new JsonObject { ["cursorId"] = "first" };
+        });
+        await using var link = await ReadLink.ConnectAsync(adapter, clock, limit.Token, _ => false, v2);
+        await link.OpenAsync("supported", limit.Token, cwd);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => link.OpenAsync("other", limit.Token, cwd));
+        var meta = (await link.OpenAsync(Session, limit.Token, cwd))!["_meta"]!.AsObject();
+        Assert.AreEqual(GorynychProtocol.InteractivityReadOnly, (string?)meta[GorynychProtocol.MetaInteractivity]);
+        Assert.Contains(cwd, (string)meta[GorynychProtocol.MetaInteractivityReason]!);
+        Assert.IsFalse(meta.ContainsKey(GorynychProtocol.MetaOpenElsewhere));
+        CollectionAssert.AreEqual(new[] { "stored reply" }, link.Updates.ToArray());
+        clock.Advance(TimeSpan.FromSeconds(4));
+        Assert.IsFalse(link.Writable.Task.IsCompleted);
+        Directory.CreateDirectory(cwd);
+        try
+        {
+            while (!link.Writable.Task.IsCompleted)
+            {
+                clock.Advance(TimeSpan.FromSeconds(4));
+                await Task.Delay(10, limit.Token);
+            }
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => link.OpenAsync(Session, limit.Token, cwd));
+            Assert.AreEqual(1, reads);
+        }
+        finally { Directory.Delete(cwd); }
     }
 
     [TestMethod]

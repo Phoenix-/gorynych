@@ -245,6 +245,19 @@ it is; after an adapter restart, or a `session/close`, it is not.
   retakes through a native open.
   A probe without enough information leaves the session read-only. Adapters without
   `sessionRead` retain the typed refusal. Upstream list rows have no holder probe.
+  The upstream proxy also advertises `gorynych/previewHistory: true` in capability
+  `_meta` when it can answer a one-shot `_gorynych/catch_up` before opening a session.
+  With the session ID, cwd and `_meta["gorynych/previewHistory"] = true`, it reads
+  `_session/read` from the start and returns `gorynych/replay.from = "start"` on
+  success. This creates no live route, reader subscription or writer claim.
+  A normal catch-up after a writer release still requires a registered reader.
+  For Claude ACP and Codex ACP, try the native open even when the working directory is gone.
+  If load or resume returns `-32602` with only the requested absolute `cwd` in error data,
+  the directory is unavailable locally and the adapter advertises `sessionRead`, replay
+  through `_session/read` without claiming another app holds the session. Poll for directory
+  restoration, then use the same writer check and final catch-up before enabling input.
+  Test both a successful native resume without the directory and a refused resume followed
+  by restoration. Other invalid parameters must still fail.
   If Claude closes its own session on a prompt or steer refusal, the service forgets
   the refused connection's route so the next request can reopen the session. After closing a
   session for an internal move to Claude ACP, the service may retry that open within five

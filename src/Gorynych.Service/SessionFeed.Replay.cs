@@ -111,7 +111,7 @@ internal sealed partial class SessionFeed
         finally { lifecycle.Release(); }
     }
 
-    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection source,
+    public async Task<long> ResumeAndAttachAsync(ClientConnection client, long? after, JsonRpcConnection? source,
         bool codex, CancellationToken ct, SessionOpenTiming timing)
     {
         if (client.IsV2) return await ReplayClientAsync(client, codex, fullLoad: false, after, source, ct, timing);

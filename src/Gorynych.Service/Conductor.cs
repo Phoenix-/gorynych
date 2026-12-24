@@ -3442,7 +3442,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // What the other app made meanwhile is in the journal and with the clients first; then, taken
         // after it was open for reading only, the options its agent could not say then (Codex reports
         // a thread's settings only once it loads it), and the flag.
-        if (taken && (opened as JsonObject)?["configOptions"] is JsonArray { Count: > 0 } options)
+        if ((taken || feed.ProgressiveOpen) && (opened as JsonObject)?["configOptions"] is JsonArray { Count: > 0 } options)
             await feed.PublishAsync(new JsonObject { ["sessionUpdate"] = "config_option_update", ["configOptions"] = options.DeepClone() },
                 except: null, () => { }, journal: false);
         await SetInteractivityAsync(feed, readOnly, rpc);
@@ -3675,6 +3675,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var feed = use.Feed;
+        if (await TryProgressiveOpenAsync(client, use, null, null, ct, timing) is { } early)
+            return early;
         JsonObject response;
         try
         {
@@ -3723,6 +3725,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var resumeServers = client.IsV2 ? request.McpServers : null;
+        if (after == 0 && await TryProgressiveOpenAsync(client, use, after, resumeServers, ct, timing) is { } early)
+            return early;
         var (rpc, opened) = await OpenForClientAsync(use.Record, ct, timing, resumeServers);
         // On reattach the watcher state and the native open authority are independent.
         // An explicit resume refreshes both before reporting interactivity to this client.

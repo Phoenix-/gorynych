@@ -283,7 +283,8 @@ internal sealed class ClientConnection
         // Delete has the same request and response on both faces.
         if (IsV2 && request.Method.StartsWith("session/", StringComparison.Ordinal) && request.Method != AcpMethods.Agent.SessionDelete)
             return await HandleV2SessionAsync(request, ct, timing);
-        if (IsV2 && request.Method == GorynychProtocol.MethodCatchUp)
+        if (request.Method == GorynychProtocol.MethodCatchUp &&
+            (IsV2 || request.Params?["_meta"] is JsonObject extension && extension.ContainsKey(UpstreamV2Connection.PreviewHistory)))
             throw new JsonRpcException(JsonRpcException.MethodNotFound, "Use session/resume with replayFrom.");
         switch (request.Method)
         {
