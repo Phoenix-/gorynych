@@ -109,7 +109,15 @@ internal static class V2ClientProjection
     // incremental part of a native v2 snapshot, avoiding a second append.
     internal static IEnumerable<JsonObject> Terminals(JsonObject model)
     {
-        if (UpdateMetadata.Text(model["sessionUpdate"]) != "tool_call_update") yield break;
+        var kind = UpdateMetadata.Text(model["sessionUpdate"]);
+        if (kind == "session_info_update")
+        {
+            if (model["_meta"]?["terminal_exit"] is JsonObject standalone &&
+                UpdateMetadata.Text(standalone["terminal_id"]) is { Length: > 0 } standaloneId)
+                yield return TerminalExit(standalone, standaloneId);
+            yield break;
+        }
+        if (kind != "tool_call_update") yield break;
         var replacement = (bool?)model["_meta"]?[SessionFeed.TerminalProjection]?["replace"] == true;
         var row = model.DeepClone().AsObject();
         SessionFeed.ProjectTerminalOutput(row, takesTerminalOutput: true);
@@ -139,11 +147,14 @@ internal static class V2ClientProjection
                     : new JsonObject { ["sessionUpdate"] = "terminal_output_chunk", ["terminalId"] = id, ["data"] = encoded };
             }
         if (meta?["terminal_exit"] is JsonObject exit && UpdateMetadata.Text(exit["terminal_id"]) is { Length: > 0 } exitId)
+            yield return TerminalExit(exit, exitId);
+
+        static JsonObject TerminalExit(JsonObject exit, string exitId)
         {
             var status = new JsonObject();
             if (exit.TryGetPropertyValue("exit_code", out var code)) status["exitCode"] = code?.DeepClone();
             if (exit.TryGetPropertyValue("signal", out var signal)) status["signal"] = signal?.DeepClone();
-            yield return new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = exitId, ["exitStatus"] = status };
+            return new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = exitId, ["exitStatus"] = status };
         }
     }
 

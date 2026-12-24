@@ -2035,7 +2035,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     async Task<bool> SendUpdateAsync(ClientConnection client, JsonNode update, JsonObject? model = null, bool history = false,
-        JsonRpcConnection.NotificationBatch? batch = null)
+        JsonRpcConnection.NotificationBatch? batch = null, HashSet<string>? replayed = null)
     {
         if (!client.ServiceGroups && update is JsonObject rowWithAttributes && rowWithAttributes["_meta"]?[GorynychProtocol.MetaAttributes] is JsonObject)
         {
@@ -2049,7 +2049,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (!history && !SubagentRouting.IsPreview(row) &&
                 UpdateMetadata.Text(row["sessionUpdate"]) is "current_mode_update" or "config_option_update")
                 return await SendV2UpdateAsync(client, V2ClientProjection.ConfigurationUpdate(State()), batch: batch);
-            return await SendV2UpdateAsync(client, model ?? new JournalUpdateFormat.Writer().Encode(row), history, batch: batch);
+            return await SendV2UpdateAsync(client, model ?? new JournalUpdateFormat.Writer().Encode(row), history, batch: batch, replayed: replayed);
         }
         if (SubagentRouting.IsPreview(update) && !client.TakesSubagents) return true;
         var target = SubagentRouting.SessionOf(update);
@@ -2259,7 +2259,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false,
-        string? target = null, JsonRpcConnection.NotificationBatch? batch = null)
+        string? target = null, JsonRpcConnection.NotificationBatch? batch = null, HashSet<string>? replayed = null)
     {
         target = SubagentRouting.SessionOf(row) ?? target ?? SessionId;
         if (target != SessionId && client.Subagents.RootOf(target) != SessionId) return true;
@@ -2276,6 +2276,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (UpdateMetadata.Text(content[index]?["type"]) == "session" &&
                     client.Subagents.RootOf(UpdateMetadata.Text(content[index]?["sessionId"]) ?? "") != SessionId)
                     content.RemoveAt(index);
+        // A route first established in the live tail has no captured history.
+        // Its marker must still precede the first live child notification.
+        async Task<bool> FinishChildReplayAsync(string child) =>
+            replayed is null || !replayed.Add(child) ||
+            await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" }, target: child, batch: batch);
+
         var announcedChild = false;
         if (SubagentRouting.Announcement(update) is { } childId && update["state"] is JsonObject childState)
         {
@@ -2290,7 +2296,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(announcement, target), batch)) return false;
                     announcedChild = client.Subagents.Announce(target, childId, SessionId);
                 }
-                if (client.Subagents.RootOf(childId) != SessionId ||
+                if (client.Subagents.RootOf(childId) != SessionId || !await FinishChildReplayAsync(childId) ||
                     !await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(header, childId), batch)) return false;
             }
         }
@@ -2308,10 +2314,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         var sent = true;
         foreach (var part in SessionMessageProjection.Project(update, target, client.TakesSubagents && target == SessionId))
             if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(part, target), batch)) { sent = false; break; }
-        if (sent && SubagentRouting.Announcement(update) is { } child &&
-            (announcedChild || client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId)) &&
-            !history && !snapshot)
-            await SendV2UpdateAsync(client, CurrentV2State(), batch: batch);
+        if (sent && SubagentRouting.Announcement(update) is { } child)
+        {
+            var added = announcedChild || client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId);
+            if (client.Subagents.RootOf(child) == SessionId && !await FinishChildReplayAsync(child)) return false;
+            if (added && !history && !snapshot)
+                await SendV2UpdateAsync(client, CurrentV2State(), batch: batch);
+        }
         if (isState && target == SessionId)
         {
             v2StateChanged.TrySetResult();

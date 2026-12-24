@@ -28,7 +28,7 @@ public sealed partial class ClientV2FaceTests
         await feed.PublishAsync(JsonNode.Parse("""
             {"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"idle",
              "background":[{"type":"terminal","terminalId":"shell"}]}}
-            """)!.AsObject(), null, () => { });
+            """)!.AsObject(), null, () => { }, journal: false, stateSource: service.Agent("turns").Running);
         await LinkHarness.Until(() => client.RoutedRows.Any(row => row.SessionId == parent &&
             (string?)row.Update["background"]?[0]?["sessionId"] == "child"), "parent now lists its child").WaitAsync(ct);
         var rows = client.RoutedRows.ToArray();
@@ -39,6 +39,19 @@ public sealed partial class ClientV2FaceTests
         var snapshot = Array.FindIndex(rows, row => row.SessionId == parent && row.Update["state"] is JsonObject state &&
             (string?)state["background"]?[0]?["terminalId"] == "shell");
         Assert.IsTrue(announcement >= 0 && announcement < terminal && terminal < snapshot);
+
+        // Only the current snapshot survives. No child association is in captured history.
+        await using var resumed = await ConnectAsync(service, 2, ct);
+        await resumed.Rpc.SendRequestAsync("session/resume", new JsonObject
+        {
+            ["sessionId"] = parent, ["replayFrom"] = new JsonObject { ["type"] = "start" },
+        }, ct);
+        rows = resumed.RoutedRows.ToArray();
+        announcement = Array.FindIndex(rows, row => row.SessionId == parent && (string?)row.Update["sessionId"] == "child");
+        terminal = Array.FindIndex(rows, row => row.SessionId == "child" && (string?)row.Update["terminalId"] == "shell");
+        var marker = rows.Select((row, i) => (row, i)).Single(x => x.row.SessionId == "child" &&
+            (string?)x.row.Update["sessionUpdate"] == "replay_complete").i;
+        Assert.IsTrue(announcement >= 0 && announcement < marker && marker < terminal);
     }
 
     [TestMethod]
@@ -71,6 +84,7 @@ public sealed partial class ClientV2FaceTests
         foreach (var id in new[] { "one", "two" })
         {
             await Emit($$"""{"sessionUpdate":"terminal_update","terminalId":"{{id}}"}""");
+            if (id == "one" && replay) continue; // standalone terminal
             await Emit($$"""{"sessionUpdate":"tool_call_update","toolCallId":"{{id}}","title":"Run","status":"completed","content":[{"type":"terminal","terminalId":"{{id}}"}]}""");
         }
         await Emit("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"one"},{"type":"terminal","terminalId":"two"}]}""");
