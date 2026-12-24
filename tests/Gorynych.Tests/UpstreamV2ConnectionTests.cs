@@ -88,6 +88,39 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
+    public void LateSpawnResultBelongsOnlyToTheOriginalCreation()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        var store = new SessionStore(path) { SpawnAssignmentCapacity = 1 };
+        store.Update("parent", "fake", _ => { });
+        string Create(string id)
+        {
+            store.Update(id, "fake", r => r.ParentSessionId = "parent");
+            var assignment = store.CommitSpawnAssignment(id, id);
+            var generation = (string)assignment.SpawnAssignment!["generation"]!;
+            store.TransitionSpawnAssignment(id, id, "parent", 1, "cancel", "cancelled", "stop", generation: generation);
+            return generation;
+        }
+        var original = Create("child");
+        Create("other");
+        store.Remove("child");
+        store = new SessionStore(path) { SpawnAssignmentCapacity = 1 };
+        var current = Create("child");
+        var proof = new SpawnToolEvidence(new("parent", "tool", "child", "child"), "root", "tool_call_update.content");
+        Assert.AreEqual(SpawnOriginResult.Unknown, RuntimeSpawnLinks.Record(store, "", proof));
+        Assert.AreEqual(SpawnOriginResult.Recorded, RuntimeSpawnLinks.Record(store, original, proof, "execution"));
+        Assert.AreEqual(SpawnOriginResult.AlreadyRecorded, RuntimeSpawnLinks.Record(store, original, proof));
+        Assert.AreEqual(SpawnOriginResult.Conflict,
+            RuntimeSpawnLinks.Record(store, original, proof with { ParentRoute = "another" }));
+        store = new SessionStore(path);
+        Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", current, "root", "parent"));
+        Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", original, "other", "parent"));
+        Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", original, "root", "other"));
+        Assert.AreEqual(proof, RuntimeSpawnLinks.Restore(store, "child", original, "root", "parent"));
+        Assert.AreEqual("execution", store.ReadSpawnOrigin("child", original)!.ParentExecutionId);
+    }
+
+    [TestMethod]
     public void SpawnLinkRequiresUniqueSuccessfulResultAndCommittedRelationship()
     {
         var child = new SessionRecord { SessionId = "c", ParentSessionId = "p", SpawnAssignmentId = "x" };

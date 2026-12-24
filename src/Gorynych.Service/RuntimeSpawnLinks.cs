@@ -12,6 +12,30 @@ internal readonly record struct SpawnToolEvidence(SpawnLink Link, string ParentR
 /// tool response to authorize a spawn, create a relationship or mark a delivery.</summary>
 internal static class RuntimeSpawnLinks
 {
+    // The caller must bind a complete producer result to the original creation.
+    // Neither replay nor the lossy diagnostic observer can supply that binding.
+    internal static SpawnOriginResult Record(SessionStore store, string originalGeneration,
+        SpawnToolEvidence evidence, string? parentExecutionId = null)
+    {
+        var link = evidence.Link;
+        if (string.IsNullOrWhiteSpace(originalGeneration) || string.IsNullOrWhiteSpace(evidence.ParentRoute) ||
+            string.IsNullOrWhiteSpace(link.ToolCallId) || string.IsNullOrWhiteSpace(evidence.ToolEvidenceSource))
+            return SpawnOriginResult.Unknown;
+        return store.TryRecordSpawnOrigin(new SpawnOrigin(link.ChildId, link.ParentId, link.AssignmentId,
+            originalGeneration, evidence.ParentRoute, parentExecutionId, link.ToolCallId, evidence.ToolEvidenceSource));
+    }
+
+    // Historical presentation only. Never fall back to the current incarnation.
+    internal static SpawnToolEvidence? Restore(SessionStore store, string childId, string originalGeneration,
+        string parentRoute, string parentId)
+    {
+        if (string.IsNullOrWhiteSpace(originalGeneration) ||
+            store.ReadSpawnOrigin(childId, originalGeneration) is not
+                { NativeToolCallId: { } tool, ToolEvidenceSource: { } source } origin ||
+            origin.ParentRoute != parentRoute || origin.ParentId != parentId) return null;
+        return new(new(parentId, tool, childId, origin.AssignmentId), parentRoute, source);
+    }
+
     sealed class Call
     {
         internal string? Name, Status;

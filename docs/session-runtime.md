@@ -121,7 +121,7 @@ taken before conversion.
 
 | Evidence | Live and attach without history | Full replay before loss | Rebuild from deliberately sparse history |
 |---|---|---|---|
-| Tool and child | Live patches join the committed assignment. An attachment without history gets no historical tool | The two patches still identify the tool, child and assignment | The child record and completed tool survive separately. No proven edge remains |
+| Tool and child | Live patches join the committed assignment. An attachment without history gets no historical tool | The two patches still identify the tool, child and assignment | The sparse transcript alone loses the edge. A recorded SpawnOrigin restores it for the original generation |
 | Background | The terminal is introduced before the first reference. Native idle closes the observed interval | The current monitor is still addressable | A replacement producer reports an empty list. No monitor is inferred from old history |
 | Content | Tool content expands on the compatibility path. The compaction delta appears once | Tool content and the single compaction delta survive | The producer omits both. Missing content cannot be reconstructed |
 | Client Steer | A withheld reply leaves the service handoff pending | Observing history does not redispatch | Retaining receipts within the window returns the original ID and either injected or uncertain, including after host replacement |
@@ -155,9 +155,25 @@ the root session. ParentExecutionId needs independent execution evidence.
 NativeToolCallId and ToolEvidenceSource describe a verified tool association.
 RuntimeSpawnLinks scopes patches by root, immediate parent and tool ID.
 It reports the source field for a unique successful result matched against
-the committed assignment. All four optional fields can remain unknown. A continuation must not replace
-the creation generation. The planned SessionStore lookup is for reconciliation
-only and grants no routing authority. Diagnostic samples cannot drive writes.
+the committed assignment. All four optional fields can remain unknown.
+A continuation must not replace the creation generation.
+
+[SessionStore](storage.md) commits the creation identity with the assignment.
+The four late-reply cases exercise RuntimeSpawnLinks.Record with the original
+producer patches and generation captured from CommitSpawnAssignment. The
+test supplies this binding independently of the observer. After restart,
+Restore reads the exact child and generation, checks the root route and
+immediate parent, and recovers the tool ID and evidence source. The eight
+controls persist creation alone and recover no tool. A separate reuse test
+delivers old evidence after eviction and recreation with the same child and
+assignment IDs. Only the original generation gains the link.
+
+This is an internal integration boundary. The current MCP result carries
+session_id and assignment_id without a generation. A production writer
+still needs a reliable binding from the original commit to the native
+call before reuse or replay can make it ambiguous. Never supply the latest
+generation to complete a historical result. Diagnostic samples cannot
+drive writes. Historical evidence grants no routing authority.
 
 **Decision for #207.** Keep the current compatibility writer and client
 selection independent of native cutover. For the [AHP 1.0 and 1.1 output

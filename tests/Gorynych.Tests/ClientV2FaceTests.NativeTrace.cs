@@ -157,6 +157,14 @@ public sealed partial class ClientV2FaceTests
                 var evidence = RuntimeSpawnLinks.ResolveEvidence(captured.Select(s => s.Observation), service.Store.Get).Single();
                 Assert.AreEqual(link, evidence.Link);
                 Assert.AreEqual(contentResult ? "tool_call_update.content" : "tool_call_update.rawOutput", evidence.ToolEvidenceSource);
+                // Model the future reliable ingress with the producer's original patches.
+                // Shadow samples above are comparison data only.
+                var original = RuntimeSpawnLinks.ResolveEvidence(expected.Select(json =>
+                    new NativeSessionUpdate(Session, null, JsonNode.Parse(json)!.AsObject())), service.Store.Get).Single();
+                Assert.AreEqual(original, evidence);
+                if (late)
+                    Assert.AreEqual(SpawnOriginResult.Recorded,
+                        RuntimeSpawnLinks.Record(service.Store, creationGeneration, original));
                 await LinkHarness.Until(() => live.Rows.Any(row => Background(row) && (string?)row["state"] == "idle" &&
                     (string?)row["stopReason"] == "end_turn"), "native end independent of steering", 4000).WaitAsync(ct);
                 if (!acknowledged || late)
@@ -255,6 +263,14 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(attemptId, cold.ReportStorage.GetReport(reportId).Delivery?.AttemptId);
         Assert.AreEqual(assignment, cold.Store.Get(child)?.SpawnAssignmentId);
         Assert.AreEqual(creationGeneration, (string?)cold.Store.Get(child)?.SpawnAssignment?["generation"]);
+        var restored = RuntimeSpawnLinks.Restore(cold.Store, child, creationGeneration, Session, Session);
+        if (late)
+        {
+            Assert.AreEqual(new SpawnToolEvidence(new(Session, "spawn", child, assignment), Session,
+                contentResult ? "tool_call_update.content" : "tool_call_update.rawOutput"), restored);
+            Assert.IsNull(cold.Store.ReadSpawnOrigin(child, creationGeneration)!.ParentExecutionId);
+        }
+        else Assert.IsNull(restored);
         var rebuilt = cold.Feed(Session).Journal.ReadModel().ToArray();
         Assert.IsTrue(rebuilt.Any(row => (string?)row["messageId"] == messageId));
         Assert.IsTrue(rebuilt.Any(row => (string?)row["toolCallId"] == "spawn"));
