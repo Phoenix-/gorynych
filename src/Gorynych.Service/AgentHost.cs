@@ -981,6 +981,12 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     /// <summary>The adapter replays a session's history after a mark without taking it (<c>_gorynych/catch_up</c>).</summary>
     public bool CatchesUp => Flag(GorynychProtocol.CapCatchUp);
 
+    internal bool CanPreview(JsonRpcConnection rpc)
+    {
+        lock (linksGate) return links.FirstOrDefault(link => link.Rpc == rpc)?.Info.AgentCapabilities?.Meta?
+            [UpstreamV2Connection.PreviewHistory] is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled;
+    }
+
     /// <summary>The agent keeps nothing durable before a session's first prompt.</summary>
     public bool DraftsNotDurable => Flag(GorynychProtocol.CapDraftsNotDurable);
 

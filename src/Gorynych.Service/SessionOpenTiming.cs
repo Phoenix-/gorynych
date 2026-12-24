@@ -21,6 +21,10 @@ internal sealed class SessionOpenTiming(JsonRpcRequest request, bool v2, Action<
     public string? Agent { get; set; }
     bool import;
     public bool JournalFallback { get; set; }
+    public string? FirstHistory { get; set; }
+    TaskCompletionSource<bool>? responseWritten;
+    internal Task<bool> WaitForResponseAsync() =>
+        (responseWritten ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
     public Action<int> CountFrame => countFrame ??= RecordFrame;
     Action<int>? countFrame;
 
@@ -63,6 +67,7 @@ internal sealed class SessionOpenTiming(JsonRpcRequest request, bool v2, Action<
 
     public void Complete(Exception? error, int responseBytes)
     {
+        responseWritten?.TrySetResult(error is null);
         if (request.Method == GorynychProtocol.MethodRead && !import) return;
         var now = Stopwatch.GetTimestamp();
         if (responseStart != 0)
@@ -84,7 +89,7 @@ internal sealed class SessionOpenTiming(JsonRpcRequest request, bool v2, Action<
         var session = ServiceLog.Field(UpdateMetadata.Text((request.Params as JsonObject)?["sessionId"]));
         var adapter = ServiceLog.Field(Agent);
         var method = v2 ? request.Method + " v2" : request.Method;
-        var route = upstreamOpened ? "upstream open attempted" : live ? "already live" : "no upstream open";
+        var route = FirstHistory ?? (upstreamOpened ? "upstream open attempted" : live ? "already live" : "no upstream open");
         var firstOpen = first ? "; first open since service start" : "";
         var total = now - request.ReceivedAt;
         var line = string.Create(CultureInfo.InvariantCulture,

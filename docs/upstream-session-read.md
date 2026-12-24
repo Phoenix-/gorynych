@@ -96,6 +96,10 @@ in the conductor: the conductor already speaks the read-only contract.
 
 ## Stage 2: catch-up from a cursor (F3)
 
+The implemented [progressive open](service-protocol.md#progressive-opening) uses
+a one-shot read from the start and retains the native replay to cover concurrent
+changes. The persistent cursor optimization below remains a proposal.
+
 After stage 1, and only if a long history makes opens slow enough to matter (measure first).
 
 - Persist the last committed read cursor with the session record (SQLite `sessions`), together

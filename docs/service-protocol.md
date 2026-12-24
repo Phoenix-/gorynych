@@ -223,8 +223,8 @@ client ([adapter-contract.md](adapter-contract.md#2-initialize)).
 | `initialize` | Answers as agent `gorynych`: `loadSession`, `sessionCapabilities.list/resume/close/delete`, and its extension flags in `agentCapabilities._meta`, as ACP's extensibility rules advertise custom capabilities: `gorynych/sessionsChanged: true` (see [List changes](#list-changes)), `gorynych/archive: true` (see [Archive](#archive)) and `gorynych/link: 1` (see [The resumable link](#the-resumable-link)). The result's own top-level `_meta` has the data `gorynych/serviceId` and `gorynych/agents`, the shared v1 steering capability `steering: {supported: true}` ([steering.md](steering.md#the-protocol)), and, deprecated and kept for one release for clients built before the flags moved, the first two flags again. For a scoped connection, the service uses the adapter’s build-time `promptCapabilities` declaration (`image`, `audio`, `embeddedContext`) without starting the harness; an unscoped connection advertises all three as false. At prompt and steering time, the selected session host’s actual negotiated capabilities govern image, audio and embedded resources; unsupported blocks are rejected with `InvalidParams`. Each inline image or audio block is limited to 20 MiB decoded; oversized or malformed base64 is rejected before journaling. Image MIME types are limited to PNG, JPEG, GIF and WebP. No `sessionCapabilities.systemPrompt` yet ([adapter-contract.md](adapter-contract.md#15-open-questions)). |
 | `session/list` | Asks every adapter that can list (following its cursors), merges with the overlay, sorts by `updatedAt`, pages with its own cursor. Each `SessionInfo` carries `_meta["gorynych/agent"]` and `_meta["gorynych/createdAt"]`, and a spawned session also `_meta["gorynych/parentSessionId"]` (absent for a session a client created). A connection scoped to one agent sees only that agent's sessions. Drafts and deleted sessions are left out, and so are archived sessions unless the request has `_meta["gorynych/includeArchived"]: true`; then an archived one carries `_meta["gorynych/archived"]: true`. |
 | `session/new` | Picks the adapter from `_meta["gorynych/agent"]` (else the connection's agent, else `--default-agent`, else the first), adds the peers MCP server to `mcpServers` and, for an adapter that accepts `systemPrompt` in `append` mode, the peer instructions in that field (Claude ACP receives its vendor SDK preset instead) (see [What agents are told](#what-agents-are-told)), forwards, then applies a client's explicit `_meta["gorynych/configOptions"]` and Gorynych's per-agent defaults for the rest, model first, replacing the answer's `configOptions` with what the agent confirmed ([Default session configuration](#default-session-configuration)); records the session as a draft (with the `gorynych/ahpUri` an AHP client gave it), attaches the client, and once its answer is written sends it the current list of commands (below). A client's own `systemPrompt` is refused with `-32602`, here and on `session/load` and `session/resume`: the service does not advertise the capability. The result `_meta` says whether the session's agent steers, `gorynych/steering` ([steering.md](steering.md#the-service)). |
-| `session/load` | Opens the session in the agent, catching the journal up with the agent's own history first ([History made outside Gorynych](#history-made-outside-gorynych); a session the journal has never seen is imported so), replays the service journal as `session/update`, then the current list of commands (below), then attaches the client. Returns the session state (below), with the link's state in `_meta` ([The resumable link](#the-resumable-link)) and whether the session's agent steers (`gorynych/steering`). |
-| `session/resume` | Opens the session in the agent and attaches the client, without replay, after sending it the current list of commands (below). With `_meta["gorynych/replayFrom"]` it first sends what the journal has after a position ([The resumable link](#the-resumable-link)). Returns the session state (below), with the link's state in `_meta` and whether the session's agent steers (`gorynych/steering`). |
+| `session/load` | Replays the service journal as `session/update`, sends the known commands and attaches the client. [Progressive opening](#progressive-opening) can finish the native open in the background. Otherwise the agent's history is imported before replay ([History made outside Gorynych](#history-made-outside-gorynych)). Returns known session state, link state in `_meta` ([The resumable link](#the-resumable-link)) and steering support (`gorynych/steering`). |
+| `session/resume` | Opens the session and attaches the client, without replay, after sending it the current list of commands (below). With `_meta["gorynych/replayFrom"]` it first sends what the journal has after a position ([The resumable link](#the-resumable-link)). A replay from the start can use [progressive opening](#progressive-opening). Returns known session state, link state in `_meta` and steering support (`gorynych/steering`). |
 | `session/prompt` | Waits for the session's running turn (one turn at a time), journals the prompt as `user_message_chunk` with a `messageId` of the service's (shown to the session's other clients), sets the first prompt as a provisional title, forwards. The turn is not cancelled when the client disconnects; stopping it is `session/cancel`. A prompt with `_meta["gorynych/promptId"]` leaves the mark of its end in the journal; during a restart a prompt is refused, not started ([The resumable link](#the-resumable-link)). |
 | `session/cancel` | Forwarded to the agent. A cancel that arrives while its prompt is still on the way (the session being reopened, say) ends that prompt with `cancelled` before it reaches the agent; otherwise prompt and cancel pass one per-session gate, so the agent always sees the cancel after the prompt it stops. |
 | `session/close` | Detaches the client. When no other client has the session open, a draft is discarded (see below); any other session has a running turn that a client's prompt started cancelled, as ACP asks of a close (a service turn and a turn of the agent's own go on), and is unloaded from its agent once it has been idle for `--unload-after` minutes ([Unloading idle sessions](#unloading-idle-sessions)). A client that disconnects without it lets go of its sessions all the same, but cancels nothing. |
@@ -1199,6 +1199,32 @@ metadata remains readable.
   runs. Without any history, the result is the header (without the message count) and
   `Gorynych has no history for this session yet.`
 
+## Progressive opening
+
+For the first viewer of a saved, unloaded Claude ACP, Codex ACP or OMP session,
+`session/load` and resume from the start can answer before the native open finishes.
+This applies to v2 and to v1 clients that can receive notices. An existing live route,
+an outstanding host reattachment, a driver change, a draft, a cursor reconnect or a
+plain resume keeps the usual synchronous path.
+
+1. Replay the bounded journal if it contains turns. Otherwise try a one-shot adapter
+   read. With neither source available, open normally. Failed reads contribute no rows.
+2. Attach the viewer and return the known state. There is one client replay boundary.
+   When the journal came first, reconcile the adapter read after writing the answer.
+   Claude ACP and Codex ACP support this step when negotiated. OMP goes straight to
+   its ordinary open, including its lease check.
+3. While a viewer remains, open the native session in the background. Use the usual
+   history alignment for both imports, including the saved copy and notice for rewritten
+   history. Deliver additions, commands, configuration and any interactivity change
+   as updates. An early answer allows input but does not establish a live route.
+   A prompt or settings change waits for the open gate. A failed background open leaves
+   saved history visible and reports the reason. Reopening retries the native open.
+
+The adapter read and native open are serialized. The latter still requests history
+to cover changes between snapshots. This can cost two upstream replays even though
+the client sees matching messages once. The service logs the initial history source,
+preview time and bytes, and background completion separately.
+
 ## History made outside Gorynych
 
 A session can be continued outside Gorynych: in Codex Desktop or `codex resume`, with
@@ -1337,6 +1363,10 @@ A session may be one a client can watch but not prompt: *read-only*. Why is the 
 the flag, its reason, what the client is told and what a prompt meets are the conductor's, the same
 for any reason and any agent. The first reason is a Codex thread another Codex app holds
 ([Sessions open in another app](#sessions-open-in-another-app)).
+Claude ACP and Codex ACP may also return saved history read-only when the agent rejects
+an unavailable working directory. The reason names the path and there is no
+`gorynych/openElsewhere`. Restoring the directory allows the service to check for a writer
+and catch up on history before enabling input again.
 
 **What the client gets.** `_meta["gorynych/interactivity"]`, `"full"` or `"read-only"` (absent
 means `"full"`, as AHP's `ChatInteractivity`), and with `"read-only"` its reason for a person,

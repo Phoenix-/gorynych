@@ -9,6 +9,7 @@ namespace Gorynych.Service;
 internal sealed partial class UpstreamV2Connection
 {
     const string SessionReadMethod = "_session/read";
+    internal const string PreviewHistory = "gorynych/previewHistory";
     static readonly TimeSpan ReadPoll = TimeSpan.FromSeconds(4);
     internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
     readonly CancellationTokenSource readingStopped = new();
@@ -24,6 +25,7 @@ internal sealed partial class UpstreamV2Connection
         public string? Cursor { get; set; }
         public bool ReplayAtNextOpen { get; set; }
         public bool SeenHolder { get; set; }
+        public bool WaitingForCwd { get; init; }
         public string? ReleaseMark { get; set; }
         public JsonObject? LastTitle { get; set; }
         public readonly SemaphoreSlim Gate = new(1, 1);
@@ -123,6 +125,7 @@ internal sealed partial class UpstreamV2Connection
             if (capabilities["_meta"] is not JsonObject meta)
                 capabilities["_meta"] = meta = new JsonObject();
             meta[GorynychProtocol.CapCatchUp] = true;
+            meta[PreviewHistory] = true;
         }
         return response;
     }
@@ -136,6 +139,20 @@ internal sealed partial class UpstreamV2Connection
             return await AgentRequestAsync(request, ct);
 
         readers.TryGetValue(id, out var existing);
+        if (request.Method == GorynychProtocol.MethodCatchUp && sessionRead &&
+            parameters["_meta"]?[PreviewHistory] is JsonValue flag && flag.TryGetValue<bool>(out var preview) && preview)
+        {
+            // A one-shot replay has no writer, polling loop, live route or reusable release mark.
+            if (existing is not null || openSessions.ContainsKey(id)) return new JsonObject();
+            var snapshot = new ReadOnlyOpen(id, UpdateMetadata.Text(parameters["cwd"]));
+            var batch = await ReadAsync(snapshot, null, ct);
+            try { await PublishReadAsync(snapshot, batch); }
+            finally { if (IsV2) ForgetSession(id); }
+            return new JsonObject { ["_meta"] = new JsonObject
+            {
+                [GorynychProtocol.MetaReplay] = new JsonObject { ["from"] = "start" },
+            } };
+        }
         if (request.Method == GorynychProtocol.MethodCatchUp && sessionRead)
             return existing is null ? new JsonObject() :
                 await existing.ControlAsync(() => CatchUpReaderAsync(existing, parameters, ct), ct);
@@ -175,10 +192,19 @@ internal sealed partial class UpstreamV2Connection
                 if (existing is not null) RetireReader(existing);
                 return opened;
             }
-            catch (JsonRpcException e) when (UpstreamWriterRefusal.Holder(name, e) is { } holder)
+            catch (JsonRpcException e)
             {
-                var reader = new ReadOnlyOpen(id, UpdateMetadata.Text(parameters["cwd"]))
+                var holder = UpstreamWriterRefusal.Holder(name, e);
+                var cwd = UpdateMetadata.Text(parameters["cwd"]);
+                // A missing directory alone does not prevent every harness from resuming.
+                // Only accept the adapter's specific { cwd } refusal, never arbitrary invalid params.
+                if (holder is null && !(name is "claude-acp" or "codex-acp" &&
+                    e.Code == JsonRpcException.InvalidParams && e.ErrorData is JsonObject { Count: 1 } data &&
+                    cwd is not null && UpdateMetadata.Text(data["cwd"]) == cwd &&
+                    Path.IsPathFullyQualified(cwd) && !Directory.Exists(cwd))) throw;
+                var reader = new ReadOnlyOpen(id, cwd)
                 {
+                    WaitingForCwd = holder is null,
                     SeenHolder = writerHeld?.Invoke(id) == true,
                 };
                 var batch = await ReadAsync(reader, cursor: null, ct);
@@ -191,15 +217,15 @@ internal sealed partial class UpstreamV2Connection
                     _ = FollowAsync(reader);
                     return Task.CompletedTask;
                 });
-                return new JsonObject
+                var meta = new JsonObject
                 {
-                    ["_meta"] = new JsonObject
-                    {
-                        [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
-                        [GorynychProtocol.MetaInteractivityReason] = $"This session is open in {holder}. Close it there before prompting here.",
-                        [GorynychProtocol.MetaOpenElsewhere] = holder,
-                    },
+                    [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
+                    [GorynychProtocol.MetaInteractivityReason] = holder is null
+                        ? $"The working directory is unavailable: {cwd}. Restore it before prompting here."
+                        : $"This session is open in {holder}. Close it there before prompting here.",
                 };
+                if (holder is not null) meta[GorynychProtocol.MetaOpenElsewhere] = holder;
+                return new JsonObject { ["_meta"] = meta };
             }
         }
     }
@@ -210,6 +236,8 @@ internal sealed partial class UpstreamV2Connection
     async Task<JsonObject> CatchUpReaderAsync(ReadOnlyOpen reader, JsonObject parameters, CancellationToken ct)
     {
         if (readers.GetValueOrDefault(reader.Id) != reader) return new JsonObject();
+        if (reader.WaitingForCwd && !Directory.Exists(reader.Cwd))
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, "The working directory is still unavailable.");
         if (writerHeld?.Invoke(reader.Id) != false)
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "The upstream history writer has not been confirmed free.");
         var replayFrom = parameters["_meta"]?[GorynychProtocol.MetaReplayFrom] as JsonObject;
@@ -348,11 +376,12 @@ internal sealed partial class UpstreamV2Connection
 
     async Task<bool> PollReaderAsync(ReadOnlyOpen reader, CancellationToken ct)
     {
+        if (reader.WaitingForCwd && !Directory.Exists(reader.Cwd)) return false;
         var held = writerHeld?.Invoke(reader.Id);
         if (held == true) reader.SeenHolder = true;
         // A refusal can be more authoritative than a probe that never
         // identified the holder. A later absence alone cannot clear it.
-        if (held == false && reader.SeenHolder)
+        if (held == false && (reader.WaitingForCwd || reader.SeenHolder))
         {
             var meta = new JsonObject { [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityFull };
             // This mark names the already published batch on this connection.

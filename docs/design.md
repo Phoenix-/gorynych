@@ -137,6 +137,11 @@ flowchart LR
   (replayed by `session/load`), the overlay (archive flags, names given at spawn, tombstones,
   parent links), the router for questions between sessions, and the idle unload. Everything
   particular to an agent sits behind the [adapter contract](adapter-contract.md).
+  [Progressive opening](service-protocol.md#progressive-opening) separates displaying a
+  conversation from taking its writer. The journal supplies the first available history,
+  an optional adapter read reconciles stored turns, and a native open establishes the
+  authoritative state for interaction. OMP skips the adapter read. The normal open gate
+  still orders prompts and configuration changes behind native recovery.
 - **Adapters are ACP agents.** An external one is an executable that speaks ACP over stdio
   (`kimi acp`); an own one (Claude and Codex) is an assembly with an ACP interface over an
   in-memory link, so moving it into its own process means only wrapping it in JSON-RPC.
