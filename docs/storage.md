@@ -32,6 +32,7 @@ The tables specify logical keys and indexed fields. Open or evolving payloads st
 |---|---|
 | `sessions` | Session ID; agent, cwd, timestamps, title/source, parent, draft/deleted/archived flags, and remaining overlay JSON: hold, peer token, host ownership/cursors/prompts, configuration, AHP URI and flags. Index list and parent queries. |
 | `spawn_assignments` | Assignment ID, unique child, generation, parent, status, delivery, revision and payload including initial prompt/approval, cancellation and pending notices. Commit creation and session/draft changes together. Preserve the session's assignment identity after eligible payload eviction. |
+| `spawn_origins` | Original child, generation, parent and assignment, with optional proven root route, parent execution and native tool ID with source. Retained independently of assignment payloads. |
 | `assignment_operations` | `(source, assignment_id, operation_id)`; generation, expected revision, actor, outcome, summary fingerprint, report ID and exact result JSON. Index assignment and expected revision. Reject the same operation ID with different arguments. |
 | `mailbox_entries` | Sequence and unique message ID; sender, recipient, delivery/claim state, creation time, logical UTF-8 bytes and full message JSON including reply, steer and peer settlement state. Index recipient/sequence and pending/claim queries. |
 | `mailbox_state` | Singleton next sequence, trimmed-through watermark and peer mailbox incarnation; never infer an incarnation from an empty table or reuse a sequence. |
@@ -58,6 +59,31 @@ Mailbox retains at most 5,000 entries, 32 MiB of logical UTF-8 entry data, and 9
 Keep up to 64 operation receipts per assignment across generations, evicting by expected revision and then operation ID in the transaction recording a new receipt. A retry after eviction is not guaranteed idempotent and must still fail stale revision/generation checks. Preserve sent-only notice eviction, active assignment capacity, machine receipt retry windows and hold-notice exceptions; do not drop unresolved receipt ledgers with mailbox history.
 
 Do not age-prune session overlays. Keep archived records, deleted tombstones, service-owned titles, parent links, holds, peer tokens, host recovery fields and pending obligations. Native archive is authoritative where exposed, but the current `Archived` overlay is needed where it is not. Keep current closed-draft cleanup. A future pruning rule must first prove every removed field reconstructible and no live host, tombstone, pending work or retained reference exists.
+
+### Spawn creation evidence
+
+Schema 5 adds `spawn_origins` and keeps minimum reader 2. A new spawn records
+its identity in the transaction that commits the child and assignment. The
+assignment ID identifies this creation operation. The original generation stays
+fixed across continuations. A prior writer may have created or reopened an
+assignment without recording its origin. Leave these cases unknown, including
+spawns made during rollback. No transcript or assignment scan fills them in.
+
+Runtime may later supply the root session ID (`ParentRoute`), a proven execution
+ID or a native tool call ID paired with its evidence source. The direct parent
+is always `ParentId`. `TryRecordSpawnOrigin` fills missing fields only. An exact
+repeat or subset returns `AlreadyRecorded`. A conflicting value rejects the
+whole update. Insufficient evidence returns `Unknown`. Storage errors surface as
+I/O failures. No text, timestamp or host attachment establishes a link.
+
+After physical deletion, both the child and assignment IDs can be reused.
+`ReadSpawnOrigin(childId)` follows the current child record. For historical
+evidence use `ReadSpawnOrigin(childId, originalGeneration)`. Foreign keys release
+each retention reference on physical removal of that session. A parent record
+present at creation keeps the evidence after child removal and vice versa.
+The final release deletes the row. A retained tombstone still counts as a
+record. The row carries no prompts, credentials or permissions. Reading it
+never recreates a session or authorizes routing.
 
 ## Per-domain cutover
 

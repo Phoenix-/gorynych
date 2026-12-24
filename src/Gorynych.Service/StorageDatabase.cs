@@ -4,7 +4,7 @@ namespace Gorynych.Service;
 
 internal static class StorageDatabase
 {
-    internal const int SchemaVersion = 4;
+    internal const int SchemaVersion = 5;
     static readonly Lazy<bool> Provider = new(() =>
     {
         SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
@@ -149,6 +149,25 @@ internal static class StorageDatabase
                     CREATE TABLE ui_legacy_aliases (project TEXT NOT NULL, legacy_id TEXT NOT NULL, payload_json TEXT NOT NULL,
                         PRIMARY KEY(project, legacy_id));
                     PRAGMA user_version=4;
+                    """, transaction);
+                if (version < 5) Execute(db, """
+                    CREATE TABLE spawn_origins (
+                        child_id TEXT NOT NULL, generation TEXT NOT NULL, parent_id TEXT NOT NULL, assignment_id TEXT NOT NULL,
+                        current_child TEXT UNIQUE REFERENCES sessions(session_id) ON DELETE SET NULL,
+                        retained_parent TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
+                        parent_route TEXT, execution_id TEXT, tool_id TEXT, tool_source TEXT,
+                        PRIMARY KEY(child_id, generation),
+                        CHECK(current_child IS NULL OR current_child = child_id),
+                        CHECK(retained_parent IS NULL OR retained_parent = parent_id),
+                        CHECK((tool_id IS NULL) = (tool_source IS NULL))
+                    );
+                    CREATE INDEX spawn_origins_parent ON spawn_origins(retained_parent);
+                    CREATE TRIGGER release_spawn_origin AFTER UPDATE OF current_child, retained_parent ON spawn_origins
+                    WHEN NEW.current_child IS NULL AND NEW.retained_parent IS NULL
+                    BEGIN
+                        DELETE FROM spawn_origins WHERE child_id=NEW.child_id AND generation=NEW.generation;
+                    END;
+                    PRAGMA user_version=5;
                     """, transaction);
                 transaction.Commit();
             }
