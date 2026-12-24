@@ -2276,8 +2276,24 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (UpdateMetadata.Text(content[index]?["type"]) == "session" &&
                     client.Subagents.RootOf(UpdateMetadata.Text(content[index]?["sessionId"]) ?? "") != SessionId)
                     content.RemoveAt(index);
-        if (SubagentRouting.Announcement(update) is not null && update["state"] is JsonObject childState)
+        var announcedChild = false;
+        if (SubagentRouting.Announcement(update) is { } childId && update["state"] is JsonObject childState)
+        {
             FilterV2Background(client, childState);
+            foreach (var header in BackgroundTerminalHeaders(childState))
+            {
+                if (client.Subagents.RootOf(childId) is null)
+                {
+                    // Establish the route before sending the child's first terminal.
+                    // Refresh the parent's state only after the child snapshot below.
+                    var announcement = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = childId };
+                    if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(announcement, target), batch)) return false;
+                    announcedChild = client.Subagents.Announce(target, childId, SessionId);
+                }
+                if (client.Subagents.RootOf(childId) != SessionId ||
+                    !await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(header, childId), batch)) return false;
+            }
+        }
         var isState = UpdateMetadata.Text(update["sessionUpdate"]) == "state_update";
         if (isState)
         {
@@ -2286,12 +2302,14 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 SetKnownV2Background(update, known.DeepClone().AsArray());
             FilterV2Background(client, update);
             if (!client.RememberV2State(target, update) && update["stopReason"] is null && !snapshot) return true;
+            foreach (var header in BackgroundTerminalHeaders(update))
+                if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(header, target), batch)) return false;
         }
         var sent = true;
         foreach (var part in SessionMessageProjection.Project(update, target, client.TakesSubagents && target == SessionId))
             if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(part, target), batch)) { sent = false; break; }
         if (sent && SubagentRouting.Announcement(update) is { } child &&
-            client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId) &&
+            (announcedChild || client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId)) &&
             !history && !snapshot)
             await SendV2UpdateAsync(client, CurrentV2State(), batch: batch);
         if (isState && target == SessionId)

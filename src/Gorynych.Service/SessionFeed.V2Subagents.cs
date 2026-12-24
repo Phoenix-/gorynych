@@ -24,13 +24,13 @@ internal sealed partial class SessionFeed
         finally { gate.Release(); }
     }
 
-    // The v2 face folds display terminals into tool text. It can only put
-    // entities it announced as such in the standard background list.
+    // A terminal can be introduced with just its ID. A subagent requires an
+    // established route on this connection before the client can address it.
     void FilterV2Background(ClientConnection client, JsonObject update)
     {
         bool CanList(JsonNode? item) => UpdateMetadata.Text(item?["type"]) switch
         {
-            "terminal" => false,
+            "terminal" => !string.IsNullOrWhiteSpace(UpdateMetadata.Text(item?["terminalId"])),
             "subagent" => client.Subagents.RootOf(UpdateMetadata.Text(item?["sessionId"]) ?? "") == SessionId,
             _ => true,
         };
@@ -42,6 +42,20 @@ internal sealed partial class SessionFeed
             var known = new JsonArray(background.Where(CanList).Select(item => item?.DeepClone()).ToArray());
             if (known.Count > 0) SetKnownV2Background(update, known);
         }
+    }
+
+    // Resume can skip history or start after the terminal's first frame.
+    // An ID-only ACP patch introduces the entity without replacing any output,
+    // command, cwd or exit status the client already has.
+    static IEnumerable<JsonObject> BackgroundTerminalHeaders(JsonObject state)
+    {
+        var items = state["background"] as JsonArray ??
+            state["_meta"]?[GorynychProtocol.MetaBackgroundKnown] as JsonArray;
+        if (items is null) yield break;
+        foreach (var item in items)
+            if (UpdateMetadata.Text(item?["type"]) == "terminal" &&
+                UpdateMetadata.Text(item?["terminalId"]) is { Length: > 0 } id)
+                yield return new JsonObject { ["sessionUpdate"] = "terminal_update", ["terminalId"] = id };
     }
 
     static void SetKnownV2Background(JsonObject update, JsonArray list)

@@ -337,6 +337,11 @@ internal sealed partial class SessionFeed
                     }
                 if (foreground is not null)
                 {
+                    foreach (var header in BackgroundTerminalHeaders(foreground))
+                    {
+                        await stateBatch.AddAsync(AcpMethods.Client.SessionUpdate, Notification(header));
+                        if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
+                    }
                     await stateBatch.AddAsync(AcpMethods.Client.SessionUpdate, Notification(foreground));
                     if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
                     if (configuration is not null)
