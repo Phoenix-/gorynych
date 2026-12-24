@@ -72,6 +72,17 @@ internal sealed partial class UpstreamV2Connection
     {
         readonly Lock gate = new();
         readonly HashSet<string> children = new(StringComparer.Ordinal);
+        // Only PublishReadAsync consumes these markers, in batch order. Preview
+        // does not establish a live route, and a previous read may have ended.
+        readonly HashSet<string> finished = new(StringComparer.Ordinal);
+        internal string? Owner(string id) => id == root ? null : root;
+        internal bool IsHistory(string id, JsonObject update)
+        {
+            if (UpdateMetadata.Text(update["sessionUpdate"]) != "replay_complete")
+                return !finished.Contains(id);
+            finished.Add(id);
+            return false;
+        }
         bool discard;
         public List<JsonObject> Updates { get; } = [];
         public string? Cursor { get; set; }
@@ -340,7 +351,7 @@ internal sealed partial class UpstreamV2Connection
                         reader.LastTitle = row.DeepClone().AsObject();
                     }
                 }
-                await ForwardNotificationAsync(Update, update);
+                await ForwardNotificationAsync(Update, update, batch);
             }
         }
         finally { root?.EndReplay(); }

@@ -504,7 +504,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
             var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
-            ObserveBinding?.Invoke(new(sessionId, legacyMessageId, exchange.NativeMessageId, exchange.Interval));
+            if (ObserveBinding is { } binding)
+                NotifyObserver(binding, new(sessionId, legacyMessageId, exchange.NativeMessageId, exchange.Interval));
             var result = UpstreamV2Projection.PromptResult(idle);
             if (receipt is not null && UpdateMetadata.Text(idle["stopReason"]) == "end_turn" &&
                 Guid.TryParseExact(exchange.NativeMessageId, "D", out var native) &&
@@ -563,7 +564,13 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         await ForwardNotificationAsync(method, args);
     }
 
-    async Task ForwardNotificationAsync(string method, JsonNode? args)
+    static void NotifyObserver<T>(Action<T> observer, T value)
+    {
+        try { observer(value); }
+        catch (Exception e) { ServiceLog.Warn($"Native observer failed: {e.GetType().Name}"); }
+    }
+
+    async Task ForwardNotificationAsync(string method, JsonNode? args, ReadBatch? batch = null)
     {
         if (method == Update && UpdateMetadata.Text(args?["sessionId"]) is { } titleSession &&
             UpdateMetadata.Text(args?["update"]?["sessionUpdate"]) == "session_info_update" &&
@@ -577,15 +584,15 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (UpdateMetadata.Text(args?["sessionId"]) is not { } id || args?["update"] is not JsonObject update) return;
         if (!v2Steering)
         {
-            await ProjectUpdateAsync(id, update);
+            await ProjectUpdateAsync(id, update, batch);
             return;
         }
         await projectionGate.WaitAsync();
-        try { await ProjectUpdateAsync(id, update); }
+        try { await ProjectUpdateAsync(id, update, batch); }
         finally { projectionGate.Release(); }
     }
 
-    async Task ProjectUpdateAsync(string id, JsonObject update)
+    async Task ProjectUpdateAsync(string id, JsonObject update, ReadBatch? batch)
     {
         var owner = subagents.RootOf(id);
         var session = Session(id);
@@ -593,15 +600,18 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var subscription = Shadow?.Current;
         if (ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {
-            var (history, interval) = session.ObserveInterval(update, ownerReplaying, subscription?.Attachment);
-            subscription?.Publish(new(id, owner, update.DeepClone().AsObject())
+            var observedOwner = batch is null ? owner : batch.Owner(id);
+            var (history, interval) = session.ObserveInterval(update, ownerReplaying, subscription?.Attachment,
+                batch?.IsHistory(id, update));
+            subscription?.Publish(new(id, observedOwner, update.DeepClone().AsObject())
             {
                 History = history, ForegroundInterval = interval,
             });
-            ObserveNative?.Invoke(new(id, owner, update.DeepClone().AsObject())
-            {
-                History = history, ForegroundInterval = interval,
-            });
+            if (ObserveNative is { } observer)
+                NotifyObserver(observer, new(id, observedOwner, update.DeepClone().AsObject())
+                {
+                    History = history, ForegroundInterval = interval,
+                });
         }
         if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
         {

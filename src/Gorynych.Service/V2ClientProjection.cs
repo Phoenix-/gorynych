@@ -23,7 +23,7 @@ internal static class V2ClientProjection
         GorynychProtocol.MetaPromptId, GorynychProtocol.MetaPrompts, GorynychProtocol.MetaTurn,
         GorynychProtocol.MetaAgentTurn, GorynychProtocol.MetaStopReason, GorynychProtocol.MetaError,
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
-        GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState,
+        GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState, Hosts.NativeHostShadow.Key,
         GorynychProtocol.MetaBackgroundWork, GorynychProtocol.MetaBackgroundKnown,
         GorynychProtocol.MetaSubagentSnapshot, GorynychProtocol.MetaSubagentLiveState, "gorynych/v1Diff", JournalTerminalDelta.Marker,
     ];
@@ -79,6 +79,8 @@ internal static class V2ClientProjection
     static JsonObject? Update(JsonObject model, bool history, bool native)
     {
         var kind = UpdateMetadata.Text(model["sessionUpdate"]);
+        // The compatibility bridge expands tool chunks, but retains compaction deltas.
+        if (!native && kind == "tool_call_content_chunk") return null;
         if (kind is null || !HistoryKinds.Contains(kind) &&
             (history || kind is not ("session_info_update" or "usage_update" or "available_commands_update" or "config_option_update" or "notice" or "state_update" or "replay_complete") &&
                 !kind.StartsWith('_')))

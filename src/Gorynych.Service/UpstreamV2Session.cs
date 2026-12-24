@@ -140,7 +140,7 @@ internal sealed class UpstreamV2Session
     // Sample before down-conversion. A replay boundary belongs to its own route.
     // Repeated active snapshots describe one interval. The closing idle belongs
     // to that interval, subsequent background-only idle snapshots do not.
-    internal (bool History, Guid? Interval) ObserveInterval(JsonObject row, bool ownerReplaying, Guid? attachment = null)
+    internal (bool History, Guid? Interval) ObserveInterval(JsonObject row, bool ownerReplaying, Guid? attachment = null, bool? stagedHistory = null)
     {
         lock (gate)
         {
@@ -150,7 +150,7 @@ internal sealed class UpstreamV2Session
                 observedInterval = null;
             }
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
-            if (kind == "replay_complete" || !replayComplete && (replay is not null || ownerReplaying))
+            if (kind == "replay_complete" || (stagedHistory ?? (!replayComplete && (replay is not null || ownerReplaying))))
             {
                 observedInterval = null;
                 return (kind != "replay_complete", null);

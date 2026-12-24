@@ -22,6 +22,11 @@ public sealed class NativeV2ProjectionTests
         var native = new NativeSessionUpdate("child", "owner", update);
         AssertCopy(update, V2ClientProjection.Update(native, history: false));
         AssertCopy(update, V2ClientProjection.Update(native, history: true));
+        if ((string?)update["sessionUpdate"] == "tool_call_content_chunk")
+        {
+            Assert.IsNull(V2ClientProjection.Update(update, history: false));
+            Assert.IsNull(V2ClientProjection.Update(update, history: true));
+        }
     }
 
     [TestMethod]

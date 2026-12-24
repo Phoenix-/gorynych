@@ -542,9 +542,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request);
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
-        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId);
+        var shadow = hello.NativeShadow && conductor.WantsNativeShadow && Name is "claude-acp" or "codex-acp";
+        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId, shadow);
         var phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        var request = InitializeParams(hello.NativeShadow && conductor.WantsNativeShadow && Name is "claude-acp" or "codex-acp");
+        var request = InitializeParams(shadow);
         var init = await rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, request, ct);
         var initializeElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
         var reattached = init.Meta?[GorynychProtocol.MetaHost]?["reattached"] is JsonValue r && r.TryGetValue<bool>(out var back) && back;

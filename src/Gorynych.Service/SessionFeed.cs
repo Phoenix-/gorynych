@@ -2315,14 +2315,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             replayed is null || !replayed.Add(child) ||
             await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" }, target: child, batch: batch);
 
+        // Reserve the exact parent and root before any child association reaches the wire.
+        var needsIntroduction = false;
+        if (native && UpdateMetadata.Text(update["sessionUpdate"]) == "subagent_update")
+        {
+            if (SubagentRouting.Announcement(update) is not { Length: > 0 } candidate) return false;
+            needsIntroduction = client.Subagents.RootOf(candidate) is null;
+            if (!client.Subagents.Announce(target, candidate, SessionId)) return false;
+        }
         var announcedChild = false;
         if (SubagentRouting.Announcement(update) is { } childId && update["state"] is JsonObject childState)
         {
             FilterV2Background(client, childState);
             foreach (var header in BackgroundTerminalHeaders(childState))
             {
-                if (client.Subagents.RootOf(childId) is null)
+                if (needsIntroduction || client.Subagents.RootOf(childId) is null)
                 {
+                    needsIntroduction = false;
                     // Establish the route before sending the child's first terminal.
                     // Refresh the parent's state only after the child snapshot below.
                     var announcement = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = childId };

@@ -193,6 +193,23 @@ public sealed partial class ClientV2FaceTests
             await using var caller = await TestClient.ConnectAsync(service);
             await caller.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
             service.Store.Update(Session, "a", row => row.Draft = false);
+            var feed = service.Feed(Session);
+            using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                await feed.ForwardGate.WaitAsync(ct);
+                try
+                {
+                    var waiting = service.SubmitInsertOnlyAsync(Session,
+                        [new TextContent { Text = "same" }], "first", cancelled.Token);
+                    await LinkHarness.Until(() => feed.HasSteeringInFlight, "steer waiting for admission").WaitAsync(ct);
+                    cancelled.Cancel();
+                    await Assert.ThrowsAsync<OperationCanceledException>(() => waiting);
+                }
+                finally { feed.ForwardGate.Release(); }
+            }
+            await Assert.ThrowsAsync<JsonRpcException>(() => service.SubmitInsertOnlyAsync(Session,
+                [new ImageContent { Data = "AA==", MimeType = "image/png" }], "first", ct));
+            Assert.AreEqual(0, attempts);
             Assert.AreEqual(Conductor.InsertOutcome.PromptRequired, (await Submit(service, "first")).Outcome);
             refuse = false;
             var first = await Submit(service, "first");

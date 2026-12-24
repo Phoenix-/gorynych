@@ -14,6 +14,38 @@ internal sealed class NativeHostShadow
 
     // No waiting on a slow diagnostic consumer on the projection path. A skipped
     // sample consumes its number. The next delivered sample exposes the gap.
+    internal sealed class Receiver(Action<NativeHostSample> observe)
+    {
+        readonly Queue<NativeHostSample> queue = new();
+        bool draining;
+
+        internal void Offer(NativeHostSample sample)
+        {
+            lock (queue)
+            {
+                if (queue.Count >= 32) return;
+                queue.Enqueue(sample);
+                if (draining) return;
+                draining = true;
+            }
+            _ = Task.Run(Drain);
+        }
+
+        void Drain()
+        {
+            while (true)
+            {
+                NativeHostSample sample;
+                lock (queue)
+                {
+                    if (!queue.TryDequeue(out sample)) { draining = false; return; }
+                }
+                try { observe(sample); }
+                catch (Exception e) { ServiceLog.Warn($"Native comparison failed: {e.GetType().Name}"); }
+            }
+        }
+    }
+
     internal sealed class Subscription
     {
         internal Guid Attachment { get; } = Guid.NewGuid();

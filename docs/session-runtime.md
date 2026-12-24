@@ -69,7 +69,7 @@ authenticated link. No public client, journal, host replay buffer or session
 state consumes this stream. No observer is configured by the service CLI.
 
 Each attachment has its own ID and a sequence starting at one. A bounded
-queue drops samples on overflow without blocking the adapter. Compare only
+queue at each end drops samples on overflow. A single worker delivers conductor callbacks outside the RPC reader. Compare only
 contiguous segments within one attachment and require an independent final
 count or boundary to detect a missing suffix. Delivery relative to ordinary
 notifications is asynchronous. Neither arrival time nor sample sequence
@@ -98,6 +98,57 @@ completed, explicitly named Gorynych spawn with an unambiguous result and
 matching parent, child and assignment. Display titles, plain transcript text
 and approval IDs are insufficient. Conflicts produce no link. This read-only
 query does not create assignments or change the current AHP presentation.
+
+## Combined trace and cutover decision
+
+[NativeTraceAcrossHostLossAndColdRebuild](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
+crosses the real host link with a scripted ACP v2 producer. The eight cases
+vary the compatibility journal writer, whether the producer's Steer reply
+arrives before host loss and whether Coordination records a final report
+delivery result before restart. The two acknowledgements are independent.
+A real prompt starts the execution. The producer counts prompt and steering
+requests separately. A concurrent client attaches to the same parent with
+and without replay. The test compares all seven source patches, including
+an explicit null and the two different chunk kinds, against observations
+taken before conversion.
+
+| Evidence | Live and attach without history | Full replay before loss | Rebuild from deliberately sparse history |
+|---|---|---|---|
+| Tool and child | Live patches join the committed assignment. An attachment without history gets no historical tool | The two patches still identify the tool, child and assignment | The child record and completed tool survive separately. No proven edge remains |
+| Background | The terminal is introduced before the first reference. Native idle closes the observed interval | The current monitor is still addressable | A replacement producer reports an empty list. No monitor is inferred from old history |
+| Content | Tool content expands on the compatibility path. The compaction delta appears once | Tool content and the single compaction delta survive | The producer omits both. Missing content cannot be reconstructed |
+| Client Steer | A withheld reply leaves the service handoff pending | Observing history does not redispatch | Retaining receipts within the window returns the original ID and either injected or uncertain, including after host replacement |
+| Report Steer | A separate delivery claim is seeded after host replacement | No prior report is part of this replay | The same message ID and text give uncertain after dispatch alone and completed after durable settlement. The attempt ID survives in both cases |
+
+The fixture creates the child relationship directly through SessionStore and
+uses a real ReportStore claim, capture and dispatch transition. It does not
+launch a second harness or send a report through MCP. For cold recovery it
+replaces the cache from an empty HistoryCatchUp basis, clears both host
+cursors and keeps the receipt sidecar and Coordination database. This is a
+controlled loss experiment. Compare with the storage investigation in
+`terra/journal-cold-rebuild` at `ea86f83`, especially JournalObligationTests.
+The test does not run an AHP client or prove arbitrary transcript fidelity.
+
+**Foreground discrepancy.** With the reply withheld the native producer
+reports idle while the compatibility client can still show running with
+the correct background list. SessionFeed suppresses upstream idle for a
+conductor-owned prompt and OnTurnEndedAsync defers settlement while steering
+is in flight. Preserve both the observed native end and the outstanding
+delivery decision. Do not infer either from the other. The acknowledged
+control checks idle with the monitor still listed.
+
+**Decision for #207.** Keep the current compatibility writer and client
+selection independent of native cutover. For the [AHP 1.0 and 1.1 output
+requirements](session-event-sufficiency.md), persist the verified join of
+the parent route, execution, tool call, child and assignment before the only
+supporting patch can be evicted. Preserve ordered submissions and the native
+message binding independently of the visible echo. Preserve report and
+attempt identity through final settlement. A queue slot, tool title, matching
+text or a surviving parent ID cannot supply these facts. A missing edge must
+remain unknown. Validate a compatible reader and reconstruction of these
+facts before enabling the dependent projection. This experiment establishes
+a retention requirement, not a particular new journal encoding.
+
 
 ## Retry and host replacement
 

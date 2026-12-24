@@ -243,6 +243,79 @@ public sealed class UpstreamSessionReadTests
         }
     }
 
+    [TestMethod]
+    public async Task RepeatedNativePreviewsUsePerChildReplayBoundariesEvenWhenAnObserverThrows()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = limit.Token;
+        var observed = new ConcurrentQueue<NativeSessionUpdate>();
+        var bindings = new ConcurrentQueue<NativePromptBinding>();
+        var adapter = new ScriptedAdapter("codex-acp", async (agent, request, token) =>
+        {
+            Task Emit(string id, string json) => agent.Rpc.SendNotificationAsync("session/update",
+                new JsonObject { ["sessionId"] = id, ["update"] = JsonNode.Parse(json) });
+            const string done = """{"sessionUpdate":"replay_complete"}""";
+            switch (request.Method)
+            {
+                case "initialize": return ReadInitialization(true);
+                case "_session/read":
+                    await Emit(Session, """{"sessionUpdate":"subagent_update","sessionId":"child","title":"Worker"}""");
+                    await Emit(Session, done);
+                    await Emit("child", """{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"old"}}""");
+                    await Emit("child", done);
+                    await Emit("child", """{"sessionUpdate":"state_update","state":"idle"}""");
+                    return new JsonObject();
+                case "session/resume":
+                    await Emit(Session, done);
+                    return new JsonObject { ["sessionId"] = Session };
+                case "session/prompt":
+                    await Emit(Session, """{"sessionUpdate":"user_message_chunk","messageId":"u","content":{"type":"text","text":"hello"}}""");
+                    await Emit(Session, """{"sessionUpdate":"state_update","state":"running"}""");
+                    await Emit(Session, """{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}""");
+                    return new JsonObject { ["messageId"] = "u" };
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method);
+            }
+        });
+        await using var instance = UpstreamV2Adapter.Project(await adapter.StartAsync(ct), adapter.Name,
+            holder: _ => false, observeNative: row =>
+            {
+                observed.Enqueue(row);
+                if ((string?)row.Update["sessionUpdate"] == "replay_complete") throw new InvalidOperationException();
+            }, observeBinding: binding => { bindings.Enqueue(binding); throw new InvalidOperationException(); });
+        await using var rpc = new JsonRpcConnection(instance.Input, instance.Output, "preview observations");
+        rpc.NotificationHandler = (_, _) => Task.CompletedTask;
+        rpc.Start();
+        await rpc.SendRequestAsync("initialize", JsonNode.Parse("""
+            {"protocolVersion":1,"clientInfo":{"name":"preview","version":"1"},"clientCapabilities":{}}
+            """), ct);
+        for (int i = 0; i < 2; i++)
+        {
+            await rpc.SendRequestAsync(GorynychProtocol.MethodCatchUp, new JsonObject
+            {
+                ["sessionId"] = Session, ["cwd"] = Cwd,
+                ["_meta"] = new JsonObject { [UpstreamV2Connection.PreviewHistory] = true },
+            }, ct);
+            var rows = observed.ToArray();
+            Assert.HasCount(5, rows);
+            Assert.IsTrue(rows[0].History);
+            Assert.IsFalse(rows[1].History);
+            Assert.IsTrue(rows.Skip(2).All(r => r.OwnerSessionId == Session && r.SessionId == "child"));
+            Assert.IsTrue(rows[2].History);
+            Assert.IsFalse(rows[3].History);
+            Assert.IsFalse(rows[4].History);
+            observed.Clear();
+        }
+        await rpc.SendRequestAsync("session/load", new JsonObject
+            { ["sessionId"] = Session, ["cwd"] = Cwd, ["mcpServers"] = new JsonArray() }, ct);
+        var reply = await rpc.SendRequestAsync("session/prompt", new JsonObject
+        {
+            ["sessionId"] = Session,
+            ["prompt"] = JsonNode.Parse("""[{"type":"text","text":"hello"}]"""),
+        }, ct);
+        Assert.AreEqual("end_turn", (string?)reply?["stopReason"]);
+        Assert.AreEqual("u", bindings.Single().NativeMessageId);
+    }
+
     static JsonObject ReadInitialization(bool v2 = false)
     {
         var init = new JsonObject

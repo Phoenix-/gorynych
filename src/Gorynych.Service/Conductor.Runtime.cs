@@ -40,11 +40,27 @@ public sealed partial class Conductor
             feed.Journal.AbandonPromptReceipt(receiptKey, id);
             return new(InsertOutcome.RouteChanged, id);
         }
-        // Never clear a reservation on an exception. The producer may already
-        // have accepted the message when the response or local publication failed.
-        var result = await InsertMessageCoreAsync(new InsertRequest(sessionId, blocks, id,
-            new RuntimeInsertOrigin(), InsertIdleBehavior.PromptRequired, IdempotencyKey: receiptKey),
-            use, route.Rpc, ct);
+        // The admission callback runs under ForwardGate immediately before the
+        // write. From that point a failed call can have reached the producer.
+        var admitted = false;
+        InsertResult result;
+        try
+        {
+            result = await InsertMessageCoreAsync(new InsertRequest(sessionId, blocks, id,
+                new RuntimeInsertOrigin(), InsertIdleBehavior.PromptRequired, IdempotencyKey: receiptKey),
+                use, route.Rpc, ct, canForward: () => admitted = true);
+        }
+        catch when (!admitted)
+        {
+            feed.Journal.AbandonPromptReceipt(receiptKey, id);
+            throw;
+        }
+        if (!admitted && result.Outcome == InsertOutcome.Uncertain)
+        {
+            feed.Journal.AbandonPromptReceipt(receiptKey, id);
+            ct.ThrowIfCancellationRequested();
+            return new(InsertOutcome.RouteChanged, id);
+        }
         if (result.Outcome == InsertOutcome.Injected)
             feed.Journal.UpdatePromptReceipt(receiptKey, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Handed);
         else if (result.Outcome is InsertOutcome.RouteChanged or InsertOutcome.Refused or InsertOutcome.PromptRequired)

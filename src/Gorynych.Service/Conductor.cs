@@ -155,7 +155,8 @@ public sealed partial class Conductor : IAsyncDisposable
 {
     internal Func<Task>? BeforeMachineMessageUseForTests { get; set; }
     readonly ConductorOptions options;
-    internal bool WantsNativeShadow => options.ObserveNative is not null;
+    readonly NativeHostShadow.Receiver? nativeReceiver;
+    internal bool WantsNativeShadow => nativeReceiver is not null;
     readonly Dictionary<string, AgentHost> agents = new(StringComparer.Ordinal);
     readonly SessionStore store;
     readonly UiMetadataStore uiMetadata;
@@ -250,6 +251,7 @@ public sealed partial class Conductor : IAsyncDisposable
     public Conductor(ConductorOptions options, IEnumerable<IAgentAdapter> adapters)
     {
         this.options = options;
+        if (options.ObserveNative is { } observe) nativeReceiver = new(observe);
         Directory.CreateDirectory(options.DataDirectory);
         journalDirectory = Path.Combine(options.DataDirectory, "journal");
         Directory.CreateDirectory(journalDirectory);
@@ -1798,18 +1800,15 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // ---------------------------------------------------------------- from agents
 
-    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null)
+    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null, bool nativeShadow = false)
     {
         if (method == GorynychProtocol.MethodHostState)
         {
             if (@params?["_meta"]?[NativeHostShadow.Key] is JsonObject sample)
             {
-                if (sourceHostId is not null && options.ObserveNative is { } observe &&
+                if (nativeShadow && source is { IsClosed: false } && sourceHostId is not null && nativeReceiver is not null &&
                     NativeHostShadow.Decode(host.Name, sourceHostId, sample) is { } decoded)
-                {
-                    try { observe(decoded); }
-                    catch (Exception e) { ServiceLog.Warn($"Native comparison failed: {e.GetType().Name}"); }
-                }
+                    nativeReceiver.Offer(decoded);
                 return;
             }
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
