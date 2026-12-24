@@ -1892,7 +1892,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (method == GorynychProtocol.MethodSteerAccepted)
         {
-            if (@params is JsonObject record) await OnSteerAcceptedAsync(record, source);
+            if (@params is JsonObject record) await OnSteerAcceptedAsync(record, source, sourceHostId);
             return;
         }
         var sessionId = (string?)@params?["sessionId"];
@@ -4278,6 +4278,15 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task<SessionFeed.JournaledSteer> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId,
         string? hostSeq, ClientConnection? except, JournalUpdateFormat.InsertionDetails insertion, SteerJournalCallback? callback)
     {
+        // Both the numbered host event and the response-only path carry trusted
+        // conductor provenance. Commit acceptance before any transcript side effect.
+        if (steering.Meta?[SteerMailboxMeta] is JsonObject provenance &&
+            provenance[GorynychProtocol.MetaReportDelivery] is JsonObject delivery &&
+            TextOf(provenance[GorynychProtocol.MetaOrigin]) == "report" &&
+            TextOf(delivery["reportId"]) is { } reportId && messageId == "report-" + reportId &&
+            TextOf(delivery["attemptId"]) is { } attempt)
+            RecordReportSteerAcceptance(reportId, steering.SessionId, attempt, hostSeq);
+
         var blocks = new List<JsonObject>(steering.Prompt.Count);
         foreach (var block in steering.Prompt)
         {
@@ -4297,7 +4306,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// before the end of the turn it joined, with the sender's connection excluded when it still
     /// belongs to this conductor. A record replayed after a restart is not a new message.
     /// </summary>
-    async Task OnSteerAcceptedAsync(JsonObject record, JsonRpcConnection? source)
+    async Task OnSteerAcceptedAsync(JsonObject record, JsonRpcConnection? source, string? sourceHostId)
     {
         if ((string?)record["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         if ((string?)record["messageId"] is not { Length: > 0 } messageId) return;
@@ -4326,6 +4335,8 @@ public sealed partial class Conductor : IAsyncDisposable
             return;
         }
         var hostSeq = (string?)record["_meta"]?[GorynychProtocol.MetaHostSeq];
+        if (sourceHostId is not null && record["mailboxMeta"]?[GorynychProtocol.MetaReportDelivery] is not null &&
+            (!SessionJournal.TryParseHostSeq(hostSeq, out var producer, out _) || producer != sourceHostId)) return;
         var origin = (string?)record["origin"];
         var except = origin is not null && steerOrigins.TryGetValue(origin, out var sender) ? sender : null;
         var callback = origin is not null && steerCallbacks.TryGetValue(origin, out var registered) ? registered : null;

@@ -9,6 +9,23 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
+    void RecordReportSteerAcceptance(string id, string parent, string attempt, string? hostSeq)
+    {
+        string? producer = null;
+        if (hostSeq is not null && !SessionJournal.TryParseHostSeq(hostSeq, out producer, out _)) return;
+        try
+        {
+            reports.SettleReportSteer(id, parent, attempt, injected: true, producer: producer);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
+            or ArgumentException or KeyNotFoundException or System.Text.Json.JsonException)
+        {
+            // Keep the journal as independent recovery evidence on an I/O failure.
+            // An expired or stale attempt cannot settle the current claim.
+            ServiceLog.Warn($"Report {id} steer acceptance could not be committed: {e.Message}");
+        }
+    }
+
     async Task<bool> TrySteerReportAsync(ReportInfo info, SessionUse use, JsonRpcConnection rpc, CancellationToken ct)
     {
         var feed = use.Feed;
@@ -70,7 +87,11 @@ public sealed partial class Conductor
         {
             if (claim is null) throw;
             if (!started) reports.ReleaseUnstartedDelivery(id, claim.AttemptId, "Report steer did not start");
-            else reports.SetDisposition(id, "uncertain", "Report steer interrupted after handoff; no automatic replay");
+            else
+            {
+                ServiceLog.Warn($"Report {id} steer interrupted after handoff: {e.Message}");
+                reports.SetDisposition(id, "uncertain", "Report steer interrupted after handoff; no automatic replay");
+            }
             return started;
         }
         finally
@@ -476,6 +497,8 @@ public sealed partial class Conductor
             var accepted = Feed(steer.Parent).Journal.RootEvents(steer.Parent).Any(item =>
                 item.IsSteeredInput && item.MessageId == steer.MessageId &&
                 item.Row["_meta"] is JsonObject meta && (string?)meta[GorynychProtocol.MetaOrigin] == "report" &&
+                (meta[GorynychProtocol.MetaHostSeq] is null ||
+                 SessionJournal.TryParseHostSeq(TextOf(meta[GorynychProtocol.MetaHostSeq]), out var producer, out _) && producer == steer.HostId) &&
                 (string?)meta[GorynychProtocol.MetaReportDelivery]?["reportId"] == id &&
                 (string?)meta[GorynychProtocol.MetaReportDelivery]?["attemptId"] == steer.AttemptId);
             if (accepted) reports.SettleReportSteer(id, steer.Parent, steer.AttemptId, injected: true);

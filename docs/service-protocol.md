@@ -2554,8 +2554,15 @@ For a running `codex` or `codex-acp` parent advertising steering, a fresh report
 route `steer` with `idleBehavior: "promptRequired"`. The journal records the report's
 message ID, origin, sender, delivery attempt and steered flag in the existing turn.
 Completion records adapter acceptance. It does not imply the parent acted on the report.
-On restart, a matching journal entry or replayed host acceptance settles an interrupted
-attempt. An ambiguous handoff stays uncertain without automatic resend. A definite
+The conductor attempts to settle the started delivery in the report store before
+publishing the transcript, both for a numbered host acceptance and for an accepted
+RPC response. Completion can precede the visible row and survives a missing journal,
+a lost response or a later publication failure. A numbered acceptance must match
+the producing host of the attempt. Duplicate confirmations are idempotent.
+If the report store write fails, publication still proceeds so that recovery can
+use a matching journal entry, including one written by an older service. A replayed
+host acceptance can resolve an uncertain attempt. Without durable evidence an
+ambiguous handoff stays uncertain without automatic resend. A definite
 refusal or idle response allows a queued report turn. Explicit mailbox delivery options
 do not change this policy.
 
