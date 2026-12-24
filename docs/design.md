@@ -12,6 +12,9 @@ the specification wins.
 Status words used below: **done** (in the code and tested), **in progress** (on a branch),
 **planned** (decided, not started), **open** (not decided or not checked).
 
+The [ideal architecture draft](ideal-architecture.md) explores who owns delivery,
+what survives a restart and when transcript history could become an evictable cache.
+
 ## Contents
 
 - [Goal](#goal)
