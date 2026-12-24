@@ -66,7 +66,7 @@ public sealed class ResumeTests
         Assert.AreEqual("items", (string?)stored[1]["plan"]?["type"]);
 
         // A rollback target with the new reader can still append unmarked v1 rows.
-        var rollback = new SessionJournal(path, 100);
+        var rollback = new SessionJournal(path, 100, writeV2Records: false);
         var last = Chunk("after rollback");
         rollback.Append(last);
         Assert.IsFalse(JsonNode.Parse(File.ReadLines(path).Last())!.AsObject().ContainsKey(JournalUpdateFormat.Marker));

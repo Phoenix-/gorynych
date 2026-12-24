@@ -28,7 +28,7 @@ public sealed class SessionJournalShadowTests
     public void PendingCheckpointInvalidatesWarmWriterEvenWithUnchangedTimestamp()
     {
         var (primary, shadow) = Paths();
-        var writer = new SessionJournal(primary, 100);
+        var writer = new SessionJournal(primary, 100, writeV2Records: false);
         writer.EnableShadow(shadow);
         writer.Append(Chunk("first"));
         var state = shadow + ".shadow-state";
@@ -45,8 +45,8 @@ public sealed class SessionJournalShadowTests
     public void WarmWriterResumesAfterAnotherInstanceCommits()
     {
         var (primary, shadow) = Paths();
-        var first = new SessionJournal(primary, 100);
-        var second = new SessionJournal(primary, 100);
+        var first = new SessionJournal(primary, 100, writeV2Records: false);
+        var second = new SessionJournal(primary, 100, writeV2Records: false);
         first.EnableShadow(shadow);
         second.EnableShadow(shadow);
         first.Append(Chunk("first"));
@@ -63,7 +63,7 @@ public sealed class SessionJournalShadowTests
     public void SeedPreservesPrimaryBytesAndNewRowsCarryInsertionEvidence(string evidence)
     {
         var (primary, shadow) = Paths();
-        var journal = new SessionJournal(primary, 100);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false);
         journal.Append(Chunk("legacy"));
         var before = File.ReadAllBytes(primary);
 
@@ -89,7 +89,7 @@ public sealed class SessionJournalShadowTests
             shadowRows.Select(SessionJournal.PositionOf).ToArray());
         Assert.AreEqual(Status.Current, SessionJournal.CheckShadow(primary, shadow));
 
-        var restarted = new SessionJournal(primary, 100);
+        var restarted = new SessionJournal(primary, 100, writeV2Records: false);
         restarted.EnableShadow(shadow);
         restarted.Append(Chunk("next"));
         Assert.AreEqual(Status.Current, SessionJournal.CheckShadow(primary, shadow));
@@ -102,8 +102,8 @@ public sealed class SessionJournalShadowTests
         var (primary, shadow) = Paths();
         var text = new string('x', 500);
         var sample = Path.Combine(Path.GetDirectoryName(primary)!, "sample.jsonl");
-        new SessionJournal(sample, 100).AppendMany([Chunk("one", text), Chunk("two", text)]);
-        var journal = new SessionJournal(primary, 100, maxJournalBytes: new FileInfo(sample).Length);
+        new SessionJournal(sample, 100, writeV2Records: false).AppendMany([Chunk("one", text), Chunk("two", text)]);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false, maxJournalBytes: new FileInfo(sample).Length);
         journal.EnableShadow(shadow);
         journal.AppendMany([Chunk("one", text), Chunk("two", text)]);
 
@@ -125,7 +125,7 @@ public sealed class SessionJournalShadowTests
     public void ReplaceRetainsItsOwnBackupAndMirrorsTrimAndDeletion()
     {
         var (primary, shadow) = Paths();
-        var journal = new SessionJournal(primary, 100);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false);
         journal.EnableShadow(shadow);
         journal.MarkTrimmed();
         Assert.IsTrue(new SessionJournal(shadow, 100).Trimmed);
@@ -143,7 +143,7 @@ public sealed class SessionJournalShadowTests
         File.Copy(shadow, shadow + ".tmp");
         var interrupted = $"{shadow}.{Guid.NewGuid():N}.tmp";
         File.Copy(shadow, interrupted);
-        new SessionJournal(primary, 100).Delete(shadow);
+        new SessionJournal(primary, 100, writeV2Records: false).Delete(shadow);
         Assert.IsFalse(File.Exists(primary));
         Assert.IsFalse(File.Exists(shadow));
         Assert.IsFalse(File.Exists(shadow + ".tmp"));
@@ -156,7 +156,7 @@ public sealed class SessionJournalShadowTests
     public void FailedShadowReplaceLeavesPrimaryCommittedAndStopsAcrossRestart()
     {
         var (primary, shadow) = Paths();
-        var journal = new SessionJournal(primary, 100);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false);
         journal.EnableShadow(shadow);
         journal.Append(Chunk("before"));
         var originalShadow = File.ReadAllBytes(shadow);
@@ -171,7 +171,7 @@ public sealed class SessionJournalShadowTests
         Directory.Delete(shadow + ".tmp");
 
         journal.Append(Chunk("same-process"));
-        var restarted = new SessionJournal(primary, 100);
+        var restarted = new SessionJournal(primary, 100, writeV2Records: false);
         restarted.EnableShadow(shadow);
         restarted.Append(Chunk("restarted"));
         Assert.AreEqual(4L, restarted.LastPosition);
@@ -183,13 +183,13 @@ public sealed class SessionJournalShadowTests
     public void PrimaryOnlyAppendMakesAnExistingShadowLagging()
     {
         var (primary, shadow) = Paths();
-        var journal = new SessionJournal(primary, 100);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false);
         journal.EnableShadow(shadow);
         journal.Append(Chunk("shadowed"));
-        new SessionJournal(primary, 100).Append(Chunk("primary-only"));
+        new SessionJournal(primary, 100, writeV2Records: false).Append(Chunk("primary-only"));
         Assert.AreEqual(Status.Lagging, SessionJournal.CheckShadow(primary, shadow));
 
-        var restarted = new SessionJournal(primary, 100);
+        var restarted = new SessionJournal(primary, 100, writeV2Records: false);
         restarted.EnableShadow(shadow);
         restarted.Append(Chunk("after-gap"));
         Assert.AreEqual(3L, restarted.LastPosition);
@@ -201,7 +201,7 @@ public sealed class SessionJournalShadowTests
     public void LegacyWriterInterleavedWithPrimaryAppendLeavesShadowLagging()
     {
         var (primary, shadow) = Paths();
-        var journal = new SessionJournal(primary, 100);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false);
         journal.EnableShadow(shadow);
         journal.Append(Chunk("seed"));
         journal.BeforeWrite = _ => File.AppendAllText(primary, Chunk("from-legacy-writer").ToJsonString() + "\n");
@@ -216,7 +216,7 @@ public sealed class SessionJournalShadowTests
     public void CopiedCheckpointChecksLengthsTrimAndRetainedOriginalRevisions()
     {
         var (primary, shadow) = Paths();
-        var journal = new SessionJournal(primary, 100);
+        var journal = new SessionJournal(primary, 100, writeV2Records: false);
         journal.EnableShadow(shadow);
         journal.Append(Chunk("first"));
         journal.MarkTrimmed();
@@ -261,7 +261,7 @@ public sealed class SessionJournalShadowTests
             var file = $"session-{i % 32}.jsonl";
             var primaryPath = Path.Combine(primaryDirectory, file);
             var shadowPath = Path.Combine(shadowDirectory, file);
-            var journal = new SessionJournal(primaryPath, 100);
+            var journal = new SessionJournal(primaryPath, 100, writeV2Records: false);
             journal.EnableShadow(shadowPath);
             journal.Append(Chunk($"input-{i}"));
         });

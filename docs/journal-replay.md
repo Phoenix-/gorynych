@@ -1,17 +1,19 @@
 # Journal replay and shadow writing
 
 The service reads the authoritative JSONL in `journal/`. Normal operation
-writes only that journal. For a diagnostic run, set `"journalShadow": true`
+writes v2 records only to that journal. For a diagnostic run, set `"journalShadow": true`
 in settings.json or pass `--journal-shadow` to the service on startup.
-This is opt-in. The diagnostic files contain conversation data and need
+This pins new primary writes to v1 and mirrors them to v2, including
+after an upgrade. Existing rows keep their format until rewritten.
+The diagnostic files contain conversation data and need
 the same access controls as the primary files.
 
 ## Decision record for #207
 
 Accepted for the diagnostic stage on 23 December 2026. Based on the
-[reader release](https://github.com/Phoenix-/gorynych/pull/232). Keep the
-[default writer change](https://github.com/Phoenix-/gorynych/pull/233) in
-draft until a separate cutover decision.
+[reader release](https://github.com/Phoenix-/gorynych/pull/232). The
+[default writer change](https://github.com/Phoenix-/gorynych/pull/233)
+preserves this mode for installations with capture enabled.
 
 1. Keep one authority. Only the v1 primary drives reads, prompts, host
    cursors and recovery. No fallback to a shadow. A shadow may contain a
@@ -31,16 +33,25 @@ draft until a separate cutover decision.
 
 ### Rollout and exit criteria
 
-Start with the setting absent. Verify the installed service build before
-adding the opt-in key. Enable one machine first, verify new pairs and
-reconnects, then enable the other. Check the newest checkpoint, storage
-growth and any stopped captures on each machine. Take snapshots during
-ordinary use, including after host changes and compaction.
+On a machine already collecting pairs, keep the setting enabled during
+upgrade. Verify the installed build and inspect fresh rows in both files.
+Before switching to the single writer, capture a stable snapshot as below.
+Remove the setting and restart through the host-preserving management
+path. This starts v2 primary writes. Check reopening, host reconnects
+and new rows on one machine before proceeding to another.
 
-To stop capture, remove the opt-in setting and restart through the normal
-host-preserving management path. Remove the key before rolling back to a
-build whose settings parser predates it. Leave diagnostic files offline
-for comparison. Never promote them by renaming directories.
+There is no standalone v1 setting. To roll back, keep the current primary
+and sidecars in place and use a compatible reader (#232 or later).
+With the diagnostic key present, the minimum version is #234. Never
+substitute a saved journal for live history or promote the shadow. Cursors
+and delivery records may already have advanced.
+
+Re-enabling capture after standalone writes leaves the old checkpoint
+stale. Mirroring stops for affected sessions. For fresh capture, preserve
+the old evidence and start with an empty diagnostic directory while the
+service is stopped. A seed containing earlier v2 records can make the
+offline v1-to-v2 check inconclusive or report a marker mismatch. It has
+no durable seed boundary. Use fresh replay to test those inputs.
 
 Before proposing a read switch, investigate every unexplained mismatch,
 lag and gap, check user-visible latency and disk growth, and verify an

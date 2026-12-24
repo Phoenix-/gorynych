@@ -854,19 +854,24 @@ public sealed class SessionJournalConcurrencyTests
     }
 
     [TestMethod]
-    public void ByteTrimDoesNotOverwriteAnOlderWritersAppend()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ByteTrimDoesNotOverwriteAnOlderWritersAppend(bool versioned)
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var writer = new SessionJournal(path, 100, maxBytes: 1_000_000, maxJournalBytes: 600);
+        var seed = new SessionJournal(path, 100, writeV2Records: versioned);
         JsonObject Entry(int i) => new() { ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "m" + i,
             ["content"] = new JsonObject { ["type"] = "text", ["text"] = new string('x', 150) } };
-        writer.Append(Entry(1));
-        writer.Append(Entry(2));
+        seed.Append(Entry(1));
+        seed.Append(Entry(2));
+        // Set the budget to exactly two records in either format. Only the third triggers trimming.
+        var budget = new FileInfo(path).Length;
+        var writer = new SessionJournal(path, 100, writeV2Records: versioned, maxJournalBytes: budget);
         writer.BeforeWrite = _ => File.AppendAllText(path,
             "{\"sessionUpdate\":\"plan\",\"_meta\":{\"gorynych/position\":\"3\"}}\n", new UTF8Encoding(false));
         Assert.ThrowsExactly<IOException>(() => writer.Append(Entry(3)));
         CollectionAssert.AreEqual(new long[] { 1, 2, 3 },
-            new SessionJournal(path, 100, maxBytes: 1_000_000, maxJournalBytes: 600).ReadAll().Select(SessionJournal.PositionOf).ToArray());
+            new SessionJournal(path, 100, maxJournalBytes: budget).ReadAll().Select(SessionJournal.PositionOf).ToArray());
     }
 
 }

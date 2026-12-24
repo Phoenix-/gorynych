@@ -116,9 +116,9 @@ additive in both versions, so it does not wait for v2.
    own state, which it already keeps: the turn it started, the chunk IDs it assigns.
 2. **Deploy the dual-format journal reader before enabling the v2 writer.** Stage 2a.2
    upgrades unmarked v1 rows in memory and reads versioned v2 rows. It writes the same v1
-   bytes as before, so a binary rollback works with the journal left in place. Enable
-   versioned v2 writes in a later release, in step 3 at the earliest when native v2
-   records need storage, once the installed rollback target has the compatible reader.
+   bytes as before. Release #232 (2005ebf) is the rollback floor for the default
+   v2 writer. Install that reader before upgrading. After any v2 write, roll back
+   only to a compatible reader, leaving the journal in place.
    Existing rows retain their format during ordinary append. The journal keeps its
    media budget and positions (`gorynych/position`).
 3. **Version is chosen per client connection.** The service answers `initialize` with the
@@ -337,8 +337,8 @@ Each step bumps the pinned beta to the current one, and the docs (`acp-types.md`
 The stage 2a.1 converters take the inner `update` object stored on each journal line.
 The upgrader sees one session in order. The v1 projector sees the updates delivered to
 one client for one session. Callers own these instances and their ordering. The journal
-uses the converters on read and append and continues to serialize v1 on disk in this
-release. Replay projects the in-memory updates back to v1.
+uses the converters on read and append. New records use v2 on disk regardless
+of client protocol. Replay projects the in-memory updates back to v1 as needed.
 
 - Both v1 tool call variants become v2 `tool_call_update`, keyed by `toolCallId`. Each
   upsert keeps the row's field patch. Omission leaves a field alone, explicit null
@@ -378,10 +378,10 @@ to the caller. The tests compare the payloads before that selection.
 
 ## Journal records
 
-`SessionJournal.WriteV2RecordsByDefault` controls the on-disk format and is false
-for stage 2a.2. The reader accepts either format. When enabled in a later release,
-the writer stores a flat JSONL record with a private `_gorynychJournal` marker.
-For example, the future writer stores a v1 tool update as:
+`SessionJournal.WriteV2RecordsByDefault` is true. Append and replacement write
+flat JSONL records with a private `_gorynychJournal` marker. The reader accepts
+mixed journals. No startup conversion is required. The marker adds bytes, so
+a byte-limited journal may trim earlier. For example, a v1 tool update becomes
 
 ```json
 {"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","_meta":{"gorynych/position":"42","example/old":null},"_gorynychJournal":{"version":2,"v1Kind":"tool_call_update"}}
@@ -407,8 +407,8 @@ A non-steered user chunk with a prompt ID supplies a companion `running` snapsho
 at the same position. The chunk remains intact and replay keeps its positions.
 For an idle turn the stop reason is carried by the state, including `error` when
 the legacy end marker contains an RPC error. Historical v1 and stage 2a v2 rows
-derive the same boundaries on read. Turn-state conversion leaves the default v1
-writer and the insertion callback order in place.
+derive the same boundaries on read. Turn-state conversion preserves insertion
+callback order.
 
 A steered `user_message_chunk` carries a private `_gorynychJournal.insertion`
 record in the journal model. Chunks of the same insertion share its `messageId`.
@@ -420,7 +420,7 @@ reporting still apply their existing rules for uncertain recovery.
 
 The key comes from the original insert request, or from the mailbox message ID in a
 host recovery record since that is the mailbox's request key. It is persisted only
-with the v2 writer enabled. The default v1 writer leaves the original bytes on disk
+with the v2 writer enabled. The rollback v1 writer leaves the original bytes on disk
 and loses the private evidence and key on reload. V1 replay omits the private record
 even when it reads a v2 journal.
 
@@ -435,8 +435,8 @@ identity. A caller must still check host sequence and complete turn evidence
 before making a recovery decision.
 
 Append and replacement discard incoming top-level `_gorynychJournal` before
-encoding. Repair keeps existing markers. The default writer and wire formats
-are unchanged. Recovery now uses decoded events for accepted steering IDs,
+encoding. Repair keeps existing markers. Wire formats are unchanged.
+Recovery now uses decoded events for accepted steering IDs,
 prompt end marks, input positions, report retries and ordered unread checks.
 Only the root route can supply this evidence. A native session message or
 an outgoing link patch cannot stand in for acceptance. A durable end mark

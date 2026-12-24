@@ -8,10 +8,10 @@ namespace Gorynych.Tests;
 public sealed class JournalWriterCompatibilityTests
 {
     [TestMethod]
-    public void DefaultWriterPreservesV1BytesForAppendAndReplacement()
+    public void RollbackWriterPreservesV1BytesForAppendAndReplacement()
     {
         var path = Path.Combine(TestDirs.New(), "journal.jsonl");
-        var journal = new SessionJournal(path, 100);
+        var journal = new SessionJournal(path, 100, writeV2Records: false);
         journal.AppendMany([
             JsonNode.Parse("""{"sessionUpdate":"tool_call","toolCallId":"t","title":"Edit","content":[{"type":"diff","path":"/work/file","oldText":"old","newText":"new"}]}""")!,
             JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","_meta":{"example/seen":null}}""")!
@@ -46,7 +46,7 @@ public sealed class JournalWriterCompatibilityTests
         var unknown = """{"sessionUpdate":"plan","_gorynychJournal":""" + marker + "}";
         var original = Encoding.UTF8.GetBytes(prefix + "\n" + unknown);
         File.WriteAllBytes(path, original);
-        var journal = new SessionJournal(path, 100);
+        var journal = new SessionJournal(path, 100, writeV2Records: false);
         Assert.ThrowsExactly<InvalidDataException>(() => journal.CaptureReplay());
         Assert.ThrowsExactly<InvalidDataException>(() => journal.Append(JsonNode.Parse(prefix)!));
         Assert.ThrowsExactly<InvalidDataException>(() => journal.Replace([], DateTimeOffset.UtcNow, null, false));
@@ -70,12 +70,12 @@ public sealed class JournalWriterCompatibilityTests
             ["messageId"] = id,
             ["content"] = new JsonObject { ["type"] = "text", ["text"] = "same" }
         };
-        var original = new SessionJournal(path, 100);
+        var original = new SessionJournal(path, 100, writeV2Records: false);
         original.Append(Message("first"));
-        new SessionJournal(path, 100, writeV2Records: true).Append(Message("second"));
+        new SessionJournal(path, 100).Append(Message("second"));
         File.AppendAllText(path, "{\"sessionUpdate\":");
         original.Append(Message("third"));
-        new SessionJournal(path, 100, writeV2Records: true).Append(Message("fourth"));
+        new SessionJournal(path, 100).Append(Message("fourth"));
 
         var disk = File.ReadLines(path).Select(line => JsonNode.Parse(line)!.AsObject()).ToArray();
         CollectionAssert.AreEqual(new[] { false, true, false, true },

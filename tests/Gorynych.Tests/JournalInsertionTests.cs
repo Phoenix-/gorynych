@@ -29,12 +29,12 @@ public sealed class JournalInsertionTests
         var baselinePath = Path.Combine(dir, "baseline.jsonl");
         var details = new JournalUpdateFormat.InsertionDetails(
             evidence == "response" ? JournalUpdateFormat.InsertionEvidence.Response : JournalUpdateFormat.InsertionEvidence.Recovered, key);
-        new SessionJournal(baselinePath, 100).AppendMany([Chunk("first"), Chunk("second")]);
-        new SessionJournal(v1Path, 100).AppendMany([Chunk("first"), Chunk("second")], details);
+        new SessionJournal(baselinePath, 100, writeV2Records: false).AppendMany([Chunk("first"), Chunk("second")]);
+        new SessionJournal(v1Path, 100, writeV2Records: false).AppendMany([Chunk("first"), Chunk("second")], details);
         new SessionJournal(v2Path, 100, writeV2Records: true).AppendMany([Chunk("first"), Chunk("second")], details);
 
         CollectionAssert.AreEqual(File.ReadAllBytes(baselinePath), File.ReadAllBytes(v1Path));
-        var v1 = new SessionJournal(v1Path, 100);
+        var v1 = new SessionJournal(v1Path, 100, writeV2Records: false);
         foreach (var row in v1.ReadModel())
         {
             var insertion = Insertion(row);
@@ -43,8 +43,8 @@ public sealed class JournalInsertionTests
             Assert.IsFalse(insertion.ContainsKey("idempotencyKey"));
         }
 
-        // Even a reader whose writer defaults to v1 sees both observations in v2 storage.
-        var v2 = new SessionJournal(v2Path, 100);
+        // Even a reader configured to write v1 sees both observations in v2 storage.
+        var v2 = new SessionJournal(v2Path, 100, writeV2Records: false);
         foreach (var row in v2.ReadModel())
         {
             var insertion = Insertion(row);

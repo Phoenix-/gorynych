@@ -85,7 +85,7 @@ that the build adds no trim or AOT warnings.
   `upstreamAcpV2` (a boolean or an array) and `ahp` (`"on"`, `"off"` or a port). Configuration
   stores everything as strings, so the JSON types are checked as the file is read, as today: a
   boolean written as `"true"` stays an error.
-- **Journal diagnostics.** `journalShadow` defaults to false. See [offline replay and shadow writing](journal-replay.md) before enabling it.
+- **Journal diagnostics.** `journalShadow` defaults to false (single v2 writer). Setting it to true keeps primary writes in v1 and adds a v2 diagnostic copy. Removing the key enables single v2 writes. See [offline replay and shadow writing](journal-replay.md) before enabling it.
 - **Protocol defaults.** `acpV2` defaults to true; `upstreamAcpV2` defaults to `["codex-acp"]`. Set either to false to opt out. Claude ACP remains v1 by default pending ACP #1261. Empty arrays are invalid. AHP remains off.
 - **The status snapshot stays.** `status` shows each supplied value and its source (`file` or
   `flag`). The source is the highest provider that has the key.
