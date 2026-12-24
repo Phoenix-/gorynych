@@ -190,7 +190,7 @@ public sealed class UpstreamPromptConfigTests
             });
         calls.Clear();
         await using (var second = TestDirs.Conductor(data, adapter))
-        await using (var client = await TestClient.ConnectAsync(second, agent: name))
+        await using (var client = await TestClient.ConnectAsync(second, agent: name, notices: true))
         {
             var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -214,6 +214,9 @@ public sealed class UpstreamPromptConfigTests
             Assert.AreEqual(switched ? "default" : "low", (string?)opened["configOptions"]![1]!["currentValue"]);
             Assert.AreEqual("manual", (string?)opened["configOptions"]![2]!["currentValue"]);
             Assert.IsFalse(calls.Any(c => c.StartsWith("mode=")));
+            var notices = client.Snapshot().Where(u => (string?)u["sessionUpdate"] == "notice").ToArray();
+            Assert.AreEqual(unavailable ? 1 : 0, notices.Length);
+            if (unavailable) StringAssert.Contains((string)notices.Single()["description"]!, "model = chosen");
             if (name == "codex-acp" && !switched && !unavailable)
                 CollectionAssert.AreEqual(new[] { "model=chosen", "effort=low" }, calls.ToArray());
             var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(data, "sessions.json"))).Get("fake")!.UpstreamConfigChoices!;
@@ -467,11 +470,26 @@ public sealed class UpstreamPromptConfigTests
     }
 
     [TestMethod]
-    public async Task FailedConfigRestore_ClosesSessionAndKeepsPreviousSelection()
+    [DataRow(false, true, true)]
+    [DataRow(false, false, true)]
+    [DataRow(false, false, false)]
+    [DataRow(true, false, true)]
+    public async Task ReopenWithMissingFast(bool missingMode, bool rejectModel, bool notices)
     {
         var restoring = false;
         var closes = 0;
-        JsonObject State(string model) => Parse("""{"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"VALUE","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]}]}""".Replace("VALUE", model));
+        JsonObject State(string model)
+        {
+            var state = Parse("""{"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"VALUE","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]}]}""".Replace("VALUE", model));
+            if (!restoring)
+            {
+                var options = state["configOptions"]!.AsArray();
+                options.Add(Parse("""{"id":"fast","name":"Fast mode","category":"speed","type":"select","currentValue":"off","options":[{"value":"off","name":"Off"}]}"""));
+                if (missingMode)
+                    options.Add(Parse("""{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"manual","options":[{"value":"manual","name":"Manual"}]}"""));
+            }
+            return state;
+        }
         var adapter = new ScriptedAdapter("claude-acp", (agent, request, ct) =>
         {
             JsonNode? answer = request.Method switch
@@ -481,7 +499,8 @@ public sealed class UpstreamPromptConfigTests
                 AcpMethods.Agent.SessionPrompt => Parse("""{"stopReason":"end_turn"}"""),
                 AcpMethods.Agent.SessionClose => Close(),
                 AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionLoad => Reopen(),
-                AcpMethods.Agent.SessionSetConfigOption => restoring ? throw new JsonRpcException(JsonRpcException.InvalidRequest, "model unavailable") : State("haiku"),
+                AcpMethods.Agent.SessionSetConfigOption => restoring && rejectModel
+                    ? throw new JsonRpcException(JsonRpcException.InvalidRequest, "model unavailable") : State("haiku"),
                 _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, request.Method),
             };
             return Task.FromResult<JsonNode?>(answer);
@@ -489,16 +508,34 @@ public sealed class UpstreamPromptConfigTests
             JsonNode Reopen() { restoring = true; return State("default"); }
         });
         await using var conductor = TestDirs.UnloadingAtOnce(TestDirs.New(), adapter);
-        await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp");
+        await using var client = await TestClient.ConnectAsync(conductor, agent: "claude-acp", notices: notices);
         var cwd = Path.GetTempPath();
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }).WaitAsync(Wait);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionSetConfigOption, new JsonObject { ["sessionId"] = "fake", ["configId"] = "model", ["value"] = "haiku" }).WaitAsync(Wait);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject { ["sessionId"] = "fake", ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "work" }) }).WaitAsync(Wait);
         await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = "fake" }).WaitAsync(Wait);
-        var failure = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
-            new JsonObject { ["sessionId"] = "fake", ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }).WaitAsync(Wait));
-        StringAssert.Contains(failure.Message, "model unavailable");
-        Assert.AreEqual(2, closes, "close the initial session and the failed reopen");
-        Assert.AreEqual("haiku", (string?)conductor.Feed("fake").State()["configOptions"]![0]!["currentValue"]);
+        var resume = client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume,
+            new JsonObject { ["sessionId"] = "fake", ["cwd"] = cwd, ["mcpServers"] = new JsonArray() }).WaitAsync(Wait);
+        if (missingMode)
+        {
+            var failure = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => resume);
+            StringAssert.Contains(failure.Message, "permission mode");
+            Assert.AreEqual(2, closes);
+            Assert.AreEqual("haiku", (string?)conductor.Feed("fake").State()["configOptions"]![0]!["currentValue"]);
+            return;
+        }
+        var result = await resume;
+        Assert.AreEqual(1, closes);
+        var expected = rejectModel ? "default" : "haiku";
+        Assert.AreEqual(expected, (string?)result!["configOptions"]![0]!["currentValue"]);
+        Assert.AreEqual(expected, conductor.Store.Get("fake")!.UpstreamConfigChoices!["model"]);
+        var received = client.Snapshot().Where(u => (string?)u["sessionUpdate"] == "notice").ToArray();
+        Assert.AreEqual(notices ? 1 : 0, received.Length);
+        if (!notices) return;
+        var notice = received.Single();
+        Assert.AreEqual("warning", (string?)notice["severity"]);
+        if (rejectModel) StringAssert.Contains((string)notice["description"]!, "model = haiku (model unavailable)");
+        StringAssert.Contains((string)notice["description"]!, "fast = off");
+        Assert.IsFalse(HostTests.Journal(conductor, "fake").Any(u => (string?)u["sessionUpdate"] == "notice"));
     }
 }

@@ -935,6 +935,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         StopIdle();
     }
 
+    JsonObject? pendingConfigWarning;
+
+    // Native reopen can precede client attachment or happen with clients already watching.
+    public async Task SendConfigWarningAsync(JsonObject? notice = null)
+    {
+        if (notice is not null) Interlocked.Exchange(ref pendingConfigWarning, notice);
+        if (Volatile.Read(ref pendingConfigWarning) is not null && Clients().Any(c => c.TakesNotices) &&
+            Interlocked.Exchange(ref pendingConfigWarning, null) is { } warning)
+            await SendLiveAsync(warning, c => c.TakesNotices);
+    }
+
     readonly SessionConfiguration configuration = new();
     int reminderModeUncertain;
     internal bool ReminderModeUncertain => Volatile.Read(ref reminderModeUncertain) != 0;
