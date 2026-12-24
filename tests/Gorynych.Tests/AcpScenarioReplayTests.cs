@@ -69,7 +69,10 @@ public sealed class AcpScenarioReplayTests
         var primary = Path.Combine(options.DataDirectory, "journal", name);
         var shadow = Path.Combine(options.DataDirectory, "journal-shadow", name);
         Assert.AreEqual(SessionJournal.ShadowStatus.Current, SessionJournal.CheckShadow(primary, shadow));
-        var comparison = JournalComparison.Compare(new SessionJournal(primary, 5000), new SessionJournal(shadow, 5000));
+        Assert.IsTrue(File.ReadLines(primary).All(line =>
+            !JsonNode.Parse(line)!.AsObject().ContainsKey(JournalUpdateFormat.Marker)));
+        var comparison = JournalComparison.Compare(new SessionJournal(primary, 5000),
+            new SessionJournal(shadow, 5000), paired: true);
         Assert.IsTrue(comparison.Equivalent, comparison.Detail);
         Assert.IsTrue(File.ReadLines(shadow).All(line =>
             (int?)JsonNode.Parse(line)![JournalUpdateFormat.Marker]?["version"] == 2));

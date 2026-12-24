@@ -182,11 +182,11 @@ public sealed class JournalComparisonTests
     public void MixedFormatReplayAndChangedTextChunkingAreEquivalent()
     {
         var (primary, shadow) = Paths();
-        var v1 = new SessionJournal(primary, 100);
+        var v1 = new SessionJournal(primary, 100, writeV2Records: false);
         var v2 = new SessionJournal(shadow, 100, writeV2Records: true);
         v1.AppendMany([Boundary("started"), Chunk("hello "), Chunk("world"), Tool(), ToolUpdate(), Boundary("ended")]);
         v2.AppendMany([Boundary("started"), Chunk("hello world"), Tool()]);
-        new SessionJournal(shadow, 100).Append(ToolUpdate());
+        new SessionJournal(shadow, 100, writeV2Records: false).Append(ToolUpdate());
         v2.Append(Boundary("ended"));
 
         Assert.IsTrue(File.ReadAllText(shadow).Contains(JournalUpdateFormat.Marker, StringComparison.Ordinal));
@@ -223,7 +223,7 @@ public sealed class JournalComparisonTests
     public void DetectsLogicalDifferencesWithoutExportingPayload(string fault)
     {
         var (primary, shadow) = Paths();
-        var v1 = new SessionJournal(primary, 100);
+        var v1 = new SessionJournal(primary, 100, writeV2Records: false);
         var v2 = new SessionJournal(shadow, 100, writeV2Records: true);
         v1.AppendMany([Boundary("started"), Chunk("private transcript"), Tool(), ToolUpdate(), Boundary("ended")]);
         var candidate = new List<JsonNode> { Boundary("started"), Chunk("private transcript"), Tool(), ToolUpdate(), Boundary("ended") };
@@ -248,7 +248,7 @@ public sealed class JournalComparisonTests
     public void AnonymousChunksRemainSeparate()
     {
         var (primary, shadow) = Paths();
-        var v1 = new SessionJournal(primary, 100);
+        var v1 = new SessionJournal(primary, 100, writeV2Records: false);
         var v2 = new SessionJournal(shadow, 100, writeV2Records: true);
         v1.AppendMany([Chunk("one", null), Chunk("two", null)]);
         v2.Append(Chunk("onetwo", null));

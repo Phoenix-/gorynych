@@ -1690,9 +1690,10 @@ writes to the overlay are ignored.
 
 Every `session/update` an adapter sends but its list of commands (session state, see
 [Standard methods](#standard-methods)), every prompt a client sends, and every accepted steer a
-client sent, is appended to `journal/<session>.<hash>.jsonl` as the raw update object, so variants
-this schema version does not know are kept and replayed unchanged, with the `messageId`s clients
-got live. A steered message is a `user_message_chunk` with `_meta["gorynych/steered"]: true` and
+client sent, is appended to `journal/<session>.<hash>.jsonl` as a [versioned record](acp-v2.md#journal-records).
+The reader accepts unmarked legacy updates alongside new records and projects them
+for each client. The private storage marker stays off the wire. Install the reader
+from #232 before enabling v2 writes and keep it as the oldest rollback target. A steered message is a `user_message_chunk` with `_meta["gorynych/steered"]: true` and
 the client's `gorynych/promptId` when it gave one; it is not a turn's prompt and does not enter
 `gorynych/prompts` or get a turn-end marker of its own. A journal written before the list was kept apart has one for every time the session was
 opened; read back, it keeps the last one only, and is rewritten so once. Past the limit (default 5000 entries) the journal merges consecutive text chunks of one

@@ -1757,8 +1757,9 @@ public sealed partial class Conductor : IAsyncDisposable
 
     SessionJournal NewJournal(string sessionId)
     {
+        // Preserve the v1 control across upgrades while paired capture is enabled.
         var journal = new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries,
-            writeV2Records: options.WriteV2JournalRecords, maxJournalBytes: options.JournalMaxBytes);
+            writeV2Records: options.WriteV2JournalRecords && !options.JournalShadow, maxJournalBytes: options.JournalMaxBytes);
         if (options.JournalShadow) journal.EnableShadow(ShadowPath(sessionId));
         return journal;
     }
