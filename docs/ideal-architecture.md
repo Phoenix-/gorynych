@@ -31,36 +31,147 @@ key. It can change delivery strategy without creating another letter.
 The same text can be submitted twice deliberately. Text, timestamps and
 adjacent journal positions cannot identify a retry in either example.
 
-## Who owns what?
+## Two responsibilities in one service
+
+**Session Runtime should work with Agent Coordination and its database
+removed.** A user should still be able to discover, open, use and resume a
+native session to the extent its harness supports those operations.
+
+**Agent Coordination is a client of Session Runtime.** It accepts mail,
+maintains relationships and tracks assignments and reports. MCP is one way
+for agents to invoke it. A UI or a scheduler can use the same operations.
+Changing the caller does not change who owes delivery.
 
 ```mermaid
 flowchart LR
     ACP[ACP client] <--> B[Bridge]
-    B <--> C[Conductor]
-    AHP[AHP client] <--> F[AHP face]
-    F <--> C
+    subgraph Service[Gorynych.Service]
+        F[AHP face]
+        P[Peer tools] --> Q[Agent Coordination]
+        Q <--> S[(Mailbox, assignments and links)]
+        Q -->|open, submit, observe| C[Session Runtime]
+        B <--> C
+        F <--> C
+        C <--> J[(Disposable transcript cache)]
+    end
+    AHP[AHP client] <--> F
+    M[MCP client in a harness] <--> P
     C <--> H[Adapter host]
     H <--> A[Adapter]
     A <--> N[Native harness]
-    C <--> S[(Service state and mailbox)]
-    C <--> J[(Transcript cache)]
     A -. when needed .-> R[(Adapter receipts)]
 ```
 
-Arrows show communication, not a transaction boundary. The AHP face can
-remain an in-process client. A native ACP agent can occupy the adapter and
-harness roles together. Multiple clients can observe a session. They must
-agree on the identity of the agent that accepts input for it.
+The two roles share a process and can share storage infrastructure. The
+diagram shows the target dependency direction. No additional daemon, RPC
+protocol or database is required. The same harness can act as an MCP
+client and receive input through its adapter. The bridge and AHP face are other
+clients of the same runtime.
+
+### What crosses the boundary
+
+The runtime discovers sessions, starts and reconnects hosts, coordinates
+writers, fans out updates and unloads idle sessions. Its internal interface
+should let a caller resolve a session, open or attach, observe ordered
+updates, submit input with explicit delivery constraints, cancel work and
+detach. It reports capabilities, current state, insertion results and
+coverage gaps. A caller must have authority to act on the target session.
+
+Coordination uses those operations and subscribes to observations. It
+decides whether to queue a letter, honor a hold, request injection into a
+specific execution or start a turn. It owns retry and settlement of the
+letter. Runtime code should be able to perform the same submission without
+looking up a mailbox row, assignment or report. A product policy that
+restricts every caller must be enforced at admission, even for direct ACP
+clients. Pass the decision or a policy interface across the boundary
+without teaching the runtime the product's database schema.
+
+An adapter owns problems specific to its harness. For example, it may need
+a working directory to reopen a session, a mapping between native and ACP
+message IDs, or a way to distinguish a live echo from a second insertion.
+Promote a behavior into the runtime only when it has a common contract.
+
+### A stable address before a durable catalog
+
+Start with the machine, the harness namespace and the native
+session ID. Test whether that address resolves to the same conversation
+after restart without a saved runtime catalog. A live host ID, process ID
+or connection is never sufficient. If the harness needs an extra locator,
+its adapter owns it. If Gorynych promises a stable alias across moves or
+backend changes, the product owns the alias and its history. When resolution
+is ambiguous, leave delivery pending rather than guessing a destination.
+
+Consider a letter from Claude to Codex. Coordination can keep a link from
+the letter to the recipient address and the accepted native message ID,
+plus the sender's view and assignment when applicable. After a cache miss,
+a projection can join the native message to that link and show its origin.
+For a batch, several letters can point to the same insertion. The native
+conversation stays readable even when the join is unavailable. Never infer
+authorship from matching text.
+
+Decide separately how long to keep a body and how long to show attribution.
+If attribution must outlive the body, retain only the necessary link under
+the applicable deletion policy. A link by itself cannot recover missing
+message content.
+
+### Could coordination run outside Gorynych?
+
+The existing [outside MCP server](external-clients.md#agents-outside-gorynych)
+illustrates the asymmetry. An outside agent can call `send_message` and
+Gorynych can open a managed recipient. For the reverse direction, the
+outside agent calls `receive_messages`, optionally with a long poll. When
+there is no pending call, a queued reply alone cannot make that agent act.
+
+Three capabilities matter independently:
+
+| Capability | What it establishes | What remains to be done |
+|---|---|---|
+| An MCP tool accepts a letter | Coordination has taken custody | Reach the addressed session |
+| An MCP client receives an event | Its event handler can react | Locate or wake the session and submit the input |
+| An agent confirms insertion | The conversation accepted the input | Resolve consumption or task completion if promised |
+
+As of 24 December 2026, [SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md)
+is Final and the official [MCP Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/extensions/events/overview.mdx)
+is Beta. It describes polling, a live event stream and webhooks, with
+resumption by cursor and an indication of skipped events. The receiving
+runtime decides how to react. Support for MCP tools or ordinary resource
+notifications alone establishes none of the wake or insertion behavior.
+
+A first experiment could use an event to signal that the inbox changed.
+Keep the mailbox authoritative. On a signal or a truncated stream, reconcile
+outstanding deliveries by stable letter ID. A duplicate wake must be safe,
+and advancing the event cursor must never mark a letter as consumed.
+If the client process is absent, identify the component that can actually
+start it. A stream held by that process cannot wake it after it exits.
+
+Revisit **Gorynych-external** per client and version when a real integration
+can demonstrate all of the following:
+
+- Address the intended conversation among several sessions, including after
+  reconnect. Verify authorization before exposing mail.
+- Wake an idle recipient without a user prompt. Document who handles an
+  offline recipient and what stays queued until it returns.
+- Respect the difference between steering an active execution and starting
+  a new one. Honor cancellation and holds.
+- Recover from a duplicate event, a lost acknowledgement and a cursor gap
+  without losing a letter or blindly injecting it twice.
+
+Until then, keep managed delivery through the runtime and pull delivery for
+outside clients. A successful experiment could replace the wake mechanism
+for one harness without moving coordination into another process.
+
+## Who owns what?
 
 | Owner | Responsibility | Lifetime |
 |---|---|---|
 | Client | User intent, original request, key for each submission | Until the outcome is resolved or the user abandons the request |
 | Bridge | Buffer unsent input and reconnect a live client | Connection recovery window, unless it promises durable queuing |
-| Conductor | Route sessions, coordinate writers, enforce policy, order observations and attach observers | Live coordination, plus any durable routing or policy decisions it makes |
+| Session Runtime | Route sessions, serialize access, enforce admission decisions and order observations | Live state and rebuildable caches where discovery permits |
 | Adapter host | Keep running work and pending interactions reachable while the conductor restarts | Host incarnation and bounded replay window |
 | Adapter | Translate native semantics and supply missing agent guarantees | As long as each emulated guarantee requires |
 | Harness | Execute work and retain native conversation and attributes according to its contract | Native session lifetime and retention policy |
-| Gorynych as a product | Mail, holds, assignments, reports, parent-child relationships and user-owned settings | Across restarts, until settlement, deletion or the applicable retention limit |
+| Agent Coordination | Mail, holds, assignments, reports and parent-child relationships | Across restarts, until settlement, deletion or the applicable retention limit |
+| Product settings and identity | Machine identity, user preferences, stable aliases and access policy | Across restarts, until changed or removed |
 | Client face | Project shared facts into the negotiated protocol, reconcile client actions and manage replay windows | Usually a connection or service incarnation. Keep mappings needed by outstanding obligations longer |
 
 Ownership is logical. An adapter may use a shared SQLite implementation for
@@ -202,6 +313,25 @@ position from an older history. Receipts also live beside the journal.
 some facts only when the old rows still exist. The [diagnostic shadow](journal-replay.md)
 can diverge under retention and is never a failover copy.
 
+## Tests for the boundary
+
+1. **Run without coordination.** Omit the peer tools, mailbox and assignment
+   store. Exercise discovery, launch, attach, fan-out, reconnect and idle
+   unload through ACP and AHP. Verify ordinary use makes no access to the
+   coordination database.
+2. **Replace the runtime.** Drive mail and delegation against a second
+   implementation or a test double of the internal interface. It should
+   need no access to conductor internals, journal files or host objects.
+3. **Lose only derived state.** Discard the runtime catalog, transcript
+   cache and indexes on a disposable installation. Rediscover sessions and
+   rebuild available views. Preserve accepted mail, relationships and
+   receipts. Verify that neither discovery nor replay causes a submission.
+
+The third test is the limit of the statelessness claim. A fresh runtime
+may start with empty caches. Durable obligations must still be reachable
+at their owners. Configuration, machine identity and access policy also
+survive independently of the cache.
+
 ## What to prove before changing storage
 
 1. **Inventory obligations.** For each fact, name its owner, the concrete
@@ -230,6 +360,8 @@ The cold rebuild experiment is the missing comparison.
 
 ## Open decisions
 
+- Which native session addresses can we resolve without a persistent catalog?
+- Which outside clients can wake the intended conversation from an MCP event?
 - Which parts of a conversation should remain available when the harness
   deletes or rewrites its own history? Should search cover more than the
   source can still return?
