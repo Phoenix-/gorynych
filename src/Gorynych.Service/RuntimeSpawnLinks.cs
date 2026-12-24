@@ -15,7 +15,8 @@ internal static class RuntimeSpawnLinks
     sealed class Call
     {
         internal string? Name, Status;
-        internal (string Child, string Assignment)? Result;
+        internal (string Child, string Assignment)? Result, ContentResult;
+        internal bool HasRawOutput;
         internal bool Conflict;
     }
 
@@ -29,12 +30,27 @@ internal static class RuntimeSpawnLinks
         foreach (var e in events)
         {
             var row = e.Update;
-            if (UpdateMetadata.Text(row["sessionUpdate"]) != "tool_call_update" ||
+            var kind = UpdateMetadata.Text(row["sessionUpdate"]);
+            if (kind is not ("tool_call_update" or "tool_call_content_chunk") ||
                 UpdateMetadata.Text(row["toolCallId"]) is not { Length: > 0 } id) continue;
             var root = e.OwnerSessionId ?? e.SessionId;
             if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(e.SessionId)) continue;
             var key = (root, e.SessionId, id);
             if (!calls.TryGetValue(key, out var call)) calls[key] = call = new();
+            // A chunk can extend prior content. Never parse a partial stream as a spawn result.
+            if (kind == "tool_call_content_chunk")
+            {
+                call.ContentResult = null;
+                continue;
+            }
+            if (row.TryGetPropertyValue("content", out var content))
+            {
+                var next = content is JsonArray { Count: 1 } blocks && blocks[0] is JsonObject block &&
+                    UpdateMetadata.Text(block["type"]) == "content" && block["content"] is JsonObject text &&
+                    UpdateMetadata.Text(text["type"]) == "text" ? ParseText(text) : null;
+                if (call.ContentResult is not null && next != call.ContentResult) call.Conflict = true;
+                call.ContentResult = next;
+            }
             if (row.TryGetPropertyValue("name", out var name))
             {
                 var next = UpdateMetadata.Text(name);
@@ -50,6 +66,7 @@ internal static class RuntimeSpawnLinks
             }
             if (row.TryGetPropertyValue("rawOutput", out var output))
             {
+                call.HasRawOutput = true;
                 var next = Result(output);
                 if (call.Result is not null && call.Result != next) call.Conflict = true;
                 call.Result = next;
@@ -60,11 +77,13 @@ internal static class RuntimeSpawnLinks
         foreach (var ((root, parent, tool), call) in calls)
         {
             if (call.Conflict || call.Name != GorynychProtocol.SpawnTool || call.Status != "completed" ||
-                call.Result is not { } pair || pair.Child == parent) continue;
+                (call.HasRawOutput ? call.Result : call.ContentResult) is not { } pair || pair.Child == parent ||
+                call.ContentResult is { } content && content != pair) continue;
             var record = lookup(pair.Child);
             if (record is { Deleted: false, PendingSpawn: false } && record.SessionId == pair.Child &&
                 record.ParentSessionId == parent && record.SpawnAssignmentId == pair.Assignment)
-                links.Add(new(new(parent, tool, pair.Child, pair.Assignment), root, "tool_call_update.rawOutput"));
+                links.Add(new(new(parent, tool, pair.Child, pair.Assignment), root,
+                    call.HasRawOutput ? "tool_call_update.rawOutput" : "tool_call_update.content"));
         }
         // Two calls claiming one child cannot establish which one created it.
         return links.GroupBy(e => e.Link.ChildId).Where(group => group.Count() == 1)
@@ -76,14 +95,20 @@ internal static class RuntimeSpawnLinks
         // PeersServer returns the JSON result in one MCP text block. Accept
         // only that exact envelope or an already decoded result object.
         if (output is JsonArray { Count: 1 } blocks && blocks[0] is JsonObject block &&
-            UpdateMetadata.Text(block["type"]) == "text" && UpdateMetadata.Text(block["text"]) is { } text)
-        {
-            try { output = JsonNode.Parse(text, documentOptions: new() { AllowDuplicateProperties = false }); }
-            catch (JsonException) { return null; }
-        }
-        return output is JsonObject result &&
+            UpdateMetadata.Text(block["type"]) == "text") return ParseText(block);
+        return Pair(output);
+    }
+
+    static (string Child, string Assignment)? ParseText(JsonObject block)
+    {
+        if (UpdateMetadata.Text(block["text"]) is not { } text) return null;
+        try { return Pair(JsonNode.Parse(text, documentOptions: new() { AllowDuplicateProperties = false })); }
+        catch (JsonException) { return null; }
+    }
+
+    static (string Child, string Assignment)? Pair(JsonNode? output) =>
+        output is JsonObject result &&
             UpdateMetadata.Text(result["session_id"]) is { Length: > 0 } child &&
             UpdateMetadata.Text(result["assignment_id"]) is { Length: > 0 } assignment
             ? (child, assignment) : null;
-    }
 }

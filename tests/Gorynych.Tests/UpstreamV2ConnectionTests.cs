@@ -102,6 +102,22 @@ public sealed class UpstreamV2ConnectionTests
         const string payload = """{"session_id":"c","assignment_id":"x"}""";
         var valid = Result("t", payload);
         Assert.AreEqual(new SpawnLink("p", "t", "c", "x"), Resolve(valid, valid).Single());
+        var displayed = Result("t", payload);
+        displayed.Update.Remove("rawOutput");
+        displayed.Update["content"] = new JsonArray(new JsonObject
+        {
+            ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = payload },
+        });
+        Assert.AreEqual("tool_call_update.content",
+            RuntimeSpawnLinks.ResolveEvidence([displayed], _ => child).Single().ToolEvidenceSource);
+        Assert.IsEmpty(Resolve(displayed, new NativeSessionUpdate("p", null,
+            Object("""{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t"}"""))));
+        Assert.IsEmpty(Resolve(displayed, Result("t", """{"session_id":"other","assignment_id":"x"}""")));
+        displayed.Update["rawOutput"] = null;
+        Assert.IsEmpty(Resolve(displayed));
+        displayed.Update.Remove("rawOutput");
+        displayed.Update["content"]![0]!["content"]!["text"] = "message " + payload;
+        Assert.IsEmpty(Resolve(displayed));
         var nested = valid with { OwnerSessionId = "root" };
         var evidence = RuntimeSpawnLinks.ResolveEvidence([nested], _ => child).Single();
         Assert.AreEqual("root", evidence.ParentRoute);

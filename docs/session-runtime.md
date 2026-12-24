@@ -99,6 +99,13 @@ matching parent, child and assignment. Display titles, plain transcript text
 and approval IDs are insufficient. Conflicts produce no link. This read-only
 query does not create assignments or change the current AHP presentation.
 
+The result can be a decoded rawOutput object or one MCP text block.
+When rawOutput is absent, a complete content snapshot with exactly one
+ACP text item can supply the same JSON pair. A subsequent chunk invalidates
+that snapshot. Explicit null or malformed rawOutput prevents fallback.
+Two additional trace cases use the content form through live delivery and
+replay with both writers and remove it during cold reconstruction.
+
 ## Combined trace and cutover decision
 
 [NativeTraceAcrossHostLossAndColdRebuild](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
@@ -147,7 +154,7 @@ ParentId, creation AssignmentId and initial Generation. ParentRoute identifies
 the root session. ParentExecutionId needs independent execution evidence.
 NativeToolCallId and ToolEvidenceSource describe a verified tool association.
 RuntimeSpawnLinks scopes patches by root, immediate parent and tool ID.
-It reports the source field for a unique successful rawOutput match against
+It reports the source field for a unique successful result matched against
 the committed assignment. All four optional fields can remain unknown. A continuation must not replace
 the creation generation. The planned SessionStore lookup is for reconciliation
 only and grants no routing authority. Diagnostic samples cannot drive writes.

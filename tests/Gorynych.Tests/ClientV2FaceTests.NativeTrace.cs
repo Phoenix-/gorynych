@@ -23,7 +23,10 @@ public sealed partial class ClientV2FaceTests
     [DataRow(true, true, true, false)]
     [DataRow(false, false, true, true)]
     [DataRow(true, false, true, true)]
-    public async Task NativeTraceAcrossHostLossAndColdRebuild(bool versioned, bool settled, bool acknowledged, bool late)
+    [DataRow(false, true, true, true, true)]
+    [DataRow(true, true, true, true, true)]
+    public async Task NativeTraceAcrossHostLossAndColdRebuild(bool versioned, bool settled, bool acknowledged, bool late,
+        bool contentResult = false)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -32,7 +35,9 @@ public sealed partial class ClientV2FaceTests
         const string open = """{"sessionUpdate":"tool_call_update","toolCallId":"spawn","name":"mcp__gorynych__spawn_session","title":"Delegate","status":"in_progress"}""";
         const string chunk = """{"sessionUpdate":"tool_call_content_chunk","toolCallId":"spawn","content":{"type":"content","content":{"type":"text","text":"chunk"}}}""";
         const string summary = """{"sessionUpdate":"compaction_summary_chunk","compactionId":"compact","content":{"type":"text","text":"summary"}}""";
-        const string result = """{"sessionUpdate":"tool_call_update","toolCallId":"spawn","rawOutput":{"session_id":"worker","assignment_id":"job"},"status":"completed"}""";
+        var result = contentResult
+            ? """{"sessionUpdate":"tool_call_update","toolCallId":"spawn","content":[{"type":"content","content":{"type":"text","text":"{\"session_id\":\"worker\",\"assignment_id\":\"job\"}"}}],"status":"completed"}"""
+            : """{"sessionUpdate":"tool_call_update","toolCallId":"spawn","rawOutput":{"session_id":"worker","assignment_id":"job"},"status":"completed"}""";
         const string terminal = """{"sessionUpdate":"terminal_update","terminalId":"monitor","cwd":null}""";
         const string idle = """{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"monitor"}]}""";
         const string sparse = """{"sessionUpdate":"tool_call_update","toolCallId":"spawn","name":"mcp__gorynych__spawn_session","title":"Delegate","status":"completed"}""";
@@ -87,7 +92,7 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(1, Volatile.Read(ref executions), "native executions");
         }
 
-        string reportId, attemptId, messageId, steerId;
+        string reportId, attemptId, messageId, steerId, creationGeneration;
         await using (var service = Start())
         {
             hosts.Service = service;
@@ -125,11 +130,10 @@ public sealed partial class ClientV2FaceTests
                     release.TrySetResult();
                     Assert.AreEqual(Conductor.InsertOutcome.Injected, (await steer.WaitAsync(ct)).Outcome);
                 }
-                service.Store.Update(child, name, r =>
-                {
-                    r.ParentSessionId = Session;
-                    r.SpawnAssignmentId = assignment;
-                }, durable: true);
+                service.Store.Update(child, name, r => r.PendingSpawn = true, durable: true);
+                var committed = service.Store.CommitSpawnAssignment(child, assignment, parentSessionId: Session);
+                creationGeneration = (string)committed.SpawnAssignment!["generation"]!;
+                Assert.IsFalse(string.IsNullOrWhiteSpace(creationGeneration));
                 await Emit(native, chunk);
                 await Emit(native, summary);
                 await Emit(native, result);
@@ -150,7 +154,9 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNotNull(captured[0].Observation.ForegroundInterval);
                 Assert.IsTrue(captured.All(s => s.Observation.ForegroundInterval == captured[0].Observation.ForegroundInterval));
                 var link = new SpawnLink(Session, "spawn", child, assignment);
-                Assert.AreEqual(link, RuntimeSpawnLinks.Resolve(captured.Select(s => s.Observation), service.Store.Get).Single());
+                var evidence = RuntimeSpawnLinks.ResolveEvidence(captured.Select(s => s.Observation), service.Store.Get).Single();
+                Assert.AreEqual(link, evidence.Link);
+                Assert.AreEqual(contentResult ? "tool_call_update.content" : "tool_call_update.rawOutput", evidence.ToolEvidenceSource);
                 await LinkHarness.Until(() => live.Rows.Any(row => Background(row) && (string?)row["state"] == "idle" &&
                     (string?)row["stopReason"] == "end_turn"), "native end independent of steering", 4000).WaitAsync(ct);
                 if (!acknowledged || late)
@@ -248,6 +254,7 @@ public sealed partial class ClientV2FaceTests
             "delivery reconciliation").WaitAsync(ct);
         Assert.AreEqual(attemptId, cold.ReportStorage.GetReport(reportId).Delivery?.AttemptId);
         Assert.AreEqual(assignment, cold.Store.Get(child)?.SpawnAssignmentId);
+        Assert.AreEqual(creationGeneration, (string?)cold.Store.Get(child)?.SpawnAssignment?["generation"]);
         var rebuilt = cold.Feed(Session).Journal.ReadModel().ToArray();
         Assert.IsTrue(rebuilt.Any(row => (string?)row["messageId"] == messageId));
         Assert.IsTrue(rebuilt.Any(row => (string?)row["toolCallId"] == "spawn"));
