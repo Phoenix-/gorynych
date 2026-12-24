@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/assets/logo.png" alt="Gorynych, a three-headed dragon on a hoard of code" width="240">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/logo-on-dark.svg">
+    <img src="docs/assets/brand/logo-on-light.svg" alt="Gorynych" width="520">
+  </picture>
 </p>
 
 # Gorynych
