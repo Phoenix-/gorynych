@@ -134,6 +134,19 @@ public sealed partial class ClientV2FaceTests
                 var committed = service.Store.CommitSpawnAssignment(child, assignment, parentSessionId: Session);
                 creationGeneration = (string)committed.SpawnAssignment!["generation"]!;
                 Assert.IsFalse(string.IsNullOrWhiteSpace(creationGeneration));
+                if (late)
+                {
+                    var completed = JsonNode.Parse(result)!;
+                    if (contentResult)
+                    {
+                        var block = completed["content"]![0]!["content"]!;
+                        var payload = JsonNode.Parse((string)block["text"]!)!;
+                        payload["generation"] = creationGeneration;
+                        block["text"] = payload.ToJsonString();
+                    }
+                    else completed["rawOutput"]!["generation"] = creationGeneration;
+                    result = completed.ToJsonString();
+                }
                 await Emit(native, chunk);
                 await Emit(native, summary);
                 await Emit(native, result);
@@ -162,9 +175,9 @@ public sealed partial class ClientV2FaceTests
                 var original = RuntimeSpawnLinks.ResolveEvidence(expected.Select(json =>
                     new NativeSessionUpdate(Session, null, JsonNode.Parse(json)!.AsObject())), service.Store.Get).Single();
                 Assert.AreEqual(original, evidence);
-                if (late)
-                    Assert.AreEqual(SpawnOriginResult.Recorded,
-                        RuntimeSpawnLinks.Record(service.Store, creationGeneration, original));
+                Assert.AreEqual(late ? creationGeneration : null, original.OriginalGeneration);
+                Assert.AreEqual(late ? SpawnOriginResult.Recorded : SpawnOriginResult.Unknown,
+                    RuntimeSpawnLinks.Record(service.Store, original));
                 await LinkHarness.Until(() => live.Rows.Any(row => Background(row) && (string?)row["state"] == "idle" &&
                     (string?)row["stopReason"] == "end_turn"), "native end independent of steering", 4000).WaitAsync(ct);
                 if (!acknowledged || late)
@@ -267,7 +280,7 @@ public sealed partial class ClientV2FaceTests
         if (late)
         {
             Assert.AreEqual(new SpawnToolEvidence(new(Session, "spawn", child, assignment), Session,
-                contentResult ? "tool_call_update.content" : "tool_call_update.rawOutput"), restored);
+                contentResult ? "tool_call_update.content" : "tool_call_update.rawOutput", creationGeneration), restored);
             Assert.IsNull(cold.Store.ReadSpawnOrigin(child, creationGeneration)!.ParentExecutionId);
         }
         else Assert.IsNull(restored);

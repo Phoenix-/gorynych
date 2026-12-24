@@ -159,21 +159,25 @@ the committed assignment. All four optional fields can remain unknown.
 A continuation must not replace the creation generation.
 
 [SessionStore](storage.md) commits the creation identity with the assignment.
-The four late-reply cases exercise RuntimeSpawnLinks.Record with the original
-producer patches and generation captured from CommitSpawnAssignment. The
-test supplies this binding independently of the observer. After restart,
-Restore reads the exact child and generation, checks the root route and
-immediate parent, and recovers the tool ID and evidence source. The eight
-controls persist creation alone and recover no tool. A separate reuse test
+The managed spawn result carries the generation of the original commit
+through the service response and MCP text block. RuntimeSpawnLinks.Record
+takes it from the structured result. Never look up the latest generation
+to complete an old response. A legacy result without generation can still
+support display against a matching assignment but cannot enrich storage.
+
+The four late-reply cases pass generation through rawOutput or content.
+After restart, Restore reads the exact child and generation, checks the
+root route and immediate parent, and recovers the tool ID and evidence
+source. The eight legacy controls recover no tool. A separate reuse test
 delivers old evidence after eviction and recreation with the same child and
 assignment IDs. Only the original generation gains the link.
 
-This is an internal integration boundary. The current MCP result carries
-session_id and assignment_id without a generation. A production writer
-still needs a reliable binding from the original commit to the native
-call before reuse or replay can make it ambiguous. Never supply the latest
-generation to complete a historical result. Diagnostic samples cannot
-drive writes. Historical evidence grants no routing authority.
+[ManagedSpawnReturnsCreationGenerationForNativeToolEvidence](../tests/Gorynych.Tests/SpawnInitiationTests.cs)
+runs the managed MCP handler and conductor with test agents and wraps the
+returned blocks in a scripted native tool update. Production enrichment
+still requires a reliable source of complete, unambiguous calls. The
+diagnostic observer never drives writes. Historical evidence grants no
+routing authority.
 
 **Decision for #207.** Keep the current compatibility writer and client
 selection independent of native cutover. For the [AHP 1.0 and 1.1 output

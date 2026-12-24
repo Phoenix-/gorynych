@@ -6,7 +6,8 @@ namespace Gorynych.Service;
 
 internal readonly record struct SpawnLink(string ParentId, string ToolCallId, string ChildId, string AssignmentId);
 
-internal readonly record struct SpawnToolEvidence(SpawnLink Link, string ParentRoute, string ToolEvidenceSource);
+internal readonly record struct SpawnToolEvidence(SpawnLink Link, string ParentRoute, string ToolEvidenceSource,
+    string? OriginalGeneration = null);
 
 /// <summary>Resolve presentation links over one retained native stream. Never use a
 /// tool response to authorize a spawn, create a relationship or mark a delivery.</summary>
@@ -14,10 +15,10 @@ internal static class RuntimeSpawnLinks
 {
     // The caller must bind a complete producer result to the original creation.
     // Neither replay nor the lossy diagnostic observer can supply that binding.
-    internal static SpawnOriginResult Record(SessionStore store, string originalGeneration,
-        SpawnToolEvidence evidence, string? parentExecutionId = null)
+    internal static SpawnOriginResult Record(SessionStore store, SpawnToolEvidence evidence, string? parentExecutionId = null)
     {
         var link = evidence.Link;
+        var originalGeneration = evidence.OriginalGeneration;
         if (string.IsNullOrWhiteSpace(originalGeneration) || string.IsNullOrWhiteSpace(evidence.ParentRoute) ||
             string.IsNullOrWhiteSpace(link.ToolCallId) || string.IsNullOrWhiteSpace(evidence.ToolEvidenceSource))
             return SpawnOriginResult.Unknown;
@@ -33,13 +34,13 @@ internal static class RuntimeSpawnLinks
             store.ReadSpawnOrigin(childId, originalGeneration) is not
                 { NativeToolCallId: { } tool, ToolEvidenceSource: { } source } origin ||
             origin.ParentRoute != parentRoute || origin.ParentId != parentId) return null;
-        return new(new(parentId, tool, childId, origin.AssignmentId), parentRoute, source);
+        return new(new(parentId, tool, childId, origin.AssignmentId), parentRoute, source, origin.Generation);
     }
 
     sealed class Call
     {
         internal string? Name, Status;
-        internal (string Child, string Assignment)? Result, ContentResult;
+        internal (string Child, string Assignment, string? Generation)? Result, ContentResult;
         internal bool HasRawOutput;
         internal bool Conflict;
     }
@@ -107,14 +108,14 @@ internal static class RuntimeSpawnLinks
             if (record is { Deleted: false, PendingSpawn: false } && record.SessionId == pair.Child &&
                 record.ParentSessionId == parent && record.SpawnAssignmentId == pair.Assignment)
                 links.Add(new(new(parent, tool, pair.Child, pair.Assignment), root,
-                    call.HasRawOutput ? "tool_call_update.rawOutput" : "tool_call_update.content"));
+                    call.HasRawOutput ? "tool_call_update.rawOutput" : "tool_call_update.content", pair.Generation));
         }
         // Two calls claiming one child cannot establish which one created it.
         return links.GroupBy(e => e.Link.ChildId).Where(group => group.Count() == 1)
             .Select(group => group.Single()).ToArray();
     }
 
-    static (string Child, string Assignment)? Result(JsonNode? output)
+    static (string Child, string Assignment, string? Generation)? Result(JsonNode? output)
     {
         // PeersServer returns the JSON result in one MCP text block. Accept
         // only that exact envelope or an already decoded result object.
@@ -123,16 +124,17 @@ internal static class RuntimeSpawnLinks
         return Pair(output);
     }
 
-    static (string Child, string Assignment)? ParseText(JsonObject block)
+    static (string Child, string Assignment, string? Generation)? ParseText(JsonObject block)
     {
         if (UpdateMetadata.Text(block["text"]) is not { } text) return null;
         try { return Pair(JsonNode.Parse(text, documentOptions: new() { AllowDuplicateProperties = false })); }
         catch (JsonException) { return null; }
     }
 
-    static (string Child, string Assignment)? Pair(JsonNode? output) =>
+    static (string Child, string Assignment, string? Generation)? Pair(JsonNode? output) =>
         output is JsonObject result &&
             UpdateMetadata.Text(result["session_id"]) is { Length: > 0 } child &&
-            UpdateMetadata.Text(result["assignment_id"]) is { Length: > 0 } assignment
-            ? (child, assignment) : null;
+            UpdateMetadata.Text(result["assignment_id"]) is { Length: > 0 } assignment &&
+            (!result.ContainsKey("generation") || !string.IsNullOrWhiteSpace(UpdateMetadata.Text(result["generation"])))
+            ? (child, assignment, UpdateMetadata.Text(result["generation"])) : null;
 }

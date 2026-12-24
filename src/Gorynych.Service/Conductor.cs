@@ -5693,12 +5693,12 @@ public sealed partial class Conductor : IAsyncDisposable
         // The caller may have been deleted while the person decided.
         if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
-        string childId;
+        string childId, creationGeneration;
         JsonObject childConfig;
         var assignmentId = Guid.NewGuid().ToString("N");
         try
         {
-            (childId, childConfig) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
+            (childId, childConfig, creationGeneration) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
                 ConfirmAsync, () => asks, assignmentId, stage, ct);
         }
         catch (Exception e)
@@ -5710,7 +5710,8 @@ public sealed partial class Conductor : IAsyncDisposable
         stage.Name = "result";
         await EndCardAsync(ToolCallStatus.Completed, $"Started {host.DisplayName} session {childId}.");
         ServiceLog.Info($"{parent.Agent} {parent.SessionId}: spawned {host.Name} session {childId} in {cwd}" + (asks ? "" : ", as the user asked"));
-        var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId, ["agent"] = host.Name };
+        var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId,
+            ["generation"] = creationGeneration, ["agent"] = host.Name };
         // What the child actually runs with, as its agent confirmed it: the parent need not guess.
         if (childConfig.Count > 0) result["config"] = childConfig;
         if (askedAnyway is not null) result["note"] = AskedAnywayNote(askedAnyway).TrimStart();
@@ -5938,7 +5939,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// follows the notice runs after the spawn's. A child that fails before that is closed and
     /// deleted again, as is one whose spawn is withdrawn while its agent creates it.
     /// </summary>
-    async Task<(string Id, JsonObject Config)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
+    async Task<(string Id, JsonObject Config, string Generation)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
         bool report, string? mode, IReadOnlyList<SessionConfigChoice> configChoices,
         Func<JsonObject?, string?, Task> confirm, Func<bool> approved, string assignmentId, SpawnStage stage,
         CancellationToken ct)
@@ -6057,7 +6058,7 @@ public sealed partial class Conductor : IAsyncDisposable
         feed.Activity.Begin();
         var wasApproved = approved();
         Track(Task.Run(() => SpawnedTurnAsync(feed, record, parent, prompt, wasApproved)));
-        return (id, EffectiveModelConfig(feed.State()));
+        return (id, EffectiveModelConfig(feed.State()), (string)record.SpawnAssignment!["generation"]!);
     }
 
     /// <summary>

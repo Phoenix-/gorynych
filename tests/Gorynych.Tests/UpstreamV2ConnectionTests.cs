@@ -106,12 +106,12 @@ public sealed class UpstreamV2ConnectionTests
         store.Remove("child");
         store = new SessionStore(path) { SpawnAssignmentCapacity = 1 };
         var current = Create("child");
-        var proof = new SpawnToolEvidence(new("parent", "tool", "child", "child"), "root", "tool_call_update.content");
-        Assert.AreEqual(SpawnOriginResult.Unknown, RuntimeSpawnLinks.Record(store, "", proof));
-        Assert.AreEqual(SpawnOriginResult.Recorded, RuntimeSpawnLinks.Record(store, original, proof, "execution"));
-        Assert.AreEqual(SpawnOriginResult.AlreadyRecorded, RuntimeSpawnLinks.Record(store, original, proof));
+        var proof = new SpawnToolEvidence(new("parent", "tool", "child", "child"), "root", "tool_call_update.content", original);
+        Assert.AreEqual(SpawnOriginResult.Unknown, RuntimeSpawnLinks.Record(store, proof with { OriginalGeneration = null }));
+        Assert.AreEqual(SpawnOriginResult.Recorded, RuntimeSpawnLinks.Record(store, proof, "execution"));
+        Assert.AreEqual(SpawnOriginResult.AlreadyRecorded, RuntimeSpawnLinks.Record(store, proof));
         Assert.AreEqual(SpawnOriginResult.Conflict,
-            RuntimeSpawnLinks.Record(store, original, proof with { ParentRoute = "another" }));
+            RuntimeSpawnLinks.Record(store, proof with { ParentRoute = "another" }));
         store = new SessionStore(path);
         Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", current, "root", "parent"));
         Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", original, "other", "parent"));
@@ -134,6 +134,10 @@ public sealed class UpstreamV2ConnectionTests
         IReadOnlyList<SpawnLink> Resolve(params NativeSessionUpdate[] rows) => RuntimeSpawnLinks.Resolve(rows, _ => child);
         const string payload = """{"session_id":"c","assignment_id":"x"}""";
         var valid = Result("t", payload);
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"c","assignment_id":"x","generation":null}""")));
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"c","assignment_id":"x","generation":" "}""")));
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"c","assignment_id":"x","generation":"a"}"""),
+            Result("t", """{"session_id":"c","assignment_id":"x","generation":"b"}""")));
         Assert.AreEqual(new SpawnLink("p", "t", "c", "x"), Resolve(valid, valid).Single());
         var displayed = Result("t", payload);
         displayed.Update.Remove("rawOutput");
