@@ -330,7 +330,9 @@ public sealed partial class SessionStore
             }
             candidate.Draft = false;
             candidate.PendingSpawn = false;
-            WriteSqliteCandidates(evicted is null ? [candidate] : [candidate, evicted]);
+            var origin = new SpawnOrigin(sessionId, candidate.ParentSessionId!, assignmentId,
+                (string)candidate.SpawnAssignment["generation"]!, null, null, null, null);
+            WriteSqliteCandidates(evicted is null ? [candidate] : [candidate, evicted], origin);
             var before = Clone(current);
             if (evicted is not null) records[evicted.SessionId] = evicted;
             records[sessionId] = candidate;
@@ -471,14 +473,14 @@ public sealed partial class SessionStore
     }
 
     // Both gates are held. Preserve pending best-effort writes along with the durable candidates.
-    void WriteSqliteCandidates(IEnumerable<SessionRecord> candidates)
+    void WriteSqliteCandidates(IEnumerable<SessionRecord> candidates, SpawnOrigin? origin = null)
     {
         var rows = sqliteDirty.Keys.ToDictionary(id => id,
             id => records.TryGetValue(id, out var r) ? Clone(r) : null, StringComparer.Ordinal);
         foreach (var candidate in candidates) rows[candidate.SessionId] = candidate;
         var recordsToWrite = rows.Values.OfType<SessionRecord>();
         BeforeWriteForTests?.Invoke(recordsToWrite);
-        sqlite.Write(recordsToWrite, rows.Where(p => p.Value is null).Select(p => p.Key));
+        sqlite.Write(recordsToWrite, rows.Where(p => p.Value is null).Select(p => p.Key), origin);
         sqliteDirty.Clear();
     }
 
