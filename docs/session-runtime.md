@@ -1,0 +1,255 @@
+# Session Runtime boundary
+
+Working contract for [#207](https://github.com/Phoenix-/gorynych/issues/207).
+See the [ownership model](https://github.com/Phoenix-/gorynych/blob/main/docs/ideal-architecture.md)
+and the [output matrix](session-event-sufficiency.md). This is an internal
+boundary. No new transport, journal version or client capability is assumed.
+
+## Operations and authority
+
+| Operation | Inputs | Observable result and limits |
+|---|---|---|
+| Resolve | Machine, adapter and session address, caller | Authorized target or explicit unavailability. Lookup cannot start work |
+| Attach | Resolved target, history selector, last known position if any | Bound route, negotiated capabilities, history coverage, current state and ordered tail. A changed incarnation invalidates the old position |
+| Observe | Bound route and ordered observations | Native patches, explicit service decisions, source and gaps. One stream per attachment. A history read never dispatches input |
+| Submit | Target, ordered blocks, submission identity, delivery constraint, optional caller key | Evidence of insertion, definite non-insertion or unknown. An insert-only attempt cannot open a replacement execution |
+| Cancel | Bound route, intended foreground execution or independently addressable work | Request disposition followed by observed outcome. A stale cancellation cannot affect a later execution |
+| Detach | Attachment | Release this observer. Keep pending work and other observers intact. Explicit close has separate semantics |
+
+Agent Coordination owns mailbox delivery, spawn operations, assignment and
+report policy. It calls these operations as a client. Session Runtime must
+remain useful when no coordination feature is active.
+
+## Native input and ordered delivery
+
+1. Establish the negotiated protocol and adapter connection. Scope observations
+   by that connection and the routed session. The root owns the attachment.
+   The routed session owns its entity IDs.
+2. Observe the ACP v2 update before message echo suppression, terminal folding,
+   whole-message splitting or metadata conversion. Preserve omitted fields,
+   explicit nulls, block order and unknown fields. Keep native patches distinct
+   from v1 snapshots even when both use the same discriminator.
+3. Reconcile native echoes, command acceptance, ownership and execution
+   boundaries once. Preserve evidence separately from presentation. An input
+   may be observed before its RPC result. Two identical texts may be distinct
+   submissions. An observed tool result can link to a child only after checking
+   its operation, route, successful outcome and session identity.
+4. Publish one ordered view with a history boundary, current state and tail.
+   Replaying completions must not finish live executions or resolve pending
+   requests. Reconcile current capabilities and background work with the host.
+   Announce referenced entities before publishing a snapshot to each observer.
+5. Let each projection consume this view. ACP v1 owns compatibility conversion.
+   ACP v2 keeps native entities. The future AHP projection consumes Runtime
+   directly. The current in-process v1 client is disposable and has no
+   target compatibility requirement. Its removal also affects the opt-in AHP
+   endpoint and needs to be explicit in the release that drops it.
+
+The first observation point is [UpstreamV2Connection.ProjectUpdateAsync](../src/Gorynych.Service/UpstreamV2Adapter.cs).
+It sees the normal projection stream after read staging and cursor handling.
+The optional observer receives an isolated copy. It has no durable authority,
+does not identify the immediate parent of a nested child and cannot substitute
+for an independent producer trace. Do not feed both views to a client.
+
+### Implemented comparison path
+
+The adapter can expose `NativeSessionUpdate` observations to an in-process
+consumer. [V2ClientProjection](../src/Gorynych.Service/V2ClientProjection.cs)
+uses an explicit overload for this input. A native tool patch does not need
+a synthetic v1 tool start or reconstructed terminal content. History excludes
+live state. A terminal output chunk retains its original bytes. The deployed
+host protocol and the journal input still use the compatibility path.
+
+The optional [host comparison stream](../src/Gorynych.Service/Hosts/NativeHostShadow.cs)
+uses the private host link. The host advertises `gorynych/nativeShadow` in
+hello metadata. Only a conductor with a diagnostic observer requests it in
+initialize metadata. The host consumes the flag before adapter initialization.
+After takeover it delivers observations in the same key on host state
+notifications. The conductor takes adapter and host identity from the
+authenticated link. No public client, journal, host replay buffer or session
+state consumes this stream. No observer is configured by the service CLI.
+
+Each attachment has its own ID and a sequence starting at one. A bounded
+queue at each end drops samples on overflow. A single worker delivers conductor callbacks outside the RPC reader. Compare only
+contiguous segments within one attachment and require an independent final
+count or boundary to detect a missing suffix. Delivery relative to ordinary
+notifications is asynchronous. Neither arrival time nor sample sequence
+establishes a relationship to hostSeq, prompt acceptance or execution.
+
+The internal `SessionFeed.SendNativeV2Async` output accepts a reconciled
+observation for one already attached v2 client. It checks the owning route,
+keeps live synchronization out of history and sends native patches through
+the same client ordering gate as the compatibility path. The sender does
+not select sources, persist observations or reconstruct missing history.
+Automatic selection for ordinary clients remains disabled until host replay
+and cold reconstruction preserve native semantics.
+
+Observations have route-local history classification and an optional
+foreground interval. The interval groups consecutive active states including
+permission waits and their closing idle. Repeated idle and history have no
+interval. Loss of observability breaks the association. An interval is a
+local observation, never a cross-host execution identity.
+`NativePromptBinding` reports the service and acknowledged native message IDs
+after the corresponding idle, including when the acknowledgement arrives last.
+It cannot establish consumption or recover a missing result.
+
+[RuntimeSpawnLinks](../src/Gorynych.Service/RuntimeSpawnLinks.cs) checks a
+bounded single-connection view against committed relationships. It accepts a
+completed, explicitly named Gorynych spawn with an unambiguous result and
+matching parent, child and assignment. Display titles, plain transcript text
+and approval IDs are insufficient. Conflicts produce no link. This read-only
+query does not create assignments or change the current AHP presentation.
+
+The result can be a decoded rawOutput object or one MCP text block.
+When rawOutput is absent, a complete content snapshot with exactly one
+ACP text item can supply the same JSON pair. A subsequent chunk invalidates
+that snapshot. Explicit null or malformed rawOutput prevents fallback.
+Two additional trace cases use the content form through live delivery and
+replay with both writers and remove it during cold reconstruction.
+
+## Combined trace and cutover decision
+
+[NativeTraceAcrossHostLossAndColdRebuild](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
+crosses the real host link with a scripted ACP v2 producer. The eight cases
+vary the compatibility journal writer, whether the producer's Steer reply
+arrives before host loss and whether Coordination records a final report
+delivery result before restart. The two acknowledgements are independent.
+A real prompt starts the execution. The producer counts prompt and steering
+requests separately. A concurrent client attaches to the same parent with
+and without replay. The test compares all seven source patches, including
+an explicit null and the two different chunk kinds, against observations
+taken before conversion.
+
+| Evidence | Live and attach without history | Full replay before loss | Rebuild from deliberately sparse history |
+|---|---|---|---|
+| Tool and child | Live patches join the committed assignment. An attachment without history gets no historical tool | The two patches still identify the tool, child and assignment | The sparse transcript alone loses the edge. A recorded SpawnOrigin restores it for the original generation |
+| Background | The terminal is introduced before the first reference. Native idle closes the observed interval | The current monitor is still addressable | A replacement producer reports an empty list. No monitor is inferred from old history |
+| Content | Tool content expands on the compatibility path. The compaction delta appears once | Tool content and the single compaction delta survive | The producer omits both. Missing content cannot be reconstructed |
+| Client Steer | A withheld reply leaves the service handoff pending | Observing history does not redispatch | Retaining receipts within the window returns the original ID and either injected or uncertain, including after host replacement |
+| Report Steer | A separate delivery claim is seeded after host replacement | No prior report is part of this replay | The same message ID and text give uncertain after dispatch alone and completed after durable settlement. The attempt ID survives in both cases |
+
+The fixture creates the child relationship directly through SessionStore and
+uses a real ReportStore claim, capture and dispatch transition. It does not
+launch a second harness or send a report through MCP. For cold recovery it
+replaces the cache from an empty HistoryCatchUp basis, clears both host
+cursors and keeps the receipt sidecar and Coordination database. This is a
+controlled loss experiment. Compare with the storage investigation in
+`terra/journal-cold-rebuild` at `ea86f83`, especially JournalObligationTests.
+The test does not run an AHP client or prove arbitrary transcript fidelity.
+
+**Foreground and delivery.** Two additional cases release the withheld
+Steer response after reconnecting a client, once per writer. During a pending
+Steer the current upstream connection can report idle with a stop reason
+for the exact conductor prompt. This requires an acknowledged native message
+and a continuous running interval. The private correlation travels on the
+existing foreground snapshot independently of diagnostic observation.
+A stale prompt or an uncertain interval cannot close the live turn early.
+
+Live and resumed ACP v2 clients see idle with the monitor still listed.
+Steer remains outstanding and the journal end still waits for settlement.
+A late acceptance publishes the insertion before the journal end without
+sending a second stop reason. Idle alone never proves insertion.
+
+**SpawnOrigin handoff.** Coordination owns the original ChildId, immediate
+ParentId, creation AssignmentId and initial Generation. ParentRoute identifies
+the root session. ParentExecutionId needs independent execution evidence.
+NativeToolCallId and ToolEvidenceSource describe a verified tool association.
+RuntimeSpawnLinks scopes patches by root, immediate parent and tool ID.
+It reports the source field for a unique successful result matched against
+the committed assignment. All four optional fields can remain unknown.
+A continuation must not replace the creation generation.
+
+[SessionStore](storage.md) commits the creation identity with the assignment.
+The managed spawn result carries the generation of the original commit
+through the service response and MCP text block. RuntimeSpawnLinks.Record
+takes it from the structured result. Never look up the latest generation
+to complete an old response. A legacy result without generation can still
+support display against a matching assignment but cannot enrich storage.
+
+The four late-reply cases pass generation through rawOutput or content.
+After restart, Restore reads the exact child and generation, checks the
+root route and immediate parent, and recovers the tool ID and evidence
+source. The eight legacy controls recover no tool. A separate reuse test
+delivers old evidence after eviction and recreation with the same child and
+assignment IDs. Only the original generation gains the link.
+
+[ManagedSpawnReturnsCreationGenerationForNativeToolEvidence](../tests/Gorynych.Tests/SpawnInitiationTests.cs)
+runs the managed MCP handler and conductor with test agents and wraps the
+returned blocks in a scripted native tool update. Production enrichment
+still requires a reliable source of complete, unambiguous calls. The
+diagnostic observer never drives writes. Historical evidence grants no
+routing authority.
+
+**Decision for #207.** Keep the current compatibility writer and client
+selection independent of native cutover. For the [AHP 1.0 and 1.1 output
+requirements](session-event-sufficiency.md), persist the verified join of
+the parent route, execution, tool call, child and assignment before the only
+supporting patch can be evicted. Preserve ordered submissions and the native
+message binding independently of the visible echo. Preserve report and
+attempt identity through final settlement. A queue slot, tool title, matching
+text or a surviving parent ID cannot supply these facts. A missing edge must
+remain unknown. Validate a compatible reader and reconstruction of these
+facts before enabling the dependent projection. This experiment establishes
+a retention requirement, not a particular new journal encoding.
+
+
+## Retry and host replacement
+
+Cold reconstruction has an independent coverage requirement. A native
+transcript can omit accepted steering inputs or include their text only in
+internal request data. Treat neither a text match nor an empty paginated
+history as proof of insertion or non-insertion. Keep ordered input blocks
+intact, including adjacent text blocks. A rebuilt history invalidates its
+previous cursor even if the row count matches. Keep acceptance receipts
+outside that history. The current retry window is 24 hours since the last
+receipt update, provided the sidecar survives. After that, retention can
+depend on the original message ID still being present.
+
+Keep the current paths distinct when interpreting tests.
+
+| Entry | Current guarantee | Missing proof |
+|---|---|---|
+| ACP v2 keyed prompt | ClientConnection consumes the key and Conductor.PromptV2Async uses a service receipt. A pending result can remain uncertain | Native insertion on the other side of a lost handoff |
+| Client steering extension | SteeringAsync creates a new message ID and respects prompt-required behavior. An uncertain reply is surfaced | A stable cross-host insert-only retry contract. An extra field on this RPC does not enable the prompt receipt path |
+| Mailbox steering | Coordination supplies a stable message reference and records handoff | Keyed native deduplication across changed hosts |
+| [Internal insert-only operation](../src/Gorynych.Service/Conductor.Runtime.cs) | Reserves a session-scoped `steer:` receipt before dispatch on an existing route. Records `Handed` only after an injected result and local publication. Pending returns unknown | No public keyed steering negotiation or producer reconciliation yet |
+
+The internal operation uses the [existing receipt window](../src/Gorynych.Service/SessionJournal.PromptReceipts.cs).
+Each lookup refreshes the timestamp. Beyond 24 hours a receipt may be evicted
+if its message is missing from retained history. Preserve sidecars and hold
+time fixed inside the window for a cold rebuild comparison. Test history
+dependence after expiry separately. A caller must not switch delivery modes
+or keys to retry an ambiguous submission.
+
+For each authority, record what its receipt proves. A retry of an accepted
+operation returns its original identity. If the operation may have reached
+the producer, reconcile at the same authority or return unknown. Only a
+proven pre-dispatch failure permits a new dispatch without producer support.
+Never turn a failed insert-only request into a queued prompt automatically.
+Keep outstanding obligations outside evictable transcript history.
+
+## Evidence before switching the path
+
+- [Host-loss fixture](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
+  opens a tool during a scripted native execution. The producer counts a steer
+  and withholds its reply until host loss. Reattach and replay must leave both
+  insertion and execution counts unchanged with either writer. The test
+  verifies an actual replacement connection and then retries the same key.
+  The lost response remains unknown. The acknowledged control recovers the
+  original ID. A separate service restart exercises a persisted acceptance.
+- [Native observation fixture](../tests/Gorynych.Tests/UpstreamV2ConnectionTests.cs)
+  compares ordered patches against producer input for two reverse-order spawn
+  results, two live terminals after foreground completion and one terminal exit.
+  The separate child-link test exercises conflicting claims and absent proof.
+- The [terminal fixture](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
+  compares native background transitions against the current host and ACP v2
+  clients at live attach and resume with and without history. A child terminal
+  is introduced on its own route before the parent carries its state.
+  This tests protocol delivery with a scripted producer, not Zed rendering.
+- Before exposing keyed insert-only retry to clients, interrupt before dispatch, after
+  native insertion and after acknowledgement. Repeat across host changes.
+  Compare the producer's execution and insertion counts independently. Include
+  two deliberate same-text submissions with different keys.
+- Before switching projections, compare native input with live, resume without
+  history, full replay and cold rebuild. Require explicit gaps for lost facts.
+  Compare against the storage owner's independent rebuild with preserved
+  receipts. Introduce a compatible reader first if new durable facts require it.

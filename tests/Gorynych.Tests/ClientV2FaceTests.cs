@@ -1118,12 +1118,13 @@ public sealed partial class ClientV2FaceTests
         ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
     };
 
-    sealed class V2Upstream(ScriptedAdapter adapter) : IAgentAdapter
+    sealed class V2Upstream(ScriptedAdapter adapter, Action<NativeSessionUpdate>? observe = null,
+        Gorynych.Service.Hosts.NativeHostShadow? shadow = null) : IAgentAdapter
     {
         public string Name => adapter.Name;
         public string DisplayName => adapter.DisplayName;
         public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name);
+            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, observeNative: observe, shadow: shadow);
     }
 
     static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default,

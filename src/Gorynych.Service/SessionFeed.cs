@@ -1547,6 +1547,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             var endingPrompt = journal && !historical && root &&
                 UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaAgentTurn]) == "ended"
                 ? UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) : null;
+            var alreadyPublished = endingPrompt is not null && endingPrompt == publishedForegroundEnd;
             JsonObject? model;
             try
             {
@@ -1556,7 +1557,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             {
                 // Insertion was already acknowledged. Finish the live v2 turn while
                 // letting the caller retry its durable marker through report recovery.
-                if ((conductorForegroundPrompt is null || conductorForegroundPrompt == endingPrompt) &&
+                if (!alreadyPublished && (conductorForegroundPrompt is null || conductorForegroundPrompt == endingPrompt) &&
                     JournalUpdateFormat.TurnState(update) is { } terminal)
                     await SendV2StateUnderGateAsync(terminal, nonIdleOnly: true);
                 throw;
@@ -1577,12 +1578,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (endingPrompt is not null && conductorForegroundPrompt == endingPrompt)
                     conductorForegroundPrompt = null;
             }
-            if (!historical && root) RememberConductorStart(update, model);
+            if (alreadyPublished) publishedForegroundEnd = null;
+            if (!historical && root && !alreadyPublished) RememberConductorStart(update, model);
             remember();
             var outgoing = historical ? WithoutHistoricalState(update) : update;
-            BufferReplayTail(outgoing, model, except: except);
+            BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null);
             foreach (var client in PublishingClients())
-                if (client.IsV2 || !ReferenceEquals(client, except))
+                if (client.IsV2 ? !alreadyPublished : !ReferenceEquals(client, except))
                     await SendUpdateAsync(client, outgoing, model);
         }
         finally
@@ -2076,6 +2078,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     bool HasAuthoritativeV2Foreground() => upstreamForegroundSource is { IsClosed: false } source &&
         ReferenceEquals(source, V2CurrentRoute?.Invoke());
     string? conductorForegroundPrompt;
+    // Live presentation only. The prompt still owns its journal end and delivery obligations.
+    string? publishedForegroundEnd;
     volatile string? lastV2Foreground;
     internal sealed record V2Approval(string? ToolId, string? TerminalId);
     volatile V2Approval[] v2Approvals = [];
@@ -2174,10 +2178,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         try
         {
             if (Retired || source.IsClosed) return;
+            if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null))
+            {
+                // A host can defer the prompt response behind an unresolved Steer.
+                // A snapshot without a proven current execution must wait for that response.
+                if (conductorForegroundPrompt is not { } prompt || publishedForegroundEnd == prompt ||
+                    !HasSteeringInFlight || !ReferenceEquals(source, V2CurrentRoute?.Invoke()) ||
+                    UpdateMetadata.Text(snapshot["promptId"]) != prompt ||
+                    UpdateMetadata.Text(snapshot["stopReason"]) is null or "" or "none") return;
+                publishedForegroundEnd = prompt;
+            }
             upstreamForegroundSource = source;
             v2Approvals = [];
-            // The journal boundary carries the reason for a conductor-owned turn.
-            if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null)) return;
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
             if (state == "idle" && UpdateMetadata.Text(snapshot["stopReason"]) is { Length: > 0 } reason)
             {
@@ -2271,6 +2283,39 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target), batch)) return false;
         var update = V2ClientProjection.Update(row, history);
         if (update is null) return true;
+        if (target != SessionId && UpdateMetadata.Text(update["sessionUpdate"]) == "state_update" &&
+            row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray known)
+            SetKnownV2Background(update, known.DeepClone().AsArray());
+        return await SendProjectedV2Async(client, update, target, history, snapshot, batch, native: false, replayed);
+    }
+
+    // Per-observer output for a reconciled native stream. The caller chooses one
+    // source per observer. This does not append, acknowledge or admit input.
+    internal async Task<bool> SendNativeV2Async(ClientConnection client, NativeSessionUpdate observation,
+        CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (Retired || !client.IsV2 || !PublishingClients().Contains(client)) return false;
+            var target = observation.SessionId;
+            if (target == SessionId ? observation.OwnerSessionId is not null :
+                observation.OwnerSessionId != SessionId || client.Subagents.RootOf(target) != SessionId)
+                return false;
+            var update = V2ClientProjection.Update(observation, observation.History);
+            return update is null || await SendProjectedV2Async(client, update, target,
+                observation.History, snapshot: false, batch: null, native: true);
+        }
+        finally { gate.Release(); }
+    }
+
+    async Task<bool> SendProjectedV2Async(ClientConnection client, JsonObject update, string target,
+        bool history, bool snapshot, JsonRpcConnection.NotificationBatch? batch, bool native, HashSet<string>? replayed = null)
+    {
+        if (UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_content_chunk" &&
+            update["content"] is JsonObject block && UpdateMetadata.Text(block["type"]) == "session" &&
+            client.Subagents.RootOf(UpdateMetadata.Text(block["sessionId"]) ?? "") != SessionId)
+            return true;
         if (update["content"] is JsonArray content && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update")
             for (var index = content.Count - 1; index >= 0; index--)
                 if (UpdateMetadata.Text(content[index]?["type"]) == "session" &&
@@ -2282,14 +2327,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             replayed is null || !replayed.Add(child) ||
             await SendV2UpdateAsync(client, new JsonObject { ["sessionUpdate"] = "replay_complete" }, target: child, batch: batch);
 
+        // Reserve the exact parent and root before any child association reaches the wire.
+        var needsIntroduction = false;
+        if (native && UpdateMetadata.Text(update["sessionUpdate"]) == "subagent_update")
+        {
+            if (SubagentRouting.Announcement(update) is not { Length: > 0 } candidate) return false;
+            needsIntroduction = client.Subagents.RootOf(candidate) is null;
+            if (!client.Subagents.Announce(target, candidate, SessionId)) return false;
+        }
         var announcedChild = false;
         if (SubagentRouting.Announcement(update) is { } childId && update["state"] is JsonObject childState)
         {
             FilterV2Background(client, childState);
             foreach (var header in BackgroundTerminalHeaders(childState))
             {
-                if (client.Subagents.RootOf(childId) is null)
+                if (needsIntroduction || client.Subagents.RootOf(childId) is null)
                 {
+                    needsIntroduction = false;
                     // Establish the route before sending the child's first terminal.
                     // Refresh the parent's state only after the child snapshot below.
                     var announcement = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = childId };
@@ -2303,22 +2357,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         var isState = UpdateMetadata.Text(update["sessionUpdate"]) == "state_update";
         if (isState)
         {
-            if (target == SessionId) CompleteV2State(update);
-            else if (row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray known)
-                SetKnownV2Background(update, known.DeepClone().AsArray());
+            if (!native && target == SessionId) CompleteV2State(update);
             FilterV2Background(client, update);
-            if (!client.RememberV2State(target, update) && update["stopReason"] is null && !snapshot) return true;
+            // A native state can patch metadata or repeat the current state at
+            // the replay boundary even when the foreground and work list match.
+            if (!client.RememberV2State(target, update) && !native && update["stopReason"] is null && !snapshot) return true;
             foreach (var header in BackgroundTerminalHeaders(update))
                 if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(header, target), batch)) return false;
         }
         var sent = true;
-        foreach (var part in SessionMessageProjection.Project(update, target, client.TakesSubagents && target == SessionId))
+        var parts = native ? [update] : SessionMessageProjection.Project(update, target, client.TakesSubagents && target == SessionId);
+        foreach (var part in parts)
             if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(part, target), batch)) { sent = false; break; }
         if (sent && SubagentRouting.Announcement(update) is { } child)
         {
             var added = announcedChild || client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId);
             if (client.Subagents.RootOf(child) == SessionId && !await FinishChildReplayAsync(child)) return false;
-            if (added && !history && !snapshot)
+            if (added && !history && !snapshot && !native)
                 await SendV2UpdateAsync(client, CurrentV2State(), batch: batch);
         }
         if (isState && target == SessionId)

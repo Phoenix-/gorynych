@@ -98,6 +98,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
 
     /// <summary>While set, a launch of a slot it picks starts nothing, as a host that exits before it connects.</summary>
     public Func<string, bool>? FailLaunch { get; set; }
+    internal NativeHostShadow? Shadow { get; init; }
 
     public void Launch(string adapter, string slot)
     {
@@ -108,6 +109,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
         var host = new AdapterHost(agent, ct => ConnectAsync(key, ct), new AdapterHostOptions
         {
             Adapter = adapter, Token = Token, RetryDelays = [TimeSpan.FromMilliseconds(50)], Slot = slot,
+            Shadow = Shadow,
             Generation = new HostGeneration(Build, Options(adapter)),
             OrphanIdle = OrphanIdle, OrphanQuietPeriod = OrphanQuietPeriod, OrphanBusy = OrphanBusy, CancelGrace = CancelGrace, BufferBytes = BufferBytes,
             ReportStore = CaptureReports ? HostReportStore ?? Service?.ReportStorage : null, CaptureOpened = CaptureOpened,

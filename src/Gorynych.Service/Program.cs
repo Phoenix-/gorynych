@@ -496,6 +496,7 @@ static async Task<int> HostCommand(CommandLine line)
             ?? throw new IOException("no conductor on the host pipe");
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
+        Shadow = (adapter as UpstreamV2Adapter)?.Shadow,
         ReportStore = ReportStore.ForDataDirectory(data),
         NativeReportSession = id => SessionStorage.ReadForHost(data, id),
         PeerTerminal = options.PeerTurnReplies,

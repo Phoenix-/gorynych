@@ -14,6 +14,7 @@ namespace Gorynych.Service;
 
 public sealed class ConductorOptions
 {
+    internal Action<NativeHostSample>? ObserveNative { get; init; }
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
     internal Func<MailboxStore>? MailboxStoreFactory { get; init; }
     internal Func<ReportStore>? ReportStoreFactory { get; init; }
@@ -154,6 +155,8 @@ public sealed partial class Conductor : IAsyncDisposable
 {
     internal Func<Task>? BeforeMachineMessageUseForTests { get; set; }
     readonly ConductorOptions options;
+    readonly NativeHostShadow.Receiver? nativeReceiver;
+    internal bool WantsNativeShadow => nativeReceiver is not null;
     readonly Dictionary<string, AgentHost> agents = new(StringComparer.Ordinal);
     readonly SessionStore store;
     readonly UiMetadataStore uiMetadata;
@@ -248,6 +251,7 @@ public sealed partial class Conductor : IAsyncDisposable
     public Conductor(ConductorOptions options, IEnumerable<IAgentAdapter> adapters)
     {
         this.options = options;
+        if (options.ObserveNative is { } observe) nativeReceiver = new(observe);
         Directory.CreateDirectory(options.DataDirectory);
         journalDirectory = Path.Combine(options.DataDirectory, "journal");
         Directory.CreateDirectory(journalDirectory);
@@ -369,7 +373,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 await rpc.DisposeAsync();
                 return;
             }
-            var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid);
+            var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid,
+                said["_meta"] is JsonObject capabilities && capabilities[NativeHostShadow.Key] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var shadow) && shadow);
             handshakeStage = "attach";
             if (!await agents[adapter!].AttachAsync(rpc, greeting, shutdown.Token)) await rpc.DisposeAsync();
         }
@@ -1794,10 +1800,17 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // ---------------------------------------------------------------- from agents
 
-    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null)
+    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null, bool nativeShadow = false)
     {
         if (method == GorynychProtocol.MethodHostState)
         {
+            if (@params?["_meta"]?[NativeHostShadow.Key] is JsonObject sample)
+            {
+                if (nativeShadow && source is { IsClosed: false } && sourceHostId is not null && nativeReceiver is not null &&
+                    NativeHostShadow.Decode(host.Name, sourceHostId, sample) is { } decoded)
+                    nativeReceiver.Offer(decoded);
+                return;
+            }
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
                 Volatile.Write(ref reportRecoveryFailure, receiptFailure);
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["reportId"] is { } noteReport &&
@@ -4149,7 +4162,7 @@ public sealed partial class Conductor : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             var target = store.Get(request.SessionId);
             if (target is { PendingSpawn: true }) throw PendingSpawnError(request.SessionId);
-            if (request.Origin is MailboxInsertOrigin && target?.Hold is not null)
+            if (request.Origin is MailboxInsertOrigin or RuntimeInsertOrigin && target?.Hold is not null)
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required && feed.ForwardedMailboxTurn != required ||
                 request.RequiredTurnId is { } requiredId && feed.HasEndMark(requiredId)))
@@ -5680,12 +5693,12 @@ public sealed partial class Conductor : IAsyncDisposable
         // The caller may have been deleted while the person decided.
         if (parentUse.Feed.Retired || store.Get(parent.SessionId) is not { Deleted: false })
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "The calling session was deleted, so the session was not started.");
-        string childId;
+        string childId, creationGeneration;
         JsonObject childConfig;
         var assignmentId = Guid.NewGuid().ToString("N");
         try
         {
-            (childId, childConfig) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
+            (childId, childConfig, creationGeneration) = await CreateChildAsync(parent, host, cwd, prompt, title, report, mode, configChoices,
                 ConfirmAsync, () => asks, assignmentId, stage, ct);
         }
         catch (Exception e)
@@ -5697,7 +5710,8 @@ public sealed partial class Conductor : IAsyncDisposable
         stage.Name = "result";
         await EndCardAsync(ToolCallStatus.Completed, $"Started {host.DisplayName} session {childId}.");
         ServiceLog.Info($"{parent.Agent} {parent.SessionId}: spawned {host.Name} session {childId} in {cwd}" + (asks ? "" : ", as the user asked"));
-        var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId, ["agent"] = host.Name };
+        var result = new JsonObject { ["sessionId"] = childId, ["assignmentId"] = assignmentId,
+            ["generation"] = creationGeneration, ["agent"] = host.Name };
         // What the child actually runs with, as its agent confirmed it: the parent need not guess.
         if (childConfig.Count > 0) result["config"] = childConfig;
         if (askedAnyway is not null) result["note"] = AskedAnywayNote(askedAnyway).TrimStart();
@@ -5925,7 +5939,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// follows the notice runs after the spawn's. A child that fails before that is closed and
     /// deleted again, as is one whose spawn is withdrawn while its agent creates it.
     /// </summary>
-    async Task<(string Id, JsonObject Config)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
+    async Task<(string Id, JsonObject Config, string Generation)> CreateChildAsync(SessionRecord parent, AgentHost host, string cwd, string prompt, string? title,
         bool report, string? mode, IReadOnlyList<SessionConfigChoice> configChoices,
         Func<JsonObject?, string?, Task> confirm, Func<bool> approved, string assignmentId, SpawnStage stage,
         CancellationToken ct)
@@ -6044,7 +6058,7 @@ public sealed partial class Conductor : IAsyncDisposable
         feed.Activity.Begin();
         var wasApproved = approved();
         Track(Task.Run(() => SpawnedTurnAsync(feed, record, parent, prompt, wasApproved)));
-        return (id, EffectiveModelConfig(feed.State()));
+        return (id, EffectiveModelConfig(feed.State()), (string)record.SpawnAssignment!["generation"]!);
     }
 
     /// <summary>

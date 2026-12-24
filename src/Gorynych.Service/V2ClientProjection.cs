@@ -12,7 +12,8 @@ internal static class V2ClientProjection
     static readonly HashSet<string> HistoryKinds =
     [
         "user_message", "user_message_chunk", "agent_message", "agent_message_chunk", "agent_thought", "agent_thought_chunk",
-        "tool_call_update", "plan_update", "plan_removed", "terminal_update", "terminal_output_chunk", "compaction_update",
+        "tool_call_update", "tool_call_content_chunk", "plan_update", "plan_removed",
+        "terminal_update", "terminal_output_chunk", "compaction_update", "compaction_summary_chunk",
         "subagent_update", "session_message", "session_message_chunk",
     ];
 
@@ -22,9 +23,24 @@ internal static class V2ClientProjection
         GorynychProtocol.MetaPromptId, GorynychProtocol.MetaPrompts, GorynychProtocol.MetaTurn,
         GorynychProtocol.MetaAgentTurn, GorynychProtocol.MetaStopReason, GorynychProtocol.MetaError,
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
-        GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState,
+        GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState, Hosts.NativeHostShadow.Key,
         GorynychProtocol.MetaBackgroundWork, GorynychProtocol.MetaBackgroundKnown,
         GorynychProtocol.MetaSubagentSnapshot, GorynychProtocol.MetaSubagentLiveState, "gorynych/v1Diff", JournalTerminalDelta.Marker,
+    ];
+
+    static readonly string[] PrivateNativeMeta =
+    [
+        SubagentRouting.MetaSession, GorynychProtocol.MetaHost, GorynychProtocol.MetaHostTurnKind,
+        GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
+        GorynychProtocol.MetaBackgroundProcessExited, GorynychProtocol.MetaBoundReportPrompt,
+        GorynychProtocol.MetaPeerTerminal, SessionFeed.TerminalProjection,
+        "gorynych/steeringMessageId", "terminal_info", "terminal_output", "terminal_output_delta", "terminal_exit",
+    ];
+
+    static readonly string[] NativePayloadFields =
+    [
+        "content", "summary", "changes", "locations", "plan", "entries", "resource", "state", "background",
+        "output", "size", "exitStatus", "error", "configOptions", "options", "availableCommands",
     ];
 
     internal static JsonObject SessionRequest(JsonNode? parameters)
@@ -55,14 +71,23 @@ internal static class V2ClientProjection
         return visible;
     }
 
-    internal static JsonObject? Update(JsonObject model, bool history)
+    internal static JsonObject? Update(JsonObject model, bool history) => Update(model, history, native: false);
+
+    internal static JsonObject? Update(NativeSessionUpdate observation, bool history) =>
+        Update(observation.Update, history || observation.History, native: true);
+
+    static JsonObject? Update(JsonObject model, bool history, bool native)
     {
         var kind = UpdateMetadata.Text(model["sessionUpdate"]);
+        // The compatibility bridge expands tool chunks, but retains compaction deltas.
+        if (!native && kind == "tool_call_content_chunk") return null;
         if (kind is null || !HistoryKinds.Contains(kind) &&
             (history || kind is not ("session_info_update" or "usage_update" or "available_commands_update" or "config_option_update" or "notice" or "state_update" or "replay_complete") &&
                 !kind.StartsWith('_')))
             return null;
         var visible = model.DeepClone().AsObject();
+        if (native) return NativeUpdate(visible, kind, history);
+
         visible.Remove(JournalUpdateFormat.Marker);
         var steerPromptId = kind == "user_message_chunk" && visible["_meta"] is JsonObject originalMeta &&
             originalMeta[GorynychProtocol.MetaSteered] is JsonValue steered && steered.TryGetValue<bool>(out var accepted) && accepted
@@ -103,6 +128,36 @@ internal static class V2ClientProjection
                 }
         }
         return visible;
+    }
+
+    static JsonObject? NativeUpdate(JsonObject update, string kind, bool history)
+    {
+        if (kind is "tool_call_update" or "terminal_update" or "subagent_update")
+            update.Remove("capabilities"); // This face does not route these controls.
+        if (history && kind == "subagent_update") update.Remove("state");
+        CleanNativeMeta(update);
+        return kind == "session_info_update" && update.Count == 1 ? null : update;
+    }
+
+    // Visit ACP payload fields only. Tool input/output, error data and extension values are opaque.
+    static void CleanNativeMeta(JsonNode? node)
+    {
+        if (node is JsonArray array)
+        {
+            foreach (var item in array) CleanNativeMeta(item);
+            return;
+        }
+        if (node is not JsonObject obj) return;
+
+        obj.Remove(JournalUpdateFormat.Marker);
+        CleanMeta(obj);
+        if (obj["_meta"] is JsonObject meta)
+        {
+            foreach (var name in PrivateNativeMeta) meta.Remove(name);
+            if (meta.Count == 0) obj.Remove("_meta");
+        }
+        foreach (var field in NativePayloadFields)
+            CleanNativeMeta(obj[field]);
     }
 
     // The journal retains the v1 extension. Its private projection selects the

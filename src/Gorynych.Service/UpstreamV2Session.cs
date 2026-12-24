@@ -14,6 +14,8 @@ internal sealed class UpstreamV2Session
     UpstreamV2Updates updates = new();
     PromptExchange? prompt;
     bool foregroundActive;
+    Guid? observedInterval;
+    Guid? observedAttachment;
     TaskCompletionSource? replay;
     bool replayComplete;
     ProjectedUpdate? pendingMessage;
@@ -22,7 +24,7 @@ internal sealed class UpstreamV2Session
 
     // Owned by the session lock. Insertion into active work can share its existing
     // running or requires_action state without a second foreground notification.
-    internal sealed class PromptExchange(string? capturePromptId, UpstreamV2PeerReceipt? receipt)
+    internal sealed class PromptExchange(string? capturePromptId, UpstreamV2PeerReceipt? receipt, string? servicePromptId = null)
     {
         enum Phase { Pending, Bound, Running, Done }
 
@@ -31,27 +33,34 @@ internal sealed class UpstreamV2Session
         JsonObject? terminalState;
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
+        public Guid? Interval { get; private set; }
+        // An early user echo can still be rebound by the producer's response.
+        // Only a confirmed prompt in this running interval can end early.
+        bool lostContinuity;
+        public string? ConfirmedRunningPrompt => !lostContinuity && phase == Phase.Running &&
+            NativeMessageId is not null ? servicePromptId : null;
         public bool HasObservedInsertion => boundMessageId is not null;
         bool IsBound => phase is Phase.Bound or Phase.Running;
         public string? CapturePromptId => IsBound ? capturePromptId : null;
 
-        public void ObserveInsertion(string messageId, bool foregroundActive)
+        public void ObserveInsertion(string messageId, bool foregroundActive, Guid? interval)
         {
-            if (NativeMessageId is null) Bind(messageId, foregroundActive);
+            if (NativeMessageId is null) Bind(messageId, foregroundActive, interval);
         }
 
-        public void Accept(string messageId, bool foregroundActive)
+        public void Accept(string messageId, bool foregroundActive, Guid? interval)
         {
-            Bind(messageId, foregroundActive);
+            Bind(messageId, foregroundActive, interval);
             NativeMessageId = messageId;
             CompleteIfReady();
         }
 
-        void Bind(string messageId, bool foregroundActive)
+        void Bind(string messageId, bool foregroundActive, Guid? interval)
         {
             if (boundMessageId == messageId) return;
             if (boundMessageId is not null) receipt?.Invalidate();
             phase = foregroundActive ? Phase.Running : Phase.Bound;
+            Interval = foregroundActive ? interval : null;
             boundMessageId = messageId;
             terminalState = null;
         }
@@ -61,12 +70,17 @@ internal sealed class UpstreamV2Session
             if (IsBound) receipt?.ObserveTool(child, row);
         }
 
-        public void ObserveForeground(string? state, JsonObject row)
+        public void ObserveForeground(string? state, JsonObject row, Guid? interval)
         {
             switch (phase, state)
             {
                 case (Phase.Bound, "running" or "requires_action"):
                     phase = Phase.Running;
+                    Interval = interval;
+                    break;
+                case (Phase.Running, "unknown"):
+                    lostContinuity = true;
+                    Interval = null;
                     break;
                 case (Phase.Running, "idle"):
                     phase = Phase.Done;
@@ -83,13 +97,13 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    public PromptExchange BeginPrompt(string? capturePromptId = null, UpstreamV2PeerReceipt? receipt = null)
+    public PromptExchange BeginPrompt(string? capturePromptId = null, UpstreamV2PeerReceipt? receipt = null, string? servicePromptId = null)
     {
         lock (gate)
         {
             if (prompt is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session already has a foreground prompt.");
-            return prompt = new PromptExchange(capturePromptId, receipt);
+            return prompt = new PromptExchange(capturePromptId, receipt, servicePromptId);
         }
     }
 
@@ -100,7 +114,7 @@ internal sealed class UpstreamV2Session
         lock (gate)
         {
             if (legacyMessageId is { Length: > 0 }) RememberLegacyUserId(messageId, legacyMessageId);
-            exchange.Accept(messageId, foregroundActive);
+            exchange.Accept(messageId, foregroundActive, observedInterval);
         }
     }
 
@@ -128,6 +142,33 @@ internal sealed class UpstreamV2Session
     }
 
     public bool Reopening { get { lock (gate) return replay is not null; } }
+
+    // Sample before down-conversion. A replay boundary belongs to its own route.
+    // Repeated active snapshots describe one interval. The closing idle belongs
+    // to that interval, subsequent background-only idle snapshots do not.
+    internal (bool History, Guid? Interval) ObserveInterval(JsonObject row, bool ownerReplaying, Guid? attachment = null, bool? stagedHistory = null)
+    {
+        lock (gate)
+        {
+            if (attachment != observedAttachment)
+            {
+                observedAttachment = attachment;
+                observedInterval = null;
+            }
+            var kind = UpdateMetadata.Text(row["sessionUpdate"]);
+            if (kind == "replay_complete" || (stagedHistory ?? (!replayComplete && (replay is not null || ownerReplaying))))
+            {
+                observedInterval = null;
+                return (kind != "replay_complete", null);
+            }
+            if (kind != "state_update") return (false, observedInterval);
+            var state = UpdateMetadata.Text(row["state"]);
+            if (state is "running" or "requires_action") return (false, observedInterval ??= Guid.NewGuid());
+            var closing = state == "idle" ? observedInterval : null;
+            observedInterval = null;
+            return (false, closing);
+        }
+    }
 
     public void ResetReplayCompletion()
     {
@@ -201,7 +242,7 @@ internal sealed class UpstreamV2Session
                 case "user_message_chunk":
                     if (!classifySteerChunk && replay is null && id is not null && (prompt is not null || legacyUserIds.ContainsKey(id)))
                     {
-                        if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id, foregroundActive);
+                        if (!legacyUserIds.ContainsKey(id)) prompt?.ObserveInsertion(id, foregroundActive, observedInterval);
                         return output; // the conductor has already published the user's prompt
                     }
                     if (kind == "user_message") RememberMessage(row, kind, id, capturePromptId);
@@ -221,6 +262,7 @@ internal sealed class UpstreamV2Session
                                 [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone(),
                                 [GorynychProtocol.MetaUpstreamForeground] = new JsonObject
                                 {
+                                    ["promptId"] = UpdateMetadata.Text(row["state"]) == "idle" ? prompt?.ConfirmedRunningPrompt : null,
                                     ["state"] = row["state"]?.DeepClone(),
                                     ["stopReason"] = row["stopReason"]?.DeepClone(),
                                     ["error"] = row["error"]?.DeepClone(),
@@ -298,7 +340,7 @@ internal sealed class UpstreamV2Session
                 case "state_update" when replay is null || replay.Task.IsCompleted:
                     var state = UpdateMetadata.Text(row["state"]);
                     foregroundActive = state is "running" or "requires_action";
-                    prompt?.ObserveForeground(state, row);
+                    prompt?.ObserveForeground(state, row, observedInterval);
                     break;
             }
         }

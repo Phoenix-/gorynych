@@ -61,7 +61,7 @@ public sealed class HostLink
 }
 
 /// <summary>What a host said in its hello (<see cref="Conductor.ServeHostAsync"/>).</summary>
-internal sealed record HostHello(string HostId, string Slot, HostGeneration? Generation, int ProcessId);
+internal sealed record HostHello(string HostId, string Slot, HostGeneration? Generation, int ProcessId, bool NativeShadow = false);
 
 /// <summary>
 /// Keeps an adapter running and initialized, and knows where each of its sessions is open. Without
@@ -150,7 +150,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     public static string Version =>
         typeof(AgentHost).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0.1.0";
 
-    InitializeRequest InitializeParams() => new()
+    InitializeRequest InitializeParams(bool nativeShadow = false) => new()
     {
         ProtocolVersion = AcpMethods.ProtocolVersion,
         ClientCapabilities = new ClientCapabilities
@@ -165,7 +165,8 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         ClientInfo = new Implementation { Name = "gorynych", Title = "Gorynych", Version = Version },
         Meta = Name is "codex" or "claude" ? new JsonObject { [GorynychProtocol.MetaSubagentLiveState] = true,
             [GorynychProtocol.CapHostCodexProvisionalIdle] = Name == "codex" && Hosts is not null,
-            [GorynychProtocol.CapHostClaudePromptObservation] = Name == "claude" && Hosts is not null } : null,
+            [GorynychProtocol.CapHostClaudePromptObservation] = Name == "claude" && Hosts is not null } :
+            nativeShadow ? new JsonObject { [NativeHostShadow.Key] = true } : null,
     };
 
     /// <summary>The adapter-wide connection, for a list or what no session has open: started, or waited for.</summary>
@@ -541,9 +542,11 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request);
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
-        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId);
+        var shadow = hello.NativeShadow && conductor.WantsNativeShadow && Name is "claude-acp" or "codex-acp";
+        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId, shadow);
         var phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        var init = await rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, InitializeParams(), ct);
+        var request = InitializeParams(shadow);
+        var init = await rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, request, ct);
         var initializeElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
         var reattached = init.Meta?[GorynychProtocol.MetaHost]?["reattached"] is JsonValue r && r.TryGetValue<bool>(out var back) && back;
         JsonObject? report = null;

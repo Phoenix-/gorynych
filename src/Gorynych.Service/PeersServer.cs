@@ -444,6 +444,7 @@ public static class PeersServer
                     var text = new JsonObject { ["session_id"] = (string?)started?["sessionId"] };
                     if ((string?)started?["agent"] is { } resolvedAgent) text["agent"] = resolvedAgent;
                     if ((string?)started?["assignmentId"] is { } assignmentId) text["assignment_id"] = assignmentId;
+                    if ((string?)started?["generation"] is { } generation) text["generation"] = generation;
                     if (started?["config"] is JsonObject confirmed) text["config_options"] = confirmed.DeepClone();
                     if ((string?)started?["note"] is { } note) text["note"] = note;
                     return Text(text.ToJsonString(AcpJson.TextOptions));
@@ -658,7 +659,7 @@ public static class PeersServer
             ["description"] = "Start a new session of one of the user's coding agents as a child of this session, with a first prompt it works on. " +
                 "The user approves each spawn first, unless they asked for it themselves in this turn (initiation user_asked). " +
                 "A child that would run in full access still requires approval if this session lacks full access. If the user declines, nothing starts and the call fails. " +
-                "Returns {\"session_id\": ..., \"agent\": ..., \"assignment_id\": ..., \"config_options\": {...}} at once (with a note when the user was asked although you passed user_asked), " +
+                "Returns {\"session_id\": ..., \"agent\": ..., \"assignment_id\": ..., \"generation\": ..., \"config_options\": {...}} at once (with a note when the user was asked although you passed user_asked), " +
                 "without waiting for the work; config_options holds the native model-related values the child actually runs with. The child then runs on its own, " +
                 "the user can open and prompt it directly. Use send_message for further already user-authorized work with this child. Each time the child finishes a turn, Gorynych " +
                 "sends this session a short report with the child's final message by itself, also when that turn failed (unless report " +

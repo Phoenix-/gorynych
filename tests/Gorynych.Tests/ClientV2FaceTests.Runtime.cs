@@ -1,0 +1,345 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+using Gorynych.Service.Hosts;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    [TestMethod]
+    public async Task NativeFeedDeliversOnlyToAttachedObserverWithoutLegacyExpansion()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "native-feed", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        var opened = await client.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var id = (string)opened!["sessionId"]!;
+        var feed = service.Feed(id);
+        var target = feed.Clients().Single();
+        await using var other = await ConnectAsync(service, 2, ct);
+        await other.Rpc.SendRequestAsync("session/resume", new JsonObject { ["sessionId"] = id }, ct);
+        var before = feed.Journal.LastPosition;
+        var terminal = JsonNode.Parse("""{"sessionUpdate":"terminal_output_chunk","terminalId":"t","data":"//4A"}""")!.AsObject();
+        Assert.IsFalse(await feed.SendNativeV2Async(target, new("unknown", id, terminal), ct));
+        Assert.IsFalse(await feed.SendNativeV2Async(target, new(id, "other-root", terminal), ct));
+        Task<bool> Send(string json, bool history = false) => feed.SendNativeV2Async(target,
+            new(id, null, JsonNode.Parse(json)!.AsObject()) { History = history }, ct);
+        Assert.IsTrue(await Send("""{"sessionUpdate":"terminal_update","terminalId":"t"}""", true));
+        Assert.IsTrue(await feed.SendNativeV2Async(target, new(id, null, terminal) { History = true }, ct));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"state_update","state":"running"}""", true));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"plan_removed","planId":"discard"}""", true));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"replay_complete"}"""));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"t"}]}"""));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"t"}],"_meta":{"provider/hint":"changed"}}"""));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"tool_call_content_chunk","toolCallId":"tool","content":{"type":"session","sessionId":"unseen"}}"""));
+        Assert.IsTrue(await Send("""{"sessionUpdate":"compaction_summary_chunk","compactionId":"c","content":{"type":"text","text":"done"}}"""));
+        await LinkHarness.Until(() => client.Rows.Any(r => (string?)r["compactionId"] == "c"), "native tail").WaitAsync(ct);
+        var rows = client.Rows.ToArray();
+        Assert.IsTrue(JsonNode.DeepEquals(terminal, rows.Single(r => r["data"] is not null)));
+        Assert.IsFalse(rows.Any(r => (string?)r["state"] == "running" || (string?)r["toolCallId"] == "tool"));
+        var removed = Array.FindIndex(rows, r => (string?)r["sessionUpdate"] == "plan_removed");
+        var boundary = Array.FindIndex(rows, r => (string?)r["sessionUpdate"] == "replay_complete");
+        var live = Array.FindIndex(rows, r => (string?)r["background"]?[0]?["terminalId"] == "t");
+        Assert.IsTrue(removed >= 0 && removed < boundary && boundary < live);
+        Assert.IsTrue(rows.Skip(live + 1).Any(r => (string?)r["_meta"]?["provider/hint"] == "changed"));
+        Assert.AreEqual(before, feed.Journal.LastPosition);
+        Assert.IsFalse(other.Rows.Any(row => row["terminalId"] is not null || row["compactionId"] is not null));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativeHostSamplesAgreeWithLiveAndResumedBackground(bool replay)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        const string name = "claude-acp";
+        var agent = new ScriptedAdapter(name, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var samples = new ConcurrentQueue<NativeHostSample>();
+        var shadow = new NativeHostShadow();
+        var adapter = new V2Upstream(agent, shadow: shadow);
+        var hosts = new InProcessHosts(_ => adapter) { Shadow = shadow };
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "runtime-test", AcpV2 = true,
+            ObserveNative = samples.Enqueue,
+            Hosts = hosts, HostToken = InProcessHosts.Token,
+        }, [adapter]);
+        hosts.Service = service;
+        await using var first = await ConnectAsync(service, 2, ct);
+        await first.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var produced = new List<JsonNode>();
+        Task Emit(string json)
+        {
+            produced.Add(JsonNode.Parse(json)!);
+            return agent.Current!.Rpc.SendNotificationAsync("session/update",
+                new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+        }
+        await Emit("""{"sessionUpdate":"state_update","state":"running","background":[]}""");
+        await Emit("""{"sessionUpdate":"plan_removed","_meta":{"provider/hint":null,"provider/blocks":["a","b"]}}""");
+        foreach (var id in new[] { "one", "two" })
+        {
+            await Emit($$"""{"sessionUpdate":"terminal_update","terminalId":"{{id}}"}""");
+            await Emit($$"""{"sessionUpdate":"tool_call_update","toolCallId":"{{id}}","title":"Run","status":"completed","content":[{"type":"terminal","terminalId":"{{id}}"}]}""");
+        }
+        await Emit("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"one"},{"type":"terminal","terminalId":"two"}]}""");
+        static bool Both(JsonObject row) => (string?)row["state"] == "idle" && row["background"] is JsonArray { Count: 2 };
+        await LinkHarness.Until(() => first.Rows.Any(Both), "idle retains both terminals").WaitAsync(ct);
+
+        await using var next = await ConnectAsync(service, 2, ct);
+        var open = new JsonObject { ["sessionId"] = Session };
+        if (replay) open["replayFrom"] = new JsonObject { ["type"] = "start" };
+        await next.Rpc.SendRequestAsync("session/resume", open, ct);
+        Assert.AreEqual(replay, next.Rows.Any(row => (string?)row["sessionUpdate"] == "replay_complete"));
+        foreach (var client in new[] { first, next })
+        {
+            var rows = client.Rows.ToArray();
+            var index = Array.FindIndex(rows, Both);
+            Assert.IsTrue(index >= 0);
+            foreach (var id in new[] { "one", "two" })
+            {
+                Assert.IsTrue(rows[index]["background"]!.AsArray().Any(item => (string?)item?["terminalId"] == id));
+                Assert.IsTrue(rows.Take(index).Any(row => (string?)row["sessionUpdate"] == "terminal_update" &&
+                    (string?)row["terminalId"] == id));
+            }
+        }
+        await Emit("""{"sessionUpdate":"terminal_update","terminalId":"one","exitStatus":{"exitCode":0}}""");
+        await Emit("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"two"}]}""");
+        foreach (var client in new[] { first, next })
+        {
+            static bool Remaining(JsonObject row) => row["background"] is JsonArray { Count: 1 } work &&
+                (string?)work[0]?["terminalId"] == "two";
+            await LinkHarness.Until(() => client.Rows.Any(Remaining), "one terminal remains").WaitAsync(ct);
+            Assert.IsTrue(client.Rows.TakeWhile(row => !Remaining(row)).Any(row =>
+                (string?)row["terminalId"] == "one" && (int?)row["exitStatus"]?["exitCode"] == 0));
+        }
+        await Emit("""{"sessionUpdate":"terminal_update","terminalId":"two","exitStatus":{"exitCode":0}}""");
+        await Emit("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+        foreach (var client in new[] { first, next })
+            await LinkHarness.Until(() => client.Rows.Last(row => row["state"] is not null)["background"] is JsonArray { Count: 0 },
+                "the last terminal exited").WaitAsync(ct);
+
+        // Compare semantic background transitions against the native branch.
+        // Legacy projection may publish extra foreground-only snapshots.
+        static string[] Transitions(IEnumerable<JsonObject> rows)
+        {
+            var states = new List<string>();
+            foreach (var row in rows.Where(row => row["background"] is JsonArray))
+            {
+                var ids = string.Join(",", row["background"]!.AsArray().Select(item => (string?)item?["terminalId"]));
+                if (states.LastOrDefault() != ids) states.Add(ids);
+            }
+            return states.ToArray();
+        }
+        await LinkHarness.Until(() => samples.Count >= produced.Count, "host delivered native observations").WaitAsync(ct);
+        var captured = samples.ToArray();
+        Assert.AreEqual(1, captured.Select(s => (s.Host, s.Attachment)).Distinct().Count());
+        Assert.IsTrue(captured.All(s => s.Adapter == name && s.Observation.SessionId == Session && !s.Observation.History));
+        CollectionAssert.AreEqual(Enumerable.Range(1, produced.Count).Select(i => (long)i).ToArray(), captured.Select(s => s.Sequence).ToArray());
+        for (var i = 0; i < produced.Count; i++)
+            Assert.IsTrue(JsonNode.DeepEquals(produced[i], captured[i].Observation.Update), $"Patch {i} changed crossing the host");
+        foreach (var client in new[] { first, next })
+            Assert.IsFalse(client.Rows.Any(row => row.ToJsonString().Contains(NativeHostShadow.Key, StringComparison.Ordinal)));
+        Assert.IsFalse(service.Feed(Session).Journal.ReadModel().Any(row =>
+            row.ToJsonString().Contains(NativeHostShadow.Key, StringComparison.Ordinal)));
+        var nativeView = captured.Select(s => V2ClientProjection.Update(s.Observation, false)).OfType<JsonObject>().ToArray();
+        CollectionAssert.AreEqual(new[] { "", "one,two", "two", "" }, Transitions(nativeView));
+        CollectionAssert.AreEqual(Transitions(nativeView), Transitions(first.Rows));
+        CollectionAssert.AreEqual(Transitions(nativeView).Skip(1).ToArray(), Transitions(next.Rows));
+    }
+
+    [TestMethod]
+    public async Task KeyedInsertOnlyKeepsDistinctIntentAndNeverFallsBackToPrompt()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var attempts = 0;
+        var prompts = 0;
+        var refuse = true;
+        var agent = new ScriptedAdapter("a", (_, req, _) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize": return Task.FromResult(ScriptedAgent.Init(steering: true));
+                case "session/new": return Task.FromResult<JsonNode?>(new JsonObject { ["sessionId"] = Session });
+                case "session/prompt": Interlocked.Increment(ref prompts); break;
+                case GorynychProtocol.MethodSteering:
+                    Assert.AreEqual("promptRequired", (string?)req.Params?["_meta"]?["steering"]?["idleBehavior"]);
+                    Interlocked.Increment(ref attempts);
+                    return Task.FromResult<JsonNode?>(refuse ? AcpSteering.PromptRequiredResult() : AcpSteering.Result(AcpSteering.Injected));
+            }
+            return Task.FromResult<JsonNode?>(new JsonObject());
+        });
+        var dir = TestDirs.New();
+        Task<Conductor.InsertResult> Submit(Conductor runtime, string key) =>
+            runtime.SubmitInsertOnlyAsync(Session, [new TextContent { Text = "same" }], key, ct);
+        string acceptedId;
+        await using (var service = TestDirs.Conductor(dir, agent))
+        {
+            await using var caller = await TestClient.ConnectAsync(service);
+            await caller.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+            service.Store.Update(Session, "a", row => row.Draft = false);
+            var feed = service.Feed(Session);
+            using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                await feed.ForwardGate.WaitAsync(ct);
+                try
+                {
+                    var waiting = service.SubmitInsertOnlyAsync(Session,
+                        [new TextContent { Text = "same" }], "first", cancelled.Token);
+                    await LinkHarness.Until(() => feed.HasSteeringInFlight, "steer waiting for admission").WaitAsync(ct);
+                    cancelled.Cancel();
+                    await Assert.ThrowsAsync<OperationCanceledException>(() => waiting);
+                }
+                finally { feed.ForwardGate.Release(); }
+            }
+            await Assert.ThrowsAsync<JsonRpcException>(() => service.SubmitInsertOnlyAsync(Session,
+                [new ImageContent { Data = "AA==", MimeType = "image/png" }], "first", ct));
+            Assert.AreEqual(0, attempts);
+            Assert.AreEqual(Conductor.InsertOutcome.PromptRequired, (await Submit(service, "first")).Outcome);
+            refuse = false;
+            var first = await Submit(service, "first");
+            Assert.AreEqual(Conductor.InsertOutcome.Injected, first.Outcome);
+            acceptedId = first.MessageId;
+            var second = await Submit(service, "second");
+            Assert.AreEqual(Conductor.InsertOutcome.Injected, second.Outcome);
+            Assert.AreNotEqual(first.MessageId, second.MessageId);
+            Assert.AreEqual(3, attempts);
+        }
+        await using var restarted = TestDirs.Conductor(dir, agent);
+        var retry = await Submit(restarted, "first");
+        Assert.AreEqual(Conductor.InsertOutcome.Injected, retry.Outcome);
+        Assert.AreEqual(acceptedId, retry.MessageId);
+        Assert.AreEqual(3, attempts);
+        Assert.AreEqual(0, prompts);
+    }
+
+    // The producer observes the insertion before the host disappears. Neither a tool
+    // completion nor an echo proves acceptance to the next observer.
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task KeyedSteerDuringOpenToolDoesNotRedispatchAfterHostChange(bool writeV2, bool acknowledged)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        const string name = "claude-acp";
+        var inserted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executions = 0;
+        var insertions = 0;
+        const string tool = """{"sessionUpdate":"tool_call_update","toolCallId":"open","title":"Work","status":"in_progress"}""";
+        static Task Emit(JsonRpcConnection rpc, string json) => rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+        var agent = new ScriptedAdapter(name, async (transport, req, token) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}},"_meta":{"steering":{"supported":true}}}""");
+                case "session/new":
+                    return new JsonObject { ["sessionId"] = Session };
+                case "session/resume":
+                    if (req.Params?["replayFrom"] is not null)
+                    {
+                        await Emit(transport.Rpc, tool);
+                        await Emit(transport.Rpc, """{"sessionUpdate":"replay_complete"}""");
+                    }
+                    await Emit(transport.Rpc, """{"sessionUpdate":"state_update","state":"idle"}""");
+                    return new JsonObject { ["sessionId"] = Session };
+                case "session/prompt":
+                    Interlocked.Increment(ref executions);
+                    return new JsonObject { ["messageId"] = "unexpected" };
+                case GorynychProtocol.MethodSteering:
+                    Interlocked.Increment(ref insertions);
+                    inserted.TrySetResult();
+                    await release.Task.WaitAsync(token);
+                    return AcpSteering.Result(AcpSteering.Injected);
+                default:
+                    throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new V2Upstream(agent);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "runtime-test", AcpV2 = true,
+            Hosts = hosts, HostToken = InProcessHosts.Token, WriteV2JournalRecords = writeV2,
+        }, [adapter]);
+        hosts.Service = service;
+        await using var caller = await TestClient.ConnectAsync(service);
+        var cwd = Path.GetTempPath();
+        await caller.Rpc.SendRequestAsync("session/new", new JsonObject
+        {
+            ["cwd"] = cwd, ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name },
+        }, ct);
+        var native = agent.Current!.Rpc;
+        Interlocked.Increment(ref executions);
+        await Emit(native, """{"sessionUpdate":"state_update","state":"running"}""");
+        await Emit(native, tool);
+        var feed = service.Feed(Session);
+        await LinkHarness.Until(() => feed.Journal.ReadModel().Any(row =>
+            (string?)row["toolCallId"] == "open"), "the active tool reached the conductor").WaitAsync(ct);
+
+        Task<Conductor.InsertResult> Submit() => service.SubmitInsertOnlyAsync(Session,
+            [new TextContent { Text = "adjust" }], "runtime-attempt", ct);
+        var steer = Submit();
+        Conductor.InsertResult first;
+        try
+        {
+            await Task.WhenAny(inserted.Task, steer).WaitAsync(ct);
+            if (!inserted.Task.IsCompleted) Assert.Fail($"Unexpected early outcome: {(await steer).Outcome}");
+            await inserted.Task.WaitAsync(ct);
+            var concurrent = await Submit();
+            Assert.AreEqual(Conductor.InsertOutcome.Uncertain, concurrent.Outcome);
+            if (acknowledged)
+            {
+                release.TrySetResult();
+                await steer;
+            }
+            await hosts.KillAsync(name);
+            first = await steer;
+            Assert.AreEqual(acknowledged ? Conductor.InsertOutcome.Injected : Conductor.InsertOutcome.Uncertain, first.Outcome);
+            Assert.AreEqual(concurrent.MessageId, first.MessageId);
+        }
+        finally { release.TrySetResult(); }
+
+        // Progressive open can serve the cached transcript before a replacement
+        // route exists. Require real host replacement before exercising retry.
+        var record = service.Store.Get(Session)!;
+        await LinkHarness.Until(() => service.HostOf(record).RouteOf(Session) is null ||
+            agent.Current?.Rpc != native, "old host route retired").WaitAsync(ct);
+        await service.EnsureLiveAsync(record, ct);
+        Assert.AreNotSame(native, agent.Current!.Rpc);
+        await using var observer = await ConnectAsync(service, 2, ct);
+        await observer.Rpc.SendRequestAsync("session/resume", new JsonObject
+        {
+            ["sessionId"] = Session, ["cwd"] = cwd, ["replayFrom"] = new JsonObject { ["type"] = "start" },
+        }, ct);
+        Assert.HasCount(1, observer.Rows.Where(row => (string?)row["sessionUpdate"] == "replay_complete"));
+        Assert.IsTrue(observer.Rows.Any(row => (string?)row["toolCallId"] == "open"));
+        Assert.AreEqual(1, insertions);
+        Assert.AreEqual(1, executions);
+        var retry = await Submit();
+        Assert.AreEqual(first.Outcome, retry.Outcome);
+        Assert.AreEqual(first.MessageId, retry.MessageId);
+        Assert.AreEqual(1, insertions);
+        Assert.AreEqual(1, executions);
+    }
+}

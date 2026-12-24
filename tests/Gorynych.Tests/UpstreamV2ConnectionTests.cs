@@ -20,6 +20,167 @@ public sealed class UpstreamV2ConnectionTests
     static JsonObject Object(string json) => JsonNode.Parse(json)!.AsObject();
 
     [TestMethod]
+    public async Task NativeObservationPreservesTerminalLifetimeAndReversedChildResults()
+    {
+        var (clientRpc, localRpc) = Link();
+        var (upstreamRpc, fakeRpc) = Link();
+        await using var client = clientRpc;
+        await using var local = localRpc;
+        await using var upstream = upstreamRpc;
+        await using var fake = fakeRpc;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var observed = new ConcurrentQueue<NativeSessionUpdate>();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fake.RequestHandler = (req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => Object("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => Object("""{"sessionId":"root"}"""),
+            _ => throw new InvalidOperationException(req.Method),
+        });
+        client.NotificationHandler = (_, args) =>
+        {
+            if ((string?)args?["update"]?["toolCallId"] == "barrier") done.TrySetResult();
+            return Task.CompletedTask;
+        };
+        fake.Start();
+        new UpstreamV2Connection(local, upstream, "claude-acp") { ObserveNative = observed.Enqueue }.Start();
+        client.Start();
+        await client.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"},"clientCapabilities":{}}"""), ct);
+        await client.SendRequestAsync("session/new", Object("""{"cwd":"test","mcpServers":[]}"""), ct);
+
+        string[] source =
+        [
+            """{"sessionUpdate":"state_update","state":"running","background":[]}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"a","name":"mcp__gorynych__spawn_session","title":"spawn_session","status":"in_progress"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"b","name":"mcp__gorynych__spawn_session","title":"spawn_session","status":"in_progress"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"b","rawOutput":{"session_id":"second","assignment_id":"y"},"status":"completed"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"a","rawOutput":{"session_id":"first","assignment_id":"x"},"status":"completed"}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t1","cwd":"work"}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t2"}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"shell","title":"Run","content":[{"type":"terminal","terminalId":"t1"}],"status":"completed"}""",
+            """{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"t1"},{"type":"terminal","terminalId":"t2"}]}""",
+            """{"sessionUpdate":"terminal_output_chunk","terminalId":"t2","data":"b2sK"}""",
+            """{"sessionUpdate":"terminal_update","terminalId":"t2","cwd":null,"exitStatus":{"exitCode":0}}""",
+            """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"t1"}]}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"barrier","title":"Done","status":"completed"}""",
+        ];
+        foreach (var json in source)
+            await fake.SendNotificationAsync("session/update", new JsonObject
+            {
+                ["sessionId"] = "root", ["update"] = Object(json),
+            });
+        await done.Task.WaitAsync(ct);
+        var events = observed.ToArray();
+        Assert.HasCount(source.Length, events);
+        for (var i = 0; i < events.Length; i++)
+        {
+            Assert.AreEqual("root", events[i].SessionId);
+            Assert.IsNull(events[i].OwnerSessionId);
+            Assert.IsTrue(JsonNode.DeepEquals(Object(source[i]), events[i].Update), $"Native patch {i} changed");
+        }
+        var links = RuntimeSpawnLinks.Resolve(events, id => new SessionRecord
+        {
+            SessionId = id, ParentSessionId = "root", SpawnAssignmentId = id == "first" ? "x" : "y",
+        });
+        CollectionAssert.AreEquivalent(new[] { new SpawnLink("root", "a", "first", "x"),
+            new SpawnLink("root", "b", "second", "y") }, links.ToArray());
+    }
+
+    [TestMethod]
+    public void LateSpawnResultBelongsOnlyToTheOriginalCreation()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        var store = new SessionStore(path) { SpawnAssignmentCapacity = 1 };
+        store.Update("parent", "fake", _ => { });
+        string Create(string id)
+        {
+            store.Update(id, "fake", r => r.ParentSessionId = "parent");
+            var assignment = store.CommitSpawnAssignment(id, id);
+            var generation = (string)assignment.SpawnAssignment!["generation"]!;
+            store.TransitionSpawnAssignment(id, id, "parent", 1, "cancel", "cancelled", "stop", generation: generation);
+            return generation;
+        }
+        var original = Create("child");
+        Create("other");
+        store.Remove("child");
+        store = new SessionStore(path) { SpawnAssignmentCapacity = 1 };
+        var current = Create("child");
+        var proof = new SpawnToolEvidence(new("parent", "tool", "child", "child"), "root", "tool_call_update.content", original);
+        Assert.AreEqual(SpawnOriginResult.Unknown, RuntimeSpawnLinks.Record(store, proof with { OriginalGeneration = null }));
+        Assert.AreEqual(SpawnOriginResult.Recorded, RuntimeSpawnLinks.Record(store, proof, "execution"));
+        Assert.AreEqual(SpawnOriginResult.AlreadyRecorded, RuntimeSpawnLinks.Record(store, proof));
+        Assert.AreEqual(SpawnOriginResult.Conflict,
+            RuntimeSpawnLinks.Record(store, proof with { ParentRoute = "another" }));
+        store = new SessionStore(path);
+        Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", current, "root", "parent"));
+        Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", original, "other", "parent"));
+        Assert.IsNull(RuntimeSpawnLinks.Restore(store, "child", original, "root", "other"));
+        Assert.AreEqual(proof, RuntimeSpawnLinks.Restore(store, "child", original, "root", "parent"));
+        Assert.AreEqual("execution", store.ReadSpawnOrigin("child", original)!.ParentExecutionId);
+    }
+
+    [TestMethod]
+    public void SpawnLinkRequiresUniqueSuccessfulResultAndCommittedRelationship()
+    {
+        var child = new SessionRecord { SessionId = "c", ParentSessionId = "p", SpawnAssignmentId = "x" };
+        NativeSessionUpdate Result(string id, string text, string status = "completed", string? name = GorynychProtocol.SpawnTool) =>
+            new("p", null, new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = id, ["status"] = status,
+                ["name"] = name, ["title"] = GorynychProtocol.SpawnTool,
+                ["rawOutput"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+            });
+        IReadOnlyList<SpawnLink> Resolve(params NativeSessionUpdate[] rows) => RuntimeSpawnLinks.Resolve(rows, _ => child);
+        const string payload = """{"session_id":"c","assignment_id":"x"}""";
+        var valid = Result("t", payload);
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"c","assignment_id":"x","generation":null}""")));
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"c","assignment_id":"x","generation":" "}""")));
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"c","assignment_id":"x","generation":"a"}"""),
+            Result("t", """{"session_id":"c","assignment_id":"x","generation":"b"}""")));
+        Assert.AreEqual(new SpawnLink("p", "t", "c", "x"), Resolve(valid, valid).Single());
+        var displayed = Result("t", payload);
+        displayed.Update.Remove("rawOutput");
+        displayed.Update["content"] = new JsonArray(new JsonObject
+        {
+            ["type"] = "content", ["content"] = new JsonObject { ["type"] = "text", ["text"] = payload },
+        });
+        Assert.AreEqual("tool_call_update.content",
+            RuntimeSpawnLinks.ResolveEvidence([displayed], _ => child).Single().ToolEvidenceSource);
+        Assert.IsEmpty(Resolve(displayed, new NativeSessionUpdate("p", null,
+            Object("""{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t"}"""))));
+        Assert.IsEmpty(Resolve(displayed, Result("t", """{"session_id":"other","assignment_id":"x"}""")));
+        displayed.Update["rawOutput"] = null;
+        Assert.IsEmpty(Resolve(displayed));
+        displayed.Update.Remove("rawOutput");
+        displayed.Update["content"]![0]!["content"]!["text"] = "message " + payload;
+        Assert.IsEmpty(Resolve(displayed));
+        var nested = valid with { OwnerSessionId = "root" };
+        var evidence = RuntimeSpawnLinks.ResolveEvidence([nested], _ => child).Single();
+        Assert.AreEqual("root", evidence.ParentRoute);
+        Assert.AreEqual("p", evidence.Link.ParentId);
+        Assert.AreEqual("tool_call_update.rawOutput", evidence.ToolEvidenceSource);
+        Assert.IsEmpty(Resolve(valid, nested));
+        var start = nested with { Update = (JsonObject)nested.Update.DeepClone() };
+        start.Update.Remove("rawOutput");
+        var finish = valid with { Update = (JsonObject)valid.Update.DeepClone() };
+        finish.Update.Remove("name");
+        Assert.IsEmpty(Resolve(start, finish));
+        Assert.AreEqual(evidence.Link, Resolve(start, finish with { OwnerSessionId = "root" }).Single());
+        Assert.IsEmpty(Resolve(valid, Result("another", payload)));
+        Assert.IsEmpty(Resolve(Result("t", payload, "failed")));
+        Assert.IsEmpty(Resolve(Result("t", payload, name: null)));
+        Assert.IsEmpty(Resolve(Result("t", "message " + payload)));
+        Assert.IsEmpty(Resolve(Result("t", """{"session_id":"other","session_id":"c","assignment_id":"x"}""")));
+        Assert.IsEmpty(Resolve(valid with { SessionId = "different", OwnerSessionId = "p" }));
+        child.PendingSpawn = true;
+        Assert.IsEmpty(Resolve(valid));
+        child.PendingSpawn = false;
+        child.SpawnAssignmentId = "other";
+        Assert.IsEmpty(Resolve(valid));
+    }
+
+    [TestMethod]
     [DataRow(false, 1)]
     [DataRow(true, 1)]
     [DataRow(true, 2)]
@@ -110,6 +271,8 @@ public sealed class UpstreamV2ConnectionTests
         var acknowledged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var nativePromptCount = 0;
+        var updates = new ConcurrentQueue<NativeSessionUpdate>();
+        var bindings = new ConcurrentQueue<NativePromptBinding>();
         var nativeVersions = new ConcurrentQueue<int>();
         client.NotificationHandler = (_, args) =>
         {
@@ -208,7 +371,10 @@ public sealed class UpstreamV2ConnectionTests
         }
 
         fake.Start();
-        new UpstreamV2Connection(local, upstream, "claude-acp").Start();
+        new UpstreamV2Connection(local, upstream, "claude-acp")
+        {
+            ObserveNative = updates.Enqueue, ObserveBinding = bindings.Enqueue,
+        }.Start();
         client.Start();
         var init = await client.RequestAsync<InitializeRequest, InitializeResponse>("initialize",
             new InitializeRequest { ProtocolVersion = 1, ClientInfo = new Implementation { Name = "test", Version = "1" } }, ct);
@@ -258,6 +424,50 @@ public sealed class UpstreamV2ConnectionTests
         Assert.AreEqual("session", (string?)loaded?["sessionId"]);
         CollectionAssert.AreEqual(new[] { "user_message_chunk", "tool_call" }, seen.Select(row => (string?)row["sessionUpdate"]).ToArray());
         Assert.AreEqual("legacy-user", (string?)seen.First()["messageId"]);
+        var binding = bindings.Single();
+        Assert.AreEqual("legacy-user", binding.ServiceMessageId);
+        Assert.AreEqual("native-user", binding.NativeMessageId);
+        var foreground = updates.Where(u => (string?)u.Update["state"] == "running").ToArray();
+        Assert.IsNotNull(binding.ForegroundInterval);
+        Assert.AreEqual(foreground.Last().ForegroundInterval, binding.ForegroundInterval);
+        if (!idleBeforeAcknowledgement)
+            Assert.AreNotEqual(foreground.First().ForegroundInterval, binding.ForegroundInterval);
+        Assert.IsTrue(updates.Any(u => u.History && (string?)u.Update["messageId"] == "native-user"));
+        Assert.IsFalse(updates.Any(u => u.History && u.ForegroundInterval.HasValue));
+    }
+
+    [TestMethod]
+    public void EarlyForegroundEndRequiresAnAcknowledgedContinuousPrompt()
+    {
+        var session = new UpstreamV2Session();
+        var exchange = session.BeginPrompt(servicePromptId: "service");
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+        exchange.ObserveInsertion("native", true, null);
+        Assert.IsNull(exchange.ConfirmedRunningPrompt);
+        session.Accept(exchange, "native", null);
+        Assert.AreEqual("service", exchange.ConfirmedRunningPrompt);
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"unknown"}"""));
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+        Assert.IsNull(exchange.ConfirmedRunningPrompt);
+    }
+
+    [TestMethod]
+    public void IntervalObservationSeparatesGapsAndBackgroundFromForeground()
+    {
+        var session = new UpstreamV2Session();
+        Guid? Observe(string state) => session.ObserveInterval(new JsonObject
+        {
+            ["sessionUpdate"] = "state_update", ["state"] = state,
+        }, false).Interval;
+        var first = Observe("running");
+        Assert.IsNotNull(first);
+        Assert.AreEqual(first, Observe("requires_action"));
+        Assert.AreEqual(first, Observe("running"));
+        Assert.IsNull(Observe("unknown"));
+        var next = Observe("running");
+        Assert.AreNotEqual(first, next);
+        Assert.AreEqual(next, Observe("idle"));
+        Assert.IsNull(Observe("idle"));
     }
 
     [TestMethod]

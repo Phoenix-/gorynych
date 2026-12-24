@@ -43,6 +43,36 @@ public sealed class SpawnInitiationTests
         client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
             new PromptRequest { SessionId = sessionId, Prompt = [new TextContent { Text = text }] });
 
+    [TestMethod]
+    public async Task ManagedSpawnReturnsCreationGenerationForNativeToolEvidence()
+    {
+        var claude = new LifecycleAgent("claude", canDelete: false) { HasChannel = true };
+        var kimi = new LifecycleAgent("kimi", canDelete: true);
+        await using var conductor = Conductor(claude.Adapter, kimi.Adapter);
+        await using var zed = await TestClient.ConnectAsync(conductor, "zed");
+        zed.Approve = Start;
+        var parent = await NewPromptedAsync(zed, "claude", "Coordinate");
+        var route = new PeersServer.ServiceRoute(async _ => (await TestClient.ConnectAsync(conductor)).Rpc, "fixture");
+        var response = await PeersServer.CallAsync(route, claude.Tokens[parent], "spawn_session",
+            new JsonObject { ["agent"] = "kimi", ["prompt"] = "Review" }, CancellationToken.None);
+        var blocks = response!["content"]!;
+        var payload = JsonNode.Parse((string)blocks[0]!["text"]!)!;
+        var child = (string)payload["session_id"]!;
+        var creation = conductor.Store.ReadSpawnOrigin(child)!;
+        Assert.AreEqual(creation.Generation, (string?)payload["generation"]);
+        Assert.AreEqual(creation.AssignmentId, (string?)payload["assignment_id"]);
+        var native = new NativeSessionUpdate(parent, null, new JsonObject
+        {
+            ["sessionUpdate"] = "tool_call_update", ["name"] = GorynychProtocol.SpawnTool,
+            ["toolCallId"] = "native", ["status"] = "completed", ["rawOutput"] = blocks.DeepClone(),
+        });
+        var proof = RuntimeSpawnLinks.ResolveEvidence([native], conductor.Store.Get).Single();
+        Assert.AreEqual(creation.Generation, proof.OriginalGeneration);
+        Assert.AreEqual(SpawnOriginResult.Recorded, RuntimeSpawnLinks.Record(conductor.Store, proof));
+        Assert.AreEqual(proof, RuntimeSpawnLinks.Restore(conductor.Store, child, creation.Generation, parent, parent));
+        await conductor.BackgroundTurnsIdleAsync();
+    }
+
     /// <summary>What the peers MCP server sends for <c>spawn_session</c>.</summary>
     static Task<JsonNode?> SpawnAsync(TestClient client, string token, string? initiation, string? mode = null)
     {
