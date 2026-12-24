@@ -4,6 +4,7 @@
     <OutputType>Exe</OutputType>
     <RootNamespace>Gorynych.Outside</RootNamespace>
     <AssemblyName>Gorynych.Outside</AssemblyName>
+    <ApplicationIcon>../../docs/assets/brand/gorynych.ico</ApplicationIcon>
     <IsAotCompatible>true</IsAotCompatible>
     <InvariantGlobalization>true</InvariantGlobalization>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
