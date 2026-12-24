@@ -54,6 +54,10 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Draft { get; set; }
 
+    /// <summary>Positive lifecycle evidence only. A missing flag says nothing about older journals.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HasObservedTurn { get; set; }
+
     /// <summary>A prepared spawn whose assignment has yet to commit.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool PendingSpawn { get; set; }
@@ -271,6 +275,23 @@ public sealed partial class SessionStore
         }
         Write(snapshot, durable);
         return result;
+    }
+
+    // A late journal callback must never create a record or revive a deleted session.
+    internal void RememberTurn(string sessionId)
+    {
+        SessionSnapshot snapshot;
+        lock (gate)
+        {
+            sqlite.EnsureCertain();
+            if (!records.TryGetValue(sessionId, out var r) || r.Deleted || r.HasObservedTurn) return;
+            var before = Clone(r);
+            r.HasObservedTurn = true;
+            MarkSqliteDirty(sessionId);
+            snapshot = Snapshot();
+            Changed?.Invoke(before, Clone(r));
+        }
+        Write(snapshot, durable: false);
     }
 
     internal void SaveUpstreamConfig(string sessionId, string agent, Dictionary<string, string> choices)
@@ -494,7 +515,7 @@ public sealed partial class SessionStore
         UpstreamConfigChoices = r.UpstreamConfigChoices is null ? null : new(r.UpstreamConfigChoices, StringComparer.Ordinal),
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
         AutoTitleAttempted = r.AutoTitleAttempted,
-        CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
+        CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, HasObservedTurn = r.HasObservedTurn, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,
         HostSeen = r.HostSeen, OtherHostSeen = r.OtherHostSeen is null ? null : [.. r.OtherHostSeen],
         HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],

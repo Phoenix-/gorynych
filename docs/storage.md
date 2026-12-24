@@ -57,6 +57,20 @@ Mailbox retains at most 5,000 entries, 32 MiB of logical UTF-8 entry data, and 9
 
 Keep up to 64 operation receipts per assignment across generations, evicting by expected revision and then operation ID in the transaction recording a new receipt. A retry after eviction is not guaranteed idempotent and must still fail stale revision/generation checks. Preserve sent-only notice eviction, active assignment capacity, machine receipt retry windows and hold-notice exceptions; do not drop unresolved receipt ledgers with mailbox history.
 
+The session overlay remembers `HasObservedTurn` once an attached journal gains
+or loses its last evidence of a turn. Older overlays acquire it lazily when
+opening a session, checking an untitled peer or inspecting a draft with a
+populated journal. This optional JSON field leaves the SQLite schema unchanged.
+It preserves peer visibility and protects used sessions during draft cleanup.
+The observation does not change activity time, confirm native execution or
+authorize detaching a volatile draft from its only host.
+
+The overlay write follows the journal commit. A crash between writes or a failed
+overlay save can leave the observation missing after restart. A missing flag
+cannot prove emptiness. Keep the journal until all required facts are durable
+and host and client cursors can be reconciled. Native catch-up requests history
+from the start when no turn remains, even if the mark sidecar survived.
+
 Do not age-prune session overlays. Keep archived records, deleted tombstones, service-owned titles, parent links, holds, peer tokens, host recovery fields and pending obligations. Native archive is authoritative where exposed, but the current `Archived` overlay is needed where it is not. Keep current closed-draft cleanup. A future pruning rule must first prove every removed field reconstructible and no live host, tombstone, pending work or retained reference exists.
 
 ## Per-domain cutover
