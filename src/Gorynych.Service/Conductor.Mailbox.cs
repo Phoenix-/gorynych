@@ -198,8 +198,13 @@ public sealed partial class Conductor
         var prompt = (string)check["promptId"]!;
         var host = (string)check["hostId"]!;
         var position = (string)check["position"]!;
-        var result = hasEnd ? feed.AgentStepAfter(position, new(prompt, host, true)) : null;
-        mailbox.SettleSteerReadCheck(feed.SessionId, (string)item["steerBatch"]!, result);
+        var batch = (string)item["steerBatch"]!;
+        // Older pending checks have no hostSeq. A new response-only insertion
+        // explicitly has a null stamp and cannot prove an ordered interval.
+        var numbered = !check.AsObject().ContainsKey("hostSeq") || check["hostSeq"] is not null;
+        var result = hasEnd && numbered ? feed.AgentStepAfter(position, new(prompt, host, true),
+            "mailbox-" + batch, (string?)check["hostSeq"]) : null;
+        mailbox.SettleSteerReadCheck(feed.SessionId, batch, result);
         if (result == false) QueueMailbox(feed.SessionId);
     }
 
@@ -588,7 +593,7 @@ public sealed partial class Conductor
                             reports.TryRecordSteeredMessages(report.ReportId, batch.Select(e => new ReportSteeredMessage((string)e["id"]!, ReportMailboxSender(e),
                                 (bool?)e["spawnAssignment"] == true ? (string?)e["assignmentId"] : null,
                                 (bool?)e["spawnAssignment"] == true ? (string?)e["assignmentGeneration"] : null)).ToArray());
-                        mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position, AwaitingResponse: true));
+                        mailbox.MarkSteerBatchDelivered(batch, recipient, new(turn.PromptId, p7Host, position, AwaitingResponse: true, HostSeq: turn.HostSeq));
                         recorded = true;
                     }
                     // The terminal must not settle readCheck until the adapter response is durable.

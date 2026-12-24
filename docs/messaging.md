@@ -144,6 +144,22 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   step after a live steering acceptance. Treat that ordering as ambiguous.
   Log the affected mailbox IDs when a check settles as unknown.
   Only a proven absence of a subsequent step triggers automatic redelivery.
+
+  A pending check must match the original mailbox insertion message ID as well
+  as its journal position. New checks also bind the exact acceptance host
+  sequence. An explicit null sequence means response-only evidence and settles
+  as unknown. Older checks without that field still require an ordered insertion
+  on the expected host. A failed append of a live root agent step marks a gap
+  in history so its absence cannot be mistaken for an empty interval.
+
+  Once the response is confirmed, the service attempts settlement immediately
+  after the terminal journal append, before client fan-out. A pending response
+  defers settlement. The mailbox stores the result alongside the delivery
+  decision for the entire batch in one transaction. A completed check needs
+  no transcript on restart. A pending check still needs the ordered interval
+  or must settle as unknown. A step is evidence of subsequent activity and
+  does not prove that the model understood the message.
+
   Each entry in an unread batch follows the current delivery approval rules. A declined entry is
   settled individually, including when a graceful restart is draining. The batch stays queued
   while the service retries a transient write failure for that entry. The remaining entries are

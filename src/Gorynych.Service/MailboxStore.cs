@@ -378,7 +378,7 @@ internal sealed partial class MailboxStore
             .OrderBy(e => (long)e["sequence"]!).Select(e => e.DeepClone().AsObject()).ToArray();
     }
 
-    internal sealed record SteerReadCheck(string PromptId, string HostId, string Position, bool AwaitingResponse = false);
+    internal sealed record SteerReadCheck(string PromptId, string HostId, string Position, bool AwaitingResponse = false, string? HostSeq = null);
     internal void MarkSteerBatchDelivered(IReadOnlyList<JsonObject> batch, string recipient, SteerReadCheck? readCheck = null) => FinishSteerBatch(batch, recipient, null, null, readCheck);
 
     internal void FailSteerBatch(IReadOnlyList<JsonObject> batch, string recipient, string reason, string? notify) =>
@@ -402,7 +402,7 @@ internal sealed partial class MailboxStore
                 if (reason is not null) row.Remove("readCheck");
                 if (readCheck is not null)
                     row["readCheck"] = new JsonObject { ["promptId"] = readCheck.PromptId, ["hostId"] = readCheck.HostId, ["position"] = readCheck.Position,
-                        ["awaitingResponse"] = readCheck.AwaitingResponse };
+                        ["awaitingResponse"] = readCheck.AwaitingResponse, ["hostSeq"] = readCheck.HostSeq };
                 if (reason is not null) row["error"] = reason.Length > MaxTextLength - 1500 ? reason[..(MaxTextLength - 1500)] + "..." : reason;
                 if (assigned[(string)row["id"]!] is JsonObject assignment) assignment["delivery"] = reason is null ? "delivered" : "uncertain";
             }
@@ -468,11 +468,13 @@ internal sealed partial class MailboxStore
             var copy = PrepareEntryChanges();
             rows = SqliteBatchRows(recipient, batchId).Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && e["readCheck"] is JsonObject).ToArray();
-            if (rows.Length == 0) return;
+            if (rows.Length == 0 || rows.Any(r => (bool?)r["readCheck"]?["awaitingResponse"] == true)) return;
             foreach (var original in rows)
             {
                 var row = copy.Edit(original);
                 row.Remove("readCheck");
+                // This describes the original insertion even after an unread replay.
+                row["steerReadResult"] = agentStepAfter switch { true => "step", false => "noStep", null => "unknown" };
                 if (agentStepAfter != false) continue;
                 row["delivered"] = false;
                 row.Remove("started");
