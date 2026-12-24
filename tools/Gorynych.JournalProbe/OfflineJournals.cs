@@ -56,13 +56,14 @@ internal static class OfflineJournals
         return count == 0 ? 2 : count == passed ? 0 : 1;
     }
 
-    static JsonObject Compare(string primary, string shadow, bool copied = true)
+    static JsonObject Compare(string primary, string shadow, JournalFactCheck? replayInput = null)
     {
         if (!File.Exists(primary) || !File.Exists(shadow))
             return new() { ["status"] = File.Exists(primary) ? "missing-shadow" : "missing-primary" };
-        var checkpoint = copied ? SessionJournal.CheckShadowCopy(primary, shadow)
+        var checkpoint = replayInput is null ? SessionJournal.CheckShadowCopy(primary, shadow)
             : SessionJournal.CheckShadow(primary, shadow);
-        var result = JournalComparison.Compare(new SessionJournal(primary, 5000), new SessionJournal(shadow, 5000), paired: true);
+        var result = JournalComparison.Compare(new SessionJournal(primary, 5000), new SessionJournal(shadow, 5000),
+            paired: true, replayInput: replayInput);
         return new()
         {
             ["status"] = result.Status, ["detail"] = result.Detail,
@@ -70,6 +71,11 @@ internal static class OfflineJournals
             ["primaryTrimmed"] = File.Exists(primary + ".trimmed"), ["shadowTrimmed"] = File.Exists(shadow + ".trimmed"),
             ["equivalent"] = result.Equivalent && checkpoint == SessionJournal.ShadowStatus.Current,
             ["shadowV2Rows"] = result.ShadowV2Rows, ["firstV2Position"] = result.FirstV2Position,
+            ["factStatus"] = result.Facts?.Status ?? "unreadable",
+            ["factsChecked"] = result.Facts?.Checked, ["unpaired"] = result.Facts?.Unpaired,
+            ["states"] = result.Facts?.States, ["generatedIds"] = result.Facts?.GeneratedIds,
+            ["insertions"] = result.Facts?.Insertions, ["withEvidence"] = result.Facts?.WithEvidence,
+            ["sessionMessages"] = result.Facts?.SessionMessages,
             ["primaryBytes"] = new FileInfo(primary).Length, ["shadowBytes"] = new FileInfo(shadow).Length,
         };
     }
@@ -101,18 +107,21 @@ internal static class OfflineJournals
             }
 
             var target = Open();
+            // Preserve expectations before either writer can compact or alter
+            // the input. This replay starts empty and allocates positions from 1.
+            var expected = new JournalFactCheck(freshReplay: true);
             int rows = 0, batches = 0;
             foreach (var batch in snapshot.V1().Chunk(batchSize))
             {
                 if (batch.Any(row => row is not JsonObject)) throw new InvalidDataException();
                 if (reopen > 0 && batches > 0 && batches % reopen == 0) target = Open();
+                foreach (var row in batch) expected.Primary(++rows, row.AsObject());
                 target.AppendMany(batch);
-                rows += batch.Length;
                 batches++;
                 if (target.LastPosition != rows) throw new InvalidDataException();
             }
             if (rows != lines.Count) throw new InvalidDataException();
-            var result = Compare(primary, shadow, copied: false);
+            var result = Compare(primary, shadow, expected);
             result["inputRows"] = rows;
             result["batches"] = batches;
             return result;

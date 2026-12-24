@@ -100,8 +100,8 @@ chunks with the same explicit ID. Where one side compacted a run, the
 other must still show compatible host order and the same final watermark.
 A superseded tool content or rawOutput field can be absent on one side if
 a later update replaces it within that same routed call. The final field
-remains significant. It cannot verify v2-only private evidence
-via a v1 view. A checkpoint is a consistency check, not a content digest.
+remains significant. A separate pass checks stored v2 facts against the
+primary before projection. A checkpoint is a consistency check, not a content digest.
 For relocated copies it checks lengths, trim markers and original revision
 bytes when available. It cannot prove the snapshot was atomic.
 
@@ -122,9 +122,8 @@ bytes when available. It cannot prove the snapshot was atomic.
 Paired comparisons require matching end positions for logical updates.
 Independent test runs may use different chunk counts. `shadowV2Rows` and
 `firstV2Position` describe retained versioned rows, including any inherited
-versioned prefix. They measure format coverage, not new writes. Replay checks
-the current v1 projection, so shared converter bugs and v2-only facts need
-separate assertions. Readers allow concurrent writes and renames to avoid
+versioned prefix. They measure format coverage, not new writes. Shared converter bugs can still require independent
+assertions. Readers allow concurrent writes and renames to avoid
 blocking the service on Windows. Only stable snapshots give valid results.
 
 Output is one JSON object per file on stdout with a summary on stderr.
@@ -188,3 +187,89 @@ for primary alone and 2.41/3.11/3.73 ms for paired writes with checkpoint
 reuse. Before reuse, paired median was 7.15 ms. These measurements exclude
 initial seeding, compaction, concurrency and end-to-end adapter latency.
 Monitor service memory as well, since active feeds can cache both histories.
+
+## Checking v2 facts on 24 December 2026
+
+Paired mode also reads the stored rows before the model reader can fill in
+missing fields. It derives expectations from raw v1 rows at the same
+positions. Checks cover update kinds, running and idle snapshots including
+companion state and stop details, generated and supplied IDs, steering
+insertion IDs, session message participants, plan identity and diff
+operations and paths. A fact failure yields
+`mismatch` even if `replayMatches` is true. Reports contain field names and
+positions without message bodies or idempotency keys.
+
+`factStatus` is separate from replay coverage. `checked` covers the retained
+v2 rows with a v1 counterpart, `partial` indicates an unpaired position,
+`no-v2` means only a legacy prefix is present, and `unreadable` means
+comparison could not run. A pair without any v2 rows cannot pass the
+overall comparison. `missing-evidence` indicates an insertion without
+a recorded source. This can happen after reconstruction and does not
+by itself invalidate the replay. `mismatch` indicates a failed invariant. The
+first v2 marker starts the checked segment. The snapshot alone cannot
+prove where writing began or detect a missing initial marker. A v1 row
+cannot establish the exact evidence or key. The probe checks the evidence
+vocabulary and key shape and counts insertions with evidence separately.
+Use scripted inputs for specific expected values. Session message counts
+cover native session messages only. The mailbox can also use user chunks.
+
+With `replay`, the checker records expected facts from the ordered v1
+input before appending each batch. This lets it check raw v2 rows even
+if the primary has already merged them. Each fresh shadow must be
+versioned from its first row. Replay has no original insertion evidence,
+so reconstructed steering rows will report `missing-evidence`.
+
+| Snapshot | Pairs | With v2 | v2 rows checked | Turn states | Insertions with evidence |
+|---|---:|---:|---:|---:|---:|
+| Phoenix-PC | 66 | 32 | 7,772 | 19 | 0 |
+| R-PC-167 | 51 | 51 | 43,508 | 187 | 12 |
+
+All 117 checkpoints were current and available replay matched. No compared
+fact differed. Of the 83 pairs with versioned rows, 48 passed full comparison,
+28 had gaps and seven had retention limits. Shared gaps in seven versioned
+segments ended at text or thought chunks, consistent with compaction.
+There was no independent copy to verify the removed positions.
+
+Replaying the earlier 615-file corpus again with the same batch and reopen
+settings checked all 1,224,734 versioned rows, including 13,492 turn states,
+56 native session messages and 161 reconstructed steering insertions.
+All 615 replays matched. Of those, 93 reported missing evidence for
+reconstructed insertions. The live sample had evidence for all 12.
+Generated IDs were exercised only in synthetic tests. One archived pair
+needed the pre-append input for 48 positions after asymmetric compaction.
+
+## Measuring retained journal memory
+
+Run each command as a separate process against the same snapshot of
+primary files. Allow space for disposable copies and their mirrored writes.
+
+```powershell
+dotnet run --no-build -c Release --project $probe -- memory D:\snapshot\journal primary
+dotnet run --no-build -c Release --project $probe -- memory D:\snapshot\journal paired
+```
+
+The probe keeps all journal objects reachable. It loads each copy through
+one synthetic session info append, then times three more passes. The
+paired run seeds from the same legacy prefix, appends four versioned rows
+per file and verifies final checkpoints. The first pass follows copying,
+so disk caches may already be warm. Process memory baselines are sampled
+after creating copies and before loading them.
+`retainedBytes` measures managed memory after forced collection relative
+to the baseline before the first append. Peak working set covers the
+whole process. There are no hosts, clients or conductor in the benchmark.
+
+Windows Release on Phoenix-PC, two fresh processes per mode in ABBA
+order per dataset. Values below are means of the two runs, rounded.
+
+| Input | Mode | Retained MiB | Peak working set MiB | Median warm append ms |
+|---|---|---:|---:|---:|
+| R-PC-167, 51 files | primary | 750 | 852 | 0.60 |
+| R-PC-167, 51 files | paired | 1,496 | 1,606 | 3.62 |
+| Phoenix-PC, 66 files | primary | 916 | 1,145 | 0.52 |
+| Phoenix-PC, 66 files | paired | 1,829 | 2,278 | 3.68 |
+
+Both instances retain their own JSONL strings. The extra managed memory
+in this all-loaded scenario is about twice the primary file bytes.
+Actual service memory depends on loaded feeds and other live objects.
+This experiment cannot diagnose leaks or measure steady-state costs of
+a single v2 writer after cutover.

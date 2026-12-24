@@ -9,16 +9,28 @@ namespace Gorynych.Service;
 internal static class JournalComparison
 {
     internal sealed record Result(bool Equivalent, string Status, string? Detail, bool? ReplayMatches = null,
-        int? ShadowV2Rows = null, long? FirstV2Position = null);
+        int? ShadowV2Rows = null, long? FirstV2Position = null, JournalFactCheck.Summary? Facts = null);
 
-    internal static Result Compare(SessionJournal primary, SessionJournal shadow, bool paired = false)
+    internal static Result Compare(SessionJournal primary, SessionJournal shadow, bool paired = false,
+        JournalFactCheck? replayInput = null)
     {
-        var left = Read(primary);
+        var check = replayInput ?? (paired ? new JournalFactCheck() : null);
+        var left = Read(primary, check is null || replayInput is not null ? null : check.Primary);
         if (left is null) return new(false, "gap", "Primary journal is incomplete or unreadable.");
-        var right = Read(shadow);
+        var right = Read(shadow, check is null ? null : check.Shadow);
         if (right is null) return new(false, "gap", "Shadow journal is incomplete or unreadable.");
 
-        return CompareReplay(left, right, paired) with { ShadowV2Rows = right.V2Rows, FirstV2Position = right.FirstV2 };
+        var result = CompareReplay(left, right, paired) with
+        {
+            ShadowV2Rows = right.V2Rows, FirstV2Position = right.FirstV2, Facts = check?.Result
+        };
+        if (result.Facts?.Error is { } error)
+            return result with { Equivalent = false, Status = "mismatch", Detail = error };
+        if (result.Equivalent && result.Facts is { Checked: 0, Unpaired: 0 })
+            return result with { Equivalent = false, Status = "no-v2", Detail = "No versioned rows to check." };
+        if (result.Equivalent && result.Facts is { Unpaired: > 0 })
+            return result with { Equivalent = false, Status = "gap", Detail = "Unpaired v2 facts." };
+        return result;
     }
 
     static Result CompareReplay(Replay left, Replay right, bool paired)
@@ -86,11 +98,11 @@ internal static class JournalComparison
         last >= first && last - first + 1 != replay.Positions.Count +
             covered.LongCount(p => p >= first && p <= last && !replay.Positions.Contains(p));
 
-    static Replay? Read(SessionJournal journal)
+    static Replay? Read(SessionJournal journal, Action<long, JsonObject>? observe)
     {
         try
         {
-            var (snapshot, terminalDeltas, trimmed, v2Rows, firstV2) = journal.CaptureComparisonReplay();
+            var (snapshot, terminalDeltas, trimmed, v2Rows, firstV2) = journal.CaptureComparisonReplay(observe);
             var updates = new List<LocatedUpdate>();
             foreach (var node in snapshot.V1())
             {
@@ -232,7 +244,7 @@ public sealed partial class SessionJournal
 {
     // The usual capture repairs invalid rows and can erase evidence of a fault.
     // Compare isolated files without taking the writable journal lease.
-    internal (ReplaySnapshot Snapshot, HashSet<long> TerminalDeltas, bool Trimmed, int V2Rows, long? FirstV2) CaptureComparisonReplay()
+    internal (ReplaySnapshot Snapshot, HashSet<long> TerminalDeltas, bool Trimmed, int V2Rows, long? FirstV2) CaptureComparisonReplay(Action<long, JsonObject>? observe)
     {
         List<string> raw;
         bool terminated;
@@ -264,6 +276,7 @@ public sealed partial class SessionJournal
                 v2Rows++;
                 firstV2 ??= position;
             }
+            observe?.Invoke(position, row);
             if (meta.ContainsKey(JournalTerminalDelta.Marker)) terminalDeltas.Add(position);
         }
         return (new(last, raw.ToArray()), terminalDeltas, Trimmed, v2Rows, firstV2);
