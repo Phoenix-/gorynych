@@ -62,3 +62,92 @@ and native marks, then request available history without submitting input.
 Compare live, replayed and rebuilt views and count native insertions and
 executions independently. Keep mailbox delivery evidence separate. This
 storage test does not exercise a host, native history or the public wire.
+
+## Cursor invalidation and Claude history on Phoenix-PC
+
+[JournalColdReplayTests](../tests/Gorynych.Tests/JournalColdReplayTests.cs)
+adds two deterministic cases (v1 and v2) and an opt-in comparison on local
+snapshots. This is a storage and replay experiment. It does not change
+eviction behavior in the service.
+
+The deterministic cases demonstrate three independent hazards.
+
+- An empty journal can coexist with a stale native mark. Start native
+  history from the beginning when its base is gone.
+- Restoring either HostSeen or OtherHostSeen can suppress a resent event
+  even on an empty feed. The test starts a new feed without those cursors
+  and checks that each stamp is accepted once. A live takeover also needs
+  to reconcile the host backlog against imported history before publishing.
+- Two different histories can both end at position 2. Reading after the
+  old position silently returns nothing. A client must restart replay if
+  its position belongs to another history generation.
+
+The test retains a pending receipt across the import. Reopening the
+journal leaves it pending with the same ID. Resetting progress must never
+authorize submission.
+
+### Snapshot experiment, 25 December 2026
+
+Matched local Claude project JSONL files to journal filenames by session ID
+and filename hash. All 73 pairs had stable lengths and modification times
+during copying. This check cannot prove the two producers were synchronized.
+The sample covered 167,907,122 native bytes. No live agent was started.
+
+Each trial reads the native file from the beginning through Claude's
+TranscriptHistory, plans a full import with HistoryCatchUp, appends through
+SessionFeed into an empty v2 journal (5,000 entries, default byte limits)
+and reopens it. This bypasses host transport, conductor buffering, child
+transcript discovery and client projections. The baseline uses the existing
+mixed journal reader. Both sides use its v1 view for the comparison.
+
+72 pairs yielded nonempty rebuilt histories. For each one, requesting
+another replay from its resulting native mark returned zero updates.
+The remaining file had seven meta inputs and fourteen local command
+records filtered by the adapter. Its reference journal contained four
+user chunks, three session info updates and two usage updates. An empty
+native replay cannot certify that an old client view was empty.
+
+The 72 nonempty imports took 9.46 s summed, with a median around 69 ms in
+one local run alongside other tests. This includes parsing, import, writing
+and reopening. It excludes copying, reading the reference, comparison and
+the second native read. OS file caches were warm. These are diagnostic
+timings, not session startup latency.
+
+| Root view across 72 pairs | Result |
+| --- | --- |
+| Concatenated user and assistant text both equal | 29 |
+| Only assistant text equal | 30 |
+| Both different | 13, including all three trimmed references |
+| Distinct message IDs, reference / rebuilt / shared | 4,581 / 4,271 / 2,609 |
+| Distinct tool call IDs, reference / rebuilt / shared | 6,434 / 5,717 / 5,208 |
+| Rows carrying a Steer flag, reference / rebuilt | 23 / 0 |
+| Rows carrying peer origin, reference / rebuilt | 396 / 0 |
+
+Root excludes rows with a routed subagent session. IDs are counted once
+per file and summed across pairs. Rows are not delivery counts. Text is
+concatenated per role in journal order, ignoring chunk boundaries. It
+cannot prove turn alignment, tool semantics or attachment fidelity. A
+difference can reflect adapter filtering, history changes or retention.
+A missing flag does not establish that the text was lost.
+
+**Decision:** keep the existing journal. Recoverable text alone cannot
+reconstruct authorship or establish insertion acceptance. For any promised
+view that needs these facts, identify durable evidence and a proven join
+before eviction. Preserve unknown when the join is missing.
+
+### Repeat on offline copies
+
+Set `GORYNYCH_COLD_CLAUDE_COPIES` to a directory with one subdirectory per
+pair. Place `native.jsonl`, `reference.jsonl`, the optional original
+`reference.jsonl.trimmed` marker and an empty `ready` file in each. Only
+mark stable copies ready. The test stages reference reads and new journals
+in disposable directories. It prints metrics without transcript bodies.
+
+```powershell
+dotnet run --project tests/Gorynych.Tests -- --filter "FullyQualifiedName~JournalColdReplayTests" --output Detailed --show-stdout All
+```
+
+A passing comparison means the probe ran. Review the COLD lines for
+unavailable history and differences. The probe makes no parity assertion
+against arbitrary historical files. Host takeover, native execution counts,
+Codex history and end-to-end ACP/AHP replay remain separate checks.
