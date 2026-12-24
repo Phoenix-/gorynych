@@ -1547,6 +1547,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             var endingPrompt = journal && !historical && root &&
                 UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaAgentTurn]) == "ended"
                 ? UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaPromptId]) : null;
+            var alreadyPublished = endingPrompt is not null && endingPrompt == publishedForegroundEnd;
             JsonObject? model;
             try
             {
@@ -1556,7 +1557,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             {
                 // Insertion was already acknowledged. Finish the live v2 turn while
                 // letting the caller retry its durable marker through report recovery.
-                if ((conductorForegroundPrompt is null || conductorForegroundPrompt == endingPrompt) &&
+                if (!alreadyPublished && (conductorForegroundPrompt is null || conductorForegroundPrompt == endingPrompt) &&
                     JournalUpdateFormat.TurnState(update) is { } terminal)
                     await SendV2StateUnderGateAsync(terminal, nonIdleOnly: true);
                 throw;
@@ -1577,12 +1578,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (endingPrompt is not null && conductorForegroundPrompt == endingPrompt)
                     conductorForegroundPrompt = null;
             }
-            if (!historical && root) RememberConductorStart(update, model);
+            if (alreadyPublished) publishedForegroundEnd = null;
+            if (!historical && root && !alreadyPublished) RememberConductorStart(update, model);
             remember();
             var outgoing = historical ? WithoutHistoricalState(update) : update;
-            BufferReplayTail(outgoing, model, except: except);
+            BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null);
             foreach (var client in PublishingClients())
-                if (client.IsV2 || !ReferenceEquals(client, except))
+                if (client.IsV2 ? !alreadyPublished : !ReferenceEquals(client, except))
                     await SendUpdateAsync(client, outgoing, model);
         }
         finally
@@ -2076,6 +2078,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     bool HasAuthoritativeV2Foreground() => upstreamForegroundSource is { IsClosed: false } source &&
         ReferenceEquals(source, V2CurrentRoute?.Invoke());
     string? conductorForegroundPrompt;
+    // Live presentation only. The prompt still owns its journal end and delivery obligations.
+    string? publishedForegroundEnd;
     volatile string? lastV2Foreground;
     internal sealed record V2Approval(string? ToolId, string? TerminalId);
     volatile V2Approval[] v2Approvals = [];
@@ -2174,10 +2178,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         try
         {
             if (Retired || source.IsClosed) return;
+            if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null))
+            {
+                // A host can defer the prompt response behind an unresolved Steer.
+                // A snapshot without a proven current execution must wait for that response.
+                if (conductorForegroundPrompt is not { } prompt || publishedForegroundEnd == prompt ||
+                    !HasSteeringInFlight || !ReferenceEquals(source, V2CurrentRoute?.Invoke()) ||
+                    UpdateMetadata.Text(snapshot["promptId"]) != prompt ||
+                    UpdateMetadata.Text(snapshot["stopReason"]) is null or "" or "none") return;
+                publishedForegroundEnd = prompt;
+            }
             upstreamForegroundSource = source;
             v2Approvals = [];
-            // The journal boundary carries the reason for a conductor-owned turn.
-            if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null)) return;
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
             if (state == "idle" && UpdateMetadata.Text(snapshot["stopReason"]) is { Length: > 0 } reason)
             {

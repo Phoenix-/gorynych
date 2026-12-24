@@ -13,15 +13,17 @@ public sealed partial class ClientV2FaceTests
     // One trace across both writers. The harness loses the steer response and its
     // cold history omits the spawn result and all service-specific provenance.
     [TestMethod]
-    [DataRow(false, false, false)]
-    [DataRow(true, false, false)]
-    [DataRow(false, true, false)]
-    [DataRow(true, true, false)]
-    [DataRow(false, false, true)]
-    [DataRow(true, false, true)]
-    [DataRow(false, true, true)]
-    [DataRow(true, true, true)]
-    public async Task NativeTraceAcrossHostLossAndColdRebuild(bool versioned, bool settled, bool acknowledged)
+    [DataRow(false, false, false, false)]
+    [DataRow(true, false, false, false)]
+    [DataRow(false, true, false, false)]
+    [DataRow(true, true, false, false)]
+    [DataRow(false, false, true, false)]
+    [DataRow(true, false, true, false)]
+    [DataRow(false, true, true, false)]
+    [DataRow(true, true, true, false)]
+    [DataRow(false, false, true, true)]
+    [DataRow(true, false, true, true)]
+    public async Task NativeTraceAcrossHostLossAndColdRebuild(bool versioned, bool settled, bool acknowledged, bool late)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -115,7 +117,10 @@ public sealed partial class ClientV2FaceTests
             {
                 await Task.WhenAny(steer, inserted.Task).WaitAsync(ct);
                 if (!inserted.Task.IsCompleted) Assert.Fail($"Unexpected steer outcome {(await steer).Outcome}");
-                if (acknowledged)
+                var stale = JsonNode.Parse(idle)!.AsObject();
+                stale["promptId"] = "previous-execution";
+                await service.Feed(Session).ObserveUpstreamForegroundAsync(stale, connection.Rpc);
+                if (acknowledged && !late)
                 {
                     release.TrySetResult();
                     Assert.AreEqual(Conductor.InsertOutcome.Injected, (await steer.WaitAsync(ct)).Outcome);
@@ -146,10 +151,15 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsTrue(captured.All(s => s.Observation.ForegroundInterval == captured[0].Observation.ForegroundInterval));
                 var link = new SpawnLink(Session, "spawn", child, assignment);
                 Assert.AreEqual(link, RuntimeSpawnLinks.Resolve(captured.Select(s => s.Observation), service.Store.Get).Single());
-                if (acknowledged)
-                    await LinkHarness.Until(() => live.Rows.Any(row => Background(row) && (string?)row["state"] == "idle"),
-                        "settled foreground").WaitAsync(ct);
-                else Assert.IsTrue(service.Feed(Session).HasSteeringInFlight);
+                await LinkHarness.Until(() => live.Rows.Any(row => Background(row) && (string?)row["state"] == "idle" &&
+                    (string?)row["stopReason"] == "end_turn"), "native end independent of steering", 4000).WaitAsync(ct);
+                if (!acknowledged || late)
+                {
+                    Assert.IsTrue(service.Feed(Session).HasSteeringInFlight);
+                    Assert.IsFalse(steer.IsCompleted);
+                    Assert.IsEmpty(service.Feed(Session).Journal.EndMarkedPromptIds());
+                }
+                Assert.HasCount(1, live.Rows.Where(row => row["stopReason"] is not null));
                 CheckBackground(live.Rows);
                 CheckContent(live.Rows);
                 foreach (var replay in new[] { false, true })
@@ -157,12 +167,29 @@ public sealed partial class ClientV2FaceTests
                     await using var reader = await ConnectAsync(service, 2, ct);
                     await Resume(reader, replay);
                     CheckBackground(reader.Rows);
+                    Assert.AreEqual("idle", (string?)reader.Rows.Last(Background)["state"]);
                     if (replay) CheckContent(reader.Rows);
                     if (replay)
                         Assert.AreEqual(link, RuntimeSpawnLinks.Resolve(reader.Rows.Select(row =>
                             new NativeSessionUpdate(Session, null, row)), service.Store.Get).Single());
                     else Assert.IsFalse(reader.Rows.Any(row => (string?)row["toolCallId"] == "spawn"));
                     Once();
+                }
+                if (late)
+                {
+                    release.TrySetResult();
+                    var accepted = await steer.WaitAsync(ct);
+                    Assert.AreEqual(Conductor.InsertOutcome.Injected, accepted.Outcome);
+                    var log = service.Feed(Session).Journal;
+                    await LinkHarness.Until(() => log.EndMarkedPromptIds().Count > 0, "delayed end marker").WaitAsync(ct);
+                    var rows = log.ReadAll().ToArray();
+                    var insertion = Array.FindIndex(rows, row => (string?)row["messageId"] == accepted.MessageId);
+                    var end = Array.FindIndex(rows, row => (string?)row["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended");
+                    Assert.IsTrue(insertion >= 0 && insertion < end, "journal orders accepted steer before the end");
+                    await Emit(native, """{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+                    await LinkHarness.Until(() => live.Rows.Last(row => row["state"] is not null)["background"] is JsonArray { Count: 0 },
+                        "live tail after settlement").WaitAsync(ct);
+                    Assert.HasCount(1, live.Rows.Where(row => row["stopReason"] is not null));
                 }
                 await hosts.KillAsync(name);
                 var outcome = await steer.WaitAsync(ct);

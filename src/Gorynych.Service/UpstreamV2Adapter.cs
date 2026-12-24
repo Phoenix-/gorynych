@@ -481,7 +481,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var promptId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaPromptId]);
         var receipt = source is { Length: > 0 and <= 256 } && promptId is { Length: > 0 }
             ? new UpstreamV2PeerReceipt(source) : null;
-        var exchange = session.BeginPrompt(peerTerminal ? promptId : null, receipt);
+        var exchange = session.BeginPrompt(peerTerminal ? promptId : null, receipt, promptId);
         try
         {
             var legacyMessageId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaMessageId]);

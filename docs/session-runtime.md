@@ -129,13 +129,28 @@ controlled loss experiment. Compare with the storage investigation in
 `terra/journal-cold-rebuild` at `ea86f83`, especially JournalObligationTests.
 The test does not run an AHP client or prove arbitrary transcript fidelity.
 
-**Foreground discrepancy.** With the reply withheld the native producer
-reports idle while the compatibility client can still show running with
-the correct background list. SessionFeed suppresses upstream idle for a
-conductor-owned prompt and OnTurnEndedAsync defers settlement while steering
-is in flight. Preserve both the observed native end and the outstanding
-delivery decision. Do not infer either from the other. The acknowledged
-control checks idle with the monitor still listed.
+**Foreground and delivery.** Two additional cases release the withheld
+Steer response after reconnecting a client, once per writer. During a pending
+Steer the current upstream connection can report idle with a stop reason
+for the exact conductor prompt. This requires an acknowledged native message
+and a continuous running interval. The private correlation travels on the
+existing foreground snapshot independently of diagnostic observation.
+A stale prompt or an uncertain interval cannot close the live turn early.
+
+Live and resumed ACP v2 clients see idle with the monitor still listed.
+Steer remains outstanding and the journal end still waits for settlement.
+A late acceptance publishes the insertion before the journal end without
+sending a second stop reason. Idle alone never proves insertion.
+
+**SpawnOrigin handoff.** Coordination owns the original ChildId, immediate
+ParentId, creation AssignmentId and initial Generation. ParentRoute identifies
+the root session. ParentExecutionId needs independent execution evidence.
+NativeToolCallId and ToolEvidenceSource describe a verified tool association.
+RuntimeSpawnLinks scopes patches by root, immediate parent and tool ID.
+It reports the source field for a unique successful rawOutput match against
+the committed assignment. All four optional fields can remain unknown. A continuation must not replace
+the creation generation. The planned SessionStore lookup is for reconciliation
+only and grants no routing authority. Diagnostic samples cannot drive writes.
 
 **Decision for #207.** Keep the current compatibility writer and client
 selection independent of native cutover. For the [AHP 1.0 and 1.1 output

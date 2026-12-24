@@ -24,7 +24,7 @@ internal sealed class UpstreamV2Session
 
     // Owned by the session lock. Insertion into active work can share its existing
     // running or requires_action state without a second foreground notification.
-    internal sealed class PromptExchange(string? capturePromptId, UpstreamV2PeerReceipt? receipt)
+    internal sealed class PromptExchange(string? capturePromptId, UpstreamV2PeerReceipt? receipt, string? servicePromptId = null)
     {
         enum Phase { Pending, Bound, Running, Done }
 
@@ -34,6 +34,11 @@ internal sealed class UpstreamV2Session
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
         public Guid? Interval { get; private set; }
+        // An early user echo can still be rebound by the producer's response.
+        // Only a confirmed prompt in this running interval can end early.
+        bool lostContinuity;
+        public string? ConfirmedRunningPrompt => !lostContinuity && phase == Phase.Running &&
+            NativeMessageId is not null ? servicePromptId : null;
         public bool HasObservedInsertion => boundMessageId is not null;
         bool IsBound => phase is Phase.Bound or Phase.Running;
         public string? CapturePromptId => IsBound ? capturePromptId : null;
@@ -74,6 +79,7 @@ internal sealed class UpstreamV2Session
                     Interval = interval;
                     break;
                 case (Phase.Running, "unknown"):
+                    lostContinuity = true;
                     Interval = null;
                     break;
                 case (Phase.Running, "idle"):
@@ -91,13 +97,13 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    public PromptExchange BeginPrompt(string? capturePromptId = null, UpstreamV2PeerReceipt? receipt = null)
+    public PromptExchange BeginPrompt(string? capturePromptId = null, UpstreamV2PeerReceipt? receipt = null, string? servicePromptId = null)
     {
         lock (gate)
         {
             if (prompt is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session already has a foreground prompt.");
-            return prompt = new PromptExchange(capturePromptId, receipt);
+            return prompt = new PromptExchange(capturePromptId, receipt, servicePromptId);
         }
     }
 
@@ -256,6 +262,7 @@ internal sealed class UpstreamV2Session
                                 [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone(),
                                 [GorynychProtocol.MetaUpstreamForeground] = new JsonObject
                                 {
+                                    ["promptId"] = UpdateMetadata.Text(row["state"]) == "idle" ? prompt?.ConfirmedRunningPrompt : null,
                                     ["state"] = row["state"]?.DeepClone(),
                                     ["stopReason"] = row["stopReason"]?.DeepClone(),
                                     ["error"] = row["error"]?.DeepClone(),

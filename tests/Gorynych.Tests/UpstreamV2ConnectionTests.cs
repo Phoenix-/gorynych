@@ -102,6 +102,18 @@ public sealed class UpstreamV2ConnectionTests
         const string payload = """{"session_id":"c","assignment_id":"x"}""";
         var valid = Result("t", payload);
         Assert.AreEqual(new SpawnLink("p", "t", "c", "x"), Resolve(valid, valid).Single());
+        var nested = valid with { OwnerSessionId = "root" };
+        var evidence = RuntimeSpawnLinks.ResolveEvidence([nested], _ => child).Single();
+        Assert.AreEqual("root", evidence.ParentRoute);
+        Assert.AreEqual("p", evidence.Link.ParentId);
+        Assert.AreEqual("tool_call_update.rawOutput", evidence.ToolEvidenceSource);
+        Assert.IsEmpty(Resolve(valid, nested));
+        var start = nested with { Update = (JsonObject)nested.Update.DeepClone() };
+        start.Update.Remove("rawOutput");
+        var finish = valid with { Update = (JsonObject)valid.Update.DeepClone() };
+        finish.Update.Remove("name");
+        Assert.IsEmpty(Resolve(start, finish));
+        Assert.AreEqual(evidence.Link, Resolve(start, finish with { OwnerSessionId = "root" }).Single());
         Assert.IsEmpty(Resolve(valid, Result("another", payload)));
         Assert.IsEmpty(Resolve(Result("t", payload, "failed")));
         Assert.IsEmpty(Resolve(Result("t", payload, name: null)));
@@ -369,6 +381,21 @@ public sealed class UpstreamV2ConnectionTests
             Assert.AreNotEqual(foreground.First().ForegroundInterval, binding.ForegroundInterval);
         Assert.IsTrue(updates.Any(u => u.History && (string?)u.Update["messageId"] == "native-user"));
         Assert.IsFalse(updates.Any(u => u.History && u.ForegroundInterval.HasValue));
+    }
+
+    [TestMethod]
+    public void EarlyForegroundEndRequiresAnAcknowledgedContinuousPrompt()
+    {
+        var session = new UpstreamV2Session();
+        var exchange = session.BeginPrompt(servicePromptId: "service");
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+        exchange.ObserveInsertion("native", true, null);
+        Assert.IsNull(exchange.ConfirmedRunningPrompt);
+        session.Accept(exchange, "native", null);
+        Assert.AreEqual("service", exchange.ConfirmedRunningPrompt);
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"unknown"}"""));
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+        Assert.IsNull(exchange.ConfirmedRunningPrompt);
     }
 
     [TestMethod]
