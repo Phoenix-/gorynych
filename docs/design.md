@@ -372,8 +372,7 @@ Every session gets a `gorynych` MCP server through ACP's `mcpServers`:
 tells the service who is calling. Its tools: `list_agents`, `send_message`, `reply_message`,
 `get_session_options`, `spawn_session`, `archive_session` and `restore_session`. The asynchronous mailbox,
 automatic wake, external pull reception and recovery are specified in [messaging.md](messaging.md).
-All **done**; the exact texts agents see are
-in [service-protocol.md](service-protocol.md#what-agents-are-told).
+See also [the service protocol](service-protocol.md#messages-between-agents).
 
 ### Messaging
 
@@ -775,9 +774,8 @@ a feed in WebView2 built on existing ACP components (**planned**, only if needed
 treats sessions, and what the service does about it, is in
 [external-clients.md](external-clients.md#zed).
 
-VS Code's Agents window, a preview since VS Code 1.120, may become a second GUI. **This looks
-interesting; an AHP face next to the ACP one is being weighed ([Two faces](#two-faces)), but
-it is not planned yet.** The window does not speak ACP. It speaks Microsoft's
+VS Code's Agents window is a second client through the built-in [AHP face](#two-faces).
+The following November evaluation records why we chose this integration. It speaks Microsoft's
 [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/) (AHP, 1.0 since
 2 October 2026): a sessions server holds the state, several clients see it in sync over a
 WebSocket, and a client that reconnects gets what it missed. A third-party host is added
@@ -803,15 +801,13 @@ asked for approval, and the session appeared in the service's list. The gateway,
 answers `listSessions` from a database of its own and never asks the service's `session/list`,
 so the window does not see the service's existing sessions, and Gorynych's `_meta` is lost.
 Teaching the gateway to import the list would still leave a second copy of the catalog, which
-drifts from the native one (titles, archive). A full integration needs an AHP face on the
-service, next to ACP. Until then the gateway is the way in
-([external-clients.md](external-clients.md#vs-codes-agents-window)).
+drifts from the native one (titles, archive). The [built-in host](external-clients.md#vs-codes-agents-window)
+uses the conductor's catalog directly.
 
-VS Code itself has no ACP. A generic ACP provider for it is an open pull request,
-[microsoft/vscode#340863](https://github.com/microsoft/vscode/pull/340863), awaiting review and
-unchanged since 6 November 2026 (still so on 12 November). Merged, it would not show existing
-sessions either: VS Code's agent host lets a provider bring in sessions made outside (`startChatDiscovery`,
-`onDidDiscoverChats`), but that provider implements neither and never calls `session/list`.
+The generic ACP provider evaluated on 12 November 2026
+([microsoft/vscode#340863](https://github.com/microsoft/vscode/pull/340863))
+did not call `session/list` or implement VS Code's discovery hooks.
+A client also needs to interpret parent links to present nested sessions.
 
 What an AHP face would take, checked on 10 November 2026:
 - **Types and reducers** come from Microsoft's .NET SDK,
@@ -915,21 +911,17 @@ The Codex adapter exposes all three as ACP session config options.
 
 ### Two faces
 
-The idea (the user, 12 November 2026) is an AHP face next to ACP, not a move away from Zed:
-Zed stays on ACP, VS Code gets AHP, both over one conductor. ACP and AHP compete for the
-client's side, and which wins is unclear; ACP stays below the service either way, so the
-adapters do not change.
-- **At once, by default** once the face can do the work; off by default while it is built.
-  Several clients already watch one session through the conductor,
-  which is AHP's model. Where the faces meet is an approval: open to every AHP client and to
-  the ACP client it went to, the first answer withdraws it from the rest, as `$/cancel_request`
-  already withdraws one.
-- **A setting turns the AHP face off.** It costs little next to the face, and it is the
-  fallback should the faces conflict.
-- **The specification** and the steps it is built in are in [ahp-face.md](ahp-face.md). Steps 1
-  and 2, reading and working in sessions, are built and checked live (13 November 2026), off by
-  default (`--ahp on`); the next work is its MVP (18 December 2026), with the session tree shown
-  as AHP `tool` chats.
+Zed uses ACP and VS Code's Agents window uses AHP. Both can work in the same
+session at once. The service runs one conductor and the adapters speak ACP.
+The AHP host shares one internal ACP connection across its windows. The
+conductor distributes requests to eligible clients and withdraws outstanding
+copies on the first answer. AHP projects that single decision into chat state.
+
+The [MVP](ahp-face.md#mvp) shipped in December 2026. AHP remains opt-in.
+See [setup](external-clients.md#vs-codes-agents-window), the
+[implementation guide](ahp-development.md) and the [wire mapping](ahp-face.md).
+The [session events proposal](session-events.md) keeps this boundary while
+making execution and input identity explicit for replay.
 
 ## Stage one and what comes next
 

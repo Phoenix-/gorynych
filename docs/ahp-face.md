@@ -2,11 +2,14 @@
 
 The service speaks [AHP](https://github.com/microsoft/agent-host-protocol) (Microsoft's Agent
 Host Protocol) to clients such as VS Code's Agents window, next to ACP for Zed, over the same
-conductor ([design.md](design.md#two-faces)). This file is the face's specification. **Status:**
-steps 1 (reading) and 2 (working in sessions) built and checked live in VS Code 1.145.2 on 13
-November 2026 (`src/Gorynych.Service/Ahp`); step 3 parked; the face is off by default. The
-[MVP](#mvp) planned on 18 December 2026 is done: the re-check's fixes, the session tree and
-steering, each checked live in VS Code 1.148 by 20 December 2026. Each step is closed by a live check.
+conductor ([design.md](design.md#two-faces)). This file is the face's specification. **Status on 24 December 2026.** The opt-in host supports reading and working in
+sessions, promptable child chats and steering. The [MVP](#mvp) was checked
+in VS Code 1.148 by 20 December. Shared requests are implemented in the
+conductor. The November step descriptions below record milestones.
+
+Start with [setup](external-clients.md#vs-codes-agents-window) or the
+[developer guide](ahp-development.md) for code paths, tests and the ongoing
+session event migration.
 
 What the face is, in one paragraph: a translator inside the service. Toward AHP clients it is
 a host: it keeps AHP's state tree, sequences actions, serves snapshots and replays. Toward the
@@ -56,9 +59,8 @@ describes: a host speaks AHP to its clients and ACP to its agents.
 
 ## Endpoint
 
-- **Option.** `serve --ahp off|on|<port>`; `on` is port 8766. **Off by default**; whether it is on by
-  default, as [design.md](design.md#two-faces) has it, is decided after step 2's live check. `task install`
-  takes the option like any service option.
+- **Option.** `serve --ahp off|on|<port>`; `on` is port 8766. **Off by default**.
+  See [service options](service-options.md) for persistent settings.
 - **Transport.** WebSocket on Kestrel, which the executable has already (the Claude adapter's
   hook server), at `ws://127.0.0.1:<port>/ahp`: loopback only, one JSON-RPC message per text
   frame. Another machine reaches it through ssh ([step 5](#step-5-another-machine)).
@@ -402,7 +404,7 @@ window opens such a chat from its card and prompts it when it is not read-only.
   card.
 - A child of another agent than its root: AHP 1.0.0 has no per-chat `provider` (1.1.0 adds it,
   and VS Code honoured it even at 1.0.0 in the probe). Its prompt still goes to its own session's
-  agent; the provider and options shown remain the root's. Settled in step 4.
+  agent; the provider and options shown remain the root's. Mixed-provider support remains open.
 
 ## What the conductor adds
 
@@ -420,10 +422,10 @@ Small additions to the ACP side, each in [service-protocol.md](service-protocol.
   makes (`session/set_config_option`, `session/set_mode`) reaches its other clients as a
   `config_option_update` (`current_mode_update`), not journaled: the agent answers only the client that
   asked, so Zed showed the old value of a change made in VS Code.
-- **Step 3.** An approval or form goes to every attached client; the first answer wins and the
-  others get `$/cancel_request`.
-- **Step 4.** The spawn's tool call ID recorded with the child (`gorynych/parentToolCallId`)
-  where the conductor can tell it.
+- **Step 3 (implemented independently).** The conductor shares approvals and
+  forms with eligible clients. See [routing](#step-3-one-approval-for-both-faces).
+- **Step 4 (proposed).** Record the real spawn tool call ID with the child
+  (`gorynych/parentToolCallId`) where the conductor can tell it.
 - **MVP part 2 (built on `omp/ahp-tree`).** `gorynych/createdAt` on `SessionInfo._meta` in
   `session/list`, from the overlay's `SessionRecord.CreatedAt`.
 
@@ -435,16 +437,16 @@ face stays a translator ([design.md](design.md#two-faces)): nothing in the condu
 for AHP, and what AHP has but Gorynych does not (a running terminal, changesets, automations, file
 writes) stays out.
 
-What the face supports, by importance, with what is left:
+Current scope and possible follow-ups
 
-| Tier | Built | Left for the MVP | Later, on need |
-| --- | --- | --- | --- |
-| Read | list, history, live stream, archive, reconnect and replay | a live re-check on current `main` | activity of a session the face has not opened |
-| Work | create and delete, prompt, cancel, queue and steering, approvals and forms, model and options, slash commands | | one approval for both faces (step 3); a diff as `fileEdit`, so an approved call's card stays; rename, once renaming is native |
-| Tree | children as read-only chats one level under the root | children as `tool` chats at their true depth, promptable | the spawn's real tool call as the edge |
-| Another machine | works in the probe through `ssh -L` | | documented (step 5) |
+| Area | Available | On demand |
+| --- | --- | --- |
+| Read | List, history, live stream, archive, reconnect and replay | Activity before opening, earlier history pages |
+| Work | Create and delete, prompt, cancel, queue, steer, shared approvals and forms, model and options, slash commands | Structured file edits, native rename where supported |
+| Tree | Promptable tool chats at their true depth, synthetic cards | Real spawn tool call as the edge |
+| Remote | [SSH forwarding](external-clients.md#another-machine), tested in the probe | Additional transport integration |
 
-Its parts, each a branch closed by a live check:
+The original MVP checks follow.
 
 1. **Live re-check on current `main`.** Steps 1 and 2 were last checked live on 13 November; since
    then ACP v2, the new mail, stop and hold, and the SQLite store came. Also checked: which AHP
@@ -495,26 +497,12 @@ Found, both to fix before the MVP's other parts:
   The end mark of a prompt should end the turn open for that prompt, including turns that the same
   prompt's later user messages opened. **Fixed in `omp/ahp-f1-f2`.**
 
-The spawn's real tool call as the edge (`gorynych/parentToolCallId`, the old step 4's first half),
-one approval for both faces (step 3) and a diff as `fileEdit` come after the MVP, each when a need
-shows.
-
 ## Steps
 
-Each step is a branch, reviewed and checked live in an isolated VS Code (`--user-data-dir`, the
-face on its own port and data folder) before the next one starts.
-
-**Status (30 November 2026): steps 1 and 2 are built and shipped; step 3 is parked.** Step 3 was
-started on 13 November and left unfinished. The work is kept on the branch
-`claude/ahp-face-step3`: six commits and a final WIP commit with the uncommitted rest. It covers:
-- the approval fan-out to both faces, first answer wins;
-- held user messages;
-- the agent-request fan-out;
-- several step-2 test races.
-
-`main` has moved a long way since then (adapter hosts, reports, messaging), so a restart means
-re-implementing step 3 on current `main` with that branch as a reference, not rebasing it. The
-[MVP](#mvp) does not wait for it. The conductor now implements shared requests independently of that branch.
+These are historical implementation notes. Check changes in an isolated VS Code
+profile (`--user-data-dir`) with a dedicated service port, pipe and data folder.
+The November branch `claude/ahp-face-step3` was parked. Its request routing
+was superseded by the conductor's shared requests implementation.
 
 ### Step 1: reading
 
@@ -723,13 +711,10 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
     arrives, on the internal connection's read loop and in the order of its stream (`RequestArrived`), not
     when its handler runs on the thread pool: it belongs to the turn it came in. The face does not close a
     session whose agent waits for an answer here.
-  - Routing, until step 3: a request goes, as the conductor routes any, to the client attached to the
-    session last: VS Code only when the face opened (or created) the session after any ACP client did,
-    else Zed. Neither sees the other's approvals.
-- **Chats** are `full`, except a child's (until step 4) and a session's its agent opened for reading
-  only ([Chats](#chats)). `multipleChats` stays: the step-1 check showed children vanish without it.
-- **The terminal**: one that says the host has no shell ([Root channel](#root-channel)).
-- **Limits of this step.** Shared requests are covered by step 3. A diff is still text.
+  - Current routing is described in [step 3](#step-3-one-approval-for-both-faces).
+- **Chats** now honor each session's own interactivity, including children.
+- **The terminal** reports that the host has no shell ([Root channel](#root-channel)).
+- **Limits of this step.** A diff is still text.
   - An approved tool call leaves VS Code's chat once it completes (L2). The window gives a tool call
     that waits for confirmation `presentation: "hiddenAfterComplete"` (its bundle's `rue`), and on
     completion clears it only for content it renders itself: a terminal, file edits (`fileEdit`), a
@@ -774,9 +759,13 @@ pick (the fourth round's re-offer of a "stale" one went), a state file it cannot
 
 ### Step 3: one approval for both faces
 
-The current conductor shares requests across both faces: an approval stays one piece of state that
-every AHP client sees, and the ACP clients get it too; the first answer from either face settles
-it. The same change lets two Zed windows on one session both see an approval.
+The conductor sends an approval to every attached request-taking client,
+including late joiners. Forms go to form-capable clients when available.
+The face receives one ACP copy and shares it through AHP state. The first
+response, including decline or cancel, settles the request. The conductor
+withdraws other copies with `$/cancel_request`. A disconnect drops that
+recipient's copy. See [service protocol](service-protocol.md) for form
+fallback, errors and waiting without recipients.
 
 ### Step 4: children
 
