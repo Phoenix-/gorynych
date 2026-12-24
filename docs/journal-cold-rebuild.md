@@ -241,3 +241,8 @@ provenance available independently of native text until their owner can
 reproduce them. Before replacing a view, require positive evidence of source
 coverage and account for trimmed prefixes. Do not repair differences by
 dropping notifications, parsing private request blobs or matching text.
+
+## Ownership audit
+
+The [storage obligations inventory](session-storage-obligations.md) maps
+the observed gaps to recovery decisions, evidence owners and release points.
