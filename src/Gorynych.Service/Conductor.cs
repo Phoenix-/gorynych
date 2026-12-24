@@ -4405,7 +4405,10 @@ public sealed partial class Conductor : IAsyncDisposable
             };
         try
         {
-            await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(), except: null, () => { });
+            // Settle against the committed terminal while the feed still serializes
+            // history replacement, before a slow or disconnected observer can intervene.
+            await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(),
+                except: null, () => TrySettleSteeredReadChecks(feed, promptId));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -4413,7 +4416,6 @@ public sealed partial class Conductor : IAsyncDisposable
             ServiceLog.Warn($"{feed.SessionId}: the end of prompt {promptId} could not be journaled: {e.Message}");
             return false;
         }
-        TrySettleSteeredReadChecks(feed, promptId);
         return true;
         }
         finally { feed.EndMarkGate.Release(); }

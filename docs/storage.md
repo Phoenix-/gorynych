@@ -54,6 +54,17 @@ A mailbox transaction includes the entry, sequence and trim watermark, affected 
 
 Streaming `Touch` remains nonblocking and coalesced, at most once per second per session, with bounded asynchronous writes and a clean-shutdown flush. It never creates an unknown or deleted session; stale writes cannot resurrect one. A crash may lose recent activity stamps. The `*.tmp` files used only to replace migrated snapshots go away; journal, report-body and configuration file staging remain.
 
+For a managed Steer with a pending read check, the existing mailbox entry
+JSON carries the parent prompt, host, journal position, acceptance host
+sequence and response phase. Once confirmed and evaluated, one SQLite
+transaction removes the check, records `steerReadResult` on each batch
+member and changes queue state when needed. The values are `step`,
+`noStep` and `unknown`. Only `noStep` schedules unread replay. The result
+describes the original insertion and follows mailbox retention. Its absence
+on old or ineligible entries implies no conclusion. No schema migration is
+needed. The journal and mailbox commits are separate, so an interruption
+between them still requires recovery of the pending check from the journal.
+
 Mailbox retains at most 5,000 entries, 32 MiB of logical UTF-8 entry data, and 90 days of terminal history. Count the complete persisted entry representation, including metadata and text, not the physical DB or WAL. On admission and periodic maintenance evict oldest eligible terminal entries until count and byte limits are met; age eviction also applies only to terminal entries. Preserve `PeerTurnEvictable` restrictions, pins, read checks and unresolved work, and update the trim watermark atomically. If pending or pinned data prevents admission, return a capacity error. Import oversized legacy data without dropping entries; then apply only eligible cleanup. Legacy entries without a terminal time begin that retention period at import. Deduplication and reply ownership expire when entries leave history, so byte and age limits may shorten their existing window.
 
 Keep up to 64 operation receipts per assignment across generations, evicting by expected revision and then operation ID in the transaction recording a new receipt. A retry after eviction is not guaranteed idempotent and must still fail stale revision/generation checks. Preserve sent-only notice eviction, active assignment capacity, machine receipt retry windows and hold-notice exceptions; do not drop unresolved receipt ledgers with mailbox history.

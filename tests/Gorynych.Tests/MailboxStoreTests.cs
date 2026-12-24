@@ -86,6 +86,10 @@ public class MailboxStoreTests
         Assert.AreEqual(0, store.PendingSteerReadChecks().Count);
         Assert.AreEqual(step == false ? 2 : 0, store.Read("bob", 0, 10, pendingOnly: true).Count);
         if (step == false) Assert.AreEqual("two", (string?)store.Find("one")!["unreadBatch"]);
+        var expected = step switch { true => "step", false => "noStep", null => "unknown" };
+        store.SettleSteerReadCheck("bob", "two", step != true);
+        foreach (var id in new[] { "one", "two" })
+            Assert.AreEqual(expected, (string?)store.Find(id)!["steerReadResult"]);
     }
 
     [TestMethod]
@@ -103,6 +107,7 @@ public class MailboxStoreTests
         Assert.AreEqual(2, store.PendingSteerReadChecks().Count);
         var recovered = new MailboxStore(TestDirs.StoragePath(path), 2);
         Assert.AreEqual(2, recovered.PendingSteerReadChecks().Count);
+        Assert.IsTrue(recovered.PendingSteerReadChecks().All(row => row["steerReadResult"] is null));
         Assert.AreEqual(0, recovered.Read("bob", 0, 10, pendingOnly: true).Count);
     }
 
