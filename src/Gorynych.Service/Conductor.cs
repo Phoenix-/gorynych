@@ -14,6 +14,7 @@ namespace Gorynych.Service;
 
 public sealed class ConductorOptions
 {
+    internal Action<NativeHostSample>? ObserveNative { get; init; }
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
     internal Func<MailboxStore>? MailboxStoreFactory { get; init; }
     internal Func<ReportStore>? ReportStoreFactory { get; init; }
@@ -154,6 +155,7 @@ public sealed partial class Conductor : IAsyncDisposable
 {
     internal Func<Task>? BeforeMachineMessageUseForTests { get; set; }
     readonly ConductorOptions options;
+    internal bool WantsNativeShadow => options.ObserveNative is not null;
     readonly Dictionary<string, AgentHost> agents = new(StringComparer.Ordinal);
     readonly SessionStore store;
     readonly UiMetadataStore uiMetadata;
@@ -369,7 +371,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 await rpc.DisposeAsync();
                 return;
             }
-            var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid);
+            var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid,
+                said["_meta"] is JsonObject capabilities && capabilities[NativeHostShadow.Key] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var shadow) && shadow);
             handshakeStage = "attach";
             if (!await agents[adapter!].AttachAsync(rpc, greeting, shutdown.Token)) await rpc.DisposeAsync();
         }
@@ -1798,6 +1802,16 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (method == GorynychProtocol.MethodHostState)
         {
+            if (@params?["_meta"]?[NativeHostShadow.Key] is JsonObject sample)
+            {
+                if (sourceHostId is not null && options.ObserveNative is { } observe &&
+                    NativeHostShadow.Decode(host.Name, sourceHostId, sample) is { } decoded)
+                {
+                    try { observe(decoded); }
+                    catch (Exception e) { ServiceLog.Warn($"Native comparison failed: {e.GetType().Name}"); }
+                }
+                return;
+            }
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
                 Volatile.Write(ref reportRecoveryFailure, receiptFailure);
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["reportId"] is { } noteReport &&
@@ -4149,7 +4163,7 @@ public sealed partial class Conductor : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             var target = store.Get(request.SessionId);
             if (target is { PendingSpawn: true }) throw PendingSpawnError(request.SessionId);
-            if (request.Origin is MailboxInsertOrigin && target?.Hold is not null)
+            if (request.Origin is MailboxInsertOrigin or RuntimeInsertOrigin && target?.Hold is not null)
                 return new(InsertOutcome.Refused, messageId, Reason: "turnNotSteerable");
             if (request.RequiredTurnKey is { } required && (feed.ForwardedClientTurn != required && feed.ForwardedMailboxTurn != required ||
                 request.RequiredTurnId is { } requiredId && feed.HasEndMark(requiredId)))

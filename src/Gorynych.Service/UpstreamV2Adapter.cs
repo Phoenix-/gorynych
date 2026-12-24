@@ -13,16 +13,18 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 {
     public string Name => adapter.Name;
     internal bool PrefersV2 => preferV2;
+    internal Hosts.NativeHostShadow? Shadow { get; } = preferV2 ? new() : null;
     public string DisplayName => adapter.DisplayName;
     public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
     public string? GenerationIdentity => adapter.GenerationIdentity;
     public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2);
+        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow);
 
     internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
-        bool preferV2 = true, Func<string, bool?>? holder = null)
+        bool preferV2 = true, Func<string, bool?>? holder = null, Action<NativeSessionUpdate>? observeNative = null,
+        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -33,7 +35,10 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
         var claude = new ClaudeSessionWriters(ClaudeSessionWriters.DefaultDirectory(), pid);
         var codex = new CodexThreadHolders(CodexThreadHolders.DefaultDirectory(), () => pid is { } own ? [own] : []);
         holder ??= name == "claude-acp" ? id => claude.IsHeld(id, clock.GetUtcNow()) : codex.IsHeld;
-        var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder);
+        var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder)
+        {
+            ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow,
+        };
         connection.Start();
 
         var service = link.ClientEnd;
@@ -77,10 +82,28 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
     }
 }
 
+/// <summary>One ordered observation on a negotiated adapter connection. IDs are local to
+/// this connection and route. The observer owns its copy of the native patch.</summary>
+internal readonly record struct NativeSessionUpdate(string SessionId, string? OwnerSessionId, JsonObject Update)
+{
+    public bool History { get; init; }
+    // A connection-local interval, never a durable execution ID. A gap breaks attribution.
+    public Guid? ForegroundInterval { get; init; }
+}
+
+internal readonly record struct NativePromptBinding(string SessionId, string? ServiceMessageId,
+    string NativeMessageId, Guid? ForegroundInterval);
+
 /// <summary>Projects a negotiated ACP connection onto the host's v1 adapter contract.</summary>
 internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, JsonRpcConnection upstream, string name,
     TimeProvider? clock = null, bool preferV2 = true, Func<string, bool?>? writerHeld = null)
 {
+    // Observe before echo suppression and legacy conversion. This tap carries no authority
+    // to commit, submit or acknowledge input. No payload copy on the normal path.
+    internal Action<NativeSessionUpdate>? ObserveNative { get; init; }
+    internal Hosts.NativeHostShadow? Shadow { get; init; }
+    internal Action<NativePromptBinding>? ObserveBinding { get; init; }
+
     internal static string UninsertedMailboxReason(string sessionId) =>
         $"Not delivered: {sessionId} dropped pending input before taking the message (it was stopped or closed). Send it again if it still applies.";
     readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -304,7 +327,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var sessionId = (string)parameters["sessionId"]!;
         if (v2Steering) await FinishSteerBufferAsync(session);
         var replay = session.BeginReplay();
-        if (name == "codex-acp")
+        if (name == "codex-acp" || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
         var opening = openSessions.TryAdd(sessionId, 0);
@@ -481,6 +504,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
             var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
+            ObserveBinding?.Invoke(new(sessionId, legacyMessageId, exchange.NativeMessageId, exchange.Interval));
             var result = UpstreamV2Projection.PromptResult(idle);
             if (receipt is not null && UpdateMetadata.Text(idle["stopReason"]) == "end_turn" &&
                 Guid.TryParseExact(exchange.NativeMessageId, "D", out var native) &&
@@ -564,6 +588,21 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     async Task ProjectUpdateAsync(string id, JsonObject update)
     {
         var owner = subagents.RootOf(id);
+        var session = Session(id);
+        var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.Reopening;
+        var subscription = Shadow?.Current;
+        if (ObserveNative is not null || ObserveBinding is not null || subscription is not null)
+        {
+            var (history, interval) = session.ObserveInterval(update, ownerReplaying, subscription?.Attachment);
+            subscription?.Publish(new(id, owner, update.DeepClone().AsObject())
+            {
+                History = history, ForegroundInterval = interval,
+            });
+            ObserveNative?.Invoke(new(id, owner, update.DeepClone().AsObject())
+            {
+                History = history, ForegroundInterval = interval,
+            });
+        }
         if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
         {
             var root = owner ?? id;
@@ -576,10 +615,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             sessions.TryGetValue(owner, out var ownerSession))
             ownerSession.ObservePeerChildTool(id, update);
 
-        var session = Session(id);
         // The parent snapshot already accounts for background child sessions on the v1 face.
         var projectSubagents = name == "codex-acp";
-        var ownerReopening = projectSubagents && owner is not null && sessions.TryGetValue(owner, out var rootSession) && rootSession.Reopening;
+        var ownerReopening = projectSubagents && ownerReplaying;
         var steering = v2Steering && !steeringClosing ? Session(owner ?? id).Steering : null;
         var candidate = owner is not null ? null : steeringMessageIds
             ? steering?.OnIdentifiedUpdate(update, session.CanMatchSteerEcho)

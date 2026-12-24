@@ -11,6 +11,7 @@ namespace Gorynych.Service.Hosts;
 /// <summary>Options of an <see cref="AdapterHost"/>.</summary>
 public sealed class AdapterHostOptions
 {
+    internal NativeHostShadow? Shadow { get; init; }
     /// <summary>The adapter it runs, as the conductor names it.</summary>
     public required string Adapter { get; init; }
 
@@ -170,6 +171,7 @@ public sealed class AdapterHost
         await sendGate.WaitAsync();
         last = current;
         current = null;
+        if (options.Shadow is { } shadow) shadow.Current = null;
         sendGate.Release();
         if (last is not null) Drop(last);
         // Stop new dispatches, then release all unsealed producers under the same state lock
@@ -933,6 +935,8 @@ public sealed class AdapterHost
                         ["link"] = GorynychProtocol.HostLinkVersion, ["pid"] = Environment.ProcessId, ["version"] = AgentHost.Version,
                         ["slot"] = options.Slot,
                     };
+                    if (options.Shadow is not null)
+                        hello["_meta"] = new JsonObject { [NativeHostShadow.Key] = true };
                     if (options.Generation is { } generation)
                     {
                         hello["build"] = generation.Build;
@@ -1332,6 +1336,9 @@ public sealed class AdapterHost
             {
                 if (message["params"] is not JsonObject initParams) message["params"] = initParams = new JsonObject();
                 if (initParams["_meta"] is not JsonObject initMeta) initParams["_meta"] = initMeta = new JsonObject();
+                connection.WantsShadow = initMeta[NativeHostShadow.Key] is JsonValue shadowFlag &&
+                    shadowFlag.TryGetValue<bool>(out var wantsShadow) && wantsShadow;
+                initMeta.Remove(NativeHostShadow.Key);
                 initMeta.Remove(GorynychProtocol.CapPeerTerminalReceiver);
                 if (options.PeerTerminal && options.ReportStore is not null && (options.Adapter is "claude" or "codex" or "claude-acp" or "omp"))
                     initMeta[GorynychProtocol.CapPeerTerminalReceiver] = true;
@@ -1809,6 +1816,20 @@ public sealed class AdapterHost
             if (!await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, snapshot)))
                 throw new IOException("the connection went");
             current = connection;
+            if (options.Shadow is { } shadow)
+            {
+                shadow.Current = null;
+                if (connection.WantsShadow)
+                {
+                    var subscription = new NativeHostShadow.Subscription();
+                    shadow.Current = subscription;
+                    _ = subscription.DrainAsync(sample => TryWriteAsync(connection,
+                        Notification(GorynychProtocol.MethodHostState, new JsonObject
+                        {
+                            ["_meta"] = new JsonObject { [NativeHostShadow.Key] = sample },
+                        })), connection.Lost.Token);
+                }
+            }
             lock (state) { claudeObservations.Clear(); idleEligibility.Clear(); idleAdmissions.Clear(); aloneSince = long.MaxValue; }
             foreach (var question in questions) await AskAsync(connection, question);
             connection.Activated.TrySetResult();
@@ -1834,7 +1855,12 @@ public sealed class AdapterHost
         try
         {
             wasCurrent = current == connection;
-            if (wasCurrent) { current = null; lock (state) { claudeObservations.Clear(); idleEligibility.Clear(); idleAdmissions.Clear(); } }
+            if (wasCurrent)
+            {
+                current = null;
+                if (options.Shadow is { } shadow) shadow.Current = null;
+                lock (state) { claudeObservations.Clear(); idleEligibility.Clear(); idleAdmissions.Clear(); }
+            }
         }
         finally
         {
@@ -2035,6 +2061,7 @@ public sealed class AdapterHost
         public TaskCompletionSource Gone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public long NextAsk;
         public bool AcceptsIdle;
+        public bool WantsShadow;
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;
         public bool IsLost => Lost.IsCancellationRequested;
