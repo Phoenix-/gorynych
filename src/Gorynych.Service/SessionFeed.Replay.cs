@@ -275,7 +275,7 @@ internal sealed partial class SessionFeed
                     if (row.NonIdleOnly && !client.HasNonIdleV2State(SessionId)) continue;
                     await SendUpdateAsync(client, JsonNode.Parse(row.Update)!,
                         row.Model is null ? null : JsonNode.Parse(row.Model)!.AsObject(),
-                        history: row.History && client.IsV2, batch: batch);
+                        history: row.History && client.IsV2, batch: batch, replayed: replayed);
                 }
 
                 if (batch.IsEmpty)
@@ -332,11 +332,16 @@ internal sealed partial class SessionFeed
                     foreach (var child in children)
                     {
                         ct.ThrowIfCancellationRequested();
-                        await SendV2UpdateAsync(client, child, snapshot: true, batch: stateBatch);
+                        await SendV2UpdateAsync(client, child, snapshot: true, batch: stateBatch, replayed: replayed);
                         if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
                     }
                 if (foreground is not null)
                 {
+                    foreach (var header in BackgroundTerminalHeaders(foreground))
+                    {
+                        await stateBatch.AddAsync(AcpMethods.Client.SessionUpdate, Notification(header));
+                        if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
+                    }
                     await stateBatch.AddAsync(AcpMethods.Client.SessionUpdate, Notification(foreground));
                     if (stateBatch.IsFull && !await FlushReplayAsync(client, stateBatch, timeout)) return null;
                     if (configuration is not null)

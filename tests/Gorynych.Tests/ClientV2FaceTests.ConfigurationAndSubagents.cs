@@ -167,9 +167,9 @@ public sealed partial class ClientV2FaceTests
         feed.ReportBackground(partial);
         await LinkHarness.Until(() => v2.Rows.Last(row => row["state"] is not null) is { } current &&
             current["background"] is null &&
-            current["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray { Count: 1 } known &&
-            (string?)known[0]?["toolCallId"] == "visible",
-            "filtering an unannounced child and a folded terminal leaves a partial observation");
+            current["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray { Count: 2 } known &&
+            (string?)known[0]?["terminalId"] == "unprojected" && (string?)known[1]?["toolCallId"] == "visible",
+            "filtering an unannounced child keeps the terminal and tool as partial evidence");
         Assert.IsTrue(feed.HasBackgroundWork);
         feed.ReportBackground(empty);
         Assert.AreEqual(position, feed.Journal.LastPosition);

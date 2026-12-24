@@ -303,8 +303,11 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      approvals with a known command and absolute working directory use the
      command subject. Complete background observations travel in
      `state_update.background` when their entities have been announced.
-     Terminals represented only as tool text are omitted from this list, so
-     any remaining observations go in `gorynych/backgroundKnown`. The
+     Before a snapshot references a terminal, the service sends an ID-only
+     `terminal_update` on its owning route. This also covers a resume without
+     replay and a trimmed history. The patch preserves previous output and
+     terminal attributes. An unannounced child makes a snapshot partial, so
+     remaining observations go in `gorynych/backgroundKnown`. The
      underlying background hold remains in force. Unknown and confirmed empty
      are distinct. For the sidebar, v2 also advertises the aggregate
      `gorynych/sessionState` capability. Its snapshots appear in `session/list`

@@ -432,8 +432,21 @@ internal sealed class UpstreamV2Updates
         // Claude names display terminals after their tool call. Until the tool is
         // announced, save the terminal data for the real announcement.
         var tool = terminalOwners.GetValueOrDefault(id) ?? id;
-        if (!converter.HasSeenTool(tool) || terminal.Announced && output is null && !exited && !infoChanged)
-            return null;
+        if (!converter.HasSeenTool(tool))
+        {
+            // A standalone terminal may exit without ever acquiring a tool.
+            // Carry its outcome over the compatibility link without inventing one.
+            if (!exited || row["exitStatus"] is not JsonObject status) return null;
+            var exit = new JsonObject { ["terminal_id"] = id };
+            if (status["exitCode"] is { } code) exit["exit_code"] = code.DeepClone();
+            if (status["signal"] is { } signal) exit["signal"] = signal.DeepClone();
+            return new JsonObject
+            {
+                ["sessionUpdate"] = "session_info_update",
+                ["_meta"] = new JsonObject { ["terminal_exit"] = exit },
+            };
+        }
+        if (terminal.Announced && output is null && !exited && !infoChanged) return null;
 
         var update = new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = tool };
         terminal.Publish(id, update, output, delta, exited, infoChanged, replace);
