@@ -8,6 +8,129 @@ namespace Gorynych.Tests;
 public sealed class JournalComparisonTests
 {
     [TestMethod]
+    public void FreshReplayUsesOriginalPositionsWhenPrimaryCompactsFirst()
+    {
+        var (primary, shadow) = Paths();
+        var input = new JournalFactCheck(freshReplay: true);
+        input.Primary(1, Chunk("a"));
+        input.Primary(2, Chunk("b"));
+        Write(primary, (2, Chunk("ab")));
+        var writer = new JournalUpdateFormat.Writer();
+        Write(shadow, (1, writer.Encode(Chunk("a"))), (2, writer.Encode(Chunk("b"))));
+        var snapshots = JournalComparison.Compare(new(primary, 100), new(shadow, 100), paired: true);
+        Assert.AreEqual("partial", snapshots.Facts?.Status);
+        Assert.IsTrue(snapshots.ReplayMatches);
+        var replay = JournalComparison.Compare(new(primary, 100), new(shadow, 100), paired: true, replayInput: input);
+        Assert.IsTrue(replay.Equivalent, replay.Detail);
+        Assert.AreEqual(2, replay.Facts?.Checked);
+    }
+
+    [TestMethod]
+    [DataRow("path")]
+    [DataRow("operation")]
+    [DataRow("planId")]
+    [DataRow("extra")]
+    public void PairedFactsCatchChangesMaskedByDiffAndPlanDowngrade(string field)
+    {
+        var (primary, shadow) = Paths();
+        var plan = new JsonObject { ["sessionUpdate"] = "plan", ["entries"] = new JsonArray() };
+        Write(primary, (1, Tool()), (2, plan));
+        var writer = new JournalUpdateFormat.Writer();
+        var rows = File.ReadLines(primary).Select(line => writer.Encode(JsonNode.Parse(line)!.AsObject())).ToArray();
+        if (field is "path" or "operation") rows[0]["content"]![0]!["changes"]![0]![field] = "private";
+        else rows[1]["plan"]![field] = "private";
+        File.WriteAllLines(shadow, rows.Select(row => row.ToJsonString()));
+        var result = JournalComparison.Compare(new(primary, 100), new(shadow, 100), paired: true);
+        Assert.IsTrue(result.ReplayMatches);
+        Assert.IsFalse(result.Equivalent);
+        Assert.AreEqual("mismatch", result.Facts?.Status);
+    }
+
+    [TestMethod]
+    public void PairedCoverageDistinguishesSeedOnlyUnpairedAndReconstructedSteer()
+    {
+        var (primary, shadow) = Paths();
+        var steer = Chunk("inserted");
+        steer["sessionUpdate"] = "user_message_chunk";
+        steer["_meta"] = new JsonObject { [GorynychProtocol.MetaSteered] = true };
+        Write(primary, (1, steer));
+        File.Copy(primary, shadow);
+        JournalComparison.Result Compare() => JournalComparison.Compare(new(primary, 100), new(shadow, 100), paired: true);
+        var seed = Compare();
+        Assert.IsFalse(seed.Equivalent);
+        Assert.AreEqual("no-v2", seed.Facts?.Status);
+        var row = new JournalUpdateFormat.Writer().Encode(steer);
+        Write(shadow, (1, row));
+        var reconstructed = Compare();
+        Assert.IsTrue(reconstructed.ReplayMatches);
+        Assert.AreEqual("missing-evidence", reconstructed.Facts?.Status);
+        Write(shadow, (2, row));
+        var shifted = Compare();
+        Assert.IsFalse(shifted.Equivalent);
+        Assert.AreEqual("partial", shifted.Facts?.Status);
+    }
+
+    [TestMethod]
+    [DataRow("companion")]
+    [DataRow("generated")]
+    [DataRow("evidence")]
+    [DataRow("id")]
+    [DataRow("missing")]
+    [DataRow("key")]
+    [DataRow("reason")]
+    [DataRow("marker")]
+    [DataRow("participants")]
+    public void PairedFactsAreCheckedBeforeLegacyProjection(string fault)
+    {
+        var (primary, shadow) = Paths();
+        var prompt = Chunk("prompt");
+        prompt["sessionUpdate"] = "user_message_chunk";
+        prompt["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "p" };
+        var steer = Chunk("steer", "insertion");
+        steer["sessionUpdate"] = "user_message_chunk";
+        steer["_meta"] = new JsonObject { [GorynychProtocol.MetaSteered] = true };
+        var end = Boundary("ended");
+        end["_meta"]![GorynychProtocol.MetaStopReason] = "cancelled";
+        var message = new JsonObject
+        {
+            ["sessionUpdate"] = "session_message", ["senderSessionId"] = "a",
+            ["recipientSessionId"] = "b", ["messageId"] = "m", ["content"] = new JsonArray()
+        };
+        Write(primary, (1, prompt), (2, Chunk("reply", null)), (3, steer), (4, end), (5, message));
+        var writer = new JournalUpdateFormat.Writer();
+        var rows = File.ReadLines(primary).Select(line => writer.Encode(JsonNode.Parse(line)!.AsObject(),
+            new JournalUpdateFormat.InsertionDetails(JournalUpdateFormat.InsertionEvidence.Recovered, "private"))).ToArray();
+        JournalComparison.Result Compare()
+        {
+            File.WriteAllLines(shadow, rows.Select(row => row.ToJsonString()));
+            return JournalComparison.Compare(new(primary, 100), new(shadow, 100), paired: true);
+        }
+        var good = Compare();
+        Assert.IsTrue(good.Equivalent, good.Detail);
+        Assert.AreEqual(new JournalFactCheck.Summary(5, 0, 2, 1, 1, 1, 1, null), good.Facts);
+        const string marker = JournalUpdateFormat.Marker;
+        var format = rows[2][marker]!.AsObject();
+        switch (fault)
+        {
+            case "companion": rows[0][marker]!.AsObject().Remove("turnState"); break;
+            case "generated": rows[1]["messageId"] = "private"; break;
+            case "evidence": format["insertion"]!["evidence"] = "private"; break;
+            case "id": format["insertion"]!["messageId"] = "private"; break;
+            case "missing": format.Remove("insertion"); break;
+            case "key": format["insertion"]!.AsObject().Remove("evidence"); break;
+            case "reason": rows[3]["stopReason"] = "private"; break;
+            case "marker": rows[4].Remove(marker); break;
+            case "participants": rows[4]["senderSessionId"] = "private"; break;
+        }
+        var bad = Compare();
+        Assert.IsFalse(bad.Equivalent);
+        Assert.AreEqual("mismatch", bad.Status);
+        Assert.IsNotNull(bad.Facts?.Error);
+        Assert.IsFalse(bad.Detail!.Contains("private", StringComparison.Ordinal));
+        if (fault != "participants") Assert.IsTrue(bad.ReplayMatches);
+    }
+
+    [TestMethod]
     public void OnlySupersededWholeToolFieldsMayBeAbsent()
     {
         var (primary, shadow) = Paths();
