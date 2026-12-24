@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Text.Json;
+using Gorynych.Adapters.Codex;
+using Gorynych.Adapters.Codex.Protocol;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -68,21 +71,26 @@ public sealed class JournalColdReplayTests
     }
 
     [TestMethod]
-    public async Task CompareClaudeCopies()
+    public Task CompareClaudeCopies() => CompareCopiesAsync("GORYNYCH_COLD_CLAUDE_COPIES", false);
+
+    [TestMethod]
+    public Task CompareCodexCopies() => CompareCopiesAsync("GORYNYCH_COLD_CODEX_COPIES", true);
+
+    static async Task CompareCopiesAsync(string variable, bool codex)
     {
-        var root = Environment.GetEnvironmentVariable("GORYNYCH_COLD_CLAUDE_COPIES");
-        if (string.IsNullOrEmpty(root)) Assert.Inconclusive("Requires offline Claude and journal copies.");
+        var root = Environment.GetEnvironmentVariable(variable);
+        if (string.IsNullOrEmpty(root)) Assert.Inconclusive($"Requires offline copies in {variable}.");
         var pairs = Directory.GetDirectories(root).Where(d => File.Exists(Path.Combine(d, "ready"))).ToArray();
         Assert.IsNotEmpty(pairs);
         foreach (var dir in pairs)
         {
             var temp = Directory.CreateTempSubdirectory("cold-replay-");
-            try { await CompareAsync(dir, temp.FullName); }
+            try { await CompareAsync(dir, temp.FullName, codex); }
             finally { temp.Delete(recursive: true); }
         }
     }
 
-    static async Task CompareAsync(string dir, string temp)
+    static async Task CompareAsync(string dir, string temp, bool codex)
     {
         const int limit = 5000;
         var original = Path.Combine(dir, "reference.jsonl");
@@ -91,32 +99,58 @@ public sealed class JournalColdReplayTests
         var before = new SessionJournal(reference, limit).ReadAll();
         var path = Path.Combine(temp, "cold.jsonl");
         var cold = new SessionJournal(path, limit, writeV2Records: true);
-        var native = Path.Combine(dir, "native.jsonl");
+        var native = Path.Combine(dir, codex ? "turns.jsonl" : "native.jsonl");
         var updates = new List<JsonObject>();
         var timer = Stopwatch.StartNew();
-        var result = await TranscriptHistory.ReadAsync(native, cold.NativeMark, update =>
+        var source = codex ? "Codex" : "Claude";
+        string? mark = null;
+        if (codex)
         {
-            updates.Add(AcpJson.ToNode<SessionUpdate>(update)!.AsObject());
-            return Task.CompletedTask;
-        });
-        if (result is null || updates.Count == 0)
+            bool more = true;
+            foreach (var line in File.ReadLines(native))
+            {
+                Assert.IsTrue(more, "Trailing page after end of history.");
+                var page = JsonSerializer.Deserialize(line, CodexJsonContext.Default.ThreadTurnsListResponse)!;
+                foreach (var turn in page.Data)
+                    foreach (var item in turn.Items)
+                        foreach (var update in CodexAgent.ReplayOf(item))
+                            updates.Add(AcpJson.ToNode<SessionUpdate>(update)!.AsObject());
+                more = page.NextCursor is not null;
+            }
+            Assert.IsFalse(more, "Incomplete thread/turns/list export.");
+        }
+        else
         {
-            Console.WriteLine($"COLD unavailable parserNull={result is null} referenceRows={before.Count}");
+            var result = await TranscriptHistory.ReadAsync(native, cold.NativeMark, update =>
+            {
+                updates.Add(AcpJson.ToNode<SessionUpdate>(update)!.AsObject());
+                return Task.CompletedTask;
+            });
+            if (result is null)
+            {
+                Console.WriteLine($"COLD unavailable source={source} parserNull=True");
+                return;
+            }
+            Assert.IsFalse(result.FromMark);
+            mark = result.Mark;
+        }
+        if (updates.Count == 0)
+        {
+            Console.WriteLine($"COLD unavailable source={source} referenceRows={before.Count}");
             return;
         }
-        Assert.IsFalse(result.FromMark);
-        var plan = HistoryCatchUp.Make(cold.ReadAll(), updates, HistoryCatchUp.Replayed.All, "Claude");
+        var plan = HistoryCatchUp.Make(cold.ReadAll(), updates, HistoryCatchUp.Replayed.All, source);
         Assert.AreEqual(HistoryCatchUp.Kind.Append, plan.Kind);
         await new SessionFeed("root", cold).AppendHistoryAsync(plan.Updates, plan.Trimmed);
-        cold.NativeMark = result.Mark;
+        cold.NativeMark = mark;
         var reopened = new SessionJournal(path, limit);
         var after = reopened.ReadAll();
         timer.Stop();
         Assert.IsNotEmpty(after);
 
         // Negative control: ask the same source again with the mark but no local history.
-        var suffix = await TranscriptHistory.ReadAsync(native, reopened.NativeMark, _ => Task.CompletedTask);
-        var staleEmpty = suffix is { FromMark: true, Sent: 0 };
+        var suffix = codex ? null : await TranscriptHistory.ReadAsync(native, reopened.NativeMark, _ => Task.CompletedTask);
+        var staleEmpty = codex ? "na" : (suffix is { FromMark: true, Sent: 0 }).ToString();
 
         // A narrow diagnostic. Concatenation ignores text chunk boundaries.
         static string Text(List<JsonNode> rows, string kind) => string.Concat(rows
@@ -143,11 +177,78 @@ public sealed class JournalColdReplayTests
         var all = $"user={Match("user_message_chunk")} agent={Match("agent_message_chunk")}";
         before.RemoveAll(r => SubagentRouting.SessionOf(r) is not null);
         after.RemoveAll(r => SubagentRouting.SessionOf(r) is not null);
-        Console.WriteLine($"COLD ok bytes={new FileInfo(native).Length} ms={timer.ElapsedMilliseconds} " +
+        Console.WriteLine($"COLD ok source={source} bytes={new FileInfo(native).Length} ms={timer.ElapsedMilliseconds} " +
             $"trim={File.Exists(original + ".trimmed")}/{reopened.Trimmed} " +
             $"{all} rootUser={Match("user_message_chunk")} rootAgent={Match("agent_message_chunk")} " +
+            $"difference={InputDifference(before, after)} " +
             $"staleEmpty={staleEmpty} peer={Peer(before)}/{Peer(after)} " +
             $"messages={CompareIds(before, after, "messageId")} tools={CompareIds(before, after, "toolCallId")} " +
             $"steer={Steers(before)}/{Steers(after)}");
+    }
+
+    // Diagnostic only. Never infer identity, deduplicate a submission or modify replay from text.
+    static string InputDifference(List<JsonNode> before, List<JsonNode> after)
+    {
+        static (string Text, string? Origin, bool Steer)[] Inputs(List<JsonNode> rows) => rows
+            .Where(r => (string?)r["sessionUpdate"] == "user_message_chunk" &&
+                r["content"] is JsonObject c && (string?)c["type"] == "text" && (string?)c["text"] is { Length: > 0 })
+            .Select(r => ((string)r["content"]!["text"]!, (string?)r["_meta"]?[GorynychProtocol.MetaOrigin],
+                (bool?)r["_meta"]?[GorynychProtocol.MetaSteered] == true)).ToArray();
+
+        var a = Inputs(before);
+        var b = Inputs(after);
+        var left = a.Select(x => x.Text).ToArray();
+        var right = b.Select(x => x.Text).ToArray();
+        if (left.SequenceEqual(right)) return "same";
+        if (left.Length > 0 && right.Length > left.Length && right.TakeLast(left.Length).SequenceEqual(left))
+            return "suffix";
+
+        var flags = new SortedSet<string>(StringComparer.Ordinal);
+        int i = 0, j = 0;
+        while (i < a.Length || j < b.Length)
+        {
+            if (i < a.Length && j < b.Length && left[i] == right[j]) { i++; j++; }
+            else if (j < b.Length && right[j].StartsWith("<task-notification", StringComparison.Ordinal))
+            {
+                flags.Add("notification");
+                j++;
+            }
+            else if (i < a.Length && a[i].Origin == "spawn" && j + 1 < b.Length &&
+                left[i] == right[j] + "\n\n" + right[j + 1])
+            {
+                flags.Add("spawn");
+                i++;
+                j += 2;
+            }
+            else if (i + 1 < a.Length && j < b.Length && right[j] == left[i] + "\n\n" + left[i + 1])
+            {
+                flags.Add("join");
+                i += 2;
+                j++;
+            }
+            else if (i < a.Length && (a[i].Steer || a[i].Origin is "peer" or "report" || left[i].StartsWith('/')))
+            {
+                flags.Add(a[i].Steer ? "steer" : a[i].Origin is "peer" or "report" ? "service" : "slash");
+                i++;
+            }
+            else return "other";
+        }
+        return string.Join("/", flags);
+    }
+
+    [TestMethod]
+    public void TextDiagnosticsKeepOrderAndDistinguishSplitsFromMissingInputs()
+    {
+        var spawn = Input("left\n\nright");
+        spawn["_meta"] = new JsonObject { [GorynychProtocol.MetaOrigin] = "spawn" };
+        Assert.AreEqual("spawn", InputDifference([spawn], [Input("left"), Input("right")]));
+        Assert.AreEqual("join", InputDifference([Input("left"), Input("right")], [spawn]));
+        Assert.AreEqual("suffix", InputDifference([Input("right")], [Input("left"), Input("right")]));
+        Assert.AreEqual("other", InputDifference([Input("a"), Input("a")], [Input("a")]));
+        Assert.AreEqual("other", InputDifference([Input("a"), Input("b")], [Input("b"), Input("a")]));
+        var steer = Input("extra");
+        steer["_meta"] = new JsonObject { [GorynychProtocol.MetaSteered] = true };
+        Assert.AreEqual("notification/steer", InputDifference([Input("a"), steer],
+            [Input("a"), Input("<task-notification>")]));
     }
 }

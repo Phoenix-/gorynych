@@ -151,3 +151,93 @@ A passing comparison means the probe ran. Review the COLD lines for
 unavailable history and differences. The probe makes no parity assertion
 against arbitrary historical files. Host takeover, native execution counts,
 Codex history and end-to-end ACP/AHP replay remain separate checks.
+
+## Input differences and Codex cold reads, Phoenix-PC, 25 December 2026
+
+The follow-up repeats the Claude sample and adds Codex. The diagnostic
+compares ordered nonempty root user text chunks, preserving repetitions.
+It keeps exact comparisons separate from candidate explanations. A match
+after joining blocks, skipping an input or taking a suffix cannot establish
+identity, delivery, causality or a safe retry. The tests never feed these
+heuristics back into the service.
+
+### Claude
+
+Of 72 nonempty imports, 30 had equal concatenated assistant text and
+different user text. The following categories partition those 30 by the
+operations sufficient to align the text in order. The classifier gives
+Steer precedence over peer origin when a row carries both.
+
+| Difference | Sessions |
+| --- | ---: |
+| Extra native task notifications only | 13 |
+| Reference peer or report input, sometimes with native notifications | 6 |
+| One native input joins two reference blocks with two LF characters, sometimes with notifications | 4 |
+| Reference slash command | 1 |
+| Reference Steer, sometimes alongside other differences | 6 |
+
+Five of the six Steer cases had no peer origin. In each, the missing text
+occurred inside a longer text block in an api-request-blob in the native
+file. The stock replay did not emit that input. The sixth was a peer
+delivery also marked as steered. Searching request bodies for matching
+text cannot safely reconstruct an insertion or its acceptance. The 13
+pairs with different assistant text remain outside this classification.
+
+### Codex
+
+The test used 159 stable local rollout copies (884,414,522 bytes), excluding
+three recently active pairs. Codex CLI 0.179.0 ran in an isolated temporary
+CODEX_HOME. No prompt, thread start or thread resume was issued. With just
+the rollout files, thread/turns/list returned turns for both legacy threads
+and zero turns for all 157 paginated threads. Restarting with the complete
+directory and checking thread/read on three samples also yielded no turns.
+
+For the second pass we copied only history rows for matching thread IDs
+from a read-only SQLite connection into the temporary thread_history_1.sqlite.
+Each thread was read in a separate transaction. The projection's next
+rollout byte offset had to match the copied file length. This is a coverage
+check, not proof of an atomic snapshot across the harness and Gorynych.
+One thread failed this check and was excluded. All 156 remaining paginated
+threads returned turns. The result is specific to this build and export
+path. It says nothing about whether a harness can rebuild its own index
+by another route. A successful empty response alone cannot authorize
+discarding existing history.
+
+We replayed full ascending pages through CodexAgent.ReplayOf and the same
+cold journal path as Claude. This uses the built-in adapter's root mapping,
+without loading child histories or reproducing the external codex-acp wire.
+
+| Root user text comparison, 158 nonempty pairs | Sessions |
+| --- | ---: |
+| Same ordered chunks | 28 |
+| First reference spawn chunk equals two native blocks joined with two LF characters, all remaining chunks equal | 63 |
+| Strict suffix of native chunks, all with trimmed references | 43 |
+| Other, including 19 trimmed references | 24 |
+
+124 references had a trim marker. The concatenated assistant text matched
+exactly in 96 pairs. In another 53, all with trimmed references, it was a
+suffix of the rebuilt text. Nine need further analysis. The rebuilt root
+rows retained none of the 52 Steer flags or 432 peer origin tags. These
+are row counts. Text can survive without its provenance.
+
+The timed import of 223,448,310 bytes of exported pages took 34.8 seconds
+summed across 158 pairs in the final run. The separate app-server page
+export took about 10 seconds across 159 snapshots. The import timer excludes
+SQLite staging and the app-server export. Retention and the different input
+formats preclude a direct speed comparison with Claude.
+
+### Repeating the Codex comparison
+
+Set GORYNYCH_COLD_CODEX_COPIES to a directory of offline pairs with the
+same ready marker and reference files as above. Replace native.jsonl with
+turns.jsonl containing one JSON result object per line from thread/turns/list
+in ascending order, full items, 50 turns per page, following nextCursor to
+the end. Prepare the export separately. The test only reads the snapshots.
+Use the same test filter as above. The difference field gives an ordered
+text diagnostic. A missing or empty export is never a parity result.
+
+**Storage implication.** Keep authored inputs, delivery evidence and
+provenance available independently of native text until their owner can
+reproduce them. Before replacing a view, require positive evidence of source
+coverage and account for trimmed prefixes. Do not repair differences by
+dropping notifications, parsing private request blobs or matching text.
