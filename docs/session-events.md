@@ -3,6 +3,9 @@
 Proposed for [#207](https://github.com/Phoenix-/gorynych/issues/207), 22 December 2026.
 Baseline `ac617e1`. No wire, data or default changes in this RFC.
 
+See the [output sufficiency matrix](session-event-sufficiency.md) for the
+post-writer audit of ACP v2, ACP v1 compatibility and AHP 1.0 / 1.1.
+
 ## Decision
 
 Give the conductor one interpretation of the retained transcript. Use it both on append
