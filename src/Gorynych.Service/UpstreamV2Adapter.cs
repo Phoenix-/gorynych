@@ -123,6 +123,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, TitleResponseBoundary> titleResponses = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
+    // Connection-local experiment. No production subscriber or replay authority.
+    internal sealed record SteeringObservation(string Session, Guid NativeId, string? ServiceId, Guid? ResultId);
+    internal Action<SteeringObservation>? ObserveSteering { get; init; }
+    const string Processed = "gorynych/steeringProcessed";
+    bool processingEnabled;
     const string SteeringMessageId = "gorynych/steeringMessageId";
     bool steeringMessageIds;
     bool v2Steering;
@@ -190,6 +195,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 if (jetbrains.Count == 0) meta.Remove("jetbrains");
             }
             if (name is "codex-acp" or "claude-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
+            meta?.Remove(Processed);
+            if (name == "claude-acp" && ObserveSteering != null) meta![Processed] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
@@ -216,6 +223,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             {
                 steeringMessageIds = extensions[SteeringMessageId] is JsonValue flag && flag.TryGetValue<bool>(out var ids) && ids;
                 extensions.Remove(SteeringMessageId);
+                processingEnabled = name == "claude-acp" && ObserveSteering != null && steeringMessageIds &&
+                    extensions[Processed] is JsonValue processedFlag && processedFlag.TryGetValue<bool>(out var on) && on;
+                extensions.Remove(Processed);
             }
             UpstreamAcp.MarkOptions(projected!.AsObject(), selected.SupportsOptions);
             Volatile.Write(ref handshake, selected);
@@ -412,6 +422,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                     meta?.Remove(SteeringMessageId);
                     if (meta is { Count: 0 }) reply!.Remove("_meta");
                     session.Steering.OnIdentifiedResult(steer, injected ? nativeId : null, session.RememberSteerEcho);
+                    if (processingEnabled && injected && Guid.TryParseExact(nativeId, "D", out var uuid) && uuid != Guid.Empty &&
+                        UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
+                        NotifyObserver(ObserveSteering!, new(id, uuid, messageId, null));
                 }
                 else session.Steering.OnResult(steer, injected, session.RememberSteerEcho);
                 await DrainSteeringAsync(session.Steering);
@@ -569,6 +582,15 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     async Task ClientNotificationAsync(string method, JsonNode? args)
     {
+        if (method == "_gorynych/steeringProcessed")
+        {
+            if (processingEnabled && args is JsonObject data && UpdateMetadata.Text(data["sessionId"]) is { } id &&
+                sessions.TryGetValue(id, out var session) && !session.Reopening &&
+                Guid.TryParseExact(UpdateMetadata.Text(data["messageId"]), "D", out var message) && message != Guid.Empty &&
+                Guid.TryParseExact(UpdateMetadata.Text(data["resultId"]), "D", out var result) && result != Guid.Empty)
+                NotifyObserver(ObserveSteering!, new(id, message, null, result));
+            return;
+        }
         if (method == Update && args is JsonObject notification)
         {
             if (StageReadUpdate(notification)) return;

@@ -305,3 +305,57 @@ turn ID supplies individual processing evidence. Leave the claim handed
 or unresolved as appropriate. Silence cannot establish a drop. This
 comparison is based on the adapter contract and tests, without a new
 live Codex run.
+
+## Negotiated live processing prototype
+
+The [Claude adapter experiment](https://github.com/Phoenix-/claude-agent-acp/commit/de0820d74646725a2e6543de5dedad4472a24ab7)
+and [Gorynych lab](../tests/Gorynych.Tests/SteeringProcessingTests.cs)
+use [ACP v2 extensibility](https://agentclientprotocol.com/protocol/v2/extensibility).
+No installed build, public client capability or default queue behavior changes.
+
+The private upstream link opts in with both gorynych/steeringMessageId
+and gorynych/steeringProcessed set to true in capabilities._meta. Both
+must be returned in the initialize result's _meta. On this connection
+only, the adapter can notify _gorynych/steeringProcessed with sessionId,
+messageId (the native submission UUID) and resultId (the SDK result UUID).
+There is no text or service retry key in the notice. The bridge consumes
+the private notice locally, including when unsolicited.
+
+The candidate tracks at most 64 outstanding extension submissions per
+session. For a tracked UUID it requires membership in the requesting
+status, a subsequent top-level assistant frame with a request ID and a
+non-synthetic model, and explicit membership in a successful completed
+result of the same session. Aborted, dropped, interrupted, placeholder
+and local-command results cannot supply evidence. Overflow can lose
+coverage. An unlisted message stays unresolved. This identifies a
+completed provider cycle with correlated input, without measuring model
+attention. The requesting status and assistant are correlated by ordered
+SDK events, without an independent request ID on the status.
+
+The experiment creates an UpstreamV2Connection directly. Its optional
+observer collects binding and result observations for one isolated
+connection. The test driver joins them off the reader against existing
+SQLite claims after a finite trace. It rejects ambiguous mappings and
+uses result UUID plus input UUID as the individual receipt ID. Both
+orders are allowed. A lost binding leaves the claim unresolved even
+when the notice arrived. A fresh SQLite reader checks the persisted
+outcomes after processing the trace twice.
+
+Two opt-in Haiku 5.5 runs with identical steers during a Bash sleep
+produced two distinct ProviderConsumption receipts on success and zero
+on cancellation. In the cancellation run both native queue removals
+reported cleared_on_cancel. The bridge saw no authoritative drop message
+and both entries remained Handed. Scripted runs cover missing negotiation,
+early and repeated evidence, missing evidence and a lost steering reply.
+
+To repeat the live tests, build the adapter commit above, set GORYNYCH_LIVE
+to 1 and GORYNYCH_CLAUDE_PROCESSING_ENTRY to the absolute path of its
+dist/index.js, then run the SteeringProcessingTests.LiveHaiku filter.
+This starts real queries in disposable directories and requires a working
+native Claude setup. Ordinary test runs leave it disabled.
+
+The join runs in the test driver. No production host-to-service forwarding,
+continuous subscriber, reconnect replay or AHP settlement is enabled.
+Before activation, bind the observations to a fenced Runtime route and a
+durable attempt across host changes. A dropped notice or a crash before
+the join must never authorize another send.
