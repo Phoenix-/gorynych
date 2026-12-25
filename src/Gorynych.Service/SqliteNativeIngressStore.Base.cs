@@ -110,13 +110,22 @@ internal sealed partial class SqliteNativeIngressStore
 
     // Old captures remain available to diagnostics. Only a source-checked
     // base with uninterrupted checked advances is eligible for native replay.
-    internal NativeView? ReadVerifiedView(NativeScope scope)
+    internal NativeView? ReadVerifiedView(NativeScope scope) => Verified(scope, null);
+
+    // Check route ownership at the same snapshot as the view. The caller
+    // must still validate the live attachment when registering the replay.
+    internal NativeView? ReadVerifiedView(NativeScope scope, Guid attachment) =>
+        attachment == Guid.Empty ? null : Verified(scope, attachment);
+
+    NativeView? Verified(NativeScope scope, Guid? attachment)
     {
-        try { return ReadView(scope, verify: true); }
+        try { return ReadSnapshot(scope, verify: true, attachment); }
         catch (InvalidDataException) { return null; }
     }
 
-    internal NativeView? ReadView(NativeScope scope, bool verify = false)
+    internal NativeView? ReadView(NativeScope scope) => ReadSnapshot(scope, verify: false, null);
+
+    NativeView? ReadSnapshot(NativeScope scope, bool verify, Guid? attachment)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -125,6 +134,8 @@ internal sealed partial class SqliteNativeIngressStore
             using var db = StorageDatabase.OpenReadOnly(path);
             using var tx = db.BeginTransaction(deferred: true);
             if (Read(db, tx, scope) is not { } checkpoint) return null;
+            if (attachment is { } token && !MayWrite(db, tx, scope, token, checkpoint.Connection))
+                return null;
             using var cmd = ScopedCommand(db, tx, scope);
             var snapshot = ReadBase(cmd, checkpoint);
             if (verify && snapshot?.Proof == null) return null;

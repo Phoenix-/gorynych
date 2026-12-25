@@ -108,6 +108,21 @@ or prove that the live feed has published the same events. A separate
 publication check under the feed gate remains mandatory. The ordinary
 resume path and capture worker still do not select native replay.
 
+### Route ownership at read time
+
+ReadVerifiedView(scope, attachment) checks the active route token and
+connection GUID in the same deferred transaction as the checkpoint,
+base and range evidence. Revocation, a superseded token on the same
+connection or a new connection still pointing to the old base returns
+null. The overload without an attachment checks stored content only.
+
+This check is valid at the SQLite snapshot. The returned view cannot
+revoke itself if a different process replaces the route after that read.
+The owner still has to revalidate local route and publication under the
+feed gate and coordinate external ownership changes. Keep database I/O
+outside that gate. [Route tests](../tests/Gorynych.Tests/NativeVerifiedRouteTests.cs)
+exercise concurrent replacement, revocation and connection reuse.
+
 ### A connection can advance on another root
 
 CoversPublication accepts the verified checkpoint or the exact boundary
