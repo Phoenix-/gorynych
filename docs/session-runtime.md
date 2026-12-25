@@ -184,11 +184,21 @@ Loading existing history never seeds this projection.
 
 The experiment retains ordered entity patches and replaces each route's
 foreground and background snapshot. It accepts a limited subset of ACP v2:
-initial text messages and their chunks, simple child announcements,
-terminal updates and output bytes, running or idle snapshots with explicit
-background arrays referring only to known, non-exited local terminals.
-Every route must have a current state. Unknown kinds, missing dependencies,
-repeated message definitions, replay, close and overflow invalidate coverage.
+text messages (including chunk-first streams), simple child announcements,
+session info, usage, terminal updates and output bytes, and tool calls with
+text or local terminal content. Ordered [tool patches and chunks](https://agentclientprotocol.com/protocol/v2/tool-calls)
+retain metadata, omitted fields and explicit nulls. The status index only
+checks eligibility for a snapshot. An omitted status preserves the previous
+value and an explicit null restores pending.
+
+Every route must have a current running or idle state with an explicit
+[background list](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#background-work).
+A listed terminal must be open. A listed tool needs a prior tool_call_update
+on the same route and an unfinished status. A chunk alone cannot announce
+background work. The tool title (including Monitor) has no special meaning.
+After an outcome, capture waits for the stale list to be replaced.
+Unknown kinds, missing dependencies, conflicting message kinds, replay,
+close and overflow invalidate coverage.
 At most eight roots share an additional budget equal to the window's row
 and byte limits. Long text or terminal streams can exhaust it.
 
@@ -202,6 +212,21 @@ coordination obligations or tool execution provenance can be inferred.
 tail with an independent uninterrupted fold, including identical message
 IDs on different routes. A separate [SQLite experiment](native-cut-storage.md)
 installs a local text cut and checks a concurrent tail across reopen.
+
+For an offline coverage check, set GORYNYCH_NATIVE_CUT_PROBE to a capture
+database and run CapturedWindowPreservesEntitiesAndLatestState. The test
+opens SQLite read-only and treats the first recorded row per adapter, root
+and connection as a synthetic start. It compares retained entities in order
+and the last snapshot per route, using a 4096-row, 8 MiB projection budget.
+A pass requires at least one supported window. Check the reported fraction
+before drawing conclusions. This cannot prove continuity from session/new
+or authorize installing a base.
+
+The initial Phoenix-PC sample contained one Codex window of 12 rows, with
+chunk-first messages, usage and session metadata. All ten entity rows and
+the last of two state snapshots matched. This sample contained no tools.
+The idle Monitor case, child isolation, eviction and cancellation across
+the cut are covered by scripted tests.
 These tests do not transport a base over RPC or enable production recovery.
 
 ### Implemented comparison path

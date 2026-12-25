@@ -18,6 +18,8 @@ internal sealed partial class NativeIngress
         internal readonly HashSet<string> Routes = new(StringComparer.Ordinal) { root };
         readonly Dictionary<(string Session, string Id), string> messages = [];
         readonly Dictionary<(string Session, string Id), bool> terminals = [];
+        // A chunk creates a tool, but background requires an explicit update.
+        readonly Dictionary<(string Session, string Id), bool> activeTools = [];
         internal long Bytes;
 
         internal bool Complete => States.Count == Routes.Count &&
@@ -25,9 +27,47 @@ internal sealed partial class NativeIngress
 
         bool BackgroundKnown(string session, JsonObject patch) =>
             patch["background"] is JsonArray work && work.All(item =>
-                item is JsonObject reference && UpdateMetadata.Text(reference["type"]) == "terminal" &&
-                UpdateMetadata.Text(reference["terminalId"]) is { Length: > 0 } key &&
-                terminals.TryGetValue((session, key), out var exited) && !exited);
+                item is JsonObject reference && (UpdateMetadata.Text(reference["type"]) switch
+                {
+                    "terminal" => UpdateMetadata.Text(reference["terminalId"]) is { Length: > 0 } key &&
+                        terminals.TryGetValue((session, key), out var exited) && !exited,
+                    "tool_call" => UpdateMetadata.Text(reference["toolCallId"]) is { Length: > 0 } tool &&
+                        activeTools.GetValueOrDefault((session, tool)),
+                    _ => false
+                }));
+
+        bool ToolBlock(string session, JsonNode? node) => node is JsonObject block &&
+            (UpdateMetadata.Text(block["type"]) switch
+            {
+                "content" => TextBlock(block["content"]),
+                "terminal" => UpdateMetadata.Text(block["terminalId"]) is { Length: > 0 } key &&
+                    terminals.ContainsKey((session, key)),
+                _ => false
+            });
+
+        bool ApplyTool(string session, JsonObject patch, bool chunk)
+        {
+            if (UpdateMetadata.Text(patch["toolCallId"]) is not { Length: > 0 } id) return false;
+            if (chunk) return ToolBlock(session, patch["content"]);
+            if (patch["content"] is { } content &&
+                (content is not JsonArray blocks || !blocks.All(b => ToolBlock(session, b)))) return false;
+
+            var key = (session, id);
+            if (!patch.TryGetPropertyValue("status", out var value))
+                activeTools.TryAdd(key, true); // Default pending on first update only.
+            else if (value is null || UpdateMetadata.Text(value) is "pending" or "in_progress" or "paused")
+                activeTools[key] = true;
+            else if (UpdateMetadata.Text(value) is "completed" or "failed" or "cancelled")
+                activeTools[key] = false;
+            else return false;
+            return true;
+        }
+
+        bool Message(string session, JsonObject patch, string kind)
+        {
+            if (UpdateMetadata.Text(patch["messageId"]) is not { Length: > 0 } id) return false;
+            return messages.TryAdd((session, id), kind) || messages[(session, id)] == kind;
+        }
 
         static bool ValidBytes(JsonNode? value)
         {
@@ -50,6 +90,11 @@ internal sealed partial class NativeIngress
                     States[id] = entry;
                     Bytes += entry.Bytes;
                     return true;
+                case "session_info_update" or "usage_update":
+                    break;
+                case "tool_call_update" or "tool_call_content_chunk":
+                    if (!ApplyTool(id, patch, kind == "tool_call_content_chunk")) return false;
+                    break;
                 case "terminal_update":
                     if (UpdateMetadata.Text(patch["terminalId"]) is not { Length: > 0 } terminal ||
                         terminals.GetValueOrDefault((id, terminal)) ||
@@ -69,14 +114,11 @@ internal sealed partial class NativeIngress
                         return false;
                     break;
                 case "user_message" or "agent_message" or "agent_thought":
-                    if (UpdateMetadata.Text(patch["messageId"]) is not { Length: > 0 } key ||
-                        patch["content"] is not JsonArray blocks ||
-                        !blocks.All(TextBlock) || !messages.TryAdd((id, key), kind)) return false;
+                    if (patch["content"] is not JsonArray blocks ||
+                        !blocks.All(TextBlock) || !Message(id, patch, kind)) return false;
                     break;
                 case "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk":
-                    if (UpdateMetadata.Text(patch["messageId"]) is not { Length: > 0 } target ||
-                        !messages.TryGetValue((id, target), out var parent) || kind != parent + "_chunk" ||
-                        !TextBlock(patch["content"])) return false;
+                    if (!TextBlock(patch["content"]) || !Message(id, patch, kind[..^"_chunk".Length])) return false;
                     break;
                 default: return false;
             }

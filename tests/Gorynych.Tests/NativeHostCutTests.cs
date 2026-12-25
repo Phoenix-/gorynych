@@ -91,10 +91,154 @@ public sealed class NativeHostCutTests
         Assert.IsNotNull(stream.Capture("r"));
     }
 
+    // Diagnostic only. A capture does not prove that the window started at session/new.
+    [TestMethod]
+    public void CapturedWindowPreservesEntitiesAndLatestState()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_NATIVE_CUT_PROBE") is not { Length: > 0 } path)
+        {
+            Assert.Inconclusive("Set GORYNYCH_NATIVE_CUT_PROBE to a native capture database.");
+            return;
+        }
+        using var db = StorageDatabase.OpenReadOnly(path);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT adapter, root, connection, session_id, owner, history, interval, patch
+            FROM native_patches ORDER BY adapter, root, connection, next_position, ordinal
+            """;
+        using var reader = cmd.ExecuteReader();
+        (string, string, string)? current = null;
+        NativeIngress? stream = null;
+        var entities = new List<NativeSessionUpdate>();
+        var states = new Dictionary<string, NativeSessionUpdate>();
+        int total = 0, supported = 0, count = 0;
+        void Check()
+        {
+            if (stream is null || current is not { } scope) return;
+            total++;
+            if (stream.Capture(scope.Item2) is not { } cut) return;
+            supported++;
+            Assert.HasCount(entities.Count + states.Count, cut.Rows);
+            for (var i = 0; i < cut.Rows.Count; i++)
+            {
+                var actual = cut.Rows[i];
+                var expected = i < entities.Count ? entities[i] : states[actual.SessionId];
+                Assert.IsTrue(expected.SessionId == actual.SessionId && expected.OwnerSessionId == actual.OwnerSessionId &&
+                    expected.ForegroundInterval == actual.ForegroundInterval && expected.History == actual.History &&
+                    JsonNode.DeepEquals(expected.Update, actual.Update));
+            }
+        }
+        while (reader.Read())
+        {
+            var key = (reader.GetString(0), reader.GetString(1), reader.GetString(2));
+            if (current != key)
+            {
+                Check();
+                current = key;
+                stream = new NativeIngress(4096, 8 * 1024 * 1024);
+                stream.Created(key.Item2, stream.BeforeNew());
+                entities.Clear();
+                states.Clear();
+            }
+            count++;
+            var row = new NativeSessionUpdate(reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                JsonNode.Parse(reader.GetString(7))!.AsObject())
+            {
+                History = reader.GetBoolean(5),
+                ForegroundInterval = reader.IsDBNull(6) ? null : Guid.Parse(reader.GetString(6))
+            };
+            stream!.Append(row);
+            if ((string?)row.Update["sessionUpdate"] == "state_update") states[row.SessionId] = row;
+            else entities.Add(row);
+        }
+        Check();
+        Console.WriteLine($"Captured {count} rows, supported {supported}/{total} windows.");
+        Assert.IsGreaterThan(0, supported);
+    }
+
+    const string Monitor = """{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""";
+    const string Work = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"a"}]}""";
+    const string ToolChunk = """{"sessionUpdate":"tool_call_content_chunk","toolCallId":"a","content":{"type":"content","content":{"type":"text","text":"trace"}}}""";
+
+    [TestMethod]
+    public void IdleMonitorSurvivesEvictionAndChildCompletionUntilItsOwnOutcome()
+    {
+        var stream = new NativeIngress(12, 8192);
+        stream.Created("r", stream.BeforeNew());
+        var entities = new[] {
+            Row(ToolChunk), Row(Monitor), Row(Child), Row(Monitor, "child"),
+            Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}""", "child"),
+            Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","rawOutput":null,"_meta":{"x":1}}""")
+        };
+        foreach (var row in entities) stream.Append(row);
+        stream.Append(State("idle", "child"));
+        for (var i = 0; i < 13; i++) stream.Append(Row(Work));
+        Assert.IsTrue(stream.Read("r").Gap);
+        var cut = stream.Capture("r");
+        Assert.IsNotNull(cut);
+        Assert.HasCount(entities.Length + 2, cut.Rows);
+        for (var i = 0; i < entities.Length; i++)
+        {
+            Assert.AreEqual(entities[i].SessionId, cut.Rows[i].SessionId);
+            Assert.IsTrue(JsonNode.DeepEquals(entities[i].Update, cut.Rows[i].Update));
+        }
+        Assert.IsTrue(JsonNode.DeepEquals(Row(Work).Update, cut.Rows[^1].Update));
+        stream.Append(Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"cancelled"}"""));
+        stream.Append(Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","content":null}"""));
+        Assert.IsNull(stream.Capture("r"));
+        stream.Append(State("idle"));
+        var tail = stream.Read("r", cut.End);
+        Assert.IsFalse(tail.Gap);
+        Assert.HasCount(3, tail.Updates);
+        Assert.AreEqual("cancelled", (string?)tail.Updates[0].Update["status"]);
+        Assert.IsNotNull(stream.Capture("r"));
+    }
+
+    [TestMethod]
+    public void ReferencesRequireLocalAnnouncementsAndExplicitStatusResetRestoresPending()
+    {
+        foreach (var source in new[] { new[] { Row(ToolChunk) }, new[] { Row(Child), Row(Monitor, "child"), State("idle", "child") } })
+        {
+            var invalid = new NativeIngress(10, 4096);
+            invalid.Created("r", invalid.BeforeNew());
+            foreach (var row in source) invalid.Append(row);
+            invalid.Append(Row(Work));
+            Assert.IsNull(invalid.Capture("r"));
+        }
+        var stream = new NativeIngress(10, 4096);
+        stream.Created("r", stream.BeforeNew());
+        stream.Append(Row("""{"sessionUpdate":"terminal_update","terminalId":"t"}"""));
+        stream.Append(Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","content":[{"type":"terminal","terminalId":"t"}]}"""));
+        stream.Append(Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","status":null}"""));
+        stream.Append(Row(Work));
+        Assert.IsNotNull(stream.Capture("r"));
+    }
+
+    [TestMethod]
+    public void ChunkFirstAndSessionMetadataRetainOrder()
+    {
+        var stream = new NativeIngress(10, 4096);
+        stream.Created("r", stream.BeforeNew());
+        stream.Append(State("running"));
+        var rows = new[] { Row("""{"sessionUpdate":"session_info_update","title":"title"}"""),
+            Row(Chunk), Row(Message), Row(Chunk), Row("""{"sessionUpdate":"usage_update","size":100,"used":5}"""),
+            State("idle") };
+        foreach (var row in rows) stream.Append(row);
+        var cut = stream.Capture("r");
+        Assert.IsNotNull(cut);
+        Assert.HasCount(rows.Length, cut.Rows);
+        for (var i = 0; i < rows.Length; i++) Assert.IsTrue(JsonNode.DeepEquals(rows[i].Update, cut.Rows[i].Update));
+        stream.Append(Row(Chunk.Replace("agent_message", "user_message")));
+        Assert.IsNull(stream.Capture("r"));
+    }
+
     [TestMethod]
     public void LostStartInvalidDependenciesAndCapacityCannotProduceBase()
     {
-        foreach (var invalid in new[] { Row(Chunk), Row(Message, "child"), Row(Message) with { History = true },
+        foreach (var invalid in new[] { Row("""{"sessionUpdate":"tool_call_update"}"""),
+            Row("""{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"future"}"""),
+            Row("""{"sessionUpdate":"tool_call_content_chunk","toolCallId":"a","content":{"type":"terminal","terminalId":"missing"}}"""),
+            Row(Message, "child"), Row(Message) with { History = true },
             Row("""{"sessionUpdate":"future"}"""), Row("""{"sessionUpdate":"state_update","state":"idle"}"""),
             Row("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"t"}]}""") })
         {
