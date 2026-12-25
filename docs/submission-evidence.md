@@ -1,7 +1,7 @@
 # Which input facts must survive cache loss? (#207)
 
 Design and characterization tests for the [submission rules](acp-v2.md#when-a-submission-may-start-work-207).
-No schema change or rollout. The deciding question is who still owes the
+Optional receipt fields only. No rollout. The deciding question is who still owes the
 caller a result. While Gorynych alone owes delivery, it needs the actual
 input. After a proven transfer it may need only identities and evidence,
 provided the new owner can also supply any content still promised to clients.
@@ -31,12 +31,12 @@ resume with exactly one user row bearing native-1, native-2 or an unrelated
 ID. In all twelve rebuilds the observer sees the native ID and the journal
 lacks steering attribution. Explicit retries in reverse order return
 Uncertain for s2 and Injected for s1 with their respective original service
-IDs. There are zero further inserts and zero prompts. Even the acknowledged
-s1 has lost its native association. The adapter's live correlation does
-not survive the new host. Nothing here proves model consumption.
+IDs. There are zero further inserts and zero prompts. The reader matches
+s1 only for native-1 and leaves consumption unknown. Six additional
+rebuilds omit capability negotiation while the adapter still sends an ID.
+None of those IDs establish a match.
 
-These are baselines. Replace the loss assertions as the corresponding
-guarantees land. Retain the negative cases for unproven associations.
+The pending-input loss remains a baseline for Coordination.
 The [mixed live scenario](session-runtime.md#mixed-steering-and-queued-input)
 separately exercises delayed answers and the right to start work.
 
@@ -68,6 +68,30 @@ such as promptRequired permits returning that steer to editable pending
 state. Idle may select q1 in the target design. It never promotes s1 or s2.
 A late answer must match the claimed revision. Reconnect and rebuilding a
 view must issue no commands.
+
+### Native steering correlation
+
+After negotiating `gorynych/steeringMessageId` during ACP v2 initialization,
+the bridge can retain the upstream ID for keyed insert-only calls. The
+conductor sets the same key to true in request `_meta` on the private link.
+The bridge removes that flag before forwarding and only retains an ID on
+a negotiated injected response. Public steering results stay unchanged.
+
+The receipt records adapter, session ID and native message ID alongside
+the service message ID and optional [execution at dispatch](session-runtime.md#execution-at-dispatch).
+These facts are independent. An adapter may acknowledge a steer during
+work that the service did not start.
+
+`ReadSteerEvidence` reads one receipt snapshot per batch of root user
+messages and chunks. It ignores other routes and ambiguous IDs. It never
+refreshes retention, rewrites replay or settles a pending operation.
+Use it only within the original session identity and receipt lifetime.
+
+`TryRecordSteerConsumption` accepts a separate trusted observation with
+a source and evidence ID for one matching service and native identity.
+A repeat is harmless. Conflicts cannot overwrite an existing fact.
+Only tests supply that observation today. Neither adapter provides a
+consumption event on this path. An absent observation remains unknown.
 
 ### One authority per retry
 

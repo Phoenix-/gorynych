@@ -608,7 +608,11 @@ receipt or a handoff without a known client execution, leaves `Dispatch`
 null. Deduplication still follows the receipt state. A crash before
 settlement can leave a pending receipt with an unknown outcome.
 
-This records the service's target at write time. It cannot establish
+The same receipt can independently carry a [negotiated native message
+ID](submission-evidence.md#native-steering-correlation) even when no
+service execution is known.
+
+The dispatch association records the service's target at write time. It cannot establish
 native consumption, an agent step, or a terminal outcome. Do not recover
 it from a prompt still awaiting its end marker, the current link on reply,
 or a matching transcript. No public wire fields change.

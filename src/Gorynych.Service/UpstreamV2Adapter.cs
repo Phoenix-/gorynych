@@ -123,7 +123,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, TitleResponseBoundary> titleResponses = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
-    const string SteeringMessageId = "gorynych/steeringMessageId";
+    internal const string SteeringMessageId = "gorynych/steeringMessageId";
     bool steeringMessageIds;
     bool v2Steering;
     bool steeringClosing;
@@ -382,6 +382,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         finally { projectionGate.Release(); }
 
+        // This request flag belongs to the conductor link only. Upstream
+        // negotiation happened at initialize, independently of this request.
+        var retainId = request.Params?["_meta"] is JsonObject options &&
+            options.Remove(SteeringMessageId, out var wanted) && wanted is JsonValue flag &&
+            flag.TryGetValue<bool>(out var enabled) && enabled;
         Task flush = Task.CompletedTask;
         JsonNode? result;
         try
@@ -405,14 +410,13 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             try
             {
                 var injected = UpdateMetadata.Text(reply?["outcome"]) == AcpSteering.Injected;
+                var meta = reply?["_meta"] as JsonObject;
+                var nativeId = steeringMessageIds && injected ? UpdateMetadata.Text(meta?[SteeringMessageId]) : null;
+                if (string.IsNullOrWhiteSpace(nativeId)) nativeId = null;
+                if ((!retainId || nativeId is null) && meta?.Remove(SteeringMessageId) == true && meta.Count == 0)
+                    reply!.Remove("_meta");
                 if (steeringMessageIds)
-                {
-                    var meta = reply?["_meta"] as JsonObject;
-                    var nativeId = UpdateMetadata.Text(meta?[SteeringMessageId]);
-                    meta?.Remove(SteeringMessageId);
-                    if (meta is { Count: 0 }) reply!.Remove("_meta");
-                    session.Steering.OnIdentifiedResult(steer, injected ? nativeId : null, session.RememberSteerEcho);
-                }
+                    session.Steering.OnIdentifiedResult(steer, nativeId, session.RememberSteerEcho);
                 else session.Steering.OnResult(steer, injected, session.RememberSteerEcho);
                 await DrainSteeringAsync(session.Steering);
             }

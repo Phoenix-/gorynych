@@ -8,6 +8,9 @@ namespace Gorynych.Service;
 // insertion without proving which native step, if any, consumed it.
 internal sealed record DispatchExecution(Guid ExecutionId, string PromptId, string PromptMessageId);
 
+internal sealed record NativeSteerId(string Adapter, string SessionId, string MessageId);
+internal sealed record SteerConsumption(string Source, string EvidenceId);
+
 public sealed partial class Conductor
 {
     sealed record RuntimeInsertOrigin : InsertOrigin;
@@ -34,7 +37,7 @@ public sealed partial class Conductor
         var id = receipt.MessageId;
         if (receipt.Existing)
             return receipt.State == SessionJournal.PromptReceiptState.Handed
-                ? new(InsertOutcome.Injected, id, Dispatch: receipt.Dispatch)
+                ? new(InsertOutcome.Injected, id, Dispatch: receipt.Dispatch, Native: receipt.Native, Consumption: receipt.Consumption)
                 : new(InsertOutcome.Uncertain, id, Error: UncertainSteering(
                     new IOException("An earlier insertion with this key is unresolved.")));
 
@@ -66,7 +69,7 @@ public sealed partial class Conductor
             return new(InsertOutcome.RouteChanged, id);
         }
         if (result.Outcome == InsertOutcome.Injected)
-            feed.Journal.UpdatePromptReceipt(receiptKey, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Handed, result.Dispatch);
+            feed.Journal.UpdatePromptReceipt(receiptKey, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Handed, result.Dispatch, result.Native);
         else if (result.Outcome is InsertOutcome.RouteChanged or InsertOutcome.Refused or InsertOutcome.PromptRequired)
             feed.Journal.AbandonPromptReceipt(receiptKey, id);
         return result;

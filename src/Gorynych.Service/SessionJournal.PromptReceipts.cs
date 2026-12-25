@@ -12,7 +12,8 @@ public sealed partial class SessionJournal
 
     internal enum PromptReceiptState { Pending, Handed, Cancelled }
 
-    internal readonly record struct PromptReceipt(string MessageId, PromptReceiptState State, bool Existing, DispatchExecution? Dispatch = null)
+    internal readonly record struct PromptReceipt(string MessageId, PromptReceiptState State, bool Existing,
+        DispatchExecution? Dispatch = null, NativeSteerId? Native = null, SteerConsumption? Consumption = null)
     {
         public bool Accepted => State is PromptReceiptState.Handed or PromptReceiptState.Cancelled;
     }
@@ -45,9 +46,7 @@ public sealed partial class SessionJournal
                     known["updatedAt"] = timestamp;
                     WritePromptReceipts(receipts);
                 }
-                return new PromptReceipt(known["messageId"]!.GetValue<string>(), state, Existing: true,
-                    Dispatch: state == PromptReceiptState.Handed && key.StartsWith("steer:", StringComparison.Ordinal)
-                        ? ReadDispatch(known["dispatch"]) : null);
+                return ExistingReceipt(key, known, state);
             }
 
             if (receipts.Count >= (long)maxEntries + RecentPromptReceiptCapacity)
@@ -59,6 +58,89 @@ public sealed partial class SessionJournal
             };
             WritePromptReceipts(receipts);
             return new PromptReceipt(messageId, PromptReceiptState.Pending, Existing: false);
+        }
+    }
+
+    static PromptReceipt ExistingReceipt(string key, JsonObject row, PromptReceiptState state)
+    {
+        var id = row["messageId"]!.GetValue<string>();
+        if (state != PromptReceiptState.Handed || !key.StartsWith("steer:", StringComparison.Ordinal))
+            return new(id, state, true);
+        var native = ReadNative(row);
+        var consumption = native is not null && row["consumption"] is JsonObject fact &&
+            UpdateMetadata.Text(fact["source"]) is { Length: > 0 } source &&
+            UpdateMetadata.Text(fact["evidenceId"]) is { Length: > 0 } evidence
+            ? new SteerConsumption(source, evidence) : null;
+        return new(id, state, true, ReadDispatch(row["dispatch"]), native, consumption);
+    }
+
+    static NativeSteerId? ReadNative(JsonObject row) =>
+        row["native"] is JsonObject native &&
+        UpdateMetadata.Text(native["adapter"]) is { Length: > 0 } adapter &&
+        UpdateMetadata.Text(native["sessionId"]) is { Length: > 0 } session &&
+        UpdateMetadata.Text(native["messageId"]) is { Length: > 0 } message && !string.IsNullOrWhiteSpace(message)
+            ? new(adapter, session, message) : null;
+
+    // Replay must not reserve a key, refresh retention or resolve ambiguous IDs.
+    static (string Key, JsonObject Row)? UniqueSteer(JsonObject receipts, NativeSteerId native)
+    {
+        (string, JsonObject)? match = null;
+        foreach (var (key, node) in receipts)
+        {
+            if (!key.StartsWith("steer:", StringComparison.Ordinal) || node is not JsonObject row ||
+                ReceiptState(row) != PromptReceiptState.Handed || ReadNative(row) != native) continue;
+            if (match is not null) return null;
+            match = (key, row);
+        }
+        return match;
+    }
+
+    // Resolve a replay batch against one receipt snapshot. Repeated chunks
+    // of the same input share one result. Child routes need their own proof.
+    internal IReadOnlyDictionary<string, PromptReceipt> ReadSteerEvidence(NativeScope scope,
+        IEnumerable<NativeSessionUpdate> history)
+    {
+        var ids = history.Where(r => r.SessionId == scope.Root && r.OwnerSessionId is null &&
+                UpdateMetadata.Text(r.Update["sessionUpdate"]) is "user_message" or "user_message_chunk")
+            .Select(r => UpdateMetadata.Text(r.Update["messageId"])).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var matches = new Dictionary<string, PromptReceipt>(StringComparer.Ordinal);
+        if (ids.Count == 0) return matches;
+        JsonObject receipts;
+        lock (gate)
+        {
+            using var held = JournalLock();
+            receipts = ReadPromptReceipts();
+        }
+        var ambiguous = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (key, node) in receipts)
+        {
+            if (!key.StartsWith("steer:", StringComparison.Ordinal) || node is not JsonObject row ||
+                ReceiptState(row) != PromptReceiptState.Handed || ReadNative(row) is not { } native ||
+                native.Adapter != scope.Adapter || native.SessionId != scope.Root || !ids.Contains(native.MessageId)) continue;
+            if (!matches.TryAdd(native.MessageId, ExistingReceipt(key, row, PromptReceiptState.Handed)))
+                ambiguous.Add(native.MessageId);
+        }
+        foreach (var id in ambiguous) matches.Remove(id);
+        return matches;
+    }
+
+    // Only a trusted, explicit consumption event may call this. Neither an
+    // injected response nor the appearance of a user row is such an event.
+    internal bool TryRecordSteerConsumption(string messageId, NativeSteerId native, SteerConsumption fact)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fact.Source);
+        ArgumentException.ThrowIfNullOrWhiteSpace(fact.EvidenceId);
+        lock (gate)
+        {
+            using var held = JournalLock();
+            var receipts = ReadPromptReceipts();
+            if (UniqueSteer(receipts, native) is not { } match ||
+                UpdateMetadata.Text(match.Row["messageId"]) != messageId) return false;
+            if (match.Row.ContainsKey("consumption"))
+                return ExistingReceipt(match.Key, match.Row, PromptReceiptState.Handed).Consumption == fact;
+            match.Row["consumption"] = new JsonObject { ["source"] = fact.Source, ["evidenceId"] = fact.EvidenceId };
+            WritePromptReceipts(receipts);
+            return true;
         }
     }
 
@@ -76,9 +158,9 @@ public sealed partial class SessionJournal
     // Refresh before appending and finalize after dispatch or a known cancellation.
     // A stale owner never edits a reservation made for a newer attempt at the same key.
     internal void UpdatePromptReceipt(string key, string messageId, DateTimeOffset now, PromptReceiptState state,
-        DispatchExecution? dispatch = null)
+        DispatchExecution? dispatch = null, NativeSteerId? native = null)
     {
-        if (dispatch is not null && (state != PromptReceiptState.Handed || !key.StartsWith("steer:", StringComparison.Ordinal)))
+        if ((dispatch is not null || native is not null) && (state != PromptReceiptState.Handed || !key.StartsWith("steer:", StringComparison.Ordinal)))
             throw new ArgumentException("Only a handed insert-only receipt can record dispatch.", nameof(dispatch));
         lock (gate)
         {
@@ -90,6 +172,13 @@ public sealed partial class SessionJournal
             row["updatedAt"] = Math.Max(now.ToUnixTimeMilliseconds(), row["updatedAt"]!.GetValue<long>());
             row["state"] = state.ToString();
             row.Remove("handed");
+            row.Remove("native");
+            row.Remove("consumption");
+            if (native is not null)
+                row["native"] = new JsonObject
+                {
+                    ["adapter"] = native.Adapter, ["sessionId"] = native.SessionId, ["messageId"] = native.MessageId,
+                };
             row.Remove("dispatch");
             if (dispatch is not null)
                 row["dispatch"] = new JsonObject

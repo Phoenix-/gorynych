@@ -4096,7 +4096,8 @@ public sealed partial class Conductor : IAsyncDisposable
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
         JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null, long? RequiredTurnKey = null, string? RequiredTurnId = null);
     internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
-        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null, DispatchExecution? Dispatch = null);
+        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null,
+        DispatchExecution? Dispatch = null, NativeSteerId? Native = null, SteerConsumption? Consumption = null);
 
     const string SteerMailboxMeta = "gorynych/steerMailboxMeta";
 
@@ -4190,6 +4191,10 @@ public sealed partial class Conductor : IAsyncDisposable
         // The conductor always opts in: no adapter may start a turn this service does not know about.
         meta[GorynychProtocol.MetaSteering] = new JsonObject { ["idleBehavior"] = AcpSteering.PromptRequiredIdle };
         forwarded["_meta"] = meta;
+        var requestNative = request.Origin is RuntimeInsertOrigin && host.IsUpstreamV2(rpc) &&
+            host.Name is "claude-acp" or "codex-acp";
+        meta.Remove(UpstreamV2Connection.SteeringMessageId);
+        if (requestNative) meta[UpstreamV2Connection.SteeringMessageId] = true;
         using var steeringCall = feed.BeginSteering();
         DispatchExecution? dispatch = null;
         Task<JsonNode?> response;
@@ -4260,7 +4265,10 @@ public sealed partial class Conductor : IAsyncDisposable
                     throw new IOException("Steered message was journaled but its delivery metadata could not be saved.", journalFailure);
                 return new(outcome == AcpSteering.Injected ? InsertOutcome.Injected : InsertOutcome.StartedNewTurn,
                     messageId, journaled.Position, outcome == AcpSteering.StartedNewTurn ? request.PromptId : null, Turn: journalCallback.Turn ?? journaled.Turn,
-                    Dispatch: outcome == AcpSteering.Injected ? dispatch : null);
+                    Dispatch: outcome == AcpSteering.Injected ? dispatch : null,
+                    Native: requestNative && outcome == AcpSteering.Injected && result?["_meta"] is JsonObject proof &&
+                        UpdateMetadata.Text(proof[UpstreamV2Connection.SteeringMessageId]) is { } nativeId &&
+                        !string.IsNullOrWhiteSpace(nativeId) ? new(host.Name, request.SessionId, nativeId) : null);
             case AcpSteering.PromptRequired:
                 if (request.IdleBehavior == InsertIdleBehavior.PromptRequired) return new(InsertOutcome.PromptRequired, messageId);
                 // The client did not opt in: the shared extension's legacy idle fallback owns the turn.

@@ -247,8 +247,10 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      This extension reports admission, unlike standard v2 prompt insertion.
      The Claude fork candidate returns the SDK submission UUID, even if a
      permission request delays consumption. The installed 0.119.2-gorynych.2
-     does not negotiate this flag. The mapping is connection-local and does
-     not establish delivery or survive a host restart.
+     does not negotiate this flag. Echo suppression is connection-local.
+     For keyed insert-only requests the [receipt](submission-evidence.md#native-steering-correlation)
+     also retains the negotiated ID across host replacement. This does
+     not establish model consumption.
 
      In a direct ACP v2 probe on 2026-12-25, the Claude
      [candidate patch](https://github.com/Phoenix-/claude-agent-acp/commit/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b)
