@@ -162,6 +162,38 @@ The [host and SQLite test](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
 replays an existing message and verifies both the unchanged checkpoint and
 the separately readable live tail.
 
+### Host snapshot experiment
+
+[NativeIngress.Cut](../src/Gorynych.Service/NativeIngress.Cut.cs) starts
+tracking a newly created root after session/new succeeds. Before sending
+the request the adapter samples the connection position. When it learns
+the root ID, it replays that root's retained rows since the sample under
+the same lock used for appends. If the range was evicted or a child was
+announced before ownership could be established, the root is ineligible.
+Loading existing history never seeds this projection.
+
+The experiment retains ordered entity patches and replaces each route's
+foreground and background snapshot. It accepts a limited subset of ACP v2:
+initial text messages and their chunks, simple child announcements,
+terminal updates and output bytes, running or idle snapshots with explicit
+background arrays referring only to known, non-exited local terminals.
+Every route must have a current state. Unknown kinds, missing dependencies,
+repeated message definitions, replay, close and overflow invalidate coverage.
+At most eight roots share an additional budget equal to the window's row
+and byte limits. Long text or terminal streams can exhaust it.
+
+Capture copies immutable rows and the exact stream position under one lock.
+Consumers reconstruct entity state first, then current snapshots. They must
+never replay these snapshots as execution ends or delivery evidence. The
+result covers only this projection. No settings, outstanding approvals,
+coordination obligations or tool execution provenance can be inferred.
+
+[Tests](../tests/Gorynych.Tests/NativeHostCutTests.cs) compare the base plus
+tail with an independent uninterrupted fold, including identical message
+IDs on different routes. A separate [SQLite experiment](native-cut-storage.md)
+installs a local text cut and checks a concurrent tail across reopen.
+These tests do not transport a base over RPC or enable production recovery.
+
 ### Implemented comparison path
 
 The adapter can expose `NativeSessionUpdate` observations to an in-process

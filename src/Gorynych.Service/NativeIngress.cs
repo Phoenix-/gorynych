@@ -19,7 +19,7 @@ internal interface INativeIngressStore
 
 /// <summary>One adapter connection, before compatibility conversion. A cursor
 /// only describes this retained window. It cannot acknowledge durable delivery.</summary>
-internal sealed class NativeIngress
+internal sealed partial class NativeIngress
 {
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates);
@@ -128,6 +128,7 @@ internal sealed class NativeIngress
                 bytes -= retained.Dequeue().Bytes;
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
                 update.ForegroundInterval, json, (int)size);
+            Observe(entry, update.Update);
             retained.Enqueue(entry);
             bytes += size;
             position++;
@@ -137,6 +138,7 @@ internal sealed class NativeIngress
 
     void Discontinue()
     {
+        projections.Clear();
         retained.Clear();
         bytes = 0;
         position++;

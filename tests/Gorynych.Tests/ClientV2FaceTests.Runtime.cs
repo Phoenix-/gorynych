@@ -177,7 +177,9 @@ public sealed partial class ClientV2FaceTests
             {
                 case "initialize":
                     return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
-                case "session/new": return new JsonObject { ["sessionId"] = Session };
+                case "session/new":
+                    await Emit("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+                    return new JsonObject { ["sessionId"] = Session };
                 case "session/resume":
                     Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
                     await Emit(message);
@@ -200,7 +202,10 @@ public sealed partial class ClientV2FaceTests
         var store = new SqliteNativeIngressStore(path);
         await agent.Current!.Rpc.SendNotificationAsync("session/update",
             new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(message) });
-        await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "original message").WaitAsync(ct);
+        await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 2, "original message").WaitAsync(ct);
+        var createdCut = ingress.Capture(Session);
+        Assert.IsNotNull(createdCut);
+        Assert.HasCount(2, createdCut.Rows);
         Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
         var before = store.ReadCheckpoint(new(name, Session));
         Assert.IsNotNull(before);
@@ -208,6 +213,7 @@ public sealed partial class ClientV2FaceTests
         {
             ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
         }, ct);
+        Assert.IsNull(ingress.Capture(Session));
         var replay = ingress.ReadReplay(Session);
         Assert.IsNotNull(replay);
         Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(message), replay.History.Single().Update));
@@ -217,7 +223,7 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
         Assert.AreEqual(before, new SqliteNativeIngressStore(path).ReadCheckpoint(new(name, Session)));
         using var db = StorageDatabase.Open(path);
-        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+        Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
     }
 
     sealed class CheckpointStore(NativeScope scope, string hostId) : INativeIngressStore

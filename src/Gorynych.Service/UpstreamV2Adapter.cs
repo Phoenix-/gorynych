@@ -286,9 +286,16 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             var opening = sessionId is not null && openSessions.TryAdd(sessionId, 0);
             try
             {
+                var before = request.Method == AcpMethods.Agent.SessionNew ? Ingress?.BeforeNew() : null;
                 var opened = await upstream.SendRequestAsync(request.Method, request.Params, ct);
                 var id = sessionId ?? UpdateMetadata.Text(opened?["sessionId"]);
-                if (id is not null) openSessions.TryAdd(id, 0);
+                if (id is not null)
+                {
+                    if (openSessions.TryAdd(id, 0) && before is { } start)
+                        Ingress!.Created(id, start);
+                    else if (before is not null)
+                        Ingress!.Forget(id);
+                }
                 return OpenResult(opened, id, request);
             }
             catch

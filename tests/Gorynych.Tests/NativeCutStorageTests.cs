@@ -52,13 +52,15 @@ public sealed class NativeCutStorageTests
 
         // A simulated route authority. Production would need to fence route
         // changes against this write, including a reattach on the same connection.
-        public Guid Attach(Producer producer)
+        public Guid Attach(Producer producer) => Attach(producer.Stream);
+
+        public Guid Attach(NativeIngress stream)
         {
             var id = Guid.NewGuid();
             using var db = StorageDatabase.Open(Path);
             using var cmd = db.CreateCommand();
             cmd.CommandText = "INSERT OR REPLACE INTO test_source VALUES('test','root',$c,$id)";
-            cmd.Parameters.AddWithValue("$c", producer.Stream.Read("root").Next.Connection.ToString("D"));
+            cmd.Parameters.AddWithValue("$c", stream.Read("root").Next.Connection.ToString("D"));
             cmd.Parameters.AddWithValue("$id", id.ToString("D"));
             cmd.ExecuteNonQuery();
             return id;
@@ -131,6 +133,42 @@ public sealed class NativeCutStorageTests
             }
             return state.ToJsonString();
         }
+    }
+
+    [TestMethod]
+    public void RealHostWindowSuppliesAnAtomicBaseAndRetainsLaterTextExactlyOnce()
+    {
+        var stream = new NativeIngress(6, 4096);
+        var lab = new Lab();
+        var token = lab.Attach(stream);
+        stream.Created("root", stream.BeforeNew());
+        void Add(string json) => stream.Append(new("root", null, JsonNode.Parse(json)!.AsObject()));
+        Add("""{"sessionUpdate":"agent_message","messageId":"m","content":[]}""");
+        Add("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"first"}}""");
+        var first = stream.Read("root");
+        Assert.AreEqual(NativeCommitResult.Committed, lab.Store.TryCommit(Scope, null, first, "host"));
+        for (int i = 0; i < 10; i++) Add("""{"sessionUpdate":"state_update","state":"running","background":[]}""");
+        Assert.IsTrue(stream.Read("root", first.Next).Gap);
+        var snapshot = stream.Capture("root");
+        Assert.IsNotNull(snapshot);
+        var state = new JsonArray();
+        foreach (var row in snapshot.Rows) state.Add(row.Update.DeepClone());
+        var cut = new Cut(token, snapshot.End, state.ToJsonString());
+        Add("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"second"}}""");
+        Assert.AreEqual(NativeCommitResult.Committed, lab.Install(first.Next, cut));
+        var reopened = new SqliteNativeIngressStore(lab.Path);
+        var checkpoint = reopened.ReadCheckpoint(Scope);
+        Assert.AreEqual(snapshot.End, checkpoint);
+        var tail = stream.Read("root", checkpoint);
+        Assert.AreEqual(NativeCommitResult.Committed, reopened.TryCommit(Scope, checkpoint, tail, "host"));
+        Assert.AreEqual(NativeCommitResult.Unchanged, lab.Install(first.Next, cut));
+        using var db = StorageDatabase.OpenReadOnly(lab.Path);
+        var restored = JsonNode.Parse((string)StorageDatabase.Scalar(db, "SELECT state FROM test_base")!)!.AsArray();
+        Assert.HasCount(3, restored);
+        Assert.AreEqual("running", (string?)restored[2]!["state"]);
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+        var last = JsonNode.Parse((string)StorageDatabase.Scalar(db, "SELECT patch FROM native_patches")!)!;
+        Assert.AreEqual("firstsecond", (string)restored[1]!["content"]!["text"]! + (string)last["content"]!["text"]!);
     }
 
     [TestMethod]
