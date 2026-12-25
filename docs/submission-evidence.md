@@ -117,7 +117,7 @@ PromptRequired releases only the matching steering attempt. A subsequent
 claim must present RetryAfter from the refreshed entry. A delayed response
 for the previous attempt cannot settle its successor.
 
-Record accepts trusted evidence keyed by attempt. Handed keeps the payload.
+The queue accepts trusted evidence keyed by attempt. Handed keeps the payload.
 Consumed or Dropped releases it and retains a receipt for the existing
 24-hour window. A late handoff can fill a missing native ID without reopening
 the entry. The pending ID stays reserved for the receipt lifetime. Unknown
@@ -179,3 +179,44 @@ when a handed entry should disappear. Production integration still needs
 ordered I/O outside the face gate, verified actor and route identity,
 model and attachment handling, live reconciliation and consumption
 evidence. The experiment gives no authority to retry a recovered claim.
+
+## What can settle a pending entry?
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+defines acceptance at conversation insertion. The [AHP 1.1 pending message rules](https://github.com/microsoft/agent-host-protocol/blob/spec/v1.1.0/docs/specification/chat-channel.md#pending-message-consumption)
+give the scheduler and the steering provider different responsibilities.
+Consumed in this database means the pending obligation has been discharged.
+Inspect the proof before interpreting what was observed.
+
+| Proof | Trusted caller must establish | What it permits |
+| --- | --- | --- |
+| QueuedTurn | The scheduler started this queued ID in the identified presentation turn. The experiment also requires handoff for that attempt. | Retire that queue entry. The turn alone makes no claim about model context. |
+| ProviderConsumption | Runtime received an explicit per-input provider observation and bound it to this chat incarnation, attempt and service message. | Retire only that steering revision, even if the insertion reply is still missing. |
+
+The provider receipt ID must identify an individual consumption within
+the chat. A shared batch or execution ID cannot serve as that receipt.
+Storage rejects reuse of a retained proof on another revision of the
+same chat. It checks any supplied native ID against the known binding.
+The caller is responsible for authenticating the evidence. These internal
+methods define no new ACP or AHP messages.
+
+The proof and release of the payload commit in one transaction. Repeating
+a proof does not extend the receipt window. Expiry cascades to its proof.
+An older consumed receipt without a proof remains unclassified. Neither
+replaying the old attempt nor reusing its pending ID settles a new claim.
+
+In the restart test the driver assigns q1 a prompt ID, checks the actual
+handoff signal and the journaled service message and prompt IDs, then
+records its queued turn. This tests the scheduler side of the contract.
+It does not emit a live AHP 1.1 turnStarted action. Both steers remain
+pending through the later prompt and its completion. A synthetic provider
+receipt for s1 then leaves s2 visible after replacing the face again.
+
+No current adapter in this experiment supplies that positive receipt.
+The negotiated steering message ID correlates an echo. The mailbox
+agent-step policy answers a separate delivery question. Neither proves
+which input reached the model. Until a producer can supply that evidence,
+keep the steer unresolved, do not resend it, and treat a proven terminal
+failure as a separate outcome. Before enabling this policy, provide a
+visible resolution path for unresolved entries to avoid exhausting the
+bounded queue.

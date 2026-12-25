@@ -112,7 +112,7 @@ public sealed partial class AhpFaceTests
                 Conductor.InsertOutcome.Injected, result.Outcome);
             Assert.AreEqual(s1.Claim.ServiceMessageId, result.MessageId);
             // Simulate the crash boundary after Runtime succeeds but before Coordination commits the reply.
-            if (outcome == "handed") Assert.IsTrue(lab.Queue.Record(chat, s1.Claim.Attempt, InputState.Handed));
+            if (outcome == "handed") Assert.IsTrue(lab.Queue.Handed(chat, s1.Claim.Attempt));
             await rig.StopFaceAsync();
             lab = new PendingLab(rig.Data, chat);
             await rig.StartFaceAsync(lab.Options);
@@ -151,14 +151,40 @@ public sealed partial class AhpFaceTests
         // Only a deliberate scheduler action can start work, through the same
         // Conductor entry as the attached face, with the reserved message ID.
         var q = lab.Queue.TryClaim(chat, saved[1].Revision, InputKind.Queued)!;
+        var turnId = "queued-" + q.Claim!.ServiceMessageId;
         var request = new AcpRequest(JsonValue.Create(77)!, AcpMethods.Agent.SessionPrompt, new JsonObject
         {
-            ["sessionId"] = id, ["prompt"] = AhpFace.Blocks(PendingLab.Decode(q).Message)
+            ["sessionId"] = id, ["prompt"] = AhpFace.Blocks(PendingLab.Decode(q).Message),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = turnId }
         });
-        await rig.Service.PromptAsync(rig.Service.Feed(id).Clients().Single(), request, ct, q.Claim!.ServiceMessageId);
+        var handed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await rig.Service.PromptAsync(rig.Service.Feed(id).Clients().Single(), request, ct, q.Claim.ServiceMessageId, handed);
+        await handed.Task.WaitAsync(ct);
         Assert.IsTrue(rig.Service.Feed(id).Journal.ReadModel().Any(row =>
-            (string?)row["messageId"] == q.Claim.ServiceMessageId && (string?)row["content"]?["text"] == "edited"));
-        Assert.IsTrue(lab.Queue.Record(chat, q.Claim.Attempt, InputState.Handed));
+            (string?)row["messageId"] == q.Claim.ServiceMessageId && (string?)row["content"]?["text"] == "edited" &&
+            (string?)row["_meta"]?[GorynychProtocol.MetaPromptId] == turnId));
+        Assert.IsTrue(lab.Queue.Handed(chat, q.Claim.Attempt));
+        Assert.AreEqual(3, lab.Queue.Read(chat).Length);
+        Assert.IsTrue(lab.Queue.StartedQueuedTurn(chat, q.Claim.Attempt, q.Id, turnId));
+        // A later prompt, reply and idle are all real. None proves s1 consumption.
+        var remaining = lab.Queue.Read(chat);
+        CollectionAssert.AreEqual(new[] { "s1", "s2" }, remaining.Select(i => i.Id).ToArray());
+        Assert.AreEqual(saved[0], remaining[0]);
+        Assert.AreEqual(new InputProof(InputProofKind.QueuedTurn, turnId),
+            lab.Queue.Read(chat, receipts: true).Single(i => i.Id == "q1").Proof);
+
+        // Only this positive control is synthetic. No ACP update above carries it.
+        Assert.IsTrue(lab.Queue.ProviderConsumed(chat, s1.Claim.Attempt, s1.Claim.ServiceMessageId, "fixture-event"));
+        await rig.StopFaceAsync();
+        lab = new PendingLab(copy, chat);
+        await rig.StartFaceAsync(lab.Options);
+        await using var settled = await rig.ConnectAsync("settled");
+        var view = await Subscribe(settled);
+        Assert.AreEqual("s2", view.SteeringMessage?.Id);
+        Assert.IsFalse(view.QueuedMessages?.Any() == true);
+        Assert.AreEqual(saved[2], lab.Queue.Read(chat).Single());
+        Assert.AreEqual(new InputProof(InputProofKind.ProviderConsumption, "fixture-event"),
+            lab.Queue.Read(chat, receipts: true).Single(i => i.Id == "s1").Proof);
         Assert.IsNull(lab.Queue.TryClaim(chat, q.Revision, InputKind.Queued));
         lock (rig.Kimi.Prompts)
             CollectionAssert.AreEqual(new[] { "initial", "active", "edited" }, rig.Kimi.Prompts.Select(p => p.Text).ToArray());

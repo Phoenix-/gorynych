@@ -9,8 +9,10 @@ internal sealed record InputChat(string Root, string Session, string Incarnation
 internal enum InputKind { Queued, Steering }
 internal enum InputState { Editable, Claimed, Handed, Consumed, Dropped }
 internal sealed record InputClaim(string Attempt, string ServiceMessageId, string? RetryDigest);
+internal enum InputProofKind { QueuedTurn, ProviderConsumption }
+internal sealed record InputProof(InputProofKind Kind, string Id);
 internal sealed record HostedInput(long Revision, string Id, string Actor, InputKind Kind, string Envelope,
-    InputState State, InputClaim? Claim, string? NativeId, string? RetryAfter = null)
+    InputState State, InputClaim? Claim, string? NativeId, string? RetryAfter = null, InputProof? Proof = null)
 {
     internal bool Terminal => State is InputState.Consumed or InputState.Dropped;
 }
@@ -45,6 +47,10 @@ internal sealed class SqliteInputQueue
                 CHECK((attempt IS NULL) = (service_id IS NULL)),
                 CHECK((state IN ('Consumed','Dropped')) = (expires IS NOT NULL))
             );
+            CREATE TABLE IF NOT EXISTS hosted_input_proofs(
+                revision INTEGER PRIMARY KEY REFERENCES hosted_inputs(revision) ON DELETE CASCADE,
+                source TEXT NOT NULL, proof_id TEXT NOT NULL
+            );
             """);
     }
 
@@ -76,8 +82,10 @@ internal sealed class SqliteInputQueue
         cmd.Parameters.AddWithValue("$session", Key(chat.Session));
         cmd.Parameters.AddWithValue("$incarnation", Key(chat.Incarnation));
         cmd.CommandText = $"""
-            SELECT revision,pending,actor,kind,envelope,state,attempt,service_id,digest,native_id,retry_after
-            FROM hosted_inputs WHERE {Scope} AND (expires IS NULL OR expires > $now) ORDER BY ordinal,revision
+            SELECT revision,pending,actor,kind,envelope,state,attempt,service_id,digest,native_id,retry_after,
+                   source,proof_id
+            FROM hosted_inputs LEFT JOIN hosted_input_proofs USING(revision)
+            WHERE {Scope} AND (expires IS NULL OR expires > $now) ORDER BY ordinal,revision
             """;
         List<HostedInput> rows = [];
         using (var r = cmd.ExecuteReader())
@@ -86,7 +94,8 @@ internal sealed class SqliteInputQueue
                 rows.Add(new(r.GetInt64(0), r.GetString(1), r.GetString(2), Enum.Parse<InputKind>(r.GetString(3)),
                     r.GetString(4), Enum.Parse<InputState>(r.GetString(5)),
                     r.IsDBNull(6) ? null : new(r.GetString(6), r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8)),
-                    r.IsDBNull(9) ? null : r.GetString(9), r.IsDBNull(10) ? null : r.GetString(10)));
+                    r.IsDBNull(9) ? null : r.GetString(9), r.IsDBNull(10) ? null : r.GetString(10),
+                    r.IsDBNull(11) ? null : new(Enum.Parse<InputProofKind>(r.GetString(11)), r.GetString(12))));
         }
         var result = action(cmd, rows);
         tx.Commit();
@@ -205,16 +214,49 @@ internal sealed class SqliteInputQueue
         return cmd.ExecuteNonQuery() == 1;
     });
 
-    // Runtime supplies correlated evidence only. Consumption may precede the
-    // handoff reply. Late handoff can enrich identity but never reopen a receipt.
-    internal bool Record(InputChat chat, string attempt, InputState evidence, string? nativeId = null) =>
+    internal bool Handed(InputChat chat, string attempt, string? nativeId = null) =>
+        Record(chat, attempt, InputState.Handed, nativeId);
+
+    internal bool Drop(InputChat chat, string attempt) => Record(chat, attempt, InputState.Dropped);
+
+    // A queued entry leaves the scheduler when its own turn starts. This says
+    // nothing about whether the model has seen the content.
+    internal bool StartedQueuedTurn(InputChat chat, string attempt, string queuedMessageId, string turnId) =>
+        Record(chat, attempt, InputState.Consumed, proof: new(InputProofKind.QueuedTurn, Key(turnId)),
+            pending: Key(queuedMessageId));
+
+    // Only a trusted producer observation correlated by Runtime to this exact
+    // attempt and service message qualifies. No existing ACP echo implies this.
+    internal bool ProviderConsumed(InputChat chat, string attempt, string serviceMessageId,
+        string receiptId, string? nativeId = null) =>
+        Record(chat, attempt, InputState.Consumed, nativeId,
+            new(InputProofKind.ProviderConsumption, Key(receiptId)), service: Key(serviceMessageId));
+
+    bool Record(InputChat chat, string attempt, InputState evidence, string? nativeId = null,
+        InputProof? proof = null, string? pending = null, string? service = null) =>
         Access(chat, true, (cmd, rows) =>
         {
             Key(attempt);
             var row = rows.SingleOrDefault(r => r.Claim?.Attempt == attempt);
-            if (row is null || evidence is not (InputState.Handed or InputState.Consumed or InputState.Dropped) ||
+            if (row is null ||
                 (row.NativeId != null && nativeId != null && row.NativeId != nativeId) ||
                 (row.Terminal && row.State != evidence && evidence != InputState.Handed)) return false;
+            if (proof != null)
+            {
+                if (proof.Kind == InputProofKind.QueuedTurn &&
+                    (row.Kind != InputKind.Queued || row.Id != pending ||
+                     row.State is not (InputState.Handed or InputState.Consumed))) return false;
+                if (proof.Kind == InputProofKind.ProviderConsumption &&
+                    (row.Kind != InputKind.Steering || row.Claim!.ServiceMessageId != service)) return false;
+                // Old terminal receipts without evidence stay unclassified.
+                if (row.Terminal) return row.Proof == proof && (nativeId == null || nativeId == row.NativeId);
+                if (rows.Any(r => r.Proof == proof)) return false;
+                cmd.Parameters.AddWithValue("$rev", row.Revision);
+                cmd.Parameters.AddWithValue("$source", proof.Kind.ToString());
+                cmd.Parameters.AddWithValue("$proof", proof.Id);
+                cmd.CommandText = "INSERT INTO hosted_input_proofs(revision,source,proof_id) VALUES($rev,$source,$proof)";
+                cmd.ExecuteNonQuery();
+            }
             var state = row.Terminal ? row.State : evidence;
             cmd.Parameters.AddWithValue("$attempt", attempt);
             cmd.Parameters.AddWithValue("$state", state.ToString());
@@ -226,6 +268,7 @@ internal sealed class SqliteInputQueue
                     expires=CASE WHEN $state='Handed' THEN NULL ELSE COALESCE(expires,$now+$ttl) END
                 WHERE {Scope} AND attempt=$attempt
                 """;
-            return cmd.ExecuteNonQuery() == 1;
+            if (cmd.ExecuteNonQuery() != 1) throw new IOException("Input claim changed during settlement");
+            return true;
         });
 }
