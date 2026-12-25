@@ -66,12 +66,31 @@ The [host handoff test](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
 reopens SQLite with the upstream host still running. After rotation the old
 writer conflicts and the current writer persists the unconsumed suffix once.
 
-## Open boundary
+## Binding a diagnostic writer to a host attachment
 
-The tests supply route decisions directly. Production still needs an owner
-to serialize decisions per scope, obtain the connection from a trusted host,
-and publish the link only after its binding commits. Do not hold linksGate
-during database I/O. Recheck the local attempt under that gate before
-publication. A superseded attempt may only revoke its own token. Capture
-the writer with the link so a stale response cannot borrow its replacement.
-No production activation or public InstallBase API is introduced here.
+[NativeWriter](../src/Gorynych.Service/AgentHost.NativeWriter.cs) reserves
+one diagnostic reader per root on an AgentHost. The caller supplies the
+expected predecessor token for this decision. An independent native read
+on the selected private link supplies only the upstream connection GUID.
+Discard the probe rows and position, even on a gap. This costs one extra
+bounded read per attachment. The normal host route stays available.
+
+The writer becomes available after SQLite accepts the change and a final
+check under linksGate confirms the reservation. Closing or replacing the
+route cancels the reservation even when the same link later reopens the
+same root. Removal signals asynchronous cleanup. Registration must finish
+before cleanup can revoke its token, including when its outcome is uncertain.
+No database work runs under linksGate. Observe Completion or await disposal
+to detect a failed revoke. On I/O failure reconcile the durable route before
+making another decision.
+
+SQLite orders commits with revocation. A batch that passed its local check
+can still commit before revocation wins the transaction. Once revocation or
+replacement commits, the old token cannot commit even with the same GUID
+and checkpoint. The [same-link test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeWriter.cs)
+holds a response across that boundary. The restart test exercises automatic
+revocation and fresh registration while the host stays alive.
+
+Only tests open this writer. A live experiment still needs a single owner
+to schedule pulls off the RPC reader, handle conflicts and shutdown, and
+bound the diagnostic database. No public InstallBase API is introduced.

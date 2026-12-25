@@ -72,7 +72,7 @@ internal sealed record HostHello(string HostId, string Slot, HostGeneration? Gen
 /// (Claude) one host for each open session (docs/service-protocol.md, "Updating adapters").
 /// A restarted agent, or a new host, has to resume or load a session before it can take a prompt.
 /// </summary>
-public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsyncDisposable
+public sealed partial class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsyncDisposable
 {
     readonly SemaphoreSlim startGate = new(1, 1);
     readonly Lock linksGate = new();
@@ -248,7 +248,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             old = [.. links];
             links.Clear();
-            foreach (var (session, oldRoute) in route) conductor.InvalidateBackgroundEvidence(session, oldRoute.Rpc);
+            foreach (var (session, oldRoute) in route) InvalidateRouteLocked(session, oldRoute);
             route.Clear();
             links.Add(link);
         }
@@ -355,7 +355,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     {
         lock (linksGate)
         {
-            if (route.Remove(sessionId, out var on)) { conductor.InvalidateBackgroundEvidence(sessionId, on.Rpc); on.Sessions.Remove(sessionId); }
+            if (route.Remove(sessionId, out var on)) { InvalidateRouteLocked(sessionId, on); on.Sessions.Remove(sessionId); }
             if (links.Contains(link)) pinned[sessionId] = link;
         }
         Reap();
@@ -704,7 +704,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             var lost = link.Sessions.ToList();
             foreach (var s in lost)
                 if (route.TryGetValue(s, out var on) && on == link)
-                { conductor.InvalidateBackgroundEvidence(s, on.Rpc); route.Remove(s); }
+                { InvalidateRouteLocked(s, on); route.Remove(s); }
             link.Sessions.Clear();
             return lost;
         }
@@ -786,7 +786,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             if (links.FirstOrDefault(l => l.Rpc == rpc) is not { } link) return; // it went meanwhile
             if (route.TryGetValue(sessionId, out var was) && was != link)
-            { conductor.InvalidateBackgroundEvidence(sessionId, was.Rpc); was.Sessions.Remove(sessionId); }
+            { InvalidateRouteLocked(sessionId, was); was.Sessions.Remove(sessionId); }
             route[sessionId] = link;
             link.Sessions.Add(sessionId);
             pinned.Remove(sessionId);
@@ -817,7 +817,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (route.TryGetValue(sessionId, out var link) && (expected is null || link.Rpc == expected))
             {
                 route.Remove(sessionId);
-                conductor.InvalidateBackgroundEvidence(sessionId, link.Rpc);
+                InvalidateRouteLocked(sessionId, link);
                 link.Sessions.Remove(sessionId);
                 link.AirTasks?.Forget(sessionId);
             }
@@ -1120,7 +1120,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             all = [.. links];
             links.Clear();
-            foreach (var (session, oldRoute) in route) conductor.InvalidateBackgroundEvidence(session, oldRoute.Rpc);
+            foreach (var (session, oldRoute) in route) InvalidateRouteLocked(session, oldRoute);
             route.Clear();
             pinned.Clear();
             claimed.Clear();
@@ -1158,7 +1158,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             closing = closed = true;
             all = [.. links];
             links.Clear();
-            foreach (var (session, oldRoute) in route) conductor.InvalidateBackgroundEvidence(session, oldRoute.Rpc);
+            foreach (var (session, oldRoute) in route) InvalidateRouteLocked(session, oldRoute);
             route.Clear();
         }
         var running = Interlocked.Exchange(ref instance, null);

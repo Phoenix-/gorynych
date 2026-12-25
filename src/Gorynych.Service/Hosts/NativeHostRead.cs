@@ -30,7 +30,7 @@ internal static class NativeHostRead
         host.RouteOf(root) is { NativeRead: true } link ? ReadAsync(host, link, root, after, ct)
             : Task.FromResult<NativeIngress.Batch?>(null);
 
-    static async Task<NativeIngress.Batch?> ReadAsync(AgentHost host, HostLink link, string root,
+    internal static async Task<NativeIngress.Batch?> ReadAsync(AgentHost host, HostLink link, string root,
         NativeIngress.Cursor? after, CancellationToken ct)
     {
         if (after is { } cursor && cursor.Root != root) throw new ArgumentException("Wrong cursor route", nameof(after));
