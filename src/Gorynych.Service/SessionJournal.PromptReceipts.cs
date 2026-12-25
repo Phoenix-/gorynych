@@ -103,8 +103,13 @@ public sealed partial class SessionJournal
         var ids = history.Where(r => r.SessionId == scope.Root && r.OwnerSessionId is null &&
                 UpdateMetadata.Text(r.Update["sessionUpdate"]) is "user_message" or "user_message_chunk")
             .Select(r => UpdateMetadata.Text(r.Update["messageId"])).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        return ReadScopedSteers(scope, ids);
+    }
+
+    internal IReadOnlyDictionary<string, PromptReceipt> ReadScopedSteers(NativeScope scope, HashSet<string>? ids = null)
+    {
         var matches = new Dictionary<string, PromptReceipt>(StringComparer.Ordinal);
-        if (ids.Count == 0) return matches;
+        if (ids is { Count: 0 }) return matches;
         JsonObject receipts;
         lock (gate)
         {
@@ -116,7 +121,7 @@ public sealed partial class SessionJournal
         {
             if (!key.StartsWith("steer:", StringComparison.Ordinal) || node is not JsonObject row ||
                 ReceiptState(row) != PromptReceiptState.Handed || ReadNative(row) is not { } native ||
-                native.Adapter != scope.Adapter || native.SessionId != scope.Root || !ids.Contains(native.MessageId)) continue;
+                native.Adapter != scope.Adapter || native.SessionId != scope.Root || ids?.Contains(native.MessageId) == false) continue;
             if (!matches.TryAdd(native.MessageId, ExistingReceipt(key, row, PromptReceiptState.Handed)))
                 ambiguous.Add(native.MessageId);
         }

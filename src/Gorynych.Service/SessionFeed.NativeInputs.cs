@@ -7,7 +7,7 @@ internal sealed partial class SessionFeed
 {
     // Only the opted-in, continuous publication experiment can retain inputs.
     // State snapshots collapse in a cut, so index by ordered entities only.
-    sealed record PublishedInput(int After, string Id, string[] Blocks, bool Steer, string? NativeId = null);
+    internal sealed record PublishedInput(int After, string Id, string[] Blocks, bool Steer, string? NativeId = null);
     volatile PublishedInput[] nativeInputs = [];
     int nativeEntities, nativeInputBytes;
 

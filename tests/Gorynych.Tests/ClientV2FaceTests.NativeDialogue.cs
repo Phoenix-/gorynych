@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -8,6 +9,30 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    const string ColdDialogueDirectory = "GORYNYCH_TEST_COLD_DIALOGUE";
+
+    [TestMethod]
+    public void NativeDialogueOfflineReader()
+    {
+        if (!Guid.TryParseExact(Environment.GetEnvironmentVariable(ColdDialogueDirectory), "N", out var id))
+        {
+            var empty = new SqliteNativeIngressStore(Path.Combine(TestDirs.New(), "capture.db"));
+            Assert.IsNull(SessionFeed.ReadDialogue(new("codex-acp", Session), empty));
+            return;
+        }
+        var dir = Path.Combine(Path.GetTempPath(), "gorynych-tests", id.ToString("N"));
+        var store = new SqliteNativeIngressStore(Path.Combine(dir, "capture.db"));
+        var dialogue = SessionFeed.ReadDialogue(new("codex-acp", Session), store);
+        Assert.IsNotNull(dialogue);
+        Assert.AreEqual("native-prompt", dialogue.Inputs[0].NativeId);
+        Assert.AreEqual("native-steer", dialogue.Inputs[1].NativeId);
+        File.WriteAllLines(Path.Combine(dir, "offline.txt"), DialogueSequence(dialogue.History.Select(x => x.Patch)));
+    }
+
+    static string[] DialogueSequence(IEnumerable<JsonObject> rows) => rows
+        .Where(r => (string?)r["sessionUpdate"] is "user_message_chunk" or "agent_message_chunk" or "tool_call_update")
+        .Select(r => $"{r["messageId"] ?? r["toolCallId"]}/{r["content"]?["text"] ?? r["status"]}").ToArray();
+
     [TestMethod]
     [DataRow("claude-acp", "none")]
     [DataRow("codex-acp", "none")]
@@ -22,7 +47,7 @@ public sealed partial class ClientV2FaceTests
     {
         var multi = scenario is "blocks" or "partial";
         var echo = multi || scenario is "echo" or "unknown" or "changed";
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(50));
         var ct = limit.Token;
         var path = Path.Combine(TestDirs.New(), "capture.db");
         var store = new SqliteNativeIngressStore(path);
@@ -100,14 +125,14 @@ public sealed partial class ClientV2FaceTests
         var accepted = await writer.TryReplayAsync(feed, target,
             new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct);
         Assert.AreEqual(scenario is "none" or "echo" or "blocks", accepted);
+        var scope = new NativeScope(name, Session);
+        Assert.IsNull(SessionFeed.ReadDialogue(scope, store));
+        Assert.AreEqual(accepted, await writer.SaveDialogueAsync(feed, ct));
         if (accepted)
         {
             await LinkHarness.Until(() => observer.Rows.Skip(before).Any(r => (string?)r["sessionUpdate"] == "replay_complete"),
                 "history boundary").WaitAsync(ct);
-            static string[] Sequence(IEnumerable<JsonObject> rows) => rows
-                .Where(r => (string?)r["sessionUpdate"] is "user_message_chunk" or "agent_message_chunk" or "tool_call_update")
-                .Select(r => $"{r["messageId"] ?? r["toolCallId"]}/{r["content"]?["text"] ?? r["status"]}").ToArray();
-            var expected = Sequence(observer.Rows.Take(before));
+            var expected = DialogueSequence(observer.Rows.Take(before));
             Assert.HasCount(multi ? 6 : 5, expected);
             Assert.AreEqual($"{answer!["messageId"]}/work", expected[0]);
             if (multi) Assert.AreEqual($"{answer["messageId"]}/additional", expected[1]);
@@ -115,9 +140,68 @@ public sealed partial class ClientV2FaceTests
             Assert.AreNotEqual(expected[0], expected[^3]);
             Assert.AreEqual("t/completed", expected[^2]);
             Assert.AreEqual("reply/done", expected[^1]);
-            CollectionAssert.AreEqual(expected, Sequence(observer.Rows.Skip(before)));
+            CollectionAssert.AreEqual(expected, DialogueSequence(observer.Rows.Skip(before)));
+            Assert.IsTrue(await writer.SaveDialogueAsync(feed, ct));
+            var cold = SessionFeed.ReadDialogue(scope, new(path));
+            Assert.IsNotNull(cold);
+            Assert.AreEqual(verified!.Checkpoint, cold.Checkpoint);
+            Assert.HasCount(2, cold.Inputs);
+            Assert.IsFalse(cold.Inputs[0].Steer);
+            Assert.IsTrue(cold.Inputs[1].Steer);
+            Assert.AreEqual("native-prompt", cold.Inputs[0].NativeId);
+            Assert.AreEqual(echo ? "native-steer" : null, cold.Inputs[1].NativeId);
+            CollectionAssert.AreEqual(expected, DialogueSequence(cold.History.Select(x => x.Patch)));
+
+            var data = store.ReadDialogueData(scope)!;
+            var token = store.ReadRoute(scope)!.Value.Token;
+            var different = data with { Digest = "different" };
+            Assert.IsFalse(store.SaveDialogueData(scope, token, cold.Checkpoint, null, different));
+            Assert.IsFalse(store.SaveDialogueData(scope, Guid.NewGuid(), cold.Checkpoint, data.Digest, different));
+            Assert.AreEqual(data, store.ReadDialogueData(scope));
+            if (multi)
+            {
+                await writer.DisposeAsync();
+                Assert.IsFalse(await writer.SaveDialogueAsync(feed, ct));
+                var dir = Path.GetDirectoryName(path)!;
+                var info = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, TestDirs.Exe("Gorynych.Tests")),
+                    ["--filter", $"FullyQualifiedName~{nameof(NativeDialogueOfflineReader)}"])
+                {
+                    UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir,
+                };
+                info.Environment[ColdDialogueDirectory] = Path.GetFileName(dir);
+                using var process = Process.Start(info)!;
+                try { await process.WaitForExitAsync(ct); }
+                finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+                Assert.AreEqual(0, process.ExitCode);
+                CollectionAssert.AreEqual(expected, File.ReadAllLines(Path.Combine(dir, "offline.txt")));
+            }
+            else if (echo)
+            {
+                await Emit(rpc, """{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+                await LinkHarness.Until(() => ingress.Capture(Session)?.End.Position == 17, "advance").WaitAsync(ct);
+                Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+                Assert.IsNull(SessionFeed.ReadDialogue(scope, store));
+            }
+            else
+            {
+                using var db = StorageDatabase.Open(path);
+                StorageDatabase.Execute(db, """
+                    CREATE TRIGGER abort_save AFTER UPDATE ON native_dialogue_v1
+                    BEGIN SELECT RAISE(ABORT,'abort_save'); END
+                    """);
+                Assert.ThrowsExactly<IOException>(() =>
+                    store.SaveDialogueData(scope, token, cold.Checkpoint, data.Digest, different));
+                Assert.AreEqual(data, store.ReadDialogueData(scope));
+                StorageDatabase.Execute(db, "DROP TRIGGER abort_save");
+                StorageDatabase.Execute(db, "UPDATE native_dialogue_v1 SET inputs='[]'");
+                Assert.IsNull(SessionFeed.ReadDialogue(scope, store));
+            }
         }
-        else Assert.AreEqual(before, observer.Rows.Count());
+        else
+        {
+            Assert.IsNull(SessionFeed.ReadDialogue(scope, store));
+            Assert.AreEqual(before, observer.Rows.Count());
+        }
         Assert.AreEqual(1, prompts);
         Assert.AreEqual(1, inserts);
     }

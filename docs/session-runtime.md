@@ -577,9 +577,38 @@ unidentified echoes refuse replay before output. Neither binding proves
 consumption. A conductor-owned end marker can supply live idle while the
 corresponding native state advances the source position.
 
-The input list survives reopening the capture database on the same feed
-only. A fresh conductor cannot reconstruct it from capture. The production
-reader, journal, receipts and provider dispatch policy are unchanged.
+### Explicit historical dialogue checkpoint
+
+[SaveDialogueAsync](../src/Gorynych.Service/SessionFeed.NativeDialogue.cs)
+is a separate opt-in experiment on the current NativeWriter. It requires a
+verified base and tail, a continuous feed on the same route, a native
+acknowledgement for every prompt, and successful reconstruction of the
+dialogue. A Steer without an echo can retain its published service identity
+with an unknown native ID. Only a unique scoped Handed receipt can supply
+that native ID. The receipt remains authoritative for retry and settlement.
+
+The writer freezes the ordered blocks, entity offsets, service IDs, input
+kinds and known native IDs. All full reads, projection and hashing happen
+outside the feed gate. Under the gate it checks the input list identity
+and publication frontier. A separate SQLite transaction checks the route
+token, checkpoint, prior input digest and database budget before replacing
+one row per scope in `native_dialogue_v1`. The table is created only on an
+explicit save. A failed transaction leaves the previous record intact.
+
+ReadDialogue is an offline projection. It checks the stored inputs against
+the adapter and the verified graph including root, connection and position.
+A later checkpoint, missing record or inconsistent content returns no
+dialogue. The checksum detects accidental inconsistency and does not
+authenticate the database. A save is a historical prefix even when its
+native cursor still matches. Service-only publication may have continued
+since then. There is no automatic save on dispatch or crash recovery of
+inputs after the last save.
+
+The multi-block fixture revokes the writer and starts a fresh test process
+with only the capture directory. It compares reconstructed message IDs,
+block order and tool states against the original client trace. This reader
+has no live subscription, dispatch or retry authority. Ordinary resume,
+journal retention, coordination receipts and the capture loop are unchanged.
 
 ## Evidence of steering consumption (#207)
 
