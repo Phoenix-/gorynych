@@ -6,7 +6,7 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
-    sealed record RuntimeInsertOrigin : InsertOrigin;
+    internal sealed record RuntimeInsertOrigin : InsertOrigin;
 
     /// <summary>
     /// Insert into an attached session without permission to start a turn. Keys are

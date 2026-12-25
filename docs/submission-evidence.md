@@ -99,7 +99,7 @@ replay row. Journal trim and Replace cannot settle pending work.
 [SqliteInputQueue](../src/Gorynych.Service/SqliteInputQueue.cs) is an internal
 storage experiment. Only tests instantiate it. Opening the queue explicitly
 creates hosted_inputs in the supplied service database. There is no startup
-migration, connection to either face, or change to prompt receipts.
+migration, production connection to either face, or change to prompt receipts.
 
 The caller supplies the authorized local root, immediate session, stable
 incarnation and actor. The envelope is opaque UTF-8. Its owner must include
@@ -137,4 +137,45 @@ would need a separate retention decision.
 SQLite backup without transcripts, two independent writers, a simulated
 clock and trigger failures after updates. They exercise database recovery
 boundaries. The face replacement test above still demonstrates the existing
-loss until the queue is connected.
+loss in the default configuration.
+
+## AHP and Runtime restart experiment
+
+[HostedQueueSurvivesFaceAndColdServiceRestart](../tests/Gorynych.Tests/AhpFaceTests.HostedQueue.cs)
+connects a Microsoft AHP 1.0 WebSocket client to a passive test face.
+An internal option supplies the fixture. The ordinary face continues to
+use its existing queue. The test persists the serialized pending action
+before echoing it and replays it through the package reducer on load.
+Only the latest steering entry fits in the 1.0 snapshot. Raw order still
+contains s1, edited q1 and s2. The two steers have identical text.
+
+An explicit test driver claims s1 and sends the stored input through
+Conductor.InsertMessageAsync with promptRequired and the reserved service
+message ID. It uses no second prompt receipt. Three runs separate the
+following boundaries.
+
+| Observation | Durable state for s1 after recovery |
+| --- | --- |
+| Injection followed by a committed handoff | Handed |
+| Injection observed by Runtime, reply deliberately withheld from storage | Claimed |
+| Scripted adapter reports an unknown outcome | Claimed |
+
+Each run replaces the face while another client holds a turn open. Then
+it completes the turn, disposes the service and starts a fresh Conductor
+on a SQLite backup without transcripts, native capture or host cursors.
+The scripted producer retains its native history. Both reconnects recover
+the edited queue and steering mirror. Neither reconnect starts work.
+The driver cannot claim s1 again or take s2 as a queued prompt. It
+explicitly claims q1 and calls Conductor.PromptAsync using the attached
+face client. The journal contains the reserved message ID and edited
+text. Total producer traffic is one steer and three prompts (setup,
+original work and edited q1).
+
+This establishes recovery for one actor, a fixed chat incarnation and
+text input. The fixture runs synchronous storage under the face gate,
+rejects removals and reordering, and delegates scheduling to the test.
+It does not emulate a process kill, test provider consumption or decide
+when a handed entry should disappear. Production integration still needs
+ordered I/O outside the face gate, verified actor and route identity,
+model and attachment handling, live reconciliation and consumption
+evidence. The experiment gives no authority to retry a recovered claim.
