@@ -189,7 +189,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 jetbrains.Remove("air");
                 if (jetbrains.Count == 0) meta.Remove("jetbrains");
             }
-            if (name == "codex-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
+            if (name is "codex-acp" or "claude-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)

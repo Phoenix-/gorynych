@@ -163,12 +163,15 @@ public sealed class CodexAcpV2Tests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    [DataRow(true, true)]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("claude-acp", false, true)]
+    [DataRow("claude-acp", true, true)]
+    [DataRow(Name, false, false)]
+    [DataRow(Name, true, false)]
+    [DataRow(Name, false, true)]
+    [DataRow(Name, true, true)]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedV2JournalsASteerIntoANativeTurnOnce(bool echoBeforeResult, bool ids)
+    public async Task HostedV2JournalsASteerIntoANativeTurnOnce(string adapterName, bool echoBeforeResult, bool ids)
     {
         const string session = "codex-root";
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -184,12 +187,13 @@ public sealed class CodexAcpV2Tests
             await Echo(agent, "codex-steer-uuid", "second block");
         }
 
-        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        var native = new ScriptedAdapter(adapterName, async (agent, req, _) =>
         {
             switch (req.Method)
             {
                 case "initialize":
                     var init = Initialize(steering: true);
+                    init["info"]!["name"] = adapterName;
                     if (ids)
                     {
                         Assert.IsTrue((bool?)req.Params?["capabilities"]?["_meta"]?["gorynych/steeringMessageId"] == true);
@@ -220,7 +224,7 @@ public sealed class CodexAcpV2Tests
         await using var service = hosts.Conductor(TestDirs.New(), adapter);
         hosts.Service = service;
 
-        await using var client = await TestClient.ConnectAsync(service, agent: Name);
+        await using var client = await TestClient.ConnectAsync(service, agent: adapterName);
         await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
             new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [] }, ct);
         var agent = native.Current!;
@@ -234,6 +238,7 @@ public sealed class CodexAcpV2Tests
              "_meta":{"steering":{"idleBehavior":"promptRequired"}}}
             """), ct);
         Assert.AreEqual("injected", (string?)result?["outcome"]);
+        Assert.IsNull(result?["_meta"]?["gorynych/steeringMessageId"]);
         if (!echoBeforeResult) await SteerEcho(agent);
 
         var dropped = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, Row("""
