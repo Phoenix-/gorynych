@@ -17,6 +17,8 @@ public sealed partial class Conductor
         if (Draining) throw Restarting();
         if (chat.Root != chat.Session || !client.IsV2 || client.Rpc.IsClosed) return null;
         ct.ThrowIfCancellationRequested();
+        using var dispatch = queue.EnterDispatch(chat);
+        if (dispatch == null) return null;
         var input = queue.Read(chat).SingleOrDefault(r => r.Revision == revision);
         if (input is not { State: InputState.Editable } || input.Actor != actor ||
             input.Kind != kind || input.RetryAfter != retryAfter) return null;

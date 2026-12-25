@@ -41,7 +41,7 @@ public sealed class HostedPendingTests
     }
 
     [TestMethod]
-    public void ColdResumeNeverPromotesAnOlderSteerAfterDismissalExpiryOrDeletion()
+    public async Task ColdResumeNeverPromotesAnOlderSteerAfterDismissalExpiryOrDeletion()
     {
         var path = Path.Combine(TestDirs.New(), "gorynych.db");
         var clock = new Clock();
@@ -69,6 +69,7 @@ public sealed class HostedPendingTests
         var replacement = queue.Set(Chat, "s1", "actor", InputKind.Steering, "edit", first.Revision)!;
         Assert.AreEqual(replacement.Revision, Resume().SteeringSlot);
         var other = queue.Set(Next, "s1", "actor", InputKind.Steering, "new")!;
+        await queue.DrainAsync(Chat, CancellationToken.None);
         Assert.IsTrue(queue.Retire(Chat));
         Assert.IsEmpty(Resume().Ordered);
         Assert.IsNull(queue.Set(Chat, "s1", "actor", InputKind.Steering, "stale"));

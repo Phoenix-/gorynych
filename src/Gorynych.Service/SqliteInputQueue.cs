@@ -29,7 +29,7 @@ internal sealed partial class SqliteInputQueue
         TimeProvider? clock = null, int maxReceipts = 8192, int chatEntries = 1024,
         long chatBytes = 8 * 1024 * 1024, int chatReceipts = 2048)
     {
-        this.path = path;
+        this.path = Path.GetFullPath(path);
         global = Budget.Create(maxEntries, maxBytes, maxReceipts);
         perChat = Budget.Create(chatEntries, chatBytes, chatReceipts);
         this.clock = clock ?? TimeProvider.System;
@@ -54,6 +54,7 @@ internal sealed partial class SqliteInputQueue
             """);
         InitializeSources(db);
         InitializeRetention(db);
+        InitializeDrain(db);
     }
 
     const string Scope = "root=$root AND session=$session AND incarnation=$incarnation";
@@ -68,7 +69,7 @@ internal sealed partial class SqliteInputQueue
 
     // One immediate transaction serializes competing services, including budget
     // checks. No external I/O or callbacks to producers inside this transaction.
-    T Access<T>(InputChat chat, bool write, Func<SqliteCommand, List<HostedInput>, T> action)
+    T Transaction<T>(InputChat chat, bool write, Func<SqliteCommand, T> action)
     {
         using var db = write ? StorageDatabase.Open(path) : StorageDatabase.OpenReadOnly(path);
         using var tx = db.BeginTransaction(deferred: !write);
@@ -83,6 +84,14 @@ internal sealed partial class SqliteInputQueue
         cmd.Parameters.AddWithValue("$root", Key(chat.Root));
         cmd.Parameters.AddWithValue("$session", Key(chat.Session));
         cmd.Parameters.AddWithValue("$incarnation", Key(chat.Incarnation));
+        var result = action(cmd);
+        tx.Commit();
+        return result;
+    }
+
+    T Access<T>(InputChat chat, bool write, Func<SqliteCommand, List<HostedInput>, T> action) =>
+        Transaction(chat, write, cmd =>
+    {
         cmd.CommandText = $"""
             SELECT revision,pending,actor,kind,envelope,state,attempt,service_id,digest,native_id,retry_after,
                    source,proof_id,route,hidden.revision IS NOT NULL
@@ -102,10 +111,8 @@ internal sealed partial class SqliteInputQueue
                     r.IsDBNull(11) ? null : new(Enum.Parse<InputProofKind>(r.GetString(11)), r.GetString(12)),
                     r.IsDBNull(13) ? null : Guid.ParseExact(r.GetString(13), "D"), r.GetBoolean(14)));
         }
-        var result = action(cmd, rows);
-        tx.Commit();
-        return result;
-    }
+        return action(cmd, rows);
+    });
 
     // Read includes dismissed and terminal receipts only when explicitly requested.
     internal HostedInput[] Read(InputChat chat, bool receipts = false) =>
@@ -122,8 +129,7 @@ internal sealed partial class SqliteInputQueue
         if (Utf8.GetByteCount(envelope) > Math.Min(global.Bytes, perChat.Bytes)) throw new IOException("Input exceeds queue budget");
         return Access<HostedInput?>(chat, true, (cmd, rows) =>
         {
-            cmd.CommandText = $"SELECT 1 FROM hosted_retired_chats WHERE {Scope}";
-            if (cmd.ExecuteScalar() != null) return null;
+            if (Closing(cmd)) return null;
             var old = rows.SingleOrDefault(r => r.Id == id);
             if (old is not null)
             {
@@ -183,6 +189,7 @@ internal sealed partial class SqliteInputQueue
         string? retryAfter = null) =>
         Access<HostedInput?>(chat, true, (cmd, rows) =>
         {
+            if (Closing(cmd)) return null;
             var row = rows.SingleOrDefault(r => r.Revision == revision);
             if (row is not { State: InputState.Editable } || row.Kind != operation ||
                 row.RetryAfter != retryAfter) return null;

@@ -112,7 +112,7 @@ public sealed class SqliteInputQueueRetentionTests
     }
 
     [TestMethod]
-    public void RetirementFencesOldWritersAndCascadesOnlyThisIncarnation()
+    public async Task RetirementFencesOldWritersAndCascadesOnlyThisIncarnation()
     {
         var path = Database();
         var old = new SqliteInputQueue(path);
@@ -125,6 +125,7 @@ public sealed class SqliteInputQueueRetentionTests
         var other = Claim(old, "second").Claim!;
         Assert.IsTrue(old.ProviderConsumed(Chat, other.Attempt, other.ServiceMessageId, "receipt"));
         var keep = old.Set(Next, "s", "actor", row.Kind, "body")!;
+        await old.DrainAsync(Chat, CancellationToken.None);
         Assert.IsTrue(new SqliteInputQueue(path).Retire(Chat));
         Assert.IsFalse(old.Retire(Chat));
         Assert.IsNull(old.Set(Chat, "s", "actor", row.Kind, "body"));
@@ -139,7 +140,7 @@ public sealed class SqliteInputQueueRetentionTests
     }
 
     [TestMethod]
-    public void FailedDismissalAndRetirementRollBackDispositionAndFence()
+    public async Task FailedDismissalAndRetirementRollBackDispositionAndFence()
     {
         var path = Database();
         var q = new SqliteInputQueue(path);
@@ -152,10 +153,12 @@ public sealed class SqliteInputQueueRetentionTests
                 BEGIN SELECT RAISE(ABORT,'purge'); END;
                 """);
         Assert.ThrowsExactly<SqliteException>(() => q.Dismiss(Chat, "actor", row.Revision, row.Claim!.Attempt));
+        await q.DrainAsync(Chat, CancellationToken.None);
         Assert.ThrowsExactly<SqliteException>(() => q.Retire(Chat));
         Assert.AreEqual(row, q.Read(Chat, out var latest).Single());
         Assert.AreEqual(row.Revision, latest);
-        Assert.IsNotNull(q.Set(Chat, "new", "actor", row.Kind, "body"));
+        Assert.IsNull(q.Set(Chat, "new", "actor", row.Kind, "body"));
+        Assert.AreEqual(Chat, q.ClosingChats().Single());
     }
 
     [TestMethod]
@@ -203,7 +206,12 @@ public sealed class SqliteInputQueueRetentionTests
         var q = new SqliteInputQueue(path);
         var writer = new SqliteInputQueue(path);
         using var start = new ManualResetEventSlim();
-        var retire = Task.Run(() => { start.Wait(); return q.Retire(Chat); });
+        var retire = Task.Run(async () =>
+        {
+            start.Wait();
+            await q.DrainAsync(Chat, CancellationToken.None);
+            return q.Retire(Chat);
+        });
         var create = Task.Run(() => { start.Wait(); return writer.Set(Chat, "s", "actor", InputKind.Steering, "body"); });
         start.Set();
         await Task.WhenAll(retire, create);

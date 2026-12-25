@@ -63,15 +63,52 @@ database without a recorded head returns null until a new Steer revision
 commits. Never infer the head from surviving rows. Older experimental readers
 do not know how to hide dismissed entries. Use matching readers on this DB.
 
-Retire(chat) inserts a permanent fence and removes that incarnation's head,
-inputs, proofs, source bindings, early observations and dismissal markers
-atomically. It returns false for a repeated retirement. Even a previously
-opened queue cannot create new input for a retired incarnation. The owner
-must stop admission, drain in-flight dispatch and resolve independent
-obligations first. Closing a connection, archiving, trimming history or
-calling SessionStore.Remove alone does not retire the chat. The queue
-manages envelope bytes only. External attachment lifetime belongs to the
-owner.
+## Permanent retirement
+
+[The dispatch barrier](../src/Gorynych.Service/SqliteInputQueue.Drain.cs)
+coordinates services sharing a local database. The owner chooses an exact
+root, session and incarnation. Ordinary disconnect, archive, history trim
+and SessionStore.Remove alone do not retire it.
+
+1. At the irreversible decision call BeginDrain(chat). It returns true for
+   the first transition only. The SQLite write serializes with Set and
+   TryClaim. After commit neither new submissions nor new claims can win.
+   Earlier claims may still send and settle. IsClosing includes retired chats.
+2. Await DrainAsync(chat, ct) outside lifecycle locks needed by dispatch.
+   This also starts the drain if needed. The hosted dispatch path holds a
+   shared file handle through validation, claim, external I/O and settlement.
+   An exclusive open proves that earlier dispatches have exited. Persist
+   this observation before returning. Waiting holds no SQLite transaction.
+   Cancellation never reopens admission. A cancelled wait can be retried.
+3. Check independent obligations before calling Retire(chat). A successful
+   drain proves dispatch has exited, even if its answer was lost. It cannot
+   establish provider completion. Late evidence may still settle before
+   retirement. If the owner needs an outstanding result it must retain the
+   incarnation. Retire returns false without a completed drain or if already
+   retired. It atomically replaces the drain with a permanent fence and
+   deletes that incarnation's inputs, mirror head, proofs, source bindings,
+   early observations and dismissal markers. The owner handles attachments.
+
+ClosingChats(prefix) returns both waiting and drained incarnations until
+retirement. The prefix is literal and case sensitive. On startup the owner
+must verify the identity and deletion decision, repeat the wait and check
+its obligations. Discovery cannot recover a crash before BeginDrain commits.
+The lifecycle owner must retain the incarnation across that boundary.
+
+All dispatchers must participate in this protocol and use the same local
+database path with OS file sharing locks enabled. Keep the empty lease
+file in the adjacent .hosted-dispatch directory stable. Removing or replacing
+it while a process may hold a handle can split the lock. Process termination
+releases handles without expiring any attempt or changing delivery evidence.
+A stale dispatch that acquires a handle after the exclusive check still has
+to pass the durable admission gate.
+
+[Barrier tests](../tests/Gorynych.Tests/SqliteInputQueueDrainTests.cs)
+cover two dispatchers, cancellation, recovery, competing owners and forced
+termination of an isolated test worker while holding a claim.
+[Hosted dispatch tests](../tests/Gorynych.Tests/ClientV2FaceTests.HostedInput.cs)
+exercise a delayed injection, loss of the host and a failed settlement
+through a conductor restart.
 
 ## Experimental budgets
 

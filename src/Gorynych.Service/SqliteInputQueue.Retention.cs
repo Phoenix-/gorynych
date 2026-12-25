@@ -94,8 +94,10 @@ internal sealed partial class SqliteInputQueue
 
     // Owner has drained dispatch and permanently closed this incarnation's
     // obligations. Fence stale writers even if no input was ever recorded.
-    internal bool Retire(InputChat chat) => Access(chat, true, (cmd, _) =>
+    internal bool Retire(InputChat chat) => Transaction(chat, true, cmd =>
     {
+        cmd.CommandText = $"DELETE FROM hosted_input_drains WHERE {Scope} AND drained=1";
+        if (cmd.ExecuteNonQuery() == 0) return false;
         cmd.CommandText = """
             INSERT INTO hosted_retired_chats(root,session,incarnation) VALUES($root,$session,$incarnation)
             ON CONFLICT(root,session,incarnation) DO NOTHING

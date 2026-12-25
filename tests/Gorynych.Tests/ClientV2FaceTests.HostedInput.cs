@@ -12,7 +12,10 @@ public sealed partial class ClientV2FaceTests
     [DataRow(false)]
     [DataRow(true)]
     [DataRow(false, true)]
-    public async Task HostedInputUsesOnlyTheWinningClaimAcrossHostLoss(bool loseReply, bool failSettlement = false)
+    [DataRow(false, false, true)]
+    [DataRow(true, false, true)]
+    [DataRow(false, true, true)]
+    public async Task HostedInputUsesOnlyTheWinningClaimAcrossHostLoss(bool loseReply, bool failSettlement = false, bool drain = false)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var ct = limit.Token;
@@ -114,6 +117,14 @@ public sealed partial class ClientV2FaceTests
                         BEGIN SELECT RAISE(ABORT,'settlement interrupted'); END;
                         """);
                 }
+                var draining = drain ? other.DrainAsync(chat, ct) : Task.CompletedTask;
+                if (drain)
+                {
+                    Assert.IsTrue(queue.IsClosing(chat));
+                    Assert.IsFalse(draining.IsCompleted);
+                    Assert.IsFalse(queue.Retire(chat));
+                    Assert.IsNull(queue.Set(chat, "late", "actor", steering.Kind, steering.Envelope));
+                }
                 if (loseReply) await hosts.KillAsync(name);
                 else release.TrySetResult();
                 if (failSettlement)
@@ -130,6 +141,7 @@ public sealed partial class ClientV2FaceTests
                     Assert.AreEqual(loseReply ? Conductor.InsertOutcome.Uncertain : Conductor.InsertOutcome.Injected,
                         result?.Steering?.Outcome);
                 }
+                await draining.WaitAsync(ct);
                 if (!loseReply)
                 {
                     Assert.HasCount(2, feed.Journal.ReadAll().Where(r => (string?)r["messageId"] == sent.ServiceMessageId));
@@ -163,6 +175,12 @@ public sealed partial class ClientV2FaceTests
         Assert.IsNull(await Dispatch(cold, recovered, queued));
         Assert.AreEqual(1, prompts);
         Assert.AreEqual(2, steers);
+        if (drain)
+        {
+            Assert.AreEqual(chat, recovered.ClosingChats().Single());
+            Assert.IsTrue(recovered.Retire(chat));
+            Assert.IsEmpty(recovered.Read(chat, true));
+        }
         Assert.IsEmpty(Directory.GetFiles(dir, "*.prompt-receipts.json", SearchOption.AllDirectories));
     }
 }
