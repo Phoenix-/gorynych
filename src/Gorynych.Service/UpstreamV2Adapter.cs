@@ -100,6 +100,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 {
     // Observe before echo suppression and legacy conversion. This tap carries no authority
     // to commit, submit or acknowledge input. No payload copy on the normal path.
+    internal NativeIngress? Ingress { get; private init; }
+    internal (int Entries, int Bytes) Retention
+    {
+        init => Ingress = new NativeIngress(value.Entries, value.Bytes);
+    }
     internal Action<NativeSessionUpdate>? ObserveNative { get; init; }
     internal Hosts.NativeHostShadow? Shadow { get; init; }
     internal Action<NativePromptBinding>? ObserveBinding { get; init; }
@@ -327,7 +332,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var sessionId = (string)parameters["sessionId"]!;
         if (v2Steering) await FinishSteerBufferAsync(session);
         var replay = session.BeginReplay();
-        if (name == "codex-acp" || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
+        if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
         var opening = openSessions.TryAdd(sessionId, 0);
@@ -598,11 +603,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var session = Session(id);
         var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.Reopening;
         var subscription = Shadow?.Current;
-        if (ObserveNative is not null || ObserveBinding is not null || subscription is not null)
+        if (Ingress is not null || ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {
             var observedOwner = batch is null ? owner : batch.Owner(id);
             var (history, interval) = session.ObserveInterval(update, ownerReplaying, subscription?.Attachment,
                 batch?.IsHistory(id, update));
+            Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
             subscription?.Publish(new(id, observedOwner, update.DeepClone().AsObject())
             {
                 History = history, ForegroundInterval = interval,

@@ -50,6 +50,26 @@ The optional observer receives an isolated copy. It has no durable authority,
 does not identify the immediate parent of a nested child and cannot substitute
 for an independent producer trace. Do not feed both views to a client.
 
+### Connection-local retention
+
+[NativeIngress](../src/Gorynych.Service/NativeIngress.cs) is an opt-in
+window on a single upstream connection. It freezes patches before legacy
+projection. The row count and UTF-8 payload budget cover all routed sessions
+on that connection. A read selects a root and its children. Each caller
+gets independent JSON nodes. A cursor identifies the connection, root and
+position in the shared stream.
+
+A cursor for another connection or root, a future position, an evicted
+prefix or an oversized patch requires a new base. The read returns a gap
+and no patches. Eviction on another route can also cause a conservative
+gap. Only resume at the returned position with a corresponding fresh base.
+A read without a cursor starts at position zero. It cannot certify coverage
+before this adapter began receiving events.
+
+This window is local to the adapter and exercised by tests only. It has no
+host acknowledgement, durable checkpoint or snapshot acquisition yet.
+No production client or spawn writer consumes it.
+
 ### Implemented comparison path
 
 The adapter can expose `NativeSessionUpdate` observations to an in-process
