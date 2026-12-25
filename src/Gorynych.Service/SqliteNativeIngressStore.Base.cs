@@ -69,16 +69,8 @@ internal sealed partial class SqliteNativeIngressStore
                 active.Connection == end.Connection && active.Position > end.Position)
                 return NativeCommitResult.Conflict;
 
-            if (actual != null) Retire(cmd);
             cmd.Parameters.AddWithValue("$snapshot", json);
-            cmd.CommandText = """
-                INSERT INTO native_bases(adapter,root,connection,position,host,snapshot)
-                VALUES($a,$r,$c,$n,$h,$snapshot)
-                ON CONFLICT(adapter,root) DO UPDATE SET connection=$c,position=$n,host=$h,snapshot=$snapshot
-                """;
-            cmd.ExecuteNonQuery();
-            WriteCheckpoint(cmd);
-            CheckCapacity(db, tx);
+            ReplaceView(cmd, db, tx, actual != null);
             tx.Commit();
             return NativeCommitResult.Committed;
         }

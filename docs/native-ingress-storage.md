@@ -49,9 +49,41 @@ prove provenance.
 
 The constructor creates the additional tables on older capture databases.
 Existing checkpoint-only streams need no rewrite. Archives count against
-the same budget. They have no automatic purge. Copying a large tail can
+the same budget. Automatic eviction is opt-in. Copying a large tail can
 increase transient WAL usage and time under the writer lock. See the
 [capacity policy](native-cut-storage.md#background-capture-experiment).
+
+### Optional archive eviction experiment
+
+An offline owner can opt in by passing the same positive
+`replacementReserveBytes` and `maxBytes` to **every** writer on a disposable
+capture database. The default reserve is zero and preserves all archives.
+No service flag enables eviction. Back up diagnostic evidence before opting in.
+
+- The hard bound remains page_count times page_size. Ordinary patches and
+  diagnostic tail writes additionally leave the reserve available, counting
+  reusable freelist pages as available space. Route registration uses the
+  hard bound so a replacement host can attach. Revocation stays exempt.
+- Under pressure, remove the oldest retired view across all roots by local
+  row ID, together with its patches and ranges. An ID can be reused after
+  eviction. Never use it as an external cursor. Active roots, diagnostic
+  tails and coordination data are outside the eviction set.
+- A validated replacement can spend the reserve. If an attempted installation
+  crosses the hard bound, roll back to the installation savepoint, free old
+  archives and retry. When even the previous live view cannot be archived,
+  replace it directly in the same transaction. This can leave no historical
+  diagnostic copy. The new base is subject to the same fence and checkpoint
+  rules. An oversized replacement or I/O failure rolls back the evictions too.
+- After spending the reserve, ordinary growth can remain blocked until a
+  smaller replacement or a budget increase. There is no guarantee that an
+  arbitrary replacement fits. An ordinary batch that crosses the hard bound
+  fails without a retry, even if deleting archives first could have helped.
+  Free pages are reused without VACUUM. A lower
+  limit than the existing file size needs separate offline maintenance.
+  Retrying and deleting under the writer lock can increase WAL and latency.
+
+See [archive pressure tests](../tests/Gorynych.Tests/NativeArchiveBudgetTests.cs)
+and [the workload measurements](native-proof-cost.md).
 
 ## Reading one consistent view
 

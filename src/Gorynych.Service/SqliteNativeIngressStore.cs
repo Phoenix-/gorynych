@@ -23,9 +23,12 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
         if (pages > maxBytes / size) throw new CapacityExceededException();
     }
 
-    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024)
+    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024, long replacementReserveBytes = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(replacementReserveBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(replacementReserveBytes, maxBytes);
+        this.replacementReserveBytes = replacementReserveBytes;
         this.maxBytes = maxBytes;
         this.path = path;
         using var db = StorageDatabase.Open(path);
@@ -193,7 +196,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 patch.Value = patches[i];
                 cmd.ExecuteNonQuery();
             }
-            CheckCapacity(db, tx);
+            FinishWrite(db, tx);
             tx.Commit();
             return NativeCommitResult.Committed;
         }
