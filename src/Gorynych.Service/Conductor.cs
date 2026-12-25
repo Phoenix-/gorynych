@@ -1929,6 +1929,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 flag.TryGetValue<bool>(out var expanded) && expanded &&
                 UpdateMetadata.Text(update["sessionUpdate"]) is "agent_message_chunk" or "agent_thought_chunk" &&
                 host.IsUpstreamV2(source) && !feed.IsHistoryImport(source);
+            var publication = root is null && options.AcpV2 && @params["_meta"]?[NativePublication.Key] is JsonObject step
+                && !feed.IsHistoryImport(source) ? host.BindPublication(sessionId, source, step) : null;
             JsonObject? nativeEntity = null;
             if (@params["_meta"]?[UpstreamV2Connection.NativeEntity] is JsonObject entity && host.IsUpstreamV2(source))
             {
@@ -1943,7 +1945,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         host.RouteOf(feed.SessionId)?.Rpc == source &&
                         (update["_meta"]?[GorynychProtocol.MetaHostSeq] is not JsonValue sequence ||
                             sequence.TryGetValue<string>(out var number) && feed.TakeFromHost(number)))
-                        await feed.PublishNativeEntityAsync(sessionId, nativeEntity);
+                        await feed.PublishNativeEntityAsync(sessionId, nativeEntity, publication);
                     return;
                 }
             }
@@ -1976,7 +1978,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (currentSnapshot || liveState || !feed.CollectReplay(update, source?.NotificationFrameBytes ?? 0))
                     await feed.PublishAsync(update, except: null, () => { }, journal: !currentSnapshot,
-                        stateSource: source, historical: historical, tolerateJournalFailure: true, nativeEntity: nativeEntity, legacyOnly: legacyOnly);
+                        stateSource: source, historical: historical, tolerateJournalFailure: true, nativeEntity: nativeEntity, legacyOnly: legacyOnly, publication: publication);
                 return;
             }
             if (options.Hosts is null && feed.HasSteeringInFlight
@@ -2033,7 +2035,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (activityMeta.Remove(GorynychProtocol.MetaUpstreamForeground, out var snapshot) && options.AcpV2 &&
                     source is not null && snapshot is JsonObject upstream)
-                    await feed.ObserveUpstreamForegroundAsync(upstream, source, ReportBackground, host.IsUpstreamV2(source));
+                    await feed.ObserveUpstreamForegroundAsync(upstream, source, ReportBackground, host.IsUpstreamV2(source), publication);
                 else ReportBackground();
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground, source); ObserveStrict(); }
@@ -2125,7 +2127,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!feed.IsRepeatedTitle(update))
             {
                 feed.CaptureTurnText(update);
-                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true, nativeEntity: nativeEntity, legacyOnly: legacyOnly);
+                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true, nativeEntity: nativeEntity, legacyOnly: legacyOnly, publication: publication);
             }
             if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
             SetMark(feed, mark);

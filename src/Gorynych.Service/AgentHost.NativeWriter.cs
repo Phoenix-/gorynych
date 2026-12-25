@@ -10,6 +10,7 @@ public sealed partial class AgentHost
 
     void InvalidateRouteLocked(string root, HostLink link)
     {
+        publicationRoutes?.Remove(root);
         steeringSources?.Remove(root);
         captureAttempts?.Remove(root);
         if (nativeWriters?.Remove(root, out var writer) == true) writer.End();
@@ -95,6 +96,23 @@ public sealed partial class AgentHost
         {
             await ended.Task.ConfigureAwait(false);
             store.ChangeRoute(new(scope, token, null));
+        }
+
+        // Only used by the isolated runtime experiment. Read no SQLite data
+        // inside either lock. Revalidate the local writer at tail registration.
+        internal Task<bool> TryReplayAsync(SessionFeed feed, ClientConnection target, SessionOpenTiming timing,
+            CancellationToken ct) => feed.TryReplayNativeAsync(target, scope, store, s => Published(feed, s), link.Rpc, timing, ct);
+
+        NativeIngress.Cursor? Published(SessionFeed feed, NativeScope requested)
+        {
+            lock (host.linksGate)
+            {
+                if (requested != scope || !Current() || host.RouteOf(scope.Root) != link ||
+                    host.publicationRoutes?.GetValueOrDefault(scope.Root) is not { } identity)
+                    return null;
+                var cursor = feed.PublishedOn(identity);
+                return cursor?.Connection == link.NativeConnectionId ? cursor : null;
+            }
         }
 
         // Explicit experiment only. The diagnostic loop has no installer.

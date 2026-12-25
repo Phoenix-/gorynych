@@ -80,6 +80,10 @@ internal sealed partial class SessionFeed
     void BufferReplayTail(JsonNode update, JsonObject? model, bool history = false, ClientConnection? except = null,
         bool? v2 = null, bool nonIdleOnly = false, Func<ClientConnection, bool>? noticeTo = null, string? nativeTarget = null)
     {
+        // A service-owned input or an imported compatibility row cannot
+        // be reconstructed from the native stream alone.
+        if (nativeTarget is null && v2 != false && (history || v2 is null && noticeTo is null))
+            BreakPublication();
         lock (clientsGate)
         {
             ReplayRow? row = null;

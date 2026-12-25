@@ -35,6 +35,7 @@ internal sealed partial class NativeIngress
     internal sealed record ReplaySlice(Cursor End, IReadOnlyList<NativeSessionUpdate> History);
     sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
     {
+        internal PublicationStep? Step { get; set; }
         internal string? Boundary { get; init; }
         internal long? AcceptedAt;
         internal bool AcceptedReplay => AcceptedAt.HasValue;
@@ -96,15 +97,21 @@ internal sealed partial class NativeIngress
         return null;
     }
 
-    internal NativeIngress(int maxEntries, int maxBytes)
+    // Test opt-in. Unlike the rolling cut reducer, this retains only one
+    // predecessor per tracked root even after the cut exceeds its budget.
+    internal sealed record PublicationStep(long After, Cursor Next);
+    readonly Dictionary<string, long>? publicationPositions;
+
+    internal NativeIngress(int maxEntries, int maxBytes, bool trackPublication = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        if (trackPublication) publicationPositions = new(StringComparer.Ordinal);
         this.maxEntries = maxEntries;
         this.maxBytes = maxBytes;
     }
 
-    internal void Append(NativeSessionUpdate update)
+    internal PublicationStep? Append(NativeSessionUpdate update)
     {
         // Freeze before the projection can mutate the patch. No external callbacks or I/O.
         string json;
@@ -112,9 +119,9 @@ internal sealed partial class NativeIngress
         catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException)
         {
             Retain(update, null, "serialization");
-            return;
+            return null;
         }
-        Retain(update, json);
+        return Retain(update, json)?.Step;
     }
 
     // A close and reopen can reuse every entity ID on the same connection.
@@ -265,6 +272,15 @@ internal sealed partial class NativeIngress
                 if (marker.ReplayEnd != null || marker.AcceptedReplay) resumes.Remove(owner);
                 else marker.ReplayEnd = position + 1;
             }
+            if (publicationPositions is { } positions)
+            {
+                if (boundary != null || entry.History) positions.Remove(owner);
+                else if (positions.TryGetValue(owner, out var after))
+                {
+                    positions[owner] = position + 1;
+                    entry.Step = new(after, new(connection, owner, position + 1));
+                }
+            }
             Observe(entry, update.Update);
             retained.Enqueue(entry);
             bytes += size;
@@ -277,6 +293,7 @@ internal sealed partial class NativeIngress
     {
         resumes.Clear();
         projections.Clear();
+        publicationPositions?.Clear();
         retained.Clear();
         bytes = 0;
         position++;

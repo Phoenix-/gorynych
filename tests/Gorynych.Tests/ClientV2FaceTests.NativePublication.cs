@@ -8,16 +8,54 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
-    [DataRow("claude-acp")]
-    [DataRow("codex-acp")]
-    public async Task NativePublicationLagsDurableCaptureUntilTheHostForwardsThePatch(string name)
+    public void NativePublicationTracksOnlyCreatedRootsAndTheirExactPredecessors()
+    {
+        NativeSessionUpdate Row(string id, string? owner = null) =>
+            new(id, owner, JsonNode.Parse("""{"sessionUpdate":"state_update","state":"idle","background":[]}""")!.AsObject());
+        var disabled = new NativeIngress(4, 4096);
+        disabled.Created(Session, disabled.BeforeNew());
+        Assert.IsNull(disabled.Append(Row(Session)));
+        var stream = new NativeIngress(4, 4096, trackPublication: true);
+        var before = stream.BeforeNew();
+        Assert.IsNull(stream.Append(Row("opening")));
+        stream.Created("opening", before);
+        Assert.IsNull(stream.Append(Row("opening")));
+        stream.Created(Session, stream.BeforeNew());
+        stream.Created("other", stream.BeforeNew());
+        var first = stream.Append(Row(Session))!;
+        Assert.AreEqual(0L, first.After);
+        Assert.AreEqual(3L, first.Next.Position);
+        Assert.AreEqual(0L, stream.Append(Row("other"))!.After);
+        var child = stream.Append(Row("child", Session))!;
+        Assert.AreEqual(Session, child.Next.Root);
+        Assert.AreEqual(3L, child.After);
+        Assert.AreEqual(5L, child.Next.Position);
+        var route = new object();
+        var prior = new NativePublication(route, first);
+        Assert.IsTrue(new NativePublication(route, child).Follows(prior));
+        Assert.IsFalse(new NativePublication(new object(), child).Follows(prior));
+        Assert.IsFalse(new NativePublication(route, child).Follows(null));
+        Assert.IsFalse(prior.Follows(prior));
+        Assert.AreEqual(5L, stream.Append(Row(Session))!.After);
+        stream.Forget("other");
+        Assert.IsNull(stream.Append(Row("other")));
+        stream.BeginReplay(Session);
+        Assert.IsNull(stream.Append(Row(Session)));
+    }
+
+    [TestMethod]
+    [DataRow("claude-acp", "gap")]
+    [DataRow("codex-acp", "reopen")]
+    [DataRow("codex-acp", "service")]
+    [DataRow("claude-acp", "expansion")]
+    public async Task NativePublicationLagsDurableCaptureUntilTheHostForwardsThePatch(string name, string scenario)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
         var scope = new NativeScope(name, Session);
         var path = Path.Combine(TestDirs.New(), "capture.db");
         var store = new SqliteNativeIngressStore(path);
-        var ingress = new NativeIngress(4, 16384);
+        var ingress = new NativeIngress(4, 16384, trackPublication: true);
 
         // Independent source schedule. Repeated state forces eviction while
         // retaining an installable cut. Identical chunks must both survive.
@@ -99,7 +137,7 @@ public sealed partial class ClientV2FaceTests
         var reopened = new SqliteNativeIngressStore(path);
         // Only valid for this closed schedule with a dedicated live witness,
         // known routing, one output per entity patch and a blocked or quiet producer.
-        NativeIngress.Cursor? Published(NativeScope requested)
+        NativeIngress.Cursor? Witness(NativeScope requested)
         {
             var seen = live.RoutedRows.Where(r => r.SessionId == Session &&
                 (r.Update["toolCallId"] != null || r.Update["messageId"] != null)).Select(r => r.Update).ToArray();
@@ -108,7 +146,7 @@ public sealed partial class ClientV2FaceTests
                 if (!JsonNode.DeepEquals(schedule[i], seen[i])) return null;
             return At(opening.Length - 1 + seen.Length);
         }
-        Task<bool> Replay() => feed.TryReplayNativeAsync(target, scope, reopened, Published, null,
+        Task<bool> Replay() => writer.TryReplayAsync(feed, target,
             new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct);
 
         try
@@ -118,7 +156,7 @@ public sealed partial class ClientV2FaceTests
             await LinkHarness.Until(() => Tools(live).Length == 3 && Tools(observer).Length >= 2,
                 "both identical chunks crossed the host").WaitAsync(ct);
             var before = observer.Rows.Count;
-            Assert.AreEqual(At(opening.Length + tail.Length - 1), Published(scope));
+            Assert.AreEqual(At(opening.Length + tail.Length - 1), Witness(scope));
             Assert.AreEqual(baseEnd, reopened.ReadVerifiedView(scope)?.Checkpoint);
             Assert.IsFalse(await Replay(), "capture is behind publication");
             Assert.AreEqual(before, observer.Rows.Count);
@@ -130,7 +168,7 @@ public sealed partial class ClientV2FaceTests
             Assert.HasCount(tail.Length, view.Tail);
             for (int i = 0; i < tail.Length; i++)
                 Assert.IsTrue(JsonNode.DeepEquals(expected[i + 1], view.Tail[i].Update));
-            Assert.AreEqual(At(opening.Length + tail.Length - 1), Published(scope));
+            Assert.AreEqual(At(opening.Length + tail.Length - 1), Witness(scope));
             Assert.IsFalse(await Replay(), "capture is ahead of publication");
             Assert.AreEqual(before, observer.Rows.Count);
         }
@@ -138,7 +176,7 @@ public sealed partial class ClientV2FaceTests
 
         await LinkHarness.Until(() => Tools(live).Length == expected.Length &&
             Tools(observer).Any(r => (string?)r["status"] == "completed"), "published final patch").WaitAsync(ct);
-        Assert.AreEqual(final, Published(scope));
+        Assert.AreEqual(final, Witness(scope));
         var offset = Tools(observer).Length;
         Assert.IsTrue(await Replay());
         await LinkHarness.Until(() => observer.Rows.Any(r => (string?)r["sessionUpdate"] == "replay_complete"),
@@ -151,7 +189,7 @@ public sealed partial class ClientV2FaceTests
         await Emit(correction[0]);
         await LinkHarness.Until(() => live.Rows.Any(r => (string?)r["messageId"] == "m"),
             "initial text chunk").WaitAsync(ct);
-        Assert.AreEqual(At(final.Position + 1), Published(scope));
+        Assert.AreEqual(At(final.Position + 1), Witness(scope));
         foreach (var frame in correction.Skip(1)) await Emit(frame);
         await LinkHarness.Until(() => Tools(live).Any(r => (string?)r["toolCallId"] == "barrier"),
             "barrier after correction").WaitAsync(ct);
@@ -168,7 +206,7 @@ public sealed partial class ClientV2FaceTests
         var restored = NativeIngress.RestoreProjection(cold.Base!, cold.Tail);
         Assert.IsNotNull(restored);
         Assert.IsTrue(restored.Any(row => JsonNode.DeepEquals(row.Update, lastRange.Rows[1].Update)));
-        Assert.AreEqual(last, Published(scope));
+        Assert.AreEqual(last, Witness(scope));
         await LinkHarness.Until(() => Tools(observer).Any(r => (string?)r["toolCallId"] == "barrier"),
             "observer received the live suffix").WaitAsync(ct);
         var replayStart = observer.Rows.Count;
@@ -181,6 +219,52 @@ public sealed partial class ClientV2FaceTests
         Assert.IsEmpty(replayed[0]["content"]!.AsArray());
         Assert.IsTrue(JsonNode.DeepEquals(messages[0], replayed[1]));
         Assert.IsTrue(JsonNode.DeepEquals(messages[1], replayed[2]));
+        // A verified view with matching coordinates alone must never suffice.
+        var markerCount = observer.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete");
+        var host = service.Agent(name);
+        if (scenario == "reopen")
+        {
+            var link = host.RouteOf(Session)!;
+            host.MarkClosed(Session, link.Rpc);
+            host.MarkLive(Session, link.Rpc);
+            await writer.Completion.WaitAsync(ct);
+            Assert.AreSame(link, host.RouteOf(Session));
+            Assert.IsFalse(await Replay());
+            await using var replacement = await AgentHost.NativeWriter.OpenAsync(host, Session, store,
+                store.ReadRoute(scope)!.Value.Token, ct);
+            Assert.IsNotNull(replacement);
+            Assert.AreEqual(last, reopened.ReadVerifiedView(scope)?.Checkpoint);
+            Assert.IsFalse(await replacement.TryReplayAsync(feed, target,
+                new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct));
+        }
+        else if (scenario == "service")
+        {
+            await feed.PublishAsync(JsonNode.Parse("""
+                {"sessionUpdate":"user_message_chunk","messageId":"local","content":{"type":"text","text":"service"}}
+                """)!.AsObject(), null, () => { });
+            Assert.AreEqual(last, reopened.ReadVerifiedView(scope)?.Checkpoint);
+            Assert.IsFalse(await Replay());
+        }
+        else
+        {
+            const string whole = """{"sessionUpdate":"agent_message","messageId":"fresh","content":[{"type":"text","text":"A"},{"type":"text","text":"B"}]}""";
+            // Bypass projection for one real row, or publish it and let the next
+            // entity flush two v1 expansions with no source positions of their own.
+            if (scenario == "gap") ingress.Append(new(Session, null, JsonNode.Parse(whole)!.AsObject()));
+            else await Emit(whole);
+            await Emit("""{"sessionUpdate":"tool_call_update","toolCallId":"last","status":"completed"}""");
+            await LinkHarness.Until(() => Tools(live).Any(r => (string?)r["toolCallId"] == "last"),
+                "last live entity").WaitAsync(ct);
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+            var checkedView = reopened.ReadVerifiedView(scope)!;
+            Assert.AreEqual(At(last.Position + 2), checkedView.Checkpoint);
+            Assert.IsNotNull(NativeIngress.RestoreProjection(checkedView.Base!, checkedView.Tail));
+            Assert.AreEqual(scenario == "expansion", await Replay());
+        }
+        if (scenario != "expansion")
+            Assert.AreEqual(markerCount, observer.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+        Assert.IsFalse(live.Rows.Concat(feed.Journal.ReadModel()).Any(row =>
+            row.ToJsonString().Contains(NativePublication.Key, StringComparison.Ordinal)));
         Assert.AreEqual(0, prompts);
         Assert.AreEqual(0, inserts);
     }

@@ -1536,7 +1536,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="tolerateJournalFailure">For live agent updates: log a journal failure and still deliver the update.</param>
     public async Task PublishAsync(JsonObject update, ClientConnection? except, Action remember, bool journal = true,
         JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false, JsonObject? nativeEntity = null,
-        bool legacyOnly = false)
+        bool legacyOnly = false, NativePublication? publication = null)
     {
         await gate.WaitAsync();
         try
@@ -1598,7 +1598,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             var outgoing = historical ? WithoutHistoricalState(update) : update;
             if (nativeEntity is not null && !historical && !alreadyPublished)
             {
-                await PublishNativeEntityUnderGateAsync(SubagentRouting.SessionOf(update) ?? SessionId, nativeEntity);
+                await PublishNativeEntityUnderGateAsync(SubagentRouting.SessionOf(update) ?? SessionId, nativeEntity, publication);
                 alreadyPublished = true;
             }
             alreadyPublished |= legacyOnly && !historical;
@@ -2191,7 +2191,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source,
-        Action? reportBackground = null, bool negotiated = false)
+        Action? reportBackground = null, bool negotiated = false, NativePublication? publication = null)
     {
         var state = UpdateMetadata.Text(snapshot["state"]);
         await gate.WaitAsync();
@@ -2221,7 +2221,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 var activity = Activity.Snapshot();
                 publishedV2Background = activity["background"]?.DeepClone();
                 publishedV2KnownBackground = activity["backgroundKnown"]?.DeepClone();
-                await SendV2StateUnderGateAsync(native, nativeState: true);
+                try
+                {
+                    await SendV2StateUnderGateAsync(native, nativeState: true);
+                    Published(publication);
+                }
+                catch { BreakPublication(); throw; }
                 return;
             }
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
@@ -2328,23 +2333,28 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         return await SendProjectedV2Async(client, update, target, history, snapshot, batch, native: false, replayed);
     }
 
-    internal async Task PublishNativeEntityAsync(string target, JsonObject entity)
+    internal async Task PublishNativeEntityAsync(string target, JsonObject entity, NativePublication? publication = null)
     {
         await gate.WaitAsync();
         try
         {
-            if (!Retired) await PublishNativeEntityUnderGateAsync(target, entity);
+            if (!Retired) await PublishNativeEntityUnderGateAsync(target, entity, publication);
         }
         finally { gate.Release(); }
     }
 
-    async Task PublishNativeEntityUnderGateAsync(string target, JsonObject entity)
+    async Task PublishNativeEntityUnderGateAsync(string target, JsonObject entity, NativePublication? publication)
     {
-        BufferReplayTail(entity, null, v2: true, nativeTarget: target);
-        foreach (var client in PublishingClients())
-            if (client.IsV2 && (target == SessionId || client.Subagents.RootOf(target) == SessionId))
-                await SendProjectedV2Async(client, entity.DeepClone().AsObject(), target,
-                    history: false, snapshot: false, batch: null, native: true);
+        try
+        {
+            BufferReplayTail(entity, null, v2: true, nativeTarget: target);
+            foreach (var client in PublishingClients())
+                if (client.IsV2 && (target == SessionId || client.Subagents.RootOf(target) == SessionId))
+                    await SendProjectedV2Async(client, entity.DeepClone().AsObject(), target,
+                        history: false, snapshot: false, batch: null, native: true);
+            Published(publication);
+        }
+        catch { BreakPublication(); throw; }
     }
 
     // Per-observer output for a reconciled native stream. The caller chooses one

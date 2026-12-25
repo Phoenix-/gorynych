@@ -691,6 +691,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var session = Session(id);
         var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.Reopening;
         var subscription = Shadow?.Current;
+        NativeIngress.PublicationStep? step = null;
         if (Ingress is not null || ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {
             var observedOwner = batch is null ? owner : batch.Owner(id);
@@ -699,7 +700,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             // _session/read is a separate, possibly filtered or incremental view.
             // Never mix its staged rows into the live connection checkpoint.
             if (batch is null)
-                Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
+                step = Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
             subscription?.Publish(new(id, observedOwner, update.DeepClone().AsObject())
             {
                 History = history, ForegroundInterval = interval,
@@ -729,9 +730,13 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var candidate = owner is not null ? null : steeringMessageIds
             ? steering?.OnIdentifiedUpdate(update, session.CanMatchSteerEcho)
             : steering?.OnRootUpdate(update, session.CanMatchSteerEcho, session.RememberSteerEcho);
-        foreach (var projection in session.Updates(update, emitBackground: owner is null, projectSubagents,
+        foreach (var item in session.Updates(update, emitBackground: owner is null, projectSubagents,
             ownerReopening, classifySteerChunk: candidate is not null, carryNative: batch is null))
         {
+            // Earlier buffered v1 expansions do not own this input position.
+            var projection = step != null && (item.Native != null ||
+                item.Update["_meta"]?[GorynychProtocol.MetaUpstreamForeground] is JsonObject)
+                ? item with { Step = step } : item;
             if (steering is null) await SendProjectionAsync(id, projection);
             else steering.Enqueue(id, projection, candidate);
         }
@@ -747,17 +752,18 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     Task SendProjectionAsync(string sessionId, UpstreamV2Session.ProjectedUpdate projection)
     {
-        var (update, capturePromptId, native, legacyOnly) = projection;
+        var (update, capturePromptId, native, legacyOnly, step) = projection;
         var parameters = new JsonObject { ["sessionId"] = sessionId, ["update"] = update };
         if (capturePromptId is not null)
             parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaBoundReportPrompt] = capturePromptId };
         // Outer metadata travels with the numbered host notification. It never
         // enters the journal, permissions or report capture as tool metadata.
-        if (native is not null || legacyOnly)
+        if (native is not null || legacyOnly || step != null)
         {
             if (parameters["_meta"] is not JsonObject meta) parameters["_meta"] = meta = [];
             if (native is not null) meta[NativeEntity] = native;
             if (legacyOnly) meta[LegacyOnly] = true;
+            if (step != null) meta[NativePublication.Key] = NativePublication.Encode(step);
         }
         return local.SendNotificationAsync(Update, parameters);
     }

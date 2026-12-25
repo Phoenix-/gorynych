@@ -28,8 +28,20 @@ internal sealed partial class SessionFeed
             try
             {
                 ct.ThrowIfCancellationRequested();
-                if (Retired || !Clients().Contains(client) || published(scope) != view.Checkpoint) return false;
+                if (Retired || !Clients().Contains(client)) return false;
+                // Tentatively register before validating the route. No fanout
+                // can enter under this gate. Roll back on refusal or exception.
                 lock (clientsGate) replayTails.Add(client, tail);
+                var accepted = false;
+                try
+                {
+                    accepted = published(scope) == view.Checkpoint;
+                    if (!accepted) return false;
+                }
+                finally
+                {
+                    if (!accepted) lock (clientsGate) replayTails.Remove(client);
+                }
             }
             finally { gate.Release(); }
 

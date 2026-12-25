@@ -183,6 +183,7 @@ internal sealed partial class NativeIngress
         lock (gate)
         {
             var floor = position - retained.Count;
+            publicationPositions?.Remove(root);
             if (projections.Remove(root) || Missing(root, before) != null ||
                 projections.Count >= MaxRoots || string.IsNullOrWhiteSpace(root) ||
                 System.Text.Encoding.UTF8.GetByteCount(root) > maxBytes) return;
@@ -194,6 +195,9 @@ internal sealed partial class NativeIngress
             }
             projections.Add(root, projection);
             if (OverBudget()) projections.Remove(root);
+            else if (publicationPositions is { Count: < MaxRoots } positions &&
+                projection.Entities.Count == 0 && projection.States.Count == 0)
+                positions.Add(root, 0); // No untagged opening frames for this root.
         }
     }
 

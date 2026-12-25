@@ -30,7 +30,7 @@ internal sealed class UpstreamV2Session
     bool replayComplete;
     ProjectedUpdate? pendingMessage;
     internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId, JsonObject? Native = null,
-        bool LegacyOnly = false);
+        bool LegacyOnly = false, NativeIngress.PublicationStep? Step = null);
     readonly HashSet<(string Kind, string Id)> chunked = [];
 
     // Owned by the session lock. Insertion into active work can share its existing
