@@ -12,6 +12,8 @@ internal static class UpstreamV2Projection
     // The adapter and host use this negotiated marker to select one background source.
     const string MetaNegotiatedV2 = "gorynych/upstreamAcpV2";
 
+    internal static bool ProjectsSubagents(string adapter) => adapter is "claude-acp" or "codex-acp";
+
     internal static bool IsNegotiated(JsonNode? meta) =>
         meta?[MetaNegotiatedV2] is JsonValue value && value.TryGetValue<bool>(out var negotiated) && negotiated;
 

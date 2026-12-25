@@ -546,19 +546,24 @@ public sealed class CodexAcpV2Tests
 
     [TestMethod]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task HostedV2SendsCurrentStateAfterLoadAndResumeAnswers()
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task HostedV2SendsCurrentStateAfterLoadAndResumeAnswers(string adapterName)
     {
         const string session = "codex-root";
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
-        var native = new ScriptedAdapter(Name, async (agent, req, _) =>
+        var native = new ScriptedAdapter(adapterName, async (agent, req, _) =>
         {
             switch (req.Method)
             {
                 case "initialize":
-                    return Initialize();
+                    var init = Initialize();
+                    init["info"]!["name"] = adapterName;
+                    return init;
                 case "session/resume":
                     await Update(agent, session, Row("""{"sessionUpdate":"subagent_update","sessionId":"child"}"""));
+                    await Update(agent, "child", Row("""{"sessionUpdate":"replay_complete"}"""));
                     await Update(agent, session, Row("""{"sessionUpdate":"replay_complete"}"""));
                     await Update(agent, session, Row("""{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"}}"""));
                     await Update(agent, session, Row("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"subagent","sessionId":"child"}]}"""));
@@ -571,7 +576,7 @@ public sealed class CodexAcpV2Tests
         var hosts = new InProcessHosts(_ => adapter);
         await using var service = hosts.Conductor(TestDirs.New(), adapter);
         hosts.Service = service;
-        service.Store.Update(session, Name, r => r.Cwd = Path.GetTempPath());
+        service.Store.Update(session, adapterName, r => r.Cwd = Path.GetTempPath());
 
         await CheckClient(AcpMethods.Agent.SessionLoad);
         await CheckClient(AcpMethods.Agent.SessionResume);
@@ -581,7 +586,7 @@ public sealed class CodexAcpV2Tests
 
         async Task CheckClient(string open)
         {
-            await using var client = await TestClient.ConnectAsync(service, agent: Name, subagents: true);
+            await using var client = await TestClient.ConnectAsync(service, agent: adapterName, subagents: true);
             var activeChild = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var background = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var answered = false;

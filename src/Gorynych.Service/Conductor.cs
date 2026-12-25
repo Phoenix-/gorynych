@@ -1908,7 +1908,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var sessionId = (string?)@params?["sessionId"];
         if (sessionId is null || removed.ContainsKey(sessionId)) return;
-        var supportsSubagents = host.Name is "codex" or "claude" || host.Name == "codex-acp" && host.IsUpstreamV2(source);
+        var supportsSubagents = host.Name is "codex" or "claude" || UpstreamV2Projection.ProjectsSubagents(host.Name) && host.IsUpstreamV2(source);
         var root = supportsSubagents ? RootOfSubagent(sessionId) : null;
         var feed = Feed(root ?? sessionId);
         if (method == AcpMethods.Client.SessionUpdate)
@@ -1929,7 +1929,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 var importing = feed.IsHistoryImport(source);
                 var historical = !currentSnapshot && !liveState && importing;
                 if (currentSnapshot && (source is null || host.RouteOf(feed.SessionId)?.Rpc != source &&
-                    !(host.Name == "codex-acp" && importing))) return;
+                    !(UpstreamV2Projection.ProjectsSubagents(host.Name) && importing))) return;
                 if (!historical && source is not null && (source.IsClosed || host.RouteOf(feed.SessionId) is { } active && active.Rpc != source)) return;
                 if (SubagentRouting.Announcement(update) is { } child
                     && (child.Length == 0 || store.Get(child) is not null || !subagents.Announce(sessionId, child, feed.SessionId))) return;
@@ -2228,7 +2228,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (store.Get(feed.SessionId)?.Agent != host.Name) continue;
             // The adapter in this process runs all its sessions; a host, those open in it.
             var its = link.HostId is null || open.Contains(feed.SessionId);
-            if (its && (host.Name is "codex" or "claude" || host.Name == "codex-acp" && UpstreamV2Projection.IsNegotiated(link.Info.Meta)))
+            if (its && (host.Name is "codex" or "claude" || UpstreamV2Projection.ProjectsSubagents(host.Name) && UpstreamV2Projection.IsNegotiated(link.Info.Meta)))
                 Track(Task.Run(() => feed.SubagentHostLostAsync(link.Rpc)));
             if (its)
             {
@@ -3709,7 +3709,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Opening it catches the journal up with the agent's own history first (OpenAsync); a
             // session the journal has never seen is imported so.
             var (rpc, opened) = await OpenForClientAsync(record, ct, timing);
-            if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
+            if (UpstreamV2Projection.ProjectsSubagents(host.Name) && host.IsUpstreamV2(rpc))
                 afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
             else if (client.TakesSubagents && host.Name is "codex" or "claude")
                 afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, record.SessionId));
@@ -3784,7 +3784,8 @@ public sealed partial class Conductor : IAsyncDisposable
         // keeping Zed's stdio alive. Send a live snapshot even without a transition so
         // the client learns the new conductor epoch and its current state.
         var feed = use.Feed;
-        if (host.Name == "codex-acp" && host.IsUpstreamV2(rpc))
+        // V2 resume already flushed the source-bound child states before its answer.
+        if (!client.IsV2 && UpstreamV2Projection.ProjectsSubagents(host.Name) && host.IsUpstreamV2(rpc))
             afterAnswer(() => SendAttachedUpstreamStateAsync(host, rpc, client, feed));
         else
             SendAttachedActivity(client, feed);

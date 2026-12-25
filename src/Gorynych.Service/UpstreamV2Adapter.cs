@@ -337,7 +337,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (v2Steering) await FinishSteerBufferAsync(session);
         var replay = session.BeginReplay();
         var acceptReplay = Ingress?.BeginReplay(sessionId);
-        if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
+        if (UpstreamV2Projection.ProjectsSubagents(name) || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
         var opening = openSessions.TryAdd(sessionId, 0);
@@ -643,7 +643,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             ownerSession.ObservePeerChildTool(id, update);
 
         // The parent snapshot already accounts for background child sessions on the v1 face.
-        var projectSubagents = name == "codex-acp";
+        var projectSubagents = UpstreamV2Projection.ProjectsSubagents(name);
         var ownerReopening = projectSubagents && ownerReplaying;
         var steering = v2Steering && !steeringClosing ? Session(owner ?? id).Steering : null;
         var candidate = owner is not null ? null : steeringMessageIds

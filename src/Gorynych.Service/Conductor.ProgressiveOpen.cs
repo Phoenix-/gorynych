@@ -76,7 +76,7 @@ public sealed partial class Conductor
                     if (feed.Clients().Length == 0 || host.IsLive(id)) return;
                     feed.ProgressiveOpen = true;
                     await OpenAsync(host, target, store.Get(id) ?? record, token, servers);
-                    if (host.Name == "codex-acp" && host.IsUpstreamV2(target))
+                    if (UpstreamV2Projection.ProjectsSubagents(host.Name) && host.IsUpstreamV2(target))
                         await SendAttachedUpstreamStateAsync(host, target, client, feed);
                     else if (feed.Clients().Contains(client)) SendAttachedActivity(client, feed);
                     ServiceLog.Info($"{host.Name} {id}: background open finished in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");

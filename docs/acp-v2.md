@@ -224,7 +224,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Omit the option for v1 on both. Each upstream host generation includes only that
      adapter's own selection. Codex uses the shared v2 handshake and v1 projection,
      including the prompt's acknowledgement and bound idle, Git patches, terminals, and read-only
-     transcripts of declared child sessions. Child permission requests reach the owning session. On
+     transcripts of declared child sessions. Claude ACP uses the same child routing
+     when v2 is negotiated. Both retain the current child state on the reporting
+     connection, independently of native capture. The v2 client receives the
+     child transcript and its own replay marker before the current parent-side
+     child snapshot. A host disconnect withdraws that source's state.
+     Child permission requests reach the owning session. On
      reopen, `replay_complete` precedes the current state, which may report unknown
      foreground along with a confirmed background list. Negotiated v2 takes background
      work from that list. V1 and v1 fallback use AIR, with a confirmed inventory in

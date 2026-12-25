@@ -74,6 +74,13 @@ Their recovery requires separate evidence.
 | Empty capture, journal retained | Absent | Idle, watch listed | Present | Original ID, injected |
 | Empty capture and no journal history | Absent | Idle, watch listed | Absent | Original ID, injected |
 
+All six restarts delivered the announcement, child message, one child
+replay marker and a current child snapshot, in that order. The next live
+child state reached the client without duplicating the idle snapshot.
+Child controls were withheld and the announcement created no SpawnOrigin.
+The original experiment lost the Claude child on the compatibility path
+even with a warm journal. This was a routing restriction, not cache loss.
+
 All six restarts produced one upstream resume each. Neither recovery nor
 the subsequent explicit retry issued any additional prompt or Steer. These
 are counts at the scripted adapter boundary. The original insertion was
@@ -84,7 +91,7 @@ See [receipt retention](../src/Gorynych.Service/SessionJournal.PromptReceipts.cs
 | Fact | Evidence after full loss | ACP v2 and AHP output decision |
 | --- | --- | --- |
 | Current work | New root tool update and explicit background list | Show observed Monitor independently of idle. Keep a prior connection's state historical. No inferred owning AHP turn |
-| Native child | Both native streams retain the child route and historical message. Only the Codex compatibility path forwarded child rows to the client | Route by explicit announcement. The [adapter gate](../src/Gorynych.Service/UpstreamV2Adapter.cs) limits client coverage. Neither provider supplied a spawning tool ID. Leave AHP tool origin unknown |
+| Native child | Both native streams retain the child route and historical message. Both now forward the child transcript and current state to the client | Route by explicit announcement. The [adapter](../src/Gorynych.Service/UpstreamV2Adapter.cs) and conductor share the negotiated v2 policy. Neither provider supplied a spawning tool ID. Leave AHP tool origin unknown |
 | Steer acknowledgement | Surviving receipt maps the retry to the original ID and disposition | Deduplicate the operation. The receipt alone cannot reproduce text, author, insertion position or execution. Do not fabricate a new visible message |
 | Pending order and consumption | Neither replay nor one receipt proves the queue or its order | Keep submission IDs, order, kind and consumption evidence for both the 1.0 steering slot and the 1.1 ordered queue |
 | Completeness | Root marker precedes child history. Strict pull returns Gap on every copy | No checkpoint advancement or base installation. A current observation cannot certify the preceding interval |

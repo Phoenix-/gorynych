@@ -85,6 +85,7 @@ public sealed partial class ClientV2FaceTests
                         await Emit(transport.Rpc, reply, child);
                         await Emit(transport.Rpc, end, child);
                         await Emit(transport.Rpc, idle, child);
+                        await Emit(transport.Rpc, """{"sessionUpdate":"subagent_update","sessionId":"cold-child","state":{"state":"idle","background":[]},"capabilities":{"cancel":{}}}""");
                         await Emit(transport.Rpc, work);
                         return new JsonObject();
                     case "session/prompt":
@@ -175,11 +176,29 @@ public sealed partial class ClientV2FaceTests
                     row.History && (string?)row.Update["messageId"] == "c"));
                 Assert.IsTrue(observer.Rows.Any(row => (string?)row["toolCallId"] == "watch"));
                 Assert.IsTrue(observer.RoutedRows.Any(row => row.SessionId == Session &&
-                    (string?)row.Update["state"] == "idle" && row.Update["background"] is JsonArray items &&
+                    (string?)row.Update["sessionUpdate"] == "state_update" && (string?)row.Update["state"] == "idle" && row.Update["background"] is JsonArray items &&
                     items.Any(item => (string?)item?["toolCallId"] == "watch")));
-                // Characterize the current compatibility projection independently of native routing.
-                Assert.AreEqual(adapterName == "codex-acp", observer.RoutedRows.Any(row => row.SessionId == child));
+                var rows = observer.RoutedRows.ToArray();
+                var announced = Array.FindIndex(rows, row => row.SessionId == Session &&
+                    (string?)row.Update["sessionUpdate"] == "subagent_update" && (string?)row.Update["sessionId"] == child);
+                var text = Array.FindIndex(rows, row => row.SessionId == child &&
+                    row.Update["content"] is JsonObject block && (string?)block["text"] == "child reply");
+                var marker = Array.FindIndex(rows, row => row.SessionId == child &&
+                    (string?)row.Update["sessionUpdate"] == "replay_complete");
+                var current = Array.FindIndex(rows, row => row.SessionId == Session &&
+                    (string?)row.Update["sessionId"] == child && (string?)row.Update["state"]?["state"] == "idle");
+                Assert.IsTrue(announced >= 0 && text > announced && marker > text && current > marker,
+                    string.Join(", ", rows.Select(row => $"{row.SessionId}/{row.Update["sessionUpdate"]}")));
+                Assert.HasCount(1, rows.Where(row => row.SessionId == child &&
+                    (string?)row.Update["sessionUpdate"] == "replay_complete"));
+                Assert.IsFalse(rows[current].Update.ContainsKey("capabilities"));
                 Assert.IsNull(service.Store.ReadSpawnOrigin(child));
+                await Emit(agent.Current!.Rpc, """{"sessionUpdate":"subagent_update","sessionId":"cold-child","state":{"state":"running","background":[]}}""");
+                await LinkHarness.Until(() => observer.RoutedRows.Any(row => row.SessionId == Session &&
+                    (string?)row.Update["sessionId"] == child && (string?)row.Update["state"]?["state"] == "running"),
+                    "live child transition").WaitAsync(ct);
+                Assert.HasCount(1, observer.RoutedRows.Where(row => row.SessionId == Session &&
+                    (string?)row.Update["sessionId"] == child && (string?)row.Update["state"]?["state"] == "idle"));
                 await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Session, store, store.ReadRoute(scope)?.Token, ct);
                 Assert.IsNotNull(writer);
                 Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct, install: store.InstallBase));
