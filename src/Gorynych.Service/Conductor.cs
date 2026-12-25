@@ -377,7 +377,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 said["_meta"] is JsonObject capabilities && capabilities[NativeHostShadow.Key] is JsonValue flag &&
                 flag.TryGetValue<bool>(out var shadow) && shadow,
                 said["_meta"] is JsonObject features && features[NativeHostRead.Key] is JsonValue readFlag &&
-                readFlag.TryGetValue<bool>(out var read) && read);
+                readFlag.TryGetValue<bool>(out var read) && read,
+                NativeHostRead.ConnectionId(said["_meta"] as JsonObject));
             handshakeStage = "attach";
             if (!await agents[adapter!].AttachAsync(rpc, greeting, shutdown.Token)) await rpc.DisposeAsync();
         }

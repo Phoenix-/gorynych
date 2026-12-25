@@ -308,7 +308,9 @@ public sealed partial class ClientV2FaceTests
             var dbPath = Path.Combine(TestDirs.New(), "ingress.db");
             var durable = new SqliteNativeIngressStore(dbPath);
             var scope = new NativeScope(name, Session);
-            var original = new NativeRouteChange(scope, null, ingress.Read(Session).Next.Connection);
+            var initialLink = service.Agent(name).RouteOf(Session)!;
+            Assert.AreEqual(ingress.ConnectionId, initialLink.NativeConnectionId);
+            var original = new NativeRouteChange(scope, null, initialLink.NativeConnectionId);
             Assert.AreEqual(NativeCommitResult.Committed, durable.ChangeRoute(original));
             var previousWriter = durable.Bind(scope, original.Token);
             Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, previousWriter, ct));
@@ -335,7 +337,10 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty((await Pull(retry.Next))!.Updates);
             Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
             durable = new SqliteNativeIngressStore(dbPath);
-            var current = new NativeRouteChange(scope, original.Token, ingress.Read(Session).Next.Connection);
+            var reattached = service.Agent(name).RouteOf(Session)!;
+            Assert.AreNotSame(initialLink, reattached);
+            Assert.AreEqual(initialLink.NativeConnectionId, reattached.NativeConnectionId);
+            var current = new NativeRouteChange(scope, original.Token, reattached.NativeConnectionId);
             Assert.AreEqual(NativeCommitResult.Committed, durable.ChangeRoute(current));
             Assert.AreEqual(NativeCommitResult.Conflict, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, previousWriter, ct));
             Assert.AreEqual(lost.Next, durable.ReadCheckpoint(scope));

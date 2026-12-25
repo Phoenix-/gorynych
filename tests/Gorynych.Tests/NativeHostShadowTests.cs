@@ -60,6 +60,20 @@ public sealed class NativeHostShadowTests
     }
 
     [TestMethod]
+    public void NativeConnectionRequiresExplicitSupportAndValidIdentity()
+    {
+        var id = Guid.NewGuid();
+        var meta = new JsonObject { [NativeHostRead.ConnectionKey] = id.ToString("D") };
+        Assert.IsNull(NativeHostRead.ConnectionId(meta));
+        meta[NativeHostRead.Key] = true;
+        Assert.AreEqual(id, NativeHostRead.ConnectionId(meta));
+        meta[NativeHostRead.ConnectionKey] = Guid.Empty.ToString("D");
+        Assert.IsNull(NativeHostRead.ConnectionId(meta));
+        meta.Remove(NativeHostRead.ConnectionKey);
+        Assert.IsNull(NativeHostRead.ConnectionId(meta));
+    }
+
+    [TestMethod]
     public void ReattachmentCannotInheritAnObservedInterval()
     {
         var session = new UpstreamV2Session();

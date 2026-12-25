@@ -85,6 +85,14 @@ accepted upstream connection ID and position in that metadata key. Its
 response carries the root, connection, position, gap flag and ordered rows
 including routed session, history classification, interval and native patch.
 The ordinary host report and compatibility replay cursors are unchanged.
+The optional hello field `_meta["gorynych/nativeConnectionId"]` identifies
+the upstream stream. The link accepts it only with native read support
+and negotiated v2. Reject responses naming a different connection. An
+older host without the field cannot establish a bound SQLite writer.
+Conductor reattachment preserves this ID but requires a fresh writer
+token. The SQLite experiment checks the token before accepting a batch
+or a base, including idempotent retries. Route publication is still manual
+in tests and must eventually be coordinated with durable token rotation.
 A missing route, unsupported host or invalid response yields no batch.
 An explicit gap needs a new base before the returned cursor can be used.
 

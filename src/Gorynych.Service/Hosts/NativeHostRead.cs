@@ -8,6 +8,12 @@ namespace Gorynych.Service.Hosts;
 internal static class NativeHostRead
 {
     internal const string Key = "gorynych/nativeRead";
+    internal const string ConnectionKey = "gorynych/nativeConnectionId";
+
+    internal static Guid? ConnectionId(JsonObject? meta) =>
+        meta?[Key] is JsonValue flag && flag.TryGetValue<bool>(out var supported) && supported &&
+        Guid.TryParseExact(UpdateMetadata.Text(meta[ConnectionKey]), "D", out var id) && id != Guid.Empty
+            ? id : null;
 
     // One attempt. A retry after conflict, cancellation or uncertain I/O starts
     // here again and reads a new batch from the durable checkpoint.
@@ -43,7 +49,8 @@ internal static class NativeHostRead
         var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
             Envelope(request), ct);
         if (!ReferenceEquals(host.RouteOf(root), link)) return null;
-        return Decode(result, root, after);
+        var batch = Decode(result, root, after);
+        return link.NativeConnectionId is { } source && batch?.Next.Connection != source ? null : batch;
     }
 
     static JsonObject Envelope(JsonObject value) =>
