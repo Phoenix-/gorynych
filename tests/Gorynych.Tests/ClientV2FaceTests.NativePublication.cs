@@ -119,12 +119,13 @@ public sealed partial class ClientV2FaceTests
                 "both identical chunks crossed the host").WaitAsync(ct);
             var before = observer.Rows.Count;
             Assert.AreEqual(At(opening.Length + tail.Length - 1), Published(scope));
-            Assert.AreEqual(baseEnd, reopened.ReadCheckpoint(scope));
+            Assert.AreEqual(baseEnd, reopened.ReadVerifiedView(scope)?.Checkpoint);
             Assert.IsFalse(await Replay(), "capture is behind publication");
             Assert.AreEqual(before, observer.Rows.Count);
             Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
             Assert.IsNull(NativeRangeOracle.Check(path, scope, baseEnd, final, [range]));
-            var view = reopened.ReadView(scope)!;
+            var view = reopened.ReadVerifiedView(scope);
+            Assert.IsNotNull(view);
             Assert.AreEqual(final, view.Checkpoint);
             Assert.HasCount(tail.Length, view.Tail);
             for (int i = 0; i < tail.Length; i++)
@@ -161,7 +162,9 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(2, messages);
         Assert.IsTrue(JsonNode.DeepEquals(lastRange.Rows[1].Update, messages[1]));
         Assert.AreEqual("old", (string?)messages[0]["content"]?["text"]);
-        var cold = new SqliteNativeIngressStore(path).ReadView(scope)!;
+        var cold = new SqliteNativeIngressStore(path).ReadVerifiedView(scope);
+        Assert.IsNotNull(cold);
+        Assert.AreEqual(last, cold.Checkpoint);
         var restored = NativeIngress.RestoreProjection(cold.Base!, cold.Tail);
         Assert.IsNotNull(restored);
         Assert.IsTrue(restored.Any(row => JsonNode.DeepEquals(row.Update, lastRange.Rows[1].Update)));

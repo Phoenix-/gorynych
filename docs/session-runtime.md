@@ -483,7 +483,10 @@ compatibility journal. Only an installed host cut with a supported,
 continuous tail qualifies. A diagnostic suffix, a checkpoint alone or
 a partial transcript cannot establish this history.
 
-1. Read the base and ordered tail together and restore the projection.
+1. Read the base and ordered tail together with
+   [ReadVerifiedView](native-ingress-storage.md#eligibility-for-experimental-native-replay).
+   Require a checked base and continuous verified ranges before restoring
+   the projection.
    Validate route ownership and prepare the entire history before output.
    Exclude state, usage and control frames. Current state comes from the
    feed after history. A stored idle outcome cannot close live work.

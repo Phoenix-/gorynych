@@ -89,8 +89,13 @@ and avoid automatic deletion retries. Keep hosted steering opt-in.
 
 [Storage fault injection](native-ingress-storage.md#independent-completeness-check-for-native-replay)
 detected all nine deliberate faults on both scripted adapter paths using
-the producer schedule. The ordinary reader rejected only the interior
-ordinal gap. Even both replay markers can arrive with an incomplete history.
+the producer schedule. At `6466dd3` the reader rejected only the interior
+ordinal gap. Both replay markers could arrive with an incomplete history.
+The integrated [verified reader](native-ingress-storage.md#eligibility-for-experimental-native-replay)
+now requires host evidence for the base and every advance, including
+empty ranges. The tests reject all nine faults and four additional range
+mutations before any history reaches the observer. Unverified captures
+remain diagnostic only. This check starts when the host samples its window.
 
 [NativePublicationLagsDurableCaptureUntilTheHostForwardsThePatch](../tests/Gorynych.Tests/ClientV2FaceTests.NativePublication.cs)
 checks the other direction. It runs the scripted producer separately under
@@ -100,7 +105,8 @@ before RPC. One live client witnesses the ordered entity stream. The other
 is the isolated replay target. Four idle frames force eviction in the small
 test window. The host can still supply an exact initial base with the tool
 and the latest idle state. The test verifies both base rows independently
-and checks subsequent ranges with NativeRangeOracle.
+and checks subsequent ranges with NativeRangeOracle. At each replay it
+checks ReadVerifiedView separately from the publication witness.
 
 | Checkpoint | Observed publication | Replay result |
 |---:|---:|---|
@@ -134,9 +140,9 @@ frames. The private observer in this test injects a stall only.
    boundary. Track prompt and insert calls separately. Keep content local
    to isolated fixtures. Carry publication evidence through the host and
    feed gate, including filtered frames, without advancing past pending work.
-2. **Storage** adds coverage evidence to detect the faults above before replay. A sparse
-   cursor alone cannot distinguish the first two from a legal empty advance.
-   Check eviction, rollback, trim, capacity and a replaced link or GUID.
+2. **Storage** measures the cost of verification and checks continuity
+   through eviction, rollback, trim, capacity and a replaced link or GUID.
+   Measure both idle polling and sustained chunk delivery.
 3. **Joint** start with one newly created text root per adapter in isolation.
    Compare an independently reduced trace with live, resume, reconnect and
    cold reconstruction, including retained and missing journal controls.
