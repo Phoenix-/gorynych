@@ -123,7 +123,7 @@ replay row. Journal trim and Replace cannot settle pending work.
 [SqliteInputQueue](../src/Gorynych.Service/SqliteInputQueue.cs) is an internal
 storage experiment. Only tests instantiate it. Opening the queue explicitly
 creates hosted_inputs in the supplied service database. There is no startup
-migration, connection to either face, or change to prompt receipts.
+migration, production connection to either face, or change to prompt receipts.
 
 The caller supplies the authorized local root, immediate session, stable
 incarnation and actor. The envelope is opaque UTF-8. Its owner must include
@@ -141,7 +141,7 @@ PromptRequired releases only the matching steering attempt. A subsequent
 claim must present RetryAfter from the refreshed entry. A delayed response
 for the previous attempt cannot settle its successor.
 
-Record accepts trusted evidence keyed by attempt. Handed keeps the payload.
+The queue accepts trusted evidence keyed by attempt. Handed keeps the payload.
 Consumed or Dropped releases it and retains a receipt for the existing
 24-hour window. A late handoff can fill a missing native ID without reopening
 the entry. The pending ID stays reserved for the receipt lifetime. Unknown
@@ -199,3 +199,224 @@ attempts, and reopen the database after service and host replacement.
 They cover a successful response, a lost response and a SQLite trigger
 aborting settlement after publication. All three scenarios check native
 request counts, service message IDs and absence of prompt sidecars.
+
+## AHP and Runtime restart experiment
+
+[HostedQueueSurvivesFaceAndColdServiceRestart](../tests/Gorynych.Tests/AhpFaceTests.HostedQueue.cs)
+connects a Microsoft AHP 1.0 WebSocket client to a passive test face.
+An internal option supplies the fixture. The ordinary face continues to
+use its existing queue. The test persists the serialized pending action
+before echoing it and replays it through the package reducer on load.
+Only the latest steering entry fits in the 1.0 snapshot. Raw order still
+contains s1, edited q1 and s2. The two steers have identical text.
+
+An explicit test driver claims s1 and sends the stored input through
+Conductor.InsertMessageAsync with promptRequired and the reserved service
+message ID. It uses no second prompt receipt. Three runs separate the
+following boundaries.
+
+| Observation | Durable state for s1 after recovery |
+| --- | --- |
+| Injection followed by a committed handoff | Handed |
+| Injection observed by Runtime, reply deliberately withheld from storage | Claimed |
+| Scripted adapter reports an unknown outcome | Claimed |
+
+Each run replaces the face while another client holds a turn open. Then
+it completes the turn, disposes the service and starts a fresh Conductor
+on a SQLite backup without transcripts, native capture or host cursors.
+The scripted producer retains its native history. Both reconnects recover
+the edited queue and steering mirror. Neither reconnect starts work.
+The driver cannot claim s1 again or take s2 as a queued prompt. It
+explicitly claims q1 and calls Conductor.PromptAsync using the attached
+face client. The journal contains the reserved message ID and edited
+text. Total producer traffic is one steer and three prompts (setup,
+original work and edited q1).
+
+This establishes recovery for one actor, a fixed chat incarnation and
+text input. The fixture runs synchronous storage under the face gate,
+rejects removals and reordering, and delegates scheduling to the test.
+It does not emulate a process kill, test provider consumption or decide
+when a handed entry should disappear. Production integration still needs
+ordered I/O outside the face gate, verified actor and route identity,
+model and attachment handling, live reconciliation and consumption
+evidence. The experiment gives no authority to retry a recovered claim.
+
+## What can settle a pending entry?
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+defines acceptance at conversation insertion. The [AHP 1.1 pending message rules](https://github.com/microsoft/agent-host-protocol/blob/spec/v1.1.0/docs/specification/chat-channel.md#pending-message-consumption)
+give the scheduler and the steering provider different responsibilities.
+Consumed in this database means the pending obligation has been discharged.
+Inspect the proof before interpreting what was observed.
+
+| Proof | Trusted caller must establish | What it permits |
+| --- | --- | --- |
+| QueuedTurn | The scheduler started this queued ID in the identified presentation turn. The experiment also requires handoff for that attempt. | Retire that queue entry. The turn alone makes no claim about model context. |
+| ProviderConsumption | Runtime received an explicit per-input provider observation and bound it to this chat incarnation, attempt and service message. | Retire only that steering revision, even if the insertion reply is still missing. |
+
+The provider receipt ID must identify an individual consumption within
+the chat. A shared batch or execution ID cannot serve as that receipt.
+Storage rejects reuse of a retained proof on another revision of the
+same chat. It checks any supplied native ID against the known binding.
+The caller is responsible for authenticating the evidence. These internal
+methods define no new ACP or AHP messages.
+
+The proof and release of the payload commit in one transaction. Repeating
+a proof does not extend the receipt window. Expiry cascades to its proof.
+An older consumed receipt without a proof remains unclassified. Neither
+replaying the old attempt nor reusing its pending ID settles a new claim.
+
+In the restart test the driver assigns q1 a prompt ID, checks the actual
+handoff signal and the journaled service message and prompt IDs, then
+records its queued turn. This tests the scheduler side of the contract.
+It does not emit a live AHP 1.1 turnStarted action. Both steers remain
+pending through the later prompt and its completion. A synthetic provider
+receipt for s1 then leaves s2 visible after replacing the face again.
+
+No current adapter in this experiment supplies that positive receipt.
+The negotiated steering message ID correlates an echo. The mailbox
+agent-step policy answers a separate delivery question. Neither proves
+which input reached the model. Until a producer can supply that evidence,
+keep the steer unresolved, do not resend it, and treat a proven terminal
+failure as a separate outcome. Before enabling this policy, provide a
+visible resolution path for unresolved entries to avoid exhausting the
+bounded queue.
+
+## Native provider probes (2026-12-25)
+
+### Claude
+
+Five isolated Windows runs used the TypeScript Agent SDK 0.3.355, its
+Claude Code 2.1.355 and Haiku 5.5. The producer was real. The test drove
+the SDK directly to observe events before ACP conversion. No service
+instance or adapter installation was changed.
+
+Start a streaming query with partial messages and replay-user-messages.
+Give the initial user message p a UUID and ask for one Bash sleep of five
+seconds. On the assistant tool call, enqueue two identical user messages
+s1 and s2 with distinct client UUIDs and priority next. This matches the
+[adapter's submission path](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L605)
+outside an open permission request. Interrupt either at the second queued
+lifecycle event or at the first requesting status listing both UUIDs.
+The [adapter's cancel path](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L852)
+sets cancelQueued to true. Plain interrupt is a separate control.
+
+The result column lists SDK user_message_uuids. The last column counts
+only the two steer IDs, ignoring the original prompt and synthetic
+interrupt messages. In four runs a new candidate adapter process per
+session performed ACP v2 _session/read and then session/resume from the
+start. Both reads agreed with the SDK history on those IDs.
+
+| Interrupt | Native observations | Result and UUIDs | Steer IDs in ACP history |
+| --- | --- | --- | --- |
+| None | Both started and completed | success, completed [p,s1,s2] | s1, s2 |
+| Queued, cancelQueued | Both explicitly listed in cancelled, both cleared_on_cancel | aborted_tools [p] | neither |
+| Requesting, cancelQueued | Neither listed in cancelled or still_queued, both lifecycle cancelled | aborted_streaming [p,s1,s2] | s1, s2 |
+| Queued, plain | Both still_queued, then started together in a later cycle | aborted_tools [p], then success, completed [s1,s2] | s2 only |
+| Requesting, plain | Neither still_queued, both lifecycle cancelled | aborted_streaming [p,s1,s2] | SDK saw both, ACP not tested |
+
+Both the uninterrupted and aborted streaming runs persisted a
+queued_command attachment with source_uuid and a queue-operation remove
+with commandUuid and reason absorbed_mid_turn for **each** steer. Both
+also reported requesting with all three UUIDs. These facts identify the
+fold into the conversation. They cannot establish successful processing.
+The successful fold and both interrupted folds also recorded an
+api-request whose tail referenced a message blob containing two copies
+of the probe marker. The successful run had assistant records with
+requestRef matching that request ID. Neither interrupted fold did.
+This is a diagnostic cross-check on synthetic content. The private
+request log is not a storage dependency or a source of identity.
+
+The ordinary interrupt control also shows why binding a steer to the
+execution open at submission can be wrong. The harness started a later
+cycle without another client prompt.
+
+The [adapter's result handler](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L1494)
+already reads the UUID list for local tracking. The replayed ACP user
+rows do not carry that result evidence. SDK 0.3.355 declarations describe
+a bounded list (up to 64) including folded prompts. Absence, the singular
+representative UUID, and a bare list on an error cannot settle the batch.
+
+**Candidate for an adapter experiment.** For plain user input, evaluate
+an actual successful completed model cycle with an explicit UUID list
+and a matching outstanding submission in the same producer session.
+Exclude placeholder results, local commands, aborts and errors. Treat
+each listed UUID independently. A shared result ID alone would collide
+under the storage rule above. Keep the association with the service
+attempt across a restart before relying on such evidence. Confirm a
+model exchange after the fold before treating this as provider processing.
+The test did not establish semantic attention or instruction following.
+The model returned a count of one in the successful two-UUID case.
+
+An explicit cancellation receipt for a still-queued input is a candidate
+for a terminal delivery failure. A lifecycle cancelled event after a fold
+does not establish that the input never arrived. Until a trusted adapter
+reports the distinction, retain uncertainty and suppress retries. No
+new runtime authority or wire extension is enabled by these observations.
+
+### Codex
+
+The Runtime investigation and a separate source check of codex-acp
+[8128d32](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAcpServer.ts#L4104)
+show that the extension can return injected before insertion. Its
+[interruption test](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/__tests__/CodexACPAgent/steering-v2.test.ts#L138)
+models injected followed by interruption without a user item. A matching
+clientId on a user item establishes insertion. Neither that item nor the
+turn ID supplies individual processing evidence. Leave the claim handed
+or unresolved as appropriate. Silence cannot establish a drop. This
+comparison is based on the adapter contract and tests, without a new
+live Codex run.
+
+## Negotiated live processing prototype
+
+The [Claude adapter experiment](https://github.com/Phoenix-/claude-agent-acp/commit/de0820d74646725a2e6543de5dedad4472a24ab7)
+and [Gorynych lab](../tests/Gorynych.Tests/SteeringProcessingTests.cs)
+use [ACP v2 extensibility](https://agentclientprotocol.com/protocol/v2/extensibility).
+No installed build, public client capability or default queue behavior changes.
+
+The private upstream link opts in with both gorynych/steeringMessageId
+and gorynych/steeringProcessed set to true in capabilities._meta. Both
+must be returned in the initialize result's _meta. On this connection
+only, the adapter can notify _gorynych/steeringProcessed with sessionId,
+messageId (the native submission UUID) and resultId (the SDK result UUID).
+There is no text or service retry key in the notice. The bridge consumes
+the private notice locally, including when unsolicited.
+
+The candidate tracks at most 64 outstanding extension submissions per
+session. For a tracked UUID it requires membership in the requesting
+status, a subsequent top-level assistant frame with a request ID and a
+non-synthetic model, and explicit membership in a successful completed
+result of the same session. Aborted, dropped, interrupted, placeholder
+and local-command results cannot supply evidence. Overflow can lose
+coverage. An unlisted message stays unresolved. This identifies a
+completed provider cycle with correlated input, without measuring model
+attention. The requesting status and assistant are correlated by ordered
+SDK events, without an independent request ID on the status.
+
+The experiment creates an UpstreamV2Connection directly. Its optional
+observer collects binding and result observations for one isolated
+connection. The test driver joins them off the reader against existing
+SQLite claims after a finite trace. It rejects ambiguous mappings and
+uses result UUID plus input UUID as the individual receipt ID. Both
+orders are allowed. A lost binding leaves the claim unresolved even
+when the notice arrived. A fresh SQLite reader checks the persisted
+outcomes after processing the trace twice.
+
+Two opt-in Haiku 5.5 runs with identical steers during a Bash sleep
+produced two distinct ProviderConsumption receipts on success and zero
+on cancellation. In the cancellation run both native queue removals
+reported cleared_on_cancel. The bridge saw no authoritative drop message
+and both entries remained Handed. Scripted runs cover missing negotiation,
+early and repeated evidence, missing evidence and a lost steering reply.
+
+To repeat the live tests, build the adapter commit above, set GORYNYCH_LIVE
+to 1 and GORYNYCH_CLAUDE_PROCESSING_ENTRY to the absolute path of its
+dist/index.js, then run the SteeringProcessingTests.LiveHaiku filter.
+This starts real queries in disposable directories and requires a working
+native Claude setup. Ordinary test runs leave it disabled.
+
+The join runs in the test driver. No production host-to-service forwarding,
+continuous subscriber, reconnect replay or AHP settlement is enabled.
+Before activation, bind the observations to a fenced Runtime route and a
+durable attempt across host changes. A dropped notice or a crash before
+the join must never authorize another send.

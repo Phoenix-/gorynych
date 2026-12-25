@@ -475,7 +475,7 @@ internal sealed partial class AhpFace
     }
 
     /// <summary>A message's ACP prompt: its text, and its attachments a prompt can carry (a file as a resource link, a client's own text).</summary>
-    static JsonArray Blocks(Message message)
+    internal static JsonArray Blocks(Message message)
     {
         var blocks = new List<JsonNode?>();
         static JsonNode Text(string text) => new JsonObject { ["type"] = "text", ["text"] = text };
@@ -562,6 +562,13 @@ internal sealed partial class AhpFace
             Broadcast(chat.Uri, raw, origin, why, c);
             return;
         }
+        if (options.PendingLab is { } lab)
+        {
+            if (!lab.Save(chat.Session.SessionId, chat.SessionId, x))
+                Broadcast(chat.Uri, raw, origin, "The pending input could not be saved", c);
+            else ApplyChat(chat, x, origin);
+            return;
+        }
         // A steering message replaces the one before it.
         if (x.Kind == PendingMessageKind.Steering && chat.Model?.State.SteeringMessage is { } replaced && replaced.Id != x.Id) chat.QueuedOn.Remove(replaced.Id);
         ApplyChat(chat, x, origin);
@@ -606,6 +613,7 @@ internal sealed partial class AhpFace
     /// </summary>
     void ConsumeQueued(FaceChat chat)
     {
+        if (options.PendingLab != null) return;
         if (chat.Model is not { } model || model.Busy || model.State.ActiveTurn is not null || Unwritable(chat) is not null) return;
         if (model.State.SteeringMessage is { } inFlight && chat.SteeringInFlight.ContainsKey(inFlight.Id)) return;
         var (next, kind) = model.State.SteeringMessage is { } steering ? (steering, PendingMessageKind.Steering)

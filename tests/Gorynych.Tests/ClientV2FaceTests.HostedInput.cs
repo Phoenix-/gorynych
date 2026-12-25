@@ -104,7 +104,7 @@ public sealed partial class ClientV2FaceTests
                 var other = new SqliteInputQueue(db);
                 sent = other.Read(chat).Single(r => r.Id == "s").Claim!;
                 Assert.IsNull(await Dispatch(service, other, steering));
-                Assert.IsFalse(other.Record(chat, refused.Claim.Attempt, InputState.Handed, "stale"));
+                Assert.IsFalse(other.Handed(chat, refused.Claim.Attempt, "stale"));
                 if (failSettlement)
                 {
                     using var connection = StorageDatabase.Open(db);

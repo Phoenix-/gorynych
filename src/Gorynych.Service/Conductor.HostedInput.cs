@@ -79,7 +79,9 @@ public sealed partial class Conductor
 
         void Record(InputState state, string? nativeId = null)
         {
-            if (!queue.Record(chat, claim.Attempt, state, nativeId))
+            var saved = state == InputState.Dropped ? queue.Drop(chat, claim.Attempt) :
+                queue.Handed(chat, claim.Attempt, nativeId);
+            if (!saved)
                 throw new IOException("Hosted input evidence conflicts with its dispatch attempt.");
         }
 

@@ -8,7 +8,7 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    static string CopyColdRuntime(string source, bool capture, bool journal)
+    internal static string CopyColdRuntime(string source, bool capture, bool journal, bool expectReceipts = true)
     {
         var copy = TestDirs.New();
         foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
@@ -39,7 +39,8 @@ public sealed partial class ClientV2FaceTests
                     row.OtherHostSeen = null;
                 }, durable: true);
         }
-        Assert.IsTrue(Directory.EnumerateFiles(Path.Combine(copy, "journal"), "*.prompt-receipts.json").Any());
+        var receipts = Path.Combine(copy, "journal");
+        Assert.AreEqual(expectReceipts, Directory.Exists(receipts) && Directory.EnumerateFiles(receipts, "*.prompt-receipts.json").Any());
         return copy;
     }
 

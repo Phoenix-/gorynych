@@ -14,6 +14,14 @@ namespace Gorynych.Service.Ahp;
 /// <summary>Timings and bounds of the AHP face.</summary>
 internal sealed class AhpFaceOptions
 {
+    // Test-only passive face. A separate Runtime driver owns all dispatch.
+    internal interface IPendingLab
+    {
+        bool Save(string root, string session, ChatPendingMessageSetAction action);
+        IEnumerable<ChatPendingMessageSetAction> Load(string root, string session);
+    }
+    internal IPendingLab? PendingLab { get; init; }
+
     /// <summary>How long a session the face loaded stays open with no AHP client on its chat.</summary>
     public TimeSpan CloseAfter { get; init; } = TimeSpan.FromMinutes(2);
 
@@ -945,6 +953,9 @@ internal sealed partial class AhpFace : IAsyncDisposable
             }
             chat.Cards.Clear();
             chat.SteeringInFlight.Clear();
+            if (options.PendingLab is { } lab)
+                foreach (var pending in lab.Load(chat.Session.SessionId, chat.SessionId))
+                    Reducers.ApplyToChat(model.State, new StateAction(pending));
             chat.Model = model;
             SyncCards(chat, live: false); // no Emit yet: the cards are part of the replayed state, as its own actions are
             model.Emit = action => EmitChat(chat, action);
@@ -1640,6 +1651,9 @@ internal sealed partial class AhpFace : IAsyncDisposable
                     return;
                 case ChatPendingMessageSetAction set:
                     PendingSet(c, chat, p.Action, set, origin);
+                    return;
+                case ChatPendingMessageRemovedAction or ChatQueuedMessagesReorderedAction when options.PendingLab != null:
+                    Broadcast(chat.Uri, p.Action, origin, "The pending input lab only accepts sets", c);
                     return;
                 case ChatPendingMessageRemovedAction removed:
                     PendingRemoved(c, chat, p.Action, removed, origin);

@@ -45,12 +45,12 @@ public sealed class SqliteInputQueueTests
         Assert.IsNull(cold.TryClaim(Chat, s2.Revision, InputKind.Queued));
         var ordinary = cold.TryClaim(Chat, edited.Revision, InputKind.Queued, "digest")!;
         Assert.IsFalse(cold.PromptRequired(Chat, ordinary.Claim!.Attempt));
-        Assert.IsTrue(cold.Record(Chat, reserved.Claim!.Attempt, InputState.Handed, "native-1"));
-        Assert.IsFalse(cold.Record(Chat, reserved.Claim.Attempt, InputState.Consumed, "wrong"));
+        Assert.IsTrue(cold.Handed(Chat, reserved.Claim!.Attempt, "native-1"));
+        Assert.IsFalse(cold.ProviderConsumed(Chat, reserved.Claim.Attempt, reserved.Claim.ServiceMessageId, "event-1", "wrong"));
         var latest = cold.TryClaim(Chat, s2.Revision, InputKind.Steering)!;
-        Assert.IsTrue(cold.Record(Chat, latest.Claim!.Attempt, InputState.Consumed));
-        Assert.IsTrue(cold.Record(Chat, latest.Claim.Attempt, InputState.Handed, "native-2"));
-        Assert.IsFalse(cold.Record(Chat, latest.Claim.Attempt, InputState.Dropped));
+        Assert.IsTrue(cold.ProviderConsumed(Chat, latest.Claim!.Attempt, latest.Claim.ServiceMessageId, "event-2"));
+        Assert.IsTrue(cold.Handed(Chat, latest.Claim.Attempt, "native-2"));
+        Assert.IsFalse(cold.Drop(Chat, latest.Claim.Attempt));
         var restarted = new SqliteInputQueue(copy);
         CollectionAssert.AreEqual(new[] { ordinary, reserved with { State = InputState.Handed, NativeId = "native-1" } },
             restarted.Read(Chat));
@@ -84,7 +84,7 @@ public sealed class SqliteInputQueueTests
         Assert.AreEqual(first, refreshed.RetryAfter);
         var retry = one.TryClaim(Chat, item.Revision, InputKind.Steering, retryAfter: refreshed.RetryAfter)!;
         Assert.AreNotEqual(first, retry.Claim!.Attempt);
-        Assert.IsFalse(two.Record(Chat, first, InputState.Consumed));
+        Assert.IsFalse(two.ProviderConsumed(Chat, first, winner.Claim.ServiceMessageId, "event"));
         Assert.IsFalse(two.PromptRequired(Chat, first));
         Assert.AreEqual(retry, two.Read(Chat).Single());
     }
@@ -101,7 +101,11 @@ public sealed class SqliteInputQueueTests
         var claimed = q.TryClaim(Chat, second.Revision, InputKind.Queued)!;
         var next = q.Set(Chat, "1", "a", InputKind.Queued, "q", steer.Revision)!;
         Assert.IsNull(q.TryClaim(Chat, next.Revision, InputKind.Queued));
-        Assert.IsTrue(q.Record(Chat, claimed.Claim!.Attempt, InputState.Consumed));
+        Assert.IsFalse(q.StartedQueuedTurn(Chat, claimed.Claim!.Attempt, "2", "turn"));
+        Assert.IsTrue(q.Handed(Chat, claimed.Claim.Attempt));
+        Assert.IsFalse(q.StartedQueuedTurn(Chat, claimed.Claim.Attempt, "1", "turn"));
+        Assert.IsFalse(q.ProviderConsumed(Chat, claimed.Claim.Attempt, claimed.Claim.ServiceMessageId, "event"));
+        Assert.IsTrue(q.StartedQueuedTurn(Chat, claimed.Claim.Attempt, "2", "turn"));
         Assert.IsNotNull(q.TryClaim(Chat, next.Revision, InputKind.Queued));
     }
 
@@ -131,6 +135,66 @@ public sealed class SqliteInputQueueTests
         Assert.IsNotNull(restarted.TryClaim(Chat, a.Revision, InputKind.Queued));
     }
 
+    [TestMethod]
+    public void OnlyTheMatchingSteerCanConsumeAProviderReceipt()
+    {
+        var path = Database();
+        var queue = new SqliteInputQueue(path);
+        InputClaim Claim(string id)
+        {
+            var row = queue.Set(Chat, id, "actor", InputKind.Steering, "same")!;
+            return queue.TryClaim(Chat, row.Revision, row.Kind)!.Claim!;
+        }
+        var a = Claim("a");
+        var b = Claim("b");
+        Assert.IsTrue(queue.Handed(Chat, a.Attempt, "native-a"));
+        Assert.IsFalse(queue.StartedQueuedTurn(Chat, a.Attempt, "a", "turn"));
+        Assert.IsFalse(queue.ProviderConsumed(Chat, a.Attempt, b.ServiceMessageId, "receipt"));
+        Assert.IsFalse(queue.ProviderConsumed(Chat with { Session = "other" }, b.Attempt, b.ServiceMessageId, "receipt"));
+        Assert.AreEqual(2, queue.Read(Chat).Length);
+        // Roll back both the evidence and the payload release on a write failure.
+        using (var db = StorageDatabase.Open(path))
+            StorageDatabase.Execute(db, """
+                CREATE TRIGGER fail_settlement AFTER UPDATE ON hosted_inputs
+                WHEN NEW.state='Consumed' BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+                """);
+        Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+            queue.ProviderConsumed(Chat, b.Attempt, b.ServiceMessageId, "receipt"));
+        using (var db = StorageDatabase.Open(path))
+            StorageDatabase.Execute(db, "DROP TRIGGER fail_settlement");
+        var restarted = new SqliteInputQueue(path);
+        Assert.IsTrue(restarted.Read(Chat).All(r => r.Proof == null && r.Envelope == "same"));
+        Assert.IsTrue(restarted.ProviderConsumed(Chat, b.Attempt, b.ServiceMessageId, "receipt"));
+        Assert.IsTrue(restarted.ProviderConsumed(Chat, b.Attempt, b.ServiceMessageId, "receipt"));
+        Assert.IsFalse(restarted.ProviderConsumed(Chat, b.Attempt, b.ServiceMessageId, "different"));
+        Assert.IsFalse(restarted.ProviderConsumed(Chat, a.Attempt, a.ServiceMessageId, "receipt"));
+        Assert.AreEqual("a", restarted.Read(Chat).Single().Id);
+        Assert.AreEqual(new InputProof(InputProofKind.ProviderConsumption, "receipt"),
+            restarted.Read(Chat, receipts: true).Single(r => r.Id == "b").Proof);
+    }
+
+    [TestMethod]
+    public void ReplayedProofDoesNotRenewRetentionOrSettleAReusedId()
+    {
+        var clock = new Clock();
+        var path = Database();
+        var queue = new SqliteInputQueue(path, clock: clock);
+        var original = queue.Set(Chat, "same", "actor", InputKind.Steering, "payload")!;
+        var claim = queue.TryClaim(Chat, original.Revision, original.Kind)!.Claim!;
+        Assert.IsTrue(queue.ProviderConsumed(Chat, claim.Attempt, claim.ServiceMessageId, "event"));
+        clock.Now += SessionJournal.PromptReceiptRetention - TimeSpan.FromSeconds(1);
+        Assert.IsTrue(queue.ProviderConsumed(Chat, claim.Attempt, claim.ServiceMessageId, "event"));
+        Assert.IsTrue(queue.Handed(Chat, claim.Attempt, "native"));
+        clock.Now += TimeSpan.FromSeconds(1);
+        var next = queue.Set(Chat, "same", "actor", InputKind.Steering, "payload")!;
+        Assert.AreNotEqual(original.Revision, next.Revision);
+        var fresh = queue.TryClaim(Chat, next.Revision, next.Kind)!;
+        Assert.IsFalse(queue.ProviderConsumed(Chat, claim.Attempt, claim.ServiceMessageId, "event"));
+        Assert.AreEqual(fresh, queue.Read(Chat).Single());
+        using var db = StorageDatabase.OpenReadOnly(path);
+        Assert.AreEqual(0L, StorageDatabase.Scalar(db, "SELECT count(*) FROM hosted_input_proofs"));
+    }
+
     sealed class Clock : TimeProvider
     {
         internal DateTimeOffset Now = DateTimeOffset.UtcNow;
@@ -153,13 +217,13 @@ public sealed class SqliteInputQueueTests
         Assert.ThrowsExactly<IOException>(() => q.Set(Chat, "3", "a", InputKind.Queued, "x"));
         var pending = q.TryClaim(other, second.Revision, InputKind.Queued)!;
         var attempt = q.TryClaim(Chat, edit.Revision, InputKind.Steering)!.Claim!.Attempt;
-        Assert.IsFalse(q.Record(other, attempt, InputState.Dropped));
-        Assert.IsTrue(q.Record(Chat, attempt, InputState.Dropped));
+        Assert.IsFalse(q.Drop(other, attempt));
+        Assert.IsTrue(q.Drop(Chat, attempt));
         clock.Now += SessionJournal.PromptReceiptRetention;
         Assert.IsEmpty(q.Read(Chat, receipts: true));
         Assert.AreEqual(pending, q.Read(other).Single());
         var fresh = q.Set(Chat, "id", "a", InputKind.Queued, "x")!;
         Assert.IsTrue(q.Remove(Chat, fresh.Revision));
-        Assert.IsFalse(q.Record(Chat, attempt, InputState.Consumed));
+        Assert.IsFalse(q.ProviderConsumed(Chat, attempt, "expired", "event"));
     }
 }
