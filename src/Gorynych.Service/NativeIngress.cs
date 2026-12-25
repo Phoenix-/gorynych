@@ -23,7 +23,15 @@ internal sealed class NativeIngress
 {
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates);
-    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes);
+    // Only the transcript returned by a successful resume from start. This is
+    // not an installable snapshot of live sessions or service-owned evidence.
+    internal sealed record ReplaySlice(Cursor End, IReadOnlyList<NativeSessionUpdate> History);
+    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
+    {
+        internal bool AcceptedReplay;
+        internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
+            { History = this.History, ForegroundInterval = Interval };
+    }
 
     int claimed;
     internal NativeIngress Claim()
@@ -63,7 +71,49 @@ internal sealed class NativeIngress
     // A close and reopen can reuse every entity ID on the same connection.
     internal void Forget(string root) => Retain(new(root, null, new()), null);
 
-    void Retain(NativeSessionUpdate update, string? json)
+    // The marker consumes a position and shares the window's eviction budget.
+    // Success can arrive after live updates. Mark the original start, never
+    // the position at which the RPC response happened to be processed.
+    internal Action BeginReplay(string root)
+    {
+        var marker = Retain(new(root, null, new()), null);
+        return () =>
+        {
+            if (marker is not null)
+                lock (gate) marker.AcceptedReplay = true;
+        };
+    }
+
+    internal ReplaySlice? ReadReplay(string root)
+    {
+        Entry[] rows;
+        long floor;
+        int start;
+        lock (gate)
+        {
+            rows = retained.ToArray();
+            floor = position - rows.Length;
+            start = Array.FindLastIndex(rows, e => e.Session == root && e.Json is null);
+            if (start < 0 || !rows[start].AcceptedReplay) return null;
+        }
+        var history = new List<NativeSessionUpdate>();
+        for (var i = start + 1; i < rows.Length; i++)
+        {
+            var entry = rows[i];
+            if ((entry.Owner ?? entry.Session) != root) continue;
+            if (entry.Owner is not null || entry.Json is null) return null;
+            var row = entry.Decode();
+            var kind = UpdateMetadata.Text(row.Update["sessionUpdate"]);
+            if (kind == "replay_complete")
+                return history.Count == 0 ? null : new(new(connection, root, floor + i + 1), history);
+            if (!row.History || string.IsNullOrWhiteSpace(kind) || kind == "state_update" ||
+                SubagentRouting.Announcement(row.Update) is not null) return null;
+            history.Add(row);
+        }
+        return null;
+    }
+
+    Entry? Retain(NativeSessionUpdate update, string? json)
     {
         var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
@@ -72,14 +122,16 @@ internal sealed class NativeIngress
             if (size > maxBytes)
             {
                 Discontinue();
-                return;
+                return null;
             }
             while (retained.Count >= maxEntries || bytes + size > maxBytes)
                 bytes -= retained.Dequeue().Bytes;
-            retained.Enqueue(new(update.SessionId, update.OwnerSessionId, update.History,
-                update.ForegroundInterval, json, (int)size));
+            var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
+                update.ForegroundInterval, json, (int)size);
+            retained.Enqueue(entry);
             bytes += size;
             position++;
+            return entry;
         }
     }
 
@@ -109,7 +161,6 @@ internal sealed class NativeIngress
                 .Where(e => (e.Owner ?? e.Session) == root).ToArray();
         }
         if (rows.Any(e => e.Json is null)) return new(next, true, []);
-        return new(next, false, rows.Select(e => new NativeSessionUpdate(e.Session, e.Owner,
-            JsonNode.Parse(e.Json!)!.AsObject()) { History = e.History, ForegroundInterval = e.Interval }).ToArray());
+        return new(next, false, rows.Select(e => e.Decode()).ToArray());
     }
 }

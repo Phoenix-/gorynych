@@ -132,6 +132,36 @@ If the host has already evicted the following tail, the next read must
 report another gap. Until a producer proves such a cut, retain the previous
 checkpoint and leave recovery incomplete.
 
+### Full resume and the live tail
+
+ACP v2 [session setup](https://agentclientprotocol.com/protocol/v2/session-setup)
+defines replay_complete per session. A full replay covers the history retained
+by the producer. Entity IDs can change across reconnects. Appending a replay
+to the existing stream or deduplicating by entity ID can corrupt the result.
+
+The experimental receiver inserts a root-specific discontinuity before
+requesting resume from start on the compatibility load path. A normal pull
+across it returns Gap. The SQLite checkpoint and prior patches stay intact.
+Staged _session/read rows can represent a preview, a filtered view or an
+incremental read. They remain available to diagnostics and compatibility
+clients and do not enter the native live window.
+
+NativeIngress.ReadReplay is local to the adapter. It returns a candidate
+transcript only after the load succeeds and the retained window contains
+the start, nonempty root history and a matching replay_complete. Its end
+cursor includes interleaved positions of other roots. An idle update
+arriving after replay_complete and before the resume response belongs to
+the tail. A later close, failed re-open or eviction invalidates the start.
+Child announcements or child rows before the root marker are unsupported.
+
+This slice identifies a local history boundary only. It cannot certify
+producer completeness, distinguish all concurrent live traffic on an
+already-open session, validate chunk bases or prove current terminal,
+child and execution state. Do not pass it directly to InstallBase.
+The [host and SQLite test](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
+replays an existing message and verifies both the unchanged checkpoint and
+the separately readable live tail.
+
 ### Implemented comparison path
 
 The adapter can expose `NativeSessionUpdate` observations to an in-process

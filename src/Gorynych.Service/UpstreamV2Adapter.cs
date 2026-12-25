@@ -328,6 +328,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var sessionId = (string)parameters["sessionId"]!;
         if (v2Steering) await FinishSteerBufferAsync(session);
         var replay = session.BeginReplay();
+        var acceptReplay = Ingress?.BeginReplay(sessionId);
         if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
@@ -339,7 +340,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             var result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
             await WaitForPeerAsync(replay, ct);
             if (result is JsonObject obj) obj["sessionId"] = sessionId;
-            return OpenResult(result, sessionId, request);
+            var opened = OpenResult(result, sessionId, request);
+            acceptReplay?.Invoke();
+            return opened;
         }
         catch
         {
@@ -605,7 +608,10 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             var observedOwner = batch is null ? owner : batch.Owner(id);
             var (history, interval) = session.ObserveInterval(update, ownerReplaying, subscription?.Attachment,
                 batch?.IsHistory(id, update));
-            Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
+            // _session/read is a separate, possibly filtered or incremental view.
+            // Never mix its staged rows into the live connection checkpoint.
+            if (batch is null)
+                Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
             subscription?.Publish(new(id, observedOwner, update.DeepClone().AsObject())
             {
                 History = history, ForegroundInterval = interval,

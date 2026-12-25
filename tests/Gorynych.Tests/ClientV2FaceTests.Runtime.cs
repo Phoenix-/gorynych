@@ -162,6 +162,64 @@ public sealed partial class ClientV2FaceTests
         CollectionAssert.AreEqual(Transitions(nativeView).Skip(1).ToArray(), Transitions(next.Rows));
     }
 
+    [TestMethod]
+    public async Task FullResumeCannotAppendHistoryToExistingNativeCheckpoint()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        const string name = "claude-acp";
+        const string message = """{"sessionUpdate":"agent_message","messageId":"m","content":[{"type":"text","text":"old"}]}""";
+        var agent = new ScriptedAdapter(name, async (transport, req, _) =>
+        {
+            Task Emit(string json) => transport.Rpc.SendNotificationAsync("session/update",
+                new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+            switch (req.Method)
+            {
+                case "initialize":
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+                case "session/new": return new JsonObject { ["sessionId"] = Session };
+                case "session/resume":
+                    Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
+                    await Emit(message);
+                    await Emit("""{"sessionUpdate":"replay_complete"}""");
+                    await Emit("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+                    return new JsonObject();
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var ingress = new NativeIngress(32, 8192);
+        var adapter = new V2Upstream(agent, ingress: ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        await using var service = HostTests.Next(TestDirs.New(), hosts, null, adapter);
+        await using var client = await TestClient.ConnectAsync(service, "test");
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                Meta = new JsonObject { [GorynychProtocol.MetaAgent] = name } });
+        var host = service.Agent(name);
+        var path = Path.Combine(TestDirs.New(), "ingress.db");
+        var store = new SqliteNativeIngressStore(path);
+        await agent.Current!.Rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(message) });
+        await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "original message").WaitAsync(ct);
+        Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
+        var before = store.ReadCheckpoint(new(name, Session));
+        Assert.IsNotNull(before);
+        await host.RouteOf(Session)!.Rpc.SendRequestAsync("session/load", new JsonObject
+        {
+            ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+        }, ct);
+        var replay = ingress.ReadReplay(Session);
+        Assert.IsNotNull(replay);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(message), replay.History.Single().Update));
+        var tail = await NativeHostRead.ReadAsync(host, Session, replay.End, ct);
+        Assert.IsNotNull(tail);
+        Assert.AreEqual("idle", (string?)tail.Updates.Single().Update["state"]);
+        Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
+        Assert.AreEqual(before, new SqliteNativeIngressStore(path).ReadCheckpoint(new(name, Session)));
+        using var db = StorageDatabase.Open(path);
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+    }
+
     sealed class CheckpointStore(NativeScope scope, string hostId) : INativeIngressStore
     {
         readonly object gate = new();

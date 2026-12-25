@@ -248,6 +248,7 @@ public sealed class UpstreamSessionReadTests
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ct = limit.Token;
+        var ingress = new NativeIngress(64, 65536);
         var observed = new ConcurrentQueue<NativeSessionUpdate>();
         var bindings = new ConcurrentQueue<NativePromptBinding>();
         var adapter = new ScriptedAdapter("codex-acp", async (agent, request, token) =>
@@ -277,7 +278,7 @@ public sealed class UpstreamSessionReadTests
             }
         });
         await using var instance = UpstreamV2Adapter.Project(await adapter.StartAsync(ct), adapter.Name,
-            holder: _ => false, observeNative: row =>
+            holder: _ => false, ingress: ingress, observeNative: row =>
             {
                 observed.Enqueue(row);
                 if ((string?)row.Update["sessionUpdate"] == "replay_complete") throw new InvalidOperationException();
@@ -297,6 +298,8 @@ public sealed class UpstreamSessionReadTests
             }, ct);
             var rows = observed.ToArray();
             Assert.HasCount(5, rows);
+            Assert.IsNull(ingress.ReadReplay(Session));
+            Assert.IsTrue(ingress.Read(Session).Gap);
             Assert.IsTrue(rows[0].History);
             Assert.IsFalse(rows[1].History);
             Assert.IsTrue(rows.Skip(2).All(r => r.OwnerSessionId == Session && r.SessionId == "child"));
