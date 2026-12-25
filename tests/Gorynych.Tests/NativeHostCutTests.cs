@@ -172,12 +172,64 @@ public sealed class NativeHostCutTests
         Assert.IsNull(NativeHostRead.DecodeBase(reply, gap with { Root = "other" }));
         Assert.IsNull(NativeHostRead.DecodeBase(reply, gap with { Connection = Guid.NewGuid() }));
         Assert.IsNull(NativeHostRead.DecodeBase(reply, gap with { Position = gap.Position + 1 }));
+        var payload = reply["_meta"]!["gorynych/nativeBase"]!.AsObject();
+        payload["diagnosticAfter"] = 1L;
+        Assert.IsNull(NativeHostRead.DecodeBase(reply, gap));
+        payload.Remove("diagnosticAfter");
         var row = reply["_meta"]!["gorynych/nativeBase"]!["rows"]![0]!;
         row["history"] = true;
         Assert.IsNull(NativeHostRead.DecodeBase(reply, gap));
         row["history"] = false;
         row["update"] = JsonNode.Parse(Work);
         Assert.IsNull(NativeHostRead.DecodeBase(reply, gap));
+    }
+
+    [TestMethod]
+    public void LateOrDuplicateMarkerCannotValidateHistory()
+    {
+        foreach (bool late in new[] { true, false })
+        {
+            var stream = new NativeIngress(12, 4096);
+            var accept = stream.BeginReplay("r");
+            stream.Append(Row(Message) with { History = true });
+            if (!late) stream.Append(Row(End));
+            accept();
+            stream.Append(Row(End));
+            Assert.IsNull(stream.ReadReplay("r"));
+            Assert.IsNull(stream.Read("r").DiagnosticAfter);
+            Assert.AreEqual(NativeIngress.ResumeCoverage.Unconfirmed, stream.InspectResume("r"));
+        }
+    }
+
+    const string End = """{"sessionUpdate":"replay_complete"}""";
+
+    [TestMethod]
+    public void ResumeCoverageStopsAtAcceptanceAndCannotAuthorizeBase()
+    {
+        var stream = new NativeIngress(12, 8192);
+        NativeIngress.ResumeCoverage Probe(string[] history, params NativeSessionUpdate[] live)
+        {
+            var accept = stream.BeginReplay("r");
+            foreach (var json in history) stream.Append(Row(json) with { History = true });
+            stream.Append(Row(End));
+            foreach (var row in live) stream.Append(row);
+            accept();
+            stream.Append(State("idle")); // Too late to complete this resume.
+            Assert.IsNull(stream.Capture("r"));
+            return stream.InspectResume("r");
+        }
+        Assert.AreEqual(NativeIngress.ResumeCoverage.Empty, Probe([], State("idle")));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.MissingState, Probe([Message]));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.MissingBase, Probe([Chunk], State("idle")));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.MissingBase, Probe([Monitor, ToolChunk], Row(Work)));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.Child, Probe([Message], Row(Child), State("idle")));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.Unsupported, Probe([Message], Row(Work)));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.RootProjection,
+            Probe([Message, Chunk, Monitor], Row(ToolChunk), Row(Work)));
+        for (int i = 0; i < 13; i++) stream.Append(State("idle"));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.Evicted, stream.InspectResume("r"));
+        Assert.IsNotNull(stream.Read("r").DiagnosticAfter);
+        Assert.IsNull(stream.Capture("r"));
     }
 
     const string Monitor = """{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""";

@@ -224,7 +224,9 @@ public sealed partial class ClientV2FaceTests
         var scope = new NativeScope(name, Session);
         await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Session, store, null, ct);
         Assert.IsNotNull(writer);
-        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct));
+        Assert.AreEqual(NativeIngress.ResumeCoverage.RootProjection, ingress.InspectResume(Session));
+        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct, install: (_, _, _, _, _) =>
+            throw new InvalidOperationException("resume cannot authorize base installation")));
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var run = writer.RunAsync(TimeSpan.FromMilliseconds(15), TimeSpan.FromSeconds(5), stop.Token);
         await LinkHarness.Until(() => store.ReadTailEnd(scope, replay.End) == tail.Next.Position,

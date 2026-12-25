@@ -35,7 +35,8 @@ internal sealed partial class NativeIngress
     sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
     {
         internal string? Boundary { get; init; }
-        internal bool AcceptedReplay;
+        internal long? AcceptedAt;
+        internal bool AcceptedReplay => AcceptedAt.HasValue;
         internal long? ReplayEnd;
         internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
             { History = this.History, ForegroundInterval = Interval };
@@ -127,7 +128,7 @@ internal sealed partial class NativeIngress
         return () =>
         {
             if (marker is not null)
-                lock (gate) marker.AcceptedReplay = true;
+                lock (gate) marker.AcceptedAt ??= position;
         };
     }
 
@@ -141,7 +142,9 @@ internal sealed partial class NativeIngress
             rows = retained.ToArray();
             floor = position - rows.Length;
             start = Array.FindLastIndex(rows, e => e.Session == root && e.Json is null);
-            if (start < 0 || !rows[start].AcceptedReplay) return null;
+            if (start < 0 || !resumes.TryGetValue(root, out var marker) ||
+                !ReferenceEquals(marker, rows[start]) || marker.ReplayEnd is not long end ||
+                marker.AcceptedAt is not long accepted || end > accepted) return null;
         }
         var history = new List<NativeSessionUpdate>();
         for (var i = start + 1; i < rows.Length; i++)
@@ -158,6 +161,63 @@ internal sealed partial class NativeIngress
             history.Add(row);
         }
         return null;
+    }
+
+    // A local structural check, never a cursor or proof of producer retention.
+    internal enum ResumeCoverage { Unconfirmed, Evicted, Empty, Child, MissingBase, Unsupported, MissingState, RootProjection }
+
+    internal ResumeCoverage InspectResume(string root)
+    {
+        Entry[] rows;
+        lock (gate)
+        {
+            if (!resumes.TryGetValue(root, out var marker) || marker.AcceptedAt is not long accepted ||
+                marker.ReplayEnd is not long end || end > accepted) return ResumeCoverage.Unconfirmed;
+            var window = retained.ToArray();
+            int start = Array.FindIndex(window, e => ReferenceEquals(e, marker));
+            if (start < 0) return ResumeCoverage.Evicted;
+            rows = window[(start + 1)..(int)(accepted - (position - window.Length))];
+        }
+
+        var projection = new Projection(root);
+        var bases = new HashSet<(string Kind, string Id)>();
+        bool history = true, nonempty = false;
+        foreach (var entry in rows)
+        {
+            if ((entry.Owner ?? entry.Session) != root) continue;
+            if (entry.Json is null) return ResumeCoverage.Unsupported;
+            var patch = entry.Decode().Update;
+            var kind = UpdateMetadata.Text(patch["sessionUpdate"]);
+            if (entry.Owner != null || kind == "subagent_update") return ResumeCoverage.Child;
+            if (kind == "replay_complete") { history = false; continue; }
+            if (entry.History != history) return ResumeCoverage.Unsupported;
+            if (history)
+            {
+                if (kind == "state_update") return ResumeCoverage.Unsupported;
+                // Replay chunks need a replacement for their own entity first.
+                var (entity, id, field) = kind switch
+                {
+                    "user_message" or "user_message_chunk" => ("user", "messageId", "content"),
+                    "agent_message" or "agent_message_chunk" => ("agent", "messageId", "content"),
+                    "agent_thought" or "agent_thought_chunk" => ("thought", "messageId", "content"),
+                    "tool_call_update" or "tool_call_content_chunk" => ("tool", "toolCallId", "content"),
+                    "terminal_update" or "terminal_output_chunk" => ("terminal", "terminalId", "output"),
+                    _ => (null, null, null)
+                };
+                if (entity is null || UpdateMetadata.Text(patch[id!]) is not { Length: > 0 } key)
+                    return ResumeCoverage.Unsupported;
+                if (kind!.EndsWith("_chunk", StringComparison.Ordinal))
+                {
+                    if (!bases.Contains((entity, key))) return ResumeCoverage.MissingBase;
+                }
+                else if (patch[field!] is not null) bases.Add((entity, key));
+                nonempty = true;
+            }
+            if (!projection.Apply(entry with { History = false }, patch, opening: false))
+                return ResumeCoverage.Unsupported;
+        }
+        if (!nonempty) return ResumeCoverage.Empty;
+        return projection.Complete ? ResumeCoverage.RootProjection : ResumeCoverage.MissingState;
     }
 
     Entry? Retain(NativeSessionUpdate update, string? json, string? boundary = null)

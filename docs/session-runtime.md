@@ -190,6 +190,32 @@ arriving after replay_complete and before the resume response belongs to
 the tail. A later close, failed re-open or eviction invalidates the start.
 Child announcements or child rows before the root marker are unsupported.
 
+ReadReplay and the diagnostic reader require the same unique root marker.
+A duplicate or a marker observed after local acceptance invalidates both.
+Acceptance is sampled when the adapter finishes its load, not at the wire
+response timestamp. InspectResume checks the retained prefix up to that
+sample. A later idle event cannot fill in a missing state. This local
+experiment returns a classification only and exports no recovery cursor.
+
+| Observation | Result and permitted use |
+| --- | --- |
+| Missing acceptance or unique marker | Unconfirmed. No confirmed segment |
+| Start evicted, accepted root marker retained separately | Evicted. Diagnostic suffix only if still available |
+| No root history | Empty. No evidence that previous history was empty |
+| A child is announced or observed | Child. Root completion cannot establish child coverage |
+| Replayed chunk without a matching replacement by kind and ID | MissingBase. Live chunk-first semantics do not establish replay coverage |
+| Unsupported patch or inconsistent phase | Unsupported. Do not infer the missing state |
+| Missing current state or stale work references | MissingState. A replay marker is not a state snapshot |
+| Nonempty supported root history, ordered replacements and resolved current state | RootProjection. Can reconstruct this observed view only |
+
+For all rows above, InstallBase remains disabled for resumed sessions.
+The strict writer also rejects a gap tagged as pending or diagnostic before
+requesting a snapshot. A base reply carrying either diagnostic field is
+invalid. A future recovery path would need independently established
+coverage for the intended view, every child and its current state, and a
+decision about identity changes and prior service-owned facts. A root
+marker cannot supply these facts.
+
 This slice identifies a local history boundary only. It cannot certify
 producer completeness, distinguish all concurrent live traffic on an
 already-open session, validate chunk bases or prove current terminal,
@@ -201,7 +227,8 @@ the separately readable live tail.
 ### Experimental recovery across the host link
 
 Only a caller supplying an explicit InstallBase callback to NativeWriter
-can request recovery. The diagnostic loop still stops on Gap. The writer
+can request recovery. The diagnostic loop cannot install a base.
+It can switch to a separate partial tail at a confirmed resume boundary. The writer
 keeps the original checkpoint, attachment token and link across both RPCs.
 The private host state method uses the [ACP extension mechanism](https://agentclientprotocol.com/protocol/v1/extensibility)
 with capture set to true in the existing nativeRead metadata. A separate
