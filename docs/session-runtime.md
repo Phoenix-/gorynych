@@ -525,6 +525,35 @@ It cannot prove that the model understood or followed the instruction.
 Until then, retain unresolved input and provide a user resolution path
 before activating a bounded queue.
 
+### Hosted Claude processing experiment
+
+[HostedProcessingIsFencedBySourceAndAttempt](../tests/Gorynych.Tests/ClientV2FaceTests.HostedProcessing.cs)
+uses a scripted Claude ACP v2 producer, an in-process adapter host and the
+[SQLite source binding](submission-evidence.md#persisting-early-processing-observations).
+Only the fixture supplies both the upstream relay and the conductor queue.
+No startup setting enables this path.
+
+Runtime binds each claimed attempt and service message to a random source
+before dispatch. It checks the current link and source immediately before
+forwarding and on return, including negative replies. A lost reply or a
+stale response leaves the claim unresolved. The host strips the source
+before forwarding the request upstream. Only a negotiated live notification
+can supply the result UUID. The host forwards it privately to the current
+conductor without numbering or replay. The conductor checks the session,
+RPC, host ID and source before scheduling SQLite work outside the RPC reader.
+Up to 128 writes may be pending. Overflow or failure can lose evidence
+and never authorizes another dispatch.
+
+A notification before the reply can be buffered. Only a matching native
+UUID from the bound attempt completes the join. Identical message text,
+an injected reply alone and unnegotiated notices cannot do this.
+Closing a route retires its token even on the same RPC. Already admitted
+work retains its original source. When a different token reaches the same
+upstream session object, the relay stops forwarding its UUID-only notices
+because their original attachment is ambiguous. Subsequent sends can
+remain Handed until a fresh session is established. There is no automatic
+reconciliation of missed notices.
+
 ## Mixed steering and queued input
 
 [MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)

@@ -25,7 +25,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 
     internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
         bool preferV2 = true, Func<string, bool?>? holder = null, Action<NativeSessionUpdate>? observeNative = null,
-        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null)
+        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null,
+        bool relaySteering = false)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -38,7 +39,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
         holder ??= name == "claude-acp" ? id => claude.IsHeld(id, clock.GetUtcNow()) : codex.IsHeld;
         var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder)
         {
-            ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow, Ingress = ingress,
+            ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow, Ingress = ingress, RelaySteering = relaySteering,
         };
         connection.Start();
 
@@ -126,7 +127,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     // Connection-local experiment. No production subscriber or replay authority.
     internal sealed record SteeringObservation(string Session, Guid NativeId, string? ServiceId, Guid? ResultId);
     internal Action<SteeringObservation>? ObserveSteering { get; init; }
-    const string Processed = "gorynych/steeringProcessed";
+    internal bool RelaySteering { get; init; }
+    internal const string Processed = "gorynych/steeringProcessed";
+    internal const string ProcessedMethod = "_gorynych/steeringProcessed";
     bool processingEnabled;
     internal const string SteeringMessageId = "gorynych/steeringMessageId";
     bool steeringMessageIds;
@@ -196,7 +199,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             if (name is "codex-acp" or "claude-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
             meta?.Remove(Processed);
-            if (name == "claude-acp" && ObserveSteering != null) meta![Processed] = true;
+            if (name == "claude-acp" && (RelaySteering || ObserveSteering != null)) meta![Processed] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
@@ -223,7 +226,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             {
                 steeringMessageIds = extensions[SteeringMessageId] is JsonValue flag && flag.TryGetValue<bool>(out var ids) && ids;
                 extensions.Remove(SteeringMessageId);
-                processingEnabled = name == "claude-acp" && ObserveSteering != null && steeringMessageIds &&
+                processingEnabled = name == "claude-acp" && (RelaySteering || ObserveSteering != null) && steeringMessageIds &&
                     extensions[Processed] is JsonValue processedFlag && processedFlag.TryGetValue<bool>(out var on) && on;
                 extensions.Remove(Processed);
             }
@@ -388,6 +391,10 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         try
         {
             if (steeringClosing) throw new IOException("Upstream ACP connection is closing.");
+            if (request.Params?["_meta"] is JsonObject privateMeta &&
+                privateMeta.Remove(Processed, out var value) && RelaySteering && processingEnabled &&
+                Guid.TryParseExact(UpdateMetadata.Text(value), "D", out var source) && source != Guid.Empty)
+                session.BindProcessingSource(source);
             steer = session.Steering.Expect(messageId, blocks);
         }
         finally { projectionGate.Release(); }
@@ -428,7 +435,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 if (steeringMessageIds)
                 {
                     session.Steering.OnIdentifiedResult(steer, nativeId, session.RememberSteerEcho);
-                    if (processingEnabled && injected && Guid.TryParseExact(nativeId, "D", out var uuid) && uuid != Guid.Empty &&
+                    if (processingEnabled && ObserveSteering != null && injected && Guid.TryParseExact(nativeId, "D", out var uuid) && uuid != Guid.Empty &&
                         UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
                         NotifyObserver(ObserveSteering!, new(id, uuid, messageId, null));
                 }
@@ -588,13 +595,21 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     async Task ClientNotificationAsync(string method, JsonNode? args)
     {
-        if (method == "_gorynych/steeringProcessed")
+        if (method == ProcessedMethod)
         {
             if (processingEnabled && args is JsonObject data && UpdateMetadata.Text(data["sessionId"]) is { } id &&
                 sessions.TryGetValue(id, out var session) && !session.Reopening &&
                 Guid.TryParseExact(UpdateMetadata.Text(data["messageId"]), "D", out var message) && message != Guid.Empty &&
                 Guid.TryParseExact(UpdateMetadata.Text(data["resultId"]), "D", out var result) && result != Guid.Empty)
-                NotifyObserver(ObserveSteering!, new(id, message, null, result));
+            {
+                if (ObserveSteering != null) NotifyObserver(ObserveSteering, new(id, message, null, result));
+                if (RelaySteering && session.ProcessingSource is { Length: > 0 } source)
+                    await local.SendNotificationAsync(ProcessedMethod, new JsonObject
+                    {
+                        ["sessionId"] = id, ["messageId"] = message.ToString("D"), ["resultId"] = result.ToString("D"),
+                        ["_meta"] = new JsonObject { [Processed] = source },
+                    });
+            }
             return;
         }
         if (method == Update && args is JsonObject notification)

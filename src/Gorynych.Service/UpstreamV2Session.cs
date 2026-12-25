@@ -11,6 +11,16 @@ internal sealed class UpstreamV2Session
     readonly Lock gate = new();
     readonly Dictionary<string, string> legacyUserIds = new(StringComparer.Ordinal);
     public UpstreamV2SteerBuffer Steering { get; } = new();
+    volatile string? processingSource;
+    internal string? ProcessingSource => processingSource;
+
+    // Serialized by projectionGate. Upstream sends no route token, so a
+    // delayed notice cannot safely be attributed after a source rotation.
+    internal void BindProcessingSource(Guid token)
+    {
+        var next = token.ToString("D");
+        processingSource = processingSource is null || processingSource == next ? next : "";
+    }
     UpstreamV2Updates updates = new();
     PromptExchange? prompt;
     bool foregroundActive;

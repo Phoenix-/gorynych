@@ -31,8 +31,16 @@ public sealed partial class Conductor
         ValidatePromptMediaSize(prompt.Prompt);
         using var use = await UseClientSessionAsync(client, chat.Session, null, ct);
         if (!use.Feed.Clients().Contains(client) || use.Feed.OpenedReadOnly) return null;
-        var route = HostOf(use.Record).RouteOf(chat.Session);
+        var host = HostOf(use.Record);
+        var route = host.RouteOf(chat.Session);
         if (route is null || route.Rpc.IsClosed) return null;
+        AgentHost.SteeringSource? source = null;
+        if (kind == InputKind.Steering && options.HostedSteeringQueue is { } owner)
+        {
+            if (!ReferenceEquals(queue, owner) || !host.IsUpstreamV2(route.Rpc)) return null;
+            source = host.BindSteeringRoute(chat, route);
+            if (source is null) return null;
+        }
         ct.ThrowIfCancellationRequested();
 
         // Revision is immutable. A concurrent edit, removal, stale retry token or
@@ -60,9 +68,12 @@ public sealed partial class Conductor
         InsertResult result;
         try
         {
+            if (source != null && !queue.BindSource(chat, claim.Attempt, claim.ServiceMessageId, source.Token))
+                throw new IOException("Hosted steering attempt could not bind its source.");
             result = await InsertMessageCoreAsync(new InsertRequest(chat.Session, prompt.Prompt,
-                claim.ServiceMessageId, new RuntimeInsertOrigin(), InsertIdleBehavior.PromptRequired),
-                use, route.Rpc, ct, canForward: () => admitted = true);
+                claim.ServiceMessageId, new RuntimeInsertOrigin(source?.Token), InsertIdleBehavior.PromptRequired),
+                use, route.Rpc, ct, canForward: () => admitted = source is null ||
+                    host.AdmitSteering(chat.Session, route.Rpc, route.HostId!, source.Token) == source);
         }
         catch when (!admitted)
         {
@@ -70,8 +81,22 @@ public sealed partial class Conductor
             throw;
         }
 
+        // Even a negative reply must come from the same route before it
+        // can release a reservation. The source cannot be rebound after I/O.
+        if (admitted && source != null &&
+            host.AdmitSteering(chat.Session, route.Rpc, route.HostId!, source.Token) != source)
+            return new(claim, new(InsertOutcome.Uncertain, claim.ServiceMessageId));
+
         if (result.Outcome is InsertOutcome.Injected or InsertOutcome.StartedNewTurn)
-            Record(InputState.Handed, result.Native?.MessageId);
+        {
+            if (source is null) Record(InputState.Handed, result.Native?.MessageId);
+            else if (Guid.TryParseExact(result.Native?.MessageId, "D", out var native) && native != Guid.Empty)
+            {
+                if (!queue.HandedFrom(chat, claim.Attempt, claim.ServiceMessageId, source.Token, native))
+                    throw new IOException("Hosted steering binding conflicts with its source.");
+            }
+            else Record(InputState.Handed);
+        }
         else if (!admitted || result.Outcome is InsertOutcome.PromptRequired or InsertOutcome.Refused)
             Release();
         // Ambiguous handoff stays Claimed, including a lost or failed settlement.

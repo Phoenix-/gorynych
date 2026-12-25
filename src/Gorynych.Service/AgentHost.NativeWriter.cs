@@ -10,6 +10,7 @@ public sealed partial class AgentHost
 
     void InvalidateRouteLocked(string root, HostLink link)
     {
+        steeringSources?.Remove(root);
         captureAttempts?.Remove(root);
         if (nativeWriters?.Remove(root, out var writer) == true) writer.End();
         conductor.InvalidateBackgroundEvidence(root, link.Rpc);

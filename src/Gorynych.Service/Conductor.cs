@@ -15,6 +15,7 @@ namespace Gorynych.Service;
 public sealed class ConductorOptions
 {
     internal Action<NativeHostSample>? ObserveNative { get; init; }
+    internal SqliteInputQueue? HostedSteeringQueue { get; init; }
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
     internal Func<MailboxStore>? MailboxStoreFactory { get; init; }
     internal Func<ReportStore>? ReportStoreFactory { get; init; }
@@ -1813,6 +1814,11 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null, bool nativeShadow = false)
     {
+        if (method == UpstreamV2Connection.ProcessedMethod)
+        {
+            OnSteeringProcessed(host, @params, source, sourceHostId);
+            return;
+        }
         if (method == GorynychProtocol.MethodHostState)
         {
             if (@params?["_meta"]?[NativeHostShadow.Key] is JsonObject sample)
@@ -4193,6 +4199,9 @@ public sealed partial class Conductor : IAsyncDisposable
         forwarded["_meta"] = meta;
         var requestNative = request.Origin is RuntimeInsertOrigin && host.IsUpstreamV2(rpc) &&
             host.Name is "claude-acp" or "codex-acp";
+        meta.Remove(UpstreamV2Connection.Processed);
+        if (requestNative && request.Origin is RuntimeInsertOrigin { Source: { } sourceToken })
+            meta[UpstreamV2Connection.Processed] = sourceToken.ToString("D");
         meta.Remove(UpstreamV2Connection.SteeringMessageId);
         if (requestNative) meta[UpstreamV2Connection.SteeringMessageId] = true;
         using var steeringCall = feed.BeginSteering();

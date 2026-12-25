@@ -417,8 +417,8 @@ native Claude setup. Ordinary test runs leave it disabled.
 
 The test driver feeds the SQLite join. No production host-to-service forwarding,
 continuous subscriber, reconnect replay or AHP settlement is enabled.
-Before activation, bind the observations to a fenced Runtime route and a
-durable attempt across host changes. A dropped notice or a crash before
+A separate [Runtime experiment](session-runtime.md#hosted-claude-processing-experiment)
+exercises route revocation and durable attempt binding through a scripted host. A dropped notice or a crash before
 the join must never authorize another send.
 
 ## Persisting early processing observations

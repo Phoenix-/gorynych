@@ -1119,12 +1119,13 @@ public sealed partial class ClientV2FaceTests
     };
 
     internal sealed class V2Upstream(ScriptedAdapter adapter, Action<NativeSessionUpdate>? observe = null,
-        Gorynych.Service.Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null) : IAgentAdapter
+        Gorynych.Service.Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null,
+        bool relaySteering = false) : IAgentAdapter
     {
         public string Name => adapter.Name;
         public string DisplayName => adapter.DisplayName;
         public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, observeNative: observe, shadow: shadow, ingress: ingress);
+            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, observeNative: observe, shadow: shadow, ingress: ingress, relaySteering: relaySteering);
     }
 
     static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default,

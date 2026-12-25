@@ -571,6 +571,15 @@ public sealed class AdapterHost
         }
         // Host-state is generated only by this host; the adapter cannot forge its retained inventory.
         if (method == GorynychProtocol.MethodHostState) return;
+        // Never number, retain or replay a processing notice to a successor.
+        if (method == UpstreamV2Connection.ProcessedMethod)
+        {
+            Connection? recipient;
+            lock (state) recipient = current;
+            if (options.Adapter == "claude-acp" && recipient is { IsLost: false })
+                await TryWriteAsync(recipient, message);
+            return;
+        }
         if (method == GorynychProtocol.MethodHostReportNoteReceipt)
         {
             string? failedSession = null, failedReport = null;
