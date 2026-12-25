@@ -44,7 +44,12 @@ public sealed class UpstreamV2ConnectionTests
             return Task.CompletedTask;
         };
         fake.Start();
-        new UpstreamV2Connection(local, upstream, "claude-acp") { ObserveNative = observed.Enqueue }.Start();
+        var connection = new UpstreamV2Connection(local, upstream, "claude-acp")
+        {
+            ObserveNative = observed.Enqueue, Ingress = new NativeIngress(64, 65536),
+        };
+        connection.Start();
+        var ingress = connection.Ingress!;
         client.Start();
         await client.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"},"clientCapabilities":{}}"""), ct);
         await client.SendRequestAsync("session/new", Object("""{"cwd":"test","mcpServers":[]}"""), ct);
@@ -73,8 +78,13 @@ public sealed class UpstreamV2ConnectionTests
         await done.Task.WaitAsync(ct);
         var events = observed.ToArray();
         Assert.HasCount(source.Length, events);
+        var retained = ingress.Read("root");
+        Assert.IsFalse(retained.Gap);
+        Assert.HasCount(source.Length, retained.Updates);
+        Assert.IsEmpty(ingress.Read("root", retained.Next).Updates);
         for (var i = 0; i < events.Length; i++)
         {
+            Assert.IsTrue(JsonNode.DeepEquals(Object(source[i]), retained.Updates[i].Update));
             Assert.AreEqual("root", events[i].SessionId);
             Assert.IsNull(events[i].OwnerSessionId);
             Assert.IsTrue(JsonNode.DeepEquals(Object(source[i]), events[i].Update), $"Native patch {i} changed");
@@ -85,6 +95,89 @@ public sealed class UpstreamV2ConnectionTests
         });
         CollectionAssert.AreEquivalent(new[] { new SpawnLink("root", "a", "first", "x"),
             new SpawnLink("root", "b", "second", "y") }, links.ToArray());
+    }
+
+    [TestMethod]
+    public void NativeReplayCutExcludesLiveTailAndRequiresRetainedSuccessfulStart()
+    {
+        var stream = new NativeIngress(6, 4096);
+        void Emit(string kind, bool history = false, string id = "root", string? owner = null) =>
+            stream.Append(new(id, owner, new JsonObject { ["sessionUpdate"] = kind }) { History = history });
+        var before = stream.Read("root").Next;
+        var accept = stream.BeginReplay("root");
+        Emit("user_message", true);
+        Emit("future", id: "other");
+        Emit("replay_complete");
+        Emit("state_update");
+        Assert.IsNull(stream.ReadReplay("root"));
+        accept();
+        var slice = stream.ReadReplay("root");
+        Assert.IsNotNull(slice);
+        Assert.AreEqual(4L, slice.End.Position);
+        Assert.HasCount(1, slice.History);
+        Assert.AreEqual("state_update", (string?)stream.Read("root", slice.End).Updates.Single().Update["sessionUpdate"]);
+        Assert.IsTrue(stream.Read("root", before).Gap);
+        Assert.IsFalse(stream.Read("other").Gap);
+        Emit("future");
+        Emit("future");
+        Assert.IsNull(stream.ReadReplay("root"), "start was evicted");
+        Assert.IsFalse(stream.Read("root", slice.End).Gap);
+        var empty = stream.BeginReplay("root");
+        Emit("replay_complete");
+        empty();
+        Assert.IsNull(stream.ReadReplay("root"));
+        var nested = stream.BeginReplay("root");
+        Emit("agent_message", true, "child", "root");
+        Emit("replay_complete");
+        nested();
+        Assert.IsNull(stream.ReadReplay("root"));
+        var late = stream.BeginReplay("root");
+        Emit("user_message", true);
+        Emit("replay_complete");
+        stream.Forget("root");
+        late();
+        Assert.IsNull(stream.ReadReplay("root"));
+    }
+
+    [TestMethod]
+    public void NativeIngressScopesCursorsAndRejectsMissingBases()
+    {
+        var ingress = new NativeIngress(2, 256);
+        var patch = Object("""{"sessionUpdate":"future","blocks":[null,{"text":"a"}]}""");
+        var interval = Guid.NewGuid();
+        ingress.Append(new("child", "root", patch) { History = true, ForegroundInterval = interval });
+        patch.Clear();
+        var first = ingress.Read("root");
+        var child = first.Updates.Single();
+        Assert.AreEqual("child", child.SessionId);
+        Assert.IsTrue(child.History);
+        Assert.AreEqual(interval, child.ForegroundInterval);
+        Assert.IsTrue(child.Update["blocks"]![0] is null);
+        child.Update.Clear();
+        Assert.AreEqual("a", (string?)ingress.Read("root").Updates.Single().Update["blocks"]![1]!["text"]);
+        Assert.IsEmpty(ingress.Read("other").Updates);
+        Assert.IsTrue(ingress.Read("other", first.Next).Gap);
+        Assert.IsTrue(new NativeIngress(2, 256).Read("root", first.Next).Gap);
+        Assert.IsTrue(ingress.Read("root", first.Next with { Position = 2 }).Gap);
+        ingress.Append(new("other", null, new()));
+        ingress.Append(new("root", null, new()));
+        Assert.IsTrue(ingress.Read("root").Gap);
+        var tail = ingress.Read("root", first.Next);
+        Assert.IsFalse(tail.Gap);
+        Assert.HasCount(1, tail.Updates);
+        ingress.Append(new("root", null, new() { ["text"] = new string('x', 300) }));
+        ingress.Append(new("root", null, new()));
+        var gap = ingress.Read("root", tail.Next);
+        Assert.IsTrue(gap.Gap);
+        Assert.IsEmpty(gap.Updates);
+        Assert.IsFalse(ingress.Read("root", gap.Next).Gap);
+
+        var limited = new NativeIngress(100, 11);
+        limited.Append(new("root", null, new()));
+        var cursor = limited.Read("root").Next;
+        limited.Append(new("root", null, new()));
+        Assert.IsTrue(limited.Read("root").Gap);
+        Assert.HasCount(1, limited.Read("root", cursor).Updates);
     }
 
     [TestMethod]
@@ -272,6 +365,7 @@ public sealed class UpstreamV2ConnectionTests
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var nativePromptCount = 0;
         var updates = new ConcurrentQueue<NativeSessionUpdate>();
+        var retention = new NativeIngress(64, 65536);
         var bindings = new ConcurrentQueue<NativePromptBinding>();
         var nativeVersions = new ConcurrentQueue<int>();
         client.NotificationHandler = (_, args) =>
@@ -373,7 +467,7 @@ public sealed class UpstreamV2ConnectionTests
         fake.Start();
         new UpstreamV2Connection(local, upstream, "claude-acp")
         {
-            ObserveNative = updates.Enqueue, ObserveBinding = bindings.Enqueue,
+            ObserveNative = updates.Enqueue, ObserveBinding = bindings.Enqueue, Ingress = retention,
         }.Start();
         client.Start();
         var init = await client.RequestAsync<InitializeRequest, InitializeResponse>("initialize",
@@ -424,6 +518,12 @@ public sealed class UpstreamV2ConnectionTests
         Assert.AreEqual("session", (string?)loaded?["sessionId"]);
         CollectionAssert.AreEqual(new[] { "user_message_chunk", "tool_call" }, seen.Select(row => (string?)row["sessionUpdate"]).ToArray());
         Assert.AreEqual("legacy-user", (string?)seen.First()["messageId"]);
+        var slice = retention.ReadReplay("session");
+        Assert.IsNotNull(slice);
+        Assert.HasCount(3, slice.History);
+        Assert.AreEqual("native-user", (string?)slice.History[0].Update["messageId"]);
+        Assert.IsTrue(retention.Read("session").Gap);
+        Assert.IsFalse(retention.Read("session", slice.End).Gap);
         var binding = bindings.Single();
         Assert.AreEqual("legacy-user", binding.ServiceMessageId);
         Assert.AreEqual("native-user", binding.NativeMessageId);

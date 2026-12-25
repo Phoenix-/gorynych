@@ -1,0 +1,128 @@
+using Microsoft.Data.Sqlite;
+
+namespace Gorynych.Service;
+
+// Experiment only. No production activation, migration or base installation.
+internal sealed class SqliteNativeIngressStore : INativeIngressStore
+{
+    readonly string path;
+
+    internal SqliteNativeIngressStore(string path)
+    {
+        this.path = path;
+        using var db = StorageDatabase.Open(path);
+        using var tx = db.BeginTransaction(deferred: false);
+        StorageDatabase.Execute(db, """
+            CREATE TABLE IF NOT EXISTS native_checkpoints(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK(position >= 0), host TEXT NOT NULL,
+                PRIMARY KEY(adapter,root));
+            CREATE TABLE IF NOT EXISTS native_patches(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
+                after_position INTEGER NOT NULL, next_position INTEGER NOT NULL,
+                ordinal INTEGER NOT NULL, host TEXT NOT NULL, session_id TEXT NOT NULL,
+                owner TEXT, history INTEGER NOT NULL, interval TEXT, patch TEXT NOT NULL,
+                PRIMARY KEY(adapter,root,connection,next_position,ordinal));
+            """, tx);
+        tx.Commit();
+    }
+
+    static NativeIngress.Cursor? Read(SqliteConnection db, SqliteTransaction? tx, NativeScope scope)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT connection,position FROM native_checkpoints WHERE adapter=$a AND root=$r";
+        cmd.Parameters.AddWithValue("$a", scope.Adapter);
+        cmd.Parameters.AddWithValue("$r", scope.Root);
+        using var row = cmd.ExecuteReader();
+        if (!row.Read()) return null;
+        if (!Guid.TryParseExact(row.GetString(0), "D", out var connection) || connection == Guid.Empty || row.GetInt64(1) < 0)
+            throw new InvalidDataException("Invalid native checkpoint");
+        return new(connection, scope.Root, row.GetInt64(1));
+    }
+
+    public NativeIngress.Cursor? ReadCheckpoint(NativeScope scope)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
+        try
+        {
+            using var db = StorageDatabase.OpenReadOnly(path);
+            return Read(db, null, scope);
+        }
+        catch (SqliteException e) { throw new IOException("Cannot read native checkpoint", e); }
+    }
+
+    public NativeCommitResult TryCommit(NativeScope scope, NativeIngress.Cursor? expected,
+        NativeIngress.Batch batch, string hostId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
+        ArgumentException.ThrowIfNullOrWhiteSpace(hostId);
+        var next = batch.Next;
+        var start = expected?.Position ?? 0;
+        if (next.Root != scope.Root || next.Connection == Guid.Empty || next.Position < 0 ||
+            expected is { } cursor && (cursor.Root != scope.Root || cursor.Connection == Guid.Empty || start < 0))
+            throw new ArgumentException("Invalid native cursor");
+        if (batch.Gap && batch.Updates.Count != 0) throw new ArgumentException("Unexpected patches after gap");
+        if (!batch.Gap && (expected is { } prior && prior.Connection != next.Connection ||
+            next.Position - start < batch.Updates.Count)) throw new ArgumentException("Invalid native range");
+
+        // Freeze before taking SQLite's writer lock. Positions count all roots on this connection.
+        var rows = batch.Updates.Select(row =>
+        {
+            if ((row.OwnerSessionId ?? row.SessionId) != scope.Root || string.IsNullOrWhiteSpace(row.SessionId) ||
+                string.IsNullOrWhiteSpace(UpdateMetadata.Text(row.Update["sessionUpdate"])))
+                throw new ArgumentException("Invalid native patch");
+            return (Row: row, Json: row.Update.ToJsonString());
+        }).ToArray();
+
+        try
+        {
+            using var db = StorageDatabase.Open(path);
+            using var tx = db.BeginTransaction(deferred: false);
+            if (Read(db, tx, scope) != expected) return NativeCommitResult.Conflict;
+            if (batch.Gap) return NativeCommitResult.Gap;
+            if (next == expected) return NativeCommitResult.Unchanged;
+
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.Parameters.AddWithValue("$a", scope.Adapter);
+            cmd.Parameters.AddWithValue("$r", scope.Root);
+            cmd.Parameters.AddWithValue("$c", next.Connection.ToString("D"));
+            cmd.Parameters.AddWithValue("$n", next.Position);
+            cmd.Parameters.AddWithValue("$h", hostId);
+            cmd.CommandText = """
+                INSERT INTO native_checkpoints(adapter,root,connection,position,host) VALUES($a,$r,$c,$n,$h)
+                ON CONFLICT(adapter,root) DO UPDATE SET connection=$c,position=$n,host=$h
+                """;
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = """
+                INSERT INTO native_patches(adapter,root,connection,after_position,next_position,ordinal,
+                    host,session_id,owner,history,interval,patch)
+                VALUES($a,$r,$c,$b,$n,$i,$h,$s,$o,$y,$f,$p)
+                """;
+            cmd.Parameters.AddWithValue("$b", start);
+            var ordinal = cmd.Parameters.Add("$i", SqliteType.Integer);
+            var session = cmd.Parameters.Add("$s", SqliteType.Text);
+            var owner = cmd.Parameters.Add("$o", SqliteType.Text);
+            var history = cmd.Parameters.Add("$y", SqliteType.Integer);
+            var interval = cmd.Parameters.Add("$f", SqliteType.Text);
+            var patch = cmd.Parameters.Add("$p", SqliteType.Text);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var (row, json) = rows[i];
+                ordinal.Value = i;
+                session.Value = row.SessionId;
+                owner.Value = (object?)row.OwnerSessionId ?? DBNull.Value;
+                history.Value = row.History ? 1 : 0;
+                interval.Value = (object?)row.ForegroundInterval?.ToString("D") ?? DBNull.Value;
+                patch.Value = json;
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return NativeCommitResult.Committed;
+        }
+        catch (SqliteException e) { throw new IOException("Native commit failed. Recheck checkpoint before retry.", e); }
+    }
+}

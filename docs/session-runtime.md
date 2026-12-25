@@ -50,6 +50,118 @@ The optional observer receives an isolated copy. It has no durable authority,
 does not identify the immediate parent of a nested child and cannot substitute
 for an independent producer trace. Do not feed both views to a client.
 
+### Connection-local retention
+
+[NativeIngress](../src/Gorynych.Service/NativeIngress.cs) is an opt-in
+window on a single upstream connection. It freezes patches before legacy
+projection. The row count and UTF-8 payload budget cover all routed sessions
+on that connection. A read selects a root and its children. Each caller
+gets independent JSON nodes. A cursor identifies the connection, root and
+position in the shared stream.
+
+A cursor for another connection or root, a future position, an evicted
+prefix or an oversized patch requires a new base. The read returns a gap
+and no patches. Eviction on another route can also cause a conservative
+gap. Only resume at the returned position with a corresponding fresh base.
+A read without a cursor starts at position zero. It cannot certify coverage
+before this adapter began receiving events.
+
+Closing a session inserts a discontinuity for its root. A later open on
+the same upstream connection cannot inherit prior entity IDs. The window
+can be claimed by only one upstream connection.
+
+### Pull across a conductor restart
+
+[NativeHostRead](../src/Gorynych.Service/Hosts/NativeHostRead.cs) uses
+[ACP extension metadata](https://agentclientprotocol.com/protocol/v1/extensibility)
+on the authenticated host link. An opt-in host advertises
+`_meta["gorynych/nativeRead"] = true` in its hello. The conductor requires
+negotiated upstream v2 and an existing route. The host checks that this
+conductor owns the link and the requested root is live. Reading cannot
+open a session or prompt the producer.
+
+The private host state request carries the root and optionally the last
+accepted upstream connection ID and position in that metadata key. Its
+response carries the root, connection, position, gap flag and ordered rows
+including routed session, history classification, interval and native patch.
+The ordinary host report and compatibility replay cursors are unchanged.
+A missing route, unsupported host or invalid response yields no batch.
+An explicit gap needs a new base before the returned cursor can be used.
+
+Acknowledgement is cumulative and consumer-owned. Reads never delete rows.
+Each NativeHostRead.ReceiveAsync attempt reads the checkpoint for the local
+adapter and root from INativeIngressStore. It pulls once from the selected
+host link and passes that link's host ID as provenance. No route or invalid
+reply yields no batch. A gap leaves the checkpoint untouched.
+
+TryCommit must compare the exact expected cursor with stored state and
+commit the complete batch and next cursor in one transaction. Null expected
+requires an absent checkpoint. A conflict discards the entire response.
+Retry from a fresh checkpoint and a new host read, including after an I/O
+exception where the transaction may already have committed. A gap needs
+a separately proven base. No retry loop runs on the RPC reader.
+
+An unchanged cursor with no rows is a no-op. A later position with no rows
+still advances the checkpoint because other roots share the stream.
+Preserve the batch range and row ordinals within the root. Subtracting the
+row count from the end position cannot reconstruct global event positions.
+
+The restart fixture uses a test store and the actual host RPC. It drops a
+reply, fails before commit, restarts the conductor, emits while disconnected,
+and loses a commit response. Two readers then race on the longer stream.
+It also checks an empty advancing batch, replacement connection ID and
+eviction. Production launches still have no window, checkpoint store or
+automatic snapshot fetch. The diagnostic observer is independent.
+
+### Recovery after a gap
+
+The [SQLite experiment](native-ingress-storage.md) tests atomic acceptance
+in a separate database. Automatic base installation remains disabled.
+A gap cursor is a high-water mark with no evidence of state at that point.
+
+A future base must cover the selected root, routed entities and their
+dependencies at an exact upstream position. Verify the source is still
+current at installation. The expected checkpoint can belong to the old
+connection. The snapshot and replacement cursor must belong to the same
+new stream. Never move backwards within one connection.
+
+Install the base, separate the old patches from its new tail and update
+the checkpoint in one transaction. Repeating an identical installation
+at the same cut is a no-op. A different snapshot at that cut conflicts.
+If the host has already evicted the following tail, the next read must
+report another gap. Until a producer proves such a cut, retain the previous
+checkpoint and leave recovery incomplete.
+
+### Full resume and the live tail
+
+ACP v2 [session setup](https://agentclientprotocol.com/protocol/v2/session-setup)
+defines replay_complete per session. A full replay covers the history retained
+by the producer. Entity IDs can change across reconnects. Appending a replay
+to the existing stream or deduplicating by entity ID can corrupt the result.
+
+The experimental receiver inserts a root-specific discontinuity before
+requesting resume from start on the compatibility load path. A normal pull
+across it returns Gap. The SQLite checkpoint and prior patches stay intact.
+Staged _session/read rows can represent a preview, a filtered view or an
+incremental read. They remain available to diagnostics and compatibility
+clients and do not enter the native live window.
+
+NativeIngress.ReadReplay is local to the adapter. It returns a candidate
+transcript only after the load succeeds and the retained window contains
+the start, nonempty root history and a matching replay_complete. Its end
+cursor includes interleaved positions of other roots. An idle update
+arriving after replay_complete and before the resume response belongs to
+the tail. A later close, failed re-open or eviction invalidates the start.
+Child announcements or child rows before the root marker are unsupported.
+
+This slice identifies a local history boundary only. It cannot certify
+producer completeness, distinguish all concurrent live traffic on an
+already-open session, validate chunk bases or prove current terminal,
+child and execution state. Do not pass it directly to InstallBase.
+The [host and SQLite test](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
+replays an existing message and verifies both the unchanged checkpoint and
+the separately readable live tail.
+
 ### Implemented comparison path
 
 The adapter can expose `NativeSessionUpdate` observations to an in-process

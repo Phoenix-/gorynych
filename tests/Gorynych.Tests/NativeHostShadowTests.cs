@@ -32,6 +32,34 @@ public sealed class NativeHostShadowTests
     }
 
     [TestMethod]
+    public void NativeReadRejectsStaleOrPartialBatchesAndFencesReopenedRoots()
+    {
+        var ingress = new NativeIngress(12, 4096);
+        ingress.Claim();
+        Assert.ThrowsExactly<InvalidOperationException>(() => ingress.Claim());
+        var before = ingress.Read("root").Next;
+        var other = ingress.Read("other").Next;
+        var interval = Guid.NewGuid();
+        ingress.Append(new("child", "root", new() { ["sessionUpdate"] = "future" })
+            { History = true, ForegroundInterval = interval });
+        var reply = NativeHostRead.Reply(ingress, "root", new());
+        var decoded = NativeHostRead.Decode(reply, "root", before)!;
+        Assert.AreEqual("root", decoded.Updates.Single().OwnerSessionId);
+        Assert.IsTrue(decoded.Updates.Single().History);
+        Assert.AreEqual(interval, decoded.Updates.Single().ForegroundInterval);
+        Assert.IsNull(NativeHostRead.Decode(reply, "other", null));
+        Assert.IsNull(NativeHostRead.Decode(reply, "root", before with { Connection = Guid.NewGuid() }));
+        Assert.IsNull(NativeHostRead.Decode(reply, "root", decoded.Next));
+        reply["_meta"]![NativeHostRead.Key]!["rows"]![0]!["history"] = null;
+        Assert.IsNull(NativeHostRead.Decode(reply, "root", before));
+        ingress.Forget("root");
+        ingress.Append(new("root", null, new() { ["sessionUpdate"] = "future" }));
+        Assert.IsTrue(ingress.Read("root", decoded.Next).Gap);
+        Assert.IsFalse(ingress.Read("other", other).Gap);
+        Assert.IsTrue(ingress.Read("root").Gap);
+    }
+
+    [TestMethod]
     public void ReattachmentCannotInheritAnObservedInterval()
     {
         var session = new UpstreamV2Session();

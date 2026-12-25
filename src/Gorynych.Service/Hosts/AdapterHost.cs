@@ -12,6 +12,7 @@ namespace Gorynych.Service.Hosts;
 public sealed class AdapterHostOptions
 {
     internal NativeHostShadow? Shadow { get; init; }
+    internal NativeIngress? Ingress { get; init; }
     /// <summary>The adapter it runs, as the conductor names it.</summary>
     public required string Adapter { get; init; }
 
@@ -937,6 +938,8 @@ public sealed class AdapterHost
                     };
                     if (options.Shadow is not null)
                         hello["_meta"] = new JsonObject { [NativeHostShadow.Key] = true };
+                    if (options.Ingress is not null)
+                        (hello["_meta"] ??= new JsonObject())[NativeHostRead.Key] = true;
                     if (options.Generation is { } generation)
                     {
                         hello["build"] = generation.Build;
@@ -1408,6 +1411,18 @@ public sealed class AdapterHost
                 break;
             }
             case GorynychProtocol.MethodHostState:
+                if (message["params"] is JsonObject args && args["_meta"] is JsonObject meta &&
+                    meta[NativeHostRead.Key] is JsonObject read)
+                {
+                    var root = Text(read["root"]);
+                    bool allowed;
+                    lock (state) allowed = current == connection && !connection.IsLost &&
+                        root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null;
+                    var reply = allowed && options.Ingress is { } ingress
+                        ? NativeHostRead.Reply(ingress, root!, read) : new JsonObject();
+                    await TryWriteAsync(connection, Response(id, reply));
+                    return;
+                }
                 await TryWriteAsync(connection, Response(id, Report()));
                 return;
             case GorynychProtocol.MethodHostReplay:

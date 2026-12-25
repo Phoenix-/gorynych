@@ -163,6 +163,232 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    public async Task FullResumeCannotAppendHistoryToExistingNativeCheckpoint()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        const string name = "claude-acp";
+        const string message = """{"sessionUpdate":"agent_message","messageId":"m","content":[{"type":"text","text":"old"}]}""";
+        var agent = new ScriptedAdapter(name, async (transport, req, _) =>
+        {
+            Task Emit(string json) => transport.Rpc.SendNotificationAsync("session/update",
+                new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+            switch (req.Method)
+            {
+                case "initialize":
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+                case "session/new": return new JsonObject { ["sessionId"] = Session };
+                case "session/resume":
+                    Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
+                    await Emit(message);
+                    await Emit("""{"sessionUpdate":"replay_complete"}""");
+                    await Emit("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+                    return new JsonObject();
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var ingress = new NativeIngress(32, 8192);
+        var adapter = new V2Upstream(agent, ingress: ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        await using var service = HostTests.Next(TestDirs.New(), hosts, null, adapter);
+        await using var client = await TestClient.ConnectAsync(service, "test");
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                Meta = new JsonObject { [GorynychProtocol.MetaAgent] = name } });
+        var host = service.Agent(name);
+        var path = Path.Combine(TestDirs.New(), "ingress.db");
+        var store = new SqliteNativeIngressStore(path);
+        await agent.Current!.Rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(message) });
+        await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "original message").WaitAsync(ct);
+        Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
+        var before = store.ReadCheckpoint(new(name, Session));
+        Assert.IsNotNull(before);
+        await host.RouteOf(Session)!.Rpc.SendRequestAsync("session/load", new JsonObject
+        {
+            ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+        }, ct);
+        var replay = ingress.ReadReplay(Session);
+        Assert.IsNotNull(replay);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(message), replay.History.Single().Update));
+        var tail = await NativeHostRead.ReadAsync(host, Session, replay.End, ct);
+        Assert.IsNotNull(tail);
+        Assert.AreEqual("idle", (string?)tail.Updates.Single().Update["state"]);
+        Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
+        Assert.AreEqual(before, new SqliteNativeIngressStore(path).ReadCheckpoint(new(name, Session)));
+        using var db = StorageDatabase.Open(path);
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+    }
+
+    sealed class CheckpointStore(NativeScope scope, string hostId) : INativeIngressStore
+    {
+        readonly object gate = new();
+        internal NativeIngress.Cursor? Saved;
+        internal readonly List<NativeSessionUpdate> Rows = [];
+        internal bool FailBefore, FailAfter;
+        internal Barrier? ConcurrentReads;
+
+        public NativeIngress.Cursor? ReadCheckpoint(NativeScope key)
+        {
+            Assert.AreEqual(scope, key);
+            NativeIngress.Cursor? snapshot;
+            lock (gate) snapshot = Saved;
+            if (ConcurrentReads is { } barrier)
+                Assert.IsTrue(barrier.SignalAndWait(TimeSpan.FromSeconds(5)));
+            return snapshot;
+        }
+
+        public NativeCommitResult TryCommit(NativeScope key, NativeIngress.Cursor? expected,
+            NativeIngress.Batch batch, string source)
+        {
+            Assert.AreEqual(scope, key);
+            Assert.AreEqual(hostId, source);
+            Assert.IsFalse(batch.Gap);
+            lock (gate)
+            {
+                if (FailBefore) throw new IOException("before commit");
+                if (Saved != expected) return NativeCommitResult.Conflict;
+                if (expected == batch.Next)
+                {
+                    Assert.IsEmpty(batch.Updates);
+                    return NativeCommitResult.Unchanged;
+                }
+                Rows.AddRange(batch.Updates);
+                Saved = batch.Next;
+                if (FailAfter) throw new IOException("reply lost");
+                return NativeCommitResult.Committed;
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task NativeReadRetriesAfterConductorRestartWithoutShadow()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        const string name = "claude-acp";
+        var agent = new ScriptedAdapter(name, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var ingress = new NativeIngress(4, 4096);
+        var adapter = new V2Upstream(agent, ingress: ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        var data = TestDirs.New();
+        var service = HostTests.Next(data, hosts, null, adapter);
+        Task Emit(string json) => agent.Current!.Rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+        Task<NativeIngress.Batch?> Pull(NativeIngress.Cursor? after) =>
+            NativeHostRead.ReadAsync(service.Agent(name), Session, after, ct);
+        try
+        {
+            await using var client = await TestClient.ConnectAsync(service, "test");
+            var created = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                    Meta = new JsonObject { [GorynychProtocol.MetaAgent] = name } });
+            Assert.AreEqual(Session, created.SessionId);
+            var baseline = await Pull(null);
+            Assert.IsNotNull(baseline);
+            Assert.IsFalse(baseline.Gap);
+            const string patch = """{"sessionUpdate":"plan_removed","_meta":{"provider/null":null}}""";
+            await Emit(patch);
+            await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "native patch").WaitAsync(ct);
+            var lost = await Pull(baseline.Next);
+            Assert.IsNotNull(lost);
+            Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(patch), lost.Updates.Single().Update));
+            // A second independent reader persists its checkpoint before the conductor restart.
+            var dbPath = Path.Combine(TestDirs.New(), "ingress.db");
+            var durable = new SqliteNativeIngressStore(dbPath);
+            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(lost.Next, durable.ReadCheckpoint(new(name, Session)));
+            var store = new CheckpointStore(new(name, Session), service.Agent(name).RouteOf(Session)!.HostId!);
+            Task<NativeCommitResult?> Receive() => NativeHostRead.ReceiveAsync(service.Agent(name), Session, store, ct);
+            store.FailBefore = true;
+            await Assert.ThrowsExactlyAsync<IOException>(() => Receive());
+            Assert.IsNull(store.Saved);
+            Assert.IsEmpty(store.Rows);
+            store.FailBefore = false;
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            await Emit("""{"sessionUpdate":"future","blocks":[null,1]}""");
+            await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 2, "offline patch").WaitAsync(ct);
+            service = HostTests.Next(data, hosts, null, adapter);
+            await LinkHarness.Until(() => service.Agent(name).IsLive(Session), "reattach").WaitAsync(ct);
+            var retry = await Pull(baseline.Next);
+            Assert.IsNotNull(retry);
+            Assert.IsFalse(retry.Gap);
+            Assert.HasCount(2, retry.Updates);
+            Assert.IsTrue(JsonNode.DeepEquals(lost.Updates.Single().Update, retry.Updates[0].Update));
+            Assert.AreEqual("future", (string?)retry.Updates[1].Update["sessionUpdate"]);
+            Assert.IsEmpty((await Pull(retry.Next))!.Updates);
+            Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
+            durable = new SqliteNativeIngressStore(dbPath);
+            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(retry.Next, durable.ReadCheckpoint(new(name, Session)));
+            Assert.AreEqual(NativeCommitResult.Unchanged, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            using (var db = StorageDatabase.Open(dbPath))
+            {
+                Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+                Assert.IsTrue(JsonNode.DeepEquals(retry.Updates[1].Update, JsonNode.Parse(
+                    (string)StorageDatabase.Scalar(db, "SELECT patch FROM native_patches ORDER BY next_position DESC LIMIT 1")!)));
+            }
+            store.FailAfter = true;
+            await Assert.ThrowsExactlyAsync<IOException>(() => Receive());
+            store.FailAfter = false;
+            Assert.AreEqual(retry.Next, store.Saved);
+            Assert.HasCount(2, store.Rows);
+            await Emit(patch);
+            await LinkHarness.Until(() => ingress.Read(Session, retry.Next).Updates.Count == 1, "longer tail").WaitAsync(ct);
+            using var barrier = new Barrier(2);
+            store.ConcurrentReads = barrier;
+            var results = await Task.WhenAll(Task.Run(Receive, ct), Task.Run(Receive, ct));
+            store.ConcurrentReads = null;
+            Assert.HasCount(1, results.Where(r => r == NativeCommitResult.Committed));
+            Assert.HasCount(1, results.Where(r => r == NativeCommitResult.Conflict));
+            Assert.AreEqual(NativeCommitResult.Unchanged, await Receive());
+            Assert.HasCount(3, store.Rows);
+            var prior = store.Saved!.Value;
+            ingress.Append(new("other", null, new() { ["sessionUpdate"] = "future" }));
+            Assert.AreEqual(NativeCommitResult.Committed, await Receive());
+            Assert.HasCount(3, store.Rows);
+            Assert.AreEqual(prior.Position + 1, store.Saved!.Value.Position);
+            var committed = store.Saved.Value;
+            store.Saved = committed with { Connection = Guid.NewGuid() };
+            Assert.AreEqual(NativeCommitResult.Gap, await Receive());
+            Assert.AreNotEqual(committed, store.Saved);
+            store.Saved = committed;
+            for (var i = 0; i < 5; i++) await Emit(patch);
+            await LinkHarness.Until(() => ingress.Read(Session, committed).Gap, "eviction").WaitAsync(ct);
+            Assert.AreEqual(NativeCommitResult.Gap, await Receive());
+            Assert.AreEqual(committed, store.Saved);
+            Assert.HasCount(3, store.Rows);
+            var gap = await Pull(retry.Next);
+            Assert.IsNotNull(gap);
+            Assert.IsTrue(gap.Gap);
+            Assert.IsEmpty(gap.Updates);
+
+            // A readable suffix after the reported high-water mark cannot repair the missing prefix.
+            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            await Emit("""{"sessionUpdate":"future","tail":true}""");
+            await LinkHarness.Until(() => ingress.Read(Session, gap.Next).Updates.Any(
+                r => (bool?)r.Update["tail"] == true), "post-gap tail").WaitAsync(ct);
+            var suffix = await Pull(gap.Next);
+            Assert.IsNotNull(suffix);
+            Assert.IsFalse(suffix.Gap);
+            Assert.IsTrue((bool?)suffix.Updates.Last().Update["tail"] == true);
+            durable = new SqliteNativeIngressStore(dbPath);
+            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(retry.Next, durable.ReadCheckpoint(new(name, Session)));
+            using (var check = StorageDatabase.OpenReadOnly(dbPath))
+                Assert.AreEqual(2L, StorageDatabase.Scalar(check, "SELECT count(*) FROM native_patches"));
+            Assert.AreEqual(1, hosts.Launches);
+        }
+        finally { await service.DisposeAsync(); hosts.BreakAll(); }
+    }
+
+    [TestMethod]
     public async Task KeyedInsertOnlyKeepsDistinctIntentAndNeverFallsBackToPrompt()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));

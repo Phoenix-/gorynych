@@ -375,7 +375,9 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             var greeting = new HostHello(hostId!, slot, build is null ? null : new HostGeneration(build, hostOptions), pid,
                 said["_meta"] is JsonObject capabilities && capabilities[NativeHostShadow.Key] is JsonValue flag &&
-                flag.TryGetValue<bool>(out var shadow) && shadow);
+                flag.TryGetValue<bool>(out var shadow) && shadow,
+                said["_meta"] is JsonObject features && features[NativeHostRead.Key] is JsonValue readFlag &&
+                readFlag.TryGetValue<bool>(out var read) && read);
             handshakeStage = "attach";
             if (!await agents[adapter!].AttachAsync(rpc, greeting, shutdown.Token)) await rpc.DisposeAsync();
         }

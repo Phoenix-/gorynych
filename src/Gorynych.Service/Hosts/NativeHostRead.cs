@@ -1,0 +1,108 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
+
+namespace Gorynych.Service.Hosts;
+
+/// <summary>Pull on the private host link. Only the consumer advances the cursor,
+/// after accepting the entire batch. A lost response changes no host state.</summary>
+internal static class NativeHostRead
+{
+    internal const string Key = "gorynych/nativeRead";
+
+    // One attempt. A retry after conflict, cancellation or uncertain I/O starts
+    // here again and reads a new batch from the durable checkpoint.
+    internal static async Task<NativeCommitResult?> ReceiveAsync(AgentHost host, string root,
+        INativeIngressStore store, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (host.RouteOf(root) is not { NativeRead: true, HostId: { Length: > 0 } hostId } link) return null;
+        var scope = new NativeScope(host.Name, root);
+        var expected = store.ReadCheckpoint(scope);
+        var batch = await ReadAsync(host, link, root, expected, ct);
+        if (batch is null) return null;
+        if (batch.Gap) return NativeCommitResult.Gap;
+        ct.ThrowIfCancellationRequested();
+        return store.TryCommit(scope, expected, batch, hostId);
+    }
+
+    internal static Task<NativeIngress.Batch?> ReadAsync(AgentHost host, string root,
+        NativeIngress.Cursor? after, CancellationToken ct) =>
+        host.RouteOf(root) is { NativeRead: true } link ? ReadAsync(host, link, root, after, ct)
+            : Task.FromResult<NativeIngress.Batch?>(null);
+
+    static async Task<NativeIngress.Batch?> ReadAsync(AgentHost host, HostLink link, string root,
+        NativeIngress.Cursor? after, CancellationToken ct)
+    {
+        if (after is { } cursor && cursor.Root != root) throw new ArgumentException("Wrong cursor route", nameof(after));
+        var request = new JsonObject { ["root"] = root };
+        if (after is { } previous)
+        {
+            request["connection"] = previous.Connection.ToString("D");
+            request["position"] = previous.Position;
+        }
+        var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
+            Envelope(request), ct);
+        if (!ReferenceEquals(host.RouteOf(root), link)) return null;
+        return Decode(result, root, after);
+    }
+
+    static JsonObject Envelope(JsonObject value) =>
+        new() { ["_meta"] = new JsonObject { [Key] = value } };
+
+    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request)
+    {
+        NativeIngress.Cursor? after = null;
+        if (request.ContainsKey("connection") || request.ContainsKey("position"))
+        {
+            if (!Guid.TryParseExact(UpdateMetadata.Text(request["connection"]), "D", out var connection) ||
+                request["position"] is not JsonValue value || !value.TryGetValue<long>(out var position) ||
+                position < 0) return new();
+            after = new(connection, root, position);
+        }
+        var batch = ingress.Read(root, after);
+        var rows = new JsonArray();
+        foreach (var row in batch.Updates)
+            rows.Add((JsonNode)new JsonObject
+            {
+                ["sessionId"] = row.SessionId, ["history"] = row.History,
+                ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
+            });
+        return Envelope(new()
+        {
+            ["root"] = root, ["connection"] = batch.Next.Connection.ToString("D"),
+            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = rows,
+        });
+    }
+
+    internal static NativeIngress.Batch? Decode(JsonNode? result, string root, NativeIngress.Cursor? after)
+    {
+        if (result is not JsonObject obj || obj["_meta"] is not JsonObject meta ||
+            meta[Key] is not JsonObject payload || UpdateMetadata.Text(payload["root"]) != root ||
+            !Guid.TryParseExact(UpdateMetadata.Text(payload["connection"]), "D", out var connection) ||
+            connection == Guid.Empty || payload["position"] is not JsonValue number ||
+            !number.TryGetValue<long>(out var position) || position < 0 ||
+            payload["gap"] is not JsonValue flag || !flag.TryGetValue<bool>(out var gap) ||
+            payload["rows"] is not JsonArray rows) return null;
+        var next = new NativeIngress.Cursor(connection, root, position);
+        if (gap) return rows.Count == 0 ? new(next, true, []) : null;
+        if (after is { } previous && (previous.Connection != connection || previous.Root != root) ||
+            position - (after?.Position ?? 0) < rows.Count) return null;
+        var updates = new List<NativeSessionUpdate>(rows.Count);
+        foreach (var item in rows)
+        {
+            if (item is not JsonObject row || UpdateMetadata.Text(row["sessionId"]) is not { Length: > 0 } id ||
+                row["history"] is not JsonValue h || !h.TryGetValue<bool>(out var history) ||
+                row["update"] is not JsonObject patch || UpdateMetadata.Text(patch["sessionUpdate"]) is not { Length: > 0 })
+                return null;
+            Guid? interval = null;
+            if (row["interval"] is not null)
+            {
+                if (!Guid.TryParseExact(UpdateMetadata.Text(row["interval"]), "D", out var parsed)) return null;
+                interval = parsed;
+            }
+            updates.Add(new(id, id == root ? null : root, patch.DeepClone().AsObject())
+                { History = history, ForegroundInterval = interval });
+        }
+        return new(next, false, updates);
+    }
+}
