@@ -1,0 +1,111 @@
+# Native ACP v2 read readiness (#207)
+
+26 December 2026. Follow-up to the [output sufficiency matrix](session-event-sufficiency.md).
+Compared main `a0f5c8d` with `terra/native-tool-cuts` at `b2d527a`.
+The SQLite open fix on main has a patch-equivalent change on the branch.
+
+**Keep ordinary resume on the compatibility journal for Claude and Codex.**
+Direct delivery of selected live patches is useful independently. Reading
+the capture as history currently fails two separate checks. The pilot has
+no installed base and the service has no publisher of an exact feed cursor.
+Even with both, completeness needs independent verification.
+
+## Where the paths split
+
+- Main already has host ingress, a pull API, SQLite checkpoint and patch
+  transactions, plus the compatibility journal. The journal's v2 encoding
+  still calls `For(row).Convert(row)` in
+  [Writer.Encode](../src/Gorynych.Service/JournalUpdateFormat.cs). A native
+  upsert cannot safely take this snapshot conversion a second time.
+- The branch carries original live tools and terminals alongside the
+  compatibility notification, with a separate root state path.
+  [SessionFeed](../src/Gorynych.Service/SessionFeed.cs) applies client
+  capabilities, routing and ordering. The private envelope does not enter
+  the journal. Ordinary resume cannot promise the same bytes and boundaries.
+- The branch adds writer fencing, base installation and a consistent
+  [ReadView](../src/Gorynych.Service/SqliteNativeIngressStore.Base.cs).
+  The [capture loop](../src/Gorynych.Service/AgentHost.NativeWriter.cs)
+  has no installer. A successful resume may produce an explicitly incomplete
+  diagnostic segment. Neither that segment, a preview nor the root replay
+  marker proves the child histories and live boundary.
+- Only a test invokes [TryReplayNativeAsync](../src/Gorynych.Service/SessionFeed.NativeReplay.cs).
+  It supplies the published cursor manually. The feed checks equality under
+  its gate before registering a live tail. Rejection there permits fallback.
+  Failure after output begins detaches the observer to avoid splicing histories.
+
+## Pilot inventory
+
+On Phoenix-PC the running service binary reported `e45aa55`. Local settings
+enabled native capture, upstream v2 for both adapters and journal shadow.
+This differs from both reviewed revisions. R-PC-167 was not inspected.
+
+[InventoryNativeReplayInputsBeforeAnySyntheticInstall](../tests/Gorynych.Tests/SqliteNativeBaseTests.cs)
+reads a SQLite backup before any test installation. Set
+`GORYNYCH_NATIVE_CUT_PROBE` to a capture database, run that test with
+`--report-trx` and inspect its standard output. Counts cover distinct
+(adapter, root) pairs across routes, checkpoints, bases and diagnostic
+segments, including inactive routes. The last column overlaps the others.
+
+| Adapter | Roots | No checkpoint | Checkpoint only, no base | Installed base | With diagnostic rows |
+|---|---:|---:|---:|---:|---:|
+| Claude | 4 | 4 | 0 | 0 | 4 |
+| Codex | 20 | 19 | 1 | 0 | 8 |
+
+One Codex window had 12 patches. Replaying those into a fresh synthetic
+producer can construct a cut. That experiment cannot certify the original
+source. The [separate diagnostic probe](../tests/Gorynych.Tests/NativeHostCutTests.cs)
+saw 123,305 rows across 13 segments, 122 terminal listings and 121 matched
+exits. Segment endpoints can omit exits. These counts establish neither a
+lost terminal nor correct rendering in a client.
+
+## Matrix delta and remaining output obligations
+
+The [combined trace](session-runtime.md#combined-trace-and-cutover-decision)
+and [cold cache test](../tests/Gorynych.Tests/ClientV2FaceTests.ColdCache.cs)
+use scripted producers. The table distinguishes those results from live
+capture. AHP columns in the original matrix remain output requirements.
+
+| Fact | Evidence today | Required before relying on native history |
+|---|---|---|
+| Route, order, replay | Route token fences stale writers even on the same connection. Root filtering allows empty advances. | Bind each publication to its original connection, owner and position. Reset on replacement. Keep hostSeq, journal positions, native cursors and AHP sequences separate. |
+| Execution and accepted input | Runtime can observe foreground intervals and bindings. Cold replay can lose the Steer label and service ID. | Preserve acceptance, ordered input IDs and blocks, actual dispatch, owning execution and terminal cause separately. Unknown stays unknown. |
+| Steer and peer mail | Claude's negotiated experiment correlates individual processed results. Codex echoes can identify an input. Neither generic handoff nor idle proves consumption. | Retain claims, retry receipts, mail and report settlement outside history. Never send on replay. AHP 1.0's single slot cannot represent 1.1's ordered steering and queued items. Preserve disposition per ID. |
+| Messages, reasoning, tools | [Host cuts](../src/Gorynych.Service/NativeIngress.Cut.cs) accept text replacements, chunks and a subset of tool blocks. | Compare ordered blocks, absent vs null, corrections and long tails. Refuse unsupported content before output. |
+| Terminal and background | Live v2 preserves binary chunks and the current inventory, including idle foreground. | Verify announcement, exit, transfer and removal per route across reconnect. Missing inventory is unknown. Historical idle cannot settle current work. |
+| Native and service children | Simple announcements are supported. SpawnOrigin can retain the original generation across continuation. | Verify parent route, assignment, native tool and child in both directions for AHP. Never infer an execution or a tool from text. Test late children and reused IDs. |
+| Approval and forms | Current host owns actionability. | Handoff with pending approval, denial and cancellation must give one terminal outcome and no repeated decision. |
+| Plans, compaction, diffs, media, extensions | Individual patches can pass a client projection even when the cut reducer refuses them. | Require a valid base after compaction, explicit media availability and safe handling of unknown updates. Keep fallback for unsupported roots. |
+| Session metadata, usage, notices | Live root state can preserve partial metadata. Native history excludes live synchronization. | Reconcile current config, provider per chat and clears separately. Never manufacture usage or restore stale actions from history. |
+
+**Separate hosted input blocker.** The storage team's scripted reuse test
+(`3915234`) exposed old pending text when a new session reused an ID. Real
+Claude ID reuse remains unverified. In [Conductor](../src/Gorynych.Service/Conductor.cs)
+native deletion can succeed before BeginDrain commits. Reject conflicting
+creation before catalog replacement. Persist deletion intent before external
+I/O and block ambiguous pending access until reconciled. Preserve receipts
+and avoid automatic deletion retries. Keep hosted steering opt-in.
+
+## Next comparison, in order
+
+1. **Runtime** records a bounded independent trace at the producer boundary
+   before ingress and compatibility conversion. Include connection and root,
+   ordered source positions, explicit empty ranges, counts and a final
+   boundary. Track prompt and insert calls separately. Keep content local
+   to isolated fixtures. Carry publication evidence through the host and
+   feed gate, including filtered frames, without advancing past pending work.
+2. **Storage** checks the trace against a reopened view. Inject loss of a
+   final row and a whole batch as well as an internal ordinal gap. A sparse
+   cursor alone cannot distinguish the first two from a legal empty advance.
+   Check eviction, rollback, trim, capacity and a replaced link or GUID.
+3. **Joint** start with one newly created text root per adapter in isolation.
+   Compare an independently reduced trace with live, resume, reconnect and
+   cold reconstruction, including retained and missing journal controls.
+   Require zero new dispatches and agreement with Coordination. Extend to
+   the original matrix fixtures before widening coverage. Record a refusal
+   as a coverage gap, never as a successful comparison.
+4. Only then select eligible v2 reads before the first frame. Keep the v1
+   projection at the edge and the journal for mixed and unsupported history.
+   Retire the lossy shadow observer once the independent trace covers its
+   cases. Bound diagnostic archives separately. Dual journal equality is a
+   compatibility regression check only. Removing duplicate persistence
+   requires proof of retained service-only facts and a tested rollback reader.

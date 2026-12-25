@@ -1,5 +1,9 @@
 # Can we reconstruct each client's view?
 
+See the [26 December native pipeline audit](native-pipeline-audit.md) for the
+current implementation, pilot inventory and remaining switch criteria. The
+matrix below describes the original baseline.
+
 Design audit for [#207](https://github.com/Phoenix-/gorynych/issues/207), 24 December 2026.
 Code baseline `cd4e840`, including the [writer switch](journal-replay.md).
 Scope is output from Gorynych. This document proposes no client implementation,

@@ -22,19 +22,82 @@ public sealed class SqliteNativeBaseTests
         return change;
     }
 
+    sealed class CaptureCopy : IDisposable
+    {
+        public string Path { get; }
+
+        public CaptureCopy()
+        {
+            var source = Environment.GetEnvironmentVariable("GORYNYCH_NATIVE_CUT_PROBE");
+            if (string.IsNullOrEmpty(source))
+                Assert.Inconclusive("Set GORYNYCH_NATIVE_CUT_PROBE to a native capture database.");
+            Path = Database();
+            try
+            {
+                using var original = StorageDatabase.OpenReadOnly(source);
+                using var target = StorageDatabase.Open(Path);
+                original.BackupDatabase(target);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            File.Delete(Path);
+            File.Delete(Path + "-wal");
+            File.Delete(Path + "-shm");
+        }
+    }
+
+    [TestMethod]
+    public void InventoryNativeReplayInputsBeforeAnySyntheticInstall()
+    {
+        using var copy = new CaptureCopy();
+        var path = copy.Path;
+        var store = new SqliteNativeIngressStore(path);
+        using var db = StorageDatabase.OpenReadOnly(path);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            WITH scopes AS (
+                SELECT adapter,root FROM native_routes UNION
+                SELECT adapter,root FROM native_checkpoints UNION
+                SELECT adapter,root FROM native_bases UNION
+                SELECT adapter,root FROM native_diagnostic_tail
+            )
+            SELECT adapter,root,c.position IS NOT NULL,b.position IS NOT NULL,
+                   EXISTS(SELECT 1 FROM native_diagnostic_tail d
+                          WHERE d.adapter=s.adapter AND d.root=s.root)
+            FROM scopes s LEFT JOIN native_checkpoints c USING(adapter,root)
+                          LEFT JOIN native_bases b USING(adapter,root)
+            """;
+        using var rows = cmd.ExecuteReader();
+        List<(string Adapter, string Kind, int Patches, bool Diagnostic)> inventory = [];
+        while (rows.Read())
+        {
+            var scope = new NativeScope(rows.GetString(0), rows.GetString(1));
+            var view = store.ReadView(scope);
+            Assert.AreEqual(rows.GetBoolean(2), view != null);
+            Assert.AreEqual(rows.GetBoolean(3), view?.Base != null);
+            // Even a restorable base still needs identity and publication checks at the feed.
+            var kind = view is null ? "no-checkpoint" : view.Base is not { } cut ? "no-base" :
+                NativeIngress.RestoreProjection(cut, view.Tail) is null ? "unsupported" : "restorable";
+            inventory.Add((scope.Adapter, kind, view?.Tail.Count ?? 0, rows.GetBoolean(4)));
+        }
+        foreach (var group in inventory.GroupBy(x => (x.Adapter, x.Kind)).OrderBy(g => g.Key))
+            Console.WriteLine($"{group.Key.Adapter} {group.Key.Kind} roots={group.Count()} " +
+                $"patches={group.Sum(x => x.Patches)} withDiagnostic={group.Count(x => x.Diagnostic)}");
+        if (inventory.Count == 0) Assert.Inconclusive("No recorded routes or capture data.");
+    }
+
     [TestMethod]
     public void CapturedDatabaseReopensAndArchivesOnAnIsolatedCopy()
     {
-        if (Environment.GetEnvironmentVariable("GORYNYCH_NATIVE_CUT_PROBE") is not { Length: > 0 } source)
-        {
-            Assert.Inconclusive("Set GORYNYCH_NATIVE_CUT_PROBE to a native capture database.");
-            return;
-        }
-        var path = Database();
-        using (var original = StorageDatabase.OpenReadOnly(source))
-        using (var target = StorageDatabase.Open(path))
-            original.BackupDatabase(target);
-
+        using var copy = new CaptureCopy();
+        var path = copy.Path;
         var store = new SqliteNativeIngressStore(path);
         using var db = StorageDatabase.OpenReadOnly(path);
         var diagnostic = StorageDatabase.Scalar(db, "SELECT count(*) FROM native_diagnostic_tail");
