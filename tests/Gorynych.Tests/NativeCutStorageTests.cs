@@ -3,7 +3,6 @@ using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
-using Gorynych.Service.Hosts;
 using Microsoft.Data.Sqlite;
 
 namespace Gorynych.Tests;
@@ -66,14 +65,6 @@ public sealed class NativeCutStorageTests
         }
 
         public INativeIngressStore Writer { get; private set; } = null!;
-
-        public NativeCommitResult InstallBase(NativeScope scope, Guid attachment,
-            NativeIngress.Cursor? checkpoint, NativeIngress.HostCut snapshot, string hostId)
-        {
-            Assert.AreEqual(Scope, scope);
-            return Install(checkpoint, new(attachment, snapshot.End,
-                NativeHostRead.EncodeBase(snapshot).ToJsonString()), hostId);
-        }
 
         public NativeCommitResult Install(NativeIngress.Cursor? expected, Cut cut, string hostId = "test-host")
         {
@@ -155,82 +146,133 @@ public sealed class NativeCutStorageTests
         var ingress = new NativeIngress(6, 8192);
         var adapter = new ClientV2FaceTests.V2Upstream(agent, ingress: ingress);
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
-        await using var service = HostTests.Next(TestDirs.New(), hosts, null, adapter);
-        await using var client = await TestClient.ConnectAsync(service, "test");
-        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
-            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
-                Meta = new JsonObject { [GorynychProtocol.MetaAgent] = Scope.Adapter } });
-        var host = service.Agent(Scope.Adapter);
-        var lab = new Lab();
-        await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Scope.Root, lab.Store, null, ct);
-        Assert.IsNotNull(writer);
-        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
-        // A different root can overflow the window without losing our history.
-        for (int i = 0; i < 10; i++)
-            ingress.Append(new("other", null, new() { ["sessionUpdate"] = "plan_removed" }));
-        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct,
-            install: (_, _, _, _, _) => throw new InvalidOperationException("unrelated eviction")));
-        var before = lab.Store.ReadCheckpoint(Scope);
-        void Add(string json) => ingress.Append(new(Scope.Root, null, JsonNode.Parse(json)!.AsObject()));
-        Add("""{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""");
-        Add("""{"sessionUpdate":"subagent_update","sessionId":"child"}""");
-        var interval = Guid.NewGuid();
-        ingress.Append(new("child", Scope.Root, JsonNode.Parse(
-            """{"sessionUpdate":"state_update","state":"idle","background":[]}""")!.AsObject())
-            { ForegroundInterval = interval });
-        const string work = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"a"}]}""";
-        for (int i = 0; i < 8; i++) Add(work);
-        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct));
-        Assert.AreEqual(before, lab.Store.ReadCheckpoint(Scope));
-        var at = ingress.Capture(Scope.Root)!.End;
-        const string done = """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}""";
-        const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
-        NativeCommitResult Install(NativeScope scope, Guid token, NativeIngress.Cursor? checkpoint,
-            NativeIngress.HostCut snapshot, string hostId)
+        var data = TestDirs.New();
+        var service = HostTests.Next(data, hosts, null, adapter);
+        try
         {
-            Assert.AreEqual(Scope, scope);
-            Assert.AreEqual(before, checkpoint);
-            Assert.AreEqual(at, snapshot.End);
-            Assert.AreEqual(host.RouteOf(Scope.Root)!.HostId, hostId);
-            Add(done);
-            Add(idle);
-            var result = lab.InstallBase(scope, token, checkpoint, snapshot, hostId);
-            Assert.AreEqual(NativeCommitResult.Committed, result);
-            throw new IOException("lost commit response");
-        }
-        await Assert.ThrowsExactlyAsync<IOException>(() => writer.ReceiveAsync(ct, install: Install));
-        Assert.AreEqual(at, new SqliteNativeIngressStore(lab.Path).ReadCheckpoint(Scope));
-        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct, install: Install));
-        Assert.AreEqual(NativeCommitResult.Unchanged, await writer.ReceiveAsync(ct, install: Install));
-        using var db = StorageDatabase.OpenReadOnly(lab.Path);
-        var restored = NativeHostRead.DecodeBase(JsonNode.Parse(
-            (string)StorageDatabase.Scalar(db, "SELECT state FROM test_base")!), at);
-        Assert.IsNotNull(restored);
-        Assert.HasCount(4, restored.Rows);
-        Assert.AreEqual("Monitor", (string?)restored.Rows[0].Update["title"]);
-        var child = restored.Rows.Single(row => row.SessionId == "child");
-        Assert.AreEqual(Scope.Root, child.OwnerSessionId);
-        Assert.AreEqual(interval, child.ForegroundInterval);
-        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(work), restored.Rows[^1].Update));
-        Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
-        Assert.AreEqual(done, StorageDatabase.Scalar(db, "SELECT patch FROM native_patches WHERE ordinal=0"));
-        Assert.AreEqual(idle, StorageDatabase.Scalar(db, "SELECT patch FROM native_patches WHERE ordinal=1"));
+            await using var client = await TestClient.ConnectAsync(service, "test");
+            await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                    Meta = new JsonObject { [GorynychProtocol.MetaAgent] = Scope.Adapter } });
+            var host = service.Agent(Scope.Adapter);
+            var path = Path.Combine(TestDirs.New(), "ingress.db");
+            var store = new SqliteNativeIngressStore(path);
+            await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Scope.Root, store, null, ct);
+            Assert.IsNotNull(writer);
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+            // A different root can overflow the window without losing our history.
+            for (int i = 0; i < 10; i++)
+                ingress.Append(new("other", null, new() { ["sessionUpdate"] = "plan_removed" }));
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct,
+                install: (_, _, _, _, _) => throw new InvalidOperationException("unrelated eviction")));
+            var before = store.ReadCheckpoint(Scope);
+            void Add(string json) => ingress.Append(new(Scope.Root, null, JsonNode.Parse(json)!.AsObject()));
+            Add("""{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""");
+            Add("""{"sessionUpdate":"subagent_update","sessionId":"child"}""");
+            var interval = Guid.NewGuid();
+            ingress.Append(new("child", Scope.Root, JsonNode.Parse(
+                """{"sessionUpdate":"state_update","state":"idle","background":[]}""")!.AsObject())
+                { ForegroundInterval = interval });
+            const string work = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"a"}]}""";
+            for (int i = 0; i < 8; i++) Add(work);
+            Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct));
+            Assert.AreEqual(before, store.ReadCheckpoint(Scope));
+            var at = ingress.Capture(Scope.Root)!.End;
+            const string done = """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}""";
+            const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
+            NativeCommitResult Install(NativeScope scope, Guid token, NativeIngress.Cursor? checkpoint,
+                NativeIngress.HostCut snapshot, string hostId)
+            {
+                Assert.AreEqual(Scope, scope);
+                Assert.AreEqual(before, checkpoint);
+                Assert.AreEqual(at, snapshot.End);
+                Assert.AreEqual(host.RouteOf(Scope.Root)!.HostId, hostId);
+                Add(done);
+                var result = store.InstallBase(scope, token, checkpoint, snapshot, hostId);
+                Assert.AreEqual(NativeCommitResult.Committed, result);
+                throw new IOException("lost commit response");
+            }
+            await Assert.ThrowsExactlyAsync<IOException>(() => writer.ReceiveAsync(ct, install: Install));
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            await writer.Completion.WaitAsync(ct);
+            Add(idle); // Completion was concurrent with install, removal happened offline.
+            store = new SqliteNativeIngressStore(path);
+            var cold = store.ReadView(Scope);
+            Assert.IsNotNull(cold);
+            Assert.AreEqual(at, cold.Checkpoint);
+            Assert.IsEmpty(cold.Tail);
+            Assert.IsNotNull(cold.Base);
+            var restored = NativeIngress.RestoreProjection(cold.Base, cold.Tail);
+            Assert.IsNotNull(restored);
+            Assert.HasCount(4, restored);
+            Assert.AreEqual("Monitor", (string?)restored[0].Update["title"]);
+            var child = restored.Single(row => row.SessionId == "child");
+            Assert.AreEqual(Scope.Root, child.OwnerSessionId);
+            Assert.AreEqual(interval, child.ForegroundInterval);
+            Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(work), restored[^1].Update));
 
-        var saved = lab.Store.ReadCheckpoint(Scope);
-        for (int i = 0; i < 8; i++) Add(idle);
-        NativeCommitResult ReplaceWriter(NativeScope scope, Guid token, NativeIngress.Cursor? checkpoint,
-            NativeIngress.HostCut snapshot, string hostId)
-        {
-            var change = new NativeRouteChange(scope, token, snapshot.End.Connection);
-            Assert.AreEqual(NativeCommitResult.Committed, lab.Store.ChangeRoute(change));
-            return lab.InstallBase(scope, token, checkpoint, snapshot, hostId);
+            service = HostTests.Next(data, hosts, null, adapter);
+            host = service.Agent(Scope.Adapter);
+            await LinkHarness.Until(() => host.IsLive(Scope.Root), "reattach").WaitAsync(ct);
+            var revoked = store.ReadRoute(Scope)!.Value;
+            Assert.IsNull(revoked.Connection);
+            await using var next = await AgentHost.NativeWriter.OpenAsync(host, Scope.Root, store, revoked.Token, ct);
+            Assert.IsNotNull(next);
+            Assert.AreEqual(NativeCommitResult.Committed, await next.ReceiveAsync(ct, install: store.InstallBase));
+            Assert.AreEqual(NativeCommitResult.Unchanged, await next.ReceiveAsync(ct, install: store.InstallBase));
+            var view = new SqliteNativeIngressStore(path).ReadView(Scope);
+            Assert.IsNotNull(view);
+            Assert.IsNotNull(view.Base);
+            Assert.AreEqual(at, view.Base.End);
+            Assert.AreEqual(at.Position + 2, view.Checkpoint.Position);
+            Assert.HasCount(2, view.Tail);
+            Assert.AreEqual(done, view.Tail[0].Update.ToJsonString());
+            Assert.AreEqual(idle, view.Tail[1].Update.ToJsonString());
+            Assert.IsNull(NativeIngress.RestoreProjection(view.Base, [view.Tail[0]]));
+            var recovered = NativeIngress.RestoreProjection(view.Base, view.Tail);
+            Assert.IsNotNull(recovered);
+            var continuous = ingress.Capture(Scope.Root)!.Rows;
+            Assert.HasCount(continuous.Count, recovered);
+            for (int i = 0; i < continuous.Count; i++)
+            {
+                Assert.AreEqual(continuous[i].SessionId, recovered[i].SessionId);
+                Assert.AreEqual(continuous[i].OwnerSessionId, recovered[i].OwnerSessionId);
+                Assert.AreEqual(continuous[i].ForegroundInterval, recovered[i].ForegroundInterval);
+                Assert.IsTrue(JsonNode.DeepEquals(continuous[i].Update, recovered[i].Update));
+            }
+            Assert.AreEqual(1, hosts.Launches);
+
+            // Exercise the normal installer without fault injection. The previous
+            // outcome is now in the new base and must not also appear in its tail.
+            for (int i = 0; i < 8; i++) Add(idle);
+            Assert.AreEqual(NativeCommitResult.Committed, await next.ReceiveAsync(ct, install: store.InstallBase));
+            var replaced = new SqliteNativeIngressStore(path).ReadView(Scope);
+            Assert.IsNotNull(replaced);
+            Assert.IsNotNull(replaced.Base);
+            Assert.AreEqual(ingress.Capture(Scope.Root)!.End, replaced.Base.End);
+            Assert.AreEqual(replaced.Base.End, replaced.Checkpoint);
+            Assert.IsEmpty(replaced.Tail);
+            var active = NativeIngress.RestoreProjection(replaced.Base, replaced.Tail);
+            Assert.IsNotNull(active);
+            Assert.AreEqual(1, active.Count(row => (string?)row.Update["status"] == "completed"));
+            var saved = store.ReadCheckpoint(Scope);
+            for (int i = 0; i < 8; i++) Add(idle);
+            NativeCommitResult ReplaceWriter(NativeScope scope, Guid token, NativeIngress.Cursor? checkpoint,
+                NativeIngress.HostCut snapshot, string hostId)
+            {
+                var change = new NativeRouteChange(scope, token, snapshot.End.Connection);
+                Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(change));
+                return store.InstallBase(scope, token, checkpoint, snapshot, hostId);
+            }
+            Assert.AreEqual(NativeCommitResult.Conflict, await next.ReceiveAsync(ct, install: ReplaceWriter));
+            Assert.AreEqual(saved, store.ReadCheckpoint(Scope));
+            Add("""{"sessionUpdate":"future"}""");
+            for (int i = 0; i < 8; i++) Add(idle);
+            Assert.AreEqual(NativeCommitResult.Gap, await next.ReceiveAsync(ct, install: store.InstallBase));
+            Assert.AreEqual(saved, store.ReadCheckpoint(Scope));
         }
-        Assert.AreEqual(NativeCommitResult.Conflict, await writer.ReceiveAsync(ct, install: ReplaceWriter));
-        Assert.AreEqual(saved, lab.Store.ReadCheckpoint(Scope));
-        Add("""{"sessionUpdate":"future"}""");
-        for (int i = 0; i < 8; i++) Add(idle);
-        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct, install: Install));
-        Assert.AreEqual(saved, lab.Store.ReadCheckpoint(Scope));
+        finally { await service.DisposeAsync(); hosts.BreakAll(); }
     }
 
     [TestMethod]

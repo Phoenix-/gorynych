@@ -186,10 +186,24 @@ public sealed partial class ClientV2FaceTests
             await emit("""{"sessionUpdate":"plan_removed"}""");
             await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "first patch").WaitAsync(ct);
             var expected = ingress.Read(Session).Next;
-            await LinkHarness.Until(() => File.Exists(path), "automatic database").WaitAsync(ct);
-            var db = new SqliteNativeIngressStore(path);
-            await LinkHarness.Until(() => db.ReadCheckpoint(scope) == expected, "automatic capture").WaitAsync(ct);
-            Assert.AreEqual(expected.Connection, db.ReadRoute(scope)?.Connection);
+            // File creation precedes schema initialization. Observe the conductor's
+            // commit without opening another writer that might initialize it.
+            await LinkHarness.Until(() =>
+            {
+                if (!File.Exists(path)) return false;
+                using var db = StorageDatabase.OpenReadOnly(path);
+                if (StorageDatabase.Scalar(db, "SELECT 1 FROM sqlite_master WHERE name='native_checkpoints'") is null)
+                    return false;
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT position FROM native_checkpoints JOIN native_routes USING(adapter,root,connection)
+                    WHERE adapter=$a AND root=$r AND connection=$c
+                    """;
+                cmd.Parameters.AddWithValue("$a", scope.Adapter);
+                cmd.Parameters.AddWithValue("$r", scope.Root);
+                cmd.Parameters.AddWithValue("$c", expected.Connection.ToString("D"));
+                return cmd.ExecuteScalar() is long position && position == expected.Position;
+            }, "automatic capture").WaitAsync(ct);
         }, dir);
         Assert.IsNull(new SqliteNativeIngressStore(path).ReadRoute(scope)!.Value.Connection);
         using var check = StorageDatabase.OpenReadOnly(path);

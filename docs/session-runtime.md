@@ -242,13 +242,24 @@ position alone never authorizes recovery. An unavailable or incompatible
 snapshot leaves the checkpoint untouched. On success the next pull starts
 at the snapshot end, even if the install reply was lost.
 
-The [SQLite test installer](../tests/Gorynych.Tests/NativeCutStorageTests.cs)
-checks the token and checkpoint inside the replacement transaction and
-persists the complete envelope, including child routing and intervals.
-It exercises eviction, a Monitor completion during installation, reopening,
-a competing attachment on the same connection and unavailable snapshots.
-The test database discards the old tail. No production installer or
-retention policy is enabled.
+The [persistent SQLite installer](native-ingress-storage.md) checks the
+attachment and checkpoint inside the replacement transaction. Previous
+patches move to a retired view. ReadView returns the active base, ordered
+tail and checkpoint together. For a view with a base, RestoreProjection
+checks the snapshot and applies only that tail. It preserves entity order
+and the latest state per route. An unresolved background reference or
+unsupported event prevents reconstruction. The returned rows cannot
+authorize installation or establish that a disconnected host is still live.
+
+The [integration test](../tests/Gorynych.Tests/NativeCutStorageTests.cs)
+loses the commit reply, stops the conductor and reopens SQLite while the
+scripted host remains alive. The cold view shows an idle root with Monitor
+and a child with its original interval. After reattachment the new writer
+pulls completion and removal from the persisted checkpoint. The resulting
+rows match uninterrupted host capture. A second installation contains the
+outcome once and has an empty active tail. This covers conductor restart
+with a surviving host. It does not cover replacing that host via resume.
+The background worker still has no installer.
 
 ### Host snapshot experiment
 

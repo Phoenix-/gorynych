@@ -75,6 +75,10 @@ internal sealed partial class NativeIngress
             return Convert.TryFromBase64String(data, new byte[data.Length], out _);
         }
 
+        internal bool Restore(NativeSessionUpdate row) =>
+            Apply(new(row.SessionId, row.OwnerSessionId, row.History, row.ForegroundInterval,
+                row.Update.ToJsonString(), 0), row.Update, opening: false);
+
         internal bool Apply(Entry entry, JsonObject patch, bool opening)
         {
             var id = entry.Session;
@@ -134,17 +138,32 @@ internal sealed partial class NativeIngress
     // Check the received projection independently of the transport cursor.
     internal static bool ValidBase(string root, IReadOnlyList<NativeSessionUpdate> rows)
     {
+        return DecodeProjection(root, rows) is not null;
+    }
+
+    static Projection? DecodeProjection(string root, IReadOnlyList<NativeSessionUpdate> rows)
+    {
         var projection = new Projection(root);
         foreach (var row in rows)
         {
             bool state = UpdateMetadata.Text(row.Update["sessionUpdate"]) == "state_update";
             if (state ? projection.States.ContainsKey(row.SessionId) : projection.States.Count != 0)
-                return false;
-            var entry = new Entry(row.SessionId, row.OwnerSessionId, row.History,
-                row.ForegroundInterval, row.Update.ToJsonString(), 0);
-            if (!projection.Apply(entry, row.Update, opening: false)) return false;
+                return null;
+            if (!projection.Restore(row)) return null;
         }
-        return projection.Complete;
+        return projection.Complete ? projection : null;
+    }
+
+    // Local read model only. A durable view cannot attest a new host cut.
+    internal static IReadOnlyList<NativeSessionUpdate>? RestoreProjection(
+        HostCut snapshot, IReadOnlyList<NativeSessionUpdate> tail)
+    {
+        var projection = DecodeProjection(snapshot.End.Root, snapshot.Rows);
+        if (projection is null) return null;
+        foreach (var row in tail)
+            if (!projection.Restore(row)) return null;
+        if (!projection.Complete) return null;
+        return projection.Entities.Concat(projection.States.Values).Select(e => e.Decode()).ToArray();
     }
 
     internal long BeforeNew()
