@@ -74,3 +74,61 @@ return to an earlier GUID, diagnostic isolation and concurrent readers.
 Set GORYNYCH_NATIVE_CUT_PROBE to a capture database to exercise a synthetic
 producer over captured patches. The storage probe opens the source
 read-only and performs all installations on a temporary SQLite backup.
+
+## Retirement experiment on 2026-12-25
+
+[NativeLifecycleTests](../tests/Gorynych.Tests/NativeLifecycleTests.cs)
+runs on temporary SQLite backups. Set `GORYNYCH_LIFECYCLE_COPY` to an offline
+capture with diagnostic batches. Run the following to attach a TSV with
+byte counts and elapsed milliseconds to the test result.
+
+```sh
+dotnet run -c Release --project tests/Gorynych.Tests -- --filter FullyQualifiedName~NativeLifecycleTests --report-trx
+```
+
+On Phoenix-PC the pilot copy contained 12 ordinary patches and 1,500
+diagnostic batches from 12 roots (3,428,899 UTF-8 bytes of rows_json).
+The test uses up to 1,500 batches within 4 MiB as opaque payload in
+synthetic state updates on one test root. Each cycle appends those rows
+and installs a single synthetic state containing the same payload.
+This exercises storage costs only. The observations cannot certify a
+host cut or establish the completeness of any resumed conversation.
+
+Each mode started from a separate 3.98 MiB copy. All figures below are
+from eight cycles per mode in one Release run. The database column is
+page count times page size after cycle eight, including free pages.
+File sizes are the highest observed immediately after installation,
+before optional cleanup. They exclude SHM and transient intratransaction
+peaks. A pinned reader held one read transaction through all eight cycles.
+
+| Mode | Database MiB | WAL MiB | DB file + WAL MiB | Median install ms | Median transaction ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Retain archives | 62.55 | 14.08 | 76.64 | 149 | 86 |
+| Retain with pinned reader | 62.55 | 90.00 | 93.99 | 442 | 401 |
+| Delete test archives after commit | 17.82 | 10.70 | 28.52 | 144 | 94 |
+
+A temporary stopwatch measured from return of BEGIN IMMEDIATE through
+return of Commit, including any commit-time checkpoint work. This is
+an approximation of writer occupancy. The committed probe reports the
+whole InstallBase call, excluding the append and cleanup transactions.
+A second run without the stopwatch reproduced the final file sizes.
+Timing is workload and machine dependent. Eight samples do not establish
+a latency target.
+
+The retained database grew by about 6.86 MiB per cycle after cycle two.
+Deleting retired patches and views for the test root allowed SQLite to
+reuse pages from cycle three. This did not require vacuuming. A separate
+attempt with the budget fixed at the current page count rejected an
+oversized replacement. Reopening kept the prior base, appended tail and
+checkpoint. A page budget alone cannot bound the WAL or ensure space for
+another replacement.
+
+**Recommendation.** Keep read transactions short. Release the snapshot
+before waiting on a client or network. Treat retired views as optional
+diagnostics once a verified replacement has committed and any separate
+coordination obligations have been preserved. Prefer skipping archival
+for ordinary cache replacement in a future experiment. Bound opt-in
+archives separately and reserve disk headroom for the WAL. Never use
+this policy to discard the active base, its uncovered tail, an incomplete
+observation needed for investigation, or delivery and settlement evidence.
+The pilot still retains archives and does not install bases automatically.
