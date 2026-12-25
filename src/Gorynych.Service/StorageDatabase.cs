@@ -23,7 +23,7 @@ internal static class StorageDatabase
             timing?.Own(db);
             db.Open();
             timing?.Mark("open");
-            CheckVersion(db, Convert.ToInt32(Scalar(db, "PRAGMA user_version")));
+            ReadSchema(db);
             timing?.Mark("setup");
             return db;
         }
@@ -56,8 +56,7 @@ internal static class StorageDatabase
             timing?.Mark("open");
             Execute(db, $"PRAGMA busy_timeout={timeoutMs}");
             // Check compatibility before changing journal mode or touching domain tables.
-            var existingVersion = Convert.ToInt32(Scalar(db, "PRAGMA user_version"));
-            CheckVersion(db, existingVersion);
+            var (existingVersion, hasMeta) = ReadSchema(db);
             if (!string.Equals(Scalar(db, "PRAGMA journal_mode=WAL") as string, "wal", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("SQLite WAL mode is unavailable");
             Execute(db, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
@@ -65,11 +64,10 @@ internal static class StorageDatabase
                 Convert.ToInt64(Scalar(db, "PRAGMA foreign_keys")) != 1 ||
                 Convert.ToInt64(Scalar(db, "PRAGMA busy_timeout")) != timeoutMs)
                 throw new InvalidOperationException("SQLite connection settings were not applied");
-            if (existingVersion < SchemaVersion || existingVersion == SchemaVersion && !HasSchemaMeta(db))
+            if (existingVersion < SchemaVersion || existingVersion == SchemaVersion && !hasMeta)
             {
                 using var transaction = db.BeginTransaction(deferred: false);
-                var version = Convert.ToInt32(Scalar(db, "PRAGMA user_version", transaction));
-                CheckVersion(db, version, transaction);
+                var (version, _) = CheckVersion(db, transaction);
                 // Operations also hold delegation receipts in a later migration; their owner is
                 // selected by source, so no single-table foreign key applies here.
                 if (version < 2) Execute(db, """
@@ -177,14 +175,25 @@ internal static class StorageDatabase
         catch { if (timing is null) db.Dispose(); throw; }
     }
 
-    static void CheckVersion(SqliteConnection db, int version, SqliteTransaction? transaction = null)
+    // Initialization can commit between statements. Read all compatibility fields
+    // from one snapshot and release it before changing journal mode.
+    static (int Version, bool HasMeta) ReadSchema(SqliteConnection db)
     {
+        using var transaction = db.BeginTransaction(deferred: true);
+        var schema = CheckVersion(db, transaction);
+        transaction.Commit();
+        return schema;
+    }
+
+    static (int Version, bool HasMeta) CheckVersion(SqliteConnection db, SqliteTransaction transaction)
+    {
+        var version = Convert.ToInt32(Scalar(db, "PRAGMA user_version", transaction));
         if (version < 0) throw new InvalidDataException($"Unsupported SQLite schema version {version}");
         var hasMeta = HasSchemaMeta(db, transaction);
         if (!hasMeta)
         {
             if (version > SchemaVersion) throw new InvalidDataException($"Unsupported SQLite schema version {version}: reader compatibility is missing");
-            return; // Version 2 databases created before reader compatibility was introduced.
+            return (version, false); // Version 2 databases created before reader compatibility was introduced.
         }
         try
         {
@@ -193,9 +202,10 @@ internal static class StorageDatabase
                 throw new InvalidDataException($"Unsupported SQLite schema version {version}: incompatible minimum reader version");
         }
         catch (SqliteException error) { throw new InvalidDataException($"Invalid SQLite schema compatibility metadata for version {version}", error); }
+        return (version, true);
     }
 
-    static bool HasSchemaMeta(SqliteConnection db, SqliteTransaction? transaction = null) =>
+    static bool HasSchemaMeta(SqliteConnection db, SqliteTransaction transaction) =>
         Convert.ToInt64(Scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='storage_schema'", transaction)) != 0;
 
     internal static object? Scalar(SqliteConnection db, string sql, SqliteTransaction? transaction = null)
