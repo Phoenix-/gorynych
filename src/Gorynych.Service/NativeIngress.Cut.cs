@@ -101,14 +101,18 @@ internal sealed partial class NativeIngress
                     break;
                 case "terminal_update":
                     if (UpdateMetadata.Text(patch["terminalId"]) is not { Length: > 0 } terminal ||
-                        terminals.GetValueOrDefault((id, terminal)) ||
                         patch["output"] is { } output && (output is not JsonObject bytes || !ValidBytes(bytes["data"])) ||
                         patch["exitStatus"] is not (null or JsonObject)) return false;
-                    terminals[(id, terminal)] = patch["exitStatus"] is not null;
+                    // A late capability clear must not discard the exit or reopen the terminal.
+                    if (patch.TryGetPropertyValue("exitStatus", out var exit))
+                        terminals[(id, terminal)] = exit is not null;
+                    else terminals.TryAdd((id, terminal), false);
                     break;
                 case "terminal_output_chunk":
-                    if (UpdateMetadata.Text(patch["terminalId"]) is not { Length: > 0 } stream ||
-                        !terminals.TryGetValue((id, stream), out var closed) || closed || !ValidBytes(patch["data"]))
+                    // Bytes can precede the first update or follow exit. Only an explicit
+                    // terminal_update establishes eligibility for the background list.
+                    if (UpdateMetadata.Text(patch["terminalId"]) is not { Length: > 0 } ||
+                        !ValidBytes(patch["data"]))
                         return false;
                     break;
                 case "subagent_update":

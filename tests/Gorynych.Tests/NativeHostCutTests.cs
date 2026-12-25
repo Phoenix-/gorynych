@@ -232,6 +232,128 @@ public sealed class NativeHostCutTests
         Assert.IsNull(stream.Capture("r"));
     }
 
+    // Synthetic start for projection testing only. Never install a diagnostic suffix.
+    [TestMethod]
+    public void CapturedDiagnosticTerminalTransitionsMatchUninterruptedProjection()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_NATIVE_CUT_PROBE") is not { Length: > 0 } path)
+        {
+            Assert.Inconclusive("Set GORYNYCH_NATIVE_CUT_PROBE to a capture database.");
+            return;
+        }
+        using var db = StorageDatabase.OpenReadOnly(path);
+        if (StorageDatabase.Scalar(db, "SELECT 1 FROM sqlite_master WHERE name='native_diagnostic_tail'") is null)
+        {
+            Assert.Inconclusive("No diagnostic segments in this capture.");
+            return;
+        }
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT adapter,root,connection,resume_position,after_position,next_position,rows_json,incomplete
+            FROM native_diagnostic_tail ORDER BY adapter,root,connection,resume_position,next_position
+            """;
+        using var reader = cmd.ExecuteReader();
+        (string, string, string, long)? segment = null;
+        NativeIngress? stream = null;
+        NativeIngress.HostCut? previous = null;
+        long after = 0;
+        int segments = 0, rows = 0, listed = 0, compared = 0, exits = 0, unavailable = 0;
+        var active = new HashSet<(string Session, string Terminal)>();
+        while (reader.Read())
+        {
+            var root = reader.GetString(1);
+            var key = (reader.GetString(0), root, reader.GetString(2), reader.GetInt64(3));
+            if (segment != key)
+            {
+                segment = key;
+                segments++;
+                after = key.Item4;
+                stream = new NativeIngress(8192, 16 * 1024 * 1024);
+                stream.Created(root, stream.BeforeNew());
+                previous = null;
+                active.Clear();
+            }
+            Assert.IsTrue(reader.GetBoolean(7));
+            Assert.AreEqual(after, reader.GetInt64(4));
+            after = reader.GetInt64(5);
+            foreach (var node in JsonNode.Parse(reader.GetString(6))!.AsArray())
+            {
+                rows++;
+                var id = (string)node!["sessionId"]!;
+                var patch = node["update"]!.AsObject();
+                stream!.Append(new(id, id == root ? null : root, patch)
+                {
+                    History = (bool)node["history"]!,
+                    ForegroundInterval = (string?)node["interval"] is string interval ? Guid.Parse(interval) : null
+                });
+                if ((string?)patch["sessionUpdate"] == "terminal_update" && patch["exitStatus"] != null &&
+                    active.Remove((id, (string)patch["terminalId"]!))) exits++;
+                if ((string?)patch["sessionUpdate"] != "state_update") continue;
+                bool background = false;
+                if (patch["background"] is JsonArray items)
+                    foreach (var item in items)
+                        if ((string?)item?["type"] == "terminal")
+                        {
+                            background = true;
+                            if (active.Add((id, (string)item["terminalId"]!))) listed++;
+                        }
+                var current = stream.Capture(root);
+                if (previous != null)
+                {
+                    var tail = stream.Read(root, previous.End);
+                    if (current == null || tail.Gap) unavailable++;
+                    else
+                    {
+                        var restored = NativeIngress.RestoreProjection(previous, tail.Updates);
+                        Assert.IsNotNull(restored);
+                        Assert.HasCount(current.Rows.Count, restored);
+                        for (int i = 0; i < restored.Count; i++)
+                        {
+                            var expected = current.Rows[i];
+                            var actual = restored[i];
+                            Assert.IsTrue(expected.SessionId == actual.SessionId && expected.OwnerSessionId == actual.OwnerSessionId &&
+                                expected.ForegroundInterval == actual.ForegroundInterval && expected.History == actual.History &&
+                                JsonNode.DeepEquals(expected.Update, actual.Update));
+                        }
+                        compared++;
+                    }
+                }
+                if (background && current == null) unavailable++;
+                previous = background ? current : null;
+            }
+        }
+        Console.WriteLine($"Diagnostic segments {segments}, rows {rows}, listed terminals {listed}, exits {exits}, compared {compared}, unavailable {unavailable}.");
+        if (listed == 0) Assert.Inconclusive("No listed terminals in this capture.");
+        Assert.IsGreaterThan(0, compared);
+    }
+
+    [TestMethod]
+    public void TerminalExitSurvivesLateBytesAndCapabilityRemoval()
+    {
+        const string bytes = """{"sessionUpdate":"terminal_output_chunk","terminalId":"t","data":"//4A"}""";
+        const string listed = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"t"}]}""";
+        var stream = new NativeIngress(12, 4096);
+        stream.Created("r", stream.BeforeNew());
+        stream.Append(Row(bytes));
+        stream.Append(Row("""{"sessionUpdate":"terminal_update","terminalId":"t","capabilities":{}}"""));
+        stream.Append(Row(listed));
+        var cut = stream.Capture("r")!;
+        stream.Append(Row("""{"sessionUpdate":"terminal_update","terminalId":"t","exitStatus":{"exitCode":0}}"""));
+        stream.Append(Row(bytes));
+        stream.Append(Row("""{"sessionUpdate":"terminal_update","terminalId":"t","capabilities":null}"""));
+        Assert.IsNull(stream.Capture("r"));
+        stream.Append(State("idle"));
+        var restored = NativeIngress.RestoreProjection(cut, stream.Read("r", cut.End).Updates);
+        Assert.IsNotNull(restored);
+        Assert.HasCount(6, restored);
+        Assert.AreEqual(0, (int?)restored[2].Update["exitStatus"]!["exitCode"]);
+        Assert.AreEqual("//4A", (string?)restored[3].Update["data"]);
+        Assert.IsTrue(restored[4].Update.ContainsKey("capabilities"));
+        stream.Append(Row("""{"sessionUpdate":"terminal_update","terminalId":"t","exitStatus":null}"""));
+        stream.Append(Row(listed));
+        Assert.IsNotNull(stream.Capture("r"));
+    }
+
     const string Monitor = """{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""";
     const string Work = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"a"}]}""";
     const string ToolChunk = """{"sessionUpdate":"tool_call_content_chunk","toolCallId":"a","content":{"type":"content","content":{"type":"text","text":"trace"}}}""";

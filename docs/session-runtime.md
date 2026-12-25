@@ -261,6 +261,14 @@ outcome once and has an empty active tail. This covers conductor restart
 with a surviving host. It does not cover replacing that host via resume.
 The background worker still has no installer.
 
+A separate [replacement-host test](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
+stops the original host and starts another with a fresh connection. It
+resumes the same root and returns the same text under a different message
+ID. Even a structurally complete root projection leaves the previous
+SQLite view and checkpoint intact. Only the diagnostic reader follows the
+new segment. The old view is historical and does not establish current work
+on the replacement connection.
+
 ### Host snapshot experiment
 
 [NativeIngress.Cut](../src/Gorynych.Service/NativeIngress.Cut.cs) starts
@@ -286,6 +294,10 @@ A listed terminal must be open. A listed tool needs a prior tool_call_update
 on the same route and an unfinished status. A chunk alone cannot announce
 background work. The tool title (including Monitor) has no special meaning.
 After an outcome, capture waits for the stale list to be replaced.
+[Terminal patches](https://agentclientprotocol.com/protocol/v2/tool-calls)
+preserve exit status when omitted, including a capabilities clear after
+exit. Explicit null clears the status. Output bytes may arrive before the
+first update or after exit. Bytes alone cannot announce background work.
 Unknown kinds, missing dependencies, conflicting message kinds, replay,
 close and overflow invalidate coverage.
 At most eight roots share an additional budget equal to the window's row
@@ -310,6 +322,22 @@ and the last snapshot per route, using a 4096-row, 8 MiB projection budget.
 A pass requires at least one supported window. Check the reported fraction
 before drawing conclusions. This cannot prove continuity from session/new
 or authorize installing a base.
+
+CapturedDiagnosticTerminalTransitionsMatchUninterruptedProjection uses
+the same read-only setting to check incomplete post-resume segments. It
+starts a separate synthetic window per adapter, root, connection and
+resume boundary (8192 rows, 16 MiB). For a state listing a terminal, the
+test compares reconstruction from that cut and the subsequent rows up to
+the next state against uninterrupted ingestion. The report counts missing
+cuts separately. A final list without a following state has no comparison.
+The test neither installs a base nor proves coverage before the segment.
+
+On Phoenix-PC the first six listed Codex terminals each produced a
+capabilities clear after exit. Rejecting that patch invalidated the entire
+projection. After supporting it, one sample of 6084 rows in 12 segments
+yielded eight matching comparisons and no unavailable cuts. The capture
+was growing between runs. The deterministic regression also covers late
+output and explicit exit-status reset.
 
 The initial Phoenix-PC sample contained one Codex window of 12 rows, with
 chunk-first messages, usage and session metadata. All ten entity rows and

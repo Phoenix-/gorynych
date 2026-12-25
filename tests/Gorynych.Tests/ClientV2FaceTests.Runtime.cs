@@ -163,6 +163,102 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    public async Task NativeReadReplacementHostKeepsResumedHistorySeparateFromDurableBase()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var data = TestDirs.New();
+        var path = Path.Combine(TestDirs.New(), "ingress.db");
+        var scope = new NativeScope("claude-acp", Session);
+        const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
+        const string message = """{"sessionUpdate":"agent_message","messageId":"new-id","content":[{"type":"text","text":"same"}]}""";
+        var resumes = 0;
+        NativeIngress.Cursor? original = null;
+        Guid? priorToken = null;
+        foreach (bool replacement in new[] { false, true })
+        {
+            var ingress = new NativeIngress(8, 8192);
+            var agent = new ScriptedAdapter(scope.Adapter, async (transport, req, _) =>
+            {
+                Task Emit(string json) => transport.Rpc.SendNotificationAsync("session/update",
+                    new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+                if (req.Method == "initialize")
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+                if (!replacement && req.Method == "session/new")
+                {
+                    await Emit(idle);
+                    return new JsonObject { ["sessionId"] = Session };
+                }
+                if (replacement && req.Method == "session/resume")
+                {
+                    Interlocked.Increment(ref resumes);
+                    Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
+                    await Emit(message);
+                    await Emit("""{"sessionUpdate":"replay_complete"}""");
+                    await Emit(idle);
+                    return new JsonObject();
+                }
+                throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            });
+            var adapter = new V2Upstream(agent, ingress: ingress);
+            var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+            var store = new SqliteNativeIngressStore(path);
+            try
+            {
+                await using var service = HostTests.Next(data, hosts, null, adapter);
+                await using var client = await TestClient.ConnectAsync(service, "test");
+                if (!replacement)
+                {
+                    await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                        new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                            Meta = new JsonObject { [GorynychProtocol.MetaAgent] = scope.Adapter } });
+                    ingress.Append(new(Session, null, JsonNode.Parse(message.Replace("new-id", "old-id"))!.AsObject()));
+                    for (int i = 0; i < 10; i++) ingress.Append(new(Session, null, JsonNode.Parse(idle)!.AsObject()));
+                }
+                else
+                {
+                    await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject
+                    {
+                        ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+                        ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = scope.Adapter }
+                    }, ct);
+                }
+                var host = service.Agent(scope.Adapter);
+                await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Session, store, priorToken, ct);
+                Assert.IsNotNull(writer);
+                if (!replacement)
+                {
+                    Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct, install: store.InstallBase));
+                    original = store.ReadCheckpoint(scope);
+                    Assert.IsNotNull(original);
+                }
+                else
+                {
+                    Assert.AreEqual(1, resumes);
+                    Assert.AreNotEqual(original!.Value.Connection, ingress.ConnectionId);
+                    Assert.AreEqual(NativeIngress.ResumeCoverage.RootProjection, ingress.InspectResume(Session));
+                    var replay = ingress.ReadReplay(Session)!;
+                    Assert.AreEqual("new-id", (string?)replay.History.Single().Update["messageId"]);
+                    Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct, install: (_, _, _, _, _) =>
+                        throw new InvalidOperationException("cannot install resumed history")));
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var run = writer.RunAsync(TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(5), stop.Token);
+                    await LinkHarness.Until(() => store.ReadTailEnd(scope, replay.End) == replay.End.Position + 1,
+                        "replacement diagnostic tail").WaitAsync(ct);
+                    stop.Cancel();
+                    Assert.AreEqual(AgentHost.NativeWriter.Stop.Cancelled, await run.WaitAsync(ct));
+                    var view = new SqliteNativeIngressStore(path).ReadView(scope)!;
+                    Assert.AreEqual(original, view.Checkpoint);
+                    Assert.IsEmpty(view.Tail);
+                    Assert.AreEqual("old-id", (string?)view.Base!.Rows[0].Update["messageId"]);
+                }
+            }
+            finally { hosts.BreakAll(); }
+            priorToken = store.ReadRoute(scope)!.Value.Token;
+        }
+    }
+
+    [TestMethod]
     public async Task FullResumeCannotAppendHistoryToExistingNativeCheckpoint()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
