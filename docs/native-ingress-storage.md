@@ -178,3 +178,50 @@ Prefer direct replacement for a disposable projection once the caller
 can prove coverage and keep coordination obligations independently.
 Retain archives when explicitly collecting diagnostic history. A new
 connection alone cannot certify that the old history is recoverable.
+
+## Live Steer replay through the bundled adapters, 2026-12-25
+
+On Phoenix-PC a standalone ACP v2 client used the installed bundle and
+the native executables selected by Gorynych. It did not open a conductor,
+a local journal or a capture database. One new session per adapter ran
+a seven-second shell wait in an empty temporary directory. The client
+sent one `_session/steering` request with a fresh `gorynych/messageId`,
+`idleBehavior: promptRequired` and an instruction to answer with a unique
+marker. Codex also negotiated `gorynych/steeringMessageId`. Both returned
+`injected` between the first tool update and completion. Both final answers
+contained the marker.
+
+After idle and process shutdown the client used two separate fresh
+`session/resume` connections and one fresh `_session/read` connection per
+session, all with `replayFrom: {type: "start"}`. Each of the six reads
+returned the initial prompt and the exact insertion text once each,
+followed by the answer and one replay marker. Each insertion had a stable
+native ID across reads. Neither adapter returned the client-supplied ID
+or a Steer flag on the replayed user chunk.
+
+| Observation | Claude ACP 0.119.2-gorynych.2, Haiku 5.5 | Codex ACP 2.17.0-gorynych.1, GPT-5.6 Luna low |
+| --- | --- | --- |
+| Acceptance | Outcome only | Outcome and native steering message ID |
+| Live user echo for the insertion | None | One, with the acknowledged ID |
+| Replayed insertion relative to tool completion | After | Before |
+| Native evidence | The queued_command attachment source_uuid and the absorbed_mid_turn queue removal commandUuid matched the replay ID | The completed user item's client_id matched the acknowledgement, echo and replay ID |
+
+Claude's queue removal documents mid-turn consumption even though the
+replayed user chunk follows the tool result. Its native origin was human
+in this automated test. That label cannot establish the actor upstream
+of the adapter. Codex's replay contained only the completed tool update,
+so its original opening boundary was also missing.
+
+**Storage implications.** Persist a proven service-to-native ID mapping
+when available. Keep acceptance order and actor evidence separately from
+the replayed transcript when they matter. For Claude the observed queue
+fields are candidates for an adapter-specific correlation mechanism.
+They do not by themselves link the service ID to the native ID. Never
+infer that link from matching text or proximity. A receipt can suppress
+a retry without identifying the corresponding replay row.
+
+This small sample covers completed, acknowledged insertions only. It
+does not establish coverage after compaction, interrupted execution,
+missing acknowledgements or repeated identical inputs. Keep the scripted
+missing-history case as a separate recovery test. These results alone
+do not justify discarding the journal or changing the active writer.
