@@ -11,13 +11,23 @@ using Gorynych.Acp.JsonRpc;
 //     status | list | shutdown
 //     new --agent <claude|kimi> --cwd <dir> [--wait-title <s>] <prompt…>
 //     prompt <sessionId> [--idempotency-key <key>] [--insert-only] <prompt…>
+//     --acp-v2 pending <sessionId> | steer <sessionId> <text> | dismiss <sessionId> <pendingId>
 //     config <sessionId> [<configId> id|boolean <value>]
 //     load <sessionId> [--follow]          replay the history, then optionally keep watching
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+const string pendingKey = "gorynych/pendingSteering";
 var options = Options.Parse(args);
+bool pendingCommand = options.Command is "pending" or "steer" or "dismiss";
+if (pendingCommand && (!options.AcpV2 || !options.HasPositional(0) ||
+    options.Command != "pending" && !options.HasPositional(1) ||
+    options.Command == "dismiss" && options.HasPositional(2)))
+{
+    Console.Error.WriteLine("Use --acp-v2 pending SESSION, steer SESSION TEXT, or dismiss SESSION ID.");
+    return 2;
+}
 if (options.Command is null)
 {
-    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|config|load|close|delete|shutdown …");
+    Console.Error.WriteLine("usage: gorynych-test [--pipe name] [--acp-v2] [--approve ask|allow|deny] status|list|new|prompt|pending|steer|dismiss|config|load|close|delete|shutdown …");
     return 2;
 }
 
@@ -54,6 +64,8 @@ if (options.AcpV2)
     if (options.Agent is { } scope) offer["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = scope };
     offer["capabilities"] = new JsonObject { ["elicitation"] = new JsonObject { ["form"] = new JsonObject() } };
 }
+if (pendingCommand)
+    offer["capabilities"]!["_meta"] = new JsonObject { [pendingKey] = true };
 var init = await client.Rpc.SendRequestAsync(AcpMethods.Agent.Initialize, offer);
 var v2 = (int?)init?["protocolVersion"] == Gorynych.Acp.V2.AcpMethods.ProtocolVersion;
 var info = init?[v2 ? "info" : "agentInfo"];
@@ -62,6 +74,61 @@ Info($"connected to {(string?)info?["name"]} {(string?)info?["version"]} via ACP
 
 try
 {
+    if (pendingCommand)
+    {
+        if (!v2 || (bool?)init?["capabilities"]?["_meta"]?[pendingKey] != true)
+        {
+            Console.Error.WriteLine("Pending steering is unavailable on this service.");
+            return 1;
+        }
+        var session = options.Positional(0);
+        await client.Rpc.SendRequestAsync("session/resume", new JsonObject { ["sessionId"] = session });
+        var snapshot = await client.Rpc.SendRequestAsync("_gorynych/pendingSteering", new JsonObject { ["sessionId"] = session });
+        if (options.Command == "steer")
+        {
+            var id = Guid.NewGuid().ToString("N");
+            Console.WriteLine($"Submitting {id}");
+            var result = await client.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, new JsonObject
+            {
+                ["sessionId"] = session,
+                ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = options.TextAfter(1) }),
+                ["_meta"] = new JsonObject
+                {
+                    ["steering"] = new JsonObject { ["idleBehavior"] = "promptRequired" },
+                    [pendingKey] = new JsonObject { ["id"] = id, ["incarnation"] = snapshot!["incarnation"]!.DeepClone() }
+                }
+            });
+            Console.WriteLine((string?)result?["outcome"]);
+            return (string?)result?["outcome"] == "injected" ? 0 : 1;
+        }
+        var items = snapshot!["items"]!.AsArray();
+        static string Preview(JsonNode item) => string.Join(" ", item["prompt"]!.AsArray()
+            .Select(block => block!["text"]!.ToJsonString()));
+        if (options.Command == "pending")
+        {
+            if (items.Count == 0) Console.WriteLine("No pending steering.");
+            foreach (var item in items)
+                Console.WriteLine($"{item!["id"]!.ToJsonString()}  {item["state"]}  {Preview(item)}");
+            return 0;
+        }
+        var selected = items.SingleOrDefault(i => (string?)i?["id"] == options.Positional(1));
+        if ((string?)selected?["confirmation"] is not { } token)
+        {
+            Console.Error.WriteLine("No matching unresolved entry available for dismissal.");
+            return 1;
+        }
+        if (!await Approvals.ConfirmDismissalAsync(Preview(selected!)))
+        {
+            Console.WriteLine("Unchanged.");
+            return 0;
+        }
+        await client.Rpc.SendRequestAsync("_gorynych/dismissSteering", new JsonObject
+        {
+            ["sessionId"] = session, ["id"] = options.Positional(1), ["confirmation"] = token, ["confirmed"] = true
+        });
+        Console.WriteLine("Removed from pending.");
+        return 0;
+    }
     return await RunAsync(client, options, printer, v2);
 }
 catch (JsonRpcException e)
@@ -435,6 +502,18 @@ sealed class FeedPrinter
 static class Approvals
 {
     static readonly SemaphoreSlim ConsoleGate = new(1, 1);
+
+    public static async Task<bool> ConfirmDismissalAsync(string preview)
+    {
+        await ConsoleGate.WaitAsync();
+        try
+        {
+            Console.WriteLine($"Remove from pending? {preview}");
+            Console.Write("This cannot cancel delivery or allow a retry. Type DISMISS to confirm: ");
+            return Console.ReadLine() == "DISMISS";
+        }
+        finally { ConsoleGate.Release(); }
+    }
 
     public static async Task<JsonNode?> AnswerAsync(JsonRpcRequest request, string mode, FeedPrinter printer)
     {

@@ -530,8 +530,8 @@ before activating a bounded queue.
 [HostedProcessingIsFencedBySourceAndAttempt](../tests/Gorynych.Tests/ClientV2FaceTests.HostedProcessing.cs)
 uses a scripted Claude ACP v2 producer, an in-process adapter host and the
 [SQLite source binding](submission-evidence.md#persisting-early-processing-observations).
-Only the fixture supplies both the upstream relay and the conductor queue.
-No startup setting enables this path.
+The fixture supplies both the upstream relay and the conductor queue.
+The local ACP v2 experiment below also enables them by explicit opt-in.
 
 Runtime binds each claimed attempt and service message to a random source
 before dispatch. It checks the current link and source immediately before
@@ -619,11 +619,65 @@ reply. In the live Haiku cancellation check, dismissing the second of two
 identical Handed entries leaves only the first visible and the singleton
 empty. The second keeps its original claim without a consumption proof.
 
-This is an isolated experiment. The ordinary face has no dismissal action.
+The ordinary AHP face has no dismissal action.
 Permanent retirement requires an external owner to fence new dispatch,
 drain in-flight work and verify the end of independent obligations before
 calling Retire. A routine close, archive or reconnect never does this.
 See [retention and budgets](hosted-input-retention.md).
+
+### Local ACP v2 pending steering
+
+The experiment is off by default. Launch an isolated service with a separate
+pipe and data directory. Use a Claude ACP build with the
+[attempt extension](acp-v2.md) for individual processing evidence. The
+current-user pipe is the trust boundary. Local applications with access to
+that pipe share one actor. No client-supplied actor or machine peer can
+opt into another identity. Only attached, writable Claude ACP sessions
+can use the extension. No editor changes or automatic dispatch on resume.
+
+```text
+Gorynych.Service --pipe demo --data <isolated-directory> --hosts on --acp-v2 --upstream-acp-v2 claude-acp --hosted-steering --claude-acp-executable <adapter>
+gorynych-test --pipe demo --acp-v2 pending <session>
+gorynych-test --pipe demo --acp-v2 steer <session> <text>
+gorynych-test --pipe demo --acp-v2 dismiss <session> <pending-id>
+```
+
+Use an existing session and an active turn for steering. The console
+client resumes the session, prints the pending ID before sending and
+asks for the literal word `DISMISS` before hiding a selected entry.
+A fresh `steer` command creates a new ID. Check `pending` after an
+uncertain answer. Repeating the command can send a second message.
+
+The [ACP v2 extension](https://agentclientprotocol.com/protocol/v2/extensibility)
+uses `capabilities._meta["gorynych/pendingSteering"] = true` on both
+sides of initialization. The client must negotiate it on every connection.
+
+* `_gorynych/pendingSteering` accepts `sessionId`. Its response contains
+  `incarnation` and ordered `items` with `id`, `state` and text `prompt`
+  blocks. The first read establishes a durable random incarnation on the
+  session record. Claimed and Handed items may have a one-use UI
+  `confirmation` valid only in the most recent snapshot on this connection.
+  The attempt, service message ID and native proof remain private.
+* `_session/steering` accepts plain text blocks with
+  `_meta.steering.idleBehavior = "promptRequired"` and
+  `_meta["gorynych/pendingSteering"] = { "id": "...", "incarnation": "..." }`.
+  This path claims the revision before dispatch. Ordinary Steer requests
+  still use the existing path. An injected reply establishes handoff.
+  Pending listing is a snapshot, so refresh after a change.
+* `_gorynych/dismissSteering` takes `sessionId`, `id`, `confirmation`
+  and `confirmed: true`. A successful commit returns a fresh snapshot.
+  Reconnect and refresh after a lost response. Dismissal releases the
+  queue copy only. The harness transcript and journal have separate lifetimes.
+
+Only explicit session deletion with a positive adapter response authorizes
+retirement of this text-only incarnation. While holding the lifecycle gate,
+the conductor records Closing before removing the catalogue row. It releases
+the gate before waiting for dispatch leases. A restart with the experiment
+enabled finishes recorded drains, checking the incarnation before touching
+a surviving catalogue row. If the process dies before Closing commits,
+the outcome is unproven and the stored input remains. A missing native
+listing, a hidden session and a lost delete reply cannot authorize a purge.
+Use the same database path across writers and keep the adjacent lease files.
 
 ## Mixed steering and queued input
 

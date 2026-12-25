@@ -302,6 +302,9 @@ await using var conductor = new Conductor(new ConductorOptions
     OfferedAgents = options.Agents,
     PeerTurnReplies = options.PeerTurnReplies,
     NativeCapture = options.NativeCapture,
+    HostedSteeringQueue = hosted && options.HostedSteering && options.AcpV2 && options.UpstreamAcpV2.Contains("claude-acp")
+        ? new SqliteInputQueue(Path.Combine(dataDirectory, "gorynych.db")) : null,
+    HostedActor = client => client.LocalPipe ? "pipe-owner" : null,
     JournalShadow = options.JournalShadow,
     AcpV2 = options.AcpV2,
     SessionDefaults = sessionDefaults,
@@ -406,7 +409,10 @@ static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirec
 {
     var adapter = new UpstreamAdapter(name, options.UpstreamExecutable(name),
         Path.Combine(dataDirectory, name), ServiceLog.Info, AdapterBundle.Current);
-    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name));
+    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name))
+    {
+        HostedSteering = options.HostedSteering && name == "claude-acp" && options.UpstreamAcpV2.Contains(name)
+    };
 }
 
 static Gorynych.Service.Hosts.HostGeneration? Generation(ServiceOptions options, string adapter, string build, IEnumerable<IAgentAdapter> adapters)

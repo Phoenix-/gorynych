@@ -53,7 +53,7 @@ public sealed partial class ClientV2FaceTests
         var hosts = new InProcessHosts(_ => adapter);
         Conductor Start() => new Conductor(new ConductorOptions
         {
-            DataDirectory = dir, ServiceId = "haiku", AcpV2 = true, HostedSteeringQueue = queue,
+            DataDirectory = dir, ServiceId = "haiku", AcpV2 = true, HostedSteeringQueue = queue, HostedActor = _ => "actor",
             Hosts = hosts, HostToken = InProcessHosts.Token,
         }, [adapter]);
         JsonObject Answer(JsonRpcRequest request)
@@ -71,8 +71,9 @@ public sealed partial class ClientV2FaceTests
             InputChat chat;
             async Task Turn(Conductor service, V2Wire wire, string prefix, bool cancel)
             {
-                var client = service.Feed(session).Clients().Single();
-                var envelope = Prompt("Say done.", session).ToJsonString();
+                var listed = await wire.Rpc.SendRequestAsync(Conductor.PendingList, new JsonObject { ["sessionId"] = session }, ct);
+                Assert.AreEqual(chat.Incarnation, (string?)listed?["incarnation"]);
+                Assert.IsEmpty(listed!["items"]!.AsArray());
                 var offset = wire.Rows.Count;
                 var prompt = Prompt("Use Bash once with the exact command sleep 5 and then say done. No other tools.", session);
                 await wire.Rpc.SendRequestAsync("session/prompt", prompt, ct);
@@ -81,9 +82,14 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsTrue(wire.Rows.Skip(offset).Any(r => (string?)r["sessionUpdate"] == "tool_call_update"));
                 foreach (var id in new[] { prefix + "1", prefix + "2" })
                 {
-                    var item = queue.Set(chat, id, "actor", InputKind.Steering, envelope)!;
-                    var sent = await service.TryDispatchHostedAsync(queue, chat, item.Revision, item.Kind, "actor", client, 1, ct);
-                    Assert.AreEqual(Conductor.InsertOutcome.Injected, sent?.Steering?.Outcome);
+                    var input = Prompt("Say done.", session);
+                    input["_meta"] = new JsonObject
+                    {
+                        ["steering"] = new JsonObject { ["idleBehavior"] = "promptRequired" },
+                        [Conductor.PendingCapability] = new JsonObject { ["id"] = id, ["incarnation"] = chat.Incarnation }
+                    };
+                    var reply = await wire.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, input, ct);
+                    Assert.AreEqual("injected", (string?)reply?["outcome"]);
                 }
                 if (cancel)
                     await wire.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = session });
@@ -106,14 +112,15 @@ public sealed partial class ClientV2FaceTests
             await using (var first = Start())
             {
                 hosts.Service = first;
-                await using var live = await ConnectAsync(first, 2, ct, Answer);
+                await using var live = await ConnectAsync(first, 2, ct, Answer, pendingSteering: true);
                 var opened = await live.Rpc.SendRequestAsync("session/new", new JsonObject
                 {
                     ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
                     ["_meta"] = JsonNode.Parse("""{"claudeCode":{"options":{"model":"haiku"}}}""")
                 }, ct);
                 session = (string)opened!["sessionId"]!;
-                chat = new InputChat(session, session, "test");
+                var initial = await live.Rpc.SendRequestAsync(Conductor.PendingList, new JsonObject { ["sessionId"] = session }, ct);
+                chat = new InputChat(session, session, (string)initial!["incarnation"]!);
                 await Turn(first, live, "a", false);
                 Assert.IsFalse(live.Notifications.Contains(UpstreamV2Connection.ProcessedMethod));
                 oldHost = first.Agent(adapter.Name).RouteOf(session)!.HostId;
@@ -128,7 +135,7 @@ public sealed partial class ClientV2FaceTests
             await LinkHarness.Until(() => cold.Agent(adapter.Name).RouteOf(session)?.HostId == oldHost,
                 "same host reattached", 30000).WaitAsync(ct);
             await cold.EnsureLiveAsync(cold.Store.Get(session)!, ct);
-            await using var wire = await ConnectAsync(cold, 2, ct, Answer);
+            await using var wire = await ConnectAsync(cold, 2, ct, Answer, pendingSteering: true);
             await wire.Rpc.SendRequestAsync("session/resume", new JsonObject
             {
                 ["sessionId"] = session, ["cwd"] = cwd, ["replayFrom"] = new JsonObject { ["type"] = "start" },
@@ -147,7 +154,13 @@ public sealed partial class ClientV2FaceTests
             CollectionAssert.AreEqual(new[] { "c1", "c2" }, pending.Ordered.Select(i => i.Id).ToArray());
             var selected = pending.Ordered[1];
             Assert.AreEqual(selected.Revision, pending.SteeringSlot);
-            Assert.IsTrue(selected.Confirmation!.Confirm(queue, chat, "actor"));
+            var snapshot = await wire.Rpc.SendRequestAsync(Conductor.PendingList, new JsonObject { ["sessionId"] = session }, ct);
+            var after = await wire.Rpc.SendRequestAsync(Conductor.PendingDismiss, new JsonObject
+            {
+                ["sessionId"] = session, ["id"] = "c2", ["confirmed"] = true,
+                ["confirmation"] = snapshot!["items"]![1]!["confirmation"]!.DeepClone()
+            }, ct);
+            Assert.AreEqual("c1", (string?)after!["items"]!.AsArray().Single()?["id"]);
             var recovered = new SqliteInputQueue(path);
             var view = HostedPending.Restore(recovered, chat, "actor");
             Assert.AreEqual("c1", view.Ordered.Single().Id);

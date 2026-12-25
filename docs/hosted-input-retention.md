@@ -1,7 +1,8 @@
 # Hosted input retention experiment (#207)
 
 This supplements [submission evidence](submission-evidence.md). The queue is
-an isolated experiment. No production face uses it. The [SQLite implementation](../src/Gorynych.Service/SqliteInputQueue.Retention.cs)
+off by default. The [local ACP v2 experiment](session-runtime.md#local-acp-v2-pending-steering)
+can enable it for self-contained text Steers. The [SQLite implementation](../src/Gorynych.Service/SqliteInputQueue.Retention.cs)
 and [tests](../tests/Gorynych.Tests/SqliteInputQueueRetentionTests.cs) operate
 only on the internal queue.
 

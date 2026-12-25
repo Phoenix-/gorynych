@@ -122,8 +122,9 @@ replay row. Journal trim and Replace cannot settle pending work.
 
 [SqliteInputQueue](../src/Gorynych.Service/SqliteInputQueue.cs) is an internal
 storage experiment. Only tests instantiate it. Opening the queue explicitly
-creates hosted_inputs in the supplied service database. There is no startup
-migration, production connection to either face, or change to prompt receipts.
+creates hosted_inputs in the supplied service database. The
+[opt-in local ACP v2 path](session-runtime.md#local-acp-v2-pending-steering)
+uses it for text Steers. Existing prompt receipts remain independent.
 
 The caller supplies the authorized local root, immediate session, stable
 incarnation and actor. The envelope is opaque UTF-8. Its owner must include
@@ -412,8 +413,8 @@ dist/index.js, then run the SteeringProcessingTests.LiveHaiku filter.
 This starts real queries in disposable directories and requires a working
 native Claude setup. Ordinary test runs leave it disabled.
 
-The test driver feeds the SQLite join. No production host-to-service forwarding,
-continuous subscriber, reconnect replay or AHP settlement is enabled.
+The test driver feeds the SQLite join. Private host forwarding is opt-in.
+There is no notification replay or automatic AHP settlement.
 A separate [Runtime experiment](session-runtime.md#hosted-claude-processing-experiment)
 exercises route revocation and durable attempt binding through a scripted host. A dropped notice or a crash before
 the join must never authorize another send.

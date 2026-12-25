@@ -101,7 +101,7 @@ not use `proxy/*` methods yet because the RFD is unstable. Types: [acp-types.md]
 Command line: `Gorynych.Service [serve] [--pipe <name>] [--data <dir>] [--default-agent claude|kimi|codex|dsh|omp|claude-acp|codex-acp] [--agents <list>]
 [--claude-model <model>] [--unload-after <minutes>] [--claude-transport headless|tui]
 [--claude-channels ask|accept|decline] [--omp-executable <path>] [--claude-acp-executable <path>]
-[--codex-acp-executable <path>] [--hosts on|off] [--journal-shadow] [--native-capture] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
+[--codex-acp-executable <path>] [--hosts on|off] [--journal-shadow] [--native-capture] [--hosted-steering] [--acp-v2] [--upstream-acp-v2 [<adapters>]]
 [--ahp off|on|<port>] [--no-channel] [--no-peers] [--no-peer-turn-replies] [--console]`.
 
 Service options may be set in `<data>/settings.json`, a JSON object with camelCase keys corresponding

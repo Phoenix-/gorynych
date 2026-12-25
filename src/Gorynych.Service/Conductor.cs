@@ -16,6 +16,7 @@ public sealed class ConductorOptions
 {
     internal Action<NativeHostSample>? ObserveNative { get; init; }
     internal SqliteInputQueue? HostedSteeringQueue { get; init; }
+    internal Func<ClientConnection, string?>? HostedActor { get; init; }
     internal Func<SessionStore>? SessionStoreFactory { get; init; }
     internal Func<MailboxStore>? MailboxStoreFactory { get; init; }
     internal Func<ReportStore>? ReportStoreFactory { get; init; }
@@ -292,6 +293,7 @@ public sealed partial class Conductor : IAsyncDisposable
         reports = options.ReportStoreFactory?.Invoke() ?? ReportStore.ForDataDirectory(options.DataDirectory);
         InitializeMailbox();
         machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
+        RecoverClosingInputs();
         machinePeers.Start();
         ReconcileSpawnParentNotices();
         StartupReportRecovery = Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); });
@@ -1713,7 +1715,10 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Serves one client until it disconnects.</summary>
     public async Task ServeClientAsync(Stream input, Stream output, string name)
     {
-        var client = new ClientConnection(this, new JsonRpcConnection(input, output, name));
+        var client = new ClientConnection(this, new JsonRpcConnection(input, output, name))
+        {
+            LocalPipe = input is System.IO.Pipes.NamedPipeServerStream && ReferenceEquals(input, output)
+        };
         clients[client] = 0;
         ServiceLog.Info($"{name}: connected");
         try
@@ -4111,6 +4116,11 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (Draining) throw Restarting();
         var steering = AcpSteering.Parse(request.Params, image: true, audio: true, embeddedContext: true);
+        if (steering.Meta?.TryGetPropertyValue(PendingCapability, out var pending) == true)
+        {
+            if (!client.PendingEnabled) throw InvalidPending("Pending steering was not negotiated.");
+            return await SubmitPendingAsync(client, request, steering, pending, ct);
+        }
         var result = await InsertMessageAsync(new InsertRequest(steering.SessionId, steering.Prompt,
             SessionFeed.NewMessageId(), new ClientInsertOrigin(client, request.Sequence),
             steering.PromptRequired ? InsertIdleBehavior.PromptRequired : InsertIdleBehavior.StartTurn,
@@ -5294,6 +5304,7 @@ public sealed partial class Conductor : IAsyncDisposable
             return new JsonObject();
         }
         var feed = Feed(sessionId);
+        InputChat? closing = null;
         await feed.LifeGate.WaitAsync(ct);
         try
         {
@@ -5301,6 +5312,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Deleting would open the session in its agent (and so start a stopped adapter): refuse it.
             if (IsStopping(record.Agent)) throw Unavailable(record.Agent);
             var native = false;
+            var confirmed = false;
             if (agents.TryGetValue(record.Agent, out var host))
             {
                 try
@@ -5310,7 +5322,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     rpc = await host.SessionRpcAsync(sessionId, ct); // closed: the adapter-wide one deletes it
                     if (host.CanDelete)
                     {
-                        await NativeDeleteAsync(host, rpc, record, ct);
+                        confirmed = await NativeDeleteAsync(host, rpc, record, ct);
                         native = true;
                     }
                 }
@@ -5320,14 +5332,21 @@ public sealed partial class Conductor : IAsyncDisposable
                     ServiceLog.Warn($"{host.Name}: cannot reach the agent to delete {sessionId}, hiding it instead: {e.Message}");
                 }
             }
+            if (confirmed && options.HostedSteeringQueue is { } queue && HostedChat(record) is { } chat)
+            {
+                queue.BeginDrain(chat);
+                closing = chat;
+            }
             Forget(feed, record, tombstone: !native && !record.Draft, durable: true);
+            if (closing != null) store.FlushDurable();
             ServiceLog.Info($"{record.Agent}: deleted session {sessionId}{(native ? "" : " (hidden; the harness keeps it)")}");
-            return new JsonObject();
         }
         finally
         {
             feed.LifeGate.Release();
         }
+        if (closing != null) await FinishClosingInputAsync(closing, ct);
+        return new JsonObject();
     }
 
     enum DraftFate { Deleted, Dropped, Hidden, Kept }
@@ -5359,6 +5378,10 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Read again under the gate: a client may have attached, prompted or loaded it meanwhile.
             if (store.Get(sessionId) is not { Draft: true, Deleted: false } record) return false;
+            // Even a dismissed submission may still have a delivery obligation.
+            // A draft sweep cannot authorize a second native delete.
+            if (HostedChat(record) is { } chat && (options.HostedSteeringQueue is not { } queue ||
+                queue.IsClosing(chat) || queue.Read(chat, receipts: true).Length != 0)) return false;
             // A live spawn owns its abandonment. The startup sweep handles interrupted spawns.
             if (record.PendingSpawn && !startupDrafts.Contains(sessionId)) return false;
             // A stopped adapter is not started just to decide a draft: it waits for `start`.
@@ -5483,7 +5506,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// ACP's not-found error, or any error while the agent no longer lists it (Kimi 2.4.1
     /// answers <c>-32602 Unknown sessionId</c>).
     /// </summary>
-    static async Task NativeDeleteAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct)
+    static async Task<bool> NativeDeleteAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct)
     {
         try
         {
@@ -5491,10 +5514,13 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         catch (JsonRpcException e)
         {
-            if (e.Code == JsonRpcException.ResourceNotFound) return;
-            if (host.CanList && await FindNativeAsync(rpc, record, ct) is null) return;
+            // A missing listing suffices for the catalogue but cannot authorize
+            // destruction of an independent pending-input obligation.
+            if (e.Code == JsonRpcException.ResourceNotFound) return false;
+            if (host.CanList && await FindNativeAsync(rpc, record, ct) is null) return false;
             throw;
         }
+        return true;
     }
 
     /// <summary>

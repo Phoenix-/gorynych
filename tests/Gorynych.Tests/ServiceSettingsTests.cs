@@ -46,6 +46,16 @@ public sealed class ServiceSettingsTests
         Assert.IsTrue(host.UpstreamAcpV2.Contains("codex-acp"));
     }
 
+    [TestMethod]
+    public void HostedSteeringRequiresOptInAndOnlyReachesClaudeV2()
+    {
+        Assert.IsFalse(ServiceSettings.Load(TestDirs.New(), CommandLine.Parse([])).HostedSteering);
+        var options = ServiceSettings.Load(FileIn("""{"hostedSteering":true,"upstreamAcpV2":["claude-acp","codex-acp"]}"""), CommandLine.Parse([]));
+        Assert.IsFalse(options.AdapterArguments("codex-acp").Contains("--hosted-steering"));
+        Assert.IsTrue(ServiceSettings.FromCommandLine(CommandLine.Parse(
+            ["host", "--adapter", "claude-acp", .. options.AdapterArguments("claude-acp")])).HostedSteering);
+    }
+
     static string FileIn(string json)
     {
         var dir = TestDirs.New();
@@ -57,7 +67,7 @@ public sealed class ServiceSettingsTests
     [TestMethod]
     public void EveryServiceOptionIsMappedOrExplicitlyExcluded()
     {
-        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--native-capture", "--acp-v2", "--upstream-acp-v2"];
+        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--native-capture", "--hosted-steering", "--acp-v2", "--upstream-acp-v2"];
         CollectionAssert.AreEquivalent(supported.Concat(ServiceSettings.Excluded.Where(x => x != "--console")).ToArray(), CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).ToArray());
         CollectionAssert.AreEquivalent(supported.Where(x => x != "--no-peer-turn-replies").ToArray(), ServiceSettings.Keys.Values.ToArray());
     }

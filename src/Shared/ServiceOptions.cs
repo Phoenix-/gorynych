@@ -36,6 +36,7 @@ internal sealed record ServiceOptions
     public string? ClaudeAcpExecutable { get; set; }
     public string? CodexAcpExecutable { get; set; }
     public HostsSetting Hosts { get; set; }
+    public bool HostedSteering { get; set; }
     public bool NativeCapture { get; set; }
     public bool JournalShadow { get; set; }
     public bool AcpV2 { get; set; } = true;
@@ -118,6 +119,7 @@ internal sealed record ServiceOptions
                 break;
         }
         if (upstreamV2) args.Add("--upstream-acp-v2");
+        if (upstreamV2 && HostedSteering && adapter == "claude-acp") args.Add("--hosted-steering");
         if (upstreamV2 && NativeCapture) args.Add("--native-capture");
         return args;
 

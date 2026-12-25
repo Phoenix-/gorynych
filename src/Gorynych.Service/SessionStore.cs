@@ -11,6 +11,8 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AgentTurnNoticed { get; set; }
     public string SessionId { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HostedInputIncarnation { get; set; }
     public string Agent { get; set; } = "";
     /// <summary>A durable stop requested by the person using this session.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -516,6 +518,7 @@ public sealed partial class SessionStore
         HoldNoticeBacklog = r.HoldNoticeBacklog?.DeepClone().AsArray(),
         UpstreamConfigChoices = r.UpstreamConfigChoices is null ? null : new(r.UpstreamConfigChoices, StringComparer.Ordinal),
         SwitchedModelChoices = r.SwitchedModelChoices?.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal),
+        HostedInputIncarnation = r.HostedInputIncarnation,
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, HasObservedTurn = r.HasObservedTurn, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,

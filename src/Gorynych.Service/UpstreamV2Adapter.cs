@@ -14,6 +14,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
     public string Name => adapter.Name;
     internal NativeIngress? Ingress { get; set; }
     internal bool PrefersV2 => preferV2;
+    internal bool HostedSteering { get; init; }
     internal Hosts.NativeHostShadow? Shadow { get; } = preferV2 ? new() : null;
     public string DisplayName => adapter.DisplayName;
     public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
@@ -21,7 +22,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
     public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow, ingress: Ingress);
+        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow, ingress: Ingress, relaySteering: HostedSteering);
 
     internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
         bool preferV2 = true, Func<string, bool?>? holder = null, Action<NativeSessionUpdate>? observeNative = null,

@@ -66,6 +66,16 @@ internal sealed class ClientConnection
     /// <summary>The client's <c>initialize</c> params.</summary>
     public InitializeRequest? Init { get; private set; }
     public bool IsV2 { get; private set; }
+    internal bool LocalPipe { get; init; }
+    internal bool PendingEnabled { get; private set; }
+    Dictionary<string, (string Id, HostedPending.Dismissal Action)> confirmations = [];
+
+    internal void ReplaceConfirmations(Dictionary<string, (string Id, HostedPending.Dismissal Action)> snapshot) =>
+        Volatile.Write(ref confirmations, snapshot);
+
+    internal bool ConfirmPending(InputChat chat, string actor, SqliteInputQueue queue, string id, string token) =>
+        Volatile.Read(ref confirmations).TryGetValue(token, out var entry) && entry.Id == id &&
+        entry.Action.Confirm(queue, chat, actor);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, JsonObject> v2Foreground = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> sessionLifecycles = new(StringComparer.Ordinal);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> closingV2 = new(StringComparer.Ordinal);
@@ -258,6 +268,9 @@ internal sealed class ClientConnection
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"No offered agent for '{requestedScope}'. Pass one of: {string.Join(", ", conductor.OfferedAgents)}.");
                 }
                 IsV2 = chooseV2;
+                PendingEnabled = IsV2 && conductor.OffersPending(this) &&
+                    request.Params?["capabilities"]?["_meta"]?[Conductor.PendingCapability] is JsonValue pending &&
+                    pending.TryGetValue<bool>(out var wantsPending) && wantsPending;
                 var groupCapability = IsV2 ? request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.CapServiceGroups] : Init.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups];
                 ServiceGroups = groupCapability is JsonValue flag && flag.TryGetValue<bool>(out var serviceGroups) && serviceGroups;
                 if (IsV2 && request.Params?["capabilities"]?["elicitation"]?["form"] is JsonObject)
@@ -303,6 +316,9 @@ internal sealed class ClientConnection
                 return await conductor.ResumeAsync(this, request.ParamsAs<ResumeSessionRequest>(), request.AfterResult, ct, timing!);
             case AcpMethods.Agent.SessionPrompt:
                 return await conductor.PromptAsync(this, request, ct);
+            case Conductor.PendingList or Conductor.PendingDismiss:
+                if (!PendingEnabled) throw new JsonRpcException(JsonRpcException.MethodNotFound, "Pending steering is unavailable.");
+                return await conductor.PendingAsync(this, RequireSession(request), request, ct);
             case GorynychProtocol.MethodSteering:
                 return await conductor.SteeringAsync(this, request, ct);
             case AcpMethods.Agent.SessionClose:
@@ -503,6 +519,7 @@ internal sealed class ClientConnection
         var extensions = capabilities.Meta!;
         extensions.Remove(GorynychProtocol.CapLink);
         extensions[GorynychProtocol.MetaSteeringEcho] = true;
+        if (PendingEnabled) extensions[Conductor.PendingCapability] = true;
         V2ClientProjection.CleanMeta(legacy);
 
         // List, resume (including replay) and close are part of the v2 session baseline.
