@@ -64,13 +64,16 @@ public sealed class NativeBaseProbeTests
             ["_meta"] = new JsonObject { [UpstreamV2Connection.PreviewHistory] = true }
         }, ct);
 
+        var other = ingress.Read("independent").Next;
         var before = ingress.Read(Root).Next;
         var reply = await Preview();
         Assert.AreEqual("start", (string?)reply?["_meta"]?[GorynychProtocol.MetaReplay]?["from"]);
         Assert.IsNotNull(atRootBoundary);
         Assert.IsFalse(atRootBoundary.Gap);
-        Assert.HasCount(2, atRootBoundary.Updates);
-        Assert.IsFalse(atRootBoundary.Updates.Any(row => row.SessionId == "child"));
+        Assert.IsEmpty(atRootBoundary.Updates);
+        Assert.AreEqual(before, atRootBoundary.Next);
+        Assert.IsFalse(ingress.Read("independent", other).Gap);
+        Assert.IsNull(ingress.ReadReplay(Root));
         Assert.IsTrue(ingress.Read(Root, atRootBoundary.Next).Gap);
         var rows = observed.ToArray();
         Assert.HasCount(5, rows);

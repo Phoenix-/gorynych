@@ -24,8 +24,10 @@ scripted v2 notifications through the real upstream projection for both
 adapter names. It is a counterexample to treating the root marker as a
 snapshot, not a measurement of how often real adapters interleave events.
 
-1. Announce a child and send the root replay completion. An observer reading
-   the window at that moment sees exactly two updates and no child content.
+1. Announce a child and send the root replay completion. At this boundary
+   the original probe saw two updates in the window. Since preview isolation,
+   the observer sees both updates while the live window stays empty and its
+   cursor does not advance. The independent root remains readable after cleanup.
 2. Send child history and its completion, then a root state update, all
    before the read response. The observer sees the later child history.
 3. [Preview cleanup](../src/Gorynych.Service/UpstreamSessionRead.cs) calls
