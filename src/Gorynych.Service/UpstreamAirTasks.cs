@@ -30,9 +30,12 @@ internal sealed class UpstreamAirTasks(string agent)
 
     internal static bool Supports(string agent) => agent is "claude-acp" or "codex-acp";
 
+    // OMP supplies live jobs, with no complete baseline.
+    internal static bool ObservesAir(string agent) => agent == "omp" || Supports(agent);
+
     internal static JsonObject? ClientMeta(string agent)
     {
-        if (!Supports(agent)) return null;
+        if (!ObservesAir(agent)) return null;
         var meta = new JsonObject
         {
             ["jetbrains"] = new JsonObject
@@ -87,7 +90,7 @@ internal sealed class UpstreamAirTasks(string agent)
                 if (importing) replayEnded.Add(sessionId);
                 return false;
             }
-            return agent != "claude-acp" || !importing || replayEnded.Contains(sessionId);
+            return !importing || agent == "codex-acp" || agent == "claude-acp" && replayEnded.Contains(sessionId);
         }
     }
 
@@ -168,7 +171,7 @@ internal sealed class UpstreamAirTasks(string agent)
     {
         lock (gate)
         {
-            if (agent == "claude-acp" && !verifiedImports.Contains(sessionId)) return null;
+            if (agent == "omp" || agent == "claude-acp" && !verifiedImports.Contains(sessionId)) return null;
             var references = new JsonArray();
             if (!sessions.TryGetValue(sessionId, out var tasks)) return references;
             var tools = new HashSet<string>(StringComparer.Ordinal);

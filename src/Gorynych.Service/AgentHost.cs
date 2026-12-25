@@ -202,7 +202,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             Log = m => ServiceLog.Warn(m),
         };
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
-        var airTasks = UpstreamAirTasks.Supports(Name) ? new UpstreamAirTasks(Name) : null;
+        var airTasks = UpstreamAirTasks.ObservesAir(Name) ? new UpstreamAirTasks(Name) : null;
         rpc.NotificationHandler = (method, p) =>
         {
             if (airTasks is not null && method == AcpMethods.Client.SessionUpdate && p is JsonObject args &&

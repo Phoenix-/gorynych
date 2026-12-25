@@ -149,7 +149,7 @@ public sealed class AdapterHost
         this.agent = agent;
         this.connect = connect;
         this.options = options;
-        if (UpstreamAirTasks.Supports(options.Adapter)) airTasks = new(options.Adapter);
+        if (UpstreamAirTasks.ObservesAir(options.Adapter)) airTasks = new(options.Adapter);
     }
 
     public string HostId => options.HostId;
@@ -1084,7 +1084,7 @@ public sealed class AdapterHost
             airTasks?.AutonomousTurn(airSession) is { } airTurn)
         {
             capturedAirTurn = airTurn;
-            _ = StopAirTurnAsync(airSession, airTurn);
+            if (options.Adapter == "claude-acp") _ = StopAirTurnAsync(airSession, airTurn);
         }
         string? cancelSession = null, cancelOrigin = null;
         if (method == AcpMethods.Agent.SessionCancel && Text(message["params"]?["sessionId"]) is { } cancelled)
