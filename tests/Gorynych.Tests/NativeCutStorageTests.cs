@@ -165,6 +165,11 @@ public sealed class NativeCutStorageTests
         await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Scope.Root, lab.Store, null, ct);
         Assert.IsNotNull(writer);
         Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+        // A different root can overflow the window without losing our history.
+        for (int i = 0; i < 10; i++)
+            ingress.Append(new("other", null, new() { ["sessionUpdate"] = "plan_removed" }));
+        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct,
+            install: (_, _, _, _, _) => throw new InvalidOperationException("unrelated eviction")));
         var before = lab.Store.ReadCheckpoint(Scope);
         void Add(string json) => ingress.Append(new(Scope.Root, null, JsonNode.Parse(json)!.AsObject()));
         Add("""{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""");

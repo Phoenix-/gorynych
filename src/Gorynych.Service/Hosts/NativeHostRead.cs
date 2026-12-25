@@ -78,7 +78,7 @@ internal static class NativeHostRead
     static JsonObject Envelope(JsonObject value, string key = Key) =>
         new() { ["_meta"] = new JsonObject { [key] = value } };
 
-    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request)
+    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request, Action<string>? log = null)
     {
         if (request.TryGetPropertyValue("capture", out var capture))
         {
@@ -95,7 +95,10 @@ internal static class NativeHostRead
                 position < 0) return new();
             after = new(connection, root, position);
         }
-        return Encode(ingress.Read(root, after), Key);
+        var batch = ingress.Read(root, after);
+        if (batch.Gap && log != null)
+            log($"native capture {SessionJournal.FileNameFor(root)} gap {batch.GapReason} after {after?.Position ?? 0} through {batch.Next.Position}");
+        return Encode(batch, Key);
     }
 
     internal static JsonObject EncodeBase(NativeIngress.HostCut cut) =>

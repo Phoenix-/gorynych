@@ -157,11 +157,11 @@ internal sealed partial class NativeIngress
         lock (gate)
         {
             var floor = position - retained.Count;
-            if (projections.Remove(root) || before < floor || before > position ||
+            if (projections.Remove(root) || Missing(root, before) != null ||
                 projections.Count >= MaxRoots || string.IsNullOrWhiteSpace(root) ||
                 System.Text.Encoding.UTF8.GetByteCount(root) > maxBytes) return;
             var projection = new Projection(root);
-            foreach (var e in retained.Skip((int)(before - floor)))
+            foreach (var e in retained.Skip((int)Math.Max(0, before - floor)))
             {
                 if ((e.Owner ?? e.Session) != root) continue;
                 if (e.Json is null || !projection.Apply(e, e.Decode().Update, opening: true)) return;

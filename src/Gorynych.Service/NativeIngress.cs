@@ -22,12 +22,17 @@ internal interface INativeIngressStore
 internal sealed partial class NativeIngress
 {
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
-    internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates);
+    internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates)
+    {
+        // Host-local diagnostic only. The receiver still sees a plain gap.
+        internal string? GapReason { get; init; }
+    }
     // Only the transcript returned by a successful resume from start. This is
     // not an installable snapshot of live sessions or service-owned evidence.
     internal sealed record ReplaySlice(Cursor End, IReadOnlyList<NativeSessionUpdate> History);
     sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
     {
+        internal string? Boundary { get; init; }
         internal bool AcceptedReplay;
         internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
             { History = this.History, ForegroundInterval = Interval };
@@ -48,6 +53,42 @@ internal sealed partial class NativeIngress
     readonly int maxEntries, maxBytes;
     long position, bytes;
 
+    // Inclusive high-water marks of discarded rows, charged to the same
+    // owner used by Read. Dropping evidence must only make us stricter.
+    internal const int MaxLossRoots = 256;
+    readonly Dictionary<string, long> lostThrough = new(StringComparer.Ordinal);
+    long unknownThrough;
+
+    void Evict()
+    {
+        var at = position - retained.Count + 1;
+        var entry = retained.Dequeue();
+        bytes -= entry.Bytes;
+        var root = entry.Owner ?? entry.Session;
+        if (root.Length > 512)
+        {
+            unknownThrough = at;
+            return;
+        }
+        if (lostThrough.Count == MaxLossRoots && !lostThrough.ContainsKey(root))
+        {
+            var oldest = lostThrough.MinBy(pair => pair.Value);
+            unknownThrough = Math.Max(unknownThrough, oldest.Value);
+            lostThrough.Remove(oldest.Key);
+        }
+        lostThrough[root] = at;
+    }
+
+    // Only the discarded prefix needs proof. The retained suffix is
+    // filtered below, including explicit boundaries. Called under gate.
+    string? Missing(string root, long after)
+    {
+        if (after < 0 || after > position) return "invalid-position";
+        if (after < lostThrough.GetValueOrDefault(root)) return "root-eviction";
+        if (after < unknownThrough) return "unknown-eviction";
+        return null;
+    }
+
     internal NativeIngress(int maxEntries, int maxBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
@@ -63,21 +104,21 @@ internal sealed partial class NativeIngress
         try { json = update.Update.ToJsonString(); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException)
         {
-            lock (gate) Discontinue();
+            Retain(update, null, "serialization");
             return;
         }
         Retain(update, json);
     }
 
     // A close and reopen can reuse every entity ID on the same connection.
-    internal void Forget(string root) => Retain(new(root, null, new()), null);
+    internal void Forget(string root) => Retain(new(root, null, new()), null, "close");
 
     // The marker consumes a position and shares the window's eviction budget.
     // Success can arrive after live updates. Mark the original start, never
     // the position at which the RPC response happened to be processed.
     internal Action BeginReplay(string root)
     {
-        var marker = Retain(new(root, null, new()), null);
+        var marker = Retain(new(root, null, new()), null, "resume");
         return () =>
         {
             if (marker is not null)
@@ -114,7 +155,7 @@ internal sealed partial class NativeIngress
         return null;
     }
 
-    Entry? Retain(NativeSessionUpdate update, string? json)
+    Entry? Retain(NativeSessionUpdate update, string? json, string? boundary = null)
     {
         var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
@@ -122,13 +163,26 @@ internal sealed partial class NativeIngress
         {
             if (size > maxBytes)
             {
-                Discontinue();
-                return null;
+                json = null;
+                boundary = "oversized";
             }
-            while (retained.Count >= maxEntries || bytes + size > maxBytes)
-                bytes -= retained.Dequeue().Bytes;
+            if (json is null)
+            {
+                // A failed patch still consumes exactly one stream position.
+                // Keep only the owner so unrelated readers retain their rows.
+                var root = update.OwnerSessionId ?? update.SessionId;
+                size = Encoding.UTF8.GetByteCount(root);
+                if (size > maxBytes)
+                {
+                    Discontinue();
+                    unknownThrough = position;
+                    return null;
+                }
+                update = new(root, null, new());
+            }
+            while (retained.Count >= maxEntries || bytes + size > maxBytes) Evict();
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
-                update.ForegroundInterval, json, (int)size);
+                update.ForegroundInterval, json, (int)size) { Boundary = boundary };
             Observe(entry, update.Update);
             retained.Enqueue(entry);
             bytes += size;
@@ -155,15 +209,14 @@ internal sealed partial class NativeIngress
             next = new(connection, root, position);
             var start = after.GetValueOrDefault(new(connection, root, 0));
             var floor = position - retained.Count;
-            // An evicted patch might have belonged to any route. Never return an
-            // orphaned suffix as a base. The caller needs a fresh snapshot at Next.
-            if (start.Connection != connection || start.Root != root ||
-                start.Position < floor || start.Position > position)
-                return new(next, true, []);
-            rows = retained.Skip((int)(start.Position - floor))
+            var reason = start.Connection != connection ? "connection" :
+                start.Root != root ? "root" : Missing(root, start.Position);
+            if (reason != null) return new(next, true, []) { GapReason = reason };
+            rows = retained.Skip((int)Math.Max(0, start.Position - floor))
                 .Where(e => (e.Owner ?? e.Session) == root).ToArray();
         }
-        if (rows.Any(e => e.Json is null)) return new(next, true, []);
+        if (rows.FirstOrDefault(e => e.Json is null) is { } marker)
+            return new(next, true, []) { GapReason = marker.Boundary };
         return new(next, false, rows.Select(e => e.Decode()).ToArray());
     }
 }

@@ -165,3 +165,20 @@ Only processes present at both sample boundaries were counted. The final
 sample overlapped other tests. This is a smoke measurement, not an isolated
 benchmark. A second prompt after idle was captured successfully. Measure
 several active roots and large tool results before wider use.
+
+## Working host observation, 2026-12-25
+
+On Phoenix-PC with build 47bc336 the first four readers all stopped with
+Gap. The control reader had stored 12 rows. A different root logged a
+6,297,592-byte replay 126 ms before the control reader stopped. Another
+reader stopped after a 5,750-byte replay. These are service replay sizes
+before trimming. They are not measurements of the host window. The pilot
+does not report individual gap reasons, so timing alone cannot establish
+the cause of each stop.
+
+[Root-aware coverage](session-runtime.md#which-evictions-affect-a-reader)
+isolates unrelated losses. It does not repair a resume boundary or recover
+an evicted base. For the next pilot, correlate the service stop with the
+host gap reason. Report resumed sessions separately from new roots. Any
+future diagnostic recording of a suffix without a base must explicitly
+identify its incomplete coverage and stay outside recovery checkpoints.

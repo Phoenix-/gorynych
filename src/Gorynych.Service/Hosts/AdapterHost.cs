@@ -1423,7 +1423,7 @@ public sealed class AdapterHost
                     lock (state) allowed = current == connection && !connection.IsLost &&
                         root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null;
                     var reply = allowed && options.Ingress is { } ingress
-                        ? NativeHostRead.Reply(ingress, root!, read) : new JsonObject();
+                        ? NativeHostRead.Reply(ingress, root!, read, Log) : new JsonObject();
                     await TryWriteAsync(connection, Response(id, reply));
                     return;
                 }

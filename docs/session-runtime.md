@@ -59,12 +59,35 @@ on that connection. A read selects a root and its children. Each caller
 gets independent JSON nodes. A cursor identifies the connection, root and
 position in the shared stream.
 
-A cursor for another connection or root, a future position, an evicted
-prefix or an oversized patch requires a new base. The read returns a gap
-and no patches. Eviction on another route can also cause a conservative
-gap. Only resume at the returned position with a corresponding fresh base.
-A read without a cursor starts at position zero. It cannot certify coverage
-before this adapter began receiving events.
+### Which evictions affect a reader?
+
+Positions remain global to one upstream connection. Under the window lock,
+record the last evicted position for each root, charging a child to the
+owner recorded at append. A cursor at that position already covers the
+discarded row. Only a strictly later loss matters. When all missing rows
+belong elsewhere, scan from the oldest retained row and filter by owner.
+An empty batch can still advance through unrelated traffic.
+
+Track at most 256 roots with IDs up to 512 UTF-16 code units. When replacing
+the oldest loss record, fold its position into an inclusive shared floor.
+Longer IDs contribute directly to that floor on eviction. A cursor below it
+cannot prove coverage. An oversized or unserializable patch normally costs
+one owner-specific discontinuity marker. If even the owner cannot fit the
+byte budget, reset the window and require proof after that position globally.
+The host logs the reason for a gap with cursor positions. The wire shape
+and SQLite checkpoint format are unchanged.
+
+| Start | Evidence required |
+| --- | --- |
+| First read, including a new root on a busy host | Start at zero. No discarded event for that root, no unknown loss and no retained boundary for it. Never assume events before this connection were observed. |
+| Existing checkpoint | Same GUID and root, valid position, no uncovered loss or boundary for the root. |
+| New session projection | Sample before session/new. Require coverage for this root through the response, including opening updates. The sample is internal to the projection. |
+| Full resume | The resume marker interrupts incremental reads even from zero. A retained successful replay can identify a history slice and its tail, subject to the restrictions below. |
+| Missing replay start, changed connection or unknown loss | Stop. Do not initialize a checkpoint at the reported high-water mark. |
+
+See [root retention tests](../tests/Gorynych.Tests/NativeIngressRootTests.cs)
+for a heavy replay, child eviction, marker loss, bounded evidence and an
+independent position trace.
 
 Closing a session inserts a discontinuity for its root. A later open on
 the same upstream connection cannot inherit prior entity IDs. The window
@@ -120,8 +143,8 @@ The restart fixture uses a test store and the actual host RPC. It drops a
 reply, fails before commit, restarts the conductor, emits while disconnected,
 and loses a commit response. Two readers then race on the longer stream.
 It also checks an empty advancing batch, replacement connection ID and
-eviction. Production launches still have no window, checkpoint store or
-automatic snapshot fetch. The diagnostic observer is independent.
+eviction. Only the opt-in native capture worker uses this window and
+checkpoint store in a running service. Automatic snapshot fetch stays off.
 
 ### Recovery after a gap
 
