@@ -108,6 +108,18 @@ or prove that the live feed has published the same events. A separate
 publication check under the feed gate remains mandatory. The ordinary
 resume path and capture worker still do not select native replay.
 
+### A connection can advance on another root
+
+CoversPublication accepts the verified checkpoint or the exact boundary
+before a suffix of verified zero-row advances for this root. That boundary
+is the end of the last nonempty range, or the base end for an empty tail.
+Both cursors must use the same connection and root. The route owner must
+still validate the attachment and the live frontier under the feed gate.
+A diagnostic view, a missing publication or an arbitrary older cursor
+cannot authorize replay. A mixed range can end with another root's frame.
+If the published position falls inside that range, decline replay. Counts
+alone cannot establish which positions belonged to which root.
+
 ## Independent completeness check for native replay
 
 [NativeCompletenessTests](../tests/Gorynych.Tests/NativeCompletenessTests.cs)

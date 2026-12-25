@@ -57,6 +57,24 @@ public sealed class NativeRangeProofTests
         var clean = NativeHostRead.Decode(Pull(stream, cut.End), Scope.Root, cut.End)!;
         Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(Scope, cut.End, clean, "host"));
         Assert.AreEqual(clean.Next, store.ReadVerifiedView(Scope)!.Checkpoint);
+        // The last real root position inside a mixed batch cannot be
+        // recovered from its count. A subsequent empty pull cannot fix it.
+        void Other() => stream.Append(new("other", null, new JsonObject { ["sessionUpdate"] = "other" }));
+        stream.Append(new(Scope.Root, null, new JsonObject
+        {
+            ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "t", ["title"] = "later"
+        }));
+        var inside = clean.Next with { Position = clean.Next.Position + 1 };
+        Other();
+        var mixed = NativeHostRead.Decode(Pull(stream, clean.Next), Scope.Root, clean.Next)!;
+        Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(Scope, clean.Next, mixed, "host"));
+        Other();
+        var suffix = NativeHostRead.Decode(Pull(stream, mixed.Next), Scope.Root, mixed.Next)!;
+        Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(Scope, mixed.Next, suffix, "host"));
+        var verified = store.ReadVerifiedView(Scope)!;
+        Assert.IsFalse(verified.CoversPublication(inside));
+        Assert.IsFalse(verified.CoversPublication(clean.Next));
+        Assert.IsTrue(verified.CoversPublication(mixed.Next));
     }
 
     [TestMethod]
@@ -73,6 +91,7 @@ public sealed class NativeRangeProofTests
         store = new(path);
         Assert.AreEqual(legacy.End, store.ReadView(Scope)!.Checkpoint);
         Assert.IsNull(store.ReadVerifiedView(Scope));
+        Assert.IsFalse(store.ReadView(Scope)!.CoversPublication(legacy.End));
 
         void AdvanceOther() => stream.Append(new("other", null, new JsonObject { ["sessionUpdate"] = "other" }));
         AdvanceOther();
@@ -103,6 +122,13 @@ public sealed class NativeRangeProofTests
         }
         Assert.AreEqual(NativeCommitResult.Unchanged, store.InstallBase(Scope, route.Token, legacy.End, cut, "host"));
         Assert.AreEqual(after, store.ReadVerifiedView(Scope)!.Checkpoint);
+        var verified = store.ReadVerifiedView(Scope)!;
+        Assert.IsTrue(verified.CoversPublication(cut.End));
+        Assert.IsTrue(verified.CoversPublication(after));
+        Assert.IsFalse(verified.CoversPublication(null));
+        Assert.IsFalse(verified.CoversPublication(legacy.End));
+        Assert.IsFalse(verified.CoversPublication(after with { Position = after.Position - 1 }));
+        Assert.IsFalse(verified.CoversPublication(cut.End with { Connection = Guid.NewGuid() }));
         var next = Cut(stream);
         Assert.AreEqual(NativeCommitResult.Committed, store.InstallBase(Scope, route.Token, after, next, "host"));
         Assert.AreEqual(next.End, store.ReadVerifiedView(Scope)!.Checkpoint);

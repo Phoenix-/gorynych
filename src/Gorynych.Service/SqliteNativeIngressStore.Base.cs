@@ -8,7 +8,15 @@ namespace Gorynych.Service;
 internal sealed partial class SqliteNativeIngressStore
 {
     internal sealed record NativeView(NativeIngress.HostCut? Base,
-        IReadOnlyList<NativeSessionUpdate> Tail, NativeIngress.Cursor Checkpoint);
+        IReadOnlyList<NativeSessionUpdate> Tail, NativeIngress.Cursor Checkpoint)
+    {
+        // The global checkpoint may include later advances solely for other
+        // roots. Never infer the last root position inside a sparse batch.
+        internal NativeIngress.Cursor? BeforeEmptySuffix { get; init; }
+
+        internal bool CoversPublication(NativeIngress.Cursor? published) =>
+            BeforeEmptySuffix is { } boundary && (published == Checkpoint || published == boundary);
+    }
 
     static SqliteCommand ScopedCommand(SqliteConnection db, SqliteTransaction tx, NativeScope scope)
     {
@@ -123,7 +131,11 @@ internal sealed partial class SqliteNativeIngressStore
             List<(long After, long Next)>? bounds = verify ? [] : null;
             var tail = ReadPatches(cmd, checkpoint, snapshot?.End.Position ?? 0, bounds);
             if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!)) return null;
-            return new(snapshot, tail, checkpoint);
+            return new(snapshot, tail, checkpoint)
+            {
+                BeforeEmptySuffix = bounds == null ? null : bounds.Count == 0 ? snapshot!.End :
+                    checkpoint with { Position = bounds[^1].Next }
+            };
         }
         catch (SqliteException e) { throw new IOException("Cannot read native view", e); }
         catch (JsonException e) { throw new InvalidDataException("Invalid native view JSON", e); }
