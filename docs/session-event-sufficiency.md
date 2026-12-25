@@ -49,6 +49,56 @@ physical database is unnecessary on this evidence. Whether existing readers
 can safely process each new row still needs validation. Keep legacy rows
 readable and distinguish absent evidence from a negative result.
 
+## Cold restart experiment and storage decision
+
+[NativeColdCacheLossSeparatesReplayFromSteerSettlement](../tests/Gorynych.Tests/ClientV2FaceTests.ColdCache.cs)
+uses scripted ACP v2 peers under the Claude and Codex adapter names.
+Each starts with a running tool, accepts one keyed Steer, announces a native
+child and reports idle with Monitor still listed. Each stopped fixture is
+copied three times. Every restart uses a fresh host connection, conductor
+and cursorless v2 client. The peer deliberately omits the Steer from
+replay and sends the child transcript after the root replay marker.
+This tests conductor behavior for those inputs. It does not measure the
+frequency of missing history in either real harness.
+
+The fixture uses SQLite backup for gorynych.db and any retained capture,
+copies the other fixture files including prompt receipts, and never invokes
+SessionJournal.Delete. Full loss excludes the journal and shadow trees
+except prompt receipts and clears both host-sequence fields on all records.
+There is no managed spawn, peer mail or pending report in this fixture.
+Their recovery requires separate evidence.
+
+| Copy | Native checkpoint after resume | Monitor on client | Steer in journal | Explicit same-key retry |
+| --- | --- | --- | --- | --- |
+| All files retained | Old connection only | Idle, watch listed | Present | Original ID, injected |
+| Empty capture, journal retained | Absent | Idle, watch listed | Present | Original ID, injected |
+| Empty capture and no journal history | Absent | Idle, watch listed | Absent | Original ID, injected |
+
+All six restarts produced one upstream resume each. Neither recovery nor
+the subsequent explicit retry issued any additional prompt or Steer. These
+are counts at the scripted adapter boundary. The original insertion was
+acknowledged, the sidecar survived, and the retry was inside the receipt
+window. No claim follows for a lost sidecar, pending acceptance or expiry.
+See [receipt retention](../src/Gorynych.Service/SessionJournal.PromptReceipts.cs).
+
+| Fact | Evidence after full loss | ACP v2 and AHP output decision |
+| --- | --- | --- |
+| Current work | New root tool update and explicit background list | Show observed Monitor independently of idle. Keep a prior connection's state historical. No inferred owning AHP turn |
+| Native child | Both native streams retain the child route and historical message. Only the Codex compatibility path forwarded child rows to the client | Route by explicit announcement. The [adapter gate](../src/Gorynych.Service/UpstreamV2Adapter.cs) limits client coverage. Neither provider supplied a spawning tool ID. Leave AHP tool origin unknown |
+| Steer acknowledgement | Surviving receipt maps the retry to the original ID and disposition | Deduplicate the operation. The receipt alone cannot reproduce text, author, insertion position or execution. Do not fabricate a new visible message |
+| Pending order and consumption | Neither replay nor one receipt proves the queue or its order | Keep submission IDs, order, kind and consumption evidence for both the 1.0 steering slot and the 1.1 ordered queue |
+| Completeness | Root marker precedes child history. Strict pull returns Gap on every copy | No checkpoint advancement or base installation. A current observation cannot certify the preceding interval |
+
+**Decision.** Keep current observations, recoverable transcript and durable
+coordination facts separate. Capture can be absent for this current-state
+read. The journal still holds evidence missing from the harness. Before
+making it disposable, retain the required provenance and ordered insertion
+links independently. Keep receipts, route identity, explicit spawn origins
+and unsettled operations outside cache eviction. A fresh route may publish
+its observed state after its referenced entities are known. Missing
+background data stays unknown. Never merge histories by matching text,
+derive a spawn edge from a concurrent tool, or replay a command to fill a gap.
+
 ## Output matrix
 
 Each row describes the minimum information to preserve for that view. **Gap**
