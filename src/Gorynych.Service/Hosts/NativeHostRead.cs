@@ -53,11 +53,40 @@ internal static class NativeHostRead
         return link.NativeConnectionId is { } source && batch?.Next.Connection != source ? null : batch;
     }
 
-    static JsonObject Envelope(JsonObject value) =>
-        new() { ["_meta"] = new JsonObject { [Key] = value } };
+    // Never interpret a normal pull from an older host as a base.
+    const string BaseKey = "gorynych/nativeBase";
+
+    internal static async Task<NativeIngress.HostCut?> CaptureAsync(AgentHost host, HostLink link,
+        NativeIngress.Cursor gap, CancellationToken ct)
+    {
+        if (link.NativeConnectionId != gap.Connection || !ReferenceEquals(host.RouteOf(gap.Root), link))
+            return null;
+        var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
+            Envelope(new() { ["root"] = gap.Root, ["capture"] = true }), ct);
+        return ReferenceEquals(host.RouteOf(gap.Root), link) ? DecodeBase(result, gap) : null;
+    }
+
+    internal static NativeIngress.HostCut? DecodeBase(JsonNode? result, NativeIngress.Cursor gap)
+    {
+        var batch = Decode(result, gap.Root, null, BaseKey);
+        if (batch is not { Gap: false } || batch.Next.Connection != gap.Connection ||
+            batch.Next.Position < gap.Position || !NativeIngress.ValidBase(gap.Root, batch.Updates))
+            return null;
+        return new(batch.Next, batch.Updates);
+    }
+
+    static JsonObject Envelope(JsonObject value, string key = Key) =>
+        new() { ["_meta"] = new JsonObject { [key] = value } };
 
     internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request)
     {
+        if (request.TryGetPropertyValue("capture", out var capture))
+        {
+            if (capture is not JsonValue flag || !flag.TryGetValue<bool>(out var enabled) || !enabled ||
+                request.ContainsKey("connection") || request.ContainsKey("position") ||
+                ingress.Capture(root) is not { } cut) return new();
+            return EncodeBase(cut);
+        }
         NativeIngress.Cursor? after = null;
         if (request.ContainsKey("connection") || request.ContainsKey("position"))
         {
@@ -66,7 +95,14 @@ internal static class NativeHostRead
                 position < 0) return new();
             after = new(connection, root, position);
         }
-        var batch = ingress.Read(root, after);
+        return Encode(ingress.Read(root, after), Key);
+    }
+
+    internal static JsonObject EncodeBase(NativeIngress.HostCut cut) =>
+        Encode(new(cut.End, false, cut.Rows), BaseKey);
+
+    static JsonObject Encode(NativeIngress.Batch batch, string key)
+    {
         var rows = new JsonArray();
         foreach (var row in batch.Updates)
             rows.Add((JsonNode)new JsonObject
@@ -76,15 +112,18 @@ internal static class NativeHostRead
             });
         return Envelope(new()
         {
-            ["root"] = root, ["connection"] = batch.Next.Connection.ToString("D"),
+            ["root"] = batch.Next.Root, ["connection"] = batch.Next.Connection.ToString("D"),
             ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = rows,
-        });
+        }, key);
     }
 
-    internal static NativeIngress.Batch? Decode(JsonNode? result, string root, NativeIngress.Cursor? after)
+    internal static NativeIngress.Batch? Decode(JsonNode? result, string root, NativeIngress.Cursor? after) =>
+        Decode(result, root, after, Key);
+
+    static NativeIngress.Batch? Decode(JsonNode? result, string root, NativeIngress.Cursor? after, string key)
     {
         if (result is not JsonObject obj || obj["_meta"] is not JsonObject meta ||
-            meta[Key] is not JsonObject payload || UpdateMetadata.Text(payload["root"]) != root ||
+            meta[key] is not JsonObject payload || UpdateMetadata.Text(payload["root"]) != root ||
             !Guid.TryParseExact(UpdateMetadata.Text(payload["connection"]), "D", out var connection) ||
             connection == Guid.Empty || payload["position"] is not JsonValue number ||
             !number.TryGetValue<long>(out var position) || position < 0 ||

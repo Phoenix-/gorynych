@@ -131,6 +131,22 @@ internal sealed partial class NativeIngress
             UpdateMetadata.Text(text["type"]) == "text" && UpdateMetadata.Text(text["text"]) is not null;
     }
 
+    // Check the received projection independently of the transport cursor.
+    internal static bool ValidBase(string root, IReadOnlyList<NativeSessionUpdate> rows)
+    {
+        var projection = new Projection(root);
+        foreach (var row in rows)
+        {
+            bool state = UpdateMetadata.Text(row.Update["sessionUpdate"]) == "state_update";
+            if (state ? projection.States.ContainsKey(row.SessionId) : projection.States.Count != 0)
+                return false;
+            var entry = new Entry(row.SessionId, row.OwnerSessionId, row.History,
+                row.ForegroundInterval, row.Update.ToJsonString(), 0);
+            if (!projection.Apply(entry, row.Update, opening: false)) return false;
+        }
+        return projection.Complete;
+    }
+
     internal long BeforeNew()
     {
         lock (gate) return position;

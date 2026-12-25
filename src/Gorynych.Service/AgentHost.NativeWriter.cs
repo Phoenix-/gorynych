@@ -22,6 +22,7 @@ public sealed partial class AgentHost
         readonly HostLink link;
         readonly SqliteNativeIngressStore store;
         readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Guid attachment;
         INativeIngressStore bound = null!;
         internal Task Completion { get; private set; } = Task.CompletedTask;
 
@@ -74,6 +75,7 @@ public sealed partial class AgentHost
                 finally { writer.Completion = writer.RevokeAsync(change.Token); }
                 if (afterRegistration != null) await afterRegistration();
                 ct.ThrowIfCancellationRequested();
+                writer.attachment = change.Token;
                 writer.bound = store.Bind(writer.scope, change.Token);
                 published = writer.Current();
                 return published ? writer : null;
@@ -90,15 +92,27 @@ public sealed partial class AgentHost
             store.ChangeRoute(new(scope, token, null));
         }
 
+        // Explicit experiment only. The diagnostic loop has no installer.
+        internal delegate NativeCommitResult InstallBase(NativeScope scope, Guid attachment,
+            NativeIngress.Cursor? expected, NativeIngress.HostCut snapshot, string hostId);
+
         internal async Task<NativeCommitResult?> ReceiveAsync(CancellationToken ct,
-            Func<Task>? beforeCommit = null)
+            Func<Task>? beforeCommit = null, InstallBase? install = null)
         {
             ct.ThrowIfCancellationRequested();
             if (!Current()) return null;
             var expected = bound.ReadCheckpoint(scope);
             var batch = await NativeHostRead.ReadAsync(host, link, scope.Root, expected, ct);
             if (batch is null || !Current()) return null;
-            if (batch.Gap) return NativeCommitResult.Gap;
+            if (batch.Gap)
+            {
+                if (install is null) return NativeCommitResult.Gap;
+                var snapshot = await NativeHostRead.CaptureAsync(host, link, batch.Next, ct);
+                if (!Current()) return null;
+                if (snapshot is null) return NativeCommitResult.Gap;
+                ct.ThrowIfCancellationRequested();
+                return install(scope, attachment, expected, snapshot, link.HostId!);
+            }
             if (beforeCommit != null) await beforeCommit();
             ct.ThrowIfCancellationRequested();
             return bound.TryCommit(scope, expected, batch, link.HostId!);

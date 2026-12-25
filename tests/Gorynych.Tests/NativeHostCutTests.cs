@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Gorynych.Service;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Tests;
 
@@ -154,6 +155,29 @@ public sealed class NativeHostCutTests
         Check();
         Console.WriteLine($"Captured {count} rows, supported {supported}/{total} windows.");
         Assert.IsGreaterThan(0, supported);
+    }
+
+    [TestMethod]
+    public void NativeReadRejectsOrdinaryPullAndUnprovenBases()
+    {
+        var stream = new NativeIngress(8, 4096);
+        stream.Created("r", stream.BeforeNew());
+        stream.Append(State("idle"));
+        var gap = stream.Read("r").Next;
+        var pull = NativeHostRead.Reply(stream, "r", new());
+        Assert.IsNull(NativeHostRead.DecodeBase(pull, gap));
+        var reply = NativeHostRead.Reply(stream, "r", new() { ["capture"] = true });
+        Assert.IsNull(NativeHostRead.Decode(reply, "r", null));
+        Assert.IsNotNull(NativeHostRead.DecodeBase(reply, gap));
+        Assert.IsNull(NativeHostRead.DecodeBase(reply, gap with { Root = "other" }));
+        Assert.IsNull(NativeHostRead.DecodeBase(reply, gap with { Connection = Guid.NewGuid() }));
+        Assert.IsNull(NativeHostRead.DecodeBase(reply, gap with { Position = gap.Position + 1 }));
+        var row = reply["_meta"]!["gorynych/nativeBase"]!["rows"]![0]!;
+        row["history"] = true;
+        Assert.IsNull(NativeHostRead.DecodeBase(reply, gap));
+        row["history"] = false;
+        row["update"] = JsonNode.Parse(Work);
+        Assert.IsNull(NativeHostRead.DecodeBase(reply, gap));
     }
 
     const string Monitor = """{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""";

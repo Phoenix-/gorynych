@@ -172,6 +172,31 @@ The [host and SQLite test](../tests/Gorynych.Tests/ClientV2FaceTests.Runtime.cs)
 replays an existing message and verifies both the unchanged checkpoint and
 the separately readable live tail.
 
+### Experimental recovery across the host link
+
+Only a caller supplying an explicit InstallBase callback to NativeWriter
+can request recovery. The diagnostic loop still stops on Gap. The writer
+keeps the original checkpoint, attachment token and link across both RPCs.
+The private host state method uses the [ACP extension mechanism](https://agentclientprotocol.com/protocol/v1/extensibility)
+with capture set to true in the existing nativeRead metadata. A separate
+gorynych/nativeBase response key prevents a legacy pull from satisfying a
+snapshot request. No public client capability changes.
+
+The receiver checks the connection, root, position at or beyond the observed
+gap and the supported projection, including one trailing state per route.
+Only the host can attest continuous observation since creation. The gap
+position alone never authorizes recovery. An unavailable or incompatible
+snapshot leaves the checkpoint untouched. On success the next pull starts
+at the snapshot end, even if the install reply was lost.
+
+The [SQLite test installer](../tests/Gorynych.Tests/NativeCutStorageTests.cs)
+checks the token and checkpoint inside the replacement transaction and
+persists the complete envelope, including child routing and intervals.
+It exercises eviction, a Monitor completion during installation, reopening,
+a competing attachment on the same connection and unavailable snapshots.
+The test database discards the old tail. No production installer or
+retention policy is enabled.
+
 ### Host snapshot experiment
 
 [NativeIngress.Cut](../src/Gorynych.Service/NativeIngress.Cut.cs) starts

@@ -1,5 +1,9 @@
 using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
+using Gorynych.Service.Hosts;
 using Microsoft.Data.Sqlite;
 
 namespace Gorynych.Tests;
@@ -63,7 +67,15 @@ public sealed class NativeCutStorageTests
 
         public INativeIngressStore Writer { get; private set; } = null!;
 
-        public NativeCommitResult Install(NativeIngress.Cursor? expected, Cut cut)
+        public NativeCommitResult InstallBase(NativeScope scope, Guid attachment,
+            NativeIngress.Cursor? checkpoint, NativeIngress.HostCut snapshot, string hostId)
+        {
+            Assert.AreEqual(Scope, scope);
+            return Install(checkpoint, new(attachment, snapshot.End,
+                NativeHostRead.EncodeBase(snapshot).ToJsonString()), hostId);
+        }
+
+        public NativeCommitResult Install(NativeIngress.Cursor? expected, Cut cut, string hostId = "test-host")
         {
             if (cut.At.Root != Scope.Root || cut.At.Position < 0 || cut.At.Connection == Guid.Empty)
                 throw new ArgumentException("Wrong cut");
@@ -74,6 +86,7 @@ public sealed class NativeCutStorageTests
             cmd.Parameters.AddWithValue("$c", cut.At.Connection.ToString("D"));
             cmd.Parameters.AddWithValue("$p", cut.At.Position);
             cmd.Parameters.AddWithValue("$state", cut.State);
+            cmd.Parameters.AddWithValue("$host", hostId);
 
             if (!SqliteNativeIngressStore.MayWrite(db, tx, Scope, cut.Attachment, cut.At.Connection))
                 return NativeCommitResult.Conflict;
@@ -98,7 +111,7 @@ public sealed class NativeCutStorageTests
             cmd.CommandText = """
                 INSERT OR REPLACE INTO test_base VALUES('test','root',$c,$p,$state);
                 DELETE FROM native_patches WHERE adapter='test' AND root='root';
-                INSERT OR REPLACE INTO native_checkpoints VALUES('test','root',$c,$p,'test-host');
+                INSERT OR REPLACE INTO native_checkpoints VALUES('test','root',$c,$p,$host);
                 """;
             cmd.ExecuteNonQuery();
             tx.Commit();
@@ -126,6 +139,93 @@ public sealed class NativeCutStorageTests
             }
             return state.ToJsonString();
         }
+    }
+
+    [TestMethod]
+    public async Task NativeReadRecoversMonitorAcrossHostLinkAndReopensAtExactTail()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter(Scope.Adapter, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Scope.Root },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var ingress = new NativeIngress(6, 8192);
+        var adapter = new ClientV2FaceTests.V2Upstream(agent, ingress: ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        await using var service = HostTests.Next(TestDirs.New(), hosts, null, adapter);
+        await using var client = await TestClient.ConnectAsync(service, "test");
+        await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+            new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                Meta = new JsonObject { [GorynychProtocol.MetaAgent] = Scope.Adapter } });
+        var host = service.Agent(Scope.Adapter);
+        var lab = new Lab();
+        await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Scope.Root, lab.Store, null, ct);
+        Assert.IsNotNull(writer);
+        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+        var before = lab.Store.ReadCheckpoint(Scope);
+        void Add(string json) => ingress.Append(new(Scope.Root, null, JsonNode.Parse(json)!.AsObject()));
+        Add("""{"sessionUpdate":"tool_call_update","toolCallId":"a","title":"Monitor","status":"in_progress"}""");
+        Add("""{"sessionUpdate":"subagent_update","sessionId":"child"}""");
+        var interval = Guid.NewGuid();
+        ingress.Append(new("child", Scope.Root, JsonNode.Parse(
+            """{"sessionUpdate":"state_update","state":"idle","background":[]}""")!.AsObject())
+            { ForegroundInterval = interval });
+        const string work = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"a"}]}""";
+        for (int i = 0; i < 8; i++) Add(work);
+        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct));
+        Assert.AreEqual(before, lab.Store.ReadCheckpoint(Scope));
+        var at = ingress.Capture(Scope.Root)!.End;
+        const string done = """{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}""";
+        const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
+        NativeCommitResult Install(NativeScope scope, Guid token, NativeIngress.Cursor? checkpoint,
+            NativeIngress.HostCut snapshot, string hostId)
+        {
+            Assert.AreEqual(Scope, scope);
+            Assert.AreEqual(before, checkpoint);
+            Assert.AreEqual(at, snapshot.End);
+            Assert.AreEqual(host.RouteOf(Scope.Root)!.HostId, hostId);
+            Add(done);
+            Add(idle);
+            var result = lab.InstallBase(scope, token, checkpoint, snapshot, hostId);
+            Assert.AreEqual(NativeCommitResult.Committed, result);
+            throw new IOException("lost commit response");
+        }
+        await Assert.ThrowsExactlyAsync<IOException>(() => writer.ReceiveAsync(ct, install: Install));
+        Assert.AreEqual(at, new SqliteNativeIngressStore(lab.Path).ReadCheckpoint(Scope));
+        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct, install: Install));
+        Assert.AreEqual(NativeCommitResult.Unchanged, await writer.ReceiveAsync(ct, install: Install));
+        using var db = StorageDatabase.OpenReadOnly(lab.Path);
+        var restored = NativeHostRead.DecodeBase(JsonNode.Parse(
+            (string)StorageDatabase.Scalar(db, "SELECT state FROM test_base")!), at);
+        Assert.IsNotNull(restored);
+        Assert.HasCount(4, restored.Rows);
+        Assert.AreEqual("Monitor", (string?)restored.Rows[0].Update["title"]);
+        var child = restored.Rows.Single(row => row.SessionId == "child");
+        Assert.AreEqual(Scope.Root, child.OwnerSessionId);
+        Assert.AreEqual(interval, child.ForegroundInterval);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(work), restored.Rows[^1].Update));
+        Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+        Assert.AreEqual(done, StorageDatabase.Scalar(db, "SELECT patch FROM native_patches WHERE ordinal=0"));
+        Assert.AreEqual(idle, StorageDatabase.Scalar(db, "SELECT patch FROM native_patches WHERE ordinal=1"));
+
+        var saved = lab.Store.ReadCheckpoint(Scope);
+        for (int i = 0; i < 8; i++) Add(idle);
+        NativeCommitResult ReplaceWriter(NativeScope scope, Guid token, NativeIngress.Cursor? checkpoint,
+            NativeIngress.HostCut snapshot, string hostId)
+        {
+            var change = new NativeRouteChange(scope, token, snapshot.End.Connection);
+            Assert.AreEqual(NativeCommitResult.Committed, lab.Store.ChangeRoute(change));
+            return lab.InstallBase(scope, token, checkpoint, snapshot, hostId);
+        }
+        Assert.AreEqual(NativeCommitResult.Conflict, await writer.ReceiveAsync(ct, install: ReplaceWriter));
+        Assert.AreEqual(saved, lab.Store.ReadCheckpoint(Scope));
+        Add("""{"sessionUpdate":"future"}""");
+        for (int i = 0; i < 8; i++) Add(idle);
+        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct, install: Install));
+        Assert.AreEqual(saved, lab.Store.ReadCheckpoint(Scope));
     }
 
     [TestMethod]

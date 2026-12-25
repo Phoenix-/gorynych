@@ -1118,7 +1118,7 @@ public sealed partial class ClientV2FaceTests
         ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
     };
 
-    sealed class V2Upstream(ScriptedAdapter adapter, Action<NativeSessionUpdate>? observe = null,
+    internal sealed class V2Upstream(ScriptedAdapter adapter, Action<NativeSessionUpdate>? observe = null,
         Gorynych.Service.Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null) : IAgentAdapter
     {
         public string Name => adapter.Name;
