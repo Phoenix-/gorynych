@@ -9,12 +9,19 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
-    [DataRow("early")]
-    [DataRow("late")]
-    [DataRow("lost")]
-    [DataRow("reopened")]
-    [DataRow("unsupported")]
-    public async Task HostedProcessingIsFencedBySourceAndAttempt(string scenario)
+    [DataRow("early", false)]
+    [DataRow("early", true)]
+    [DataRow("late", false)]
+    [DataRow("late", true)]
+    [DataRow("lost", false)]
+    [DataRow("lost", true)]
+    [DataRow("reopened", false)]
+    [DataRow("reopened", true)]
+    [DataRow("unsupported", false)]
+    [DataRow("unsupported", true)]
+    [DataRow("missing", true)]
+    [DataRow("wrong", true)]
+    public async Task HostedProcessingIsFencedBySourceAndAttempt(string scenario, bool advertised)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -25,6 +32,9 @@ public sealed partial class ClientV2FaceTests
         var first = Guid.NewGuid();
         var second = Guid.NewGuid();
         var third = Guid.NewGuid();
+        const string key = UpstreamV2Connection.SteeringAttempt;
+        bool negotiated = advertised && scenario != "unsupported";
+        var attempts = new System.Collections.Concurrent.ConcurrentDictionary<Guid, string>();
         var result = Guid.NewGuid();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int calls = 0;
@@ -32,9 +42,12 @@ public sealed partial class ClientV2FaceTests
         {
             ["sessionId"] = Session, ["messageId"] = native.ToString("D"), ["resultId"] = result.ToString("D")
         };
-        async Task Notify(JsonRpcConnection rpc, Guid native, string barrier)
+        async Task Notify(JsonRpcConnection rpc, Guid native, string barrier, string? token = null)
         {
-            await rpc.SendNotificationAsync(UpstreamV2Connection.ProcessedMethod, Notice(native));
+            var notice = Notice(native);
+            if (negotiated && token != "")
+                notice["_meta"] = new JsonObject { [key] = token ?? attempts[native] };
+            await rpc.SendNotificationAsync(UpstreamV2Connection.ProcessedMethod, notice);
             await rpc.SendNotificationAsync("session/update", new JsonObject
             {
                 ["sessionId"] = Session,
@@ -48,25 +61,37 @@ public sealed partial class ClientV2FaceTests
             {
                 case "initialize":
                     Assert.IsTrue((bool?)req.Params?["capabilities"]?["_meta"]?[UpstreamV2Connection.Processed] == true);
+                    Assert.IsTrue((bool?)req.Params?["capabilities"]?["_meta"]?[key] == true);
                     var init = JsonNode.Parse("""
                         {"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}},
                          "_meta":{"steering":{"supported":true},"gorynych/steeringMessageId":true}}
                         """)!;
                     init["_meta"]![UpstreamV2Connection.Processed] = scenario != "unsupported";
+                    init["_meta"]![key] = advertised;
                     return init;
                 case "session/new": return new JsonObject { ["sessionId"] = Session };
                 case GorynychProtocol.MethodSteering:
                     Assert.IsNull(req.Params?["_meta"]?[UpstreamV2Connection.Processed]);
                     var id = Interlocked.Increment(ref calls) switch { 1 => first, 2 => second, _ => third };
+                    var attempt = (string?)req.Params?["_meta"]?[key];
+                    if (negotiated)
+                    {
+                        Assert.IsTrue(Guid.TryParseExact(attempt, "N", out _));
+                        attempts[id] = attempt!;
+                    }
+                    else Assert.IsNull(attempt);
                     if (id == first && scenario != "late")
                     {
                         await Notify(transport.Rpc, id, "early");
                         await release.Task.WaitAsync(token);
                     }
+                    var meta = new JsonObject { [UpstreamV2Connection.SteeringMessageId] = id.ToString("D") };
+                    if (negotiated && scenario != "missing")
+                        meta[key] = scenario == "wrong" ? Guid.NewGuid().ToString("N") : attempt;
                     return new JsonObject
                     {
                         ["outcome"] = "injected",
-                        ["_meta"] = new JsonObject { [UpstreamV2Connection.SteeringMessageId] = id.ToString("D") },
+                        ["_meta"] = meta,
                     };
                 default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
             }
@@ -116,6 +141,7 @@ public sealed partial class ClientV2FaceTests
         var sent = await pending.WaitAsync(ct);
         Assert.IsNotNull(sent);
         Assert.AreEqual(sent.Claim, Read("a").Claim);
+        if (negotiated) Assert.AreEqual(sent.Claim.Attempt, attempts[first]);
         if (scenario is "lost" or "reopened")
         {
             Assert.AreEqual(Conductor.InsertOutcome.Uncertain, sent.Steering!.Outcome);
@@ -127,6 +153,15 @@ public sealed partial class ClientV2FaceTests
         }
 
         Assert.AreEqual(Conductor.InsertOutcome.Injected, sent.Steering!.Outcome);
+        if (scenario is "missing" or "wrong")
+        {
+            Assert.AreEqual(InputState.Handed, Read("a").State);
+            Assert.IsNull(Read("a").NativeId);
+            Assert.IsNull(Read("a").Proof);
+            Assert.IsNull(await Dispatch(a));
+            Assert.AreEqual(1, calls);
+            return;
+        }
         Assert.AreEqual(scenario == "early" ? InputState.Consumed : InputState.Handed, Read("a").State);
         var next = await Dispatch(b);
         Assert.IsNotNull(next);
@@ -161,10 +196,23 @@ public sealed partial class ClientV2FaceTests
         // delayed UUID-only notification as belonging to the new route.
         var c = queue.Set(chat, "c", "actor", InputKind.Steering, a.Envelope)!;
         Assert.IsNotNull(await Dispatch(c));
+        if (negotiated)
+        {
+            foreach (var invalid in new[] { "", "bad", attempts[second], attempts[third].ToUpperInvariant() + "!" })
+            {
+                var barrier = Guid.NewGuid().ToString("N");
+                await Notify(rpc, third, barrier, invalid);
+                await Barrier(barrier);
+                Assert.AreEqual(InputState.Handed, Read("c").State);
+                Assert.IsNull(Read("c").Proof);
+            }
+        }
         await Notify(rpc, third, "rotated");
         await Barrier("rotated");
-        Assert.AreEqual(InputState.Handed, Read("c").State);
-        Assert.IsNull(Read("c").Proof);
+        Assert.AreEqual(negotiated ? InputState.Consumed : InputState.Handed, Read("c").State);
+        Assert.AreEqual(negotiated ? new InputProof(InputProofKind.ProviderConsumption, $"{result:D}/{third:D}") : null,
+            Read("c").Proof);
+        Assert.AreEqual(InputState.Handed, Read("b").State);
         Assert.AreEqual(3, calls);
     }
 }

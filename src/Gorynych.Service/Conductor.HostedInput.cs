@@ -71,7 +71,7 @@ public sealed partial class Conductor
             if (source != null && !queue.BindSource(chat, claim.Attempt, claim.ServiceMessageId, source.Token))
                 throw new IOException("Hosted steering attempt could not bind its source.");
             result = await InsertMessageCoreAsync(new InsertRequest(chat.Session, prompt.Prompt,
-                claim.ServiceMessageId, new RuntimeInsertOrigin(source?.Token), InsertIdleBehavior.PromptRequired),
+                claim.ServiceMessageId, new RuntimeInsertOrigin(source?.Token, claim.Attempt), InsertIdleBehavior.PromptRequired),
                 use, route.Rpc, ct, canForward: () => admitted = source is null ||
                     host.AdmitSteering(chat.Session, route.Rpc, route.HostId!, source.Token) == source);
         }

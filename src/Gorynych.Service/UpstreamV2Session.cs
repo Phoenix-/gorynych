@@ -14,12 +14,12 @@ internal sealed class UpstreamV2Session
     volatile string? processingSource;
     internal string? ProcessingSource => processingSource;
 
-    // Serialized by projectionGate. Upstream sends no route token, so a
-    // delayed notice cannot safely be attributed after a source rotation.
-    internal void BindProcessingSource(Guid token)
+    // Serialized by projectionGate. After rotation only an attempt echoed
+    // by the provider can be checked against the new source in SQLite.
+    internal void BindProcessingSource(Guid token, bool attempts)
     {
         var next = token.ToString("D");
-        processingSource = processingSource is null || processingSource == next ? next : "";
+        processingSource = attempts || processingSource is null || processingSource == next ? next : "";
     }
     UpstreamV2Updates updates = new();
     PromptExchange? prompt;

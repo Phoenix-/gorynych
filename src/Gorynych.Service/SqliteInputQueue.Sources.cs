@@ -47,7 +47,7 @@ internal sealed partial class SqliteInputQueue
     static InputProof Processed(string native, string result) =>
         new(InputProofKind.ProviderConsumption, $"{result}/{native}");
 
-    internal bool ObserveProcessed(InputChat chat, Guid source, Guid nativeId, Guid resultId) =>
+    internal bool ObserveProcessed(InputChat chat, Guid source, Guid nativeId, Guid resultId, string? attempt = null) =>
         Access(chat, true, (cmd, rows) =>
         {
             if (source == Guid.Empty || nativeId == Guid.Empty || resultId == Guid.Empty) return false;
@@ -55,20 +55,25 @@ internal sealed partial class SqliteInputQueue
             var result = resultId.ToString("D");
             var bound = rows.Where(r => r.Source == source).ToArray();
             if (bound.SingleOrDefault(r => r.NativeId == native) is { } known)
-                return RecordCore(cmd, rows, known.Claim!.Attempt, InputState.Consumed, native,
-                    Processed(native, result), null, known.Claim.ServiceMessageId, source);
+                return (attempt == null || known.Claim!.Attempt == attempt) &&
+                    RecordCore(cmd, rows, known.Claim!.Attempt, InputState.Consumed, native,
+                        Processed(native, result), null, known.Claim.ServiceMessageId, source);
 
-            var candidates = bound.Where(r => !r.Terminal && r.NativeId == null).ToArray();
+            var candidates = bound.Where(r => !r.Terminal && r.NativeId == null &&
+                (attempt == null || r.Claim?.Attempt == attempt)).ToArray();
             if (candidates.Length == 0) return false;
             EarlyParameters(cmd, source, native);
             // A duplicate must not widen the original set of eligible attempts.
-            if (EarlyResult(cmd) is { } previous) return previous == result;
+            if (EarlyResult(cmd) is { } previous)
+                return previous == result && (attempt == null || EarlyResult(cmd, candidates.Single().Revision) == result);
             cmd.CommandText = "SELECT COUNT(*) FROM hosted_input_early";
             if ((long)cmd.ExecuteScalar()! + candidates.Length > MaxEarlyCandidates) return false;
+            cmd.Parameters.AddWithValue("$attemptFilter", (object?)attempt ?? DBNull.Value);
             cmd.CommandText = $"""
                 SELECT MAX(n) FROM (
                     SELECT COUNT(*) AS n FROM hosted_inputs JOIN hosted_input_sources USING(revision)
-                    JOIN hosted_input_early USING(revision) WHERE {Scope} AND route=$route GROUP BY revision
+                    JOIN hosted_input_early USING(revision) WHERE {Scope} AND route=$route
+                    AND ($attemptFilter IS NULL OR attempt=$attemptFilter) GROUP BY revision
                 )
                 """;
             if (cmd.ExecuteScalar() is long count && count >= MaxEarlyPerAttempt) return false;
@@ -78,6 +83,7 @@ internal sealed partial class SqliteInputQueue
                 INSERT INTO hosted_input_early(revision,native,result)
                 SELECT revision,$early,$result FROM hosted_inputs JOIN hosted_input_sources USING(revision)
                 WHERE {Scope} AND route=$route AND native_id IS NULL AND expires IS NULL
+                    AND ($attemptFilter IS NULL OR attempt=$attemptFilter)
                 """;
             if (cmd.ExecuteNonQuery() != candidates.Length) throw new IOException("Incomplete steering observation");
             return true;

@@ -548,11 +548,22 @@ A notification before the reply can be buffered. Only a matching native
 UUID from the bound attempt completes the join. Identical message text,
 an injected reply alone and unnegotiated notices cannot do this.
 Closing a route retires its token even on the same RPC. Already admitted
-work retains its original source. When a different token reaches the same
-upstream session object, the relay stops forwarding its UUID-only notices
-because their original attachment is ambiguous. Subsequent sends can
-remain Handed until a fresh session is established. There is no automatic
-reconciliation of missed notices.
+work retains its original source.
+
+With [attempt negotiation](acp-v2.md), Runtime sends the existing random
+`Claim.Attempt` to the trusted Claude adapter. The conductor removes
+caller-supplied tokens. The bridge checks the injected echo against the
+request before releasing a native ID to Runtime. Missing or mismatched
+echoes preserve Handed without a native binding. A processed notification
+must carry a valid attempt, even before the injected reply. SQLite checks
+it against the current source, chat and native binding. A delayed notice
+from an earlier attachment cannot settle a new claim even if both use
+the same native UUID. A lost injected reply still leaves Claimed.
+
+Without attempt negotiation, the relay stops forwarding UUID-only notices
+when a different source reaches the same upstream session object. Subsequent
+sends can remain Handed until a fresh session is established. There is no
+automatic reconciliation of missed notices.
 
 ## Mixed steering and queued input
 

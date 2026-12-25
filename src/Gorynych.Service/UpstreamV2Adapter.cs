@@ -130,7 +130,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     internal bool RelaySteering { get; init; }
     internal const string Processed = "gorynych/steeringProcessed";
     internal const string ProcessedMethod = "_gorynych/steeringProcessed";
-    bool processingEnabled;
+    internal const string SteeringAttempt = "gorynych/steeringAttempt";
+    bool processingEnabled, attemptsEnabled;
+
+    internal static string? ReadAttempt(JsonNode? value) =>
+        UpdateMetadata.Text(value) is { } text && Guid.TryParseExact(text, "N", out var id) &&
+        id != Guid.Empty && id.ToString("N") == text ? text : null;
     internal const string SteeringMessageId = "gorynych/steeringMessageId";
     bool steeringMessageIds;
     bool v2Steering;
@@ -199,6 +204,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             if (name is "codex-acp" or "claude-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
             meta?.Remove(Processed);
+            meta?.Remove(SteeringAttempt);
+            if (name == "claude-acp" && RelaySteering) meta![SteeringAttempt] = true;
             if (name == "claude-acp" && (RelaySteering || ObserveSteering != null)) meta![Processed] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
@@ -229,6 +236,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 processingEnabled = name == "claude-acp" && (RelaySteering || ObserveSteering != null) && steeringMessageIds &&
                     extensions[Processed] is JsonValue processedFlag && processedFlag.TryGetValue<bool>(out var on) && on;
                 extensions.Remove(Processed);
+                attemptsEnabled = RelaySteering && processingEnabled &&
+                    extensions[SteeringAttempt] is JsonValue attemptFlag && attemptFlag.TryGetValue<bool>(out var echoed) && echoed;
+                extensions.Remove(SteeringAttempt);
             }
             UpstreamAcp.MarkOptions(projected!.AsObject(), selected.SupportsOptions);
             Volatile.Write(ref handshake, selected);
@@ -386,15 +396,26 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     async Task<JsonNode?> SteerAsync(UpstreamV2Session session, JsonRpcRequest request, JsonArray blocks, string messageId, CancellationToken ct)
     {
+        string? attempt = null;
         UpstreamV2SteerBuffer.Steer steer;
         await projectionGate.WaitAsync(ct);
         try
         {
             if (steeringClosing) throw new IOException("Upstream ACP connection is closing.");
-            if (request.Params?["_meta"] is JsonObject privateMeta &&
-                privateMeta.Remove(Processed, out var value) && RelaySteering && processingEnabled &&
-                Guid.TryParseExact(UpdateMetadata.Text(value), "D", out var source) && source != Guid.Empty)
-                session.BindProcessingSource(source);
+            if (request.Params?["_meta"] is JsonObject privateMeta)
+            {
+                privateMeta.Remove(SteeringAttempt, out var candidate);
+                if (privateMeta.Remove(Processed, out var value) && RelaySteering && processingEnabled &&
+                    Guid.TryParseExact(UpdateMetadata.Text(value), "D", out var source) && source != Guid.Empty)
+                {
+                    if (attemptsEnabled)
+                    {
+                        attempt = ReadAttempt(candidate) ?? throw new InvalidDataException("Missing hosted steering attempt.");
+                        privateMeta[SteeringAttempt] = attempt;
+                    }
+                    session.BindProcessingSource(source, attemptsEnabled);
+                }
+            }
             steer = session.Steering.Expect(messageId, blocks);
         }
         finally { projectionGate.Release(); }
@@ -430,8 +451,14 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 var meta = reply?["_meta"] as JsonObject;
                 var nativeId = steeringMessageIds && injected ? UpdateMetadata.Text(meta?[SteeringMessageId]) : null;
                 if (string.IsNullOrWhiteSpace(nativeId)) nativeId = null;
-                if ((!retainId || nativeId is null) && meta?.Remove(SteeringMessageId) == true && meta.Count == 0)
-                    reply!.Remove("_meta");
+                if (meta != null)
+                {
+                    meta.Remove(SteeringAttempt, out var echo);
+                    // Preserve injection and echo suppression even if correlation fails.
+                    if (!retainId || nativeId is null || attempt != null && ReadAttempt(echo) != attempt)
+                        meta.Remove(SteeringMessageId);
+                    if (meta.Count == 0) reply!.Remove("_meta");
+                }
                 if (steeringMessageIds)
                 {
                     session.Steering.OnIdentifiedResult(steer, nativeId, session.RememberSteerEcho);
@@ -604,11 +631,20 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             {
                 if (ObserveSteering != null) NotifyObserver(ObserveSteering, new(id, message, null, result));
                 if (RelaySteering && session.ProcessingSource is { Length: > 0 } source)
+                {
+                    var proof = new JsonObject { [Processed] = source };
+                    if (attemptsEnabled)
+                    {
+                        if (data["_meta"] is not JsonObject fields || ReadAttempt(fields[SteeringAttempt]) is not { } attempt)
+                            return;
+                        proof[SteeringAttempt] = attempt;
+                    }
                     await local.SendNotificationAsync(ProcessedMethod, new JsonObject
                     {
                         ["sessionId"] = id, ["messageId"] = message.ToString("D"), ["resultId"] = result.ToString("D"),
-                        ["_meta"] = new JsonObject { [Processed] = source },
+                        ["_meta"] = proof,
                     });
+                }
             }
             return;
         }

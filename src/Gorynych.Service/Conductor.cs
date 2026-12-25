@@ -4200,8 +4200,12 @@ public sealed partial class Conductor : IAsyncDisposable
         var requestNative = request.Origin is RuntimeInsertOrigin && host.IsUpstreamV2(rpc) &&
             host.Name is "claude-acp" or "codex-acp";
         meta.Remove(UpstreamV2Connection.Processed);
-        if (requestNative && request.Origin is RuntimeInsertOrigin { Source: { } sourceToken })
+        meta.Remove(UpstreamV2Connection.SteeringAttempt);
+        if (requestNative && request.Origin is RuntimeInsertOrigin { Source: { } sourceToken, Attempt: { } attempt })
+        {
             meta[UpstreamV2Connection.Processed] = sourceToken.ToString("D");
+            meta[UpstreamV2Connection.SteeringAttempt] = attempt;
+        }
         meta.Remove(UpstreamV2Connection.SteeringMessageId);
         if (requestNative) meta[UpstreamV2Connection.SteeringMessageId] = true;
         using var steeringCall = feed.BeginSteering();

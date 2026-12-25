@@ -439,7 +439,9 @@ revocation keeps its old source through subsequent asynchronous I/O.
    while this binding is retained.
 3. ObserveProcessed accepts one result UUID per native UUID and source.
    When the binding is missing, it stores the observation against the
-   currently bound, unresolved candidates only. An identical repeat
+   currently bound, unresolved candidates only. An explicit attempt limits
+   the candidate set to that single claim on that source. The same check
+   applies to an already bound native ID. An identical repeat
    cannot expand a retained observation to later claims. The second half
    atomically records the proof, releases the payload and removes the
    speculative copies. Matching repetitions are harmless. A conflicting

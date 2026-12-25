@@ -13,7 +13,7 @@ internal sealed record SteerConsumption(string Source, string EvidenceId);
 
 public sealed partial class Conductor
 {
-    internal sealed record RuntimeInsertOrigin(Guid? Source = null) : InsertOrigin;
+    internal sealed record RuntimeInsertOrigin(Guid? Source = null, string? Attempt = null) : InsertOrigin;
 
     /// <summary>
     /// Insert into an attached session without permission to start a turn. Keys are

@@ -18,6 +18,36 @@ public sealed class SqliteInputQueueSourceTests
     }
 
     [TestMethod]
+    public void ExplicitAttemptNarrowsEarlyEvidenceAndCannotMoveAcrossSources()
+    {
+        var path = PathForTest();
+        var queue = new SqliteInputQueue(path);
+        var source = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var native = Guid.NewGuid();
+        var result = Guid.NewGuid();
+        var a = Bind(queue, "a", source);
+        var b = Bind(queue, "b", source);
+        var c = Bind(queue, "c", other);
+
+        Assert.IsFalse(queue.ObserveProcessed(Chat, source, native, result, c.Attempt));
+        Assert.IsTrue(queue.ObserveProcessed(Chat, source, native, result, a.Attempt));
+        Assert.IsTrue(queue.ObserveProcessed(Chat, source, native, result, a.Attempt));
+        Assert.IsFalse(queue.ObserveProcessed(Chat, source, native, result, b.Attempt));
+        var cold = new SqliteInputQueue(path);
+        Assert.IsFalse(cold.HandedFrom(Chat, b.Attempt, b.ServiceMessageId, source, native));
+        Assert.IsTrue(cold.HandedFrom(Chat, a.Attempt, a.ServiceMessageId, source, native));
+        Assert.IsFalse(cold.ObserveProcessed(Chat, source, native, result, b.Attempt));
+        Assert.IsTrue(cold.HandedFrom(Chat, c.Attempt, c.ServiceMessageId, other, native));
+        Assert.IsFalse(cold.ObserveProcessed(Chat, other, native, result, a.Attempt));
+        Assert.AreEqual(InputState.Handed, cold.Read(Chat).Single(r => r.Id == "c").State);
+        // A receipt already spent on a cannot also settle c, even after rotation.
+        Assert.IsFalse(cold.ObserveProcessed(Chat, other, native, result, c.Attempt));
+        Assert.IsTrue(cold.ObserveProcessed(Chat, other, native, Guid.NewGuid(), c.Attempt));
+        Assert.AreEqual(b, cold.Read(Chat).Single().Claim);
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public void EitherHalfSurvivesColdBackupWithoutCrossingSources(bool early)

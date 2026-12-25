@@ -43,6 +43,9 @@ public sealed partial class Conductor
             !Guid.TryParseExact(UpdateMetadata.Text(data["resultId"]), "D", out var result) || result == Guid.Empty ||
             host.AdmitSteering(session, rpc, hostId, token) is not { } source) return;
 
+        var attempt = UpstreamV2Connection.ReadAttempt(meta[UpstreamV2Connection.SteeringAttempt]);
+        if (attempt == null && meta.ContainsKey(UpstreamV2Connection.SteeringAttempt)) return;
+
         // Never block the RPC reader on SQLite. Overflow and I/O failure
         // leave delivery unresolved and cannot authorize a second send.
         if (Interlocked.Increment(ref pendingProcessing) > 128)
@@ -55,7 +58,7 @@ public sealed partial class Conductor
         {
             try
             {
-                if (!queue.ObserveProcessed(source.Chat, token, native, result))
+                if (!queue.ObserveProcessed(source.Chat, token, native, result, attempt))
                     ServiceLog.Warn("Unmatched or conflicting hosted steering confirmation.");
             }
             catch (Exception e)

@@ -252,6 +252,18 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      also retains the negotiated ID across host replacement. This does
      not establish model consumption.
 
+     The [hosted processing experiment](session-runtime.md#hosted-claude-processing-experiment)
+     uses [ACP v2 extension metadata](https://agentclientprotocol.com/protocol/v2/extensibility).
+     It offers `gorynych/steeringAttempt` on the private Claude connection.
+     Negotiation requires true for this flag, `gorynych/steeringMessageId` and
+     `gorynych/steeringProcessed` in the same capability exchange.
+     The [Claude prototype](https://github.com/Phoenix-/claude-agent-acp/blob/5deb03f4855fd211cc5a43797f4307b18097df10/docs/gorynych-steering.md)
+     echoes the opaque attempt in the injected result and the private
+     `_gorynych/steeringProcessed` notification. All three messages use
+     `_meta["gorynych/steeringAttempt"]` on their params or result object.
+     The value is 32 lowercase hexadecimal digits, excluding all zeroes.
+     It grants no dispatch rights and stays out of SDK prompts and public replies.
+
      In a direct ACP v2 probe on 2026-12-25, the Claude
      [candidate patch](https://github.com/Phoenix-/claude-agent-acp/commit/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b)
      was composed with the other five patches from 0.119.2-gorynych.2.
