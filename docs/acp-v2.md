@@ -322,7 +322,9 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      For negotiated upstream v2 sessions, attached v2 clients receive
      [live tool and terminal patches](session-runtime.md#live-upstream-tools-and-terminals)
      directly, including output from terminals without a tool call.
-     Historical replay still uses the compatibility journal.
+     Ordinary historical replay still uses the compatibility journal.
+     The [native replay experiment](session-runtime.md#native-history-replay-experiment)
+     checks a persisted cut against a supplied live cursor for one observer.
      An admitted live root snapshot from a negotiated upstream v2 connection
      retains its usage, provider metadata and background references through
      the [native state path](session-runtime.md#live-upstream-state). A later

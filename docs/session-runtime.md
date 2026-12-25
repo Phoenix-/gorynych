@@ -448,6 +448,45 @@ that snapshot. Explicit null or malformed rawOutput prevents fallback.
 Two additional trace cases use the content form through live delivery and
 replay with both writers and remove it during cold reconstruction.
 
+## Native history replay experiment
+
+[TryReplayNativeAsync](../src/Gorynych.Service/SessionFeed.NativeReplay.cs)
+replays one SQLite view to an explicitly selected, already attached ACP v2
+observer. This is an internal experiment. Ordinary resume still reads the
+compatibility journal. Only an installed host cut with a supported,
+continuous tail qualifies. A diagnostic suffix, a checkpoint alone or
+a partial transcript cannot establish this history.
+
+1. Read the base and ordered tail together and restore the projection.
+   Validate route ownership and prepare the entire history before output.
+   Exclude state, usage and control frames. Current state comes from the
+   feed after history. A stored idle outcome cannot close live work.
+2. Resolve root user message IDs against one receipt snapshot. Use the
+   service message ID only for a unique, scoped native Steer association.
+   Leave other IDs alone, including the same native ID on a child.
+   Reject a remap that merges distinct root messages.
+3. Follow the [ACP v2 replay rules](https://agentclientprotocol.com/protocol/v2/session-setup).
+   For a field starting with chunks, send an empty replacement once per
+   route, entity kind and ID. Preserve an existing replacement and all
+   following chunks, including original terminal bytes. The cut validator
+   restricts coverage to supported entities. Compaction and unsupported
+   tool content still prevent this path.
+4. Under the feed gate compare the root, connection and position with
+   the exact frontier published to the observer. Register the bounded
+   tail in the same critical section. A failed preflight returns false
+   without emitting history. After registration a failed delivery detaches
+   the observer. Never concatenate a second history after a partial write.
+5. Use the ordinary replay handoff for child and root markers, buffered
+   live updates, current snapshots and restoration of ordinary fanout.
+
+[Integration tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeReplay.cs)
+reopen SQLite and inject a live update while the history batch flushes.
+The test supplies the published cursor explicitly. No production route
+owner yet attests that cursor across all live updates and service-owned
+inputs. Automatic selection also needs a policy for previous client IDs
+and stale metadata across reconnects. Neither SQLite position nor host
+read progress alone can authorize that switch.
+
 ## Evidence of steering consumption (#207)
 
 Keep a successful handoff in `Handed`. A lost reply can leave `Claimed`

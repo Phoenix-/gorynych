@@ -166,6 +166,17 @@ internal sealed partial class NativeIngress
     // A local structural check, never a cursor or proof of producer retention.
     internal enum ResumeCoverage { Unconfirmed, Evicted, Empty, Child, MissingBase, Unsupported, MissingState, RootProjection }
 
+    internal static (string? Initial, string? Key, string? Field) ReplayFields(string? kind) =>
+        kind switch
+        {
+            "user_message" or "user_message_chunk" => ("user_message", "messageId", "content"),
+            "agent_message" or "agent_message_chunk" => ("agent_message", "messageId", "content"),
+            "agent_thought" or "agent_thought_chunk" => ("agent_thought", "messageId", "content"),
+            "tool_call_update" or "tool_call_content_chunk" => ("tool_call_update", "toolCallId", "content"),
+            "terminal_update" or "terminal_output_chunk" => ("terminal_update", "terminalId", "output"),
+            _ => (null, null, null)
+        };
+
     internal ResumeCoverage InspectResume(string root)
     {
         Entry[] rows;
@@ -195,15 +206,7 @@ internal sealed partial class NativeIngress
             {
                 if (kind == "state_update") return ResumeCoverage.Unsupported;
                 // Replay chunks need a replacement for their own entity first.
-                var (entity, id, field) = kind switch
-                {
-                    "user_message" or "user_message_chunk" => ("user", "messageId", "content"),
-                    "agent_message" or "agent_message_chunk" => ("agent", "messageId", "content"),
-                    "agent_thought" or "agent_thought_chunk" => ("thought", "messageId", "content"),
-                    "tool_call_update" or "tool_call_content_chunk" => ("tool", "toolCallId", "content"),
-                    "terminal_update" or "terminal_output_chunk" => ("terminal", "terminalId", "output"),
-                    _ => (null, null, null)
-                };
+                var (entity, id, field) = ReplayFields(kind);
                 if (entity is null || UpdateMetadata.Text(patch[id!]) is not { Length: > 0 } key)
                     return ResumeCoverage.Unsupported;
                 if (kind!.EndsWith("_chunk", StringComparison.Ordinal))
