@@ -310,6 +310,21 @@ public sealed partial class ClientV2FaceTests
             Assert.IsNotNull(gap);
             Assert.IsTrue(gap.Gap);
             Assert.IsEmpty(gap.Updates);
+
+            // A readable suffix after the reported high-water mark cannot repair the missing prefix.
+            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            await Emit("""{"sessionUpdate":"future","tail":true}""");
+            await LinkHarness.Until(() => ingress.Read(Session, gap.Next).Updates.Any(
+                r => (bool?)r.Update["tail"] == true), "post-gap tail").WaitAsync(ct);
+            var suffix = await Pull(gap.Next);
+            Assert.IsNotNull(suffix);
+            Assert.IsFalse(suffix.Gap);
+            Assert.IsTrue((bool?)suffix.Updates.Last().Update["tail"] == true);
+            durable = new SqliteNativeIngressStore(dbPath);
+            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(retry.Next, durable.ReadCheckpoint(new(name, Session)));
+            using (var check = StorageDatabase.OpenReadOnly(dbPath))
+                Assert.AreEqual(2L, StorageDatabase.Scalar(check, "SELECT count(*) FROM native_patches"));
             Assert.AreEqual(1, hosts.Launches);
         }
         finally { await service.DisposeAsync(); hosts.BreakAll(); }
