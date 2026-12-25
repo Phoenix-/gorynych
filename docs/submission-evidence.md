@@ -128,8 +128,8 @@ migration, production connection to either face, or change to prompt receipts.
 The caller supplies the authorized local root, immediate session, stable
 incarnation and actor. The envelope is opaque UTF-8. Its owner must include
 all options and keep referenced attachments usable. The database allocates
-a revision on each content or kind change. The highest active steering
-revision supplies the compatibility mirror even after a reorder. Set with
+a revision on each content or kind change. The last committed steering
+revision supplies the compatibility mirror only while visible. Set with
 no expected revision creates an entry or returns an identical existing one.
 Only TryClaim can authorize dispatch, even if Set or Read returns a claim.
 
@@ -141,21 +141,18 @@ PromptRequired releases only the matching steering attempt. A subsequent
 claim must present RetryAfter from the refreshed entry. A delayed response
 for the previous attempt cannot settle its successor.
 
-The queue accepts trusted evidence keyed by attempt. Handed keeps the payload.
+The queue accepts trusted evidence keyed by attempt. Handed keeps the payload unless explicitly dismissed.
 Consumed or Dropped releases it and retains a receipt for the existing
 24-hour window. A late handoff can fill a missing native ID without reopening
 the entry. The pending ID stays reserved for the receipt lifetime. Unknown
 attempts never expire automatically. Reads exclude expired receipts and the
 next write prunes them.
 
-Experimental database-wide limits are 4,096 entries including receipts
-and 32 MiB of envelope bytes. Identifier fields are bounded separately.
-These are logical limits. They exclude SQLite overhead and external files.
-Overflow rolls the transaction back. Before activation, verify retention
-against real arrival rates, define cleanup on chat deletion, and establish
-trusted terminal evidence for queued inputs. The experiment assumes terminal
-evidence releases the presentation obligation. A longer historical link
-would need a separate retention decision.
+[Hosted retention](hosted-input-retention.md) describes the separate global
+and per-incarnation limits for visible payloads and reserved receipts,
+the durable dismissal of unresolved Steers, and explicit retirement.
+Only the internal storage API implements these operations. The owner must
+authorize dismissal and drain work before permanent retirement.
 
 [Storage tests](../tests/Gorynych.Tests/SqliteInputQueueTests.cs) use a
 SQLite backup without transcripts, two independent writers, a simulated

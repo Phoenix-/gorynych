@@ -12,26 +12,26 @@ internal sealed record InputClaim(string Attempt, string ServiceMessageId, strin
 internal enum InputProofKind { QueuedTurn, ProviderConsumption }
 internal sealed record InputProof(InputProofKind Kind, string Id);
 internal sealed record HostedInput(long Revision, string Id, string Actor, InputKind Kind, string Envelope,
-    InputState State, InputClaim? Claim, string? NativeId, string? RetryAfter = null, InputProof? Proof = null, Guid? Source = null)
+    InputState State, InputClaim? Claim, string? NativeId, string? RetryAfter = null, InputProof? Proof = null, Guid? Source = null,
+    bool Dismissed = false)
 {
+    internal bool Visible => !Terminal && !Dismissed;
     internal bool Terminal => State is InputState.Consumed or InputState.Dropped;
 }
 
 internal sealed partial class SqliteInputQueue
 {
     readonly string path;
-    readonly int maxEntries;
-    readonly long maxBytes;
+    readonly Budget global, perChat;
     readonly TimeProvider clock;
 
     internal SqliteInputQueue(string path, int maxEntries = 4096, long maxBytes = 32 * 1024 * 1024,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, int maxReceipts = 8192, int chatEntries = 1024,
+        long chatBytes = 8 * 1024 * 1024, int chatReceipts = 2048)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
         this.path = path;
-        this.maxEntries = maxEntries;
-        this.maxBytes = maxBytes;
+        global = Budget.Create(maxEntries, maxBytes, maxReceipts);
+        perChat = Budget.Create(chatEntries, chatBytes, chatReceipts);
         this.clock = clock ?? TimeProvider.System;
         using var db = StorageDatabase.Open(path);
         StorageDatabase.Execute(db, """
@@ -53,6 +53,7 @@ internal sealed partial class SqliteInputQueue
             );
             """);
         InitializeSources(db);
+        InitializeRetention(db);
     }
 
     const string Scope = "root=$root AND session=$session AND incarnation=$incarnation";
@@ -84,9 +85,10 @@ internal sealed partial class SqliteInputQueue
         cmd.Parameters.AddWithValue("$incarnation", Key(chat.Incarnation));
         cmd.CommandText = $"""
             SELECT revision,pending,actor,kind,envelope,state,attempt,service_id,digest,native_id,retry_after,
-                   source,proof_id,route
+                   source,proof_id,route,hidden.revision IS NOT NULL
             FROM hosted_inputs LEFT JOIN hosted_input_proofs USING(revision)
             LEFT JOIN hosted_input_sources USING(revision)
+            LEFT JOIN hosted_input_dismissals hidden USING(revision)
             WHERE {Scope} AND (expires IS NULL OR expires > $now) ORDER BY ordinal,revision
             """;
         List<HostedInput> rows = [];
@@ -98,16 +100,16 @@ internal sealed partial class SqliteInputQueue
                     r.IsDBNull(6) ? null : new(r.GetString(6), r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8)),
                     r.IsDBNull(9) ? null : r.GetString(9), r.IsDBNull(10) ? null : r.GetString(10),
                     r.IsDBNull(11) ? null : new(Enum.Parse<InputProofKind>(r.GetString(11)), r.GetString(12)),
-                    r.IsDBNull(13) ? null : Guid.ParseExact(r.GetString(13), "D")));
+                    r.IsDBNull(13) ? null : Guid.ParseExact(r.GetString(13), "D"), r.GetBoolean(14)));
         }
         var result = action(cmd, rows);
         tx.Commit();
         return result;
     }
 
-    // Read includes compact terminal receipts only when explicitly requested.
+    // Read includes dismissed and terminal receipts only when explicitly requested.
     internal HostedInput[] Read(InputChat chat, bool receipts = false) =>
-        Access(chat, false, (_, rows) => rows.Where(r => receipts || !r.Terminal).ToArray());
+        Access(chat, false, (_, rows) => rows.Where(r => receipts || r.Visible).ToArray());
 
     // Null expected creates only. An exact repeated set is harmless. A new
     // revision also records recency for the steering mirror independently of order.
@@ -117,13 +119,15 @@ internal sealed partial class SqliteInputQueue
         Key(actor);
         ArgumentException.ThrowIfNullOrWhiteSpace(envelope);
         if (!Enum.IsDefined(kind) || envelope.Contains('\0')) throw new ArgumentException("Invalid hosted input");
-        if (Utf8.GetByteCount(envelope) > maxBytes) throw new IOException("Input exceeds queue budget");
+        if (Utf8.GetByteCount(envelope) > Math.Min(global.Bytes, perChat.Bytes)) throw new IOException("Input exceeds queue budget");
         return Access<HostedInput?>(chat, true, (cmd, rows) =>
         {
+            cmd.CommandText = $"SELECT 1 FROM hosted_retired_chats WHERE {Scope}";
+            if (cmd.ExecuteScalar() != null) return null;
             var old = rows.SingleOrDefault(r => r.Id == id);
             if (old is not null)
             {
-                if (old.Actor != actor || old.Terminal) return null;
+                if (old.Actor != actor || !old.Visible) return null;
                 if (old.Kind == kind && old.Envelope == envelope) return old;
                 if (old.State != InputState.Editable || old.Revision != expected) return null;
             }
@@ -141,12 +145,8 @@ internal sealed partial class SqliteInputQueue
                 RETURNING revision
                 """;
             var revision = (long)cmd.ExecuteScalar()!;
-            cmd.CommandText = """
-                SELECT COUNT(*), SUM(length(CAST(envelope AS BLOB))) FROM hosted_inputs
-                """;
-            using var totals = cmd.ExecuteReader();
-            if (!totals.Read() || totals.GetInt64(0) > maxEntries || totals.GetInt64(1) > maxBytes)
-                throw new IOException("Hosted input queue is full");
+            CheckBudget(cmd, perChat, chatOnly: true);
+            CheckBudget(cmd, global, chatOnly: false);
             return new(revision, id, actor, kind, envelope, InputState.Editable, null, null);
         });
     }
@@ -160,7 +160,7 @@ internal sealed partial class SqliteInputQueue
 
     internal bool Reorder(InputChat chat, long[] expected, long[] order) => Access(chat, true, (cmd, rows) =>
     {
-        var active = rows.Where(r => !r.Terminal).ToArray();
+        var active = rows.Where(r => r.Visible).ToArray();
         if (!active.Select(r => r.Revision).SequenceEqual(expected) || !expected.Order().SequenceEqual(order.Order()))
             return false;
         for (int i = 0; i < order.Length; i++)
@@ -207,8 +207,12 @@ internal sealed partial class SqliteInputQueue
     // Only a definitive non-injection permits another attempt. The attempt
     // token fences late responses. RetryAfter also fences delayed claimants
     // without changing the user edit order or the latest steering mirror.
-    internal bool PromptRequired(InputChat chat, string attempt) => Access(chat, true, (cmd, _) =>
+    internal bool PromptRequired(InputChat chat, string attempt) => Access(chat, true, (cmd, rows) =>
     {
+        // A definitive non-injection after dismissal ends the attempt. There
+        // is no pending body to restore and dismissal alone never gets here.
+        if (rows.Any(r => r.Dismissed && r.State == InputState.Claimed && r.Claim?.Attempt == attempt))
+            return RecordCore(cmd, rows, attempt, InputState.Dropped, null, null, null, null);
         cmd.Parameters.AddWithValue("$attempt", Key(attempt));
         cmd.CommandText = $"""
             UPDATE hosted_inputs SET state='Editable',retry_after=attempt,attempt=NULL,service_id=NULL,digest=NULL
