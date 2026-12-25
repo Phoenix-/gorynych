@@ -4,6 +4,10 @@ using Gorynych.Acp;
 
 namespace Gorynych.Service;
 
+// Service execution targeted at dispatch. The producer may acknowledge an
+// insertion without proving which native step, if any, consumed it.
+internal sealed record DispatchExecution(Guid ExecutionId, string PromptId, string PromptMessageId);
+
 public sealed partial class Conductor
 {
     sealed record RuntimeInsertOrigin : InsertOrigin;
@@ -30,7 +34,7 @@ public sealed partial class Conductor
         var id = receipt.MessageId;
         if (receipt.Existing)
             return receipt.State == SessionJournal.PromptReceiptState.Handed
-                ? new(InsertOutcome.Injected, id)
+                ? new(InsertOutcome.Injected, id, Dispatch: receipt.Dispatch)
                 : new(InsertOutcome.Uncertain, id, Error: UncertainSteering(
                     new IOException("An earlier insertion with this key is unresolved.")));
 
@@ -62,7 +66,7 @@ public sealed partial class Conductor
             return new(InsertOutcome.RouteChanged, id);
         }
         if (result.Outcome == InsertOutcome.Injected)
-            feed.Journal.UpdatePromptReceipt(receiptKey, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Handed);
+            feed.Journal.UpdatePromptReceipt(receiptKey, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Handed, result.Dispatch);
         else if (result.Outcome is InsertOutcome.RouteChanged or InsertOutcome.Refused or InsertOutcome.PromptRequired)
             feed.Journal.AbandonPromptReceipt(receiptKey, id);
         return result;

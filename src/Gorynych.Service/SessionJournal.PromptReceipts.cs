@@ -12,7 +12,7 @@ public sealed partial class SessionJournal
 
     internal enum PromptReceiptState { Pending, Handed, Cancelled }
 
-    internal readonly record struct PromptReceipt(string MessageId, PromptReceiptState State, bool Existing)
+    internal readonly record struct PromptReceipt(string MessageId, PromptReceiptState State, bool Existing, DispatchExecution? Dispatch = null)
     {
         public bool Accepted => State is PromptReceiptState.Handed or PromptReceiptState.Cancelled;
     }
@@ -45,7 +45,9 @@ public sealed partial class SessionJournal
                     known["updatedAt"] = timestamp;
                     WritePromptReceipts(receipts);
                 }
-                return new PromptReceipt(known["messageId"]!.GetValue<string>(), state, Existing: true);
+                return new PromptReceipt(known["messageId"]!.GetValue<string>(), state, Existing: true,
+                    Dispatch: state == PromptReceiptState.Handed && key.StartsWith("steer:", StringComparison.Ordinal)
+                        ? ReadDispatch(known["dispatch"]) : null);
             }
 
             if (receipts.Count >= (long)maxEntries + RecentPromptReceiptCapacity)
@@ -60,10 +62,24 @@ public sealed partial class SessionJournal
         }
     }
 
+    // An old or incomplete binding cannot establish ownership. Keep the
+    // receipt authoritative for deduplication even without this evidence.
+    static DispatchExecution? ReadDispatch(JsonNode? node)
+    {
+        if (node is not JsonObject row ||
+            !Guid.TryParseExact(UpdateMetadata.Text(row["executionId"]), "D", out var id) || id == Guid.Empty ||
+            UpdateMetadata.Text(row["promptId"]) is not { Length: > 0 } prompt ||
+            UpdateMetadata.Text(row["promptMessageId"]) is not { Length: > 0 } message) return null;
+        return new(id, prompt, message);
+    }
+
     // Refresh before appending and finalize after dispatch or a known cancellation.
     // A stale owner never edits a reservation made for a newer attempt at the same key.
-    internal void UpdatePromptReceipt(string key, string messageId, DateTimeOffset now, PromptReceiptState state)
+    internal void UpdatePromptReceipt(string key, string messageId, DateTimeOffset now, PromptReceiptState state,
+        DispatchExecution? dispatch = null)
     {
+        if (dispatch is not null && (state != PromptReceiptState.Handed || !key.StartsWith("steer:", StringComparison.Ordinal)))
+            throw new ArgumentException("Only a handed insert-only receipt can record dispatch.", nameof(dispatch));
         lock (gate)
         {
             using var held = JournalLock();
@@ -74,6 +90,14 @@ public sealed partial class SessionJournal
             row["updatedAt"] = Math.Max(now.ToUnixTimeMilliseconds(), row["updatedAt"]!.GetValue<long>());
             row["state"] = state.ToString();
             row.Remove("handed");
+            row.Remove("dispatch");
+            if (dispatch is not null)
+                row["dispatch"] = new JsonObject
+                {
+                    ["executionId"] = dispatch.ExecutionId.ToString("D"),
+                    ["promptId"] = dispatch.PromptId,
+                    ["promptMessageId"] = dispatch.PromptMessageId,
+                };
             WritePromptReceipts(receipts);
         }
     }

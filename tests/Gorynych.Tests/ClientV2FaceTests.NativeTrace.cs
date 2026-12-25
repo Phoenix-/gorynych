@@ -110,6 +110,12 @@ public sealed partial class ClientV2FaceTests
             var nextId = (string)next["_meta"]![GorynychProtocol.MetaPromptId]!;
             Assert.AreNotEqual(initialId, nextId);
             Assert.AreEqual(initialId, accepted.Turn?.PromptId);
+            Assert.IsNull(pending.Dispatch);
+            Assert.IsNotNull(accepted.Dispatch);
+            Assert.AreNotEqual(Guid.Empty, accepted.Dispatch.ExecutionId);
+            Assert.AreEqual(initialId, accepted.Dispatch.PromptId);
+            Assert.AreEqual((string?)initial["messageId"], accepted.Dispatch.PromptMessageId);
+            Assert.AreEqual(accepted.Dispatch, settled.Dispatch);
             var ends = rows.Where(r => (string?)r["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended").ToArray();
             CollectionAssert.AreEquivalent(new[] { initialId, nextId },
                 ends.Select(r => (string)r["_meta"]![GorynychProtocol.MetaPromptId]!).ToArray());
@@ -132,6 +138,106 @@ public sealed partial class ClientV2FaceTests
             if (state == "idle") update["stopReason"] = "end_turn";
             return rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = Session, ["update"] = update });
         }
+    }
+
+    [TestMethod]
+    public async Task KeyedInsertsShareOnlyTheExecutionTheyTargeted()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var releases = new[] { new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        int starts = 0, inserts = 0;
+        var agent = new ScriptedAdapter("a", async (_, req, token) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize": return ScriptedAgent.Init(steering: true);
+                case "session/new": return new JsonObject { ["sessionId"] = Session };
+                case "session/prompt":
+                    await releases[Interlocked.Increment(ref starts) - 1].Task.WaitAsync(token);
+                    return new JsonObject { ["stopReason"] = "end_turn" };
+                case GorynychProtocol.MethodSteering:
+                    Interlocked.Increment(ref inserts);
+                    return AcpSteering.Result(AcpSteering.Injected);
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "dispatch", AcpV2 = true,
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        await client.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        Task<Conductor.InsertResult> Submit(string key) =>
+            service.SubmitInsertOnlyAsync(Session, [new TextContent { Text = "same" }], key, ct);
+        try
+        {
+            DispatchExecution? previous = null;
+            for (var i = 0; i < releases.Length; i++)
+            {
+                var response = await client.Rpc.SendRequestAsync("session/prompt", Prompt("same"), ct);
+                await LinkHarness.Until(() => Volatile.Read(ref starts) == i + 1, "prompt dispatched").WaitAsync(ct);
+                var a = await Submit($"a{i}");
+                var b = await Submit($"b{i}");
+                Assert.IsNotNull(a.Dispatch);
+                Assert.AreEqual((string?)response!["messageId"], a.Dispatch.PromptMessageId);
+                Assert.AreEqual(a.Dispatch, b.Dispatch);
+                Assert.AreNotEqual(a.MessageId, b.MessageId);
+                if (previous is not null)
+                {
+                    Assert.AreNotEqual(previous.ExecutionId, a.Dispatch.ExecutionId);
+                    Assert.AreEqual(previous, (await Submit("a0")).Dispatch);
+                }
+                previous = a.Dispatch;
+                releases[i].TrySetResult();
+            }
+            Assert.AreEqual(4, inserts);
+            Assert.AreEqual(2, starts);
+        }
+        finally { foreach (var release in releases) release.TrySetResult(); }
+    }
+
+    [TestMethod]
+    public void DispatchReceiptSurvivesWithoutHistoryAndExpiresWithItsReservation()
+    {
+        var path = Path.Combine(TestDirs.New(), "history.jsonl");
+        const string key = "steer:test";
+        var at = DateTimeOffset.UtcNow;
+        var journal = new SessionJournal(path, 5000, true);
+        var original = journal.ReservePromptReceipt(key, at);
+        var execution = new DispatchExecution(Guid.NewGuid(), "prompt", "message");
+        journal.UpdatePromptReceipt(key, original.MessageId, at, SessionJournal.PromptReceiptState.Handed, execution);
+        var reopened = new SessionJournal(path, 5000, true);
+        Assert.AreEqual(execution, reopened.ReservePromptReceipt(key, at).Dispatch);
+        var later = at + SessionJournal.PromptReceiptRetention + TimeSpan.FromMilliseconds(1);
+        var fresh = reopened.ReservePromptReceipt(key, later);
+        Assert.IsFalse(fresh.Existing);
+        Assert.IsNull(fresh.Dispatch);
+        Assert.ThrowsExactly<IOException>(() => journal.UpdatePromptReceipt(key, original.MessageId, later,
+            SessionJournal.PromptReceiptState.Handed, execution));
+        Assert.IsNull(reopened.ReservePromptReceipt(key, later).Dispatch);
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("""{"executionId":"bad","promptId":"other","promptMessageId":"message"}""")]
+    [DataRow("""{"executionId":"116417dc-c91a-4e31-ae20-51840d367236","promptId":"other"}""")]
+    public void LegacyOrIncompleteDispatchKeepsDeduplication(string? binding)
+    {
+        var path = Path.Combine(TestDirs.New(), "history.jsonl");
+        var at = DateTimeOffset.UtcNow;
+        var row = new JsonObject
+        {
+            ["messageId"] = "original", ["state"] = "Handed", ["updatedAt"] = at.ToUnixTimeMilliseconds(),
+        };
+        if (binding is not null) row["dispatch"] = JsonNode.Parse(binding);
+        File.WriteAllText(path + ".prompt-receipts.json", new JsonObject { ["steer:test"] = row }.ToJsonString());
+        var receipt = new SessionJournal(path, 5000, true).ReservePromptReceipt("steer:test", at);
+        Assert.IsTrue(receipt.Existing);
+        Assert.AreEqual("original", receipt.MessageId);
+        Assert.AreEqual(SessionJournal.PromptReceiptState.Handed, receipt.State);
+        Assert.IsNull(receipt.Dispatch);
     }
 
     // One trace across both writers. The harness loses the steer response and its
@@ -218,6 +324,7 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(1, Volatile.Read(ref executions), "native executions");
         }
 
+        DispatchExecution? dispatch = null;
         string reportId, attemptId, messageId, steerId, creationGeneration;
         await using (var service = Start())
         {
@@ -348,6 +455,15 @@ public sealed partial class ClientV2FaceTests
                 var outcome = await steer.WaitAsync(ct);
                 Assert.AreEqual(acknowledged ? Conductor.InsertOutcome.Injected : Conductor.InsertOutcome.Uncertain, outcome.Outcome);
                 steerId = outcome.MessageId;
+                dispatch = outcome.Dispatch;
+                Assert.AreEqual(acknowledged, dispatch is not null);
+                if (dispatch is not null)
+                {
+                    var originalPrompt = service.Feed(Session).Journal.ReadAll().Single(row =>
+                        (string?)row["messageId"] == dispatch.PromptMessageId);
+                    Assert.AreEqual("work", (string?)originalPrompt["content"]?["text"]);
+                    Assert.AreEqual(dispatch.PromptId, (string?)originalPrompt["_meta"]?[GorynychProtocol.MetaPromptId]);
+                }
             }
             finally { release.TrySetResult(); }
 
@@ -433,6 +549,7 @@ public sealed partial class ClientV2FaceTests
             var retry = await Steer(service);
             Assert.AreEqual(acknowledged ? Conductor.InsertOutcome.Injected : Conductor.InsertOutcome.Uncertain, retry.Outcome);
             Assert.AreEqual(id, retry.MessageId);
+            Assert.AreEqual(dispatch, retry.Dispatch);
             Once();
         }
         static Task Emit(JsonRpcConnection rpc, string json) => rpc.SendNotificationAsync("session/update",

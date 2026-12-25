@@ -470,8 +470,8 @@ reply for `s1` until after resume.
 
 This is a Runtime test for a future AHP projection. It does not exercise
 an AHP queue, disconnect the submitting client, or prove that the model
-consumed the accepted insertion. A receipt alone cannot recover the
-original execution binding after a restart.
+consumed the accepted insertion. The receipt can recover the service
+dispatch association described below.
 
 ## Combined trace and cutover decision
 
@@ -586,6 +586,32 @@ if its message is missing from retained history. Preserve sidecars and hold
 time fixed inside the window for a cold rebuild comparison. Test history
 dependence after expiry separately. A caller must not switch delivery modes
 or keys to retry an ambiguous submission.
+
+### Execution at dispatch
+
+When the service forwards a client prompt, it allocates an execution GUID
+for that handoff. The session feed holds the GUID, prompt ID, prompt
+message ID and source RPC until the client turn releases ownership.
+Multiple insertions targeting this handoff share the GUID. A fresh handoff
+gets a fresh GUID even if a caller reuses a prompt ID.
+
+The internal keyed insert-only operation captures this association under
+`ForwardGate` immediately before the steering write on the same connection.
+Only after an injected response and local publication does the service
+save the three IDs in the optional `dispatch` field of the `steer:` receipt,
+in the same atomic replacement as the transition to `Handed`. The insertion
+has its own message ID. The RPC and the in-memory turn key stay local.
+
+A retry recovers this association from the sidecar after host replacement
+or history rebuild. Missing or incomplete evidence, including a legacy
+receipt or a handoff without a known client execution, leaves `Dispatch`
+null. Deduplication still follows the receipt state. A crash before
+settlement can leave a pending receipt with an unknown outcome.
+
+This records the service's target at write time. It cannot establish
+native consumption, an agent step, or a terminal outcome. Do not recover
+it from a prompt still awaiting its end marker, the current link on reply,
+or a matching transcript. No public wire fields change.
 
 For each authority, record what its receipt proves. A retry of an accepted
 operation returns its original identity. If the operation may have reached

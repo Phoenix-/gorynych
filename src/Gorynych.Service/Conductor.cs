@@ -3989,7 +3989,6 @@ public sealed partial class Conductor : IAsyncDisposable
         var key = use.Feed.BeginPrompt(promptId);
         void PromptHanded()
         {
-            use.Feed.ForwardedClientTurn = key;
             use.Feed.Handed(key);
             var previousHold = store.Get(prompt.SessionId)?.Hold;
             if (previousHold is null && store.Get(prompt.SessionId)?.PendingStopLine is null) return;
@@ -4097,7 +4096,7 @@ public sealed partial class Conductor : IAsyncDisposable
         string? IdempotencyKey = null, ClientConnection? Except = null, JsonObject? Meta = null,
         JsonObject? ForwardedParams = null, Action<SessionFeed.SteeredTurn?, string>? OnJournaled = null, long? RequiredTurnKey = null, string? RequiredTurnId = null);
     internal sealed record InsertResult(InsertOutcome Outcome, string MessageId, string? JournalPosition = null,
-        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null);
+        string? PromptId = null, string? Reason = null, JsonRpcException? Error = null, SessionFeed.SteeredTurn? Turn = null, DispatchExecution? Dispatch = null);
 
     const string SteerMailboxMeta = "gorynych/steerMailboxMeta";
 
@@ -4192,6 +4191,7 @@ public sealed partial class Conductor : IAsyncDisposable
         meta[GorynychProtocol.MetaSteering] = new JsonObject { ["idleBehavior"] = AcpSteering.PromptRequiredIdle };
         forwarded["_meta"] = meta;
         using var steeringCall = feed.BeginSteering();
+        DispatchExecution? dispatch = null;
         Task<JsonNode?> response;
         await feed.ForwardGate.WaitAsync(ct);
         try
@@ -4209,6 +4209,10 @@ public sealed partial class Conductor : IAsyncDisposable
             // A definite refusal releases the steer claim so the queue can re-evaluate consent.
             if (canForward?.Invoke() == false)
                 return new(InsertOutcome.Refused, messageId);
+            // The late reply may arrive after idle or after a different prompt
+            // has taken ownership. Bind only to the same link under ForwardGate.
+            if (request.Origin is RuntimeInsertOrigin && feed.ForwardedClient is { } active && active.Source == rpc)
+                dispatch = active.Execution;
             response = await rpc.StartRequestAsync(GorynychProtocol.MethodSteering, forwarded, CancellationToken.None);
             if (request.Origin is MailboxInsertOrigin originMail) mailbox.MarkSteerHandoff(request.SessionId, originMail.MessageReference);
         }
@@ -4255,7 +4259,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (journalCallback.Failure is { } journalFailure)
                     throw new IOException("Steered message was journaled but its delivery metadata could not be saved.", journalFailure);
                 return new(outcome == AcpSteering.Injected ? InsertOutcome.Injected : InsertOutcome.StartedNewTurn,
-                    messageId, journaled.Position, outcome == AcpSteering.StartedNewTurn ? request.PromptId : null, Turn: journalCallback.Turn ?? journaled.Turn);
+                    messageId, journaled.Position, outcome == AcpSteering.StartedNewTurn ? request.PromptId : null, Turn: journalCallback.Turn ?? journaled.Turn,
+                    Dispatch: outcome == AcpSteering.Injected ? dispatch : null);
             case AcpSteering.PromptRequired:
                 if (request.IdleBehavior == InsertIdleBehavior.PromptRequired) return new(InsertOutcome.PromptRequired, messageId);
                 // The client did not opt in: the shared extension's legacy idle fallback owns the turn.
@@ -4574,7 +4579,7 @@ public sealed partial class Conductor : IAsyncDisposable
             await feed.ForwardGate.WaitAsync(CancellationToken.None);
             try
             {
-                if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClientTurn = null;
+                if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClient = null;
             }
             finally { feed.ForwardGate.Release(); }
             feed.ClientTurn = false;
@@ -4645,6 +4650,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.InvalidateConfirmedIdle();
                 startAttempted = true;
                 response = await rpc.StartRequestAsync(request.Method, forwarded, CancellationToken.None);
+                feed.ForwardedClient = new(turnKey, rpc, new(Guid.NewGuid(), promptId!, messageId));
                 handed();
                 handedSignal?.TrySetResult();
                 insertion?.Complete(SessionJournal.PromptReceiptState.Handed);
@@ -4661,7 +4667,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 finally
                 {
                     await feed.ForwardGate.WaitAsync(CancellationToken.None);
-                    try { if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClientTurn = null; }
+                    try { if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClient = null; }
                     finally { feed.ForwardGate.Release(); }
                 }
             }

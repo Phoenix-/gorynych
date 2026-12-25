@@ -520,7 +520,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     // Access only under ForwardGate. This tracks the client prompt that owns TurnGate,
     // rather than the longer-lived journal/end-mark record in HandedPromptIds().
-    internal long? ForwardedClientTurn { get; set; }
+    internal sealed record ClientDispatch(long Key, JsonRpcConnection Source, DispatchExecution Execution);
+    internal ClientDispatch? ForwardedClient { get; set; }
+    internal long? ForwardedClientTurn => ForwardedClient?.Key;
     internal long? ForwardedMailboxTurn { get; set; }
 
     // A reminder's mode must remain stable until the native turn answers; ACP write

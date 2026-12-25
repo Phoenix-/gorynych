@@ -593,6 +593,7 @@ public sealed partial class ClientV2FaceTests
             refuse = false;
             var first = await Submit(service, "first");
             Assert.AreEqual(Conductor.InsertOutcome.Injected, first.Outcome);
+            Assert.IsNull(first.Dispatch, "no client execution was forwarded");
             acceptedId = first.MessageId;
             var second = await Submit(service, "second");
             Assert.AreEqual(Conductor.InsertOutcome.Injected, second.Outcome);
@@ -603,6 +604,7 @@ public sealed partial class ClientV2FaceTests
         var retry = await Submit(restarted, "first");
         Assert.AreEqual(Conductor.InsertOutcome.Injected, retry.Outcome);
         Assert.AreEqual(acceptedId, retry.MessageId);
+        Assert.IsNull(retry.Dispatch);
         Assert.AreEqual(3, attempts);
         Assert.AreEqual(0, prompts);
     }
