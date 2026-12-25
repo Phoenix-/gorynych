@@ -35,7 +35,6 @@ internal sealed partial class NativeIngress
     internal sealed record ReplaySlice(Cursor End, IReadOnlyList<NativeSessionUpdate> History);
     sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
     {
-        internal PublicationStep? Step { get; set; }
         internal string? Boundary { get; init; }
         internal long? AcceptedAt;
         internal bool AcceptedReplay => AcceptedAt.HasValue;
@@ -121,7 +120,8 @@ internal sealed partial class NativeIngress
             Retain(update, null, "serialization");
             return null;
         }
-        return Retain(update, json)?.Step;
+        Retain(update, json, out var step);
+        return step;
     }
 
     // A close and reopen can reuse every entity ID on the same connection.
@@ -231,8 +231,12 @@ internal sealed partial class NativeIngress
         return projection.Complete ? ResumeCoverage.RootProjection : ResumeCoverage.MissingState;
     }
 
-    Entry? Retain(NativeSessionUpdate update, string? json, string? boundary = null)
+    Entry? Retain(NativeSessionUpdate update, string? json, string boundary) =>
+        Retain(update, json, out _, boundary);
+
+    Entry? Retain(NativeSessionUpdate update, string? json, out PublicationStep? step, string? boundary = null)
     {
+        step = null;
         var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
         lock (gate)
@@ -278,7 +282,7 @@ internal sealed partial class NativeIngress
                 else if (positions.TryGetValue(owner, out var after))
                 {
                     positions[owner] = position + 1;
-                    entry.Step = new(after, new(connection, owner, position + 1));
+                    step = new(after, new(connection, owner, position + 1));
                 }
             }
             Observe(entry, update.Update);

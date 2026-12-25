@@ -516,6 +516,42 @@ inputs. Automatic selection also needs a policy for previous client IDs
 and stale metadata across reconnects. Neither SQLite position nor host
 read progress alone can authorize that switch.
 
+### Publication on a created root
+
+[NativePublication](../src/Gorynych.Service/NativePublication.cs) is an
+internal experiment enabled only by constructing NativeIngress with
+`trackPublication: true`. The CLI and the production capture loop leave
+it off. [The hosted test](../tests/Gorynych.Tests/ClientV2FaceTests.NativePublication.cs)
+uses NativeWriter.TryReplayAsync. Its client-side trace serves solely as
+an independent witness.
+
+At successful creation, begin tracking only a root with no unaccounted
+opening frames. Keep one position per tracked root, bounded by MaxRoots.
+Under the ingress lock each live append pairs its connection-wide position
+with the preceding position for the same owner. Positions on other roots
+can intervene. The private host notification carries the connection, root,
+predecessor and position in `_meta["gorynych/nativePublication"]` alongside
+the selected native entity or foreground state. The same projection waits
+in the steering buffer. Compatibility expansions carry no second step.
+
+After the feed applies a supported frame and queues its fanout, it advances
+under the feed gate. This measures publication, independent of client receipt.
+A skipped input cannot be crossed by a later step. Unsupported routes,
+history import, untracked conversation rows and service-owned inputs can
+make the feed ineligible. A broken chain stays broken for that feed.
+Close, resume and loss of ingress continuity stop source tracking.
+
+The writer reads a verified SQLite snapshot outside the feed and route
+locks. The snapshot must belong to its active attachment. Under the feed
+gate the experiment tentatively registers a replay tail and checks the
+current writer, RPC, route lifetime, connection and root. Refusal removes
+the tail before releasing the gate. A verified empty suffix may follow
+the published position. Never interpolate a position within a mixed range.
+SQLite ownership is sampled at read time. A later external takeover without
+local invalidation is outside this guarantee. Ordinary resume stays on
+the journal until the route owner can also reconcile service-only history,
+opening frames and discontinuities.
+
 ## Evidence of steering consumption (#207)
 
 Keep a successful handoff in `Handed`. A lost reply can leave `Claimed`

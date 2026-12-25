@@ -10,7 +10,7 @@ internal sealed partial class SessionFeed
     // A storage checkpoint or a host high-water mark alone cannot supply it.
     internal async Task<bool> TryReplayNativeAsync(ClientConnection client, NativeScope scope,
         SqliteNativeIngressStore store, Func<NativeScope, NativeIngress.Cursor?> published,
-        JsonRpcConnection? source, SessionOpenTiming timing, CancellationToken ct)
+        JsonRpcConnection? source, SessionOpenTiming timing, CancellationToken ct, Guid? attachment = null)
     {
         if (!client.IsV2 || scope.Root != SessionId) return false;
         var lifecycle = client.SessionLifecycle(SessionId);
@@ -18,7 +18,8 @@ internal sealed partial class SessionFeed
         try
         {
             if (!Clients().Contains(client)) return false;
-            var view = store.ReadVerifiedView(scope);
+            // The unbound overload is for synthetic replay fixtures only.
+            var view = attachment is { } token ? store.ReadVerifiedView(scope, token) : store.ReadVerifiedView(scope);
             if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
                 !PrepareNativeHistory(scope, rows, out var history)) return false;
 

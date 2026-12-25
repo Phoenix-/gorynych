@@ -6,9 +6,9 @@ The SQLite open fix on main has a patch-equivalent change on the branch.
 
 **Keep ordinary resume on the compatibility journal for Claude and Codex.**
 Direct delivery of selected live patches is useful independently. Reading
-the capture as history currently fails two separate checks. The pilot has
-no installed base and the service has no publisher of an exact feed cursor.
-Even with both, completeness needs independent verification.
+the pilot capture as history would require an installed base and a
+verified publication position. The isolated experiment now checks both
+for a restricted stream from creation. The pilot has neither guarantee.
 
 ## Where the paths split
 
@@ -17,7 +17,7 @@ Even with both, completeness needs independent verification.
   still calls `For(row).Convert(row)` in
   [Writer.Encode](../src/Gorynych.Service/JournalUpdateFormat.cs). A native
   upsert cannot safely take this snapshot conversion a second time.
-- The branch carries original live tools and terminals alongside the
+- The branch carries original live agent messages, thoughts, tools and terminals alongside the
   compatibility notification, with a separate root state path.
   [SessionFeed](../src/Gorynych.Service/SessionFeed.cs) applies client
   capabilities, routing and ordering. The private envelope does not enter
@@ -28,9 +28,10 @@ Even with both, completeness needs independent verification.
   has no installer. A successful resume may produce an explicitly incomplete
   diagnostic segment. Neither that segment, a preview nor the root replay
   marker proves the child histories and live boundary.
-- Only a test invokes [TryReplayNativeAsync](../src/Gorynych.Service/SessionFeed.NativeReplay.cs).
-  It supplies the published cursor manually. The feed checks equality under
-  its gate before registering a live tail. Rejection there permits fallback.
+- The [isolated writer](session-runtime.md#publication-on-a-created-root)
+  invokes [TryReplayNativeAsync](../src/Gorynych.Service/SessionFeed.NativeReplay.cs)
+  using the position published under the feed gate. Synthetic tests also
+  supply a cursor directly. Preflight rejection permits fallback.
   Failure after output begins detaches the observer to avoid splicing histories.
 
 ## Pilot inventory
@@ -124,13 +125,19 @@ now delivers the original replacement. The test requires an exact match
 on the live wire, in the reopened view and on experimental replay.
 No prompt or insert was sent.
 
-This witness only works for a fixed schedule, a single known route and
-a stopped or blocked producer. It compares all expected entity frames at
-the feed gate. Client receipt can lag publication in a running service.
-Counting client events, trusting a later tool or assigning a cursor from
-SQLite would be unsafe. Production needs source positions tied to the
-actual publication decision, including suppressed, buffered and expanded
-frames. The private observer in this test injects a stall only.
+The client witness independently checks wire output at controlled stops.
+Runtime now makes the decision from the source predecessor chain and local
+route identity. The private observer injects a stall only. The comparison
+also checks the following cases.
+
+- A verified empty advance from 11 to 13 allows publication at 11.
+  The next root event at 14 follows 11 directly. A mixed pull ending at 16
+  with the last root event at 15 refuses replay.
+- A missing publication followed by a later tool breaks the chain. A
+  service-only input also prevents replay. Expanding one native snapshot
+  to two compatibility chunks preserves eligibility.
+- A re-open on the same RPC invalidates the old route. Replacing the
+  SQLite attachment alone invalidates the old writer at snapshot time.
 
 ## Next comparison, in order
 
@@ -138,8 +145,8 @@ frames. The private observer in this test injects a stall only.
    before ingress and compatibility conversion. Include connection and root,
    ordered source positions, explicit empty ranges, counts and a final
    boundary. Track prompt and insert calls separately. Keep content local
-   to isolated fixtures. Carry publication evidence through the host and
-   feed gate, including filtered frames, without advancing past pending work.
+   to isolated fixtures. Extend the restricted publisher to cover actual
+   prompts, service-owned input and child routes with independent evidence.
 2. **Storage** measures the cost of verification and checks continuity
    through eviction, rollback, trim, capacity and a replaced link or GUID.
    Measure both idle polling and sustained chunk delivery.

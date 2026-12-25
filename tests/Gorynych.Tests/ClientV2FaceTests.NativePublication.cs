@@ -48,6 +48,8 @@ public sealed partial class ClientV2FaceTests
     [DataRow("codex-acp", "reopen")]
     [DataRow("codex-acp", "service")]
     [DataRow("claude-acp", "expansion")]
+    [DataRow("codex-acp", "sparse")]
+    [DataRow("claude-acp", "token")]
     public async Task NativePublicationLagsDurableCaptureUntilTheHostForwardsThePatch(string name, string scenario)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -222,7 +224,50 @@ public sealed partial class ClientV2FaceTests
         // A verified view with matching coordinates alone must never suffice.
         var markerCount = observer.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete");
         var host = service.Agent(name);
-        if (scenario == "reopen")
+        if (scenario == "token")
+        {
+            // Simulate external takeover without invalidating the local link.
+            // Both the connection GUID and the published position still match.
+            var active = store.ReadRoute(scope)!.Value;
+            var takeover = new NativeRouteChange(scope, active.Token, active.Connection);
+            Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(takeover));
+            Assert.AreEqual(last, reopened.ReadVerifiedView(scope, takeover.Token)?.Checkpoint);
+            Assert.IsNull(reopened.ReadVerifiedView(scope, active.Token));
+            Assert.IsFalse(await Replay());
+            Assert.AreEqual(takeover.Token, store.ReadRoute(scope)?.Token);
+        }
+        else if (scenario == "sparse")
+        {
+            void Foreign() => ingress.Append(new("other", null, JsonNode.Parse(idle)!.AsObject()));
+            Foreign();
+            Foreign();
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+            var empty = reopened.ReadVerifiedView(scope)!;
+            Assert.AreEqual(At(last.Position + 2), empty.Checkpoint);
+            Assert.AreEqual(last, empty.BeforeEmptySuffix);
+            Assert.IsTrue(await Replay());
+            await LinkHarness.Until(() => observer.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete") > markerCount,
+                "verified empty suffix").WaitAsync(ct);
+            markerCount++;
+            // A foreign position before our next update can be skipped via its
+            // predecessor. A foreign position after it in the same pull cannot.
+            await Emit("""{"sessionUpdate":"tool_call_update","toolCallId":"between","status":"completed"}""");
+            await LinkHarness.Until(() => Tools(live).Any(r => (string?)r["toolCallId"] == "between"),
+                "root after foreign positions").WaitAsync(ct);
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+            Assert.IsTrue(await Replay());
+            await LinkHarness.Until(() => observer.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete") > markerCount,
+                "sparse predecessor accepted").WaitAsync(ct);
+            markerCount++;
+            await Emit("""{"sessionUpdate":"tool_call_update","toolCallId":"mixed","status":"completed"}""");
+            await LinkHarness.Until(() => Tools(live).Any(r => (string?)r["toolCallId"] == "mixed"),
+                "mixed range").WaitAsync(ct);
+            Foreign();
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+            Assert.AreEqual(At(last.Position + 5), reopened.ReadVerifiedView(scope)?.Checkpoint);
+            Assert.IsFalse(await Replay());
+        }
+        else if (scenario == "reopen")
         {
             var link = host.RouteOf(Session)!;
             host.MarkClosed(Session, link.Rpc);

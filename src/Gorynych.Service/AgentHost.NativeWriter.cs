@@ -101,7 +101,7 @@ public sealed partial class AgentHost
         // Only used by the isolated runtime experiment. Read no SQLite data
         // inside either lock. Revalidate the local writer at tail registration.
         internal Task<bool> TryReplayAsync(SessionFeed feed, ClientConnection target, SessionOpenTiming timing,
-            CancellationToken ct) => feed.TryReplayNativeAsync(target, scope, store, s => Published(feed, s), link.Rpc, timing, ct);
+            CancellationToken ct) => feed.TryReplayNativeAsync(target, scope, store, s => Published(feed, s), link.Rpc, timing, ct, token);
 
         NativeIngress.Cursor? Published(SessionFeed feed, NativeScope requested)
         {
