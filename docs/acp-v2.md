@@ -317,6 +317,14 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      `session/set_config_option` requests and reports the full configuration
      on setup, change and bridge reconnect. Legacy mode and model selectors
      appear as config options when the adapter only offers the legacy methods.
+     For negotiated upstream v2 sessions, attached v2 clients receive
+     [live tool and terminal patches](session-runtime.md#live-upstream-tools-and-terminals)
+     directly, including output from terminals without a tool call.
+     Historical replay still uses the compatibility journal.
+     An admitted live root snapshot from a negotiated upstream v2 connection
+     retains its usage, provider metadata and background references through
+     the [native state path](session-runtime.md#live-upstream-state). A later
+     attachment gets current work without repeating a past outcome.
      Adapters that report foreground state are authoritative. For the others,
      an approval of active foreground work reports `requires_action`. Shell
      approvals with a known command and absolute working directory use the

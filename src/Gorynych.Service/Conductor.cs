@@ -1914,6 +1914,25 @@ public sealed partial class Conductor : IAsyncDisposable
         if (method == AcpMethods.Client.SessionUpdate)
         {
             if (@params!["update"] is not JsonObject update) return;
+            JsonObject? nativeEntity = null;
+            if (@params["_meta"]?[UpstreamV2Connection.NativeEntity] is JsonObject entity && host.IsUpstreamV2(source))
+            {
+                var standalone = UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
+                    update["_meta"]?["terminal_exit"] is null;
+                if (options.AcpV2 && !feed.IsHistoryImport(source) &&
+                    UpdateMetadata.Text(entity["sessionUpdate"]) is "tool_call_update" or "tool_call_content_chunk" or
+                        "terminal_update" or "terminal_output_chunk")
+                    nativeEntity = V2ClientProjection.Update(new NativeSessionUpdate(sessionId, root, entity), false);
+                if (standalone)
+                {
+                    if (nativeEntity is not null && source is { IsClosed: false } &&
+                        host.RouteOf(feed.SessionId)?.Rpc == source &&
+                        (update["_meta"]?[GorynychProtocol.MetaHostSeq] is not JsonValue sequence ||
+                            sequence.TryGetValue<string>(out var number) && feed.TakeFromHost(number)))
+                        await feed.PublishNativeEntityAsync(sessionId, nativeEntity);
+                    return;
+                }
+            }
             if (host.Name == "claude-acp" && UpdateMetadata.Text(update["sessionUpdate"]) is "tool_call" or "tool_call_update")
             {
                 var known = UpstreamClaudeTerminal.NeedsToolName(update) && UpdateMetadata.Text(update["toolCallId"]) is { } callId
@@ -1943,7 +1962,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (currentSnapshot || liveState || !feed.CollectReplay(update, source?.NotificationFrameBytes ?? 0))
                     await feed.PublishAsync(update, except: null, () => { }, journal: !currentSnapshot,
-                        stateSource: source, historical: historical, tolerateJournalFailure: true);
+                        stateSource: source, historical: historical, tolerateJournalFailure: true, nativeEntity: nativeEntity);
                 return;
             }
             if (options.Hosts is null && feed.HasSteeringInFlight
@@ -1988,17 +2007,21 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (host.Name == "claude" && source is not null && activityMeta.ContainsKey(GorynychProtocol.MetaHostBackgroundEvidence))
                     host.ObserveBackgroundEvidence(sessionId, source, activityMeta[GorynychProtocol.MetaHostBackgroundEvidence], feed);
-                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork))
+                void ReportBackground()
+                {
+                    if (!activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork)) return;
                     NativeBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundWork], activityMeta[GorynychProtocol.MetaBackgroundProcessExited] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
                         // A resume snapshot can precede route publication. Check its source at read time.
                         source,
                         ReferenceEquals(host.RouteOf(sessionId)?.Rpc, source) &&
                         activityMeta[GorynychProtocol.MetaBackgroundCompleteStream] is JsonValue stream && stream.TryGetValue<string>(out var token) &&
                             Guid.TryParseExact(token, "N", out _) ? token : null);
-                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
+                }
                 if (activityMeta.Remove(GorynychProtocol.MetaUpstreamForeground, out var snapshot) && options.AcpV2 &&
                     source is not null && snapshot is JsonObject upstream)
-                    await feed.ObserveUpstreamForegroundAsync(upstream, source);
+                    await feed.ObserveUpstreamForegroundAsync(upstream, source, ReportBackground, host.IsUpstreamV2(source));
+                else ReportBackground();
+                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground, source); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
                 {
@@ -2088,7 +2111,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!feed.IsRepeatedTitle(update))
             {
                 feed.CaptureTurnText(update);
-                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true);
+                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true, nativeEntity: nativeEntity);
             }
             if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
             SetMark(feed, mark);

@@ -129,13 +129,13 @@ internal sealed class UpstreamV2SteerBuffer
         return true;
     }
 
-    public async Task DrainAsync(Func<string, JsonObject, string?, Task> send)
+    public async Task DrainAsync(Func<string, JsonObject, string?, JsonObject?, Task> send)
     {
         while (pending.TryPeek(out var item) && (item.Candidate is null || item.Candidate.Suppress is not null))
         {
             pending.Dequeue();
             if (item.Candidate?.Suppress != true)
-                await send(item.SessionId, item.Update.Update, item.Update.CapturePromptId);
+                await send(item.SessionId, item.Update.Update, item.Update.CapturePromptId, item.Update.Native);
         }
         if (pending.Count == 0) hold = null;
     }

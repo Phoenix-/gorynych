@@ -165,6 +165,52 @@ If the host has already evicted the following tail, the next read must
 report another gap. Until a producer proves such a cut, retain the previous
 checkpoint and leave recovery incomplete.
 
+### Live upstream tools and terminals
+
+For live tool and terminal updates from a negotiated v2 adapter, the adapter
+pairs the original patch with its compatibility update on the same host
+notification. The private parameter field `_meta["gorynych/nativeEntity"]`
+travels with that notification through steering and host sequencing. When
+there is no legacy representation (for example, output from a terminal
+without a tool), an empty internal session info update carries the patch.
+The conductor consumes that carrier without journaling or publishing it.
+
+Each attached v2 observer gets one projection of the native patch on its
+session route, subject to client capabilities and metadata filtering.
+The same rule applies to live arrivals buffered during replay handoff.
+This preserves explicit nulls, tool content chunks and terminal bytes,
+including CRLF and non-text output. A v1 observer still gets compatible
+tool snapshots and normalized text where available.
+
+The private field stays outside the journal. History import and replay
+from the compatibility journal cannot guarantee the original bytes or
+patch boundaries. This path does not install a recovery base.
+
+### Live upstream state
+
+The adapter carries the root state_update object in the existing private
+gorynych/upstreamForeground field. Its promptId binding is supplied by the
+adapter and stripped at the client boundary. The separate background
+inventory still supports legacy consumers and host resource accounting.
+The private host envelope is compatible with older readers that inspect
+only state, stopReason and error.
+
+For a negotiated v2 source, the feed admits the state under the same gate
+as the inventory change. This prevents a second notification pairing the
+new background list with the previous foreground. Existing prompt, adoption
+and steering checks still decide whether an idle outcome can be published.
+The live v2 projection preserves usage and provider metadata, including a
+metadata-only refresh. Each client receives its own filtered copy. During
+the replay handoff the bounded tail retains the frame's own inventory.
+No historical state row is appended.
+
+A later attachment receives current activity and work references without
+repeating the prior turn's stop reason or usage. Reconciliation on a host
+reattachment and old host envelopes still use the reduced state path.
+Local approval transitions, conductor-owned prompt outcomes and child
+associations keep their existing projections. This path needs no capture
+database or diagnostic observer.
+
 ### Full resume and the live tail
 
 ACP v2 [session setup](https://agentclientprotocol.com/protocol/v2/session-setup)
@@ -352,8 +398,8 @@ The adapter can expose `NativeSessionUpdate` observations to an in-process
 consumer. [V2ClientProjection](../src/Gorynych.Service/V2ClientProjection.cs)
 uses an explicit overload for this input. A native tool patch does not need
 a synthetic v1 tool start or reconstructed terminal content. History excludes
-live state. A terminal output chunk retains its original bytes. The deployed
-host protocol and the journal input still use the compatibility path.
+live state. A terminal output chunk retains its original bytes. The [live path](#live-upstream-tools-and-terminals) carries these patches
+alongside the compatibility update. Journal input remains compatible.
 
 The optional [host comparison stream](../src/Gorynych.Service/Hosts/NativeHostShadow.cs)
 uses the private host link. The host advertises `gorynych/nativeShadow` in
@@ -402,6 +448,31 @@ that snapshot. Explicit null or malformed rawOutput prevents fallback.
 Two additional trace cases use the content form through live delivery and
 replay with both writers and remove it during cold reconstruction.
 
+## Mixed steering and queued input
+
+[MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
+uses a scripted v2 producer over the host link with each journal writer.
+During an initial execution, Runtime submits insert-only `s1`, a client
+submits keyed `session/prompt` `q1` behind the turn gate, and Runtime
+submits insert-only `s2`. The producer emits idle and answers `s2` with
+`promptRequired`. A second client resumes with replay and retries `q1`
+while the first client remains attached. The test withholds the injected
+reply for `s1` until after resume.
+
+* The pending retry of `s1` returns uncertain. The settled retry returns
+  injected with the same message ID. There is one attempt for each steer.
+* Only the initial prompt and `q1` start executions. Both requests for
+  `q1` return the same message ID. Runtime never promotes `s2` to a prompt.
+* The live insertion result associates `s1` with the initial prompt in
+  this trace. Its publication precedes that prompt's end marker. The
+  journal may already contain `q1` when the deferred marker arrives.
+  Match ends by prompt ID. Row adjacency cannot establish ownership.
+
+This is a Runtime test for a future AHP projection. It does not exercise
+an AHP queue, disconnect the submitting client, or prove that the model
+consumed the accepted insertion. A receipt alone cannot recover the
+original execution binding after a restart.
+
 ## Combined trace and cutover decision
 
 [NativeTraceAcrossHostLossAndColdRebuild](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
@@ -419,7 +490,7 @@ taken before conversion.
 |---|---|---|---|
 | Tool and child | Live patches join the committed assignment. An attachment without history gets no historical tool | The two patches still identify the tool, child and assignment | The sparse transcript alone loses the edge. A recorded SpawnOrigin restores it for the original generation |
 | Background | The terminal is introduced before the first reference. Native idle closes the observed interval | The current monitor is still addressable | A replacement producer reports an empty list. No monitor is inferred from old history |
-| Content | Tool content expands on the compatibility path. The compaction delta appears once | Tool content and the single compaction delta survive | The producer omits both. Missing content cannot be reconstructed |
+| Content | The v2 observer receives one original tool chunk and one compaction delta | Tool content expands into a compatibility snapshot. The single compaction delta survives | The producer omits both. Missing content cannot be reconstructed |
 | Client Steer | A withheld reply leaves the service handoff pending | Observing history does not redispatch | Retaining receipts within the window returns the original ID and either injected or uncertain, including after host replacement |
 | Report Steer | A separate delivery claim is seeded after host replacement | No prior report is part of this replay | The same message ID and text give uncertain after dispatch alone and completed after durable settlement. The attempt ID survives in both cases |
 

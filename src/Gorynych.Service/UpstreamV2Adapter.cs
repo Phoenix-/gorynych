@@ -650,9 +650,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             ? steering?.OnIdentifiedUpdate(update, session.CanMatchSteerEcho)
             : steering?.OnRootUpdate(update, session.CanMatchSteerEcho, session.RememberSteerEcho);
         foreach (var projection in session.Updates(update, emitBackground: owner is null, projectSubagents,
-            ownerReopening, classifySteerChunk: candidate is not null))
+            ownerReopening, classifySteerChunk: candidate is not null, carryNative: batch is null))
         {
-            if (steering is null) await SendUpdateAsync(id, projection.Update, projection.CapturePromptId);
+            if (steering is null) await SendUpdateAsync(id, projection.Update, projection.CapturePromptId, projection.Native);
             else steering.Enqueue(id, projection, candidate);
         }
         if (steering is not null) await DrainSteeringAsync(steering);
@@ -660,11 +660,20 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         session.ObserveBoundary(update);
     }
 
-    Task SendUpdateAsync(string sessionId, JsonObject update, string? capturePromptId = null)
+    internal const string NativeEntity = "gorynych/nativeEntity";
+
+    Task SendUpdateAsync(string sessionId, JsonObject update, string? capturePromptId = null, JsonObject? native = null)
     {
         var parameters = new JsonObject { ["sessionId"] = sessionId, ["update"] = update };
         if (capturePromptId is not null)
             parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaBoundReportPrompt] = capturePromptId };
+        // Outer metadata travels with the numbered host notification. It never
+        // enters the journal, permissions or report capture as tool metadata.
+        if (native is not null)
+        {
+            if (parameters["_meta"] is not JsonObject meta) parameters["_meta"] = meta = [];
+            meta[NativeEntity] = native;
+        }
         return local.SendNotificationAsync(Update, parameters);
     }
 }
