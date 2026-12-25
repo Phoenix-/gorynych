@@ -7,6 +7,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
 {
     readonly string path;
     readonly long maxBytes;
+    readonly bool archiveReplacedViews;
 
     internal sealed class CapacityExceededException : IOException
     {
@@ -23,10 +24,12 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
         if (pages > maxBytes / size) throw new CapacityExceededException();
     }
 
-    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024)
+    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024,
+        bool archiveReplacedViews = true)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
         this.maxBytes = maxBytes;
+        this.archiveReplacedViews = archiveReplacedViews;
         this.path = path;
         using var db = StorageDatabase.Open(path);
         using var tx = db.BeginTransaction(deferred: false);

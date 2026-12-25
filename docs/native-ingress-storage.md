@@ -39,9 +39,10 @@ prove provenance.
 3. Otherwise compare the expected checkpoint with the durable checkpoint.
    Never regress on the same connection. A new connection can have a lower
    position. A stale writer must discard the snapshot on conflict.
-4. Save the previous checkpoint, original host and optional base in
+4. By default, save the previous checkpoint, original host and optional base in
    native_retired_views. Copy the old patches to native_retired_patches
-   under that view ID and remove them from the active tail. Returning to
+   under that view ID. Direct mode skips both copies. Both modes remove
+   the old patches from the active tail in the same transaction. Returning to
    the same GUID can reuse positions without overwriting the old recording.
 5. Write the new base and checkpoint, check the page budget again and
    commit. On failure, rollback covers the archive as well. After uncertain
@@ -126,9 +127,54 @@ another replacement.
 **Recommendation.** Keep read transactions short. Release the snapshot
 before waiting on a client or network. Treat retired views as optional
 diagnostics once a verified replacement has committed and any separate
-coordination obligations have been preserved. Prefer skipping archival
-for ordinary cache replacement in a future experiment. Bound opt-in
+coordination obligations have been preserved. Evaluate skipping archival
+for ordinary cache replacement as described below. Bound opt-in
 archives separately and reserve disk headroom for the WAL. Never use
 this policy to discard the active base, its uncovered tail, an incomplete
 observation needed for investigation, or delivery and settlement evidence.
 The pilot still retains archives and does not install bases automatically.
+
+## Direct replacement on 2026-12-25
+
+Pass `archiveReplacedViews: false` to the internal store constructor to
+skip both archive inserts when installing a verified cut. This choice
+applies to that writer instance. The default still archives. There is no
+service setting or schema change. Both paths use the same route fence,
+expected checkpoint, retry rules and page budget. Rollback restores the
+previous base, tail and checkpoint together. No existing archive, other
+scope or incomplete observation is purged. Reopening with another policy
+only affects future replacements.
+
+The same probe ran eight cycles per mode on separate copies of one newer
+8.14 MiB database. Its first 1,500 diagnostic batches occupied 3,428,899
+bytes. The changing cases alternate forward and reverse order of the
+payload inside the synthetic state to force a different snapshot at each
+replacement. Patch order stays fixed. The same timing and sampling limits
+as above apply. The two tables come from separate runs.
+
+| Mode | Database MiB | WAL MiB | DB file + WAL MiB | Median install ms | Median transaction ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Retain | 66.71 | 14.08 | 80.79 | 198 | 77 |
+| Direct | 15.12 | 7.16 | 22.29 | 64 | 19 |
+| Retain with pinned reader | 66.71 | 90.00 | 98.14 | 419 | 382 |
+| Direct with pinned reader | 15.12 | 37.91 | 46.05 | 70 | 18 |
+| Delete test archives after commit | 21.98 | 10.70 | 32.68 | 94 | 60 |
+| Retain with changing payload | 66.71 | 14.17 | 80.88 | 119 | 84 |
+| Direct with changing payload | 15.12 | 7.23 | 22.36 | 66 | 32 |
+
+The instrumented run includes a timing log write after commit in the
+whole-call measurement. A second run without instrumentation during the
+broader test suite reproduced the database and WAL sizes in all seven
+cases. With changing payloads the median install took 132 ms with retention
+and 72 ms with direct replacement.
+
+Direct replacement kept the smallest database even when the payload
+changed. The pinned case still grew a WAL larger than the logical
+database. Keep readers short and monitor disk headroom independently of
+the page budget. These file sizes do not measure cumulative device writes.
+Repeated payloads, scheduling and checkpoint timing affect latency.
+
+Prefer direct replacement for a disposable projection once the caller
+can prove coverage and keep coordination obligations independently.
+Retain archives when explicitly collecting diagnostic history. A new
+connection alone cannot certify that the old history is recoverable.

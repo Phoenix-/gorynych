@@ -61,7 +61,14 @@ internal sealed partial class SqliteNativeIngressStore
                 active.Connection == end.Connection && active.Position > end.Position)
                 return NativeCommitResult.Conflict;
 
-            if (actual != null) Retire(cmd);
+            if (actual != null)
+            {
+                if (archiveReplacedViews) Archive(cmd);
+                // Delete only the superseded tail. Existing archives and incomplete
+                // observations have their own lifetime, even in a cache-only run.
+                cmd.CommandText = "DELETE FROM native_patches WHERE adapter=$a AND root=$r";
+                cmd.ExecuteNonQuery();
+            }
             cmd.Parameters.AddWithValue("$snapshot", json);
             cmd.CommandText = """
                 INSERT INTO native_bases(adapter,root,connection,position,host,snapshot)
@@ -77,7 +84,7 @@ internal sealed partial class SqliteNativeIngressStore
         catch (SqliteException e) { throw new IOException("Native base install failed. Recheck the view before retry.", e); }
     }
 
-    static void Retire(SqliteCommand cmd)
+    static void Archive(SqliteCommand cmd)
     {
         cmd.CommandText = """
             INSERT INTO native_retired_views(adapter,root,connection,position,host,base_position,base_host,snapshot)
@@ -93,7 +100,6 @@ internal sealed partial class SqliteNativeIngressStore
                 host,session_id,owner,history,interval,patch)
             SELECT $view,after_position,next_position,ordinal,host,session_id,owner,history,interval,patch
             FROM native_patches WHERE adapter=$a AND root=$r;
-            DELETE FROM native_patches WHERE adapter=$a AND root=$r;
             """;
         cmd.ExecuteNonQuery();
     }

@@ -72,10 +72,12 @@ public sealed class SqliteNativeBaseTests
     }
 
     [TestMethod]
-    public void ReopenRestoresOrderedRowsAndEmptyAdvanceWithoutRewindingOnRetry()
+    [DataRow(true)]
+    [DataRow(false)]
+    public void ReopenRestoresOrderedRowsAndEmptyAdvanceWithoutRewindingOnRetry(bool archive)
     {
         var path = Database();
-        var store = new SqliteNativeIngressStore(path);
+        var store = new SqliteNativeIngressStore(path, archiveReplacedViews: archive);
         Assert.IsNull(store.ReadView(Scope));
         var connection = Guid.NewGuid();
         var route = Attach(store, connection);
@@ -99,7 +101,7 @@ public sealed class SqliteNativeBaseTests
         Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(Scope, At(connection, 15),
             new(At(connection, 16), false, []), "host"));
 
-        store = new(path);
+        store = new(path, archiveReplacedViews: archive);
         Assert.AreEqual(NativeCommitResult.Unchanged, store.InstallBase(Scope, route.Token, before.Checkpoint, cut, "host"));
         var view = store.ReadView(Scope)!;
         Assert.AreEqual(At(connection, 16), view.Checkpoint);
@@ -119,10 +121,12 @@ public sealed class SqliteNativeBaseTests
     }
 
     [TestMethod]
-    public void ReturningToSameConnectionKeepsRetiredPositionsAndDiagnosticsSeparate()
+    [DataRow(true)]
+    [DataRow(false)]
+    public void ReturningToSameConnectionKeepsRetiredPositionsAndDiagnosticsSeparate(bool archive)
     {
         var path = Database();
-        var store = new SqliteNativeIngressStore(path);
+        var store = new SqliteNativeIngressStore(path, archiveReplacedViews: archive);
         var a = Guid.NewGuid();
         var b = Guid.NewGuid();
         var other = new NativeScope("other", Scope.Root);
@@ -144,23 +148,25 @@ public sealed class SqliteNativeBaseTests
         }
         Assert.HasCount(1, store.ReadView(other)!.Tail);
         using var db = StorageDatabase.OpenReadOnly(path);
-        Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(snapshot) FROM native_retired_views"));
-        Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(DISTINCT view_id) FROM native_retired_patches WHERE next_position=2"));
+        Assert.AreEqual(archive ? 2L : 0L, StorageDatabase.Scalar(db, "SELECT count(snapshot) FROM native_retired_views"));
+        Assert.AreEqual(archive ? 2L : 0L, StorageDatabase.Scalar(db, "SELECT count(DISTINCT view_id) FROM native_retired_patches WHERE next_position=2"));
         Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_diagnostic_tail"));
     }
 
     [TestMethod]
-    public void FenceAndBudgetPrecedeNoOpAndCapacityRollbackKeepsTail()
+    [DataRow(true)]
+    [DataRow(false)]
+    public void FenceAndBudgetPrecedeNoOpAndCapacityRollbackKeepsTail(bool archive)
     {
         var path = Database();
-        var store = new SqliteNativeIngressStore(path);
+        var store = new SqliteNativeIngressStore(path, archiveReplacedViews: archive);
         var id = Guid.NewGuid();
         var first = Attach(store, id);
         var cut = Cut(id, 1);
         Assert.AreEqual(NativeCommitResult.Committed, store.InstallBase(Scope, first.Token, null, cut, "host"));
         var next = Attach(store, id);
         Assert.AreEqual(NativeCommitResult.Conflict, store.InstallBase(Scope, first.Token, null, cut, "host"));
-        var limited = new SqliteNativeIngressStore(path, 1);
+        var limited = new SqliteNativeIngressStore(path, 1, archive);
         Assert.ThrowsExactly<SqliteNativeIngressStore.CapacityExceededException>(() =>
             limited.InstallBase(Scope, next.Token, null, cut, "host"));
         Assert.AreEqual(NativeCommitResult.Committed, store.Bind(Scope, next.Token).TryCommit(Scope, cut.End,
@@ -170,12 +176,53 @@ public sealed class SqliteNativeBaseTests
             (long)StorageDatabase.Scalar(db, "PRAGMA page_count")!;
         var large = Cut(id, 3);
         large.Rows[0].Update["extra"] = new string('x', 128 * 1024);
-        limited = new(path, bytes + 32768);
+        limited = new(path, bytes + 32768, archive);
         Assert.ThrowsExactly<SqliteNativeIngressStore.CapacityExceededException>(() =>
             limited.InstallBase(Scope, next.Token, At(id, 2), large, "host"));
         Assert.AreEqual(cut.End, store.ReadView(Scope)!.Base!.End);
         Assert.HasCount(1, store.ReadView(Scope)!.Tail);
         Assert.AreEqual(0L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_retired_views"));
+    }
+
+    [TestMethod]
+    public void DirectReplacementPreservesOldArchivesAndRollsBackOnCheckpointFailure()
+    {
+        var path = Database();
+        var store = new SqliteNativeIngressStore(path);
+        var id = Guid.NewGuid();
+        var route = Attach(store, id);
+        var writer = store.Bind(Scope, route.Token);
+        Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(Scope, null,
+            new(At(id, 1), false, [State()]), "host"));
+        Assert.AreEqual(NativeCommitResult.Committed,
+            store.InstallBase(Scope, route.Token, At(id, 1), Cut(id, 2), "host"));
+        Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(Scope, At(id, 2),
+            new(At(id, 3), false, [State()]), "host"));
+
+        var direct = new SqliteNativeIngressStore(path, archiveReplacedViews: false);
+        using var db = StorageDatabase.Open(path);
+        StorageDatabase.Execute(db, """
+            CREATE TRIGGER no_archive BEFORE INSERT ON native_retired_views
+            BEGIN SELECT RAISE(ABORT,'unexpected archive'); END;
+            CREATE TRIGGER no_patch_archive BEFORE INSERT ON native_retired_patches
+            BEGIN SELECT RAISE(ABORT,'unexpected patch archive'); END;
+            CREATE TRIGGER fault BEFORE UPDATE ON native_checkpoints
+            BEGIN SELECT RAISE(ABORT,'checkpoint fault'); END;
+            """);
+        NativeCommitResult Replace() => direct.InstallBase(Scope, route.Token, At(id, 3), Cut(id, 4), "host");
+        Assert.ThrowsExactly<IOException>(() => Replace());
+        var prior = new SqliteNativeIngressStore(path).ReadView(Scope)!;
+        Assert.AreEqual(At(id, 2), prior.Base!.End);
+        Assert.AreEqual(At(id, 3), prior.Checkpoint);
+        Assert.HasCount(1, prior.Tail);
+        StorageDatabase.Execute(db, "DROP TRIGGER fault");
+        Assert.AreEqual(NativeCommitResult.Committed, Replace());
+        var current = new SqliteNativeIngressStore(path).ReadView(Scope)!;
+        Assert.AreEqual(At(id, 4), current.Base!.End);
+        Assert.AreEqual(current.Base.End, current.Checkpoint);
+        Assert.IsEmpty(current.Tail);
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT position FROM native_retired_views"));
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT next_position FROM native_retired_patches"));
     }
 
     [TestMethod]
@@ -202,10 +249,12 @@ public sealed class SqliteNativeBaseTests
     }
 
     [TestMethod]
-    public async Task ReadersNeverMixAdjacentViews()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ReadersNeverMixAdjacentViews(bool archive)
     {
         var path = Database();
-        var store = new SqliteNativeIngressStore(path);
+        var store = new SqliteNativeIngressStore(path, archiveReplacedViews: archive);
         var reader = new SqliteNativeIngressStore(path);
         var id = Guid.NewGuid();
         var route = Attach(store, id);

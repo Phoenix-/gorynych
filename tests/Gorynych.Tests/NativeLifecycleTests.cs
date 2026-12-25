@@ -45,8 +45,12 @@ public sealed class NativeLifecycleTests
         NativeIngress.Cursor At(long position) => new(id, scope.Root, position);
         var state = patches[^1].Update.DeepClone().AsObject();
         state["sample"] = new JsonArray(patches.Select(p => p.Update["sample"]!.DeepClone()).ToArray());
+        var reversed = patches[^1].Update.DeepClone().AsObject();
+        reversed["sample"] = new JsonArray(patches.AsEnumerable().Reverse()
+            .Select(p => p.Update["sample"]!.DeepClone()).ToArray());
         var snapshot = new NativeSessionUpdate(scope.Root, null, state);
-        foreach (var mode in new[] { "retain", "pinned", "prune" })
+        foreach (var mode in new[] { "retain", "direct", "pinned", "direct-pinned", "prune",
+                     "direct-changing", "retain-changing" })
         {
             var path = Path.Combine(TestDirs.New(), "copy.db");
             try { Measure(mode, path); }
@@ -60,13 +64,14 @@ public sealed class NativeLifecycleTests
         void Measure(string mode, string path)
         {
             using (var dest = StorageDatabase.Open(path)) original.BackupDatabase(dest);
-            var store = new SqliteNativeIngressStore(path);
+            bool archive = !mode.StartsWith("direct", StringComparison.Ordinal);
+            var store = new SqliteNativeIngressStore(path, archiveReplacedViews: archive);
             var route = new NativeRouteChange(scope, null, id);
             Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(route));
             var writer = store.Bind(scope, route.Token);
             using var db = StorageDatabase.Open(path);
             using var reader = StorageDatabase.OpenReadOnly(path);
-            using var pin = mode == "pinned" ? reader.BeginTransaction(deferred: true) : null;
+            using var pin = mode is "pinned" or "direct-pinned" ? reader.BeginTransaction(deferred: true) : null;
             if (pin != null) StorageDatabase.Scalar(reader, "SELECT count(*) FROM native_checkpoints", pin);
             long Bytes() => (long)StorageDatabase.Scalar(db, "PRAGMA page_size")! *
                 (long)StorageDatabase.Scalar(db, "PRAGMA page_count")!;
@@ -78,7 +83,8 @@ public sealed class NativeLifecycleTests
                 var end = At((previous?.Position ?? 0) + patches.Count);
                 Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(scope, previous,
                     new(end, false, patches), "test"));
-                var cut = new NativeIngress.HostCut(At(end.Position + 1), [snapshot]);
+                var payload = mode.EndsWith("-changing", StringComparison.Ordinal) && i % 2 == 0 ? reversed : state;
+                var cut = new NativeIngress.HostCut(At(end.Position + 1), [snapshot with { Update = payload }]);
                 var timer = Stopwatch.StartNew();
                 Assert.AreEqual(NativeCommitResult.Committed, store.InstallBase(scope, route.Token, end, cut, "test"));
                 timer.Stop();
@@ -101,21 +107,21 @@ public sealed class NativeLifecycleTests
                 var view = store.ReadView(scope)!;
                 Assert.AreEqual(previous, view.Checkpoint);
                 Assert.IsEmpty(view.Tail);
-                Assert.IsTrue(JsonNode.DeepEquals(state, view.Base!.Rows.Single().Update));
+                Assert.IsTrue(JsonNode.DeepEquals(payload, view.Base!.Rows.Single().Update));
             }
             pin?.Commit();
-            if (mode == "retain")
+            if (mode is "retain" or "direct")
             {
                 var end = At(previous!.Value.Position + patches.Count);
                 Assert.AreEqual(NativeCommitResult.Committed, writer.TryCommit(scope, previous,
                     new(end, false, patches), "test"));
-                var limited = new SqliteNativeIngressStore(path, Bytes());
+                var limited = new SqliteNativeIngressStore(path, Bytes(), archive);
                 var oversized = snapshot.Update.DeepClone().AsObject();
-                // Even a small corpus must require more pages than the free list.
+                // Direct replacement can reuse the deleted tail as well as free pages.
                 var free = (long)StorageDatabase.Scalar(db, "PRAGMA freelist_count")!;
                 Assert.IsLessThanOrEqualTo(4096L, free, "Use a compact sample database for the capacity probe.");
                 var page = (long)StorageDatabase.Scalar(db, "PRAGMA page_size")!;
-                oversized["padding"] = new string('x', checked((int)((free + 2) * page)));
+                oversized["padding"] = new string('x', checked((int)((free + 2) * page + 12 * 1024 * 1024)));
                 var rejected = new NativeIngress.HostCut(At(end.Position + 1), [new(scope.Root, null, oversized)]);
                 Assert.ThrowsExactly<SqliteNativeIngressStore.CapacityExceededException>(() =>
                     limited.InstallBase(scope, route.Token, end, rejected, "test"));
