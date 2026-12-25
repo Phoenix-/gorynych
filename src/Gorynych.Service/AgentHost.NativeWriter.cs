@@ -23,6 +23,11 @@ public sealed partial class AgentHost
         readonly SqliteNativeIngressStore store;
         readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
         INativeIngressStore bound = null!;
+        Guid token;
+        // Only the single background loop uses these. Strict ReceiveAsync
+        // always starts at the durable recovery checkpoint.
+        NativeIngress.Cursor? tail;
+        long? tailEnd;
         internal Task Completion { get; private set; } = Task.CompletedTask;
 
         NativeWriter(AgentHost host, string root, HostLink link, SqliteNativeIngressStore store)
@@ -74,6 +79,7 @@ public sealed partial class AgentHost
                 finally { writer.Completion = writer.RevokeAsync(change.Token); }
                 if (afterRegistration != null) await afterRegistration();
                 ct.ThrowIfCancellationRequested();
+                writer.token = change.Token;
                 writer.bound = store.Bind(writer.scope, change.Token);
                 published = writer.Current();
                 return published ? writer : null;
@@ -90,18 +96,50 @@ public sealed partial class AgentHost
             store.ChangeRoute(new(scope, token, null));
         }
 
-        internal async Task<NativeCommitResult?> ReceiveAsync(CancellationToken ct,
+        internal Task<NativeCommitResult?> ReceiveAsync(CancellationToken ct,
+            Func<Task>? beforeCommit = null) => PullAsync(ct, false, beforeCommit);
+
+        async Task<NativeCommitResult?> PullAsync(CancellationToken ct, bool diagnostic,
             Func<Task>? beforeCommit = null)
         {
             ct.ThrowIfCancellationRequested();
             if (!Current()) return null;
-            var expected = bound.ReadCheckpoint(scope);
-            var batch = await NativeHostRead.ReadAsync(host, link, scope.Root, expected, ct);
-            if (batch is null || !Current()) return null;
-            if (batch.Gap) return NativeCommitResult.Gap;
-            if (beforeCommit != null) await beforeCommit();
-            ct.ThrowIfCancellationRequested();
-            return bound.TryCommit(scope, expected, batch, link.HostId!);
+            var expected = diagnostic && tail is { } segment
+                ? segment with { Position = tailEnd ?? segment.Position }
+                : bound.ReadCheckpoint(scope);
+            while (true)
+            {
+                var batch = await NativeHostRead.ReadAsync(host, link, scope.Root, expected, ct);
+                if (batch is null || !Current()) return null;
+                if (!batch.Gap)
+                {
+                    if (beforeCommit != null) await beforeCommit();
+                    ct.ThrowIfCancellationRequested();
+                    if (!diagnostic || tail is not { } boundary)
+                        return bound.TryCommit(scope, expected, batch, link.HostId!);
+                    var result = store.AppendTail(scope, token, boundary, tailEnd, batch, link.HostId!);
+                    if (result == NativeCommitResult.Committed) tailEnd = batch.Next.Position;
+                    return result;
+                }
+                if (!diagnostic) return NativeCommitResult.Gap;
+                // A pull can race the resume response. Wait only within the
+                // current attempt timeout. No successful response, no segment.
+                if (batch.ResumePending)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+                    if (!Current()) return null;
+                    continue;
+                }
+                if (batch.DiagnosticAfter is not long start ||
+                    expected is { } prior && prior.Connection == batch.Next.Connection && prior.Position >= start)
+                    return NativeCommitResult.Gap;
+                var origin = new NativeIngress.Cursor(batch.Next.Connection, scope.Root, start);
+                tailEnd = store.ReadTailEnd(scope, origin);
+                tail = origin;
+                expected = origin with { Position = tailEnd ?? start };
+                ServiceLog.Info($"native capture {host.Name} {SessionJournal.FileNameFor(scope.Root)} incomplete tail after {start}");
+                // Repull from replay_complete, never from the gap high-water mark.
+            }
         }
 
         internal enum Stop { Cancelled, Detached, InvalidResponse, Gap, Conflict, Capacity, Timeout }
@@ -132,7 +170,7 @@ public sealed partial class AgentHost
                         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         attempt.CancelAfter(timeout);
                         NativeCommitResult? result;
-                        try { result = await ReceiveAsync(attempt.Token); }
+                        try { result = await PullAsync(attempt.Token, true); }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
                         {
                             return Stop.Timeout;

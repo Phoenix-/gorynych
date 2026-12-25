@@ -221,8 +221,36 @@ public sealed partial class ClientV2FaceTests
         Assert.IsNotNull(tail);
         Assert.AreEqual("idle", (string?)tail.Updates.Single().Update["state"]);
         Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(host, Session, store, ct));
-        Assert.AreEqual(before, new SqliteNativeIngressStore(path).ReadCheckpoint(new(name, Session)));
+        var scope = new NativeScope(name, Session);
+        await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Session, store, null, ct);
+        Assert.IsNotNull(writer);
+        Assert.AreEqual(NativeCommitResult.Gap, await writer.ReceiveAsync(ct));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var run = writer.RunAsync(TimeSpan.FromMilliseconds(15), TimeSpan.FromSeconds(5), stop.Token);
+        await LinkHarness.Until(() => store.ReadTailEnd(scope, replay.End) == tail.Next.Position,
+            "first observed suffix").WaitAsync(ct);
+        await host.RouteOf(Session)!.Rpc.SendRequestAsync("session/load", new JsonObject
+        {
+            ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+        }, ct);
+        var second = ingress.ReadReplay(Session);
+        Assert.IsNotNull(second);
+        Assert.AreNotEqual(replay.End, second.End);
+        await LinkHarness.Until(() => store.ReadTailEnd(scope, second.End) == second.End.Position + 1,
+            "second observed suffix").WaitAsync(ct);
+        stop.Cancel();
+        Assert.AreEqual(AgentHost.NativeWriter.Stop.Cancelled, await run.WaitAsync(ct));
+        Assert.AreEqual(before, new SqliteNativeIngressStore(path).ReadCheckpoint(scope));
         using var db = StorageDatabase.Open(path);
+        Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(DISTINCT resume_position) FROM native_diagnostic_tail"));
+        Assert.AreEqual(2L, StorageDatabase.Scalar(db, """
+            SELECT count(*) FROM native_diagnostic_tail t, json_each(t.rows_json) r
+            WHERE t.incomplete=1 AND json_extract(r.value,'$.update.state')='idle'
+            """));
+        Assert.AreEqual(0L, StorageDatabase.Scalar(db, """
+            SELECT count(*) FROM native_diagnostic_tail t, json_each(t.rows_json) r
+            WHERE json_extract(r.value,'$.history')=1
+            """));
         Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
     }
 

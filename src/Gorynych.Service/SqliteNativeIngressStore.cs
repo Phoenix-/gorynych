@@ -38,6 +38,14 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
                 position INTEGER NOT NULL CHECK(position >= 0), host TEXT NOT NULL,
                 PRIMARY KEY(adapter,root));
+            CREATE TABLE IF NOT EXISTS native_diagnostic_tail(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
+                resume_position INTEGER NOT NULL CHECK(resume_position > 0),
+                after_position INTEGER NOT NULL CHECK(after_position >= resume_position),
+                next_position INTEGER NOT NULL CHECK(next_position >= after_position),
+                host TEXT NOT NULL, incomplete INTEGER NOT NULL CHECK(incomplete = 1),
+                rows_json TEXT NOT NULL,
+                PRIMARY KEY(adapter,root,connection,resume_position,next_position));
             CREATE TABLE IF NOT EXISTS native_patches(
                 adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
                 after_position INTEGER NOT NULL, next_position INTEGER NOT NULL,
@@ -107,7 +115,10 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             using var tx = db.BeginTransaction(deferred: false);
             if (!MayWrite(db, tx, scope, token, next.Connection)) return NativeCommitResult.Conflict;
             if (Read(db, tx, scope) != expected) return NativeCommitResult.Conflict;
-            if (batch.Gap) return NativeCommitResult.Gap;
+            // A successful post-resume read is still partial. Even a caller
+            // that accidentally pairs it with an empty checkpoint cannot
+            // promote this suffix into the ordinary patch stream.
+            if (batch.Gap || batch.DiagnosticAfter != null) return NativeCommitResult.Gap;
             if (next == expected) return NativeCommitResult.Unchanged;
 
             using var cmd = db.CreateCommand();
