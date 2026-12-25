@@ -301,6 +301,7 @@ await using var conductor = new Conductor(new ConductorOptions
     DefaultAgent = options.DefaultAgent,
     OfferedAgents = options.Agents,
     PeerTurnReplies = options.PeerTurnReplies,
+    NativeCapture = options.NativeCapture,
     JournalShadow = options.JournalShadow,
     AcpV2 = options.AcpV2,
     SessionDefaults = sessionDefaults,
@@ -483,6 +484,8 @@ static async Task<int> HostCommand(CommandLine line)
     AgentInstance agent;
     try
     {
+        if (options.NativeCapture && adapter is UpstreamV2Adapter { PrefersV2: true } upstream)
+            upstream.Ingress = new NativeIngress(4096, 4 * 1024 * 1024);
         agent = await adapter.StartAsync(CancellationToken.None);
     }
     catch (Exception e)
@@ -496,6 +499,7 @@ static async Task<int> HostCommand(CommandLine line)
             ?? throw new IOException("no conductor on the host pipe");
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
+        Ingress = (adapter as UpstreamV2Adapter)?.Ingress,
         Shadow = (adapter as UpstreamV2Adapter)?.Shadow,
         ReportStore = ReportStore.ForDataDirectory(data),
         NativeReportSession = id => SessionStorage.ReadForHost(data, id),

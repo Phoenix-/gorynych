@@ -21,6 +21,7 @@
     "acpV2": { "type": "boolean", "default": true, "description": "Enable the ACP v2 client face." },
     "upstreamAcpV2": { "default": ["codex-acp"], "description": "Upstream adapters offered v2; false disables it.", "oneOf": [{ "type": "boolean" }, { "type": "array", "minItems": 1, "items": { "enum": ["claude-acp", "codex-acp"] } }] },
     "noChannel": { "type": "boolean" },
+    "nativeCapture": { "type": "boolean", "default": false, "description": "Capture hosted upstream ACP v2 patches in a separate diagnostic database." },
     "journalShadow": { "type": "boolean", "default": false, "description": "Write v1 primary records and a v2 diagnostic copy. When disabled, write only v2 primary records." },
     "noPeers": { "type": "boolean" },
     "ompExecutable": { "$ref": "#/$defs/text" },

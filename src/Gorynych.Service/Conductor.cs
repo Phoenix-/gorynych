@@ -41,6 +41,7 @@ public sealed class ConductorOptions
     /// existing session is loaded or resumed. Null means none.
     /// </summary>
     internal SessionDefaults? SessionDefaults { get; init; }
+    public bool NativeCapture { get; init; }
     public bool JournalShadow { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
@@ -294,6 +295,8 @@ public sealed partial class Conductor : IAsyncDisposable
         ReconcileSpawnParentNotices();
         StartupReportRecovery = Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); });
         Track(StartupReportRecovery);
+        if (options.NativeCapture && options.Hosts is not null)
+            nativeCapture = Task.Run(() => CaptureNativeAsync(options.DataDirectory, cleanupStop.Token));
         foreach (var session in recoveredHeldSpawns.Keys)
             if (store.Get(session)?.Hold is null) QueueRecoveredHeldSpawn(session);
     }
@@ -7323,6 +7326,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
+        if (nativeCapture is not null) await nativeCapture;
         try { await Task.WhenAll(autoTitleTasks.Keys).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) { ServiceLog.Warn($"generated titles at exit: {e.Message}"); }
         try { await Task.WhenAll(cleanups.Keys).WaitAsync(TimeSpan.FromSeconds(5)); }

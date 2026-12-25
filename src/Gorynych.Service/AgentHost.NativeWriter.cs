@@ -10,6 +10,7 @@ public sealed partial class AgentHost
 
     void InvalidateRouteLocked(string root, HostLink link)
     {
+        captureAttempts?.Remove(root);
         if (nativeWriters?.Remove(root, out var writer) == true) writer.End();
         conductor.InvalidateBackgroundEvidence(root, link.Rpc);
     }
@@ -45,13 +46,14 @@ public sealed partial class AgentHost
         // different predecessor after an await, including after a lost response.
         internal static async Task<NativeWriter?> OpenAsync(AgentHost host, string root,
             SqliteNativeIngressStore store, Guid? predecessor, CancellationToken ct,
-            Func<Task>? afterRegistration = null)
+            Func<Task>? afterRegistration = null, object? captureAttempt = null)
         {
             ct.ThrowIfCancellationRequested();
             NativeWriter writer;
             Guid connection;
             lock (host.linksGate)
             {
+                if (captureAttempt != null && host.captureAttempts?.GetValueOrDefault(root) != captureAttempt) return null;
                 if (host.RouteOf(root) is not { NativeRead: true, HostId.Length: > 0 } link) return null;
                 if (link.NativeConnectionId is not Guid id || id == Guid.Empty) return null;
                 connection = id;
@@ -107,12 +109,15 @@ public sealed partial class AgentHost
 
         // Transfer ownership of this attachment to one worker. Never schedule
         // a new pull while another is outstanding or retry a stale decision.
-        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct)
+        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct, TimeSpan? idleLimit = null)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(interval, TimeSpan.FromMilliseconds(1));
             ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.FromMilliseconds(1));
             ArgumentOutOfRangeException.ThrowIfGreaterThan(interval, TimeSpan.FromMilliseconds(int.MaxValue));
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, TimeSpan.FromMilliseconds(int.MaxValue));
+            var ceiling = idleLimit ?? interval;
+            ArgumentOutOfRangeException.ThrowIfLessThan(ceiling, interval);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(ceiling, TimeSpan.FromMilliseconds(int.MaxValue));
             if (Interlocked.Exchange(ref started, 1) != 0)
                 throw new InvalidOperationException("Native diagnostic worker already started");
             // Even pre-cancelled owners must release their reservation.
@@ -120,6 +125,7 @@ public sealed partial class AgentHost
             {
                 try
                 {
+                    var wait = interval;
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -137,12 +143,16 @@ public sealed partial class AgentHost
                             case NativeCommitResult.Conflict: return Stop.Conflict;
                             case null: return Current() ? Stop.InvalidResponse : Stop.Detached;
                             case NativeCommitResult.Committed:
-                            case NativeCommitResult.Unchanged: break;
+                                wait = interval;
+                                break;
+                            case NativeCommitResult.Unchanged:
+                                wait = TimeSpan.FromTicks(Math.Min(ceiling.Ticks, wait.Ticks * 2));
+                                break;
                             default: throw new InvalidDataException("Unexpected native commit result");
                         }
                         attempt.CancelAfter(Timeout.InfiniteTimeSpan);
                         using var pause = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        var delay = Task.Delay(interval, pause.Token);
+                        var delay = Task.Delay(wait, pause.Token);
                         if (await Task.WhenAny(ended.Task, delay) == ended.Task)
                         {
                             pause.Cancel();

@@ -94,10 +94,29 @@ revocation and fresh registration while the host stays alive.
 
 ## Background capture experiment
 
-Only tests open the writer and transfer it to NativeWriter.RunAsync. Start
-one task per explicitly selected attachment on a dedicated diagnostic
-database. The first pull is immediate. Each later pull waits for the previous
-commit and the requested interval. The worker runs off the RPC reader.
+Enable `--native-capture` or `"nativeCapture": true` only for an
+isolated service with its own pipe and data directory. This opt-in flag
+changes launch arguments for hosted upstream v2 adapters. New hosts keep
+a window of 4,096 entries or 4 MiB per connection, whichever fills first.
+Older hosts without a negotiated connection ID are skipped. The conductor
+continues to use its normal journal for replay and recovery.
+
+[Discovery](../src/Gorynych.Service/Conductor.NativeCapture.cs) scans once
+per second and starts at most one new root per adapter per scan, up to 16
+active readers overall. Short-lived routes can be missed. Each route gets
+one attempt until it is removed. Look for `native capture` in the service
+log for starts and stop reasons. The first eligible route creates
+`native-capture.db` in the service data directory. This file contains
+conversation content, including tool inputs and outputs. Session deletion
+does not purge it. Keep the directory private. Shut down the isolated
+instance before copying or retiring the entire capture, including any WAL
+and shared memory files. Remove the flag or settings key before relaunch,
+especially before running an older build. Hosts must exit to release
+their retained windows.
+
+The owner transfers each writer to NativeWriter.RunAsync. The first pull is immediate. Each later pull waits for the previous
+commit and a one-second pause. Each unchanged result doubles the pause
+up to five seconds. A commit resets it. The request timeout is ten seconds. The worker runs off the RPC reader.
 Cancellation wakes an idle worker and route removal interrupts the pause.
 A pull already in progress has a cooperative timeout. Synchronous SQLite
 work can finish after cancellation, so always reread the durable checkpoint.
@@ -123,5 +142,26 @@ this experiment.
 [Worker tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeWriter.cs)
 cover capacity, reopen with a larger budget, cancellation, detach and gap.
 [Storage tests](../tests/Gorynych.Tests/SqliteNativeIngressTests.cs) race
-two roots for space that fits just one batch. Production scheduling, disk
-headroom monitoring and any public InstallBase API remain out of scope.
+two roots for space that fits just one batch. Disk headroom monitoring and any public InstallBase API remain out of scope.
+
+## Local pilot, 2026-12-25
+
+Phoenix-PC, Release build, separate Windows pipe and data folder per run,
+hosted codex-acp 2.17.0-gorynych.1, two short prompts per verification
+session, no tools. The bridge used ACP v1 and the upstream host negotiated
+v2. With capture off no diagnostic database appeared.
+
+Both verification sessions stored 23 patches through position 23. Ordered
+agent chunks reproduced both client responses exactly. Both databases
+occupied 248 KiB including schema for approximately 3.7 KB of patch JSON.
+After graceful shutdown both route tokens were inactive. This measures a
+small initial database and says little about sustained growth or gap rates.
+
+In separate 15.3-second idle samples after one prompt, cumulative CPU time
+across the three persistent Gorynych processes (service, host and bridge)
+increased by less than timer resolution with capture off, 0.344 seconds
+with a fixed one-second interval and 0.141 seconds with adaptive polling.
+Only processes present at both sample boundaries were counted. The final
+sample overlapped other tests. This is a smoke measurement, not an isolated
+benchmark. A second prompt after idle was captured successfully. Measure
+several active roots and large tool results before wider use.

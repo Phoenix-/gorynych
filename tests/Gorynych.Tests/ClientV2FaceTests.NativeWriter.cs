@@ -9,7 +9,7 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    async Task WithNativeRouteAsync(Func<AgentHost, NativeIngress, Func<string, Task>, CancellationToken, Task> test)
+    async Task WithNativeRouteAsync(Func<AgentHost, NativeIngress, Func<string, Task>, CancellationToken, Task> test, string? captureDirectory = null)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -22,8 +22,8 @@ public sealed partial class ClientV2FaceTests
         }));
         var ingress = new NativeIngress(4, 512 * 1024);
         var adapter = new V2Upstream(agent, ingress: ingress);
-        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
-        var data = TestDirs.New();
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress, NativeCapture = captureDirectory != null };
+        var data = captureDirectory ?? TestDirs.New();
         var service = HostTests.Next(data, hosts, null, adapter);
         Task Emit(string json) => agent.Current!.Rpc.SendNotificationAsync("session/update",
             new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
@@ -174,4 +174,25 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(start, db.ReadCheckpoint(scope));
             Assert.IsNull(db.ReadRoute(scope)!.Value.Connection);
         });
+
+    [TestMethod]
+    public async Task NativeReadOptInDiscoversHostAndRevokesOnShutdown()
+    {
+        var dir = TestDirs.New();
+        var path = Path.Combine(dir, "native-capture.db");
+        var scope = new NativeScope("claude-acp", Session);
+        await WithNativeRouteAsync(async (_, ingress, emit, ct) =>
+        {
+            await emit("""{"sessionUpdate":"plan_removed"}""");
+            await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "first patch").WaitAsync(ct);
+            var expected = ingress.Read(Session).Next;
+            await LinkHarness.Until(() => File.Exists(path), "automatic database").WaitAsync(ct);
+            var db = new SqliteNativeIngressStore(path);
+            await LinkHarness.Until(() => db.ReadCheckpoint(scope) == expected, "automatic capture").WaitAsync(ct);
+            Assert.AreEqual(expected.Connection, db.ReadRoute(scope)?.Connection);
+        }, dir);
+        Assert.IsNull(new SqliteNativeIngressStore(path).ReadRoute(scope)!.Value.Connection);
+        using var check = StorageDatabase.OpenReadOnly(path);
+        Assert.AreEqual(1L, StorageDatabase.Scalar(check, "SELECT count(*) FROM native_patches"));
+    }
 }

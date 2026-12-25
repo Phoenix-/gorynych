@@ -91,7 +91,7 @@ and negotiated v2. Reject responses naming a different connection. An
 older host without the field cannot establish a bound SQLite writer.
 Conductor reattachment preserves this ID but requires a fresh writer
 token. The SQLite experiment checks the token before accepting a batch
-or a base, including idempotent retries. Tests explicitly request a
+or a base, including idempotent retries. The optional native capture worker requests a
 [diagnostic writer](native-cut-storage.md#binding-a-diagnostic-writer-to-a-host-attachment).
 It becomes available only after durable registration. Removing the host
 route automatically starts revocation.

@@ -32,6 +32,7 @@ internal sealed class CommandLine
         new("--no-channel", OptionKind.Flag, true, true, "Disable Claude channels"),
         new("--no-peers", OptionKind.Flag, true, true, "Disable peer tools"),
         new("--no-peer-turn-replies", OptionKind.Flag, true, true, "Disable peer turn results"),
+        new("--native-capture", OptionKind.Flag, true, true, "Capture hosted upstream ACP v2 patches for diagnostics"),
         new("--journal-shadow", OptionKind.Flag, true, false, "Write a v1 primary journal and a v2 diagnostic copy"),
         new("--acp-v2", OptionKind.Flag, true, false, "Enable ACP v2"),
         new("--upstream-acp-v2", OptionKind.OptionalList, true, true, "Enable ACP v2 for upstream adapters"),
