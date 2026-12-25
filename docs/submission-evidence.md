@@ -220,3 +220,88 @@ keep the steer unresolved, do not resend it, and treat a proven terminal
 failure as a separate outcome. Before enabling this policy, provide a
 visible resolution path for unresolved entries to avoid exhausting the
 bounded queue.
+
+## Native provider probes (2026-12-25)
+
+### Claude
+
+Five isolated Windows runs used the TypeScript Agent SDK 0.3.355, its
+Claude Code 2.1.355 and Haiku 5.5. The producer was real. The test drove
+the SDK directly to observe events before ACP conversion. No service
+instance or adapter installation was changed.
+
+Start a streaming query with partial messages and replay-user-messages.
+Give the initial user message p a UUID and ask for one Bash sleep of five
+seconds. On the assistant tool call, enqueue two identical user messages
+s1 and s2 with distinct client UUIDs and priority next. This matches the
+[adapter's submission path](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L605)
+outside an open permission request. Interrupt either at the second queued
+lifecycle event or at the first requesting status listing both UUIDs.
+The [adapter's cancel path](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L852)
+sets cancelQueued to true. Plain interrupt is a separate control.
+
+The result column lists SDK user_message_uuids. The last column counts
+only the two steer IDs, ignoring the original prompt and synthetic
+interrupt messages. In four runs a new candidate adapter process per
+session performed ACP v2 _session/read and then session/resume from the
+start. Both reads agreed with the SDK history on those IDs.
+
+| Interrupt | Native observations | Result and UUIDs | Steer IDs in ACP history |
+| --- | --- | --- | --- |
+| None | Both started and completed | success, completed [p,s1,s2] | s1, s2 |
+| Queued, cancelQueued | Both explicitly listed in cancelled, both cleared_on_cancel | aborted_tools [p] | neither |
+| Requesting, cancelQueued | Neither listed in cancelled or still_queued, both lifecycle cancelled | aborted_streaming [p,s1,s2] | s1, s2 |
+| Queued, plain | Both still_queued, then started together in a later cycle | aborted_tools [p], then success, completed [s1,s2] | s2 only |
+| Requesting, plain | Neither still_queued, both lifecycle cancelled | aborted_streaming [p,s1,s2] | SDK saw both, ACP not tested |
+
+Both the uninterrupted and aborted streaming runs persisted a
+queued_command attachment with source_uuid and a queue-operation remove
+with commandUuid and reason absorbed_mid_turn for **each** steer. Both
+also reported requesting with all three UUIDs. These facts identify the
+fold into the conversation. They cannot establish successful processing.
+The successful fold and both interrupted folds also recorded an
+api-request whose tail referenced a message blob containing two copies
+of the probe marker. The successful run had assistant records with
+requestRef matching that request ID. Neither interrupted fold did.
+This is a diagnostic cross-check on synthetic content. The private
+request log is not a storage dependency or a source of identity.
+
+The ordinary interrupt control also shows why binding a steer to the
+execution open at submission can be wrong. The harness started a later
+cycle without another client prompt.
+
+The [adapter's result handler](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L1494)
+already reads the UUID list for local tracking. The replayed ACP user
+rows do not carry that result evidence. SDK 0.3.355 declarations describe
+a bounded list (up to 64) including folded prompts. Absence, the singular
+representative UUID, and a bare list on an error cannot settle the batch.
+
+**Candidate for an adapter experiment.** For plain user input, evaluate
+an actual successful completed model cycle with an explicit UUID list
+and a matching outstanding submission in the same producer session.
+Exclude placeholder results, local commands, aborts and errors. Treat
+each listed UUID independently. A shared result ID alone would collide
+under the storage rule above. Keep the association with the service
+attempt across a restart before relying on such evidence. Confirm a
+model exchange after the fold before treating this as provider processing.
+The test did not establish semantic attention or instruction following.
+The model returned a count of one in the successful two-UUID case.
+
+An explicit cancellation receipt for a still-queued input is a candidate
+for a terminal delivery failure. A lifecycle cancelled event after a fold
+does not establish that the input never arrived. Until a trusted adapter
+reports the distinction, retain uncertainty and suppress retries. No
+new runtime authority or wire extension is enabled by these observations.
+
+### Codex
+
+The Runtime investigation and a separate source check of codex-acp
+[8128d32](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAcpServer.ts#L4104)
+show that the extension can return injected before insertion. Its
+[interruption test](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/__tests__/CodexACPAgent/steering-v2.test.ts#L138)
+models injected followed by interruption without a user item. A matching
+clientId on a user item establishes insertion. Neither that item nor the
+turn ID supplies individual processing evidence. Leave the claim handed
+or unresolved as appropriate. Silence cannot establish a drop. This
+comparison is based on the adapter contract and tests, without a new
+live Codex run.
