@@ -448,6 +448,44 @@ that snapshot. Explicit null or malformed rawOutput prevents fallback.
 Two additional trace cases use the content form through live delivery and
 replay with both writers and remove it during cold reconstruction.
 
+## Evidence of steering consumption (#207)
+
+Keep a successful handoff in `Handed`. A lost reply can leave `Claimed`
+in the hosted queue or `Pending` in a standalone receipt. None of these
+states authorizes another send. Starting a queued turn resolves a different
+question. It cannot settle an earlier steer.
+
+| Source | Individual evidence | Runtime decision |
+| --- | --- | --- |
+| Codex [app-server](https://developers.openai.com/codex/app-server/) and [codex-acp 2.17.0-gorynych.1](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAcpServer.ts#L4117) | `turn/steer` acknowledges a turn ID. The extension can return the allocated client message ID before the matching user item appears. | Keep the ID for correlation. No per-input consumption receipt identified. |
+| Claude SDK 0.3.355, Haiku 5.5, [adapter candidate](https://github.com/Phoenix-/claude-agent-acp/blob/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b/src/v2/session.ts#L1497) | A successful, completed live SDK result explicitly listing the submitted UUID is a candidate for provider completion. The adapter uses the list internally. | No individual completion evidence reaches Runtime over this ACP path. Keep the candidate disabled. |
+
+The Codex [interruption test](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/__tests__/CodexACPAgent/steering-v2.test.ts#L140)
+models `injected` followed by interruption before a matching user item.
+A matching item identifies a recorded input. Missing items cannot establish
+a drop. This conclusion comes from the pinned contract and source review.
+
+The Claude SDK probe used two identical priority-next messages during a
+running tool. The following observations came from the storage investigation.
+
+* Normal completion listed both UUIDs in the successful result.
+* Cancelling both while queued left both UUIDs absent from replay.
+* Cancelling after `requesting` produced cancelled lifecycle events and an
+  `aborted_streaming` result listing both UUIDs. Both appeared in resume and
+  session read, with the same `absorbed_mid_turn` evidence as success.
+* Interrupting without cancelling queued input left both queued. A later
+  success listed both UUIDs while replay exposed only the second.
+
+Before enabling a Claude source, require a trusted live result, a successful
+completed disposition, explicit UUID membership and an unambiguous binding
+to the original session, attempt and service message. Exclude placeholders,
+interrupted or dropped cycles, and fallback attribution when the list is
+absent. Repeated evidence must be idempotent. Verify each member separately
+even for identical text. This would establish provider completion only.
+It cannot prove that the model understood or followed the instruction.
+Until then, retain unresolved input and provide a user resolution path
+before activating a bounded queue.
+
 ## Mixed steering and queued input
 
 [MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
