@@ -28,7 +28,7 @@ internal sealed partial class SessionFeed
             try
             {
                 ct.ThrowIfCancellationRequested();
-                if (Retired || !Clients().Contains(client) || published(scope) != view.Checkpoint) return false;
+                if (Retired || !Clients().Contains(client) || !view.CoversPublication(published(scope))) return false;
                 lock (clientsGate) replayTails.Add(client, tail);
             }
             finally { gate.Release(); }
