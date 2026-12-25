@@ -78,11 +78,12 @@ internal sealed partial class SessionFeed
     // Retain the published rows because a later compaction or replacement can remove
     // them from disk. Store bounded JSON text once, shared by the interested replays.
     void BufferReplayTail(JsonNode update, JsonObject? model, bool history = false, ClientConnection? except = null,
-        bool? v2 = null, bool nonIdleOnly = false, Func<ClientConnection, bool>? noticeTo = null, string? nativeTarget = null)
+        bool? v2 = null, bool nonIdleOnly = false, Func<ClientConnection, bool>? noticeTo = null, string? nativeTarget = null,
+        bool represented = false)
     {
         // A service-owned input or an imported compatibility row cannot
         // be reconstructed from the native stream alone.
-        if (nativeTarget is null && v2 != false && (history || v2 is null && noticeTo is null))
+        if (!represented && nativeTarget is null && v2 != false && (history || v2 is null && noticeTo is null))
             BreakPublication();
         lock (clientsGate)
         {

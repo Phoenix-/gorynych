@@ -446,8 +446,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0], hostSeq) : null;
                 if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
+                var represented = RememberNativeInput(model, steer: true);
                 for (var index = 0; index < blocks.Count; index++)
-                    BufferReplayTail(blocks[index], model[index] as JsonObject, except: except);
+                    BufferReplayTail(blocks[index], model[index] as JsonObject, except: except, represented: represented);
                 foreach (var client in PublishingClients())
                     if (client.IsV2 || !ReferenceEquals(client, except))
                         for (var index = 0; index < blocks.Count; index++)
@@ -1522,8 +1523,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             for (var index = 0; index < blocks.Count; index++)
                 RememberConductorStart(blocks[index], model[index] as JsonObject);
             remember();
+            var represented = RememberNativeInput(model, steer: false);
             for (var index = 0; index < blocks.Count; index++)
-                BufferReplayTail(blocks[index], model[index] as JsonObject);
+                BufferReplayTail(blocks[index], model[index] as JsonObject, represented: represented);
             foreach (var client in PublishingClients())
                 for (var index = 0; index < blocks.Count; index++)
                     if (!await SendUpdateAsync(client, blocks[index], model[index] as JsonObject)) break;
@@ -1602,7 +1604,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 alreadyPublished = true;
             }
             alreadyPublished |= legacyOnly && !historical;
-            BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null);
+            var control = nativeFrontier != null && root && !historical && stateSource is null &&
+                UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
+                (endingPrompt is not null || update["title"] is JsonValue) &&
+                model is not null && V2ClientProjection.Update(model, history: true) is null;
+            BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null, represented: control);
             foreach (var client in PublishingClients())
                 if (client.IsV2 ? !alreadyPublished : !ReferenceEquals(client, except))
                     await SendUpdateAsync(client, outgoing, model);
@@ -2208,7 +2214,14 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (conductorForegroundPrompt is not { } prompt || publishedForegroundEnd == prompt ||
                     !HasSteeringInFlight || !ReferenceEquals(source, V2CurrentRoute?.Invoke()) ||
                     UpdateMetadata.Text(snapshot["promptId"]) != prompt ||
-                    UpdateMetadata.Text(snapshot["stopReason"]) is null or "" or "none") return;
+                    UpdateMetadata.Text(snapshot["stopReason"]) is null or "" or "none")
+                {
+                    // The conductor publishes the terminal state. This source step
+                    // contributes no history and cannot settle an execution.
+                    if (negotiated && publication is not null && nativeInputs.Length != 0 &&
+                        ReferenceEquals(source, V2CurrentRoute?.Invoke())) Published(publication);
+                    return;
+                }
                 publishedForegroundEnd = prompt;
             }
             upstreamForegroundSource = source;
@@ -2353,6 +2366,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     await SendProjectedV2Async(client, entity.DeepClone().AsObject(), target,
                         history: false, snapshot: false, batch: null, native: true);
             Published(publication);
+            if (nativeFrontier != null) nativeEntities++;
         }
         catch { BreakPublication(); throw; }
     }

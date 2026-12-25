@@ -1931,6 +1931,23 @@ public sealed partial class Conductor : IAsyncDisposable
                 host.IsUpstreamV2(source) && !feed.IsHistoryImport(source);
             var publication = root is null && options.AcpV2 && @params["_meta"]?[NativePublication.Key] is JsonObject step
                 && !feed.IsHistoryImport(source) ? host.BindPublication(sessionId, source, step) : null;
+            var binding = @params["_meta"]?[NativePublication.PromptBinding] as JsonObject;
+            if ((binding != null || publication != null) && root is null && options.AcpV2 &&
+                UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
+                @params["_meta"]?[UpstreamV2Connection.NativeEntity] is null &&
+                update["_meta"]?[GorynychProtocol.MetaUpstreamForeground] is null &&
+                host.IsUpstreamV2(source))
+            {
+                if (source is { IsClosed: false } && !feed.IsHistoryImport(source) &&
+                    (update["_meta"]?[GorynychProtocol.MetaHostSeq] is not JsonValue seq ||
+                     seq.TryGetValue<string>(out var value) && feed.TakeFromHost(value)))
+                {
+                    var route = binding != null && Guid.TryParseExact(UpdateMetadata.Text(binding["connection"]), "D", out var guid)
+                        ? host.PublicationRoute(sessionId, source, guid) : null;
+                    await feed.ObserveNativeInputAsync(publication, route, binding);
+                }
+                return;
+            }
             JsonObject? nativeEntity = null;
             if (@params["_meta"]?[UpstreamV2Connection.NativeEntity] is JsonObject entity && host.IsUpstreamV2(source))
             {
