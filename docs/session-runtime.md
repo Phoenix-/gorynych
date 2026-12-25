@@ -113,6 +113,25 @@ It also checks an empty advancing batch, replacement connection ID and
 eviction. Production launches still have no window, checkpoint store or
 automatic snapshot fetch. The diagnostic observer is independent.
 
+### Recovery after a gap
+
+The [SQLite experiment](native-ingress-storage.md) tests atomic acceptance
+in a separate database. Automatic base installation remains disabled.
+A gap cursor is a high-water mark with no evidence of state at that point.
+
+A future base must cover the selected root, routed entities and their
+dependencies at an exact upstream position. Verify the source is still
+current at installation. The expected checkpoint can belong to the old
+connection. The snapshot and replacement cursor must belong to the same
+new stream. Never move backwards within one connection.
+
+Install the base, separate the old patches from its new tail and update
+the checkpoint in one transaction. Repeating an identical installation
+at the same cut is a no-op. A different snapshot at that cut conflicts.
+If the host has already evicted the following tail, the next read must
+report another gap. Until a producer proves such a cut, retain the previous
+checkpoint and leave recovery incomplete.
+
 ### Implemented comparison path
 
 The adapter can expose `NativeSessionUpdate` observations to an in-process
