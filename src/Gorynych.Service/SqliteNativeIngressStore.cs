@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
 namespace Gorynych.Service;
 
 // Experiment only. No production activation, migration or base installation.
-internal sealed class SqliteNativeIngressStore : INativeIngressStore
+internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
 {
     readonly string path;
 
@@ -13,6 +13,9 @@ internal sealed class SqliteNativeIngressStore : INativeIngressStore
         using var db = StorageDatabase.Open(path);
         using var tx = db.BeginTransaction(deferred: false);
         StorageDatabase.Execute(db, """
+            CREATE TABLE IF NOT EXISTS native_routes(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, token TEXT NOT NULL, connection TEXT,
+                PRIMARY KEY(adapter,root));
             CREATE TABLE IF NOT EXISTS native_checkpoints(
                 adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
                 position INTEGER NOT NULL CHECK(position >= 0), host TEXT NOT NULL,
@@ -54,7 +57,10 @@ internal sealed class SqliteNativeIngressStore : INativeIngressStore
     }
 
     public NativeCommitResult TryCommit(NativeScope scope, NativeIngress.Cursor? expected,
-        NativeIngress.Batch batch, string hostId)
+        NativeIngress.Batch batch, string hostId) => Commit(scope, expected, batch, hostId, null);
+
+    NativeCommitResult Commit(NativeScope scope, NativeIngress.Cursor? expected,
+        NativeIngress.Batch batch, string hostId, Guid? token)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -81,6 +87,7 @@ internal sealed class SqliteNativeIngressStore : INativeIngressStore
         {
             using var db = StorageDatabase.Open(path);
             using var tx = db.BeginTransaction(deferred: false);
+            if (!MayWrite(db, tx, scope, token, next.Connection)) return NativeCommitResult.Conflict;
             if (Read(db, tx, scope) != expected) return NativeCommitResult.Conflict;
             if (batch.Gap) return NativeCommitResult.Gap;
             if (next == expected) return NativeCommitResult.Unchanged;

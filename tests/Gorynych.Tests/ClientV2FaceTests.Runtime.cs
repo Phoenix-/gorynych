@@ -307,8 +307,12 @@ public sealed partial class ClientV2FaceTests
             // A second independent reader persists its checkpoint before the conductor restart.
             var dbPath = Path.Combine(TestDirs.New(), "ingress.db");
             var durable = new SqliteNativeIngressStore(dbPath);
-            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
-            Assert.AreEqual(lost.Next, durable.ReadCheckpoint(new(name, Session)));
+            var scope = new NativeScope(name, Session);
+            var original = new NativeRouteChange(scope, null, ingress.Read(Session).Next.Connection);
+            Assert.AreEqual(NativeCommitResult.Committed, durable.ChangeRoute(original));
+            var previousWriter = durable.Bind(scope, original.Token);
+            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, previousWriter, ct));
+            Assert.AreEqual(lost.Next, durable.ReadCheckpoint(scope));
             var store = new CheckpointStore(new(name, Session), service.Agent(name).RouteOf(Session)!.HostId!);
             Task<NativeCommitResult?> Receive() => NativeHostRead.ReceiveAsync(service.Agent(name), Session, store, ct);
             store.FailBefore = true;
@@ -331,9 +335,14 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty((await Pull(retry.Next))!.Updates);
             Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
             durable = new SqliteNativeIngressStore(dbPath);
-            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            var current = new NativeRouteChange(scope, original.Token, ingress.Read(Session).Next.Connection);
+            Assert.AreEqual(NativeCommitResult.Committed, durable.ChangeRoute(current));
+            Assert.AreEqual(NativeCommitResult.Conflict, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, previousWriter, ct));
+            Assert.AreEqual(lost.Next, durable.ReadCheckpoint(scope));
+            var writer = durable.Bind(scope, current.Token);
+            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, writer, ct));
             Assert.AreEqual(retry.Next, durable.ReadCheckpoint(new(name, Session)));
-            Assert.AreEqual(NativeCommitResult.Unchanged, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(NativeCommitResult.Unchanged, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, writer, ct));
             using (var db = StorageDatabase.Open(dbPath))
             {
                 Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
@@ -376,7 +385,7 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty(gap.Updates);
 
             // A readable suffix after the reported high-water mark cannot repair the missing prefix.
-            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, writer, ct));
             await Emit("""{"sessionUpdate":"future","tail":true}""");
             await LinkHarness.Until(() => ingress.Read(Session, gap.Next).Updates.Any(
                 r => (bool?)r.Update["tail"] == true), "post-gap tail").WaitAsync(ct);
@@ -385,7 +394,8 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(suffix.Gap);
             Assert.IsTrue((bool?)suffix.Updates.Last().Update["tail"] == true);
             durable = new SqliteNativeIngressStore(dbPath);
-            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            writer = durable.Bind(scope, current.Token);
+            Assert.AreEqual(NativeCommitResult.Gap, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, writer, ct));
             Assert.AreEqual(retry.Next, durable.ReadCheckpoint(new(name, Session)));
             using (var check = StorageDatabase.OpenReadOnly(dbPath))
                 Assert.AreEqual(2L, StorageDatabase.Scalar(check, "SELECT count(*) FROM native_patches"));

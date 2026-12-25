@@ -43,8 +43,6 @@ public sealed class NativeCutStorageTests
             Store = new(Path);
             using var db = StorageDatabase.Open(Path);
             StorageDatabase.Execute(db, """
-                CREATE TABLE test_source(adapter TEXT, root TEXT, connection TEXT, attachment TEXT,
-                    PRIMARY KEY(adapter,root));
                 CREATE TABLE test_base(adapter TEXT, root TEXT, connection TEXT, position INTEGER, state TEXT,
                     PRIMARY KEY(adapter,root));
                 """);
@@ -56,15 +54,14 @@ public sealed class NativeCutStorageTests
 
         public Guid Attach(NativeIngress stream)
         {
-            var id = Guid.NewGuid();
-            using var db = StorageDatabase.Open(Path);
-            using var cmd = db.CreateCommand();
-            cmd.CommandText = "INSERT OR REPLACE INTO test_source VALUES('test','root',$c,$id)";
-            cmd.Parameters.AddWithValue("$c", stream.Read("root").Next.Connection.ToString("D"));
-            cmd.Parameters.AddWithValue("$id", id.ToString("D"));
-            cmd.ExecuteNonQuery();
-            return id;
+            var change = new NativeRouteChange(Scope, Store.ReadRoute(Scope)?.Token,
+                stream.Read("root").Next.Connection);
+            Assert.AreEqual(NativeCommitResult.Committed, Store.ChangeRoute(change));
+            Writer = Store.Bind(Scope, change.Token);
+            return change.Token;
         }
+
+        public INativeIngressStore Writer { get; private set; } = null!;
 
         public NativeCommitResult Install(NativeIngress.Cursor? expected, Cut cut)
         {
@@ -75,15 +72,11 @@ public sealed class NativeCutStorageTests
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
             cmd.Parameters.AddWithValue("$c", cut.At.Connection.ToString("D"));
-            cmd.Parameters.AddWithValue("$id", cut.Attachment.ToString("D"));
             cmd.Parameters.AddWithValue("$p", cut.At.Position);
             cmd.Parameters.AddWithValue("$state", cut.State);
 
-            cmd.CommandText = """
-                SELECT 1 FROM test_source WHERE adapter='test' AND root='root'
-                    AND connection=$c AND attachment=$id
-                """;
-            if (cmd.ExecuteScalar() is null) return NativeCommitResult.Conflict;
+            if (!SqliteNativeIngressStore.MayWrite(db, tx, Scope, cut.Attachment, cut.At.Connection))
+                return NativeCommitResult.Conflict;
 
             cmd.CommandText = """
                 SELECT state FROM test_base WHERE adapter='test' AND root='root'
@@ -146,7 +139,7 @@ public sealed class NativeCutStorageTests
         Add("""{"sessionUpdate":"agent_message","messageId":"m","content":[]}""");
         Add("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"first"}}""");
         var first = stream.Read("root");
-        Assert.AreEqual(NativeCommitResult.Committed, lab.Store.TryCommit(Scope, null, first, "host"));
+        Assert.AreEqual(NativeCommitResult.Committed, lab.Writer.TryCommit(Scope, null, first, "host"));
         for (int i = 0; i < 10; i++) Add("""{"sessionUpdate":"state_update","state":"running","background":[]}""");
         Assert.IsTrue(stream.Read("root", first.Next).Gap);
         var snapshot = stream.Capture("root");
@@ -160,7 +153,7 @@ public sealed class NativeCutStorageTests
         var checkpoint = reopened.ReadCheckpoint(Scope);
         Assert.AreEqual(snapshot.End, checkpoint);
         var tail = stream.Read("root", checkpoint);
-        Assert.AreEqual(NativeCommitResult.Committed, reopened.TryCommit(Scope, checkpoint, tail, "host"));
+        Assert.AreEqual(NativeCommitResult.Committed, reopened.Bind(Scope, cut.Attachment).TryCommit(Scope, checkpoint, tail, "host"));
         Assert.AreEqual(NativeCommitResult.Unchanged, lab.Install(first.Next, cut));
         using var db = StorageDatabase.OpenReadOnly(lab.Path);
         var restored = JsonNode.Parse((string)StorageDatabase.Scalar(db, "SELECT state FROM test_base")!)!.AsArray();
@@ -179,7 +172,7 @@ public sealed class NativeCutStorageTests
         var attachment = lab.Attach(producer);
         producer.Add("root", "a");
         var first = producer.Stream.Read("root");
-        Assert.AreEqual(NativeCommitResult.Committed, lab.Store.TryCommit(Scope, null, first, "host"));
+        Assert.AreEqual(NativeCommitResult.Committed, lab.Writer.TryCommit(Scope, null, first, "host"));
         var other = new NativeScope("other", "root");
         Assert.AreEqual(NativeCommitResult.Committed, lab.Store.TryCommit(other, null, first, "other-host"));
         producer.Add("child", "b");
@@ -196,7 +189,7 @@ public sealed class NativeCutStorageTests
         Assert.AreEqual(NativeCommitResult.Conflict, lab.Install(cut.At, cut with { State = "{}" }));
         Assert.AreEqual(cut.State, lab.Rebuild());
         var tail = producer.Stream.Read("root", cut.At);
-        Assert.AreEqual(NativeCommitResult.Committed, reopened.TryCommit(Scope, cut.At, tail, "host"));
+        Assert.AreEqual(NativeCommitResult.Committed, reopened.Bind(Scope, cut.Attachment).TryCommit(Scope, cut.At, tail, "host"));
         Assert.AreEqual(NativeCommitResult.Unchanged, lab.Install(first.Next, cut));
         Assert.AreEqual(tail.Next, reopened.ReadCheckpoint(Scope));
         Assert.AreEqual(producer.Capture(attachment).State, lab.Rebuild());
@@ -239,7 +232,7 @@ public sealed class NativeCutStorageTests
         lab.Install(null, start);
         producer.Add("child", "retained");
         var batch = producer.Stream.Read("root", start.At);
-        lab.Store.TryCommit(Scope, start.At, batch, "host");
+        lab.Writer.TryCommit(Scope, start.At, batch, "host");
         var previous = lab.Rebuild();
         producer.Add("root", "pending");
         using var db = StorageDatabase.Open(lab.Path);
@@ -264,7 +257,7 @@ public sealed class NativeCutStorageTests
         for (int i = 0; i < 3; i++) producer.Add("child", "x");
         lab.Install(null, start);
         var gap = producer.Stream.Read("root", start.At);
-        Assert.AreEqual(NativeCommitResult.Gap, lab.Store.TryCommit(Scope, start.At, gap, "host"));
+        Assert.AreEqual(NativeCommitResult.Gap, lab.Writer.TryCommit(Scope, start.At, gap, "host"));
         Assert.AreEqual(start.At, lab.Store.ReadCheckpoint(Scope));
         Assert.AreEqual(NativeCommitResult.Committed, lab.Install(start.At, producer.Capture(id)));
         Assert.AreEqual(producer.Capture(id).State, lab.Rebuild());
@@ -283,7 +276,7 @@ public sealed class NativeCutStorageTests
         producer.Add("child", "two");
         var replacement = producer.Capture(id);
         var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var a = Task.Run(async () => { await go.Task; return lab.Store.TryCommit(Scope, start.At, tail, "host"); });
+        var a = Task.Run(async () => { await go.Task; return lab.Writer.TryCommit(Scope, start.At, tail, "host"); });
         var b = Task.Run(async () => { await go.Task; return lab.Install(start.At, replacement); });
         go.SetResult();
         var outcomes = await Task.WhenAll(a, b);
@@ -296,7 +289,7 @@ public sealed class NativeCutStorageTests
     }
 
     [TestMethod]
-    public void CheckpointAloneCannotFenceADelayedTailAcrossReattachment()
+    public void SameCursorAfterReattachmentRejectsOldTailAndBase()
     {
         var lab = new Lab();
         var producer = new Producer();
@@ -304,18 +297,18 @@ public sealed class NativeCutStorageTests
         var original = producer.Capture(first);
         lab.Install(null, original);
         producer.Add("root", "arrived on the first attachment");
+        var oldWriter = lab.Writer;
         var delayed = producer.Stream.Read("root", original.At);
         var staleCut = producer.Capture(first);
         var current = lab.Attach(producer);
         Assert.AreEqual(NativeCommitResult.Conflict, lab.Install(original.At, staleCut));
 
-        // Negative control. The caller selected the old link and checked it
-        // before reattachment. The experimental patch store sees only a cursor.
-        Assert.AreEqual(NativeCommitResult.Committed, lab.Store.TryCommit(Scope, original.At, delayed, "old"));
-        Assert.AreEqual(delayed.Next, lab.Store.ReadCheckpoint(Scope));
+        Assert.AreEqual(NativeCommitResult.Conflict, oldWriter.TryCommit(Scope, original.At, delayed, "old"));
+        Assert.AreEqual(NativeCommitResult.Conflict, lab.Install(original.At, original));
+        Assert.AreEqual(original.At, lab.Store.ReadCheckpoint(Scope));
+        Assert.AreEqual(original.State, lab.Rebuild());
         var verified = producer.Capture(current);
-        Assert.AreEqual(NativeCommitResult.Conflict, lab.Install(original.At, verified));
-        Assert.AreEqual(NativeCommitResult.Committed, lab.Install(delayed.Next, verified));
+        Assert.AreEqual(NativeCommitResult.Committed, lab.Install(original.At, verified));
         Assert.AreEqual(verified.State, lab.Rebuild());
     }
 
