@@ -206,12 +206,17 @@ public sealed partial class ClientV2FaceTests
             try
             {
                 await using var service = HostTests.Next(data, hosts, null, adapter);
+                if (replacement) await service.SweepDraftsAsync();
                 await using var client = await TestClient.ConnectAsync(service, "test");
                 if (!replacement)
                 {
                     await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
                         new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
                             Meta = new JsonObject { [GorynychProtocol.MetaAgent] = scope.Adapter } });
+                    // This fixture injects the old turn directly into ingress, bypassing
+                    // normal prompt promotion. A durable session must survive draft cleanup
+                    // whether the first client disconnects before shutdown or afterwards.
+                    Assert.IsNotNull(service.Store.Update(Session, scope.Adapter, r => r.Draft = false, durable: true));
                     ingress.Append(new(Session, null, JsonNode.Parse(message.Replace("new-id", "old-id"))!.AsObject()));
                     for (int i = 0; i < 10; i++) ingress.Append(new(Session, null, JsonNode.Parse(idle)!.AsObject()));
                 }
