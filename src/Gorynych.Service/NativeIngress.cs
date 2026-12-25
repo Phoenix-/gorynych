@@ -4,6 +4,19 @@ using System.Text.Json.Nodes;
 
 namespace Gorynych.Service;
 
+internal readonly record struct NativeScope(string Adapter, string Root);
+internal enum NativeCommitResult { Committed, Unchanged, Conflict, Gap }
+
+internal interface INativeIngressStore
+{
+    NativeIngress.Cursor? ReadCheckpoint(NativeScope scope);
+
+    // Compare expected and commit the entire batch with Next atomically.
+    // A conflict invalidates the batch. A gap requires an independent base.
+    NativeCommitResult TryCommit(NativeScope scope, NativeIngress.Cursor? expected,
+        NativeIngress.Batch batch, string hostId);
+}
+
 /// <summary>One adapter connection, before compatibility conversion. A cursor
 /// only describes this retained window. It cannot acknowledge durable delivery.</summary>
 internal sealed class NativeIngress

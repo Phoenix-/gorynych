@@ -88,18 +88,30 @@ The ordinary host report and compatibility replay cursors are unchanged.
 A missing route, unsupported host or invalid response yields no batch.
 An explicit gap needs a new base before the returned cursor can be used.
 
-Acknowledgement is cumulative and consumer-owned. Pass the next cursor
-only after accepting the entire batch. Reads never delete rows. Repeating
-a read after losing the response can include newer rows. If the consumer
-commits effects it must also persist the cursor atomically or deduplicate
-the effects. These reads alone do not provide exactly-once processing.
+Acknowledgement is cumulative and consumer-owned. Reads never delete rows.
+Each NativeHostRead.ReceiveAsync attempt reads the checkpoint for the local
+adapter and root from INativeIngressStore. It pulls once from the selected
+host link and passes that link's host ID as provenance. No route or invalid
+reply yields no batch. A gap leaves the checkpoint untouched.
 
-The restart test discards a reply, keeps the prior cursor in the fixture,
-restarts the conductor, emits a patch while offline and reattaches to the
-same host. It checks both patches, an empty acknowledged tail and eviction.
-The fixture supplies the bound window to the adapter and host. Production
-launches still have no window, checkpoint store or automatic snapshot fetch.
-The diagnostic observer is independent.
+TryCommit must compare the exact expected cursor with stored state and
+commit the complete batch and next cursor in one transaction. Null expected
+requires an absent checkpoint. A conflict discards the entire response.
+Retry from a fresh checkpoint and a new host read, including after an I/O
+exception where the transaction may already have committed. A gap needs
+a separately proven base. No retry loop runs on the RPC reader.
+
+An unchanged cursor with no rows is a no-op. A later position with no rows
+still advances the checkpoint because other roots share the stream.
+Preserve the batch range and row ordinals within the root. Subtracting the
+row count from the end position cannot reconstruct global event positions.
+
+The restart fixture uses a test store and the actual host RPC. It drops a
+reply, fails before commit, restarts the conductor, emits while disconnected,
+and loses a commit response. Two readers then race on the longer stream.
+It also checks an empty advancing batch, replacement connection ID and
+eviction. Production launches still have no window, checkpoint store or
+automatic snapshot fetch. The diagnostic observer is independent.
 
 ### Implemented comparison path
 

@@ -9,10 +9,30 @@ internal static class NativeHostRead
 {
     internal const string Key = "gorynych/nativeRead";
 
-    internal static async Task<NativeIngress.Batch?> ReadAsync(AgentHost host, string root,
+    // One attempt. A retry after conflict, cancellation or uncertain I/O starts
+    // here again and reads a new batch from the durable checkpoint.
+    internal static async Task<NativeCommitResult?> ReceiveAsync(AgentHost host, string root,
+        INativeIngressStore store, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (host.RouteOf(root) is not { NativeRead: true, HostId: { Length: > 0 } hostId } link) return null;
+        var scope = new NativeScope(host.Name, root);
+        var expected = store.ReadCheckpoint(scope);
+        var batch = await ReadAsync(host, link, root, expected, ct);
+        if (batch is null) return null;
+        if (batch.Gap) return NativeCommitResult.Gap;
+        ct.ThrowIfCancellationRequested();
+        return store.TryCommit(scope, expected, batch, hostId);
+    }
+
+    internal static Task<NativeIngress.Batch?> ReadAsync(AgentHost host, string root,
+        NativeIngress.Cursor? after, CancellationToken ct) =>
+        host.RouteOf(root) is { NativeRead: true } link ? ReadAsync(host, link, root, after, ct)
+            : Task.FromResult<NativeIngress.Batch?>(null);
+
+    static async Task<NativeIngress.Batch?> ReadAsync(AgentHost host, HostLink link, string root,
         NativeIngress.Cursor? after, CancellationToken ct)
     {
-        if (host.RouteOf(root) is not { NativeRead: true } link) return null;
         if (after is { } cursor && cursor.Root != root) throw new ArgumentException("Wrong cursor route", nameof(after));
         var request = new JsonObject { ["root"] = root };
         if (after is { } previous)

@@ -162,6 +162,47 @@ public sealed partial class ClientV2FaceTests
         CollectionAssert.AreEqual(Transitions(nativeView).Skip(1).ToArray(), Transitions(next.Rows));
     }
 
+    sealed class CheckpointStore(NativeScope scope, string hostId) : INativeIngressStore
+    {
+        readonly object gate = new();
+        internal NativeIngress.Cursor? Saved;
+        internal readonly List<NativeSessionUpdate> Rows = [];
+        internal bool FailBefore, FailAfter;
+        internal Barrier? ConcurrentReads;
+
+        public NativeIngress.Cursor? ReadCheckpoint(NativeScope key)
+        {
+            Assert.AreEqual(scope, key);
+            NativeIngress.Cursor? snapshot;
+            lock (gate) snapshot = Saved;
+            if (ConcurrentReads is { } barrier)
+                Assert.IsTrue(barrier.SignalAndWait(TimeSpan.FromSeconds(5)));
+            return snapshot;
+        }
+
+        public NativeCommitResult TryCommit(NativeScope key, NativeIngress.Cursor? expected,
+            NativeIngress.Batch batch, string source)
+        {
+            Assert.AreEqual(scope, key);
+            Assert.AreEqual(hostId, source);
+            Assert.IsFalse(batch.Gap);
+            lock (gate)
+            {
+                if (FailBefore) throw new IOException("before commit");
+                if (Saved != expected) return NativeCommitResult.Conflict;
+                if (expected == batch.Next)
+                {
+                    Assert.IsEmpty(batch.Updates);
+                    return NativeCommitResult.Unchanged;
+                }
+                Rows.AddRange(batch.Updates);
+                Saved = batch.Next;
+                if (FailAfter) throw new IOException("reply lost");
+                return NativeCommitResult.Committed;
+            }
+        }
+    }
+
     [TestMethod]
     public async Task NativeReadRetriesAfterConductorRestartWithoutShadow()
     {
@@ -199,6 +240,13 @@ public sealed partial class ClientV2FaceTests
             var lost = await Pull(baseline.Next);
             Assert.IsNotNull(lost);
             Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(patch), lost.Updates.Single().Update));
+            var store = new CheckpointStore(new(name, Session), service.Agent(name).RouteOf(Session)!.HostId!);
+            Task<NativeCommitResult?> Receive() => NativeHostRead.ReceiveAsync(service.Agent(name), Session, store, ct);
+            store.FailBefore = true;
+            await Assert.ThrowsExactlyAsync<IOException>(() => Receive());
+            Assert.IsNull(store.Saved);
+            Assert.IsEmpty(store.Rows);
+            store.FailBefore = false;
             await HostTests.RestartAsync(service);
             await HostTests.GoneAsync(service, null, hosts);
             await Emit("""{"sessionUpdate":"future","blocks":[null,1]}""");
@@ -213,8 +261,36 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual("future", (string?)retry.Updates[1].Update["sessionUpdate"]);
             Assert.IsEmpty((await Pull(retry.Next))!.Updates);
             Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
+            store.FailAfter = true;
+            await Assert.ThrowsExactlyAsync<IOException>(() => Receive());
+            store.FailAfter = false;
+            Assert.AreEqual(retry.Next, store.Saved);
+            Assert.HasCount(2, store.Rows);
+            await Emit(patch);
+            await LinkHarness.Until(() => ingress.Read(Session, retry.Next).Updates.Count == 1, "longer tail").WaitAsync(ct);
+            using var barrier = new Barrier(2);
+            store.ConcurrentReads = barrier;
+            var results = await Task.WhenAll(Task.Run(Receive, ct), Task.Run(Receive, ct));
+            store.ConcurrentReads = null;
+            Assert.HasCount(1, results.Where(r => r == NativeCommitResult.Committed));
+            Assert.HasCount(1, results.Where(r => r == NativeCommitResult.Conflict));
+            Assert.AreEqual(NativeCommitResult.Unchanged, await Receive());
+            Assert.HasCount(3, store.Rows);
+            var prior = store.Saved!.Value;
+            ingress.Append(new("other", null, new() { ["sessionUpdate"] = "future" }));
+            Assert.AreEqual(NativeCommitResult.Committed, await Receive());
+            Assert.HasCount(3, store.Rows);
+            Assert.AreEqual(prior.Position + 1, store.Saved!.Value.Position);
+            var committed = store.Saved.Value;
+            store.Saved = committed with { Connection = Guid.NewGuid() };
+            Assert.AreEqual(NativeCommitResult.Gap, await Receive());
+            Assert.AreNotEqual(committed, store.Saved);
+            store.Saved = committed;
             for (var i = 0; i < 5; i++) await Emit(patch);
-            await LinkHarness.Until(() => ingress.Read(Session, retry.Next).Gap, "eviction").WaitAsync(ct);
+            await LinkHarness.Until(() => ingress.Read(Session, committed).Gap, "eviction").WaitAsync(ct);
+            Assert.AreEqual(NativeCommitResult.Gap, await Receive());
+            Assert.AreEqual(committed, store.Saved);
+            Assert.HasCount(3, store.Rows);
             var gap = await Pull(retry.Next);
             Assert.IsNotNull(gap);
             Assert.IsTrue(gap.Gap);
