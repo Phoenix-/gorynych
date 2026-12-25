@@ -28,7 +28,9 @@ public sealed partial class ClientV2FaceTests
     public async Task NativeTraceAcrossHostLossAndColdRebuild(bool versioned, bool settled, bool acknowledged, bool late,
         bool contentResult = false)
     {
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        // Opening clients, replacing a host and flushing SQLite can exhaust a
+        // single 30s budget on the Windows runner before cold recovery begins.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var ct = limit.Token;
         const string name = "claude-acp", child = "worker", assignment = "job";
         const string running = """{"sessionUpdate":"state_update","state":"running","background":[]}""";
@@ -267,6 +269,8 @@ public sealed partial class ClientV2FaceTests
         journal.Replace(plan.Updates, DateTimeOffset.UtcNow, null, false);
         var overlay = new SessionStore(Path.Combine(dir, "gorynych.db"));
         overlay.Update(Session, name, r => { r.HostSeen = null; r.OtherHostSeen = null; }, durable: true);
+        ct.ThrowIfCancellationRequested();
+        limit.CancelAfter(TimeSpan.FromSeconds(30));
         await using var cold = Start();
         hosts.Service = cold;
         await cold.StartupReportRecovery.WaitAsync(ct);
