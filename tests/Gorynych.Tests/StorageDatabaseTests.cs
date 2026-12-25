@@ -6,6 +6,41 @@ namespace Gorynych.Tests;
 public sealed class StorageDatabaseTests
 {
     [TestMethod]
+    public async Task ReadOnlyOpenSeesOneCommittedVersionAndReaderMinimum()
+    {
+        var path = Path.Combine(TestDirs.New(), "gorynych.db");
+        using var writer = StorageDatabase.Open(path);
+        // Both committed pairs are valid. Only a torn read can see version 2 with minimum 5.
+        StorageDatabase.Execute(writer, "PRAGMA synchronous=OFF");
+        using var ready = new ManualResetEventSlim();
+        using var stop = new CancellationTokenSource();
+        var changes = Task.Run(() =>
+        {
+            for (int i = 0; !stop.IsCancellationRequested; i++)
+            {
+                int version = i % 2 == 0 ? 2 : 5;
+                StorageDatabase.Execute(writer, $"BEGIN; PRAGMA user_version={version}; UPDATE storage_schema SET min_reader_version={version}; COMMIT");
+                ready.Set();
+            }
+        });
+        try
+        {
+            Assert.IsTrue(ready.Wait(TimeSpan.FromSeconds(5)));
+            for (int i = 0; i < 100; i++)
+            {
+                using var reader = StorageDatabase.OpenReadOnly(path);
+                using var tx = reader.BeginTransaction(deferred: true);
+                tx.Commit();
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            await changes;
+        }
+    }
+
+    [TestMethod]
     public void ProviderTimeoutMatchesSqliteBusyBudget()
     {
         var path = Path.Combine(TestDirs.New(), "gorynych.db");
