@@ -24,7 +24,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 
     internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
         bool preferV2 = true, Func<string, bool?>? holder = null, Action<NativeSessionUpdate>? observeNative = null,
-        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null)
+        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -37,7 +37,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
         holder ??= name == "claude-acp" ? id => claude.IsHeld(id, clock.GetUtcNow()) : codex.IsHeld;
         var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder)
         {
-            ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow,
+            ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow, Ingress = ingress,
         };
         connection.Start();
 
@@ -100,11 +100,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 {
     // Observe before echo suppression and legacy conversion. This tap carries no authority
     // to commit, submit or acknowledge input. No payload copy on the normal path.
-    internal NativeIngress? Ingress { get; private init; }
-    internal (int Entries, int Bytes) Retention
-    {
-        init => Ingress = new NativeIngress(value.Entries, value.Bytes);
-    }
+    internal NativeIngress? Ingress { get; init => field = value?.Claim(); }
     internal Action<NativeSessionUpdate>? ObserveNative { get; init; }
     internal Hosts.NativeHostShadow? Shadow { get; init; }
     internal Action<NativePromptBinding>? ObserveBinding { get; init; }
@@ -355,6 +351,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     void ForgetSession(string id)
     {
+        Ingress?.Forget(subagents.RootOf(id) ?? id);
         openSessions.TryRemove(id, out _);
         sessions.TryRemove(id, out _);
         foreach (var child in sessions.Keys)

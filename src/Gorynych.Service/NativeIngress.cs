@@ -10,7 +10,15 @@ internal sealed class NativeIngress
 {
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates);
-    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string Json, int Bytes);
+    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes);
+
+    int claimed;
+    internal NativeIngress Claim()
+    {
+        if (Interlocked.Exchange(ref claimed, 1) != 0)
+            throw new InvalidOperationException("Native retention belongs to one upstream connection.");
+        return this;
+    }
 
     readonly object gate = new();
     readonly Guid connection = Guid.NewGuid();
@@ -36,7 +44,15 @@ internal sealed class NativeIngress
             lock (gate) Discontinue();
             return;
         }
-        var size = (long)Encoding.UTF8.GetByteCount(json) + Encoding.UTF8.GetByteCount(update.SessionId)
+        Retain(update, json);
+    }
+
+    // A close and reopen can reuse every entity ID on the same connection.
+    internal void Forget(string root) => Retain(new(root, null, new()), null);
+
+    void Retain(NativeSessionUpdate update, string? json)
+    {
+        var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
         lock (gate)
         {
@@ -79,7 +95,8 @@ internal sealed class NativeIngress
             rows = retained.Skip((int)(start.Position - floor))
                 .Where(e => (e.Owner ?? e.Session) == root).ToArray();
         }
+        if (rows.Any(e => e.Json is null)) return new(next, true, []);
         return new(next, false, rows.Select(e => new NativeSessionUpdate(e.Session, e.Owner,
-            JsonNode.Parse(e.Json)!.AsObject()) { History = e.History, ForegroundInterval = e.Interval }).ToArray());
+            JsonNode.Parse(e.Json!)!.AsObject()) { History = e.History, ForegroundInterval = e.Interval }).ToArray());
     }
 }

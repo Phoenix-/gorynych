@@ -163,6 +163,68 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    public async Task NativeReadRetriesAfterConductorRestartWithoutShadow()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        const string name = "claude-acp";
+        var agent = new ScriptedAdapter(name, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var ingress = new NativeIngress(4, 4096);
+        var adapter = new V2Upstream(agent, ingress: ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        var data = TestDirs.New();
+        var service = HostTests.Next(data, hosts, null, adapter);
+        Task Emit(string json) => agent.Current!.Rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+        Task<NativeIngress.Batch?> Pull(NativeIngress.Cursor? after) =>
+            NativeHostRead.ReadAsync(service.Agent(name), Session, after, ct);
+        try
+        {
+            await using var client = await TestClient.ConnectAsync(service, "test");
+            var created = await client.Rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(AcpMethods.Agent.SessionNew,
+                new NewSessionRequest { Cwd = Path.GetTempPath(), McpServers = [],
+                    Meta = new JsonObject { [GorynychProtocol.MetaAgent] = name } });
+            Assert.AreEqual(Session, created.SessionId);
+            var baseline = await Pull(null);
+            Assert.IsNotNull(baseline);
+            Assert.IsFalse(baseline.Gap);
+            const string patch = """{"sessionUpdate":"plan_removed","_meta":{"provider/null":null}}""";
+            await Emit(patch);
+            await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "native patch").WaitAsync(ct);
+            var lost = await Pull(baseline.Next);
+            Assert.IsNotNull(lost);
+            Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(patch), lost.Updates.Single().Update));
+            await HostTests.RestartAsync(service);
+            await HostTests.GoneAsync(service, null, hosts);
+            await Emit("""{"sessionUpdate":"future","blocks":[null,1]}""");
+            await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 2, "offline patch").WaitAsync(ct);
+            service = HostTests.Next(data, hosts, null, adapter);
+            await LinkHarness.Until(() => service.Agent(name).IsLive(Session), "reattach").WaitAsync(ct);
+            var retry = await Pull(baseline.Next);
+            Assert.IsNotNull(retry);
+            Assert.IsFalse(retry.Gap);
+            Assert.HasCount(2, retry.Updates);
+            Assert.IsTrue(JsonNode.DeepEquals(lost.Updates.Single().Update, retry.Updates[0].Update));
+            Assert.AreEqual("future", (string?)retry.Updates[1].Update["sessionUpdate"]);
+            Assert.IsEmpty((await Pull(retry.Next))!.Updates);
+            Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
+            for (var i = 0; i < 5; i++) await Emit(patch);
+            await LinkHarness.Until(() => ingress.Read(Session, retry.Next).Gap, "eviction").WaitAsync(ct);
+            var gap = await Pull(retry.Next);
+            Assert.IsNotNull(gap);
+            Assert.IsTrue(gap.Gap);
+            Assert.IsEmpty(gap.Updates);
+            Assert.AreEqual(1, hosts.Launches);
+        }
+        finally { await service.DisposeAsync(); hosts.BreakAll(); }
+    }
+
+    [TestMethod]
     public async Task KeyedInsertOnlyKeepsDistinctIntentAndNeverFallsBackToPrompt()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));

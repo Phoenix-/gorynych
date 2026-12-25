@@ -66,9 +66,40 @@ gap. Only resume at the returned position with a corresponding fresh base.
 A read without a cursor starts at position zero. It cannot certify coverage
 before this adapter began receiving events.
 
-This window is local to the adapter and exercised by tests only. It has no
-host acknowledgement, durable checkpoint or snapshot acquisition yet.
-No production client or spawn writer consumes it.
+Closing a session inserts a discontinuity for its root. A later open on
+the same upstream connection cannot inherit prior entity IDs. The window
+can be claimed by only one upstream connection.
+
+### Pull across a conductor restart
+
+[NativeHostRead](../src/Gorynych.Service/Hosts/NativeHostRead.cs) uses
+[ACP extension metadata](https://agentclientprotocol.com/protocol/v1/extensibility)
+on the authenticated host link. An opt-in host advertises
+`_meta["gorynych/nativeRead"] = true` in its hello. The conductor requires
+negotiated upstream v2 and an existing route. The host checks that this
+conductor owns the link and the requested root is live. Reading cannot
+open a session or prompt the producer.
+
+The private host state request carries the root and optionally the last
+accepted upstream connection ID and position in that metadata key. Its
+response carries the root, connection, position, gap flag and ordered rows
+including routed session, history classification, interval and native patch.
+The ordinary host report and compatibility replay cursors are unchanged.
+A missing route, unsupported host or invalid response yields no batch.
+An explicit gap needs a new base before the returned cursor can be used.
+
+Acknowledgement is cumulative and consumer-owned. Pass the next cursor
+only after accepting the entire batch. Reads never delete rows. Repeating
+a read after losing the response can include newer rows. If the consumer
+commits effects it must also persist the cursor atomically or deduplicate
+the effects. These reads alone do not provide exactly-once processing.
+
+The restart test discards a reply, keeps the prior cursor in the fixture,
+restarts the conductor, emits a patch while offline and reattaches to the
+same host. It checks both patches, an empty acknowledged tail and eviction.
+The fixture supplies the bound window to the adapter and host. Production
+launches still have no window, checkpoint store or automatic snapshot fetch.
+The diagnostic observer is independent.
 
 ### Implemented comparison path
 

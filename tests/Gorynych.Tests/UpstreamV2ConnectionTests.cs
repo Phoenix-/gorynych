@@ -46,7 +46,7 @@ public sealed class UpstreamV2ConnectionTests
         fake.Start();
         var connection = new UpstreamV2Connection(local, upstream, "claude-acp")
         {
-            ObserveNative = observed.Enqueue, Retention = (64, 65536),
+            ObserveNative = observed.Enqueue, Ingress = new NativeIngress(64, 65536),
         };
         connection.Start();
         var ingress = connection.Ingress!;
