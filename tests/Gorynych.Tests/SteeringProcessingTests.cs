@@ -14,26 +14,21 @@ public sealed class SteeringProcessingTests
 {
     // One finite trace per upstream connection. Do not retain native mappings
     // across a reconnect or perform SQLite I/O on the JSON-RPC reader.
-    sealed class Capture(InputChat chat, SqliteInputQueue queue)
+    sealed class Capture(InputChat chat, SqliteInputQueue queue, Guid source)
     {
         readonly ConcurrentQueue<Observation> events = new();
         public void Observe(Observation observation) => events.Enqueue(observation);
 
         public void Commit()
         {
-            var trace = events.Where(e => e.Session == chat.Session).ToArray();
-            var items = queue.Read(chat);
-            foreach (var group in trace.GroupBy(e => e.NativeId))
+            var items = queue.Read(chat, receipts: true);
+            foreach (var e in events.Where(e => e.Session == chat.Session))
             {
-                var ids = group.Select(e => e.ServiceId).OfType<string>().Distinct().ToArray();
-                if (ids.Length != 1 || trace.Where(e => e.ServiceId == ids[0]).Any(e => e.NativeId != group.Key)) continue;
-                var row = items.SingleOrDefault(r => r.Kind == InputKind.Steering && r.Claim?.ServiceMessageId == ids[0]);
-                if (row?.Claim is not { } claim) continue;
-                var native = group.Key.ToString("D");
-                if (!queue.Handed(chat, claim.Attempt, native)) continue;
-                var results = group.Select(e => e.ResultId).OfType<Guid>().Distinct().ToArray();
-                if (results.Length == 1)
-                    queue.ProviderConsumed(chat, claim.Attempt, claim.ServiceMessageId, $"{results[0]:D}/{native}", native);
+                if (e.ResultId is { } result)
+                    queue.ObserveProcessed(chat, source, e.NativeId, result);
+                else if (e.ServiceId != null && items.SingleOrDefault(r =>
+                    r.Claim?.ServiceMessageId == e.ServiceId)?.Claim is { } claim)
+                    Assert.IsTrue(queue.HandedFrom(chat, claim.Attempt, claim.ServiceMessageId, source, e.NativeId));
             }
         }
     }
@@ -151,7 +146,8 @@ public sealed class SteeringProcessingTests
         }, ct);
         var session = (string)opened!["sessionId"]!;
         var chat = new InputChat(session, session, "test");
-        capture = new Capture(chat, queue);
+        var source = Guid.NewGuid();
+        capture = new Capture(chat, queue, source);
         Task<JsonNode?> Send(string method, string id, string text) => client.SendRequestAsync(method, new JsonObject
         {
             ["sessionId"] = session,
@@ -169,6 +165,7 @@ public sealed class SteeringProcessingTests
         {
             var item = queue.Set(chat, pending, "fixture", InputKind.Steering, "Say done.")!;
             var claim = queue.TryClaim(chat, item.Revision, item.Kind)!.Claim!;
+            Assert.IsTrue(queue.BindSource(chat, claim.Attempt, claim.ServiceMessageId, source));
             var steering = Send(GorynychProtocol.MethodSteering, claim.ServiceMessageId, item.Envelope);
             if (lost && pending == "s1")
             {
@@ -187,10 +184,12 @@ public sealed class SteeringProcessingTests
             Assert.AreEqual(confirm ? "end_turn" : "cancelled", (string?)stop?["stopReason"]);
         }
         capture.Commit();
+        var once = new SqliteInputQueue(path).Read(chat, receipts: true);
         capture.Commit();
         if (live) Console.WriteLine("Receipt trace: " + string.Join(", ", queue.Read(chat, true).Select(r =>
             $"{r.Id} {r.State} bound={r.NativeId != null} proof={r.Proof?.Kind}")));
         var rows = new SqliteInputQueue(path).Read(chat, receipts: true);
+        CollectionAssert.AreEqual(once, rows);
         Assert.AreEqual(2, rows.Length);
         Assert.AreEqual(lost ? InputState.Claimed : negotiate && confirm ? InputState.Consumed : InputState.Handed, rows[0].State);
         Assert.AreEqual(live && confirm ? InputState.Consumed : InputState.Handed, rows[1].State);
