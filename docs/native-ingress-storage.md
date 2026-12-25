@@ -74,3 +74,81 @@ return to an earlier GUID, diagnostic isolation and concurrent readers.
 Set GORYNYCH_NATIVE_CUT_PROBE to a capture database to exercise a synthetic
 producer over captured patches. The storage probe opens the source
 read-only and performs all installations on a temporary SQLite backup.
+
+## Independent completeness check for native replay
+
+[NativeCompletenessTests](../tests/Gorynych.Tests/NativeCompletenessTests.cs)
+characterizes the experimental reader at b2d527a. Run the test filter
+`FullyQualifiedName~NativeCompletenessTests` on Gorynych.Tests. It needs no
+live provider or production database. The test uses both adapter names with
+a scripted ACP v2 producer. The results describe failure detection under
+deliberate fault injection. They do not measure loss rates in real sessions.
+
+The producer defines the input frames and pull boundaries before starting
+the schedule. The observer only signals arrival. The expected rows come
+from the producer, independently of native ingress, both journal writers
+and SQLite. In this fixed schedule every notification consumes one position.
+Private discontinuities and reconnects would require explicit boundaries
+from the source. Never infer those positions by counting arbitrary client
+updates.
+
+The fixture starts two roots and announces a child. It installs a one-row
+base through the host codec. It then pulls six ranges through that codec
+and commits them through the bound SQLite writer. The ranges have 3, 0,
+2, 3, 1 and 0 rows for the selected root, including its child. Interleaved
+updates on the other root explain the empty ranges. The final position
+is 15. Equal text chunks and a reused message ID across routes must retain
+their multiplicity and ownership.
+
+The test checks live batches and a reopened projection. A separate raw SQL
+reader checks the snapshot, checkpoint, batch boundaries, ordinals, routes,
+history flag and JSON against the schedule. Each storage fault is introduced
+on its own SQLite backup. A second writer receives an altered private host
+response before commit. For accepted views the test also exercises ACP v2
+replay through a fresh Conductor. It supplies the publication cursor explicitly
+and checks the ordered message chunks, child announcement and tool patch.
+This is a scoped comparison of historical events. Current state and replay
+initializers have different semantics.
+
+| Fault | Ordinary reader | Independent check | ACP v2 history |
+| --- | --- | --- | --- |
+| None, including both empty ranges | Accepts | Matches | Matches |
+| Remove interior ordinal | Rejects | Detects | No replay attempted |
+| Remove last tool row, entire two-chunk batch, child chunk or final root chunk | Accepts | Detects each | Incomplete |
+| Replace text with different text at the same ordinal | Accepts | Detects | Changed |
+| Shift a range start into an empty interval | Accepts | Detects | Unchanged |
+| Change base state from idle to running | Accepts | Detects | Unchanged, state excluded |
+| Replace two chunks with an empty host response before commit | Accepts | Detects | Incomplete |
+
+Both replay markers arrived in every accepted case. The tests deliberately
+assert the current blind spots. Tighten those assertions when the reader
+starts rejecting affected views.
+
+### Gate for automatic selection
+
+Carry source evidence of each range, including the requested predecessor,
+connection, root, end and expected row count. Verify before committing.
+Record each accepted range including empty advances atomically with its rows
+and checkpoint. Check coverage from the installed base through the checkpoint
+before emitting history. A count computed only after receipt cannot detect
+an already truncated reply. Counts alone also miss substitutions. Check the
+base and ordered payload against independent source evidence. Preserve the
+distinction between an unverified legacy view, a proven empty advance and a
+detected gap. A failed preflight must leave the compatibility path available.
+
+### Reusing the test oracle
+
+[NativeRangeOracle](../tests/Gorynych.Tests/NativeRangeOracle.cs) reads
+one SQLite snapshot without invoking the capture reader. Provide the
+expected scope, optional base end, final checkpoint and contiguous ranges
+from the independent producer. Start at position zero without a base.
+Each range owns the ordered rows in (After, Next]. Include empty advances
+and omit no-op retries. Freeze expected JSON before passing messages to
+the system under test. A null result means the observable rows and
+coordinates agree. A diagnostic string identifies the first difference.
+
+The helper checks the base coordinates. The fixture separately verifies
+its content. It compares a foreground interval only when the caller
+supplies one. The database has no row for empty advances, so the helper
+cannot distinguish adjacent empty advances from a merged empty range.
+Check intermediate checkpoints live when those boundaries matter.
