@@ -5,7 +5,7 @@ namespace Gorynych.Service;
 public sealed partial class AgentHost
 {
     // Experimental, allocated only by an explicit diagnostic owner. One reservation
-    // per attachment, including the interval while the connection probe is in flight.
+    // per attachment, including the interval while registration is in flight.
     Dictionary<string, NativeWriter>? nativeWriters;
 
     void InvalidateRouteLocked(string root, HostLink link)
@@ -49,9 +49,12 @@ public sealed partial class AgentHost
         {
             ct.ThrowIfCancellationRequested();
             NativeWriter writer;
+            Guid connection;
             lock (host.linksGate)
             {
                 if (host.RouteOf(root) is not { NativeRead: true, HostId.Length: > 0 } link) return null;
+                if (link.NativeConnectionId is not Guid id || id == Guid.Empty) return null;
+                connection = id;
                 writer = new(host, root, link, store);
                 if (!(host.nativeWriters ??= []).TryAdd(root, writer)) return null;
             }
@@ -59,12 +62,7 @@ public sealed partial class AgentHost
             var published = false;
             try
             {
-                // A separate probe establishes identity only. Discard its rows
-                // and position even when the host reports a gap.
-                var probe = await NativeHostRead.ReadAsync(host, writer.link, root, null, ct);
-                ct.ThrowIfCancellationRequested();
-                if (probe is null || !writer.Current()) return null;
-                var change = new NativeRouteChange(writer.scope, predecessor, probe.Next.Connection);
+                var change = new NativeRouteChange(writer.scope, predecessor, connection);
                 // Even if the route ends during SQLite I/O, cleanup must
                 // run strictly after registration, including an uncertain commit.
                 try

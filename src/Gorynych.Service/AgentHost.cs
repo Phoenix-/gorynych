@@ -24,6 +24,7 @@ public sealed class HostLink
 
     public JsonRpcConnection Rpc { get; }
     internal bool NativeRead { get; init; }
+    internal Guid? NativeConnectionId { get; init; }
 
     /// <summary>Its <c>initialize</c> answer.</summary>
     public InitializeResponse Info { get; }
@@ -62,7 +63,7 @@ public sealed class HostLink
 }
 
 /// <summary>What a host said in its hello (<see cref="Conductor.ServeHostAsync"/>).</summary>
-internal sealed record HostHello(string HostId, string Slot, HostGeneration? Generation, int ProcessId, bool NativeShadow = false, bool NativeRead = false);
+internal sealed record HostHello(string HostId, string Slot, HostGeneration? Generation, int ProcessId, bool NativeShadow = false, bool NativeRead = false, Guid? NativeConnectionId = null);
 
 /// <summary>
 /// Keeps an adapter running and initialized, and knows where each of its sessions is open. Without
@@ -557,6 +558,8 @@ public sealed partial class AgentHost(IAgentAdapter adapter, Conductor conductor
         var link = new HostLink(rpc, init)
         {
             NativeRead = hello.NativeRead && UpstreamV2Projection.IsNegotiated(init.Meta),
+            NativeConnectionId = hello.NativeRead && UpstreamV2Projection.IsNegotiated(init.Meta)
+                ? hello.NativeConnectionId : null,
             HostId = hello.HostId, Slot = hello.Slot, Generation = hello.Generation, ProcessId = hello.ProcessId,
             ProcessStart = ProcessStartedAt(hello.ProcessId),
             CompletionProcessStart = ProcessIncarnation.Read(hello.ProcessId),

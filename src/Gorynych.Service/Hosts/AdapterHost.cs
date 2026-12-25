@@ -938,8 +938,12 @@ public sealed class AdapterHost
                     };
                     if (options.Shadow is not null)
                         hello["_meta"] = new JsonObject { [NativeHostShadow.Key] = true };
-                    if (options.Ingress is not null)
-                        (hello["_meta"] ??= new JsonObject())[NativeHostRead.Key] = true;
+                    if (options.Ingress is { } ingress)
+                    {
+                        var meta = hello["_meta"] ??= new JsonObject();
+                        meta[NativeHostRead.Key] = true;
+                        meta[NativeHostRead.ConnectionKey] = ingress.ConnectionId.ToString("D");
+                    }
                     if (options.Generation is { } generation)
                     {
                         hello["build"] = generation.Build;

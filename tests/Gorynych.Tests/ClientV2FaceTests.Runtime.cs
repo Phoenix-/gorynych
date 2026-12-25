@@ -308,6 +308,8 @@ public sealed partial class ClientV2FaceTests
             var dbPath = Path.Combine(TestDirs.New(), "ingress.db");
             var durable = new SqliteNativeIngressStore(dbPath);
             var scope = new NativeScope(name, Session);
+            var initialLink = service.Agent(name).RouteOf(Session)!;
+            Assert.AreEqual(ingress.ConnectionId, initialLink.NativeConnectionId);
             await using var first = await AgentHost.NativeWriter.OpenAsync(service.Agent(name), Session, durable, null, ct);
             Assert.IsNotNull(first);
             var original = durable.ReadRoute(scope)!.Value;
@@ -336,6 +338,9 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty((await Pull(retry.Next))!.Updates);
             Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
             durable = new SqliteNativeIngressStore(dbPath);
+            var reattached = service.Agent(name).RouteOf(Session)!;
+            Assert.AreNotSame(initialLink, reattached);
+            Assert.AreEqual(initialLink.NativeConnectionId, reattached.NativeConnectionId);
             await first.Completion.WaitAsync(ct);
             var revoked = durable.ReadRoute(scope)!.Value;
             Assert.IsNull(revoked.Connection);

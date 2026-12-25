@@ -70,10 +70,11 @@ writer conflicts and the current writer persists the unconsumed suffix once.
 
 [NativeWriter](../src/Gorynych.Service/AgentHost.NativeWriter.cs) reserves
 one diagnostic reader per root on an AgentHost. The caller supplies the
-expected predecessor token for this decision. An independent native read
-on the selected private link supplies only the upstream connection GUID.
-Discard the probe rows and position, even on a gap. This costs one extra
-bounded read per attachment. The normal host route stays available.
+expected predecessor token for this decision. The selected private link must advertise
+a nonempty upstream GUID in its negotiated native read handshake. A legacy
+link without that identity cannot open a diagnostic writer. No pull is needed
+for registration. Every response, including a gap, must match the advertised
+GUID. The normal host route stays available.
 
 The writer becomes available after SQLite accepts the change and a final
 check under linksGate confirms the reservation. Closing or replacing the
