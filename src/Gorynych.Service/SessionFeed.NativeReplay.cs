@@ -18,7 +18,7 @@ internal sealed partial class SessionFeed
         try
         {
             if (!Clients().Contains(client)) return false;
-            var view = store.ReadView(scope);
+            var view = store.ReadVerifiedView(scope);
             if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
                 !PrepareNativeHistory(scope, rows, out var history)) return false;
 

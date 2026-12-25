@@ -57,6 +57,7 @@ public sealed partial class ClientV2FaceTests
             Row("""{"sessionUpdate":"agent_message_chunk","messageId":"agent","content":{"type":"text","text":"tail"}}"""),
             Row(state, true), Row(state)
         ]);
+        cut = cut with { Proof = NativeRangeProof.Create(NativeRangeProof.Base, at, cut.Rows) };
         if (scenario != "no-base")
             Assert.AreEqual(NativeCommitResult.Committed, store.InstallBase(scope, route.Token, null, cut, "host"));
         var next = at with { Position = 17 };
@@ -64,8 +65,9 @@ public sealed partial class ClientV2FaceTests
         if (scenario == "unsupported") last.Update["sessionUpdate"] = "future_patch";
         if (scenario == "collision") last.Update["messageId"] = receipt.MessageId;
         NativeIngress.Cursor? after = scenario == "no-base" ? null : at;
+        var batch = new NativeIngress.Batch(next, false, [Row(input), Row(tool), Row(output), last]);
         Assert.AreEqual(NativeCommitResult.Committed, store.Bind(scope, route.Token).TryCommit(scope, after,
-            new(next, false, [Row(input), Row(tool), Row(output), last]), "host"));
+            batch with { Proof = NativeRangeProof.Create(after?.Position ?? 0, next, batch.Updates) }, "host"));
 
         var position = feed.Journal.LastPosition;
         var timing = new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null);
