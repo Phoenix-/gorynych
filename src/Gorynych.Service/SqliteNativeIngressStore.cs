@@ -59,6 +59,11 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 host TEXT NOT NULL, incomplete INTEGER NOT NULL CHECK(incomplete = 1),
                 rows_json TEXT NOT NULL,
                 PRIMARY KEY(adapter,root,connection,resume_position,next_position));
+            CREATE TABLE IF NOT EXISTS native_ranges(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
+                after_position INTEGER NOT NULL, next_position INTEGER NOT NULL, row_count INTEGER NOT NULL,
+                digest TEXT NOT NULL, retired_view INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(adapter,root,retired_view,next_position));
             CREATE TABLE IF NOT EXISTS native_patches(
                 adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
                 after_position INTEGER NOT NULL, next_position INTEGER NOT NULL,
@@ -129,8 +134,11 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             if ((row.OwnerSessionId ?? row.SessionId) != scope.Root || string.IsNullOrWhiteSpace(row.SessionId) ||
                 string.IsNullOrWhiteSpace(UpdateMetadata.Text(row.Update["sessionUpdate"])))
                 throw new ArgumentException("Invalid native patch");
-            return (Row: row, Json: row.Update.ToJsonString());
+            return batch.Proof == null ? row : row with { Update = row.Update.DeepClone().AsObject() };
         }).ToArray();
+        if (batch.Proof != null && batch.Proof != NativeRangeProof.Create(start, next, rows))
+            throw new InvalidDataException("Native range changed after host read");
+        var patches = rows.Select(row => row.Update.ToJsonString()).ToArray();
 
         try
         {
@@ -152,12 +160,22 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             cmd.Parameters.AddWithValue("$n", next.Position);
             cmd.Parameters.AddWithValue("$h", hostId);
             WriteCheckpoint(cmd);
+            cmd.Parameters.AddWithValue("$b", start);
+            if (batch.Proof is { } proof)
+            {
+                cmd.CommandText = """
+                    INSERT INTO native_ranges(adapter,root,connection,after_position,next_position,row_count,digest)
+                    VALUES($a,$r,$c,$b,$n,$count,$digest)
+                    """;
+                cmd.Parameters.AddWithValue("$count", proof.Count);
+                cmd.Parameters.AddWithValue("$digest", proof.Digest);
+                cmd.ExecuteNonQuery();
+            }
             cmd.CommandText = """
                 INSERT INTO native_patches(adapter,root,connection,after_position,next_position,ordinal,
                     host,session_id,owner,history,interval,patch)
                 VALUES($a,$r,$c,$b,$n,$i,$h,$s,$o,$y,$f,$p)
                 """;
-            cmd.Parameters.AddWithValue("$b", start);
             var ordinal = cmd.Parameters.Add("$i", SqliteType.Integer);
             var session = cmd.Parameters.Add("$s", SqliteType.Text);
             var owner = cmd.Parameters.Add("$o", SqliteType.Text);
@@ -166,13 +184,13 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             var patch = cmd.Parameters.Add("$p", SqliteType.Text);
             for (int i = 0; i < rows.Length; i++)
             {
-                var (row, json) = rows[i];
+                var row = rows[i];
                 ordinal.Value = i;
                 session.Value = row.SessionId;
                 owner.Value = (object?)row.OwnerSessionId ?? DBNull.Value;
                 history.Value = row.History ? 1 : 0;
                 interval.Value = (object?)row.ForegroundInterval?.ToString("D") ?? DBNull.Value;
-                patch.Value = json;
+                patch.Value = patches[i];
                 cmd.ExecuteNonQuery();
             }
             CheckCapacity(db, tx);

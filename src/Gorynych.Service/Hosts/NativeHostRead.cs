@@ -72,7 +72,7 @@ internal static class NativeHostRead
         if (batch is not { Gap: false } || batch.Next.Connection != gap.Connection ||
             batch.Next.Position < gap.Position || !NativeIngress.ValidBase(gap.Root, batch.Updates))
             return null;
-        return new(batch.Next, batch.Updates);
+        return new(batch.Next, batch.Updates) { Proof = batch.Proof };
     }
 
     static JsonObject Envelope(JsonObject value, string key = Key) =>
@@ -85,7 +85,7 @@ internal static class NativeHostRead
             if (capture is not JsonValue flag || !flag.TryGetValue<bool>(out var enabled) || !enabled ||
                 request.ContainsKey("connection") || request.ContainsKey("position") ||
                 ingress.Capture(root) is not { } cut) return new();
-            return EncodeBase(cut);
+            return EncodeBase(cut with { Proof = NativeRangeProof.Create(NativeRangeProof.Base, cut.End, cut.Rows) });
         }
         NativeIngress.Cursor? after = null;
         if (request.ContainsKey("connection") || request.ContainsKey("position"))
@@ -98,6 +98,8 @@ internal static class NativeHostRead
         var batch = ingress.Read(root, after);
         if (batch.Gap && log != null)
             log($"native capture {SessionJournal.FileNameFor(root)} gap {batch.GapReason} after {after?.Position ?? 0} through {batch.Next.Position}");
+        if (!batch.Gap && batch.DiagnosticAfter == null)
+            batch = batch with { Proof = NativeRangeProof.Create(after?.Position ?? 0, batch.Next, batch.Updates) };
         return Encode(batch, Key);
     }
 
@@ -105,7 +107,7 @@ internal static class NativeHostRead
     {
         if (cut.Rows.Any(row => row.OwnerSessionId != (row.SessionId == cut.End.Root ? null : cut.End.Root)))
             throw new ArgumentException("Wrong snapshot owner", nameof(cut));
-        return Encode(new(cut.End, false, cut.Rows), BaseKey);
+        return Encode(new(cut.End, false, cut.Rows) { Proof = cut.Proof }, BaseKey);
     }
 
     static JsonObject Encode(NativeIngress.Batch batch, string key)
@@ -115,6 +117,11 @@ internal static class NativeHostRead
             ["root"] = batch.Next.Root, ["connection"] = batch.Next.Connection.ToString("D"),
             ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = EncodeRows(batch, clone: key == BaseKey),
         };
+        if (batch.Proof is { } proof)
+            payload["rangeV1"] = new JsonObject
+            {
+                ["after"] = proof.After, ["count"] = proof.Count, ["sha256"] = proof.Digest
+            };
         if (batch.DiagnosticAfter is long start) payload["diagnosticAfter"] = start;
         if (batch.ResumePending && batch.Gap) payload["resumePending"] = true;
         return Envelope(payload, key);
@@ -177,6 +184,17 @@ internal static class NativeHostRead
             updates.Add(new(id, id == root ? null : root, patch.DeepClone().AsObject())
                 { History = history, ForegroundInterval = interval });
         }
-        return new(next, false, updates) { DiagnosticAfter = start };
+        NativeRangeProof? proof = null;
+        if (payload.TryGetPropertyValue("rangeV1", out var evidence))
+        {
+            if (start != null || evidence is not JsonObject fields ||
+                fields["after"] is not JsonValue lower || !lower.TryGetValue<long>(out var from) ||
+                from != (key == BaseKey ? NativeRangeProof.Base : after?.Position ?? 0) ||
+                fields["count"] is not JsonValue size || !size.TryGetValue<int>(out var count) ||
+                count != updates.Count) return null;
+            proof = NativeRangeProof.Create(from, next, updates);
+            if (UpdateMetadata.Text(fields["sha256"]) != proof.Digest) return null;
+        }
+        return new(next, false, updates) { DiagnosticAfter = start, Proof = proof };
     }
 }

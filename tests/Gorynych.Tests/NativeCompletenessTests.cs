@@ -139,6 +139,14 @@ public sealed class NativeCompletenessTests
                 // without the producer schedule, even with a local row count.
                 if (i == 3) wire["_meta"]![NativeHostRead.Key]!["rows"] = new JsonArray();
                 var altered = NativeHostRead.Decode(JsonNode.Parse(wire.ToJsonString()), Root, after);
+                if (i == 3)
+                {
+                    Assert.IsNull(altered);
+                    Assert.AreEqual(after, truncatedWriter.ReadCheckpoint(scope));
+                    // A legacy response without evidence is diagnostic only.
+                    wire["_meta"]![NativeHostRead.Key]!.AsObject().Remove("rangeV1");
+                    altered = NativeHostRead.Decode(wire, Root, after);
+                }
                 Assert.IsNotNull(altered);
                 Assert.AreEqual(i != 3, Matches(range.Expected, altered.Updates));
                 Assert.AreEqual(NativeCommitResult.Committed, truncatedWriter.TryCommit(scope, after, altered, "host"));
@@ -167,7 +175,8 @@ public sealed class NativeCompletenessTests
 
         async Task CheckWire(string database, bool intact)
         {
-            var rows = await ClientV2FaceTests.ReplayCompletenessFixture(scope, database, view.Checkpoint, ct);
+            var rows = await ClientV2FaceTests.ReplayCompletenessFixture(scope, database, view.Checkpoint, intact, ct);
+            if (!intact) { Assert.IsEmpty(rows); return; }
             var events = rows.Where(r => (string?)r.Update["sessionUpdate"] is
                 "agent_message_chunk" or "subagent_update" or "tool_call_update").ToArray();
             var entities = expected.Where(f => f.Json != Idle).ToArray();
@@ -181,6 +190,10 @@ public sealed class NativeCompletenessTests
 
         foreach (var (fault, sql) in new (string, string)[]
         {
+            ("empty", "DELETE FROM native_ranges WHERE next_position=7"),
+            ("final-empty", "DELETE FROM native_ranges WHERE next_position=15"),
+            ("count", "UPDATE native_ranges SET row_count=0 WHERE next_position=9"),
+            ("digest", "UPDATE native_ranges SET digest='bad' WHERE next_position=5"),
             ("base", "UPDATE native_bases SET snapshot=replace(snapshot,'idle','running')"),
             ("middle", "DELETE FROM native_patches WHERE next_position=5 AND ordinal=1"),
             ("last", "DELETE FROM native_patches WHERE next_position=5 AND ordinal=2"),
@@ -201,19 +214,10 @@ public sealed class NativeCompletenessTests
             }
             var damaged = new SqliteNativeIngressStore(copy);
             Assert.AreEqual(view.Checkpoint, damaged.ReadCheckpoint(scope));
-            Assert.IsFalse(Complete(copy, scope, stream.ConnectionId, manifest), fault);
-            if (fault == "middle")
-            {
-                Assert.ThrowsExactly<InvalidDataException>(() => damaged.ReadView(scope));
-                continue;
-            }
-            // Characterization of the unsealed reader. A structurally usable
-            // projection can still be incomplete. Tighten this when sealed.
-            var accepted = damaged.ReadView(scope)!;
-            Assert.IsNotNull(NativeIngress.RestoreProjection(accepted.Base!, accepted.Tail), fault);
-            Assert.AreEqual(fault != "base", Matches(manifest[0].Expected, accepted.Base!.Rows), fault);
-            Assert.AreEqual(fault is "range" or "base", Matches(expected, accepted.Tail), fault);
-            await CheckWire(copy, fault is "range" or "base");
+            if (fault is not ("empty" or "final-empty" or "count" or "digest"))
+                Assert.IsFalse(Complete(copy, scope, stream.ConnectionId, manifest), fault);
+            Assert.IsNull(damaged.ReadVerifiedView(scope), fault);
+            await CheckWire(copy, false);
         }
     }
 
@@ -257,7 +261,7 @@ public sealed partial class ClientV2FaceTests
     // Supply the publication frontier explicitly, as in the other native
     // replay fixtures. This exercises the wire, not production admission.
     internal static async Task<(string SessionId, JsonObject Update)[]> ReplayCompletenessFixture(
-        NativeScope scope, string path, NativeIngress.Cursor published, CancellationToken ct)
+        NativeScope scope, string path, NativeIngress.Cursor published, bool intact, CancellationToken ct)
     {
         var agent = new TurnAgent("turns");
         await using var service = new Conductor(new ConductorOptions
@@ -269,8 +273,21 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(scope.Root, (string?)opened!["sessionId"]);
         var feed = service.Feed(scope.Root);
         var timing = new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null);
-        Assert.IsTrue(await feed.TryReplayNativeAsync(feed.Clients().Single(), scope,
+        var target = feed.Clients().Single();
+        int frames = 0;
+        target.Rpc.Trace = (direction, frame) =>
+        {
+            if (direction == ">" && frame.Contains("session/update", StringComparison.Ordinal))
+                Interlocked.Increment(ref frames);
+        };
+        Assert.AreEqual(intact, await feed.TryReplayNativeAsync(target, scope,
             new SqliteNativeIngressStore(path), _ => published, null, timing, ct));
+        if (!intact)
+        {
+            Assert.AreEqual(0, frames);
+            Assert.IsEmpty(agent.Prompts);
+            return client.RoutedRows.ToArray();
+        }
         await LinkHarness.Until(() => client.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete") == 2,
             "root and child replay complete").WaitAsync(ct);
         Assert.IsEmpty(agent.Prompts);

@@ -94,11 +94,21 @@ internal sealed partial class SqliteNativeIngressStore
             SELECT $view,after_position,next_position,ordinal,host,session_id,owner,history,interval,patch
             FROM native_patches WHERE adapter=$a AND root=$r;
             DELETE FROM native_patches WHERE adapter=$a AND root=$r;
+            UPDATE native_ranges SET retired_view=$view
+            WHERE adapter=$a AND root=$r AND retired_view=0;
             """;
         cmd.ExecuteNonQuery();
     }
 
-    internal NativeView? ReadView(NativeScope scope)
+    // Old captures remain available to diagnostics. Only a source-checked
+    // base with uninterrupted checked advances is eligible for native replay.
+    internal NativeView? ReadVerifiedView(NativeScope scope)
+    {
+        try { return ReadView(scope, verify: true); }
+        catch (InvalidDataException) { return null; }
+    }
+
+    internal NativeView? ReadView(NativeScope scope, bool verify = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -109,7 +119,10 @@ internal sealed partial class SqliteNativeIngressStore
             if (Read(db, tx, scope) is not { } checkpoint) return null;
             using var cmd = ScopedCommand(db, tx, scope);
             var snapshot = ReadBase(cmd, checkpoint);
-            var tail = ReadPatches(cmd, checkpoint, snapshot?.End.Position ?? 0);
+            if (verify && snapshot?.Proof == null) return null;
+            List<(long After, long Next)>? bounds = verify ? [] : null;
+            var tail = ReadPatches(cmd, checkpoint, snapshot?.End.Position ?? 0, bounds);
+            if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!)) return null;
             return new(snapshot, tail, checkpoint);
         }
         catch (SqliteException e) { throw new IOException("Cannot read native view", e); }
@@ -129,7 +142,35 @@ internal sealed partial class SqliteNativeIngressStore
         return snapshot;
     }
 
-    static List<NativeSessionUpdate> ReadPatches(SqliteCommand cmd, NativeIngress.Cursor checkpoint, long floor)
+    static bool Covered(SqliteCommand cmd, NativeIngress.Cursor cut, NativeIngress.Cursor checkpoint,
+        List<NativeSessionUpdate> tail, List<(long After, long Next)> bounds)
+    {
+        cmd.CommandText = """
+            SELECT connection,after_position,next_position,row_count,digest FROM native_ranges
+            WHERE adapter=$a AND root=$r AND retired_view=0 ORDER BY next_position
+            """;
+        using var rows = cmd.ExecuteReader();
+        var position = cut.Position;
+        int offset = 0;
+        while (rows.Read())
+        {
+            long after = rows.GetInt64(1), next = rows.GetInt64(2), count = rows.GetInt64(3);
+            if (rows.GetString(0) != checkpoint.Connection.ToString("D") ||
+                after != position || next <= after || next > checkpoint.Position ||
+                count < 0 || count > next - after || count > tail.Count - offset) return false;
+            for (int i = 0; i < count; i++)
+                if (bounds[offset + i] != (after, next)) return false;
+            var proof = NativeRangeProof.Create(after, checkpoint with { Position = next },
+                tail.GetRange(offset, (int)count));
+            if (proof.Digest != rows.GetString(4)) return false;
+            offset += (int)count;
+            position = next;
+        }
+        return position == checkpoint.Position && offset == tail.Count;
+    }
+
+    static List<NativeSessionUpdate> ReadPatches(SqliteCommand cmd, NativeIngress.Cursor checkpoint, long floor,
+        List<(long After, long Next)>? bounds)
     {
         cmd.CommandText = """
             SELECT connection,after_position,next_position,ordinal,session_id,owner,history,interval,patch
@@ -167,6 +208,7 @@ internal sealed partial class SqliteNativeIngressStore
                 JsonNode.Parse(rows.GetString(8)) is not JsonObject patch ||
                 string.IsNullOrWhiteSpace(UpdateMetadata.Text(patch["sessionUpdate"])))
                 throw new InvalidDataException("Invalid stored native patch");
+            bounds?.Add((after, next));
             tail.Add(new(id, owner, patch) { History = history == 1, ForegroundInterval = interval });
             ordinal++;
         }

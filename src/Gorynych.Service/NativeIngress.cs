@@ -24,6 +24,7 @@ internal sealed partial class NativeIngress
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates)
     {
+        internal NativeRangeProof? Proof { get; init; }
         // Optional observation boundary, never a recovery checkpoint.
         internal long? DiagnosticAfter { get; init; }
         internal bool ResumePending { get; init; }

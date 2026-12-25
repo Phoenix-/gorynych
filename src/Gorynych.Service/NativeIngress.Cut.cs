@@ -6,7 +6,10 @@ internal sealed partial class NativeIngress
 {
     // Experimental projection base, never a delivery receipt or a source of
     // coordination facts. Preserve entity order and the latest state per route.
-    internal sealed record HostCut(Cursor End, IReadOnlyList<NativeSessionUpdate> Rows);
+    internal sealed record HostCut(Cursor End, IReadOnlyList<NativeSessionUpdate> Rows)
+    {
+        internal NativeRangeProof? Proof { get; init; }
+    }
     // Cap per-root bookkeeping as well as total retained payload.
     const int MaxRoots = 8;
     readonly Dictionary<string, Projection> projections = new(StringComparer.Ordinal);

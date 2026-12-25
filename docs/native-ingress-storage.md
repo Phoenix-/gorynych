@@ -75,6 +75,39 @@ Set GORYNYCH_NATIVE_CUT_PROBE to a capture database to exercise a synthetic
 producer over captured patches. The storage probe opens the source
 read-only and performs all installations on a temporary SQLite backup.
 
+## Eligibility for experimental native replay
+
+The private host response carries optional rangeV1 evidence under the
+existing nativeRead or nativeBase metadata. [NativeRangeProof](../src/Gorynych.Service/NativeRangeProof.cs)
+uses SHA-256 over an ordered UTF-8 JSON array containing a version tag,
+connection, root, predecessor position, end position, count and ordered
+rows. Each row includes session, owner, history, foreground interval and
+the original update. The base uses predecessor -1. Object order matters.
+Both endpoints use the same JSON writer. No public client fields change.
+
+The host computes the evidence before serializing its response. The
+decoder checks the caller's predecessor and the decoded content. The
+writer checks again against its frozen copy before committing. For every
+verified advance it writes one native_ranges row in the same transaction
+as the checkpoint and patches. Zero-row advances count. No-op polls do
+not. A new base archives those ranges with the old view. The base proof
+travels in the stored snapshot. Old captures acquire the empty table on
+open. Their missing evidence is never reconstructed from local rows.
+
+ReadVerifiedView reads one SQLite snapshot and requires a checked base
+and an unbroken sequence of verified ranges ending at the checkpoint.
+It checks each row's actual range and ordinal as well as range counts
+and payloads. Missing evidence, gaps and invalid content prevent replay
+before any notification. ReadView remains available for diagnostics on
+legacy data. A fresh checked cut can restore eligibility. Treat a null
+verified view as ineligible, without concluding that the history is empty.
+
+This tests consistency since the host sampled its window. It cannot
+establish completeness before ingress, authenticate an untrusted host,
+or prove that the live feed has published the same events. A separate
+publication check under the feed gate remains mandatory. The ordinary
+resume path and capture worker still do not select native replay.
+
 ## Independent completeness check for native replay
 
 [NativeCompletenessTests](../tests/Gorynych.Tests/NativeCompletenessTests.cs)
@@ -120,21 +153,13 @@ initializers have different semantics.
 | Change base state from idle to running | Accepts | Detects | Unchanged, state excluded |
 | Replace two chunks with an empty host response before commit | Accepts | Detects | Incomplete |
 
-Both replay markers arrived in every accepted case. The tests deliberately
-assert the current blind spots. Tighten those assertions when the reader
-starts rejecting affected views.
-
-### Gate for automatic selection
-
-Carry source evidence of each range, including the requested predecessor,
-connection, root, end and expected row count. Verify before committing.
-Record each accepted range including empty advances atomically with its rows
-and checkpoint. Check coverage from the installed base through the checkpoint
-before emitting history. A count computed only after receipt cannot detect
-an already truncated reply. Counts alone also miss substitutions. Check the
-base and ordered payload against independent source evidence. Preserve the
-distinction between an unverified legacy view, a proven empty advance and a
-detected gap. A failed preflight must leave the compatibility path available.
+Both replay markers arrived in every accepted case on the baseline. The
+current test requires zero history frames on all damaged copies. It also
+deletes intermediate and final empty advances and changes the count and
+digest independently. The altered host reply fails decoding. Removing the
+evidence simulates a legacy peer whose suffix is diagnostic only.
+[Additional tests](../tests/Gorynych.Tests/NativeRangeProofTests.cs) cover
+legacy upgrade, rollback, mutation after decode and archival.
 
 ### Reusing the test oracle
 
@@ -149,6 +174,6 @@ coordinates agree. A diagnostic string identifies the first difference.
 
 The helper checks the base coordinates. The fixture separately verifies
 its content. It compares a foreground interval only when the caller
-supplies one. The database has no row for empty advances, so the helper
-cannot distinguish adjacent empty advances from a merged empty range.
-Check intermediate checkpoints live when those boundaries matter.
+supplies one. The independent patch query deliberately ignores native_ranges.
+It cannot distinguish adjacent empty advances from a merged empty range.
+Check intermediate checkpoints live and exercise the verified reader too.
