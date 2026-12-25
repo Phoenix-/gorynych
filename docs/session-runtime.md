@@ -565,6 +565,32 @@ when a different source reaches the same upstream session object. Subsequent
 sends can remain Handed until a fresh session is established. There is no
 automatic reconciliation of missed notices.
 
+### Live Haiku check
+
+[HostedHaikuSteeringAfterHostReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.HostedHaiku.cs)
+runs an in-process adapter host with a real Claude ACP subprocess. Set
+`GORYNYCH_LIVE=1` and `GORYNYCH_CLAUDE_PROCESSING_ENTRY` to the built
+prototype's `dist/index.js` and select just this test. It submits live
+prompts from a temporary working directory using native Claude settings.
+The test requests Bash `sleep 5` and sends two identical Steers during
+a tool update in each turn.
+
+With Gorynych aeaa67a and Claude ACP 5deb03f, Haiku 5.5 produced these
+results on 2026-12-25, read through a fresh SQLite queue instance.
+
+| Turn | Stored state | Individual processing proofs |
+| --- | --- | --- |
+| Before restart | 2 Consumed | 2 |
+| Same host adopted by a new conductor, client resumed from start | 2 Consumed | 2 |
+| Cancellation after both injections | 2 Handed | 0 |
+
+One host launch, two sources and six distinct attempts and native IDs
+were observed. The client received no private processing notification.
+This exercises a planned conductor restart between turns. A conductor
+that already marked a host gone rejects its return. The test does not
+cover a lost injection reply or recovery of notifications missed while
+disconnected.
+
 ## Mixed steering and queued input
 
 [MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)

@@ -1,0 +1,152 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    sealed class HaikuProcess(string entry, string cwd) : IAgentAdapter
+    {
+        public string Name => "claude-acp";
+        public string DisplayName => Name;
+        public Task<AgentInstance> StartAsync(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            var start = new ProcessStartInfo("node")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, WorkingDirectory = cwd, ArgumentList = { entry }
+            };
+            start.Environment["CLAUDE_AGENT_ACP_PROTOCOL"] = "v2";
+            var process = Process.Start(start)!;
+            var exited = process.WaitForExitAsync();
+            int stopping = 0;
+            var native = new AgentInstance(process.StandardOutput.BaseStream, process.StandardInput.BaseStream,
+                exited, async () =>
+                {
+                    if (Interlocked.Exchange(ref stopping, 1) != 0) return;
+                    if (!process.WaitForExit(5000)) process.Kill(entireProcessTree: true);
+                    await exited;
+                    process.Dispose();
+                });
+            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true));
+        }
+    }
+
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    public async Task HostedHaikuSteeringAfterHostReconnect()
+    {
+        var entry = Environment.GetEnvironmentVariable("GORYNYCH_CLAUDE_PROCESSING_ENTRY");
+        if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" || string.IsNullOrEmpty(entry))
+            Assert.Inconclusive("Set GORYNYCH_LIVE=1 and GORYNYCH_CLAUDE_PROCESSING_ENTRY to the prototype dist/index.js");
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        var cwd = TestDirs.New();
+        var dir = TestDirs.New();
+        var path = Path.Combine(dir, "gorynych.db");
+        var queue = new SqliteInputQueue(path);
+        var adapter = new HaikuProcess(Path.GetFullPath(entry), cwd);
+        var hosts = new InProcessHosts(_ => adapter);
+        Conductor Start() => new Conductor(new ConductorOptions
+        {
+            DataDirectory = dir, ServiceId = "haiku", AcpV2 = true, HostedSteeringQueue = queue,
+            Hosts = hosts, HostToken = InProcessHosts.Token,
+        }, [adapter]);
+        JsonObject Answer(JsonRpcRequest request)
+        {
+            var allow = request.Method == "session/request_permission" &&
+                (string?)request.Params?["toolCall"]?["rawInput"]?["command"] == "sleep 5";
+            var option = (request.Params?["options"] as JsonArray)?.FirstOrDefault(o =>
+                (string?)o?["kind"] == (allow ? "allow_once" : "reject_once"));
+            return (string?)option?["optionId"] is { } id ? Select(id) :
+                new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+        }
+        try
+        {
+            string session;
+            InputChat chat;
+            async Task Turn(Conductor service, V2Wire wire, string prefix, bool cancel)
+            {
+                var client = service.Feed(session).Clients().Single();
+                var envelope = Prompt("Say done.", session).ToJsonString();
+                var offset = wire.Rows.Count;
+                var prompt = Prompt("Use Bash once with the exact command sleep 5 and then say done. No other tools.", session);
+                await wire.Rpc.SendRequestAsync("session/prompt", prompt, ct);
+                await LinkHarness.Until(() => wire.Rows.Skip(offset).Any(r =>
+                    (string?)r["sessionUpdate"] == "tool_call_update" || r["stopReason"] != null), "Haiku tool", 60000).WaitAsync(ct);
+                Assert.IsTrue(wire.Rows.Skip(offset).Any(r => (string?)r["sessionUpdate"] == "tool_call_update"));
+                foreach (var id in new[] { prefix + "1", prefix + "2" })
+                {
+                    var item = queue.Set(chat, id, "actor", InputKind.Steering, envelope)!;
+                    var sent = await service.TryDispatchHostedAsync(queue, chat, item.Revision, item.Kind, "actor", client, 1, ct);
+                    Assert.AreEqual(Conductor.InsertOutcome.Injected, sent?.Steering?.Outcome);
+                }
+                if (cancel)
+                    await wire.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = session });
+                await LinkHarness.Until(() => wire.Rows.Skip(offset).Any(r =>
+                    (string?)r["stopReason"] == (cancel ? "cancelled" : "end_turn")), "Haiku idle", 60000).WaitAsync(ct);
+                await LinkHarness.Until(() => service.PendingProcessing == 0, "processing drained").WaitAsync(ct);
+                var pair = new SqliteInputQueue(path).Read(chat, true).Where(r => r.Id.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+                Assert.HasCount(2, pair);
+                Console.WriteLine($"cancel={cancel}: {string.Join(", ", pair.Select(r => $"{r.State} {r.Proof?.Kind}"))}");
+                foreach (var row in pair)
+                {
+                    Assert.IsNotNull(row.NativeId);
+                    Assert.AreEqual(cancel ? InputState.Handed : InputState.Consumed, row.State);
+                    if (cancel) Assert.IsNull(row.Proof);
+                    else Assert.AreEqual(InputProofKind.ProviderConsumption, row.Proof?.Kind);
+                }
+            }
+
+            string? oldHost;
+            await using (var first = Start())
+            {
+                hosts.Service = first;
+                await using var live = await ConnectAsync(first, 2, ct, Answer);
+                var opened = await live.Rpc.SendRequestAsync("session/new", new JsonObject
+                {
+                    ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
+                    ["_meta"] = JsonNode.Parse("""{"claudeCode":{"options":{"model":"haiku"}}}""")
+                }, ct);
+                session = (string)opened!["sessionId"]!;
+                chat = new InputChat(session, session, "test");
+                await Turn(first, live, "a", false);
+                Assert.IsFalse(live.Notifications.Contains(UpstreamV2Connection.ProcessedMethod));
+                oldHost = first.Agent(adapter.Name).RouteOf(session)!.HostId;
+                Assert.IsNotNull(oldHost);
+                await HostTests.RestartAsync(first);
+                hosts.Service = null;
+            }
+            hosts.BreakAll();
+            queue = new SqliteInputQueue(path);
+            await using var cold = Start();
+            hosts.Service = cold;
+            await LinkHarness.Until(() => cold.Agent(adapter.Name).RouteOf(session)?.HostId == oldHost,
+                "same host reattached", 30000).WaitAsync(ct);
+            await cold.EnsureLiveAsync(cold.Store.Get(session)!, ct);
+            await using var wire = await ConnectAsync(cold, 2, ct, Answer);
+            await wire.Rpc.SendRequestAsync("session/resume", new JsonObject
+            {
+                ["sessionId"] = session, ["cwd"] = cwd, ["replayFrom"] = new JsonObject { ["type"] = "start" },
+            }, ct);
+            await Turn(cold, wire, "b", false);
+            await Turn(cold, wire, "c", true);
+            var rows = new SqliteInputQueue(path).Read(chat, true);
+            Assert.HasCount(6, rows);
+            Assert.AreEqual(6, rows.Select(r => r.NativeId).Distinct().Count());
+            Assert.AreEqual(6, rows.Select(r => r.Claim!.Attempt).Distinct().Count());
+            Assert.AreEqual(4, rows.Where(r => r.Proof != null).Select(r => r.Proof).Distinct().Count());
+            Assert.AreEqual(2, rows.Select(r => r.Source).Distinct().Count());
+            Assert.AreEqual(1, hosts.Launches);
+            Assert.IsFalse(wire.Notifications.Contains(UpstreamV2Connection.ProcessedMethod));
+        }
+        finally
+        {
+            if (hosts.Launches > 0) await hosts.KillAsync(adapter.Name);
+        }
+    }
+}
