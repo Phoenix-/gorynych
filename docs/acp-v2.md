@@ -475,3 +475,43 @@ Version 3 storage and face migration remain proposals.
   an upsert relies on values set in an earlier record.
 - Reverse-DNS extension keys (ACP's extensibility rules): still waiting for a domain; a v2 connection is a
   natural moment to switch, but not a requirement.
+
+
+## When a submission may start work (#207)
+
+Design target for ACP v2 and AHP 1.1. The current AHP face still negotiates
+AHP 1.0 and requests ACP v1 internally. Preserve v1 compatibility where
+practical without using v1 turn boundaries as the runtime contract.
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+allows an agent receiving a prompt during foreground work to insert it
+now or hold it, and to steer or start work. A check for running before
+sending cannot enforce insert-only behavior. Even a perfectly fresh
+observation leaves that choice with the receiving agent.
+
+| Intent | Dispatch | Evidence and fallback |
+| --- | --- | --- |
+| Ordinary ACP v2 input | Use session/prompt even when work is active. Preserve the submission key where supported | Success identifies an inserted message. It does not establish a particular execution or model consumption |
+| AHP queued input | Select the next eligible queued ID in chat order once the current turn ends | Start work once for that ID. Do not select a steering entry just because it comes first |
+| AHP steering | Keep the submission pending. While work is active use an operation that forbids starting a turn, currently _session/steering with promptRequired | If idle wins the race, keep it pending. No implicit promotion to a prompt. An uncertain handoff cannot authorize a second send |
+
+The [AHP 1.1 chat rules](https://github.com/microsoft/agent-host-protocol/blob/spec/v1.1.0/docs/specification/chat-channel.md#pending-message-consumption)
+distinguish acceptance, provider handoff and consumption. Preserve each
+pending ID, kind and order. The same pending ID can be edited before
+handoff. Do not treat it as an immutable ACP idempotency key across edits.
+Once handed off, reject edits that cannot be honored. Keep the submitted
+revision, its proven native ID when available and any consumption evidence
+separate. On reconnect, a missing acknowledgement stays unresolved.
+An injected UUID by itself cannot justify removing an AHP entry or linking
+it to an execution. A presentation turn can represent consumption without
+starting a second execution.
+
+[Current AHP code](../src/Gorynych.Service/Ahp/AhpFace.Work.cs) uses a
+single steering slot. SteerAnswered removes it on injection and ConsumeQueued
+can start it as a prompt after idle. Before enabling 1.1, test an active
+tool with ordered input s1 (steering), q1 (queued), s2 (steering). Delay
+s1's reply past idle and reconnect. Verify that only q1 may automatically
+start work, a promptRequired result leaves s1 pending, an ambiguous s1 is
+never resent, and proof for s2 removes only s2. Check both the raw queue
+and the 1.0 compatibility mirror. Preserve the same outcomes after a cold
+rebuild with the transcript cache absent.
