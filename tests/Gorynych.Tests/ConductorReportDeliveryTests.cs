@@ -291,6 +291,8 @@ public sealed class ConductorReportDeliveryTests
             Assert.IsFalse(running.IsCompleted);
             if (outcome == "injected")
             {
+                await Until(() => service.Feed(parent).Journal.InputPosition(parent, "report-" + id, steered: true) is not null,
+                    "accepted report published");
                 var row = service.Feed(parent).Journal.ReadAll().OfType<JsonObject>().Single(r => (string?)r["messageId"] == "report-" + id);
                 Assert.AreEqual("report", (string?)row["_meta"]?[GorynychProtocol.MetaOrigin]);
                 Assert.AreEqual(child, (string?)row["_meta"]?[GorynychProtocol.MetaFromSessionId]);
@@ -336,6 +338,123 @@ public sealed class ConductorReportDeliveryTests
         Assert.AreEqual(ReportCause.User, info.Identity.Cause); Assert.IsNull(info.Identity.AssignmentId);
         var result = service.ReportStorage.Read(info.ReportId, child);
         StringAssert.Contains(result.IncompleteReason, "In-process"); Assert.AreEqual("ended", result.Outcome);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ReportSteerSurvivesFailedPublicationAndRestart(bool versioned)
+    {
+        var dir = TestDirs.New();
+        var agent = new TurnAgent("codex") { Hold = true, Steers = true };
+        var hosts = new InProcessHosts(_ => agent) { WriteV2JournalRecords = versioned };
+        string id;
+        await using (var first = hosts.Conductor(dir, agent))
+        {
+            hosts.Service = first;
+            await using var client = await TestClient.ConnectAsync(first);
+            var parent = await HostTests.NewSession(client);
+            var child = await HostTests.NewSession(client);
+            var running = HostTests.Prompt(client, parent, "busy");
+            await Until(() => agent.Prompts.Contains("busy"), "busy started");
+            var journal = first.Feed(parent).Journal;
+            var attempts = 0;
+            id = Seed(first, child, parent, "accepted before publication");
+            try
+            {
+                journal.BeforeWrite = rows =>
+                {
+                    if (!rows.Any(r => (string?)r["messageId"] == "report-" + id)) return;
+                    Interlocked.Increment(ref attempts);
+                    throw new IOException("injected transcript failure");
+                };
+                first.QueueReportDeliveries();
+                await Until(() => Volatile.Read(ref attempts) > 0 && !first.ReportDeliveryRunning(id), "publication failed");
+                Assert.AreEqual("completed", first.ReportStorage.GetReport(id).Status);
+                Assert.IsNull(journal.InputPosition(parent, "report-" + id, steered: true));
+            }
+            finally
+            {
+                journal.BeforeWrite = null;
+                agent.Release();
+                await running.WaitAsync(Wait);
+            }
+            await HostTests.RestartAsync(first);
+            hosts.Service = null;
+        }
+        hosts.BreakAll();
+        await using var next = hosts.Conductor(dir, agent);
+        hosts.Service = next;
+        await next.StartupReportRecovery.WaitAsync(Wait);
+        Assert.AreEqual("completed", next.ReportStorage.GetReport(id).Status);
+        Assert.AreEqual(1, agent.SteersCount);
+        Assert.AreEqual(0, ReportPrompts(agent));
+    }
+
+    [TestMethod]
+    [DataRow("match")]
+    [DataRow("stale")]
+    [DataRow("foreign")]
+    [DataRow("wrongConnection")]
+    [DataRow("storeFailure")]
+    public async Task ReplayedReportAcceptanceNeedsMatchingAttemptAndHost(string scenario)
+    {
+        var dir = TestDirs.New();
+        var agent = new TurnAgent("turns");
+        var hosts = new InProcessHosts(_ => agent);
+        await using var service = hosts.Conductor(dir, agent);
+        hosts.Service = service;
+        await service.StartupReportRecovery.WaitAsync(Wait);
+        await using var client = await TestClient.ConnectAsync(service);
+        var parent = await HostTests.NewSession(client);
+        var child = await HostTests.NewSession(client);
+        var id = Seed(service, child, parent, "result");
+        var store = service.ReportStorage;
+        var claim = store.ClaimDelivery(id, parent, "original", "generation", "steer");
+        store.StartDelivery(id, claim.AttemptId);
+        store.SetDisposition(id, "uncertain", "reply lost");
+        var producer = scenario == "foreign" ? "another" : "original";
+        var record = new JsonObject
+        {
+            ["sessionId"] = parent, ["messageId"] = claim.MessageId,
+            ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "result" }),
+            ["mailboxMeta"] = new JsonObject
+            {
+                [GorynychProtocol.MetaOrigin] = "report",
+                [GorynychProtocol.MetaReportDelivery] = new JsonObject
+                { ["reportId"] = id, ["attemptId"] = scenario == "stale" ? "old" : claim.AttemptId },
+            },
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaHostSeq] = producer + "/1" },
+        };
+        var faults = 0;
+        if (scenario == "storeFailure")
+            store.BeforePublishForTests = _ =>
+            {
+                if (Interlocked.Increment(ref faults) == 1) throw new IOException("injected settlement failure");
+            };
+        var journal = service.Feed(parent).Journal;
+        if (scenario == "wrongConnection")
+        {
+            await service.OnAgentNotificationAsync(service.Agents["turns"], GorynychProtocol.MethodSteerAccepted,
+                record, sourceHostId: "different");
+            Assert.AreEqual("uncertain", store.GetReport(id).Status);
+            Assert.AreEqual(0L, service.Feed(parent).HostCursor(producer));
+            Assert.IsNull(journal.InputPosition(parent, claim.MessageId, steered: true));
+            return;
+        }
+        string? atPublication = null;
+        journal.BeforeWrite = _ => atPublication = store.GetReport(id).Status;
+        for (var i = 0; i < 2; i++)
+            await service.OnAgentNotificationAsync(service.Agents["turns"], GorynychProtocol.MethodSteerAccepted,
+                record, sourceHostId: producer);
+        await Until(() => !service.ReportDeliveryRunning(id), "replay reconciliation");
+        Assert.AreEqual(scenario == "match" ? "completed" : "uncertain", atPublication);
+        if (scenario is "match" or "storeFailure")
+            store.SetDisposition(id, "uncertain", "late transport failure");
+        Assert.AreEqual(scenario is "match" or "storeFailure" ? "completed" : "uncertain", store.GetReport(id).Status);
+        Assert.AreEqual(1, journal.ReadAll().Count(r => (string?)r["messageId"] == claim.MessageId));
+        Assert.AreEqual(0, agent.SteersCount);
+        Assert.AreEqual(0, ReportPrompts(agent));
     }
 
     [TestMethod]

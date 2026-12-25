@@ -605,6 +605,22 @@ public sealed class HistoryCatchUpTests
     }
 
     [TestMethod]
+    public async Task EmptyCacheCannotResumeAfterASurvivingMark()
+    {
+        var codex = new LifecycleAgent("codex", canDelete: true) { KeepsHistory = true };
+        await using var conductor = Conductor(codex.Adapter);
+        var id = await LeftSessionAsync(conductor, "codex", "First");
+        var journal = conductor.Feed(id).Journal;
+        journal.Replace([], DateTimeOffset.UtcNow, "t1", false);
+        Assert.AreEqual("t1", journal.NativeMark);
+
+        var texts = (await SeenAsync(conductor, id)).Texts;
+
+        Assert.AreEqual("start", (string?)codex.Replays[^1].ReplayFrom["type"]);
+        CollectionAssert.AreEqual(new[] { "user: First", "agent: ok" }, texts);
+    }
+
+    [TestMethod]
     public async Task AStaleMark_RepeatsNothing()
     {
         var codex = new LifecycleAgent("codex", canDelete: true) { KeepsHistory = true };

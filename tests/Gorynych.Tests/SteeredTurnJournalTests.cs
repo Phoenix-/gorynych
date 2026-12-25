@@ -20,6 +20,25 @@ public sealed class SteeredTurnJournalTests
     };
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FailedStepAppendCannotProveUnreadAfterRestart(bool versioned)
+    {
+        var path = Path.Combine(TestDirs.New(), "step.jsonl");
+        var journal = new SessionJournal(path, 100, versioned);
+        var feed = new SessionFeed("session", journal);
+        journal.AppendMany([Row("user_message_chunk", prompt: "prompt"),
+            Row("user_message_chunk", hostSeq: "host/5", steered: true)]);
+        journal.BeforeWrite = _ => throw new IOException("lost step");
+        await feed.PublishAsync(Row("agent_message_chunk", hostSeq: "host/6"), null, () => { },
+            tolerateJournalFailure: true);
+        journal.BeforeWrite = null;
+        journal.Append(Row("session_info_update", prompt: "prompt", hostSeq: "host/7", end: true));
+        var reopened = new SessionFeed("session", new SessionJournal(path, 100));
+        Assert.IsNull(reopened.AgentStepAfter("2", new("prompt", "host", true)));
+    }
+
+    [TestMethod]
     [DataRow("agent_message_chunk", false)]
     [DataRow("agent_thought_chunk", false)]
     [DataRow("tool_call", false)]
