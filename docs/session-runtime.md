@@ -165,6 +165,27 @@ If the host has already evicted the following tail, the next read must
 report another gap. Until a producer proves such a cut, retain the previous
 checkpoint and leave recovery incomplete.
 
+### Live upstream tools and terminals
+
+For live tool and terminal updates from a negotiated v2 adapter, the adapter
+pairs the original patch with its compatibility update on the same host
+notification. The private parameter field `_meta["gorynych/nativeEntity"]`
+travels with that notification through steering and host sequencing. When
+there is no legacy representation (for example, output from a terminal
+without a tool), an empty internal session info update carries the patch.
+The conductor consumes that carrier without journaling or publishing it.
+
+Each attached v2 observer gets one projection of the native patch on its
+session route, subject to client capabilities and metadata filtering.
+The same rule applies to live arrivals buffered during replay handoff.
+This preserves explicit nulls, tool content chunks and terminal bytes,
+including CRLF and non-text output. A v1 observer still gets compatible
+tool snapshots and normalized text where available.
+
+The private field stays outside the journal. History import and replay
+from the compatibility journal cannot guarantee the original bytes or
+patch boundaries. This path does not install a recovery base.
+
 ### Live upstream state
 
 The adapter carries the root state_update object in the existing private
@@ -377,8 +398,8 @@ The adapter can expose `NativeSessionUpdate` observations to an in-process
 consumer. [V2ClientProjection](../src/Gorynych.Service/V2ClientProjection.cs)
 uses an explicit overload for this input. A native tool patch does not need
 a synthetic v1 tool start or reconstructed terminal content. History excludes
-live state. A terminal output chunk retains its original bytes. The deployed
-host protocol and the journal input still use the compatibility path.
+live state. A terminal output chunk retains its original bytes. The [live path](#live-upstream-tools-and-terminals) carries these patches
+alongside the compatibility update. Journal input remains compatible.
 
 The optional [host comparison stream](../src/Gorynych.Service/Hosts/NativeHostShadow.cs)
 uses the private host link. The host advertises `gorynych/nativeShadow` in
@@ -444,7 +465,7 @@ taken before conversion.
 |---|---|---|---|
 | Tool and child | Live patches join the committed assignment. An attachment without history gets no historical tool | The two patches still identify the tool, child and assignment | The sparse transcript alone loses the edge. A recorded SpawnOrigin restores it for the original generation |
 | Background | The terminal is introduced before the first reference. Native idle closes the observed interval | The current monitor is still addressable | A replacement producer reports an empty list. No monitor is inferred from old history |
-| Content | Tool content expands on the compatibility path. The compaction delta appears once | Tool content and the single compaction delta survive | The producer omits both. Missing content cannot be reconstructed |
+| Content | The v2 observer receives one original tool chunk and one compaction delta | Tool content expands into a compatibility snapshot. The single compaction delta survives | The producer omits both. Missing content cannot be reconstructed |
 | Client Steer | A withheld reply leaves the service handoff pending | Observing history does not redispatch | Retaining receipts within the window returns the original ID and either injected or uncertain, including after host replacement |
 | Report Steer | A separate delivery claim is seeded after host replacement | No prior report is part of this replay | The same message ID and text give uncertain after dispatch alone and completed after durable settlement. The attempt ID survives in both cases |
 

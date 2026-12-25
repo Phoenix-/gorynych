@@ -1533,7 +1533,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="journal">False sends it without journaling it.</param>
     /// <param name="tolerateJournalFailure">For live agent updates: log a journal failure and still deliver the update.</param>
     public async Task PublishAsync(JsonObject update, ClientConnection? except, Action remember, bool journal = true,
-        JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false)
+        JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false, JsonObject? nativeEntity = null)
     {
         await gate.WaitAsync();
         try
@@ -1593,6 +1593,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (!historical && root && !alreadyPublished) RememberConductorStart(update, model);
             remember();
             var outgoing = historical ? WithoutHistoricalState(update) : update;
+            if (nativeEntity is not null && !historical && !alreadyPublished)
+            {
+                await PublishNativeEntityUnderGateAsync(SubagentRouting.SessionOf(update) ?? SessionId, nativeEntity);
+                alreadyPublished = true;
+            }
             BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null);
             foreach (var client in PublishingClients())
                 if (client.IsV2 ? !alreadyPublished : !ReferenceEquals(client, except))
@@ -2264,7 +2269,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     async Task SendV2StateUnderGateAsync(JsonObject update, bool nonIdleOnly = false, bool remember = true, bool nativeState = false)
     {
         if (remember) RememberV2Foreground(UpdateMetadata.Text(update["state"]));
-        BufferReplayTail(update, update, v2: true, nonIdleOnly: nonIdleOnly, nativeState: nativeState);
+        BufferReplayTail(update, update, v2: true, nonIdleOnly: nonIdleOnly, nativeTarget: nativeState ? SessionId : null);
         foreach (var client in PublishingClients())
             if (client.IsV2 && (!nonIdleOnly || client.HasNonIdleV2State(SessionId)))
             {
@@ -2317,6 +2322,25 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray known)
             SetKnownV2Background(update, known.DeepClone().AsArray());
         return await SendProjectedV2Async(client, update, target, history, snapshot, batch, native: false, replayed);
+    }
+
+    internal async Task PublishNativeEntityAsync(string target, JsonObject entity)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (!Retired) await PublishNativeEntityUnderGateAsync(target, entity);
+        }
+        finally { gate.Release(); }
+    }
+
+    async Task PublishNativeEntityUnderGateAsync(string target, JsonObject entity)
+    {
+        BufferReplayTail(entity, null, v2: true, nativeTarget: target);
+        foreach (var client in PublishingClients())
+            if (client.IsV2 && (target == SessionId || client.Subagents.RootOf(target) == SessionId))
+                await SendProjectedV2Async(client, entity.DeepClone().AsObject(), target,
+                    history: false, snapshot: false, batch: null, native: true);
     }
 
     // Per-observer output for a reconciled native stream. The caller chooses one

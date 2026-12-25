@@ -1914,6 +1914,25 @@ public sealed partial class Conductor : IAsyncDisposable
         if (method == AcpMethods.Client.SessionUpdate)
         {
             if (@params!["update"] is not JsonObject update) return;
+            JsonObject? nativeEntity = null;
+            if (@params["_meta"]?[UpstreamV2Connection.NativeEntity] is JsonObject entity && host.IsUpstreamV2(source))
+            {
+                var standalone = UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
+                    update["_meta"]?["terminal_exit"] is null;
+                if (options.AcpV2 && !feed.IsHistoryImport(source) &&
+                    UpdateMetadata.Text(entity["sessionUpdate"]) is "tool_call_update" or "tool_call_content_chunk" or
+                        "terminal_update" or "terminal_output_chunk")
+                    nativeEntity = V2ClientProjection.Update(new NativeSessionUpdate(sessionId, root, entity), false);
+                if (standalone)
+                {
+                    if (nativeEntity is not null && source is { IsClosed: false } &&
+                        host.RouteOf(feed.SessionId)?.Rpc == source &&
+                        (update["_meta"]?[GorynychProtocol.MetaHostSeq] is not JsonValue sequence ||
+                            sequence.TryGetValue<string>(out var number) && feed.TakeFromHost(number)))
+                        await feed.PublishNativeEntityAsync(sessionId, nativeEntity);
+                    return;
+                }
+            }
             if (host.Name == "claude-acp" && UpdateMetadata.Text(update["sessionUpdate"]) is "tool_call" or "tool_call_update")
             {
                 var known = UpstreamClaudeTerminal.NeedsToolName(update) && UpdateMetadata.Text(update["toolCallId"]) is { } callId
@@ -1943,7 +1962,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (currentSnapshot || liveState || !feed.CollectReplay(update, source?.NotificationFrameBytes ?? 0))
                     await feed.PublishAsync(update, except: null, () => { }, journal: !currentSnapshot,
-                        stateSource: source, historical: historical, tolerateJournalFailure: true);
+                        stateSource: source, historical: historical, tolerateJournalFailure: true, nativeEntity: nativeEntity);
                 return;
             }
             if (options.Hosts is null && feed.HasSteeringInFlight
@@ -2092,7 +2111,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!feed.IsRepeatedTitle(update))
             {
                 feed.CaptureTurnText(update);
-                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true);
+                await feed.PublishAsync(update, except: null, () => Remember(host, sessionId, update), tolerateJournalFailure: true, nativeEntity: nativeEntity);
             }
             if (reportAgentTurnGap) await AgentTurnGapNoticeAsync(feed);
             SetMark(feed, mark);

@@ -190,14 +190,14 @@ public sealed partial class ClientV2FaceTests
                 }
                 Assert.HasCount(1, live.Rows.Where(row => row["stopReason"] is not null));
                 CheckBackground(live.Rows);
-                CheckContent(live.Rows);
+                CheckContent(live.Rows, live: true);
                 foreach (var replay in new[] { false, true })
                 {
                     await using var reader = await ConnectAsync(service, 2, ct);
                     await Resume(reader, replay);
                     CheckBackground(reader.Rows);
                     Assert.AreEqual("idle", (string?)reader.Rows.Last(Background)["state"]);
-                    if (replay) CheckContent(reader.Rows);
+                    if (replay) CheckContent(reader.Rows, live: false);
                     if (replay)
                         Assert.AreEqual(link, RuntimeSpawnLinks.Resolve(reader.Rows.Select(row =>
                             new NativeSessionUpdate(Session, null, row)), service.Store.Get).Single());
@@ -315,12 +315,14 @@ public sealed partial class ClientV2FaceTests
             new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
         static bool Background(JsonObject row) =>
             row["background"] is JsonArray { Count: 1 } work && (string?)work[0]?["terminalId"] == "monitor";
-        static void CheckContent(IEnumerable<JsonObject> rows)
+        static void CheckContent(IEnumerable<JsonObject> rows, bool live)
         {
             Assert.HasCount(1, rows.Where(row => (string?)row["sessionUpdate"] == "compaction_summary_chunk" &&
                 (string?)row["content"]?["text"] == "summary"));
-            Assert.IsFalse(rows.Any(row => (string?)row["sessionUpdate"] == "tool_call_content_chunk"));
-            Assert.IsTrue(rows.Any(row => (string?)row["toolCallId"] == "spawn" &&
+            var chunks = rows.Where(row => (string?)row["sessionUpdate"] == "tool_call_content_chunk").ToArray();
+            Assert.HasCount(live ? 1 : 0, chunks);
+            if (live) Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(chunk), chunks.Single()));
+            Assert.AreEqual(!live, rows.Any(row => (string?)row["toolCallId"] == "spawn" &&
                 row["content"] is JsonArray { Count: 1 } content && (string?)content[0]?["content"]?["text"] == "chunk"));
         }
         static void CheckBackground(IEnumerable<JsonObject> rows)

@@ -19,7 +19,7 @@ internal sealed class UpstreamV2Session
     TaskCompletionSource? replay;
     bool replayComplete;
     ProjectedUpdate? pendingMessage;
-    internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId);
+    internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId, JsonObject? Native = null);
     readonly HashSet<(string Kind, string Id)> chunked = [];
 
     // Owned by the session lock. Insertion into active work can share its existing
@@ -209,7 +209,7 @@ internal sealed class UpstreamV2Session
     }
 
     public IReadOnlyList<ProjectedUpdate> Updates(JsonObject row, bool emitBackground = true,
-        bool projectSubagents = false, bool ownerReopening = false, bool classifySteerChunk = false)
+        bool projectSubagents = false, bool ownerReopening = false, bool classifySteerChunk = false, bool carryNative = false)
     {
         lock (gate)
         {
@@ -217,6 +217,9 @@ internal sealed class UpstreamV2Session
             var capturePromptId = replay is null || replay.Task.IsCompleted ? prompt?.CapturePromptId : null;
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
             var id = UpdateMetadata.Text(row["messageId"]);
+            var entity = carryNative && replay is null && !ownerReopening &&
+                kind is "tool_call_update" or "tool_call_content_chunk" or "terminal_update" or "terminal_output_chunk"
+                ? row.DeepClone().AsObject() : null;
             if (pendingMessage is { } buffered)
             {
                 pendingMessage = null;
@@ -287,11 +290,11 @@ internal sealed class UpstreamV2Session
                     break;
                 case "tool_call_update" when replay is null || replay.Task.IsCompleted:
                     prompt?.ObserveTool(null, row);
-                    AddUpdate(output, row, capturePromptId);
+                    AddUpdate(output, row, capturePromptId, native: entity);
                     break;
                 default:
                     if (!UpstreamAirTasks.IsTaskUpdate(row) && !UpstreamAirTasks.IsReplayEnd(row))
-                        AddUpdate(output, row, capturePromptId);
+                        AddUpdate(output, row, capturePromptId, native: entity);
                     break;
             }
             return output;
@@ -305,7 +308,7 @@ internal sealed class UpstreamV2Session
     }
 
     void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId, string? subagentStateMarker = null,
-        bool retainNativeUserId = false)
+        bool retainNativeUserId = false, JsonObject? native = null)
     {
         var kind = UpdateMetadata.Text(row["sessionUpdate"]);
         if (kind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" &&
@@ -315,7 +318,13 @@ internal sealed class UpstreamV2Session
             chunked.Add((kind, id));
         }
 
-        if (updates.Convert(row) is not { } update) return;
+        if (updates.Convert(row) is not { } update)
+        {
+            // A standalone terminal may have no legacy event at all.
+            if (native is not null && kind is "terminal_update" or "terminal_output_chunk")
+                output.Add(new(new JsonObject { ["sessionUpdate"] = "session_info_update" }, null, native));
+            return;
+        }
         if (subagentStateMarker is not null)
         {
             if (update["_meta"] is not JsonObject meta) update["_meta"] = meta = new JsonObject();
@@ -325,7 +334,7 @@ internal sealed class UpstreamV2Session
             UpdateMetadata.Text(update["messageId"]) is { } userId && legacyUserIds.TryGetValue(userId, out var legacyId))
             update["messageId"] = legacyId;
         var captureKind = UpdateMetadata.Text(update["sessionUpdate"]) is "agent_message_chunk" or "tool_call";
-        output.Add(new(update, captureKind ? capturePromptId : null));
+        output.Add(new(update, captureKind ? capturePromptId : null, native));
     }
 
     // Called after the projected notifications are written. A response and the end state may
