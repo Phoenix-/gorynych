@@ -758,13 +758,14 @@ internal sealed partial class ReportStore
         }
     }
     // Only a definite no-input response can return a started steer to pending.
-    internal void SettleReportSteer(string id, string parent, string attempt, bool injected)
+    internal void SettleReportSteer(string id, string parent, string attempt, bool injected, string? producer = null)
     {
         using (AcquireManifest())
         {
             var entries = Load(); var item = Find(entries, id);
             var delivery = item["delivery"];
             if ((string?)delivery?["route"] != "steer" || (string?)delivery?["attemptId"] != attempt ||
+                (producer is not null && (string?)delivery?["hostId"] != producer) ||
                 (string?)item["identity"]?["parent"] != parent || (bool?)delivery?["dispatchStarted"] != true)
                 throw new InvalidOperationException("Report steer claim is not current");
             var status = (string?)item["status"];
@@ -909,6 +910,9 @@ internal sealed partial class ReportStore
             if ((string?)item["status"] == "reserved") throw new InvalidOperationException("Report is not published");
             var previous = (string)item["status"]!;
             if (reason is not null && Utf8.GetByteCount(reason) > ReportCapture.ReasonBytes) throw new ArgumentException("Disposition reason is too long");
+            // The numbered acceptance can win a race with a lost RPC reply,
+            // a failed journal append, or recovery of an older inventory snapshot.
+            if (previous == "completed" && status == "uncertain" && (string?)item["delivery"]?["route"] == "steer") return;
             var allowed = previous == status || (previous, status) switch
             {
                 ("pending", "claimed" or "failed" or "retained") => true,

@@ -21,7 +21,8 @@ internal readonly record struct JournalEvent(
         (Row["_meta"] as JsonObject)?[GorynychProtocol.MetaSteered] is JsonValue flag &&
         flag.TryGetValue<bool>(out var value) && value);
     // A whole-message upsert can replace earlier content without a new model step.
-    internal bool IsAgentStep => JournalUpdateFormat.V1Kind(Row) is
+    internal bool IsAgentStep => IsAgentStepRow(Row);
+    internal static bool IsAgentStepRow(JsonObject row) => JournalUpdateFormat.V1Kind(row) is
         "agent_message_chunk" or "agent_thought_chunk" or "tool_call";
 
     internal long Position => SessionJournal.PositionOf(Row);

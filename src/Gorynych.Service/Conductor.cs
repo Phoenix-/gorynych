@@ -1735,7 +1735,12 @@ public sealed partial class Conductor : IAsyncDisposable
             return feeds.GetOrAdd(sessionId, id =>
             {
                 var journal = NewJournal(id);
-                journal.TurnPresenceChanged = () => machinePeers?.LocalChanged();
+                journal.TurnPresenceChanged = () =>
+                {
+                    // Either transition proves a turn existed, even a Replace that drops the last one.
+                    RememberTurn(id);
+                    machinePeers?.LocalChanged();
+                };
                 var feed = new SessionFeed(id, journal)
                 {
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
@@ -1892,7 +1897,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (method == GorynychProtocol.MethodSteerAccepted)
         {
-            if (@params is JsonObject record) await OnSteerAcceptedAsync(record, source);
+            if (@params is JsonObject record) await OnSteerAcceptedAsync(record, source, sourceHostId);
             return;
         }
         var sessionId = (string?)@params?["sessionId"];
@@ -3325,10 +3330,12 @@ public sealed partial class Conductor : IAsyncDisposable
         var upstream = host.Name is "claude-acp" or "codex-acp";
         // Upstream replay must be buffered even on first import: a failed load must not
         // leave its partial replay in the journal.
-        var collect = upstream || feed.Journal.HasTurns;
+        var cachedTurns = CachedTurns(record, feed.Journal);
+        var collect = upstream || cachedTurns;
         if (!forceLoad && host.CanResume && !upstream && (host.ReplaysFrom || !host.CanLoad))
         {
-            var mark = host.ReplaysFrom ? feed.Journal.NativeMark : null;
+            // The mark describes a cached prefix. A surviving sidecar alone cannot supply it.
+            var mark = host.ReplaysFrom && cachedTurns ? feed.Journal.NativeMark : null;
             var meta = new JsonObject();
             if (host.ReplaysFrom)
                 meta[GorynychProtocol.MetaReplayFrom] = mark is null
@@ -3337,7 +3344,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // No turn yet: a draft kept across a restart for a client on the resumable link, or one that
             // moved off a stale host, whose first prompt may already have ended it as one (Promote). An
             // agent that wrote nothing of it opens it afresh; one that knows it opens it as it is.
-            if (record.Draft || !feed.Journal.HasTurns) meta[GorynychProtocol.MetaDraft] = true;
+            if (!record.HasObservedTurn && !cachedTurns) meta[GorynychProtocol.MetaDraft] = true;
             var resume = new ResumeSessionRequest
             {
                 SessionId = record.SessionId, Cwd = record.Cwd, McpServers = PeersFor(record.SessionId, resumeServers), SystemPrompt = SystemPromptFor(host),
@@ -3573,8 +3580,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>The session's history after the journal's mark, read by its agent without taking it, caught up into the journal as at an open.</summary>
     async Task<bool> CatchUpByReadingAsync(AgentHost host, JsonRpcConnection rpc, SessionFeed feed, CancellationToken ct)
     {
-        var mark = feed.Journal.NativeMark;
         var collect = feed.Journal.HasTurns;
+        var mark = collect ? feed.Journal.NativeMark : null;
         var from = mark is null
             ? new JsonObject { ["type"] = GorynychProtocol.ReplayFromStart }
             : new JsonObject { ["type"] = GorynychProtocol.ReplayAfterMark, ["mark"] = mark };
@@ -4278,6 +4285,15 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task<SessionFeed.JournaledSteer> PublishSteeredAsync(SessionFeed feed, AcpSteering.Request steering, string messageId,
         string? hostSeq, ClientConnection? except, JournalUpdateFormat.InsertionDetails insertion, SteerJournalCallback? callback)
     {
+        // Both the numbered host event and the response-only path carry trusted
+        // conductor provenance. Commit acceptance before any transcript side effect.
+        if (steering.Meta?[SteerMailboxMeta] is JsonObject provenance &&
+            provenance[GorynychProtocol.MetaReportDelivery] is JsonObject delivery &&
+            TextOf(provenance[GorynychProtocol.MetaOrigin]) == "report" &&
+            TextOf(delivery["reportId"]) is { } reportId && messageId == "report-" + reportId &&
+            TextOf(delivery["attemptId"]) is { } attempt)
+            RecordReportSteerAcceptance(reportId, steering.SessionId, attempt, hostSeq);
+
         var blocks = new List<JsonObject>(steering.Prompt.Count);
         foreach (var block in steering.Prompt)
         {
@@ -4297,7 +4313,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// before the end of the turn it joined, with the sender's connection excluded when it still
     /// belongs to this conductor. A record replayed after a restart is not a new message.
     /// </summary>
-    async Task OnSteerAcceptedAsync(JsonObject record, JsonRpcConnection? source)
+    async Task OnSteerAcceptedAsync(JsonObject record, JsonRpcConnection? source, string? sourceHostId)
     {
         if ((string?)record["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         if ((string?)record["messageId"] is not { Length: > 0 } messageId) return;
@@ -4326,6 +4342,8 @@ public sealed partial class Conductor : IAsyncDisposable
             return;
         }
         var hostSeq = (string?)record["_meta"]?[GorynychProtocol.MetaHostSeq];
+        if (sourceHostId is not null && record["mailboxMeta"]?[GorynychProtocol.MetaReportDelivery] is not null &&
+            (!SessionJournal.TryParseHostSeq(hostSeq, out var producer, out _) || producer != sourceHostId)) return;
         var origin = (string?)record["origin"];
         var except = origin is not null && steerOrigins.TryGetValue(origin, out var sender) ? sender : null;
         var callback = origin is not null && steerCallbacks.TryGetValue(origin, out var registered) ? registered : null;
@@ -4394,7 +4412,10 @@ public sealed partial class Conductor : IAsyncDisposable
             };
         try
         {
-            await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(), except: null, () => { });
+            // Settle against the committed terminal while the feed still serializes
+            // history replacement, before a slow or disconnected observer can intervene.
+            await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(),
+                except: null, () => TrySettleSteeredReadChecks(feed, promptId));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -4402,7 +4423,6 @@ public sealed partial class Conductor : IAsyncDisposable
             ServiceLog.Warn($"{feed.SessionId}: the end of prompt {promptId} could not be journaled: {e.Message}");
             return false;
         }
-        TrySettleSteeredReadChecks(feed, promptId);
         return true;
         }
         finally { feed.EndMarkGate.Release(); }
@@ -5289,7 +5309,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (feed.Retired || feed.Clients().Length > 0 || feed.Users > 0) return false;
             // An operation already registered may attach and let go again before Users reaches zero: check its generation last.
             if (afterClose is { } closeVersion && !feed.IsDiscardAfterClose(closeVersion)) return false;
-            var fate = feed.Journal.HasTurns ? DraftFate.Kept
+            var fate = record.HasObservedTurn || CachedTurns(record, feed.Journal) ? DraftFate.Kept
                 : agents.TryGetValue(record.Agent, out var host) ? await DraftFateInAgentAsync(host, record, timeout.Token)
                 : DraftFate.Hidden;
             switch (fate)
@@ -5526,12 +5546,25 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
-    /// <summary>Not a draft, not deleted, and either titled (every prompted session gets a title) or with a turn in its journal.</summary>
+    void RememberTurn(string id)
+    {
+        // The journal write already succeeded. Never turn a failed overlay write into a retry.
+        try { store.RememberTurn(id); }
+        catch (IOException e) { ServiceLog.Warn($"{id}: cannot record turn presence: {e.Message}"); }
+    }
+
+    bool CachedTurns(SessionRecord record, SessionJournal journal)
+    {
+        var present = journal.HasTurns;
+        if (present && !record.HasObservedTurn) RememberTurn(record.SessionId);
+        return present;
+    }
+
     bool HasHistory(SessionRecord r)
     {
-        if (r.Draft || r.Deleted) return false;
-        if (!string.IsNullOrEmpty(r.Title)) return true;
-        try { return JournalOf(r.SessionId).HasTurns; }
+        if (!r.Listed) return false;
+        if (r.HasObservedTurn || !string.IsNullOrEmpty(r.Title)) return true;
+        try { return CachedTurns(r, JournalOf(r.SessionId)); }
         catch (InvalidDataException e)
         {
             // Keep the session discoverable. Opening it reports the format error.

@@ -210,6 +210,58 @@ public sealed class SessionLifecycleTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task AnObservedTurnSurvivesAnEmptyReplacementAndRestart(bool draft)
+    {
+        const string id = "kimi-untitled";
+        var dir = TestDirs.New();
+        await using (var first = TestDirs.Conductor(dir, new LifecycleAgent("kimi", canDelete: true).Adapter))
+        {
+            first.Store.Update(id, "kimi", r => { r.Cwd = Cwd; r.Draft = draft; });
+            first.Store.Update("kimi-empty", "kimi", r => r.Cwd = Cwd);
+            var journal = first.Feed(id).Journal;
+            journal.Append(AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk { Content = new TextContent { Text = "hi" } })!);
+            journal.Replace([], DateTimeOffset.UtcNow, null, false);
+        }
+
+        var kimi = new LifecycleAgent("kimi", canDelete: true, existing: [id, "kimi-empty"]);
+        await using var conductor = TestDirs.Conductor(dir, kimi.Adapter);
+        await conductor.SweepDraftsAsync();
+        CollectionAssert.DoesNotContain(kimi.CallsFor(id), "session/delete");
+        Assert.IsFalse(conductor.Feed(id).Journal.HasTurns);
+        await using var client = await TestClient.ConnectAsync(conductor, "zed");
+        CollectionAssert.AreEqual(new[] { id }, await PeersAsync(client));
+    }
+
+    [TestMethod]
+    public async Task LegacyUntitledSessionSurvivesCacheLossAfterDiscovery()
+    {
+        const string id = "kimi-legacy";
+        var dir = TestDirs.New();
+        var path = Path.Combine(dir, "journal", SessionJournal.FileNameFor(id));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        new SessionJournal(path, 100).Append(AcpJson.ToNode<SessionUpdate>(
+            new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "hi" } })!);
+        await using (var first = TestDirs.Conductor(dir, new LifecycleAgent("kimi", canDelete: true).Adapter))
+        {
+            var original = first.Store.Update(id, "kimi", r => r.Cwd = Cwd)!;
+            Assert.IsFalse(original.HasObservedTurn);
+            await using var client = await TestClient.ConnectAsync(first, "zed");
+            CollectionAssert.Contains(await PeersAsync(client), id);
+            Assert.AreEqual(original.UpdatedAt, first.Store.Get(id)!.UpdatedAt);
+        }
+
+        File.Delete(path);
+        await using var next = TestDirs.Conductor(dir, new LifecycleAgent("kimi", canDelete: true).Adapter);
+        Assert.IsTrue(next.Store.Get(id)!.HasObservedTurn);
+        await using var other = await TestClient.ConnectAsync(next, "zed");
+        CollectionAssert.Contains(await PeersAsync(other), id);
+        next.Store.Update(id, "kimi", r => r.Archived = true);
+        CollectionAssert.DoesNotContain(await PeersAsync(other), id);
+    }
+
+    [TestMethod]
     public async Task TheSweep_DeletesOnlyDraftsShownToBeEmpty()
     {
         var dir = TestDirs.New();

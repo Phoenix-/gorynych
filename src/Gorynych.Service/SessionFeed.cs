@@ -343,7 +343,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// Whether this ordered turn made a visible agent step after a steered journal entry.
     /// A missing boundary, lost entry or untrusted order is unknown, not an unread message.
     /// </summary>
-    internal bool? AgentStepAfter(string position, AgentTurnBoundary turn)
+    internal bool? AgentStepAfter(string position, AgentTurnBoundary turn, string? messageId = null, string? hostSeq = null)
     {
         if (!turn.HasP7 || Journal.Trimmed || string.IsNullOrEmpty(turn.PromptId) || string.IsNullOrEmpty(turn.HostId) ||
             !SessionJournal.TryParsePosition(position, out var insertedAt) || insertedAt <= 0) return null;
@@ -365,7 +365,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (start is null) return null;
             if (item.Position == insertedAt)
             {
+                // Positions can be reused after a rebuild. A different insertion
+                // must never authorize redelivery of this batch.
                 if (!item.IsSteeredInput || item.ExecutionStart != start ||
+                    (messageId is not null && item.MessageId != messageId) ||
+                    (hostSeq is not null && UpdateMetadata.Text(item.Row["_meta"]?[GorynychProtocol.MetaHostSeq]) != hostSeq) ||
                     !HostPosition(item.Row, turn.HostId, out var acceptedAt)) return null;
                 insertSequence = acceptedAt;
                 continue;
@@ -404,7 +408,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// The acceptance record's place in the host stream goes on the first
     /// block, so the journal itself remembers the cursor.
     /// </summary>
-    internal sealed record SteeredTurn(string PromptId);
+    internal sealed record SteeredTurn(string PromptId, string? HostSeq);
     internal sealed record JournaledSteer(string? Position, SteeredTurn? Turn);
 
     public async Task<JournaledSteer> PublishSteeredAsync(List<JsonObject> blocks, string messageId, string? hostSeq,
@@ -439,7 +443,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 lock (clientsGate) ids.Add(messageId);
                 var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
                 var prompts = HandedPromptIds();
-                var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0]) : null;
+                var turn = prompts.Length == 1 ? new SteeredTurn(prompts[0], hostSeq) : null;
                 if (position is not null) onJournaled?.Invoke(turn, position);
                 remember();
                 for (var index = 0; index < blocks.Count; index++)
@@ -1569,6 +1573,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 // The position was assigned before the failed write and may be assigned again
                 // after the journal reloads, so do not advertise it on this unjournaled update.
                 ServiceLog.Warn($"{SessionId}: journal append failed; delivering the update without it: {e.Message}");
+                // A missing step would make a nonempty interval look empty on restart.
+                if (root && JournalEvent.IsAgentStepRow(update))
+                {
+                    try { Journal.MarkTrimmed(); }
+                    catch (Exception markerError) when (markerError is IOException or UnauthorizedAccessException)
+                    { ServiceLog.Warn($"{SessionId}: could not mark a journal gap: {markerError.Message}"); }
+                }
                 if (update["_meta"] is JsonObject meta && meta.Remove(GorynychProtocol.MetaPosition) && meta.Count == 0)
                     update.Remove("_meta");
                 model = null;

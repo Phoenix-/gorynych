@@ -189,29 +189,45 @@ public sealed class SteeringTests
         await using var conductor = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "read-check-recovery" }, [adapter]);
         Assert.AreEqual(0, conductor.ReplyMailbox.PendingSteerReadChecks().Count);
         Assert.AreEqual(0, conductor.ReplyMailbox.Read("missing-session", 0, 10, pendingOnly: true).Count);
+        Assert.AreEqual("unknown", (string?)conductor.ReplyMailbox.Find("orphaned")!["steerReadResult"]);
     }
 
     [TestMethod]
+    [DataRow("match", "noStep")]
+    [DataRow("legacy", "noStep")]
+    [DataRow("differentMessage", "unknown")]
+    [DataRow("differentSequence", "unknown")]
+    [DataRow("responseOnly", "unknown")]
     [Timeout(60000, CooperativeCancellation = true)]
-    public async Task RestartFindsUnreadSteerInFinishedJournal()
+    public async Task RestartFindsUnreadSteerInFinishedJournal(string scenario, string expected)
     {
         var data = TestDirs.New(); var recipient = "missing-session";
         var journal = new SessionJournal(Path.Combine(data, "journal", SessionJournal.FileNameFor(recipient)), 100);
-        var steered = new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["messageId"] = "mailbox-recovered", ["_meta"] = new JsonObject
+        var steered = new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["messageId"] = scenario == "differentMessage" ? "mailbox-other" : "mailbox-recovered", ["_meta"] = new JsonObject
         { [GorynychProtocol.MetaSteered] = true, [GorynychProtocol.MetaHostSeq] = "host/2" } };
         journal.AppendMany([new JsonObject { ["sessionUpdate"] = "user_message_chunk", ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = "turn" } },
             steered, new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = new JsonObject
             { [GorynychProtocol.MetaPromptId] = "turn", [GorynychProtocol.MetaAgentTurn] = "ended", [GorynychProtocol.MetaHostSeq] = "host/3" } }]);
-        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(data, "mailbox.json")));
+        var mailbox = new MailboxStore(TestDirs.StoragePath(Path.Combine(scenario == "legacy" ? TestDirs.New() : data, "mailbox.json")));
         mailbox.Accept("recovered", "service", recipient, "text", delivery: "steer");
         var batch = mailbox.SteerCandidates(recipient);
         Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
-        mailbox.MarkSteerBatchDelivered(batch, recipient, new("turn", "host", SessionJournal.FormatPosition(SessionJournal.PositionOf(steered))));
+        var stamp = scenario switch { "differentSequence" => "host/1", "responseOnly" => null, _ => "host/2" };
+        mailbox.MarkSteerBatchDelivered(batch, recipient, new("turn", "host",
+            SessionJournal.FormatPosition(SessionJournal.PositionOf(steered)), HostSeq: stamp));
+        if (scenario == "legacy")
+        {
+            var snapshot = mailbox.SnapshotForImport();
+            snapshot["entries"]![0]!["readCheck"]!.AsObject().Remove("hostSeq");
+            File.WriteAllText(Path.Combine(data, "mailbox.json"), snapshot.ToJsonString());
+            MailboxStorage.Open(data); // The service entry point imports before constructing the conductor.
+        }
         var adapter = new ScriptedAdapter("a", (_, _, _) => Task.FromResult<JsonNode?>(new JsonObject()));
         await using var conductor = new Conductor(new ConductorOptions { DataDirectory = data, ServiceId = "read-check-ended" }, [adapter]);
         var recovered = conductor.ReplyMailbox.Find("recovered")!;
         Assert.IsNull(recovered["readCheck"]);
-        Assert.AreEqual("recovered", (string?)recovered["unreadBatch"]);
+        Assert.AreEqual(expected, (string?)recovered["steerReadResult"]);
+        Assert.AreEqual(expected == "noStep" ? "recovered" : null, (string?)recovered["unreadBatch"]);
     }
 
     [TestMethod]
@@ -342,6 +358,7 @@ public sealed class SteeringTests
                 Assert.IsFalse(read!.ToJsonString().Contains(sender, StringComparison.Ordinal));
             }
             await LinkHarness.Until(() => conductor.ReplyMailbox.PendingSteerReadChecks().Count == 0, "read check settled").WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(stepAfter ? "step" : "noStep", (string?)conductor.ReplyMailbox.Find("fast-mail")!["steerReadResult"]);
             if (!stepAfter)
             {
                 await LinkHarness.Until(() => retryText is not null, "unread mail turn").WaitAsync(TimeSpan.FromSeconds(10));
