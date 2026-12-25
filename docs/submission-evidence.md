@@ -1,7 +1,7 @@
 # Which input facts must survive cache loss? (#207)
 
 Design and characterization tests for the [submission rules](acp-v2.md#when-a-submission-may-start-work-207).
-Optional receipt fields only. No rollout. The deciding question is who still owes the
+No production migration or rollout. The deciding question is who still owes the
 caller a result. While Gorynych alone owes delivery, it needs the actual
 input. After a proven transfer it may need only identities and evidence,
 provided the new owner can also supply any content still promised to clients.
@@ -117,3 +117,48 @@ after idle. Check the raw order and compatibility view. Only q1 may start
 new work automatically. Proof of consumption for s2 settles only s2.
 Never infer a join from text, proximity, timestamps, idle or a missing
 replay row. Journal trim and Replace cannot settle pending work.
+
+## SQLite experiment
+
+[SqliteInputQueue](../src/Gorynych.Service/SqliteInputQueue.cs) is an internal
+storage experiment. Only tests instantiate it. Opening the queue explicitly
+creates hosted_inputs in the supplied service database. There is no startup
+migration, connection to either face, or change to prompt receipts.
+
+The caller supplies the authorized local root, immediate session, stable
+incarnation and actor. The envelope is opaque UTF-8. Its owner must include
+all options and keep referenced attachments usable. The database allocates
+a revision on each content or kind change. The highest active steering
+revision supplies the compatibility mirror even after a reorder. Set with
+no expected revision creates an entry or returns an identical existing one.
+Only TryClaim can authorize dispatch, even if Set or Read returns a claim.
+
+Each write uses one immediate SQLite transaction. A successful claim
+binds a service message ID and attempt token before external I/O. It
+reserves the optional digest within the chat and operation. An unresolved
+queued claim blocks other queued starts. Steering uses a separate operation.
+PromptRequired releases only the matching steering attempt. A subsequent
+claim must present RetryAfter from the refreshed entry. A delayed response
+for the previous attempt cannot settle its successor.
+
+Record accepts trusted evidence keyed by attempt. Handed keeps the payload.
+Consumed or Dropped releases it and retains a receipt for the existing
+24-hour window. A late handoff can fill a missing native ID without reopening
+the entry. The pending ID stays reserved for the receipt lifetime. Unknown
+attempts never expire automatically. Reads exclude expired receipts and the
+next write prunes them.
+
+Experimental database-wide limits are 4,096 entries including receipts
+and 32 MiB of envelope bytes. Identifier fields are bounded separately.
+These are logical limits. They exclude SQLite overhead and external files.
+Overflow rolls the transaction back. Before activation, verify retention
+against real arrival rates, define cleanup on chat deletion, and integrate
+a single claim authority with Runtime. The experiment assumes terminal
+evidence releases the presentation obligation. A longer historical link
+would need a separate retention decision.
+
+[Storage tests](../tests/Gorynych.Tests/SqliteInputQueueTests.cs) use a
+SQLite backup without transcripts, two independent writers, a simulated
+clock and trigger failures after updates. They exercise database recovery
+boundaries. The face replacement test above still demonstrates the existing
+loss until the queue is connected.
