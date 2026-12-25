@@ -146,9 +146,7 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(expected.Length, history);
         for (int i = 0; i < expected.Length; i++)
             Assert.IsTrue(JsonNode.DeepEquals(expected[i], history[i]));
-        // Negative control. A whole-message correction after a chunk is
-        // persisted, but the compatibility live path suppresses the replacement.
-        // A subsequent tool proves progress, not publication of that correction.
+        // Compare the correction itself, independently of the following tool.
         await Emit(correction[0]);
         await LinkHarness.Until(() => live.Rows.Any(r => (string?)r["messageId"] == "m"),
             "initial text chunk").WaitAsync(ct);
@@ -160,14 +158,26 @@ public sealed partial class ClientV2FaceTests
         var last = At(opening.Length + tail.Length + correction.Length);
         Assert.IsNull(NativeRangeOracle.Check(path, scope, baseEnd, last, [range, lastRange]));
         var messages = live.Rows.Where(r => (string?)r["sessionUpdate"] is "agent_message" or "agent_message_chunk").ToArray();
-        Assert.HasCount(1, messages);
+        Assert.HasCount(2, messages);
+        Assert.IsTrue(JsonNode.DeepEquals(lastRange.Rows[1].Update, messages[1]));
         Assert.AreEqual("old", (string?)messages[0]["content"]?["text"]);
         var cold = new SqliteNativeIngressStore(path).ReadView(scope)!;
         var restored = NativeIngress.RestoreProjection(cold.Base!, cold.Tail);
         Assert.IsNotNull(restored);
         Assert.IsTrue(restored.Any(row => JsonNode.DeepEquals(row.Update, lastRange.Rows[1].Update)));
-        Assert.IsNull(Published(scope));
-        Assert.IsFalse(await Replay());
+        Assert.AreEqual(last, Published(scope));
+        await LinkHarness.Until(() => Tools(observer).Any(r => (string?)r["toolCallId"] == "barrier"),
+            "observer received the live suffix").WaitAsync(ct);
+        var replayStart = observer.Rows.Count;
+        Assert.IsTrue(await Replay());
+        await LinkHarness.Until(() => observer.Rows.Skip(replayStart).Any(r => (string?)r["sessionUpdate"] == "replay_complete"),
+            "replayed correction").WaitAsync(ct);
+        var replayed = observer.Rows.Skip(replayStart).Where(r => (string?)r["messageId"] == "m").ToArray();
+        Assert.HasCount(3, replayed);
+        Assert.AreEqual("agent_message", (string?)replayed[0]["sessionUpdate"]);
+        Assert.IsEmpty(replayed[0]["content"]!.AsArray());
+        Assert.IsTrue(JsonNode.DeepEquals(messages[0], replayed[1]));
+        Assert.IsTrue(JsonNode.DeepEquals(messages[1], replayed[2]));
         Assert.AreEqual(0, prompts);
         Assert.AreEqual(0, inserts);
     }

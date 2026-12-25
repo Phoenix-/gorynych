@@ -107,15 +107,16 @@ and checks subsequent ranges with NativeRangeOracle.
 | 5 | 7 | Refused while the two identical chunks are ahead of storage |
 | 8 | 7 | Refused while the completed patch is held after ingress and before host forwarding |
 | 8 | 8 | Both chunks in order, explicit null preserved, replay marker received |
-| 11 | Unknown | Refused after the live stream missed a whole-message correction |
+| 11 | 11 | Corrected text matches the live and experimental replay streams |
 
-The last case sends an agent text chunk, a whole replacement for the same
-message ID and another tool. The current [RememberMessage](../src/Gorynych.Service/UpstreamV2Session.cs)
-suppresses a snapshot after a chunk for that ID. The reopened native view
-retains the correction. The live client sees the old text and the following
-tool. This is a compatibility projection gap even when storage is intact.
-The test records current behavior. Change it to require the corrected text
-when native message forwarding is implemented. No prompt or insert was sent.
+At `6466dd3` the last case had an unknown publication position. The
+compatibility projection suppressed a whole replacement after a chunk
+with the same message ID. The live client saw the old text and the next
+tool, while the reopened native view retained the correction. The
+[direct message path](session-runtime.md#live-upstream-messages-and-reasoning)
+now delivers the original replacement. The test requires an exact match
+on the live wire, in the reopened view and on experimental replay.
+No prompt or insert was sent.
 
 This witness only works for a fixed schedule, a single known route and
 a stopped or blocked producer. It compares all expected entity frames at

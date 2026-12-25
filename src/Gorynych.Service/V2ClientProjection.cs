@@ -30,6 +30,7 @@ internal static class V2ClientProjection
 
     static readonly string[] PrivateNativeMeta =
     [
+        UpstreamV2Connection.NativeEntity, UpstreamV2Connection.LegacyOnly,
         GorynychProtocol.MetaUpstreamForeground, SubagentRouting.MetaSession, GorynychProtocol.MetaHost, GorynychProtocol.MetaHostTurnKind,
         GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
         GorynychProtocol.MetaBackgroundProcessExited, GorynychProtocol.MetaBoundReportPrompt,

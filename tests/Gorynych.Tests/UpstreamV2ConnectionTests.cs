@@ -715,6 +715,28 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
+    [DataRow("preview")]
+    [DataRow("replay")]
+    [DataRow("child-replay")]
+    [DataRow("missing-id")]
+    [DataRow("user")]
+    public void NativeMessagesRespectCompatibilityBoundaries(string scenario)
+    {
+        var session = new UpstreamV2Session();
+        if (scenario == "replay") _ = session.BeginReplay();
+        var message = Object("""{"sessionUpdate":"agent_message","messageId":"id","content":[{"type":"text","text":"legacy"}]}""");
+        if (scenario == "missing-id") message.Remove("messageId");
+        if (scenario == "user") message["sessionUpdate"] = "user_message";
+        UpstreamV2Session.ProjectedUpdate[] Project(JsonObject row) =>
+            session.Updates(row, ownerReopening: scenario == "child-replay", carryNative: scenario != "preview").ToArray();
+        Assert.IsEmpty(Project(message));
+        var chunk = Project(Object("""{"sessionUpdate":"cursor_update"}""")).Single();
+        Assert.IsNull(chunk.Native);
+        Assert.IsFalse(chunk.LegacyOnly);
+        Assert.AreEqual("legacy", (string?)chunk.Update["content"]?["text"]);
+    }
+
+    [TestMethod]
     public void UpstreamReplayFixtureProjectsTheCurrentEmptyBackground()
     {
         var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "UpstreamV2", "session-load-replay.jsonl");

@@ -286,6 +286,45 @@ public sealed class SessionReplayTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task NativeMessageHandoffSendsOnlyTheSelectedProjection(bool v2)
+    {
+        await using var conductor = Service();
+        conductor.Store.Update(Session, "fake", row => row.Cwd = Path.GetTempPath());
+        var feed = conductor.Feed(Session);
+        feed.Journal.Append(Update("history", "history"));
+        await using var client = await Client.ConnectAsync(conductor, v2: v2);
+        var received = new ConcurrentQueue<string>();
+        client.Rpc.NotificationHandler = (_, parameters) =>
+        {
+            if (parameters?["update"] is JsonObject row)
+            {
+                if ((string?)row["sessionUpdate"] == "replay_complete") received.Enqueue("marker");
+                if ((string?)row["messageId"] == "reply")
+                    received.Enqueue(row["content"] is JsonArray ? "whole" : (string)row["content"]!["text"]!);
+            }
+            return Task.CompletedTask;
+        };
+        var history = new WriteBlock(client.Output, "history");
+        var opening = client.OpenAsync();
+        try
+        {
+            await history.Started.Task.WaitAsync(Wait);
+            await feed.PublishNativeEntityAsync(Session, JsonNode.Parse("""
+                {"sessionUpdate":"agent_message","messageId":"reply","content":[{"type":"text","text":"block"}]}
+                """)!.AsObject()).WaitAsync(Wait);
+            await feed.PublishAsync(Update("block", "reply"), null, () => { }, legacyOnly: true).WaitAsync(Wait);
+            await feed.PublishAsync(Update("delta", "reply"), null, () => { },
+                nativeEntity: Update("delta", "reply")).WaitAsync(Wait);
+        }
+        finally { history.Release.TrySetResult(); }
+        await opening.WaitAsync(Wait);
+        CollectionAssert.AreEqual(v2 ? new[] { "marker", "whole", "delta" } : new[] { "block", "delta" },
+            received.ToArray());
+    }
+
+    [TestMethod]
     public async Task ABlockedTailDoesNotStallPublishesOrAnotherOpen()
     {
         await using var conductor = Service();

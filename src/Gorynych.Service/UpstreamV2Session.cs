@@ -29,7 +29,8 @@ internal sealed class UpstreamV2Session
     TaskCompletionSource? replay;
     bool replayComplete;
     ProjectedUpdate? pendingMessage;
-    internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId, JsonObject? Native = null);
+    internal readonly record struct ProjectedUpdate(JsonObject Update, string? CapturePromptId, JsonObject? Native = null,
+        bool LegacyOnly = false);
     readonly HashSet<(string Kind, string Id)> chunked = [];
 
     // Owned by the session lock. Insertion into active work can share its existing
@@ -228,7 +229,7 @@ internal sealed class UpstreamV2Session
             var kind = UpdateMetadata.Text(row["sessionUpdate"]);
             var id = UpdateMetadata.Text(row["messageId"]);
             var entity = carryNative && replay is null && !ownerReopening &&
-                kind is "tool_call_update" or "tool_call_content_chunk" or "terminal_update" or "terminal_output_chunk"
+                UpstreamV2Projection.CarriesNativeEntity(kind, id)
                 ? row.DeepClone().AsObject() : null;
             if (pendingMessage is { } buffered)
             {
@@ -244,7 +245,7 @@ internal sealed class UpstreamV2Session
                             var chunk = pending.DeepClone().AsObject();
                             chunk["sessionUpdate"] = chunkKind;
                             chunk["content"] = block?.DeepClone();
-                            AddUpdate(output, chunk, buffered.CapturePromptId);
+                            AddUpdate(output, chunk, buffered.CapturePromptId, legacyOnly: buffered.LegacyOnly);
                         }
                 }
             }
@@ -263,7 +264,11 @@ internal sealed class UpstreamV2Session
                     break;
                 case "agent_message":
                 case "agent_thought":
-                    RememberMessage(row, kind, id, capturePromptId);
+                    // A native replacement is immediately visible even after chunks.
+                    // Only the compatibility stream needs lookahead and expansion.
+                    if (entity is not null)
+                        output.Add(new(new JsonObject { ["sessionUpdate"] = "session_info_update" }, null, entity));
+                    RememberMessage(row, kind, id, capturePromptId, legacyOnly: entity is not null);
                     break;
                 case "state_update":
                     if (emitBackground && (replay is null || replay.Task.IsCompleted))
@@ -311,14 +316,14 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    void RememberMessage(JsonObject row, string kind, string? id, string? capturePromptId)
+    void RememberMessage(JsonObject row, string kind, string? id, string? capturePromptId, bool legacyOnly = false)
     {
         if (id is null || !chunked.Contains((kind + "_chunk", id)))
-            pendingMessage = new(row, capturePromptId);
+            pendingMessage = new(row, capturePromptId, LegacyOnly: legacyOnly);
     }
 
     void AddUpdate(List<ProjectedUpdate> output, JsonObject row, string? capturePromptId, string? subagentStateMarker = null,
-        bool retainNativeUserId = false, JsonObject? native = null)
+        bool retainNativeUserId = false, JsonObject? native = null, bool legacyOnly = false)
     {
         var kind = UpdateMetadata.Text(row["sessionUpdate"]);
         if (kind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" &&
@@ -344,7 +349,7 @@ internal sealed class UpstreamV2Session
             UpdateMetadata.Text(update["messageId"]) is { } userId && legacyUserIds.TryGetValue(userId, out var legacyId))
             update["messageId"] = legacyId;
         var captureKind = UpdateMetadata.Text(update["sessionUpdate"]) is "agent_message_chunk" or "tool_call";
-        output.Add(new(update, captureKind ? capturePromptId : null, native));
+        output.Add(new(update, captureKind ? capturePromptId : null, native, legacyOnly));
     }
 
     // Called after the projected notifications are written. A response and the end state may

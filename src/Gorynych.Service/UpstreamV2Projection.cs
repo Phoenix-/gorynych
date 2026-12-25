@@ -14,6 +14,13 @@ internal static class UpstreamV2Projection
 
     internal static bool ProjectsSubagents(string adapter) => adapter is "claude-acp" or "codex-acp";
 
+    internal static bool CarriesNativeEntity(string? kind, string? messageId) => kind switch
+    {
+        "tool_call_update" or "tool_call_content_chunk" or "terminal_update" or "terminal_output_chunk" => true,
+        "agent_message" or "agent_message_chunk" or "agent_thought" or "agent_thought_chunk" => messageId is { Length: > 0 },
+        _ => false,
+    };
+
     internal static bool IsNegotiated(JsonNode? meta) =>
         meta?[MetaNegotiatedV2] is JsonValue value && value.TryGetValue<bool>(out var negotiated) && negotiated;
 

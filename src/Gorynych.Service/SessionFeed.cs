@@ -1535,7 +1535,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="journal">False sends it without journaling it.</param>
     /// <param name="tolerateJournalFailure">For live agent updates: log a journal failure and still deliver the update.</param>
     public async Task PublishAsync(JsonObject update, ClientConnection? except, Action remember, bool journal = true,
-        JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false, JsonObject? nativeEntity = null)
+        JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false, JsonObject? nativeEntity = null,
+        bool legacyOnly = false)
     {
         await gate.WaitAsync();
         try
@@ -1600,6 +1601,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 await PublishNativeEntityUnderGateAsync(SubagentRouting.SessionOf(update) ?? SessionId, nativeEntity);
                 alreadyPublished = true;
             }
+            alreadyPublished |= legacyOnly && !historical;
             BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null);
             foreach (var client in PublishingClients())
                 if (client.IsV2 ? !alreadyPublished : !ReferenceEquals(client, except))

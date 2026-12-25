@@ -57,6 +57,45 @@ public sealed partial class ClientV2FaceTests
     [TestMethod]
     [DataRow("claude-acp", true)]
     [DataRow("codex-acp", false)]
+    public async Task NativeMessageReplacementsAreImmediateAndScopedToTheChild(string name, bool hosted)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        var agent = new ScriptedAdapter(name, (_, req, _) => Task.FromResult<JsonNode?>(req.Method switch
+        {
+            "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+            "session/new" => new JsonObject { ["sessionId"] = Session },
+            _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+        }));
+        var adapter = new V2Upstream(agent);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "message-child", AcpV2 = true,
+            Hosts = hosted ? hosts : null, HostToken = InProcessHosts.Token,
+        }, [adapter]);
+        hosts.Service = service;
+        await using var live = await ConnectAsync(service, 2, ct);
+        await live.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        Task Emit(string id, string json) => agent.Current!.Rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = id, ["update"] = JsonNode.Parse(json) });
+        await Emit(Session, """{"sessionUpdate":"subagent_update","sessionId":"child","title":"Worker"}""");
+        await Emit(Session, """{"sessionUpdate":"agent_message_chunk","messageId":"shared","content":{"type":"text","text":"root"}}""");
+        await Emit("child", """{"sessionUpdate":"agent_thought_chunk","messageId":"shared","content":{"type":"text","text":"old"}}""");
+        await Emit("child", """{"sessionUpdate":"agent_thought","messageId":"shared","content":[{"type":"text","text":"new","_meta":{"gorynych/nativeEntity":true,"vendor/data":1}}]}""");
+        // No subsequent frame can flush the whole thought.
+        await LinkHarness.Until(() => live.RoutedRows.Any(r => (string?)r.Update["sessionUpdate"] == "agent_thought"),
+            "immediate child correction").WaitAsync(ct);
+        var rows = live.RoutedRows.Where(r => (string?)r.Update["messageId"] == "shared").ToArray();
+        CollectionAssert.AreEqual(new[] { Session, "child", "child" }, rows.Select(r => r.SessionId).ToArray());
+        var block = rows[2].Update["content"]![0]!;
+        Assert.AreEqual("new", (string?)block["text"]);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse("""{"vendor/data":1}"""), block["_meta"]));
+    }
+
+    [TestMethod]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", false)]
     public async Task NativeLiveEntitiesChooseOneProjectionPerClient(string name, bool steering)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -84,6 +123,8 @@ public sealed partial class ClientV2FaceTests
         }, ct);
         string[] input =
         [
+            """{"sessionUpdate":"agent_message","messageId":"whole","content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}""",
+            """{"sessionUpdate":"agent_thought","messageId":"idea","content":[{"type":"text","text":"thinking"}]}""",
             """{"sessionUpdate":"terminal_update","terminalId":"alone","cwd":null}""",
             """{"sessionUpdate":"terminal_output_chunk","terminalId":"alone","data":"//4A"}""",
             """{"sessionUpdate":"terminal_update","terminalId":"alone","exitStatus":{"exitCode":0}}""",
@@ -93,6 +134,11 @@ public sealed partial class ClientV2FaceTests
             """{"sessionUpdate":"terminal_update","terminalId":"shell","command":"echo"}""",
             """{"sessionUpdate":"terminal_output_chunk","terminalId":"shell","data":"YQ0K"}""",
             """{"sessionUpdate":"terminal_update","terminalId":"shell","exitStatus":{"exitCode":1}}""",
+            """{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"part"},"_meta":{"vendor/key":null}}""",
+            """{"sessionUpdate":"agent_thought_chunk","messageId":"idea","content":{"type":"text","text":"more"}}""",
+            """{"sessionUpdate":"agent_message","messageId":"m","content":[{"type":"text","text":"replacement"}]}""",
+            """{"sessionUpdate":"agent_thought","messageId":"idea","content":null}""",
+            """{"sessionUpdate":"agent_message","messageId":"m","content":[]}""",
             """{"sessionUpdate":"tool_call_update","toolCallId":"x","status":"cancelled"}""",
         ];
         foreach (var json in input)
@@ -102,7 +148,7 @@ public sealed partial class ClientV2FaceTests
             "legacy outcome").WaitAsync(ct);
         await LinkHarness.Until(() => live.Rows.Any(row => (string?)row["status"] == "cancelled"),
             "native outcome").WaitAsync(ct);
-        var rows = live.Rows.Where(r => r["toolCallId"] != null || r["terminalId"] != null).ToArray();
+        var rows = live.Rows.Where(r => r["toolCallId"] != null || r["terminalId"] != null || r["messageId"] != null).ToArray();
         CollectionAssert.AreEqual(input.Select(s => (string)JsonNode.Parse(s)!["sessionUpdate"]!).ToArray(),
             rows.Select(r => (string)r["sessionUpdate"]!).ToArray());
         for (int i = 0; i < input.Length; i++)
@@ -111,8 +157,16 @@ public sealed partial class ClientV2FaceTests
         Assert.IsTrue(v1.Any(row => (string?)row["_meta"]?["terminal_output_delta"]?["data"] == "a\n" ||
             (string?)row["_meta"]?["terminal_output"]?["data"] == "a\n"));
         Assert.IsFalse(v1.Any(row => (string?)row["sessionUpdate"] is "terminal_output_chunk" or "tool_call_content_chunk"));
-        Assert.IsFalse(v1.Concat(service.Feed(Session).Journal.ReadModel()).Any(row =>
-            row.ToJsonString().Contains(UpstreamV2Connection.NativeEntity, StringComparison.Ordinal)));
+        Assert.IsFalse(v1.Any(row => (string?)row["sessionUpdate"] is "agent_message" or "agent_thought"));
+        CollectionAssert.AreEqual(new[] { "first", "second", "thinking", "part", "more" },
+            v1.Where(row => (string?)row["sessionUpdate"] is "agent_message_chunk" or "agent_thought_chunk")
+                .Select(row => (string)row["content"]!["text"]!).ToArray());
+        foreach (var row in v1.Concat(live.Rows).Concat(service.Feed(Session).Journal.ReadModel()))
+        {
+            var json = row.ToJsonString();
+            Assert.IsFalse(json.Contains(UpstreamV2Connection.NativeEntity, StringComparison.Ordinal));
+            Assert.IsFalse(json.Contains(UpstreamV2Connection.LegacyOnly, StringComparison.Ordinal));
+        }
     }
 
     [TestMethod]

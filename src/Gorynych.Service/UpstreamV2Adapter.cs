@@ -476,7 +476,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     async Task DrainSteeringAsync(UpstreamV2SteerBuffer buffer)
     {
-        await buffer.DrainAsync(SendUpdateAsync);
+        await buffer.DrainAsync(SendProjectionAsync);
         if (!steeringMessageIds && !steeringClosing && buffer.BeginHold() is { } token)
             _ = ReleaseSteeringAfterDelayAsync(buffer, token);
     }
@@ -488,7 +488,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         try
         {
             if (!steeringClosing && !local.IsClosed && buffer.ReleaseHold(token))
-                await buffer.DrainAsync(SendUpdateAsync);
+                await buffer.DrainAsync(SendProjectionAsync);
         }
         catch (IOException e) { ServiceLog.Warn($"{name}: could not send held steering updates: {e.Message}"); }
         finally { projectionGate.Release(); }
@@ -506,7 +506,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             foreach (var session in sessions.Values)
             {
                 session.Steering.KeepUnresolved();
-                await session.Steering.DrainAsync(SendUpdateAsync);
+                await session.Steering.DrainAsync(SendProjectionAsync);
             }
         }
         catch (IOException e) { ServiceLog.Warn($"{name}: could not send held steering updates before close: {e.Message}"); }
@@ -519,7 +519,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         try
         {
             session.Steering.FinishTurn(session.RememberSteerEcho);
-            await session.Steering.DrainAsync(SendUpdateAsync);
+            await session.Steering.DrainAsync(SendProjectionAsync);
         }
         finally { projectionGate.Release(); }
     }
@@ -732,7 +732,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         foreach (var projection in session.Updates(update, emitBackground: owner is null, projectSubagents,
             ownerReopening, classifySteerChunk: candidate is not null, carryNative: batch is null))
         {
-            if (steering is null) await SendUpdateAsync(id, projection.Update, projection.CapturePromptId, projection.Native);
+            if (steering is null) await SendProjectionAsync(id, projection);
             else steering.Enqueue(id, projection, candidate);
         }
         if (steering is not null) await DrainSteeringAsync(steering);
@@ -741,18 +741,23 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     }
 
     internal const string NativeEntity = "gorynych/nativeEntity";
+    internal const string LegacyOnly = "gorynych/legacyMessageExpansion";
 
-    Task SendUpdateAsync(string sessionId, JsonObject update, string? capturePromptId = null, JsonObject? native = null)
+    Task SendUpdateAsync(string sessionId, JsonObject update) => SendProjectionAsync(sessionId, new(update, null));
+
+    Task SendProjectionAsync(string sessionId, UpstreamV2Session.ProjectedUpdate projection)
     {
+        var (update, capturePromptId, native, legacyOnly) = projection;
         var parameters = new JsonObject { ["sessionId"] = sessionId, ["update"] = update };
         if (capturePromptId is not null)
             parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaBoundReportPrompt] = capturePromptId };
         // Outer metadata travels with the numbered host notification. It never
         // enters the journal, permissions or report capture as tool metadata.
-        if (native is not null)
+        if (native is not null || legacyOnly)
         {
             if (parameters["_meta"] is not JsonObject meta) parameters["_meta"] = meta = [];
-            meta[NativeEntity] = native;
+            if (native is not null) meta[NativeEntity] = native;
+            if (legacyOnly) meta[LegacyOnly] = true;
         }
         return local.SendNotificationAsync(Update, parameters);
     }

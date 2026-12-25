@@ -186,6 +186,32 @@ The private field stays outside the journal. History import and replay
 from the compatibility journal cannot guarantee the original bytes or
 patch boundaries. This path does not install a recovery base.
 
+### Live upstream messages and reasoning
+
+A negotiated live ACP v2 source can send `agent_message`, `agent_thought`
+and their chunks with a nonempty message ID. The adapter copies each
+original patch before the v1 converter can buffer or discard it.
+An ordinary chunk rides with its compatibility update. Whole patches use
+the same standalone carrier as a terminal with no legacy representation.
+A correction after a chunk is visible immediately. Empty content, explicit
+nulls, block order and absent fields stay distinct on the v2 route.
+
+The v1 lookahead can later expand a buffered message into several blocks.
+The adapter marks these derived chunks in the outer notification
+`_meta["gorynych/legacyMessageExpansion"]`. The conductor accepts the flag
+only for agent text or thought chunks on a negotiated live source. It
+keeps journal, report capture and v1 delivery intact and skips the second
+v2 publication, including during replay handoff. The steering buffer carries
+each projection together. Neither private field is a client capability.
+See [ACP extensibility](https://agentclientprotocol.com/protocol/v2/extensibility).
+
+The direct path excludes user input, missing IDs, native history import
+and staged preview reads. Ordinary journal resume can still lose a
+correction or the original block boundaries. An observer attaching after
+a standalone patch can only reconstruct what its history source retains.
+The [hosted comparison](../tests/Gorynych.Tests/ClientV2FaceTests.NativePublication.cs)
+checks the separate experimental SQLite replay. It does not enable it.
+
 ### Live upstream state
 
 The adapter carries the root state_update object in the existing private
