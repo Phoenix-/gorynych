@@ -122,7 +122,8 @@ A pull already in progress has a cooperative timeout. Synchronous SQLite
 work can finish after cancellation, so always reread the durable checkpoint.
 
 Await the worker task to observe its stop reason and completion of revocation.
-A gap, conflict, failed response, timeout or capacity stop ends this attempt.
+A gap without a confirmed observation boundary, conflict, failed response,
+timeout or capacity stop ends this attempt.
 Other I/O failures fault the task. The worker never selects another route,
 raises its budget or installs a base. After a stop the owner must reconcile
 the route and explicitly start another attempt. The host may have evicted
@@ -182,3 +183,48 @@ an evicted base. For the next pilot, correlate the service stop with the
 host gap reason. Report resumed sessions separately from new roots. Any
 future diagnostic recording of a suffix without a base must explicitly
 identify its incomplete coverage and stay outside recovery checkpoints.
+
+
+## Observing a partial tail after resume
+
+Only the opt-in background reader can switch to this mode. The strict
+reader still reports a gap. The source follows the ACP v2
+[per-session replay boundary](https://agentclientprotocol.com/protocol/v2/session-setup).
+The host tracks up to 256 root markers with IDs up to 512 UTF-16 code units.
+The history itself may already have left the bounded window.
+
+1. Start a new marker before requesting full resume. Remember the exact
+   stream position of the root's replay_complete. Ignore child completions.
+   A second root completion invalidates the observation. The resume must
+   also succeed. Closing or superseding the route invalidates the old marker.
+2. On the existing private host link, optional fields in
+   `_meta["gorynych/nativeRead"]` convey `resumePending` on a gap or
+   `diagnosticAfter` on a confirmed segment. While pending, retry within
+   the same attempt timeout. Without evidence, stop on the gap as before.
+3. Pull again from the exact replay boundary or the durable end of that
+   same diagnostic segment. This includes live updates between the marker
+   and the resume response. Never skip to the gap response position. A
+   further loss in the required suffix stops capture until a new confirmed
+   resume or a new attachment can establish coverage.
+4. Store one ordered JSON array per batch in `native_diagnostic_tail`.
+   Every row has `incomplete=1`. Group by adapter, root, connection GUID
+   and resume_position. Sort batches by next_position within this group.
+   after_position must match the preceding end, starting at resume_position.
+   The first batch may be empty. A repeated unchanged end adds no row.
+   A new replay on the same connection starts a distinct segment.
+
+The transaction checks the route token, connection, expected segment end
+and database budget. It never writes native_checkpoints or native_patches.
+The ordinary SQLite writer rejects batches carrying a diagnostic boundary.
+No segment authorizes base installation, recovery, delivery or execution.
+The records describe observed patches, which may depend on missing history.
+
+In an isolated Phoenix-PC run with codex-acp 2.17.0-gorynych.1, the first
+turn left 12 ordinary rows and checkpoint 12. After a full service and
+host restart, session/load returned the first answer. The new connection
+reported gap position 15 with replay_complete at 6. Three diagnostic
+batches reproduced only the second answer exactly. The original GUID,
+checkpoint and ordinary row count remained unchanged. This measured one
+short conversation. [Tests](../tests/Gorynych.Tests/NativeIngressTailTests.cs)
+also exercise replay larger than the window, missing or duplicate markers,
+stale tokens, restart and capacity rollback.

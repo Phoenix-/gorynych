@@ -175,6 +175,9 @@ to the existing stream or deduplicating by entity ID can corrupt the result.
 The experimental receiver inserts a root-specific discontinuity before
 requesting resume from start on the compatibility load path. A normal pull
 across it returns Gap. The SQLite checkpoint and prior patches stay intact.
+The opt-in worker can record a [partial diagnostic tail](native-cut-storage.md#observing-a-partial-tail-after-resume)
+after a successful replay even when the start was evicted. This weaker
+observation requires no claim about the state at that boundary.
 Staged _session/read rows can represent a preview, a filtered view or an
 incremental read. They remain available to diagnostics and compatibility
 clients and do not enter the native live window.

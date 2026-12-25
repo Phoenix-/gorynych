@@ -26,7 +26,7 @@ internal static class NativeHostRead
         var expected = store.ReadCheckpoint(scope);
         var batch = await ReadAsync(host, link, root, expected, ct);
         if (batch is null) return null;
-        if (batch.Gap) return NativeCommitResult.Gap;
+        if (batch.Gap || batch.DiagnosticAfter != null) return NativeCommitResult.Gap;
         ct.ThrowIfCancellationRequested();
         return store.TryCommit(scope, expected, batch, hostId);
     }
@@ -101,23 +101,35 @@ internal static class NativeHostRead
         return Encode(batch, Key);
     }
 
-    internal static JsonObject EncodeBase(NativeIngress.HostCut cut) =>
-        Encode(new(cut.End, false, cut.Rows), BaseKey);
+    internal static JsonObject EncodeBase(NativeIngress.HostCut cut)
+    {
+        if (cut.Rows.Any(row => row.OwnerSessionId != (row.SessionId == cut.End.Root ? null : cut.End.Root)))
+            throw new ArgumentException("Wrong snapshot owner", nameof(cut));
+        return Encode(new(cut.End, false, cut.Rows), BaseKey);
+    }
 
     static JsonObject Encode(NativeIngress.Batch batch, string key)
+    {
+        var payload = new JsonObject
+        {
+            ["root"] = batch.Next.Root, ["connection"] = batch.Next.Connection.ToString("D"),
+            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = EncodeRows(batch, clone: key == BaseKey),
+        };
+        if (batch.DiagnosticAfter is long start) payload["diagnosticAfter"] = start;
+        if (batch.ResumePending && batch.Gap) payload["resumePending"] = true;
+        return Envelope(payload, key);
+    }
+
+    internal static JsonArray EncodeRows(NativeIngress.Batch batch, bool clone = false)
     {
         var rows = new JsonArray();
         foreach (var row in batch.Updates)
             rows.Add((JsonNode)new JsonObject
             {
                 ["sessionId"] = row.SessionId, ["history"] = row.History,
-                ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
+                ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = clone ? row.Update.DeepClone() : row.Update,
             });
-        return Envelope(new()
-        {
-            ["root"] = batch.Next.Root, ["connection"] = batch.Next.Connection.ToString("D"),
-            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = rows,
-        }, key);
+        return rows;
     }
 
     internal static NativeIngress.Batch? Decode(JsonNode? result, string root, NativeIngress.Cursor? after) =>
@@ -132,8 +144,21 @@ internal static class NativeHostRead
             !number.TryGetValue<long>(out var position) || position < 0 ||
             payload["gap"] is not JsonValue flag || !flag.TryGetValue<bool>(out var gap) ||
             payload["rows"] is not JsonArray rows) return null;
+        if (key == BaseKey && (payload.ContainsKey("diagnosticAfter") || payload.ContainsKey("resumePending")))
+            return null;
         var next = new NativeIngress.Cursor(connection, root, position);
-        if (gap) return rows.Count == 0 ? new(next, true, []) : null;
+        long? start = null;
+        if (payload.ContainsKey("diagnosticAfter"))
+        {
+            if (payload["diagnosticAfter"] is not JsonValue boundary ||
+                !boundary.TryGetValue<long>(out var at) || at <= 0 || at > position) return null;
+            start = at;
+        }
+        var pending = payload["resumePending"] is JsonValue pendingFlag &&
+            pendingFlag.TryGetValue<bool>(out var waiting) && waiting;
+        if (pending && (!gap || start != null)) return null;
+        if (gap) return rows.Count == 0 ? new(next, true, [])
+            { DiagnosticAfter = start, ResumePending = pending } : null;
         if (after is { } previous && (previous.Connection != connection || previous.Root != root) ||
             position - (after?.Position ?? 0) < rows.Count) return null;
         var updates = new List<NativeSessionUpdate>(rows.Count);
@@ -152,6 +177,6 @@ internal static class NativeHostRead
             updates.Add(new(id, id == root ? null : root, patch.DeepClone().AsObject())
                 { History = history, ForegroundInterval = interval });
         }
-        return new(next, false, updates);
+        return new(next, false, updates) { DiagnosticAfter = start };
     }
 }

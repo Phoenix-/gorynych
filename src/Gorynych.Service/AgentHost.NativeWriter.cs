@@ -22,8 +22,12 @@ public sealed partial class AgentHost
         readonly HostLink link;
         readonly SqliteNativeIngressStore store;
         readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Guid attachment;
         INativeIngressStore bound = null!;
+        Guid token;
+        // Only the single background loop uses these. Strict ReceiveAsync
+        // always starts at the durable recovery checkpoint.
+        NativeIngress.Cursor? tail;
+        long? tailEnd;
         internal Task Completion { get; private set; } = Task.CompletedTask;
 
         NativeWriter(AgentHost host, string root, HostLink link, SqliteNativeIngressStore store)
@@ -75,7 +79,7 @@ public sealed partial class AgentHost
                 finally { writer.Completion = writer.RevokeAsync(change.Token); }
                 if (afterRegistration != null) await afterRegistration();
                 ct.ThrowIfCancellationRequested();
-                writer.attachment = change.Token;
+                writer.token = change.Token;
                 writer.bound = store.Bind(writer.scope, change.Token);
                 published = writer.Current();
                 return published ? writer : null;
@@ -96,26 +100,59 @@ public sealed partial class AgentHost
         internal delegate NativeCommitResult InstallBase(NativeScope scope, Guid attachment,
             NativeIngress.Cursor? expected, NativeIngress.HostCut snapshot, string hostId);
 
-        internal async Task<NativeCommitResult?> ReceiveAsync(CancellationToken ct,
+        internal Task<NativeCommitResult?> ReceiveAsync(CancellationToken ct,
+            Func<Task>? beforeCommit = null, InstallBase? install = null) => PullAsync(ct, false, beforeCommit, install);
+
+        async Task<NativeCommitResult?> PullAsync(CancellationToken ct, bool diagnostic,
             Func<Task>? beforeCommit = null, InstallBase? install = null)
         {
             ct.ThrowIfCancellationRequested();
             if (!Current()) return null;
-            var expected = bound.ReadCheckpoint(scope);
-            var batch = await NativeHostRead.ReadAsync(host, link, scope.Root, expected, ct);
-            if (batch is null || !Current()) return null;
-            if (batch.Gap)
+            var expected = diagnostic && tail is { } segment
+                ? segment with { Position = tailEnd ?? segment.Position }
+                : bound.ReadCheckpoint(scope);
+            while (true)
             {
-                if (install is null) return NativeCommitResult.Gap;
-                var snapshot = await NativeHostRead.CaptureAsync(host, link, batch.Next, ct);
-                if (!Current()) return null;
-                if (snapshot is null) return NativeCommitResult.Gap;
-                ct.ThrowIfCancellationRequested();
-                return install(scope, attachment, expected, snapshot, link.HostId!);
+                var batch = await NativeHostRead.ReadAsync(host, link, scope.Root, expected, ct);
+                if (batch is null || !Current()) return null;
+                if (!batch.Gap)
+                {
+                    if (beforeCommit != null) await beforeCommit();
+                    ct.ThrowIfCancellationRequested();
+                    if (!diagnostic || tail is not { } boundary)
+                        return bound.TryCommit(scope, expected, batch, link.HostId!);
+                    var result = store.AppendTail(scope, token, boundary, tailEnd, batch, link.HostId!);
+                    if (result == NativeCommitResult.Committed) tailEnd = batch.Next.Position;
+                    return result;
+                }
+                if (!diagnostic)
+                {
+                    if (install is null || batch.ResumePending || batch.DiagnosticAfter is not null)
+                        return NativeCommitResult.Gap;
+                    var snapshot = await NativeHostRead.CaptureAsync(host, link, batch.Next, ct);
+                    if (!Current()) return null;
+                    if (snapshot is null) return NativeCommitResult.Gap;
+                    ct.ThrowIfCancellationRequested();
+                    return install(scope, token, expected, snapshot, link.HostId!);
+                }
+                // A pull can race the resume response. Wait only within the
+                // current attempt timeout. No successful response, no segment.
+                if (batch.ResumePending)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+                    if (!Current()) return null;
+                    continue;
+                }
+                if (batch.DiagnosticAfter is not long start ||
+                    expected is { } prior && prior.Connection == batch.Next.Connection && prior.Position >= start)
+                    return NativeCommitResult.Gap;
+                var origin = new NativeIngress.Cursor(batch.Next.Connection, scope.Root, start);
+                tailEnd = store.ReadTailEnd(scope, origin);
+                tail = origin;
+                expected = origin with { Position = tailEnd ?? start };
+                ServiceLog.Info($"native capture {host.Name} {SessionJournal.FileNameFor(scope.Root)} incomplete tail after {start}");
+                // Repull from replay_complete, never from the gap high-water mark.
             }
-            if (beforeCommit != null) await beforeCommit();
-            ct.ThrowIfCancellationRequested();
-            return bound.TryCommit(scope, expected, batch, link.HostId!);
         }
 
         internal enum Stop { Cancelled, Detached, InvalidResponse, Gap, Conflict, Capacity, Timeout }
@@ -146,7 +183,7 @@ public sealed partial class AgentHost
                         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         attempt.CancelAfter(timeout);
                         NativeCommitResult? result;
-                        try { result = await ReceiveAsync(attempt.Token); }
+                        try { result = await PullAsync(attempt.Token, true); }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
                         {
                             return Stop.Timeout;

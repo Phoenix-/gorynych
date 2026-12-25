@@ -24,7 +24,9 @@ internal sealed partial class NativeIngress
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates)
     {
-        // Host-local diagnostic only. The receiver still sees a plain gap.
+        // Optional observation boundary, never a recovery checkpoint.
+        internal long? DiagnosticAfter { get; init; }
+        internal bool ResumePending { get; init; }
         internal string? GapReason { get; init; }
     }
     // Only the transcript returned by a successful resume from start. This is
@@ -34,6 +36,7 @@ internal sealed partial class NativeIngress
     {
         internal string? Boundary { get; init; }
         internal bool AcceptedReplay;
+        internal long? ReplayEnd;
         internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
             { History = this.History, ForegroundInterval = Interval };
     }
@@ -58,6 +61,8 @@ internal sealed partial class NativeIngress
     internal const int MaxLossRoots = 256;
     readonly Dictionary<string, long> lostThrough = new(StringComparer.Ordinal);
     long unknownThrough;
+    // Keep only the small start marker, even when replay exceeds the window.
+    readonly Dictionary<string, Entry> resumes = new(StringComparer.Ordinal);
 
     void Evict()
     {
@@ -183,6 +188,19 @@ internal sealed partial class NativeIngress
             while (retained.Count >= maxEntries || bytes + size > maxBytes) Evict();
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
                 update.ForegroundInterval, json, (int)size) { Boundary = boundary };
+            var owner = entry.Owner ?? entry.Session;
+            if (boundary == "resume")
+            {
+                if (owner.Length <= 512 && (resumes.Count < MaxLossRoots || resumes.ContainsKey(owner)))
+                    resumes[owner] = entry;
+            }
+            else if (boundary == "close") resumes.Remove(owner);
+            else if (entry.Owner is null && UpdateMetadata.Text(update.Update["sessionUpdate"]) == "replay_complete" &&
+                resumes.TryGetValue(owner, out var marker))
+            {
+                if (marker.ReplayEnd != null || marker.AcceptedReplay) resumes.Remove(owner);
+                else marker.ReplayEnd = position + 1;
+            }
             Observe(entry, update.Update);
             retained.Enqueue(entry);
             bytes += size;
@@ -193,6 +211,7 @@ internal sealed partial class NativeIngress
 
     void Discontinue()
     {
+        resumes.Clear();
         projections.Clear();
         retained.Clear();
         bytes = 0;
@@ -204,6 +223,8 @@ internal sealed partial class NativeIngress
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         Entry[] rows;
         Cursor next;
+        long? diagnosticAfter = null;
+        bool pending = false;
         lock (gate)
         {
             next = new(connection, root, position);
@@ -211,12 +232,19 @@ internal sealed partial class NativeIngress
             var floor = position - retained.Count;
             var reason = start.Connection != connection ? "connection" :
                 start.Root != root ? "root" : Missing(root, start.Position);
-            if (reason != null) return new(next, true, []) { GapReason = reason };
+            if (resumes.TryGetValue(root, out var resume))
+            {
+                pending = !resume.AcceptedReplay;
+                if (!pending) diagnosticAfter = resume.ReplayEnd;
+            }
+            if (reason != null) return new(next, true, [])
+                { GapReason = reason, DiagnosticAfter = diagnosticAfter, ResumePending = pending };
             rows = retained.Skip((int)Math.Max(0, start.Position - floor))
                 .Where(e => (e.Owner ?? e.Session) == root).ToArray();
         }
         if (rows.FirstOrDefault(e => e.Json is null) is { } marker)
-            return new(next, true, []) { GapReason = marker.Boundary };
-        return new(next, false, rows.Select(e => e.Decode()).ToArray());
+            return new(next, true, [])
+                { GapReason = marker.Boundary, DiagnosticAfter = diagnosticAfter, ResumePending = pending };
+        return new(next, false, rows.Select(e => e.Decode()).ToArray()) { DiagnosticAfter = diagnosticAfter };
     }
 }
