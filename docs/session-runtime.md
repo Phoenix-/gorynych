@@ -448,6 +448,31 @@ that snapshot. Explicit null or malformed rawOutput prevents fallback.
 Two additional trace cases use the content form through live delivery and
 replay with both writers and remove it during cold reconstruction.
 
+## Mixed steering and queued input
+
+[MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)
+uses a scripted v2 producer over the host link with each journal writer.
+During an initial execution, Runtime submits insert-only `s1`, a client
+submits keyed `session/prompt` `q1` behind the turn gate, and Runtime
+submits insert-only `s2`. The producer emits idle and answers `s2` with
+`promptRequired`. A second client resumes with replay and retries `q1`
+while the first client remains attached. The test withholds the injected
+reply for `s1` until after resume.
+
+* The pending retry of `s1` returns uncertain. The settled retry returns
+  injected with the same message ID. There is one attempt for each steer.
+* Only the initial prompt and `q1` start executions. Both requests for
+  `q1` return the same message ID. Runtime never promotes `s2` to a prompt.
+* The live insertion result associates `s1` with the initial prompt in
+  this trace. Its publication precedes that prompt's end marker. The
+  journal may already contain `q1` when the deferred marker arrives.
+  Match ends by prompt ID. Row adjacency cannot establish ownership.
+
+This is a Runtime test for a future AHP projection. It does not exercise
+an AHP queue, disconnect the submitting client, or prove that the model
+consumed the accepted insertion. A receipt alone cannot recover the
+original execution binding after a restart.
+
 ## Combined trace and cutover decision
 
 [NativeTraceAcrossHostLossAndColdRebuild](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)

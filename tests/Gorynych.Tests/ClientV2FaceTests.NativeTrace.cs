@@ -10,6 +10,130 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect(bool versioned)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var prompts = new ConcurrentQueue<string>();
+        var attempts = new ConcurrentQueue<string>();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string name = "claude-acp";
+        var agent = new ScriptedAdapter(name, async (transport, req, token) =>
+        {
+            switch (req.Method)
+            {
+                case "initialize":
+                    return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}},"_meta":{"steering":{"supported":true}}}""");
+                case "session/new":
+                    return new JsonObject { ["sessionId"] = Session };
+                case "session/prompt":
+                    var text = (string)req.Params!["prompt"]![0]!["text"]!;
+                    prompts.Enqueue(text);
+                    await State(transport.Rpc, "running");
+                    return new JsonObject { ["messageId"] = "native-" + text };
+                case GorynychProtocol.MethodSteering:
+                    Assert.AreEqual("promptRequired", (string?)req.Params?["_meta"]?["steering"]?["idleBehavior"]);
+                    var key = (string)req.Params!["prompt"]![0]!["text"]!;
+                    attempts.Enqueue(key);
+                    if (key == "s1")
+                    {
+                        await release.Task.WaitAsync(token);
+                        return AcpSteering.Result(AcpSteering.Injected);
+                    }
+                    await idle.Task.WaitAsync(token);
+                    return AcpSteering.PromptRequiredResult();
+                default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            }
+        });
+        var adapter = new V2Upstream(agent);
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "mixed", AcpV2 = true,
+            Hosts = hosts, HostToken = InProcessHosts.Token, WriteV2JournalRecords = versioned,
+        }, [adapter]);
+        hosts.Service = service;
+        await using var live = await ConnectAsync(service, 2, ct);
+        await live.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var feed = service.Feed(Session);
+        var native = agent.Current!.Rpc;
+        await live.Rpc.SendRequestAsync("session/prompt", Prompt("initial"), ct);
+        await LinkHarness.Until(() => prompts.Count == 1, "initial execution").WaitAsync(ct);
+        var first = Steer("s1");
+        try
+        {
+            await LinkHarness.Until(() => attempts.Count == 1, "s1 at producer").WaitAsync(ct);
+            var queued = live.Rpc.SendRequestAsync("session/prompt", Keyed(Session, "q1", "q1"), ct);
+            await LinkHarness.Until(() => feed.PromptsInProgress().Length == 2, "q1 waiting for turn").WaitAsync(ct);
+            var second = Steer("s2");
+            await LinkHarness.Until(() => attempts.Count == 2, "s2 at producer").WaitAsync(ct);
+            await State(native, "idle");
+            await LinkHarness.Until(() => live.Rows.Any(r => r["stopReason"] is not null), "initial idle").WaitAsync(ct);
+            idle.TrySetResult();
+            Assert.AreEqual(Conductor.InsertOutcome.PromptRequired, (await second.WaitAsync(ct)).Outcome);
+            await using var reader = await ConnectAsync(service, 2, ct);
+            await reader.Rpc.SendRequestAsync("session/resume", new JsonObject
+            {
+                ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(),
+                ["replayFrom"] = new JsonObject { ["type"] = "start" },
+            }, ct);
+            Assert.HasCount(1, reader.Rows.Where(r => (string?)r["sessionUpdate"] == "replay_complete"));
+            Assert.IsFalse(first.IsCompleted);
+            var pending = await Steer("s1");
+            Assert.AreEqual(Conductor.InsertOutcome.Uncertain, pending.Outcome);
+            var retry = await reader.Rpc.StartRequestAsync("session/prompt", Keyed(Session, "q1", "q1"), ct);
+            CollectionAssert.AreEqual(new[] { "initial" }, prompts.ToArray());
+            release.TrySetResult();
+            var accepted = await first.WaitAsync(ct);
+            Assert.AreEqual(Conductor.InsertOutcome.Injected, accepted.Outcome);
+            var reply = await queued.WaitAsync(ct);
+            Assert.AreEqual(pending.MessageId, accepted.MessageId);
+            Assert.AreEqual((string?)reply!["messageId"], (string?)(await retry.WaitAsync(ct))!["messageId"]);
+            var settled = await Steer("s1");
+            Assert.AreEqual(Conductor.InsertOutcome.Injected, settled.Outcome);
+            Assert.AreEqual(accepted.MessageId, settled.MessageId);
+            await LinkHarness.Until(() => prompts.Count >= 2, "queued execution").WaitAsync(ct);
+            await State(native, "idle");
+            await LinkHarness.Until(() => feed.Journal.EndMarkedPromptIds().Count >= 2, "both ends").WaitAsync(ct);
+            CollectionAssert.AreEqual(new[] { "initial", "q1" }, prompts.ToArray());
+            CollectionAssert.AreEqual(new[] { "s1", "s2" }, attempts.ToArray());
+            var rows = feed.Journal.ReadAll().ToArray();
+            // The next input may be journaled before the previous deferred end.
+            // Match both ends by prompt identity, independently of adjacency.
+            var initial = rows.Single(r => (string?)r["content"]?["text"] == "initial");
+            var next = rows.Single(r => (string?)r["messageId"] == (string?)reply["messageId"]);
+            var initialId = (string)initial["_meta"]![GorynychProtocol.MetaPromptId]!;
+            var nextId = (string)next["_meta"]![GorynychProtocol.MetaPromptId]!;
+            Assert.AreNotEqual(initialId, nextId);
+            Assert.AreEqual(initialId, accepted.Turn?.PromptId);
+            var ends = rows.Where(r => (string?)r["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended").ToArray();
+            CollectionAssert.AreEquivalent(new[] { initialId, nextId },
+                ends.Select(r => (string)r["_meta"]![GorynychProtocol.MetaPromptId]!).ToArray());
+            var firstEnd = ends.Single(r => (string?)r["_meta"]?[GorynychProtocol.MetaPromptId] == initialId);
+            var inserted = rows.Single(r => (string?)r["messageId"] == accepted.MessageId);
+            Assert.IsTrue(Array.IndexOf(rows, inserted) < Array.IndexOf(rows, firstEnd));
+            Assert.IsFalse(rows.Any(r => (string?)r["content"]?["text"] == "s2"));
+        }
+        finally
+        {
+            idle.TrySetResult();
+            release.TrySetResult();
+        }
+
+        Task<Conductor.InsertResult> Steer(string key) =>
+            service.SubmitInsertOnlyAsync(Session, [new TextContent { Text = key }], key, ct);
+        static Task State(JsonRpcConnection rpc, string state)
+        {
+            var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = new JsonArray() };
+            if (state == "idle") update["stopReason"] = "end_turn";
+            return rpc.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = Session, ["update"] = update });
+        }
+    }
+
     // One trace across both writers. The harness loses the steer response and its
     // cold history omits the spawn result and all service-specific provenance.
     [TestMethod]
