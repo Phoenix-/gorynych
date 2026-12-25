@@ -98,6 +98,10 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? HostSeen { get; set; }
 
+    /// <summary>Highest client position saved at host handoff. No guarantee of retained content.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long JournalPositionFloor { get; set; }
+
     /// <summary>Other hosts can still replay buffered updates after a session moves.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<string>? OtherHostSeen { get; set; }
@@ -519,7 +523,7 @@ public sealed partial class SessionStore
         AutoTitleAttempted = r.AutoTitleAttempted,
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, HasObservedTurn = r.HasObservedTurn, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,
-        HostSeen = r.HostSeen, OtherHostSeen = r.OtherHostSeen is null ? null : [.. r.OtherHostSeen],
+        HostSeen = r.HostSeen, JournalPositionFloor = r.JournalPositionFloor, OtherHostSeen = r.OtherHostSeen is null ? null : [.. r.OtherHostSeen],
         HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],
         HostOf = r.HostOf, HostSlot = r.HostSlot, AhpUri = r.AhpUri,
     };

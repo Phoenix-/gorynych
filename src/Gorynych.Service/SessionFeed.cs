@@ -1854,6 +1854,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (SessionJournal.TryParseHostSeq(stamp, out var host, out var number))
                 keptCursors[host] = Math.Max(keptCursors.GetValueOrDefault(host), number);
         }
+        Journal.RestorePositionFloor(record?.JournalPositionFloor ?? 0);
         Keep(record?.HostSeen);
         if (record?.OtherHostSeen is { } others)
             foreach (var stamp in others) Keep(stamp);

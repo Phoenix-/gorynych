@@ -246,3 +246,62 @@ dropping notifications, parsing private request blobs or matching text.
 
 The [storage obligations inventory](session-storage-obligations.md) maps
 the observed gaps to recovery decisions, evidence owners and release points.
+
+## Handoff and cold replay follow-up, 25 December 2026
+
+The baseline for this follow-up includes the three commits in #242. The audit
+above describes the earlier baseline. These tests run against temporary files.
+
+### A client can miss host output even when execution and settlement succeed
+
+In the [host test](../tests/Gorynych.Tests/HostTests.cs)
+`ColdCursorWithAnActiveHostAfterTheJournalDisappears`, one client keeps its
+resumable link across an orderly conductor restart. Its prompt runs in the
+same in-process adapter host throughout. Delete only the temporary JSONL
+between conductors. The host buffers the middle of the reply. The terminal
+can arrive in the gap or after adoption.
+
+Before the fix, the link remembered position 3. The next conductor received
+both remaining pieces, wrote them below or at the old cursor, and returned
+`end_turn`. The client saw only the first piece. Replaying all host events
+could redeliver effects already accepted by Coordination.
+
+The experiment persists a per-session lower bound for new positions with
+the existing host handoff snapshot. The next writer takes the maximum of
+that floor and the actual journal end before assigning positions. The
+first append across a gap marks history trimmed. The host delivery cursors
+stay unchanged. Both writers now deliver the tail once in both timings,
+with one execution and one end. The missing prefix remains absent on disk.
+
+This covers a clean hosted handoff with the new service on both sides.
+It does not cover power loss before persistence, an old binary rewriting
+the overlay, arbitrary file substitution, or deciding which part of a
+native rebuild a returning client has already seen. A numeric floor cannot
+identify a transcript. Do not enable eviction on the strength of this test.
+
+### ACP v2
+
+The public v2 resume path currently accepts replay from start or no replay.
+The numeric link cursor above belongs to the compatibility path. The
+[v2 test](../tests/Gorynych.Tests/ClientV2FaceTests.ColdCursor.cs) uses a
+scripted adapter with native history. After JSONL loss with an orphaned
+native mark it observes a request from start, one copy of both messages,
+one replay completion and no prompt dispatch. Two independent host cursors
+continue to reject old deliveries. The test runs with both journal writers.
+
+### Fresh local Claude copies
+
+The offline probe copied 73 native transcripts paired by session ID with
+service journals. Length and modification time were stable across copying.
+This does not establish a common instant across producers. One native
+replay yielded no updates against 11 reference rows and is excluded.
+For all 72 comparable pairs, replay using the final native mark against
+an empty cache would have returned zero updates.
+
+After removing child routes, ordered concatenated user text matched in
+29 pairs, assistant text in 59, both in 29. Three references had a trim
+marker. Of the 13 assistant differences, native text was a strict suffix
+in five, the reference was a strict suffix in one, one side had a single
+extra interior span in two, and five remained unclassified. Differences
+are diagnostics only. They neither prove loss nor establish identity.
+The fresh sample covers Claude only. The earlier Codex run is separate.

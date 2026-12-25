@@ -143,6 +143,54 @@ public sealed class HostTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task ColdCursorWithAnActiveHostAfterTheJournalDisappears(bool versioned, bool ended)
+    {
+        var data = TestDirs.New();
+        var agent = new TurnAgent("turns") { Hold = true };
+        var hosts = new InProcessHosts(_ => agent) { WriteV2JournalRecords = versioned };
+        var service = hosts.Conductor(data, agent);
+        hosts.Service = service;
+        await using var zed = new LinkHarness(service);
+        await zed.InitializeAsync().WaitAsync(Wait);
+        var sid = await zed.NewSessionAsync().WaitAsync(Wait);
+        var prompt = zed.PromptAsync(sid, "one");
+        await LinkHarness.Until(() => zed.Text() == "started:one ", "the turn");
+        var old = service.Feed(sid).Journal.LastPosition;
+        await RestartAsync(service);
+        await GoneAsync(service, zed, hosts);
+        var path = Path.Combine(data, "journal", SessionJournal.FileNameFor(sid));
+        Assert.IsTrue(File.Exists(path));
+        File.Delete(path);
+        await agent.Current!.Update(sid, new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "between " } });
+        if (ended)
+        {
+            agent.Release();
+            await LinkHarness.Until(() => Count(hosts["turns"].Host.Report()["turns"]) == 0, "offline terminal");
+        }
+        await using var next = Next(data, hosts, zed, agent);
+        if (!ended)
+        {
+            await LinkHarness.Until(() => next.Feed(sid).Adopted is not null, "adoption");
+            await LinkHarness.Until(() => JournalText(next, sid).Contains("between "), "host replay");
+            agent.Release();
+        }
+        var answer = await prompt.WaitAsync(Wait);
+        Assert.AreEqual("end_turn", (string?)answer!["stopReason"]);
+        CollectionAssert.AreEqual(new[] { "one" }, agent.Prompts.ToArray());
+        Assert.AreEqual(1, hosts.Launches);
+        Assert.AreEqual(1, EndMarks(next, sid));
+        Assert.AreEqual("started:one between done:one ", zed.Text());
+        Assert.AreEqual("between done:one ", JournalText(next, sid));
+        Assert.IsTrue(next.Feed(sid).Journal.Trimmed);
+        Assert.IsTrue(next.Feed(sid).Journal.ReadAll().All(row => SessionJournal.PositionOf(row) > old));
+    }
+
+    [TestMethod]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task ATurn_GoesOnAcrossTwoRestarts_AndEndsOnceInTheThirdService()
     {
         var data = TestDirs.New();

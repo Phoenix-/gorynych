@@ -181,9 +181,42 @@ public sealed class JournalColdReplayTests
             $"trim={File.Exists(original + ".trimmed")}/{reopened.Trimmed} " +
             $"{all} rootUser={Match("user_message_chunk")} rootAgent={Match("agent_message_chunk")} " +
             $"difference={InputDifference(before, after)} " +
+            $"agentDelta={TextDelta(Text(before, "agent_message_chunk"), Text(after, "agent_message_chunk"))} " +
+            $"userDelta={TextDelta(Text(before, "user_message_chunk"), Text(after, "user_message_chunk"))} " +
             $"staleEmpty={staleEmpty} peer={Peer(before)}/{Peer(after)} " +
             $"messages={CompareIds(before, after, "messageId")} tools={CompareIds(before, after, "toolCallId")} " +
             $"steer={Steers(before)}/{Steers(after)}");
+    }
+
+    // Compare the retained reference to native replay without exporting either text.
+    internal static string TextDelta(string reference, string native)
+    {
+        if (reference == native) return "same";
+        if (reference.Length == 0) return "native-only";
+        if (native.Length == 0) return "reference-only";
+        if (native.EndsWith(reference, StringComparison.Ordinal)) return "reference-suffix";
+        if (reference.EndsWith(native, StringComparison.Ordinal)) return "native-suffix";
+        if (native.StartsWith(reference, StringComparison.Ordinal)) return "reference-prefix";
+        if (reference.StartsWith(native, StringComparison.Ordinal)) return "native-prefix";
+        if (reference.ReplaceLineEndings() == native.ReplaceLineEndings()) return "line-endings";
+        var start = 0;
+        var end = 0;
+        var limit = Math.Min(reference.Length, native.Length);
+        while (start < limit && reference[start] == native[start]) start++;
+        while (end < limit - start && reference[^(end + 1)] == native[^(end + 1)]) end++;
+        if (start + end == limit) return reference.Length < native.Length ? "native-extra" : "reference-extra";
+        return "other";
+    }
+
+    [TestMethod]
+    public void TextDeltaDistinguishesTheDirectionOfLoss()
+    {
+        Assert.AreEqual("reference-suffix", TextDelta("b", "ab"));
+        Assert.AreEqual("native-prefix", TextDelta("ab", "a"));
+        Assert.AreEqual("native-extra", TextDelta("abcd", "abXcd"));
+        Assert.AreEqual("reference-extra", TextDelta("abXcd", "abcd"));
+        Assert.AreEqual("other", TextDelta("abXcd", "abYcd"));
+        Assert.AreEqual("reference-only", TextDelta("abc", ""));
     }
 
     // Diagnostic only. Never infer identity, deduplicate a submission or modify replay from text.

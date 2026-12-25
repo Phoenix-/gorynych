@@ -67,6 +67,19 @@ public sealed partial class SessionJournal
     int mediaCount;
     long terminalCandidateBytes = -1; // bytes of candidate snapshots since the last rewrite
     bool turns;
+    long positionFloor;
+
+    // A surviving client can remember a position even after the cached file disappears.
+    internal long PositionFloor
+    {
+        get { lock (gate) return Math.Max(positionFloor, last); }
+    }
+
+    internal void RestorePositionFloor(long position)
+    {
+        lock (gate) positionFloor = Math.Max(positionFloor, position);
+    }
+
     long last; // the newest entry's position; valid once loaded
 
     public SessionJournal(string path, int maxEntries, long maxBytes = DefaultMaxBytes, long maxJournalBytes = DefaultMaxJournalBytes)
@@ -199,6 +212,7 @@ public sealed partial class SessionJournal
             try
             {
                 var priorCount = all.Count;
+                if (last < positionFloor) WriteTrimmedMarker();
                 PrepareBatch(updates, committedPosition);
                 var writer = EncoderFor(all);
                 normalized = updates.Select(u => ToV2(u, writer, insertion)).ToList();
@@ -290,6 +304,7 @@ public sealed partial class SessionJournal
                 AbortShadow(mirror);
                 throw;
             }
+            positionFloor = Math.Max(positionFloor, last);
             changed = hadTurns != turns;
             if (mirror is not null)
                 FinishShadow(mirror, journal =>
@@ -519,8 +534,9 @@ public sealed partial class SessionJournal
             last = position;
             return;
         }
+        last = Math.Max(last, positionFloor);
         foreach (var entry in entries)
-            if (entry is JsonObject row) PrepareIncoming(row, ++last);
+            if (entry is JsonObject row) PrepareIncoming(row, checked(++last));
     }
 
     static void SetPosition(JsonObject entry, long position)
@@ -595,6 +611,7 @@ public sealed partial class SessionJournal
             terminalCandidateBytes = -1;
             turns = false;
             last = 0;
+            positionFloor = 0;
             mark = null;
             markRead = true;
             File.Delete(path);
@@ -739,6 +756,7 @@ public sealed partial class SessionJournal
                 terminalCandidateBytes = 0;
                 mediaCount = all.Sum(line => CountMedia(TryParse(line)));
                 RememberVersion(held);
+                positionFloor = Math.Max(positionFloor, last);
                 changed = hadTurns != turns;
             }
             catch

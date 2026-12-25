@@ -7349,6 +7349,7 @@ public sealed partial class Conductor : IAsyncDisposable
             foreach (var feed in feeds.Values)
             {
                 if (feed.Retired || store.Get(feed.SessionId) is not { } record) continue;
+                var floor = feed.Journal.PositionFloor;
                 var seen = feed.LastTakenFromHost ?? record.HostSeen;
                 var others = feed.OtherHostCursors(seen);
                 // Kept before and not settled in this run (no host of the adapter came), and those that
@@ -7360,10 +7361,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 // And the host it is open in, which the next service waits for before it opens it anywhere else.
                 var hostOf = openIn.TryGetValue(feed.SessionId, out var link) ? link.HostId : left is null ? null : record.HostOf;
                 var hostSlot = link is not null ? link.Slot : left is null ? null : record.HostSlot;
-                if (record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
+                if (floor > record.JournalPositionFloor || record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
                     !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
                     store.Update(feed.SessionId, record.Agent, r =>
                     {
+                        r.JournalPositionFloor = Math.Max(r.JournalPositionFloor, floor);
                         r.HostSeen = seen;
                         r.OtherHostSeen = others;
                         r.HostPrompts = left;
