@@ -85,16 +85,55 @@ creation before catalog replacement. Persist deletion intent before external
 I/O and block ambiguous pending access until reconciled. Preserve receipts
 and avoid automatic deletion retries. Keep hosted steering opt-in.
 
+## Independent comparison results
+
+[Storage fault injection](native-ingress-storage.md#independent-completeness-check-for-native-replay)
+detected all nine deliberate faults on both scripted adapter paths using
+the producer schedule. The ordinary reader rejected only the interior
+ordinal gap. Even both replay markers can arrive with an incomplete history.
+
+[NativePublicationLagsDurableCaptureUntilTheHostForwardsThePatch](../tests/Gorynych.Tests/ClientV2FaceTests.NativePublication.cs)
+checks the other direction. It runs the scripted producer separately under
+each adapter name through a hosted connection, an actual bound writer, a
+reopened SQLite reader and two ACP v2 clients. All expected frames are fixed
+before RPC. One live client witnesses the ordered entity stream. The other
+is the isolated replay target. Four idle frames force eviction in the small
+test window. The host can still supply an exact initial base with the tool
+and the latest idle state. The test verifies both base rows independently
+and checks subsequent ranges with NativeRangeOracle.
+
+| Checkpoint | Observed publication | Replay result |
+|---:|---:|---|
+| 5 | 7 | Refused while the two identical chunks are ahead of storage |
+| 8 | 7 | Refused while the completed patch is held after ingress and before host forwarding |
+| 8 | 8 | Both chunks in order, explicit null preserved, replay marker received |
+| 11 | Unknown | Refused after the live stream missed a whole-message correction |
+
+The last case sends an agent text chunk, a whole replacement for the same
+message ID and another tool. The current [RememberMessage](../src/Gorynych.Service/UpstreamV2Session.cs)
+suppresses a snapshot after a chunk for that ID. The reopened native view
+retains the correction. The live client sees the old text and the following
+tool. This is a compatibility projection gap even when storage is intact.
+The test records current behavior. Change it to require the corrected text
+when native message forwarding is implemented. No prompt or insert was sent.
+
+This witness only works for a fixed schedule, a single known route and
+a stopped or blocked producer. It compares all expected entity frames at
+the feed gate. Client receipt can lag publication in a running service.
+Counting client events, trusting a later tool or assigning a cursor from
+SQLite would be unsafe. Production needs source positions tied to the
+actual publication decision, including suppressed, buffered and expanded
+frames. The private observer in this test injects a stall only.
+
 ## Next comparison, in order
 
-1. **Runtime** records a bounded independent trace at the producer boundary
+1. **Runtime** extends the fixed producer schedule to a bounded independent trace at the producer boundary
    before ingress and compatibility conversion. Include connection and root,
    ordered source positions, explicit empty ranges, counts and a final
    boundary. Track prompt and insert calls separately. Keep content local
    to isolated fixtures. Carry publication evidence through the host and
    feed gate, including filtered frames, without advancing past pending work.
-2. **Storage** checks the trace against a reopened view. Inject loss of a
-   final row and a whole batch as well as an internal ordinal gap. A sparse
+2. **Storage** adds coverage evidence to detect the faults above before replay. A sparse
    cursor alone cannot distinguish the first two from a legal empty advance.
    Check eviction, rollback, trim, capacity and a replaced link or GUID.
 3. **Joint** start with one newly created text root per adapter in isolation.

@@ -1,0 +1,174 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    [TestMethod]
+    [DataRow("claude-acp")]
+    [DataRow("codex-acp")]
+    public async Task NativePublicationLagsDurableCaptureUntilTheHostForwardsThePatch(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var scope = new NativeScope(name, Session);
+        var path = Path.Combine(TestDirs.New(), "capture.db");
+        var store = new SqliteNativeIngressStore(path);
+        var ingress = new NativeIngress(4, 16384);
+
+        // Independent source schedule. Repeated state forces eviction while
+        // retaining an installable cut. Identical chunks must both survive.
+        const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
+        const string start = """{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"test","content":[],"status":"in_progress"}""";
+        const string chunk = """{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t","content":{"type":"content","content":{"type":"text","text":"same"}}}""";
+        const string end = """{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","rawOutput":null}""";
+        string[] opening = [idle, idle, idle, idle, start];
+        string[] tail = [chunk, chunk, end];
+        var expected = new[] { start }.Concat(tail).Select(s => JsonNode.Parse(s)!.AsObject()).ToArray();
+        NativeIngress.Cursor At(long n) => new(ingress.ConnectionId, Session, n);
+        var baseEnd = At(opening.Length);
+        var final = At(opening.Length + tail.Length);
+        NativeRangeOracle.Range Range(NativeIngress.Cursor from, string[] frames) =>
+            new(from.Position, from.Position + frames.Length,
+                frames.Select(json => new NativeSessionUpdate(Session, null, JsonNode.Parse(json)!.AsObject())).ToArray());
+        var range = Range(baseEnd, tail);
+        string[] correction =
+        [
+            """{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"old"}}""",
+            """{"sessionUpdate":"agent_message","messageId":"m","content":[{"type":"text","text":"corrected"}]}""",
+            """{"sessionUpdate":"tool_call_update","toolCallId":"barrier","status":"completed"}"""
+        ];
+        var lastRange = Range(final, correction);
+        var schedule = expected.Concat(lastRange.Rows.Select(r => r.Update)).ToArray();
+        var prompts = 0;
+        var inserts = 0;
+        var agent = new ScriptedAdapter(name, (_, req, _) =>
+        {
+            if (req.Method == "session/prompt") Interlocked.Increment(ref prompts);
+            if (req.Method == GorynychProtocol.MethodSteering) Interlocked.Increment(ref inserts);
+            return Task.FromResult<JsonNode?>(req.Method switch
+            {
+                "initialize" => JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""),
+                "session/new" => new JsonObject { ["sessionId"] = Session },
+                _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
+            });
+        });
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var adapter = new V2Upstream(agent, observe: row =>
+        {
+            // Fault injection only. This callback runs after append and before projection.
+            if ((string?)row.Update["status"] != "completed") return;
+            paused.TrySetResult();
+            release.Wait(ct);
+        }, ingress: ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "publication", AcpV2 = true,
+            Hosts = hosts, HostToken = InProcessHosts.Token,
+        }, [adapter]);
+        hosts.Service = service;
+        await using var live = await ConnectAsync(service, 2, ct);
+        await live.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var feed = service.Feed(Session);
+        var first = feed.Clients().Single();
+        Task Emit(string json) => agent.Current!.Rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+        static JsonObject[] Tools(V2Wire wire) => wire.RoutedRows
+            .Where(r => r.SessionId == Session && r.Update["toolCallId"] != null).Select(r => r.Update).ToArray();
+
+        foreach (var frame in opening) await Emit(frame);
+        await LinkHarness.Until(() => Tools(live).Length == 1, "opening tool on live wire").WaitAsync(ct);
+        await using var writer = await AgentHost.NativeWriter.OpenAsync(service.Agent(name), Session, store, null, ct);
+        Assert.IsNotNull(writer);
+        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct, install: store.InstallBase));
+        var cut = store.ReadView(scope)!.Base!;
+        Assert.AreEqual(baseEnd, cut.End);
+        Assert.IsNull(NativeRangeOracle.Check(path, scope, baseEnd, baseEnd, []));
+        Assert.HasCount(2, cut.Rows);
+        Assert.IsTrue(JsonNode.DeepEquals(expected[0], cut.Rows[0].Update));
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(idle), cut.Rows[1].Update));
+
+        await using var observer = await ConnectAsync(service, 2, ct);
+        await observer.Rpc.SendRequestAsync("session/resume", new JsonObject { ["sessionId"] = Session }, ct);
+        var target = feed.Clients().Single(c => c != first);
+        var reopened = new SqliteNativeIngressStore(path);
+        // Only valid for this closed schedule with a dedicated live witness,
+        // known routing, one output per entity patch and a blocked or quiet producer.
+        NativeIngress.Cursor? Published(NativeScope requested)
+        {
+            var seen = live.RoutedRows.Where(r => r.SessionId == Session &&
+                (r.Update["toolCallId"] != null || r.Update["messageId"] != null)).Select(r => r.Update).ToArray();
+            if (requested != scope || seen.Length == 0 || seen.Length > schedule.Length) return null;
+            for (int i = 0; i < seen.Length; i++)
+                if (!JsonNode.DeepEquals(schedule[i], seen[i])) return null;
+            return At(opening.Length - 1 + seen.Length);
+        }
+        Task<bool> Replay() => feed.TryReplayNativeAsync(target, scope, reopened, Published, null,
+            new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct);
+
+        try
+        {
+            foreach (var frame in tail) await Emit(frame);
+            await paused.Task.WaitAsync(ct);
+            await LinkHarness.Until(() => Tools(live).Length == 3 && Tools(observer).Length >= 2,
+                "both identical chunks crossed the host").WaitAsync(ct);
+            var before = observer.Rows.Count;
+            Assert.AreEqual(At(opening.Length + tail.Length - 1), Published(scope));
+            Assert.AreEqual(baseEnd, reopened.ReadCheckpoint(scope));
+            Assert.IsFalse(await Replay(), "capture is behind publication");
+            Assert.AreEqual(before, observer.Rows.Count);
+            Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+            Assert.IsNull(NativeRangeOracle.Check(path, scope, baseEnd, final, [range]));
+            var view = reopened.ReadView(scope)!;
+            Assert.AreEqual(final, view.Checkpoint);
+            Assert.HasCount(tail.Length, view.Tail);
+            for (int i = 0; i < tail.Length; i++)
+                Assert.IsTrue(JsonNode.DeepEquals(expected[i + 1], view.Tail[i].Update));
+            Assert.AreEqual(At(opening.Length + tail.Length - 1), Published(scope));
+            Assert.IsFalse(await Replay(), "capture is ahead of publication");
+            Assert.AreEqual(before, observer.Rows.Count);
+        }
+        finally { release.Set(); }
+
+        await LinkHarness.Until(() => Tools(live).Length == expected.Length &&
+            Tools(observer).Any(r => (string?)r["status"] == "completed"), "published final patch").WaitAsync(ct);
+        Assert.AreEqual(final, Published(scope));
+        var offset = Tools(observer).Length;
+        Assert.IsTrue(await Replay());
+        await LinkHarness.Until(() => observer.Rows.Any(r => (string?)r["sessionUpdate"] == "replay_complete"),
+            "observer replay boundary").WaitAsync(ct);
+        var history = Tools(observer).Skip(offset).ToArray();
+        Assert.HasCount(expected.Length, history);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.IsTrue(JsonNode.DeepEquals(expected[i], history[i]));
+        // Negative control. A whole-message correction after a chunk is
+        // persisted, but the compatibility live path suppresses the replacement.
+        // A subsequent tool proves progress, not publication of that correction.
+        await Emit(correction[0]);
+        await LinkHarness.Until(() => live.Rows.Any(r => (string?)r["messageId"] == "m"),
+            "initial text chunk").WaitAsync(ct);
+        Assert.AreEqual(At(final.Position + 1), Published(scope));
+        foreach (var frame in correction.Skip(1)) await Emit(frame);
+        await LinkHarness.Until(() => Tools(live).Any(r => (string?)r["toolCallId"] == "barrier"),
+            "barrier after correction").WaitAsync(ct);
+        Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
+        var last = At(opening.Length + tail.Length + correction.Length);
+        Assert.IsNull(NativeRangeOracle.Check(path, scope, baseEnd, last, [range, lastRange]));
+        var messages = live.Rows.Where(r => (string?)r["sessionUpdate"] is "agent_message" or "agent_message_chunk").ToArray();
+        Assert.HasCount(1, messages);
+        Assert.AreEqual("old", (string?)messages[0]["content"]?["text"]);
+        var cold = new SqliteNativeIngressStore(path).ReadView(scope)!;
+        var restored = NativeIngress.RestoreProjection(cold.Base!, cold.Tail);
+        Assert.IsNotNull(restored);
+        Assert.IsTrue(restored.Any(row => JsonNode.DeepEquals(row.Update, lastRange.Rows[1].Update)));
+        Assert.IsNull(Published(scope));
+        Assert.IsFalse(await Replay());
+        Assert.AreEqual(0, prompts);
+        Assert.AreEqual(0, inserts);
+    }
+}
