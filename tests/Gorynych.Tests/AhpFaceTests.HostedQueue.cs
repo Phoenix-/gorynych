@@ -32,15 +32,15 @@ public sealed partial class AhpFaceTests
         public IEnumerable<ChatPendingMessageSetAction> Load(string root, string session)
         {
             if (root != chat.Root || session != chat.Session) yield break;
-            var rows = Queue.Read(chat);
-            var mirror = rows.Where(i => i.Kind == InputKind.Steering).MaxBy(i => i.Revision);
-            foreach (var row in rows)
-                if (row.Kind == InputKind.Queued || row == mirror) yield return Decode(row);
+            var view = HostedPending.Restore(Queue, chat, "test-actor");
+            foreach (var row in view.Ordered)
+                if (row.Kind == InputKind.Queued || row.Revision == view.SteeringSlot)
+                    yield return Decode(row.Envelope);
         }
 
-        internal static ChatPendingMessageSetAction Decode(HostedInput row)
+        internal static ChatPendingMessageSetAction Decode(string envelope)
         {
-            using var doc = JsonDocument.Parse(row.Envelope);
+            using var doc = JsonDocument.Parse(envelope);
             return Json.Deserialize<StateAction>(doc.RootElement)!.Value as ChatPendingMessageSetAction
                 ?? throw new InvalidDataException("Expected a pending input action");
         }
@@ -101,7 +101,7 @@ public sealed partial class AhpFaceTests
             }
             var first = lab.Queue.Read(chat).First();
             s1 = lab.Queue.TryClaim(chat, first.Revision, InputKind.Steering)!;
-            var blocks = AhpFace.Blocks(PendingLab.Decode(s1).Message);
+            var blocks = AhpFace.Blocks(PendingLab.Decode(s1.Envelope).Message);
             if (outcome == "upstreamUncertain")
                 rig.Kimi.OnSteer = (_, _) => Task.FromException<JsonNode?>(new Gorynych.Acp.JsonRpc.JsonRpcException(
                     Gorynych.Acp.JsonRpc.JsonRpcException.InternalError, "Adapter lost the reply"));
@@ -148,13 +148,33 @@ public sealed partial class AhpFaceTests
         Assert.IsNull(lab.Queue.TryClaim(chat, saved[2].Revision, InputKind.Queued));
         lock (rig.Kimi.Prompts) Assert.AreEqual(2, rig.Kimi.Prompts.Count);
 
+        // Simulate a crash after dismissal committed and before any client
+        // removal notification. The full list and legacy mirror agree on resume.
+        var viewBefore = HostedPending.Restore(lab.Queue, chat, "test-actor");
+        var dismiss = viewBefore.Ordered.Single(i => i.Id == "s1").Confirmation!;
+        Assert.IsTrue(dismiss.Confirm(lab.Queue, chat, "test-actor"));
+        await rig.StopFaceAsync();
+        lab = new PendingLab(copy, chat);
+        await rig.StartFaceAsync(lab.Options);
+        await using var reconnected = await rig.ConnectAsync("after-dismissal");
+        var after = await Subscribe(reconnected);
+        Assert.AreEqual("s2", after.SteeringMessage?.Id);
+        Assert.AreEqual("edited", after.QueuedMessages?.Single().Message.Text);
+        var visible = HostedPending.Restore(lab.Queue, chat, "test-actor").Ordered;
+        CollectionAssert.AreEqual(new[] { "q1", "s2" }, visible.Select(i => i.Id).ToArray());
+        var hidden = lab.Queue.Read(chat, true).Single(i => i.Id == "s1");
+        Assert.IsTrue(hidden.Dismissed);
+        Assert.AreEqual(saved[0].State, hidden.State);
+        Assert.AreEqual("", hidden.Envelope);
+        Assert.IsNull(lab.Queue.TryClaim(chat, s1.Revision, InputKind.Steering));
+
         // Only a deliberate scheduler action can start work, through the same
         // Conductor entry as the attached face, with the reserved message ID.
         var q = lab.Queue.TryClaim(chat, saved[1].Revision, InputKind.Queued)!;
         var turnId = "queued-" + q.Claim!.ServiceMessageId;
         var request = new AcpRequest(JsonValue.Create(77)!, AcpMethods.Agent.SessionPrompt, new JsonObject
         {
-            ["sessionId"] = id, ["prompt"] = AhpFace.Blocks(PendingLab.Decode(q).Message),
+            ["sessionId"] = id, ["prompt"] = AhpFace.Blocks(PendingLab.Decode(q.Envelope).Message),
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = turnId }
         });
         var handed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -164,12 +184,12 @@ public sealed partial class AhpFaceTests
             (string?)row["messageId"] == q.Claim.ServiceMessageId && (string?)row["content"]?["text"] == "edited" &&
             (string?)row["_meta"]?[GorynychProtocol.MetaPromptId] == turnId));
         Assert.IsTrue(lab.Queue.Handed(chat, q.Claim.Attempt));
-        Assert.AreEqual(3, lab.Queue.Read(chat).Length);
+        Assert.AreEqual(2, lab.Queue.Read(chat).Length);
+        Assert.AreEqual(saved[0].State, lab.Queue.Read(chat, true).Single(i => i.Id == "s1").State);
         Assert.IsTrue(lab.Queue.StartedQueuedTurn(chat, q.Claim.Attempt, q.Id, turnId));
         // A later prompt, reply and idle are all real. None proves s1 consumption.
         var remaining = lab.Queue.Read(chat);
-        CollectionAssert.AreEqual(new[] { "s1", "s2" }, remaining.Select(i => i.Id).ToArray());
-        Assert.AreEqual(saved[0], remaining[0]);
+        Assert.AreEqual(saved[2], remaining.Single());
         Assert.AreEqual(new InputProof(InputProofKind.QueuedTurn, turnId),
             lab.Queue.Read(chat, receipts: true).Single(i => i.Id == "q1").Proof);
 
@@ -183,6 +203,8 @@ public sealed partial class AhpFaceTests
         Assert.AreEqual("s2", view.SteeringMessage?.Id);
         Assert.IsFalse(view.QueuedMessages?.Any() == true);
         Assert.AreEqual(saved[2], lab.Queue.Read(chat).Single());
+        Assert.IsTrue(dismiss.Confirm(lab.Queue, chat, "test-actor"));
+        Assert.IsTrue(lab.Queue.Read(chat, true).Single(i => i.Id == "s1").Dismissed);
         Assert.AreEqual(new InputProof(InputProofKind.ProviderConsumption, "fixture-event"),
             lab.Queue.Read(chat, receipts: true).Single(i => i.Id == "s1").Proof);
         Assert.IsNull(lab.Queue.TryClaim(chat, q.Revision, InputKind.Queued));

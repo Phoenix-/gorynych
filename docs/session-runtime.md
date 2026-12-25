@@ -591,6 +591,40 @@ that already marked a host gone rejects its return. The test does not
 cover a lost injection reply or recovery of notifications missed while
 disconnected.
 
+### Pending input after reconnect and explicit dismissal
+
+[HostedPending.Restore](../src/Gorynych.Service/HostedPending.cs) reads
+one authorized chat incarnation from Coordination, independently of the
+host link, client cursor and evictable journal. Its ordered list preserves
+pending IDs, kinds, exact envelopes and revision order as arranged by the
+queue. The single steering slot refers only to the last steering set if
+that revision is still visible. An unknown head or removal of that entry
+leaves the slot empty even after receipt expiry. Older steering entries
+remain in the ordered list. The [AHP test face](../tests/Gorynych.Tests/AhpFaceTests.HostedQueue.cs)
+uses the slot and the queued subset for its 1.0 reducer.
+
+Only the original actor sees a local confirmation handle for an unresolved
+Steer. The caller must authorize the chat and actor again at confirmation.
+The handle captures the displayed revision and attempt. A later retry
+on the same revision invalidates it. Explicit confirmation releases the
+presentation obligation. It cannot retract a send, authorize a retry or
+establish consumption. Refresh from committed state after success, including
+an idempotent repeat. The handle is internal and must stay off the wire.
+
+The AHP fixture replaces the face between commit and notification. On
+resubscription the dismissed entry is absent, the edited queued input
+survives and a later proof settles the hidden receipt. The hosted ACP
+tests exercise proof before and after the handoff reply and loss of that
+reply. In the live Haiku cancellation check, dismissing the second of two
+identical Handed entries leaves only the first visible and the singleton
+empty. The second keeps its original claim without a consumption proof.
+
+This is an isolated experiment. The ordinary face has no dismissal action.
+Permanent retirement requires an external owner to fence new dispatch,
+drain in-flight work and verify the end of independent obligations before
+calling Retire. A routine close, archive or reconnect never does this.
+See [retention and budgets](hosted-input-retention.md).
+
 ## Mixed steering and queued input
 
 [MixedSteeringAndQueuedPromptSurviveLateReplyAndReconnect](../tests/Gorynych.Tests/ClientV2FaceTests.NativeTrace.cs)

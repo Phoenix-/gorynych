@@ -121,6 +121,15 @@ public sealed partial class ClientV2FaceTests
         }
         var a = queue.Set(chat, "a", "actor", InputKind.Steering, Prompt("same").ToJsonString())!;
         var b = queue.Set(chat, "b", "actor", InputKind.Steering, a.Envelope)!;
+        void DismissA()
+        {
+            var item = HostedPending.Restore(queue, chat, "actor").Ordered.Single(i => i.Id == "a");
+            Assert.IsTrue(item.Confirmation!.Confirm(queue, chat, "actor"));
+            Assert.IsTrue(Read("a").Dismissed);
+            Assert.AreEqual("", Read("a").Envelope);
+            Assert.AreEqual("b", HostedPending.Restore(queue, chat, "actor").Ordered.Single().Id);
+        }
+
         var pending = Dispatch(a);
         try
         {
@@ -130,6 +139,7 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual(InputState.Claimed, Read("a").State);
                 Assert.IsNull(Read("a").Proof);
             }
+            if (negotiated && scenario is "early" or "lost") DismissA();
             if (scenario == "lost") await hosts.KillAsync(name);
             if (scenario == "reopened")
             {
@@ -163,6 +173,7 @@ public sealed partial class ClientV2FaceTests
             return;
         }
         Assert.AreEqual(scenario == "early" ? InputState.Consumed : InputState.Handed, Read("a").State);
+        if (negotiated && scenario == "late") DismissA();
         var next = await Dispatch(b);
         Assert.IsNotNull(next);
         Assert.AreNotEqual(next.Claim.Attempt, sent.Claim.Attempt);
@@ -177,6 +188,8 @@ public sealed partial class ClientV2FaceTests
             return;
         }
         Assert.AreEqual(InputState.Consumed, Read("a").State);
+        Assert.AreEqual(negotiated, Read("a").Dismissed);
+        Assert.IsNull(await Dispatch(a));
         Assert.AreEqual(new InputProof(InputProofKind.ProviderConsumption, $"{result:D}/{first:D}"), Read("a").Proof);
         var old = host.BindSteeringRoute(chat, route)!;
         host.MarkClosed(Session, route.Rpc);

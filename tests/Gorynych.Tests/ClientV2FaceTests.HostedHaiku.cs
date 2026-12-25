@@ -141,6 +141,24 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(6, rows.Select(r => r.Claim!.Attempt).Distinct().Count());
             Assert.AreEqual(4, rows.Where(r => r.Proof != null).Select(r => r.Proof).Distinct().Count());
             Assert.AreEqual(2, rows.Select(r => r.Source).Distinct().Count());
+            // Cancellation leaves both attempts unresolved. Confirm dismissal
+            // of just one, then reconstruct the pending view without the host.
+            var pending = HostedPending.Restore(new(path), chat, "actor");
+            CollectionAssert.AreEqual(new[] { "c1", "c2" }, pending.Ordered.Select(i => i.Id).ToArray());
+            var selected = pending.Ordered[1];
+            Assert.AreEqual(selected.Revision, pending.SteeringSlot);
+            Assert.IsTrue(selected.Confirmation!.Confirm(queue, chat, "actor"));
+            var recovered = new SqliteInputQueue(path);
+            var view = HostedPending.Restore(recovered, chat, "actor");
+            Assert.AreEqual("c1", view.Ordered.Single().Id);
+            Assert.IsNull(view.SteeringSlot);
+            var dismissed = recovered.Read(chat, true).Single(i => i.Id == "c2");
+            Assert.IsTrue(dismissed.Dismissed);
+            Assert.AreEqual(InputState.Handed, dismissed.State);
+            Assert.IsNull(dismissed.Proof);
+            Assert.AreEqual("", dismissed.Envelope);
+            Assert.AreEqual(rows.Single(i => i.Id == "c2").Claim, dismissed.Claim);
+            Assert.IsNull(recovered.TryClaim(chat, selected.Revision, selected.Kind));
             Assert.AreEqual(1, hosts.Launches);
             Assert.IsFalse(wire.Notifications.Contains(UpstreamV2Connection.ProcessedMethod));
         }
