@@ -334,8 +334,8 @@ SDK events, without an independent request ID on the status.
 
 The experiment creates an UpstreamV2Connection directly. Its optional
 observer collects binding and result observations for one isolated
-connection. The test driver joins them off the reader against existing
-SQLite claims after a finite trace. It rejects ambiguous mappings and
+connection. The test driver submits them off the reader against existing
+SQLite claims after a finite trace. SQLite rejects conflicting bindings and
 uses result UUID plus input UUID as the individual receipt ID. Both
 orders are allowed. A lost binding leaves the claim unresolved even
 when the notice arrived. A fresh SQLite reader checks the persisted
@@ -354,8 +354,49 @@ dist/index.js, then run the SteeringProcessingTests.LiveHaiku filter.
 This starts real queries in disposable directories and requires a working
 native Claude setup. Ordinary test runs leave it disabled.
 
-The join runs in the test driver. No production host-to-service forwarding,
+The test driver feeds the SQLite join. No production host-to-service forwarding,
 continuous subscriber, reconnect replay or AHP settlement is enabled.
 Before activation, bind the observations to a fenced Runtime route and a
 durable attempt across host changes. A dropped notice or a crash before
 the join must never authorize another send.
+
+## Persisting early processing observations
+
+[SQLite source binding](../src/Gorynych.Service/SqliteInputQueue.Sources.cs)
+keeps the two halves of the observation in the coordination database.
+Runtime assigns a fresh source GUID for every local chat attachment, even
+on the same RPC. Only Runtime can admit events from the current host.
+SQLite does not decide which host is current. An event admitted before
+revocation keeps its old source through subsequent asynchronous I/O.
+
+1. After TryClaim and before sending, BindSource pins the attempt and
+   service message to this source. A crash before dispatch never grants a
+   second caller permission to send. A plain Handed can record admission
+   without a native ID. A bound attempt rejects unscoped native evidence.
+2. HandedFrom binds the native UUID to the exact attempt and service ID.
+   Another revision on that chat and source cannot take the same UUID
+   while this binding is retained.
+3. ObserveProcessed accepts one result UUID per native UUID and source.
+   When the binding is missing, it stores the observation against the
+   currently bound, unresolved candidates only. An identical repeat
+   cannot expand a retained observation to later claims. The second half
+   atomically records the proof, releases the payload and removes the
+   speculative copies. Matching repetitions are harmless. A conflicting
+   observation cannot replace a committed receipt.
+
+A true result can mean buffered. Inspect the receipt to establish
+consumption. False covers a missing or conflicting binding and capacity
+refusal. Storage errors propagate separately. Each observation costs one
+entry per possible attempt, bounded by 64 per attempt and 4,096 across
+the database. Overflow discards coverage and preserves existing evidence.
+PromptRequired clears the source and its candidates on release. Expiry
+and deletion cascade. This assumes producers do not recycle native UUIDs
+on an attachment. Lost observations cannot be reconstructed from text.
+
+[Tests](../tests/Gorynych.Tests/SqliteInputQueueSourceTests.cs) restore
+either half from a SQLite backup, reuse a native UUID on another source,
+race two writers, exercise retries and abort settlement inside a trigger.
+The live fixture creates a source before the first send and processes the
+recorded observations twice. The [updated Claude prototype](https://github.com/Phoenix-/claude-agent-acp/commit/0ddedfcacc8ad4bd18150e491d58bde823aeacc3)
+also resets model observations on a turn end without a result and clears
+pending observations when the query or conversation is replaced.
