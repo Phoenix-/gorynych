@@ -15,6 +15,40 @@ public sealed class SqliteNativeIngressTests
     static string Database() => Path.Combine(TestDirs.New(), "ingress.db");
 
     [TestMethod]
+    public async Task ConcurrentRootsShareOnePageBudget()
+    {
+        var path = Database();
+        _ = new SqliteNativeIngressStore(path);
+        using var db = StorageDatabase.OpenReadOnly(path);
+        long bytes = (long)StorageDatabase.Scalar(db, "PRAGMA page_size")! *
+            (long)StorageDatabase.Scalar(db, "PRAGMA page_count")!;
+        var store = new SqliteNativeIngressStore(path, bytes + 192 * 1024);
+        var stream = new NativeIngress(4, 1024 * 1024);
+        var patch = Patch(new string('x', 128 * 1024));
+        stream.Append(patch);
+        stream.Append(patch with { SessionId = "other" });
+        using var barrier = new Barrier(2);
+        Task<bool> Write(string root) => Task.Run(() =>
+        {
+            var batch = stream.Read(root);
+            Assert.IsTrue(barrier.SignalAndWait(TimeSpan.FromSeconds(10)));
+            try
+            {
+                Assert.AreEqual(NativeCommitResult.Committed,
+                    store.TryCommit(new("codex", root), null, batch, "host"));
+                return true;
+            }
+            catch (SqliteNativeIngressStore.CapacityExceededException) { return false; }
+        });
+        var results = await Task.WhenAll(Write("root"), Write("other"));
+        Assert.AreNotEqual(results[0], results[1]);
+        Assert.AreEqual(results[0], store.ReadCheckpoint(Scope) != null);
+        Assert.AreEqual(results[1], store.ReadCheckpoint(new("codex", "other")) != null);
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+        Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_checkpoints"));
+    }
+
+    [TestMethod]
     public void RollbackLostAnswerAndGrowingTail()
     {
         var path = Database();

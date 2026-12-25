@@ -9,8 +9,7 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    [TestMethod]
-    public async Task NativeReadFencesReopenedRouteEvenOnTheSameLink()
+    async Task WithNativeRouteAsync(Func<AgentHost, NativeIngress, Func<string, Task>, CancellationToken, Task> test)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -21,7 +20,7 @@ public sealed partial class ClientV2FaceTests
             "session/new" => new JsonObject { ["sessionId"] = Session },
             _ => throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method),
         }));
-        var ingress = new NativeIngress(4, 4096);
+        var ingress = new NativeIngress(4, 512 * 1024);
         var adapter = new V2Upstream(agent, ingress: ingress);
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         var data = TestDirs.New();
@@ -36,8 +35,17 @@ public sealed partial class ClientV2FaceTests
                     Meta = new JsonObject { [GorynychProtocol.MetaAgent] = name } });
             Assert.AreEqual(Session, created.SessionId);
             var host = service.Agent(name);
+            await test(host, ingress, Emit, ct);
+        }
+        finally { await service.DisposeAsync(); hosts.BreakAll(); }
+    }
+
+    [TestMethod]
+    public Task NativeReadFencesReopenedRouteEvenOnTheSameLink() =>
+        WithNativeRouteAsync(async (host, ingress, emit, ct) =>
+        {
             var link = host.RouteOf(Session)!;
-            var scope = new NativeScope(name, Session);
+            var scope = new NativeScope(host.Name, Session);
             var db = new SqliteNativeIngressStore(Path.Combine(TestDirs.New(), "ingress.db"));
             void Reopen()
             {
@@ -46,7 +54,7 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreSame(link, host.RouteOf(Session));
             }
 
-            await Emit("""{"sessionUpdate":"plan_removed"}""");
+            await emit("""{"sessionUpdate":"plan_removed"}""");
             await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "native patch").WaitAsync(ct);
             var expected = ingress.Read(Session).Next;
 
@@ -95,7 +103,75 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(NativeCommitResult.Unchanged, await current.ReceiveAsync(ct));
             await current.DisposeAsync();
             Assert.IsNull(db.ReadRoute(scope)!.Value.Connection);
-        }
-        finally { await service.DisposeAsync(); hosts.BreakAll(); }
-    }
+        });
+
+    [TestMethod]
+    public Task NativeReadWorkerRollsBackWholeBatchAtCapacityAndResumes() =>
+        WithNativeRouteAsync(async (host, ingress, emit, ct) =>
+        {
+            var scope = new NativeScope(host.Name, Session);
+            var path = Path.Combine(TestDirs.New(), "ingress.db");
+            _ = new SqliteNativeIngressStore(path);
+            long bytes;
+            using (var sql = StorageDatabase.OpenReadOnly(path))
+                bytes = (long)StorageDatabase.Scalar(sql, "PRAGMA page_size")! *
+                    (long)StorageDatabase.Scalar(sql, "PRAGMA page_count")!;
+            var db = new SqliteNativeIngressStore(path, bytes + 32768);
+            await emit("""{"sessionUpdate":"plan_removed"}""");
+            await LinkHarness.Until(() => ingress.Read(Session).Updates.Count == 1, "first patch").WaitAsync(ct);
+            var first = ingress.Read(Session).Next;
+            await using var writer = await AgentHost.NativeWriter.OpenAsync(host, Session, db, null, ct);
+            Assert.IsNotNull(writer);
+            var run = writer.RunAsync(TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(5), ct);
+            await LinkHarness.Until(() => db.ReadCheckpoint(scope) == first, "first commit").WaitAsync(ct);
+            ingress.Append(new(Session, null, new JsonObject
+            {
+                ["sessionUpdate"] = "future", ["text"] = new string('x', 128 * 1024)
+            }));
+            Assert.AreEqual(AgentHost.NativeWriter.Stop.Capacity, await run.WaitAsync(ct));
+            var reopened = new SqliteNativeIngressStore(path);
+            var prior = reopened.ReadRoute(scope)!.Value;
+            Assert.IsNull(prior.Connection);
+            Assert.AreEqual(first, reopened.ReadCheckpoint(scope));
+            using (var sql = StorageDatabase.OpenReadOnly(path))
+                Assert.AreEqual(1L, StorageDatabase.Scalar(sql, "SELECT count(*) FROM native_patches"));
+
+            await using var retry = await AgentHost.NativeWriter.OpenAsync(host, Session, reopened, prior.Token, ct);
+            Assert.IsNotNull(retry);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var resumed = retry.RunAsync(TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), stop.Token);
+            var end = ingress.Read(Session).Next;
+            await LinkHarness.Until(() => reopened.ReadCheckpoint(scope) == end, "retry commit").WaitAsync(ct);
+            stop.Cancel();
+            Assert.AreEqual(AgentHost.NativeWriter.Stop.Cancelled, await resumed.WaitAsync(ct));
+            Assert.IsNull(reopened.ReadRoute(scope)!.Value.Connection);
+            using var check = StorageDatabase.OpenReadOnly(path);
+            Assert.AreEqual(2L, StorageDatabase.Scalar(check, "SELECT count(*) FROM native_patches"));
+        });
+
+    [TestMethod]
+    public Task NativeReadWorkerStopsOnDetachAndGap() =>
+        WithNativeRouteAsync(async (host, ingress, _, ct) =>
+        {
+            var scope = new NativeScope(host.Name, Session);
+            var db = new SqliteNativeIngressStore(Path.Combine(TestDirs.New(), "ingress.db"));
+            var link = host.RouteOf(Session)!;
+            await using var first = await AgentHost.NativeWriter.OpenAsync(host, Session, db, null, ct);
+            Assert.IsNotNull(first);
+            var run = first.RunAsync(TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), ct);
+            var start = ingress.Read(Session).Next;
+            await LinkHarness.Until(() => db.ReadCheckpoint(scope) == start, "initial checkpoint").WaitAsync(ct);
+            host.MarkClosed(Session, link.Rpc);
+            Assert.AreEqual(AgentHost.NativeWriter.Stop.Detached, await run.WaitAsync(ct));
+            host.MarkLive(Session, link.Rpc);
+            for (var i = 0; i < 6; i++)
+                ingress.Append(new(Session, null, new JsonObject { ["sessionUpdate"] = "future" }));
+            var token = db.ReadRoute(scope)!.Value.Token;
+            await using var second = await AgentHost.NativeWriter.OpenAsync(host, Session, db, token, ct);
+            Assert.IsNotNull(second);
+            Assert.AreEqual(AgentHost.NativeWriter.Stop.Gap,
+                await second.RunAsync(TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), ct).WaitAsync(ct));
+            Assert.AreEqual(start, db.ReadCheckpoint(scope));
+            Assert.IsNull(db.ReadRoute(scope)!.Value.Connection);
+        });
 }

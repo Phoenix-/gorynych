@@ -102,6 +102,60 @@ public sealed partial class AgentHost
             return bound.TryCommit(scope, expected, batch, link.HostId!);
         }
 
+        internal enum Stop { Cancelled, Detached, InvalidResponse, Gap, Conflict, Capacity, Timeout }
+        int started;
+
+        // Transfer ownership of this attachment to one worker. Never schedule
+        // a new pull while another is outstanding or retry a stale decision.
+        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(interval, TimeSpan.FromMilliseconds(1));
+            ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.FromMilliseconds(1));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(interval, TimeSpan.FromMilliseconds(int.MaxValue));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, TimeSpan.FromMilliseconds(int.MaxValue));
+            if (Interlocked.Exchange(ref started, 1) != 0)
+                throw new InvalidOperationException("Native diagnostic worker already started");
+            // Even pre-cancelled owners must release their reservation.
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        attempt.CancelAfter(timeout);
+                        NativeCommitResult? result;
+                        try { result = await ReceiveAsync(attempt.Token); }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
+                        {
+                            return Stop.Timeout;
+                        }
+                        switch (result)
+                        {
+                            case NativeCommitResult.Gap: return Stop.Gap;
+                            case NativeCommitResult.Conflict: return Stop.Conflict;
+                            case null: return Current() ? Stop.InvalidResponse : Stop.Detached;
+                            case NativeCommitResult.Committed:
+                            case NativeCommitResult.Unchanged: break;
+                            default: throw new InvalidDataException("Unexpected native commit result");
+                        }
+                        attempt.CancelAfter(Timeout.InfiniteTimeSpan);
+                        using var pause = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        var delay = Task.Delay(interval, pause.Token);
+                        if (await Task.WhenAny(ended.Task, delay) == ended.Task)
+                        {
+                            pause.Cancel();
+                            return Stop.Detached;
+                        }
+                    }
+                }
+                catch (SqliteNativeIngressStore.CapacityExceededException) { return Stop.Capacity; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return Stop.Cancelled; }
+                finally { await DisposeAsync(); }
+            });
+        }
+
         public ValueTask DisposeAsync()
         {
             lock (host.linksGate)

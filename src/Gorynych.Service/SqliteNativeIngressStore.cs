@@ -6,9 +6,27 @@ namespace Gorynych.Service;
 internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
 {
     readonly string path;
+    readonly long maxBytes;
 
-    internal SqliteNativeIngressStore(string path)
+    internal sealed class CapacityExceededException : IOException
     {
+        internal CapacityExceededException() : base("Native diagnostic database budget exceeded.") { }
+    }
+
+    // Include indexes and schema, across all roots. Check the prospective
+    // database inside the same immediate transaction as the checkpoint.
+    void CheckCapacity(SqliteConnection db, SqliteTransaction tx)
+    {
+        long pages = Convert.ToInt64(StorageDatabase.Scalar(db, "PRAGMA page_count", tx));
+        long size = Convert.ToInt64(StorageDatabase.Scalar(db, "PRAGMA page_size", tx));
+        if (pages <= 0 || size <= 0) throw new InvalidDataException("Invalid SQLite page accounting");
+        if (pages > maxBytes / size) throw new CapacityExceededException();
+    }
+
+    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        this.maxBytes = maxBytes;
         this.path = path;
         using var db = StorageDatabase.Open(path);
         using var tx = db.BeginTransaction(deferred: false);
@@ -127,6 +145,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 patch.Value = json;
                 cmd.ExecuteNonQuery();
             }
+            CheckCapacity(db, tx);
             tx.Commit();
             return NativeCommitResult.Committed;
         }

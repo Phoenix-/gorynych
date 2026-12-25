@@ -92,6 +92,36 @@ and checkpoint. The [same-link test](../tests/Gorynych.Tests/ClientV2FaceTests.N
 holds a response across that boundary. The restart test exercises automatic
 revocation and fresh registration while the host stays alive.
 
-Only tests open this writer. A live experiment still needs a single owner
-to schedule pulls off the RPC reader, handle conflicts and shutdown, and
-bound the diagnostic database. No public InstallBase API is introduced.
+## Background capture experiment
+
+Only tests open the writer and transfer it to NativeWriter.RunAsync. Start
+one task per explicitly selected attachment on a dedicated diagnostic
+database. The first pull is immediate. Each later pull waits for the previous
+commit and the requested interval. The worker runs off the RPC reader.
+Cancellation wakes an idle worker and route removal interrupts the pause.
+A pull already in progress has a cooperative timeout. Synchronous SQLite
+work can finish after cancellation, so always reread the durable checkpoint.
+
+Await the worker task to observe its stop reason and completion of revocation.
+A gap, conflict, failed response, timeout or capacity stop ends this attempt.
+Other I/O failures fault the task. The worker never selects another route,
+raises its budget or installs a base. After a stop the owner must reconcile
+the route and explicitly start another attempt. The host may have evicted
+the missing range in the meantime.
+
+The experimental default is 256 MiB per database. Use the same budget for
+all writers opening that file. Inside the immediate transaction, check
+page_count times page_size after registration or the entire batch and
+before commit. This counts allocated pages across roots, including indexes,
+free pages and schema. An over-budget transaction rolls back without
+trimming earlier rows or advancing the checkpoint. Schema bootstrap and
+revocation are exempt so cleanup remains possible. The budget limits the
+committed database image. Temporary writes, WAL and shared memory need
+additional disk space. The separate test-only base installer is outside
+this experiment.
+
+[Worker tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeWriter.cs)
+cover capacity, reopen with a larger budget, cancellation, detach and gap.
+[Storage tests](../tests/Gorynych.Tests/SqliteNativeIngressTests.cs) race
+two roots for space that fits just one batch. Production scheduling, disk
+headroom monitoring and any public InstallBase API remain out of scope.
