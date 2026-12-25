@@ -240,6 +240,11 @@ public sealed partial class ClientV2FaceTests
             var lost = await Pull(baseline.Next);
             Assert.IsNotNull(lost);
             Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(patch), lost.Updates.Single().Update));
+            // A second independent reader persists its checkpoint before the conductor restart.
+            var dbPath = Path.Combine(TestDirs.New(), "ingress.db");
+            var durable = new SqliteNativeIngressStore(dbPath);
+            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(lost.Next, durable.ReadCheckpoint(new(name, Session)));
             var store = new CheckpointStore(new(name, Session), service.Agent(name).RouteOf(Session)!.HostId!);
             Task<NativeCommitResult?> Receive() => NativeHostRead.ReceiveAsync(service.Agent(name), Session, store, ct);
             store.FailBefore = true;
@@ -261,6 +266,16 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual("future", (string?)retry.Updates[1].Update["sessionUpdate"]);
             Assert.IsEmpty((await Pull(retry.Next))!.Updates);
             Assert.IsNull(await NativeHostRead.ReadAsync(service.Agent(name), "other", null, ct));
+            durable = new SqliteNativeIngressStore(dbPath);
+            Assert.AreEqual(NativeCommitResult.Committed, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            Assert.AreEqual(retry.Next, durable.ReadCheckpoint(new(name, Session)));
+            Assert.AreEqual(NativeCommitResult.Unchanged, await NativeHostRead.ReceiveAsync(service.Agent(name), Session, durable, ct));
+            using (var db = StorageDatabase.Open(dbPath))
+            {
+                Assert.AreEqual(2L, StorageDatabase.Scalar(db, "SELECT count(*) FROM native_patches"));
+                Assert.IsTrue(JsonNode.DeepEquals(retry.Updates[1].Update, JsonNode.Parse(
+                    (string)StorageDatabase.Scalar(db, "SELECT patch FROM native_patches ORDER BY next_position DESC LIMIT 1")!)));
+            }
             store.FailAfter = true;
             await Assert.ThrowsExactlyAsync<IOException>(() => Receive());
             store.FailAfter = false;
