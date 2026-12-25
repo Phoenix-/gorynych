@@ -152,8 +152,8 @@ Experimental database-wide limits are 4,096 entries including receipts
 and 32 MiB of envelope bytes. Identifier fields are bounded separately.
 These are logical limits. They exclude SQLite overhead and external files.
 Overflow rolls the transaction back. Before activation, verify retention
-against real arrival rates, define cleanup on chat deletion, and integrate
-a single claim authority with Runtime. The experiment assumes terminal
+against real arrival rates, define cleanup on chat deletion, and establish
+trusted terminal evidence for queued inputs. The experiment assumes terminal
 evidence releases the presentation obligation. A longer historical link
 would need a separate retention decision.
 
@@ -162,3 +162,40 @@ SQLite backup without transcripts, two independent writers, a simulated
 clock and trigger failures after updates. They exercise database recovery
 boundaries. The face replacement test above still demonstrates the existing
 loss until the queue is connected.
+
+### Runtime dispatch experiment
+
+[TryDispatchHostedAsync](../src/Gorynych.Service/Conductor.HostedInput.cs)
+is an internal entry point exercised by tests only. It accepts a revision
+and an authorized actor from the owner of the chat incarnation. It requires
+an attached v2 client on an open, writable root session. For this experiment
+the stored envelope is ACP prompt JSON with only `sessionId` and an ordered
+`prompt` array. The caller supplies the client request sequence for cancellation.
+Child routing, additional options, attachment retention and scheduling remain
+the future face's responsibility.
+
+Runtime reads and validates the stored input before attempting the SQLite
+claim. Only a fresh winner can use the generated `ServiceMessageId` and
+`Attempt`. The two submission paths share this single retry authority.
+Neither calls `ReservePromptReceipt`. Standalone keyed requests still use
+their own sidecar. A caller must keep an operation on its original path.
+
+| Operation | Handoff evidence | Recovery |
+| --- | --- | --- |
+| Queued | The v2 prompt path reports a successful write to the agent link. The service records Handed outside the forwarding callback. A confirmed pre-write cancellation reported by the insertion callback records Dropped. | A queued journal row alone proves no handoff. A claim left without settlement blocks another queued start. |
+| Steering | The insert-only path reports injection and publishes the message. Record Handed with the negotiated native ID when available. | A definite refusal or pre-write failure releases this attempt through PromptRequired. The next attempt must present the refreshed RetryAfter. No fallback prompt runs. |
+
+A process loss after claim or a failed SQLite settlement can leave Claimed
+even if the producer already received the input. Preserve the payload and
+attempt for reconciliation. Reopening the queue never authorizes a resend.
+Do not infer consumption from Handed, idle or a matching journal entry.
+The experiment does not yet persist a separate dispatch execution ID in
+the queue or collect producer consumption events. Handed queued entries
+therefore remain outstanding until explicit terminal evidence arrives.
+
+[Host integration tests](../tests/Gorynych.Tests/ClientV2FaceTests.HostedInput.cs)
+use an edited prompt and a two-block steer, reject stale revisions and
+attempts, and reopen the database after service and host replacement.
+They cover a successful response, a lost response and a SQLite trigger
+aborting settlement after publication. All three scenarios check native
+request counts, service message IDs and absence of prompt sidecars.
