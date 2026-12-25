@@ -173,9 +173,9 @@ public sealed class NativeCompletenessTests
         Assert.IsTrue(Matches([new(Root, Idle), new(Child, Idle)],
             replay.Where(r => (string?)r.Update["sessionUpdate"] == "state_update").OrderByDescending(r => r.SessionId).ToArray()));
 
-        async Task CheckWire(string database, bool intact)
+        async Task CheckWire(string database, bool intact, NativeIngress.Cursor? published = null)
         {
-            var rows = await ClientV2FaceTests.ReplayCompletenessFixture(scope, database, view.Checkpoint, intact, ct);
+            var rows = await ClientV2FaceTests.ReplayCompletenessFixture(scope, database, published ?? view.Checkpoint, intact, ct);
             if (!intact) { Assert.IsEmpty(rows); return; }
             var events = rows.Where(r => (string?)r.Update["sessionUpdate"] is
                 "agent_message_chunk" or "subagent_update" or "tool_call_update").ToArray();
@@ -186,6 +186,13 @@ public sealed class NativeCompletenessTests
             Assert.AreEqual(intact, matches, database);
         }
         await CheckWire(path, true);
+        // Only Other advanced the connection after the last root chunk.
+        var lastRoot = At(manifest[^2].Next);
+        await CheckWire(path, true, lastRoot);
+        await CheckWire(path, false, At(manifest[^2].Next - 1));
+        await CheckWire(path, false, At(manifest[^1].Next + 1));
+        await CheckWire(path, false, lastRoot with { Root = Other });
+        await CheckWire(path, false, lastRoot with { Connection = Guid.NewGuid() });
         await CheckWire(truncatedPath, false);
 
         foreach (var (fault, sql) in new (string, string)[]

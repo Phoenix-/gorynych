@@ -35,7 +35,7 @@ internal sealed partial class SessionFeed
                 var accepted = false;
                 try
                 {
-                    accepted = published(scope) == view.Checkpoint;
+                    accepted = view.CoversPublication(published(scope));
                     if (!accepted) return false;
                 }
                 finally
