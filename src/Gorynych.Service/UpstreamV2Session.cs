@@ -254,21 +254,24 @@ internal sealed class UpstreamV2Session
                     break;
                 case "state_update":
                     if (emitBackground && (replay is null || replay.Task.IsCompleted))
+                    {
+                        // Carry the original state inside the private host envelope.
+                        // Only the adapter can bind an idle observation to a prompt.
+                        var snapshot = row.DeepClone().AsObject();
+                        // The compatibility inventory also seeds later client attachments.
+                        var inventory = row["background"]?.DeepClone();
+                        V2ClientProjection.CleanNativeMeta(inventory);
+                        snapshot["promptId"] = UpdateMetadata.Text(row["state"]) == "idle" ? prompt?.ConfirmedRunningPrompt : null;
                         output.Add(new(new JsonObject
                         {
                             ["sessionUpdate"] = "session_info_update",
                             ["_meta"] = new JsonObject
                             {
-                                [GorynychProtocol.MetaBackgroundWork] = row["background"]?.DeepClone(),
-                                [GorynychProtocol.MetaUpstreamForeground] = new JsonObject
-                                {
-                                    ["promptId"] = UpdateMetadata.Text(row["state"]) == "idle" ? prompt?.ConfirmedRunningPrompt : null,
-                                    ["state"] = row["state"]?.DeepClone(),
-                                    ["stopReason"] = row["stopReason"]?.DeepClone(),
-                                    ["error"] = row["error"]?.DeepClone(),
-                                },
+                                [GorynychProtocol.MetaBackgroundWork] = inventory,
+                                [GorynychProtocol.MetaUpstreamForeground] = snapshot,
                             },
                         }, null));
+                    }
                     break;
                 case "replay_complete":
                     break;

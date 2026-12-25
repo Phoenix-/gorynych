@@ -30,7 +30,7 @@ internal static class V2ClientProjection
 
     static readonly string[] PrivateNativeMeta =
     [
-        SubagentRouting.MetaSession, GorynychProtocol.MetaHost, GorynychProtocol.MetaHostTurnKind,
+        GorynychProtocol.MetaUpstreamForeground, SubagentRouting.MetaSession, GorynychProtocol.MetaHost, GorynychProtocol.MetaHostTurnKind,
         GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
         GorynychProtocol.MetaBackgroundProcessExited, GorynychProtocol.MetaBoundReportPrompt,
         GorynychProtocol.MetaPeerTerminal, SessionFeed.TerminalProjection,
@@ -40,7 +40,7 @@ internal static class V2ClientProjection
     static readonly string[] NativePayloadFields =
     [
         "content", "summary", "changes", "locations", "plan", "entries", "resource", "state", "background",
-        "output", "size", "exitStatus", "error", "configOptions", "options", "availableCommands",
+        "output", "size", "exitStatus", "error", "usage", "configOptions", "options", "availableCommands",
     ];
 
     internal static JsonObject SessionRequest(JsonNode? parameters)
@@ -140,7 +140,7 @@ internal static class V2ClientProjection
     }
 
     // Visit ACP payload fields only. Tool input/output, error data and extension values are opaque.
-    static void CleanNativeMeta(JsonNode? node)
+    internal static void CleanNativeMeta(JsonNode? node)
     {
         if (node is JsonArray array)
         {

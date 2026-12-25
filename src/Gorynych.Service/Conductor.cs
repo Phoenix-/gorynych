@@ -1988,17 +1988,21 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (host.Name == "claude" && source is not null && activityMeta.ContainsKey(GorynychProtocol.MetaHostBackgroundEvidence))
                     host.ObserveBackgroundEvidence(sessionId, source, activityMeta[GorynychProtocol.MetaHostBackgroundEvidence], feed);
-                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork))
+                void ReportBackground()
+                {
+                    if (!activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundWork)) return;
                     NativeBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundWork], activityMeta[GorynychProtocol.MetaBackgroundProcessExited] is JsonValue exited && exited.TryGetValue<bool>(out var stopped) && stopped,
                         // A resume snapshot can precede route publication. Check its source at read time.
                         source,
                         ReferenceEquals(host.RouteOf(sessionId)?.Rpc, source) &&
                         activityMeta[GorynychProtocol.MetaBackgroundCompleteStream] is JsonValue stream && stream.TryGetValue<string>(out var token) &&
                             Guid.TryParseExact(token, "N", out _) ? token : null);
-                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
+                }
                 if (activityMeta.Remove(GorynychProtocol.MetaUpstreamForeground, out var snapshot) && options.AcpV2 &&
                     source is not null && snapshot is JsonObject upstream)
-                    await feed.ObserveUpstreamForegroundAsync(upstream, source);
+                    await feed.ObserveUpstreamForegroundAsync(upstream, source, ReportBackground, host.IsUpstreamV2(source));
+                else ReportBackground();
+                if (activityMeta.ContainsKey(GorynychProtocol.MetaBackgroundKnown)) NativeKnownBackground(host, feed, activityMeta[GorynychProtocol.MetaBackgroundKnown]);
                 if ((string?)activityMeta[GorynychProtocol.MetaForegroundState] is { } accompanyingForeground) { await NativeActivityAsync(feed, accompanyingForeground, source); ObserveStrict(); }
                 if (activityMeta.ContainsKey(GorynychProtocol.MetaAgentTurn))
                 {

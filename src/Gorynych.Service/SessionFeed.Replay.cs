@@ -14,7 +14,7 @@ internal sealed partial class SessionFeed
     static JsonRpcException ReplayDrainExpired() => new(JsonRpcException.InternalError,
         "The replay handoff timed out. Open the session again to catch up.");
 
-    sealed record ReplayRow(string Update, string? Model, bool History, bool NonIdleOnly)
+    sealed record ReplayRow(string Update, string? Model, bool History, bool NonIdleOnly, bool NativeState)
     {
         public long Bytes => sizeof(char) * ((long)Update.Length + (ReferenceEquals(Update, Model) ? 0 : Model?.Length ?? 0));
     }
@@ -78,7 +78,7 @@ internal sealed partial class SessionFeed
     // Retain the published rows because a later compaction or replacement can remove
     // them from disk. Store bounded JSON text once, shared by the interested replays.
     void BufferReplayTail(JsonNode update, JsonObject? model, bool history = false, ClientConnection? except = null,
-        bool? v2 = null, bool nonIdleOnly = false, Func<ClientConnection, bool>? noticeTo = null)
+        bool? v2 = null, bool nonIdleOnly = false, Func<ClientConnection, bool>? noticeTo = null, bool nativeState = false)
     {
         lock (clientsGate)
         {
@@ -94,7 +94,7 @@ internal sealed partial class SessionFeed
                     var visible = history ? WithoutHistoricalState(update) : update;
                     var text = visible.ToJsonString(AcpJson.TextOptions);
                     row = new(text, ReferenceEquals(visible, model) ? text : model?.ToJsonString(AcpJson.TextOptions),
-                        history, nonIdleOnly);
+                        history, nonIdleOnly, nativeState);
                 }
                 tail.Add(row);
             }
@@ -273,6 +273,13 @@ internal sealed partial class SessionFeed
                     ct.ThrowIfCancellationRequested();
                     var row = tail.Take();
                     if (row.NonIdleOnly && !client.HasNonIdleV2State(SessionId)) continue;
+                    if (row.NativeState)
+                    {
+                        // This frame already contains its own inventory at observation time.
+                        await SendProjectedV2Async(client, JsonNode.Parse(row.Update)!.AsObject(), SessionId,
+                            history: false, snapshot: false, batch, native: true, replayed);
+                        continue;
+                    }
                     await SendUpdateAsync(client, JsonNode.Parse(row.Update)!,
                         row.Model is null ? null : JsonNode.Parse(row.Model)!.AsObject(),
                         history: row.History && client.IsV2, batch: batch, replayed: replayed);

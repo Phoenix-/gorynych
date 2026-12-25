@@ -165,6 +165,31 @@ If the host has already evicted the following tail, the next read must
 report another gap. Until a producer proves such a cut, retain the previous
 checkpoint and leave recovery incomplete.
 
+### Live upstream state
+
+The adapter carries the root state_update object in the existing private
+gorynych/upstreamForeground field. Its promptId binding is supplied by the
+adapter and stripped at the client boundary. The separate background
+inventory still supports legacy consumers and host resource accounting.
+The private host envelope is compatible with older readers that inspect
+only state, stopReason and error.
+
+For a negotiated v2 source, the feed admits the state under the same gate
+as the inventory change. This prevents a second notification pairing the
+new background list with the previous foreground. Existing prompt, adoption
+and steering checks still decide whether an idle outcome can be published.
+The live v2 projection preserves usage and provider metadata, including a
+metadata-only refresh. Each client receives its own filtered copy. During
+the replay handoff the bounded tail retains the frame's own inventory.
+No historical state row is appended.
+
+A later attachment receives current activity and work references without
+repeating the prior turn's stop reason or usage. Reconciliation on a host
+reattachment and old host envelopes still use the reduced state path.
+Local approval transitions, conductor-owned prompt outcomes and child
+associations keep their existing projections. This path needs no capture
+database or diagnostic observer.
+
 ### Full resume and the live tail
 
 ACP v2 [session setup](https://agentclientprotocol.com/protocol/v2/session-setup)

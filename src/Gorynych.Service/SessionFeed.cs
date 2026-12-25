@@ -2181,14 +2181,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             conductorForegroundPrompt = promptId;
     }
 
-    internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source)
+    internal async Task ObserveUpstreamForegroundAsync(JsonObject snapshot, JsonRpcConnection source,
+        Action? reportBackground = null, bool negotiated = false)
     {
         var state = UpdateMetadata.Text(snapshot["state"]);
-        if (state is not ("running" or "requires_action" or "idle" or "unknown")) return;
         await gate.WaitAsync();
         try
         {
             if (Retired || source.IsClosed) return;
+            // Publish one coherent frame. The activity callback waits for this gate.
+            reportBackground?.Invoke();
+            if (state is not ("running" or "requires_action" or "idle" or "unknown")) return;
             if (state == "idle" && (conductorForegroundPrompt is not null || Adopted is not null))
             {
                 // A host can defer the prompt response behind an unresolved Steer.
@@ -2201,6 +2204,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             }
             upstreamForegroundSource = source;
             v2Approvals = [];
+            if (negotiated && UpdateMetadata.Text(snapshot["sessionUpdate"]) == "state_update")
+            {
+                var native = V2ClientProjection.Update(new NativeSessionUpdate(SessionId, null, snapshot), false)!;
+                native.Remove("promptId");
+                if (!BackgroundWorkSnapshot.TryParse(native["background"], out _)) native.Remove("background");
+                var activity = Activity.Snapshot();
+                publishedV2Background = activity["background"]?.DeepClone();
+                publishedV2KnownBackground = activity["backgroundKnown"]?.DeepClone();
+                await SendV2StateUnderGateAsync(native, nativeState: true);
+                return;
+            }
             var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state };
             if (state == "idle" && UpdateMetadata.Text(snapshot["stopReason"]) is { Length: > 0 } reason)
             {
@@ -2247,13 +2261,18 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         finally { gate.Release(); }
     }
 
-    async Task SendV2StateUnderGateAsync(JsonObject update, bool nonIdleOnly = false, bool remember = true)
+    async Task SendV2StateUnderGateAsync(JsonObject update, bool nonIdleOnly = false, bool remember = true, bool nativeState = false)
     {
         if (remember) RememberV2Foreground(UpdateMetadata.Text(update["state"]));
-        BufferReplayTail(update, update, v2: true, nonIdleOnly: nonIdleOnly);
+        BufferReplayTail(update, update, v2: true, nonIdleOnly: nonIdleOnly, nativeState: nativeState);
         foreach (var client in PublishingClients())
             if (client.IsV2 && (!nonIdleOnly || client.HasNonIdleV2State(SessionId)))
-                await SendV2UpdateAsync(client, update);
+            {
+                if (nativeState)
+                    await SendProjectedV2Async(client, update.DeepClone().AsObject(), SessionId,
+                        history: false, snapshot: false, batch: null, native: true);
+                else await SendV2UpdateAsync(client, update);
+            }
     }
 
     TaskCompletionSource v2StateChanged = NewSignal();

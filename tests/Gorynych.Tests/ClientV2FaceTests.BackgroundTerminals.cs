@@ -87,10 +87,17 @@ public sealed partial class ClientV2FaceTests
             if (id == "one" && replay) continue; // standalone terminal
             await Emit($$"""{"sessionUpdate":"tool_call_update","toolCallId":"{{id}}","title":"Run","status":"completed","content":[{"type":"terminal","terminalId":"{{id}}"}]}""");
         }
-        await Emit("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"one"},{"type":"terminal","terminalId":"two"}]}""");
+        await Emit("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","usage":{"inputTokens":7,"_meta":{"gorynych/hostSeq":"hidden"}},"_meta":{"vendor/phase":"finished","gorynych/upstreamForeground":"hidden"},"background":[{"type":"terminal","terminalId":"one","_meta":{"gorynych/hostSeq":"hidden","vendor/name":"shell"}},{"type":"terminal","terminalId":"two"}]}""");
         static bool Both(JsonObject row) => (string?)row["state"] == "idle" && row["background"] is JsonArray { Count: 2 };
         await LinkHarness.Until(() => first.Rows.Any(Both), "idle retains both terminals").WaitAsync(ct);
 
+        var observed = first.Rows.Single(Both);
+        Assert.AreEqual(7, (int?)observed["usage"]?["inputTokens"]);
+        Assert.AreEqual("finished", (string?)observed["_meta"]?["vendor/phase"]);
+        Assert.IsFalse(observed.ContainsKey("promptId"));
+        Assert.IsFalse(observed.ToJsonString().Contains("hidden", StringComparison.Ordinal));
+        Assert.IsFalse(first.Rows.Any(row => (string?)row["state"] == "running" &&
+            row["background"] is JsonArray { Count: 2 }));
         await using var next = await ConnectAsync(service, 2, ct);
         var open = new JsonObject { ["sessionId"] = Session };
         if (replay) open["replayFrom"] = new JsonObject { ["type"] = "start" };
@@ -101,6 +108,8 @@ public sealed partial class ClientV2FaceTests
             var rows = client.Rows.ToArray();
             var index = Array.FindIndex(rows, Both);
             Assert.IsTrue(index >= 0);
+            Assert.AreEqual("shell", (string?)rows[index]["background"]![0]!["_meta"]!["vendor/name"]);
+            Assert.IsFalse(rows[index].ToJsonString().Contains("hidden", StringComparison.Ordinal));
             foreach (var id in new[] { "one", "two" })
             {
                 Assert.IsTrue(rows[index]["background"]!.AsArray().Any(item => (string?)item?["terminalId"] == id));
@@ -108,6 +117,13 @@ public sealed partial class ClientV2FaceTests
                     (string?)row["terminalId"] == id));
             }
         }
+        Assert.IsFalse(next.Rows.Any(r => r.ContainsKey("usage") || r.ContainsKey("stopReason")));
+        await Emit("""{"sessionUpdate":"state_update","state":"idle","_meta":{"vendor/phase":"refresh"},"background":[{"type":"terminal","terminalId":"one"},{"type":"terminal","terminalId":"two"}]}""");
+        foreach (var client in new[] { first, next })
+            await LinkHarness.Until(() => client.Rows.Any(r => (string?)r["_meta"]?["vendor/phase"] == "refresh"),
+                "metadata-only state reaches both observers").WaitAsync(ct);
+        Assert.IsFalse(service.Feed(Session).Journal.ReadModel().Any(row =>
+            row.ToJsonString().Contains("vendor/phase", StringComparison.Ordinal)));
         await Emit("""{"sessionUpdate":"terminal_update","terminalId":"one","exitStatus":{"exitCode":0}}""");
         await Emit("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"two"}]}""");
         foreach (var client in new[] { first, next })
