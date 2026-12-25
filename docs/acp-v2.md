@@ -237,7 +237,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      current child and background state again after its load or resume answer.
      Codex ACP 2.13.0 retains [insert-only steering](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/steering.md)
      through its advertised `_session/steering` extension with `idleBehavior: "promptRequired"`.
-     For Codex ACP v2 the bridge offers `capabilities._meta["gorynych/steeringMessageId"]: true`
+     For Codex and Claude ACP v2 the bridge offers `capabilities._meta["gorynych/steeringMessageId"]: true`
      and checks for the same flag in the initialize result's top-level `_meta`.
      When negotiated, an `injected` reply carries the native user message ID in
      `_meta["gorynych/steeringMessageId"]`. The bridge maps it to the conductor's
@@ -245,6 +245,20 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      reply, subject to the queue bound and connection teardown. Later chunks with
      that ID are suppressed immediately. Identical text under another ID is independent.
      This extension reports admission, unlike standard v2 prompt insertion.
+     The Claude fork candidate returns the SDK submission UUID, even if a
+     permission request delays consumption. The installed 0.119.2-gorynych.2
+     does not negotiate this flag. The mapping is connection-local and does
+     not establish delivery or survive a host restart.
+
+     In a direct ACP v2 probe on 2026-12-25, the Claude
+     [candidate patch](https://github.com/Phoenix-/claude-agent-acp/commit/0a267d784e3a5aa9ee74b0e0f7bceebb5cb0b50b)
+     was composed with the other five patches from 0.119.2-gorynych.2.
+     Haiku 5.5 accepted a Steer while a shell wait was open. The UUID in
+     the reply matched the queued command source UUID, the queue removal
+     command UUID and the single user insertion returned by both a fresh
+     `session/resume` and a separate `_session/read` from the start. This is
+     evidence for one completed insertion. Neither cancellation nor a
+     lost acknowledgement can be resolved from this sample.
      Older adapters omit the flag. For them the bridge still compares content
      in the active turn and releases unresolved updates after two seconds or on
      close. A delayed boundary can expose a duplicate, and an independent identical
@@ -469,3 +483,43 @@ Version 3 storage and face migration remain proposals.
   an upsert relies on values set in an earlier record.
 - Reverse-DNS extension keys (ACP's extensibility rules): still waiting for a domain; a v2 connection is a
   natural moment to switch, but not a requirement.
+
+
+## When a submission may start work (#207)
+
+Design target for ACP v2 and AHP 1.1. The current AHP face still negotiates
+AHP 1.0 and requests ACP v1 internally. Preserve v1 compatibility where
+practical without using v1 turn boundaries as the runtime contract.
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+allows an agent receiving a prompt during foreground work to insert it
+now or hold it, and to steer or start work. A check for running before
+sending cannot enforce insert-only behavior. Even a perfectly fresh
+observation leaves that choice with the receiving agent.
+
+| Intent | Dispatch | Evidence and fallback |
+| --- | --- | --- |
+| Ordinary ACP v2 input | Use session/prompt even when work is active. Preserve the submission key where supported | Success identifies an inserted message. It does not establish a particular execution or model consumption |
+| AHP queued input | Select the next eligible queued ID in chat order once the current turn ends | Start work once for that ID. Do not select a steering entry just because it comes first |
+| AHP steering | Keep the submission pending. While work is active use an operation that forbids starting a turn, currently _session/steering with promptRequired | If idle wins the race, keep it pending. No implicit promotion to a prompt. An uncertain handoff cannot authorize a second send |
+
+The [AHP 1.1 chat rules](https://github.com/microsoft/agent-host-protocol/blob/spec/v1.1.0/docs/specification/chat-channel.md#pending-message-consumption)
+distinguish acceptance, provider handoff and consumption. Preserve each
+pending ID, kind and order. The same pending ID can be edited before
+handoff. Do not treat it as an immutable ACP idempotency key across edits.
+Once handed off, reject edits that cannot be honored. Keep the submitted
+revision, its proven native ID when available and any consumption evidence
+separate. On reconnect, a missing acknowledgement stays unresolved.
+An injected UUID by itself cannot justify removing an AHP entry or linking
+it to an execution. A presentation turn can represent consumption without
+starting a second execution.
+
+[Current AHP code](../src/Gorynych.Service/Ahp/AhpFace.Work.cs) uses a
+single steering slot. SteerAnswered removes it on injection and ConsumeQueued
+can start it as a prompt after idle. Before enabling 1.1, test an active
+tool with ordered input s1 (steering), q1 (queued), s2 (steering). Delay
+s1's reply past idle and reconnect. Verify that only q1 may automatically
+start work, a promptRequired result leaves s1 pending, an ambiguous s1 is
+never resent, and proof for s2 removes only s2. Check both the raw queue
+and the 1.0 compatibility mirror. Preserve the same outcomes after a cold
+rebuild with the transcript cache absent.

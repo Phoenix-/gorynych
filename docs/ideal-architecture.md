@@ -238,6 +238,9 @@ evidence of a later agent step, retain that evidence or a settled decision
 outside evictable history. An ambiguous interval stays unknown. Rebuilding
 a client view must never trigger delivery.
 
+See [input evidence across cache loss](submission-evidence.md) for the
+restart experiments and proposed retention boundaries.
+
 ## Restart one component at a time
 
 For a planned conductor update with a surviving bridge and adapter host:
