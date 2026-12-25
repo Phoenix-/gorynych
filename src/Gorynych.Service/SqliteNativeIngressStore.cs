@@ -2,7 +2,7 @@ using Microsoft.Data.Sqlite;
 
 namespace Gorynych.Service;
 
-// Experiment only. No production activation, migration or base installation.
+// Dedicated experimental database. The live diagnostic loop never installs a base.
 internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
 {
     readonly string path;
@@ -38,6 +38,19 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
                 position INTEGER NOT NULL CHECK(position >= 0), host TEXT NOT NULL,
                 PRIMARY KEY(adapter,root));
+            CREATE TABLE IF NOT EXISTS native_bases(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK(position >= 0), host TEXT NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY(adapter,root));
+            CREATE TABLE IF NOT EXISTS native_retired_views(
+                id INTEGER PRIMARY KEY, adapter TEXT NOT NULL, root TEXT NOT NULL,
+                connection TEXT NOT NULL, position INTEGER NOT NULL, host TEXT NOT NULL,
+                base_position INTEGER, base_host TEXT, snapshot TEXT);
+            CREATE TABLE IF NOT EXISTS native_retired_patches(
+                view_id INTEGER NOT NULL REFERENCES native_retired_views(id),
+                after_position INTEGER NOT NULL, next_position INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+                host TEXT NOT NULL, session_id TEXT NOT NULL, owner TEXT, history INTEGER NOT NULL,
+                interval TEXT, patch TEXT NOT NULL, PRIMARY KEY(view_id,next_position,ordinal));
             CREATE TABLE IF NOT EXISTS native_diagnostic_tail(
                 adapter TEXT NOT NULL, root TEXT NOT NULL, connection TEXT NOT NULL,
                 resume_position INTEGER NOT NULL CHECK(resume_position > 0),
@@ -68,6 +81,16 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
         if (!Guid.TryParseExact(row.GetString(0), "D", out var connection) || connection == Guid.Empty || row.GetInt64(1) < 0)
             throw new InvalidDataException("Invalid native checkpoint");
         return new(connection, scope.Root, row.GetInt64(1));
+    }
+
+    // The command already carries the scope, connection, position and host.
+    static void WriteCheckpoint(SqliteCommand cmd)
+    {
+        cmd.CommandText = """
+            INSERT INTO native_checkpoints(adapter,root,connection,position,host) VALUES($a,$r,$c,$n,$h)
+            ON CONFLICT(adapter,root) DO UPDATE SET connection=$c,position=$n,host=$h
+            """;
+        cmd.ExecuteNonQuery();
     }
 
     public NativeIngress.Cursor? ReadCheckpoint(NativeScope scope)
@@ -128,11 +151,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             cmd.Parameters.AddWithValue("$c", next.Connection.ToString("D"));
             cmd.Parameters.AddWithValue("$n", next.Position);
             cmd.Parameters.AddWithValue("$h", hostId);
-            cmd.CommandText = """
-                INSERT INTO native_checkpoints(adapter,root,connection,position,host) VALUES($a,$r,$c,$n,$h)
-                ON CONFLICT(adapter,root) DO UPDATE SET connection=$c,position=$n,host=$h
-                """;
-            cmd.ExecuteNonQuery();
+            WriteCheckpoint(cmd);
             cmd.CommandText = """
                 INSERT INTO native_patches(adapter,root,connection,after_position,next_position,ordinal,
                     host,session_id,owner,history,interval,patch)
