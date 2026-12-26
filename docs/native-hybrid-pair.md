@@ -96,3 +96,30 @@ This checks frame identities against the original traces, ordered work
 and message text against replay, and the digest chain against SQLite.
 It does not prove that the host emitted all events or that an omitted
 turn was executed. Terminal links may be repeated by client projection.
+
+### Incremental Runtime experiment
+
+NativeHybridPrefixLive uses the isolated Codex setup from the pair test.
+AppendTurnAsync is an explicit step between finished text turns. The first
+turn can arrive during delivery of the hybrid history. Each append checks
+the observed host range, the frames sent to the subscriber and the
+service/native ID binding. Calling it with no new turn returns Conflict
+and leaves the head unchanged. A retry of the identical storage write
+after a lost acknowledgement returns Unchanged.
+
+After a host change the ordinary journal still serves the client.
+ObservePrefixAsync requires a single quiet v2 subscriber, a fresh route
+and a resume matching the full saved conversation and tool outcome.
+It arms capture for subsequent turns only. The first append on the new
+connection checks the previous digest and end before opening a segment.
+The probe grants no authority to resend inputs or recover in-flight work.
+
+In an isolated Codex 2.17.0-gorynych.1 run the original tool and Steer
+produced 25 source events (17 in the cut and 8 later). The joined client
+saw 20 history frames, one marker and six suffix frames. One concurrent
+turn was saved on this host. A fresh host resumed and saved two more
+turns with identical questions and distinct IDs. A final cold resume
+checked all three without sending another prompt. The offline check
+matched ten messages across two recording segments. Native resume still
+placed the tool later and displayed the command differently. The saved
+publication order remains necessary.

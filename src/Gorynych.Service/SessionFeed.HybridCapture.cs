@@ -27,11 +27,12 @@ internal sealed partial class SessionFeed
 {
     // One bounded, subscriber-local observation. Freeze only at a complete
     // turn boundary. Nothing here is an instruction to dispatch or retry.
-    internal sealed class HybridCapture(SessionFeed feed, Writer.Preview preview, HybridTurn first)
+    internal sealed partial class HybridCapture(SessionFeed feed, Writer owner, Writer.Preview preview, HybridTurn? first)
     {
         internal SessionFeed Feed => feed;
         internal Writer.Preview Preview => preview;
-        internal HybridTurn First => first;
+        internal Writer Owner => owner;
+        internal HybridTurn? First => first;
         readonly List<JsonObject> frames = [];
         (Guid Connection, string Service, string Native)? binding;
         int remaining = ReplayTailMaxBytes;
@@ -41,7 +42,7 @@ internal sealed partial class SessionFeed
         {
             lock (frames)
             {
-                if (binding != null || pair?.Connection != first.End.Connection) invalid = true;
+                if (binding != null || pair?.Connection != preview.Sample.Next.Connection) invalid = true;
                 else binding = pair;
             }
         }
@@ -61,13 +62,13 @@ internal sealed partial class SessionFeed
             return ok;
         }
 
-        internal HybridTurn? Snapshot(Writer.Extension extension)
+        internal HybridTurn? Snapshot(Writer.Extension extension, NativeIngress.Cursor after, int skip)
         {
             lock (frames)
             {
-                if (invalid || binding is not { } pair || extension.Rows.Length <= first.Source.Length ||
-                    extension.End.Position <= first.End.Position) return null;
-                return new(first.End, extension.End, extension.Rows[first.Source.Length..], frames.ToArray(), pair);
+                if (invalid || binding is not { } pair || extension.Rows.Length <= skip ||
+                    extension.End.Position <= after.Position) return null;
+                return new(after, extension.End, extension.Rows[skip..], frames.ToArray(), pair);
             }
         }
     }
@@ -77,7 +78,7 @@ internal sealed partial class SessionFeed
         if (Clients().Where(c => c.DiagnosticWriter == writer && c.Hybrid?.Feed == this).ToArray()
                 is not [var client] || client.Hybrid is not { } capture ||
             await writer.ExtensionAsync(capture.Preview, ct) is not { } extension) return null;
-        var first = capture.First;
+        if (capture.First is not { } first) return null;
         if (NativeRangeProof.Create(first.After.Position, first.End, first.Source) !=
             NativeRangeProof.Create(first.After.Position, first.End, extension.Rows.Take(first.Source.Length).ToArray()))
             return null;
@@ -88,7 +89,7 @@ internal sealed partial class SessionFeed
         {
             if (Retired || client.Rpc.IsClosed || !Clients().Contains(client) || client.Hybrid != capture ||
                 Interlocked.Read(ref nativeReceiptVersion) != 0 || !writer.Owns(extension.End)) return null;
-            second = capture.Snapshot(extension);
+            second = capture.Snapshot(extension, first.End, first.Source.Length);
         }
         finally { gate.Release(); }
         return second != null && NativeHybridPreview.Covers(second.After, second.Source, second.Wire, second.Binding)

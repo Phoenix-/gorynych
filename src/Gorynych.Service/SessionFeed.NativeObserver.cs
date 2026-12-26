@@ -226,7 +226,7 @@ internal sealed partial class SessionFeed
                     if (extension == null) return null;
                     bool covered = NativeHybridPreview.Covers(preview.Sample.Next, extension.Rows, delivered, binding);
                     var capture = covered && binding is { } ids && writer.CaptureHybrid
-                        ? new HybridCapture(feed, preview, new(preview.Sample.Next, extension.End, extension.Rows,
+                        ? new HybridCapture(feed, writer, preview, new(preview.Sample.Next, extension.End, extension.Rows,
                             delivered.ToArray(), ids))
                         : null;
 

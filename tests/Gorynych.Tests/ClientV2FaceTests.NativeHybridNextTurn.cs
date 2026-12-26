@@ -19,7 +19,10 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, TestCategory("Live"), DoNotParallelize]
     public Task NativeHybridSecondRestartLive() => NextTurnAsync(true, restart: true);
 
-    static async Task NextTurnAsync(bool concurrent, bool restart = false)
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    public Task NativeHybridPrefixLive() => NextTurnAsync(true, incremental: true);
+
+    static async Task NextTurnAsync(bool concurrent, bool restart = false, bool incremental = false)
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
             Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is not { Length: > 0 } entry)
@@ -87,7 +90,7 @@ public sealed partial class ClientV2FaceTests
             var renewed = store.ReadRoute(scope)!.Value.Token;
             await using var writer = await Writer.OpenAsync(service.Agent(name), root, store, renewed, ct);
             Assert.IsNotNull(writer);
-            writer.CaptureHybrid = restart;
+            writer.CaptureHybrid = restart || incremental;
             await CheckHybridWireAsync(writer, original, suffix.Updates, ct, dir);
             var journal = Directory.GetFiles(Path.Combine(dir, "journal"), "*.jsonl").Single();
             File.Copy(journal, Path.Combine(dir, "journal-before.jsonl"));
@@ -151,7 +154,20 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsFalse(rows.Any(x => x["toolCallId"] != null || (string?)x["sessionUpdate"] == "replay_complete"));
                 Assert.AreEqual("end_turn", (string?)rows.Single(x => x["stopReason"] != null)["stopReason"]);
             }
-            if (concurrent)
+            if (incremental)
+            {
+                Save("turn-1-source", source.Select(x => x.Update));
+                Save("turn-1-live", wire.Select(x => x.Update));
+                File.Copy(journal, Path.Combine(dir, "journal-after-1.jsonl"));
+                Assert.AreEqual(NativeCommitResult.Committed, await writer.AppendTurnAsync(feed, ct));
+                var prefix = new SqliteNativeIngressStore(path).ReadHybridPrefix(scope)!;
+                Assert.HasCount(1, prefix.Turns);
+                Assert.AreEqual(advance.Next, prefix.Turns[0].End);
+                Assert.AreEqual((string?)accepted["messageId"], prefix.Turns[0].Binding.Service);
+                Assert.AreEqual(original.Checkpoint, store.ReadCheckpoint(scope));
+                Console.WriteLine($"First turn persisted through {advance.Next.Position}");
+            }
+            else if (concurrent)
             {
                 if (restart)
                 {
@@ -224,6 +240,11 @@ public sealed partial class ClientV2FaceTests
             Console.WriteLine($"Next turn matched, source={source.Length}, client={wire.Length}");
         }
         finally { hosts.BreakAll(); }
+        if (incremental)
+        {
+            await ReopenPrefixAsync(entry, cwd, dir, scope, nonce, 1, 2, ct);
+            await ReopenPrefixAsync(entry, cwd, dir, scope, nonce, 3, 0, ct);
+        }
         if (restart) await VerifySecondRestartAsync(entry, cwd, dir, scope, original, nonce, ct);
     }
 

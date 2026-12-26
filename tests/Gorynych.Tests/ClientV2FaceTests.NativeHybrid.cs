@@ -86,6 +86,7 @@ public sealed partial class ClientV2FaceTests
 
     [TestMethod]
     [DataRow("pair")]
+    [DataRow("prefix")]
     [DataRow("join")]
     [DataRow("join-last-token")]
     [DataRow("join-last-local")]
@@ -218,7 +219,7 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNotNull(preview);
                 CheckHybridRejections(old, preview.Sample);
                 await CheckHybridWireAsync(writer, old, preview.Sample.Tail, ct);
-                if (change == "pair")
+                if (change is "pair" or "prefix")
                 {
                     writer.CaptureHybrid = true;
                     await using var other = await ConnectAsync(service, 2, ct, agent: scope.Adapter);
@@ -250,6 +251,29 @@ public sealed partial class ClientV2FaceTests
                     var feed = service.Feed(Session);
                     Assert.AreEqual(NativeCommitResult.Conflict, await writer.CommitHybridAsync(feed, ct));
                     Assert.IsNull(store.ReadHybrid(scope));
+                    if (change == "prefix")
+                    {
+                        Assert.AreEqual(NativeCommitResult.Committed, await writer.AppendTurnAsync(feed, ct));
+                        var head = new SqliteNativeIngressStore(path).ReadHybridPrefix(scope)!;
+                        Assert.AreEqual((preview.Sample.Next.Connection, firstId, "next-user-2"), head.Turns.Single().Binding);
+                        Assert.AreEqual(NativeCommitResult.Conflict, await writer.AppendTurnAsync(feed, ct));
+                        Assert.AreEqual(head.Digest, store.ReadHybridPrefix(scope)!.Digest);
+
+                        var nextId = await Ask(joined);
+                        Assert.AreNotEqual(firstId, nextId);
+                        Assert.AreEqual(NativeCommitResult.Committed, await writer.AppendTurnAsync(feed, ct));
+                        var extended = new SqliteNativeIngressStore(path).ReadHybridPrefix(scope)!;
+                        Assert.AreEqual(2, extended.Turns.Length);
+                        Assert.AreEqual(head.Turns[0].End, extended.Turns[1].After);
+                        Assert.AreEqual((preview.Sample.Next.Connection, nextId, "next-user-3"), extended.Turns[1].Binding);
+                        await writer.DisposeAsync();
+                        Assert.AreEqual(NativeCommitResult.Conflict, await writer.AppendTurnAsync(feed, ct));
+                        Assert.AreEqual(extended.Digest, store.ReadHybridPrefix(scope)!.Digest);
+                        Assert.IsNull(store.ReadHybrid(scope));
+                        Assert.AreEqual(3, prompts);
+                        Assert.AreEqual(1, steers);
+                        continue;
+                    }
                     var secondId = await Ask(joined);
                     Assert.AreNotEqual(firstId, secondId);
                     Assert.AreEqual(NativeCommitResult.Committed, await writer.CommitHybridAsync(feed, ct));
