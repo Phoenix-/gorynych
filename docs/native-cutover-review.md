@@ -39,7 +39,14 @@ same conversation. No AHP client was exercised.
   error (-32000). Scripted Claude and Codex both passed the copy checks
   with and without a native echo. Live Claude remains unverified.
 
-## Combined Codex replacement on 1543b89
+## Tool, Steer and replacement on one Codex root
+
+[NativeFollowToolSteerLive](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowLive.cs)
+runs the first host with one timed shell command. It submits one insert-only
+Steer after an in-progress update and checks the response before the
+terminal tool status. The test compares the native binding, journal and
+cold copy, waits for the tool and background inventory to settle, closes
+the first host, then resumes the same session through another host.
 
 Both runs inserted Steer during a shell tool. The original source matched
 the stored base and tail after the state collapse described above. Live
@@ -60,16 +67,68 @@ the cause of failure.
 
 Resume combined seven initial assistant chunks into one and first showed
 the tool after the final answer. Joining chunks cannot restore the missing
-opening before Steer. Keep the original patch order. Evaluate any future
-comparison of final tool state separately from proof of ordered replay.
+opening before Steer.
 
-Run `python tools/Gorynych.JournalProbe/check-native-follow.py DIRECTORY --tool-steer`
-on a quiescent single-root fixture with capture.db, journal/, history,
-resume, suffix, observer, source and live JSONL files. Omit the flag for
-the text-only control (four history frames, one marker, six suffix frames).
-The script reads raw SQLite and JSON without invoking the service reader.
-It exits nonzero for both combined runs. A match checks these artifacts
-only. It cannot certify upstream completeness or authorize a live switch.
+The combined test independently checks that ordering difference. When
+observed, it requires refusal before any frame, no observer position, no
+saved continuation and unchanged prior inputs and checkpoint. A pass in
+that case means the guard worked. It does not establish a successful
+handoff. The scripted tool-reordered case changes only relative order.
+A future reader needs evidence for the original order or must keep the
+journal fallback. Do not equate terminal completion with message ordering.
+
+### Where Codex loses the live order
+
+The following read-only checks used codex-cli 0.180.0 and the installed
+codex-acp 2.17.0-gorynych.1 bundle. All three stopped fixtures were
+single-turn, single-root paginated threads. Two hosts were stopped after
+settlement and one while the command was still listed. No new turn was
+requested. These are measurements of those fixtures, not a general
+ordering guarantee.
+
+| First host at shutdown | Command start before Steer | Command end after final message | Stored outcome |
+| --- | ---: | ---: | --- |
+| Settled | 776 ms | 1,532 ms | completed, exit 0 |
+| Settled | 767 ms | 2,048 ms | completed, exit 0 |
+| Still listed | 739 ms | 416 ms | failed, exit -1 |
+
+1. The original host saw the command in progress before the Steer. In
+   each Codex rollout, the first record with that exact execution ID
+   was the completed CommandExecution item at zero-based ordinal 27,
+   after Steer (21), the final agent message (22) and task completion
+   (26). The earlier custom tool wrapper used a different ID. Its text
+   is not a join key for the execution.
+2. In a read-only query of thread_history_1.sqlite, thread_items ordered
+   by rollout_ordinal gave 13, 14, 21, 22, 27. The command occupied one
+   row at 27. Its started_at_ms preceded Steer. Its completed_at_ms
+   followed the final message. The table is an implementation detail,
+   unsuitable as a Runtime dependency.
+3. On a separate app-server connection, read thread/read, then
+   thread/items/list ascending with limit 100. Verify the last entry
+   against a descending one-item read and require no next page for this
+   fixture. Compare with thread/turns/list ascending with itemsView=full.
+   Both returned the same five items in SQLite order. This checked
+   stopped threads without repeating thread/resume. Compare the user
+   clientId with the stored NativeId, and agent and command IDs with the
+   corresponding ACP IDs. All five matched the recorded ACP resume in
+   order, including command status and terminal exit via the tool's
+   terminal reference. In the interrupted run the original host only
+   witnessed in_progress. The later failed result was already in Codex.
+4. The pinned [history reader](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAppServerClient.ts#L792-L827)
+   walks ascending pages up to a captured last item. Both item and entry
+   carried matching start and completion times here. The
+   [entry timestamps](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/app-server/v2/ThreadItemEntry.ts)
+   are nullable. The [replay loop](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAcpServer.ts#L5192-L5240)
+   emits updates for one item together. [CommandReporter.history](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/tool-calls/reporters/CommandReporter.ts#L156-L186)
+   takes the start report's status from that stored item. A completed
+   item therefore does not replay the earlier in-progress transition.
+
+The ordering difference is present before ACP conversion. Sorting whole
+items by start time would move the result ahead of Steer as well.
+Timestamps can corroborate an interval but cannot prove intermediate
+terminal patches, output order or cursor boundaries. Keep the saved live
+sequence for display and the strict refusal for native handoff. A future
+comparison of final outcomes must be separate from replay authorization.
 
 ### Execution evidence
 
@@ -114,12 +173,33 @@ not independently prove root ownership, successor range coverage, the
 absence of service-only inputs or a publication frontier. A live test
 must check those separately before sending anything. No cursor is saved.
 
+### Independent offline check
+
+Run the [Python probe](../tools/Gorynych.JournalProbe/check-native-follow.py)
+against a stopped single-root test directory with its original SQLite files.
+Use the directory printed by NativeFollowLive for the control and the one
+printed by NativeFollowToolSteerLive for the combined run.
+
+```sh
+python tools/Gorynych.JournalProbe/check-native-follow.py "<control-directory>"
+python tools/Gorynych.JournalProbe/check-native-follow.py --tool-steer "<combined-directory>"
+```
+
+The probe reads capture.db in read-only mode and compares the journal,
+bindings, resume, observer and stored continuation independently of the
+C# reader. The combined mode also checks the adapter callback against the
+base and tail, and compares client patches to saved history. It follows
+the terminal reference in tool content. The probe expects exact replay
+and exits nonzero for the reordered fixture even when the C# refusal test
+passes. Joined text is diagnostic only. This check is specific to these
+fixtures and does not certify arbitrary databases or authenticate data.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |
 | --- | --- |
 | Continuous root, known creation | Candidate for a test-only reader. Require verified coverage, matching input revision and receipts, current owner and a publication boundary checked under the feed gate. |
-| Replacement, isolated output | Keep per-subscriber evidence. Reject reordered tool replay and prove service input gaps cannot be silently skipped. A local input flag is scoped to one feed lifetime. |
+| Replacement, isolated output | Keep per-subscriber evidence. The combined Codex run is ineligible due to reordered work. Prove service input gaps cannot be silently skipped. A local input flag is scoped to one feed lifetime. |
 | Replacement, ordinary subscribers | Blocked. Resume import breaks publication tracking. Prove the transition to live fanout for this subscriber, including events during the write. A completed isolated output cannot authorize other clients. |
 | Missing inputs, trimmed ranges, stale route or unsupported projections | Refuse before the first frame and allow the ordinary journal path. After a partial output discard that connection. A second history on the same connection can duplicate events. |
 | Children, background work, pending approvals and delivery | Keep scripted coverage separate from live claims. Verify routing, terminal lifetimes and current actionability on each producer before extending eligibility. Preserve coordination records and receipts independently. |

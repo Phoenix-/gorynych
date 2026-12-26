@@ -11,7 +11,57 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, TestCategory("Live"), DoNotParallelize]
     [DataRow("claude-acp", "GORYNYCH_CLAUDE_PROCESSING_ENTRY")]
     [DataRow("codex-acp", "GORYNYCH_CODEX_DIALOGUE_ENTRY")]
-    public async Task NativeFollowLive(string name, string variable)
+    public Task NativeFollowLive(string name, string variable) => FollowLiveAsync(name, variable, false);
+
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    [DataRow("claude-acp", "GORYNYCH_CLAUDE_PROCESSING_ENTRY")]
+    [DataRow("codex-acp", "GORYNYCH_CODEX_DIALOGUE_ENTRY")]
+    public Task NativeFollowToolSteerLive(string name, string variable) => FollowLiveAsync(name, variable, true);
+
+    // An independent negative control. Equal messages and a matching exit
+    // are insufficient when replay moves the first tool frame past Steer.
+    static bool CheckToolReplay(SessionFeed.HistoricalDialogue old, NativeIngress.ReplaySlice replay)
+    {
+        Assert.AreNotEqual(old.Checkpoint.Connection, replay.End.Connection);
+        var saved = old.History.Select(x => x.Patch).ToArray();
+        var rows = replay.History.Select(x => x.Update).ToArray();
+        Assert.IsTrue(old.Inputs.All(x => !string.IsNullOrEmpty(x.NativeId)));
+        var bindings = old.Inputs.ToDictionary(x => x.Id, x => x.NativeId!);
+        Assert.HasCount(2, bindings.Values.Distinct().ToArray());
+        var steer = old.Inputs.Single(x => x.Steer);
+        var tool = saved.First(x => (string?)x["status"] == "in_progress");
+        var id = (string)tool["toolCallId"]!;
+        var terminal = (string)tool["content"]!.AsArray().Single(x => (string?)x?["type"] == "terminal")!["terminalId"]!;
+
+        // Compare message identity and text separately. This does not
+        // normalize chunk boundaries for admission to the actual reader.
+        (string Kind, string Id, string Text)[] Messages(JsonObject[] stream, bool map) =>
+            stream.Where(x => (string?)x["sessionUpdate"] is "user_message" or "agent_message").Select(x =>
+            {
+                var kind = (string)x["sessionUpdate"]!;
+                var key = (string)x["messageId"]!;
+                var text = string.Concat(x["content"]!.AsArray().Select(b => (string?)b?["text"])) +
+                    string.Concat(stream.Where(r => (string?)r["messageId"] == key &&
+                        (string?)r["sessionUpdate"] == kind + "_chunk").Select(r => (string?)r["content"]?["text"]));
+                return (kind, map && kind == "user_message" ? bindings[key] : key, text);
+            }).ToArray();
+        CollectionAssert.AreEqual(Messages(saved, true), Messages(rows, false));
+        foreach (var stream in new[] { saved, rows })
+        {
+            var status = stream.Last(x => (string?)x["toolCallId"] == id && x["status"] != null);
+            Assert.AreEqual("completed", (string?)status["status"]);
+            var exit = stream.Last(x => (string?)x["terminalId"] == terminal && x["exitStatus"] != null);
+            Assert.AreEqual(0, (int?)exit["exitStatus"]?["exitCode"]);
+        }
+        int Tool(JsonObject[] stream) => Array.FindIndex(stream, x => (string?)x["toolCallId"] == id);
+        int Input(JsonObject[] stream, string key) => Array.FindIndex(stream, x => (string?)x["messageId"] == key);
+        Assert.IsTrue(Tool(saved) < Input(saved, steer.Id));
+        int resumed = Input(rows, steer.NativeId!);
+        Assert.IsGreaterThanOrEqualTo(0, resumed);
+        return Tool(rows) > resumed;
+    }
+
+    static async Task FollowLiveAsync(string name, string variable, bool toolSteer)
     {
         var entry = Environment.GetEnvironmentVariable(variable);
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" || string.IsNullOrEmpty(entry))
@@ -22,9 +72,10 @@ public sealed partial class ClientV2FaceTests
         var cwd = TestDirs.New();
         var path = Path.Combine(dir, "capture.db");
         Console.WriteLine($"{name} evidence {dir}");
-        string? root = null;
+        string? root = toolSteer ? await CaptureToolDialogueAsync(name, entry, cwd, dir, path, ct, forReplacement: true) : null;
         foreach (bool resume in new[] { false, true })
         {
+            if (!resume && toolSteer) continue;
             var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
             var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress);
             var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
@@ -33,7 +84,7 @@ public sealed partial class ClientV2FaceTests
             {
                 await using var service = new Conductor(new ConductorOptions
                 {
-                    DataDirectory = dir, ServiceId = "live-follow", AcpV2 = true,
+                    DataDirectory = dir, ServiceId = toolSteer ? "live-dialogue" : "live-follow", AcpV2 = true,
                     Hosts = hosts, HostToken = InProcessHosts.Token,
                 }, [adapter]);
                 hosts.Service = service;
@@ -80,13 +131,17 @@ public sealed partial class ClientV2FaceTests
                 {
                     Assert.IsNotNull(root);
                     var scope = new NativeScope(name, root);
-                    var checkpoint = store.ReadCheckpoint(scope);
+                    var original = SessionFeed.ReadDialogue(scope, store)!;
+                    var checkpoint = original.Checkpoint;
+                    var inputs = store.ReadDialogueData(scope);
                     await using var client = await TestClient.ConnectAsync(service, "test");
                     await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject
                     {
                         ["sessionId"] = root, ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name }
                     }, ct);
+                    bool reordered = toolSteer && name == "codex-acp" &&
+                        CheckToolReplay(original, ingress.ReadReplay(root)!);
                     var token = store.ReadRoute(scope)!.Value.Token;
                     await using var writer = await Writer.OpenAsync(service.Agent(name), root, store, token, ct);
                     Assert.IsNotNull(writer);
@@ -98,6 +153,20 @@ public sealed partial class ClientV2FaceTests
                     {
                         await LinkHarness.Until(() => loop.IsCompleted || observer.Output.LastPublished != null && observer.Rows.Any(x =>
                             (string?)x.Patch["sessionUpdate"] == "state_update"), "resume output").WaitAsync(ct);
+                        if (reordered)
+                        {
+                            Assert.IsTrue(loop.IsCompleted, "Reordered work reached the observer");
+                            Assert.AreEqual(Writer.Stop.InvalidResponse, await loop);
+                            await observer.FlushAsync(ct);
+                            Assert.IsEmpty(observer.Rows);
+                            Assert.IsNull(observer.Output.LastPublished);
+                            Assert.IsNull(store.ReadContinuation(scope));
+                            Assert.AreEqual(checkpoint, store.ReadCheckpoint(scope));
+                            Assert.AreEqual(inputs, store.ReadDialogueData(scope));
+                            Assert.AreEqual(original.Digest, SessionFeed.ReadDialogue(scope, store)?.Digest);
+                            Console.WriteLine("Reordered tool replay refused before output.");
+                            return;
+                        }
                         if (loop.IsCompleted) Assert.Fail($"Follow stopped: {await loop}, coverage {ingress.InspectResume(root)}");
                         await observer.FlushAsync(ct);
                         Assert.AreEqual(1, observer.Rows.Count(x => (string?)x.Patch["sessionUpdate"] == "replay_complete"));

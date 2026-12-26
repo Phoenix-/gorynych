@@ -744,6 +744,11 @@ session. The temporary directory printed by the test contains the
 capture database, journal and separate JSONL observations. Keep those
 provider artifacts local.
 
+The optional `NativeFollowToolSteerLive` variant runs the tool and Steer on
+the first host and retains source and live frames alongside the history.
+See the [combined probe](native-cutover-review.md#tool-steer-and-replacement-on-one-codex-root)
+for the observed refusal and the distinction between end_turn and tool exit.
+
 This is a bounded diagnostic. It repeatedly reads the retained window
 and the previous dialogue, including on idle polls. It does not subscribe
 to the steady-state publication path or recover beyond the retained window.

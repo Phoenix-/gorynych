@@ -23,6 +23,7 @@ public sealed partial class ClientV2FaceTests
     [DataRow("codex-acp", "standalone")]
     [DataRow("claude-acp", "monitor")]
     [DataRow("codex-acp", "monitor")]
+    [DataRow("codex-acp", "tool-reordered")]
     [DataRow("claude-acp", "cleared")]
     [DataRow("codex-acp", "bytes")]
     [DataRow("claude-acp", "tool-id")]
@@ -56,7 +57,7 @@ public sealed partial class ClientV2FaceTests
         var scope = new NativeScope(name, Session);
         const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
         const string late = """{"sessionUpdate":"agent_message_chunk","messageId":"late","content":{"type":"text","text":"late"}}""";
-        bool work = scenario is "header-swap" or "monitor" or "cleared" or "bytes" or "tool-id";
+        bool work = scenario is "tool-reordered" or "header-swap" or "monitor" or "cleared" or "bytes" or "tool-id";
         const string terminal = """{"sessionUpdate":"terminal_update","terminalId":"term","output":{"data":"AAE="}}""";
         const string tool = """{"sessionUpdate":"tool_call_update","toolCallId":"watch","title":"Monitor","status":"in_progress","content":[]}""";
         const string watching = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"watch"},{"type":"terminal","terminalId":"term"}]}""";
@@ -151,13 +152,15 @@ public sealed partial class ClientV2FaceTests
                     // Client acceptance can precede upstream dispatch.
                     await LinkHarness.Until(() => ingress.Capture(Session)?.Rows.Any(row =>
                         (string?)row.Update["state"] == "running") == true, "native running").WaitAsync(ct);
-                    await Emit(rpc, """{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"done"}}""");
+                    const string answerChunk = """{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"done"}}""";
+                    if (scenario != "tool-reordered") await Emit(rpc, answerChunk);
                     if (tree) await EmitTreeAsync(rpc, scenario, false);
                     if (work)
                     {
                         await Emit(rpc, terminal);
                         await Emit(rpc, tool);
                     }
+                    if (scenario == "tool-reordered") await Emit(rpc, answerChunk);
                     await Emit(rpc, (work ? watching : idle).Replace("\"background\"", "\"stopReason\":\"end_turn\",\"background\""));
                     await LinkHarness.Until(() => SessionFeed.ReadDialogue(scope, store) is
                         { Inputs: [{ NativeId: "native-prompt" }] } snapshot &&
@@ -215,6 +218,17 @@ public sealed partial class ClientV2FaceTests
                         Assert.AreEqual("running", (string?)child.Update["state"]);
                         Assert.IsFalse(retained.Rows.Any(r => r.History || (string?)r.Update["sessionUpdate"] == "replay_complete"));
                         Assert.AreEqual(1, retained.Rows.Count(r => (string?)r.Update["messageId"] == "fresh"));
+                    }
+                    else if (scenario == "tool-reordered")
+                    {
+                        Assert.IsNull(sample);
+                        await using var rejected = new ObserverWire(writer);
+                        await rejected.InitializeAsync(ct);
+                        var result = await rejected.Output.FollowAsync(TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(5), ct);
+                        Assert.AreEqual(AgentHost.NativeWriter.Stop.InvalidResponse, result);
+                        await rejected.FlushAsync(ct);
+                        Assert.IsEmpty(rejected.Rows);
+                        Assert.IsNull(store.ReadContinuation(scope));
                     }
                     else if (scenario.StartsWith("follow-", StringComparison.Ordinal))
                     {
