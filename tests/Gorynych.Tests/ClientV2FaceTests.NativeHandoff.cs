@@ -137,6 +137,8 @@ public sealed partial class ClientV2FaceTests
                             Previous = sample.Previous with { Digest = "other" }
                         }, ct));
                         Assert.IsEmpty((await writer.ObserveReplacementAsync(sample, ct))!.Delta);
+                        Assert.IsNull(sample.PreviousEnd);
+                        Assert.IsNull(sample.PreviousPrefix);
                         Assert.IsNull(store.ReadContinuation(scope));
                         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
                         // Simulate a lost reply. Reopen SQLite without changing the route.
@@ -155,6 +157,10 @@ public sealed partial class ClientV2FaceTests
                         var empty = await writer.ObserveReplacementAsync(sample, ct);
                         Assert.IsNotNull(empty);
                         Assert.IsEmpty(empty.Delta);
+                        Assert.AreEqual(sample.Next, empty.PreviousEnd);
+                        Assert.AreEqual(sample.Prefix, empty.PreviousPrefix);
+                        Assert.AreEqual(sample.Prefix.Count, empty.Prefix.Count);
+                        Assert.AreNotEqual(sample.Prefix, empty.Prefix);
                         Assert.AreEqual(sample.Next.Position + 1, empty.Next.Position);
                         Assert.AreEqual(NativeCommitResult.Committed, reopened.CommitContinuation(scope, empty));
                         Assert.AreEqual(empty.Next, store.ReadContinuation(scope)!.End);
@@ -163,6 +169,8 @@ public sealed partial class ClientV2FaceTests
                         ingress.Append(new(Session, null, JsonNode.Parse(late)!.AsObject()));
                         var next = await writer.ObserveReplacementAsync(empty, ct);
                         Assert.AreEqual("late", (string?)next!.Delta.Single().Update["messageId"]);
+                        Assert.AreEqual(empty.Next, next.PreviousEnd);
+                        Assert.AreEqual(empty.Prefix, next.PreviousPrefix);
                         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, next));
                         Assert.AreEqual(NativeCommitResult.Unchanged, reopened.CommitContinuation(scope, next));
                         if (scenario == "evict")

@@ -11,7 +11,13 @@ public sealed partial class AgentHost
         // overlap on each sample so a lost response needs no local acknowledgement.
         internal sealed record Observation(SessionFeed.HistoricalDialogue Previous,
             NativeIngress.Cursor Marker, NativeIngress.Cursor Next, Guid Attachment,
-            NativeRangeProof Prefix, IReadOnlyList<NativeSessionUpdate> Delta, JsonObject CurrentState);
+            NativeRangeProof Prefix, IReadOnlyList<NativeSessionUpdate> Delta, JsonObject CurrentState)
+        {
+            // A sparse advance can change the end without adding a single row.
+            // Only a full observation omits both predecessor fields.
+            internal NativeIngress.Cursor? PreviousEnd { get; init; }
+            internal NativeRangeProof? PreviousPrefix { get; init; }
+        }
 
         internal async Task<Observation?> ObserveReplacementAsync(Observation? prior, CancellationToken ct)
         {
@@ -61,7 +67,11 @@ public sealed partial class AgentHost
             if (state == null || !Attached()) return null;
             return new(old, marker, sample.Next, token,
                 NativeRangeProof.Create(marker.Position, sample.Next, sample.Tail),
-                sample.Tail.Skip(skip).ToArray(), state);
+                sample.Tail.Skip(skip).ToArray(), state)
+            {
+                PreviousEnd = prior?.Next,
+                PreviousPrefix = prior?.Prefix,
+            };
         }
 
         static bool TextBlock(JsonNode? block) => block is JsonObject obj &&
