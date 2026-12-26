@@ -54,6 +54,14 @@ public sealed partial class ClientV2FaceTests
         JsonObject[] sent = [running, UserChunk("service", "same"), running, reply, idle];
         var binding = (connection, "service", "native");
         Assert.IsTrue(NativeHybridPreview.Covers(cursor, input, sent, binding));
+        // A second answer chunk keeps the lengths plausible even without native running.
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor,
+            [input[1], input[2], input[2], input[3]], [running, sent[1], reply, reply, idle], binding));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor,
+            [input[1], input[0], input[2], input[3]], sent, binding));
+        running["stopReason"] = "end_turn";
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, binding));
+        running.Remove("stopReason");
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, null));
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (Guid.NewGuid(), "service", "native")));
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (connection, "other", "native")));
