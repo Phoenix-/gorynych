@@ -552,6 +552,64 @@ local invalidation is outside this guarantee. Ordinary resume stays on
 the journal until the route owner can also reconcile service-only history,
 opening frames and discontinuities.
 
+### Dialogue on the same live feed
+
+[The dialogue test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogue.cs)
+uses a real v2 client prompt and the service insert-only path through an
+in-process host with scripted Claude and Codex peers. It installs an opening
+cut, opens a tool, inserts a Steer with the same text as the prompt, closes
+the tool and compares IDs and ordered blocks on the live and replay wires.
+
+After the first tracked frame, the feed retains published v2 text inputs
+under its gate at the number of preceding native entities. State snapshots
+collapse and suppressed root echoes do not count as entities. The immutable
+input list is checked again at replay admission because publishing an input
+can leave the native cursor unchanged. Limits per feed are 128 submissions,
+256 blocks per submission and 1 MiB of serialized projected blocks in total.
+Exceeding a limit invalidates the experiment for that feed.
+
+On the private host link, `_meta["gorynych/nativePromptBinding"]` pairs the
+service ID with the prompt acknowledgement on the current connection and
+route. A suppressed user frame still carries a publication step in order.
+A root echo needs that exact binding or a unique scoped Handed Steer receipt,
+then an exact ordered match of all content blocks. Partial, conflicting or
+unidentified echoes refuse replay before output. Neither binding proves
+consumption. A conductor-owned end marker can supply live idle while the
+corresponding native state advances the source position.
+
+### Explicit historical dialogue checkpoint
+
+[SaveDialogueAsync](../src/Gorynych.Service/SessionFeed.NativeDialogue.cs)
+is a separate opt-in experiment on the current NativeWriter. It requires a
+verified base and tail, a continuous feed on the same route, a native
+acknowledgement for every prompt, and successful reconstruction of the
+dialogue. A Steer without an echo can retain its published service identity
+with an unknown native ID. Only a unique scoped Handed receipt can supply
+that native ID. The receipt remains authoritative for retry and settlement.
+
+The writer freezes the ordered blocks, entity offsets, service IDs, input
+kinds and known native IDs. All full reads, projection and hashing happen
+outside the feed gate. Under the gate it checks the input list identity
+and publication frontier. A separate SQLite transaction checks the route
+token, checkpoint, prior input digest and database budget before replacing
+one row per scope in `native_dialogue_v1`. The table is created only on an
+explicit save. A failed transaction leaves the previous record intact.
+
+ReadDialogue is an offline projection. It checks the stored inputs against
+the adapter and the verified graph including root, connection and position.
+A later checkpoint, missing record or inconsistent content returns no
+dialogue. The checksum detects accidental inconsistency and does not
+authenticate the database. A save is a historical prefix even when its
+native cursor still matches. Service-only publication may have continued
+since then. There is no automatic save on dispatch or crash recovery of
+inputs after the last save.
+
+The multi-block fixture revokes the writer and starts a fresh test process
+with only the capture directory. It compares reconstructed message IDs,
+block order and tool states against the original client trace. This reader
+has no live subscription, dispatch or retry authority. Ordinary resume,
+journal retention, coordination receipts and the capture loop are unchanged.
+
 ## Evidence of steering consumption (#207)
 
 Keep a successful handoff in `Handed`. A lost reply can leave `Claimed`

@@ -19,9 +19,11 @@ internal sealed partial class SessionFeed
         {
             if (!Clients().Contains(client)) return false;
             // The unbound overload is for synthetic replay fixtures only.
+            var inputs = attachment.HasValue ? nativeInputs : [];
             var view = attachment is { } token ? store.ReadVerifiedView(scope, token) : store.ReadVerifiedView(scope);
             if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
-                !PrepareNativeHistory(scope, rows, out var history)) return false;
+                !PrepareNativeHistory(scope, rows, inputs, Journal.ReadSteerEvidence(scope, rows)
+                    .ToDictionary(p => p.Key, p => p.Value.MessageId), out var history)) return false;
 
             ct.ThrowIfCancellationRequested();
             var tail = new ReplayTail();
@@ -36,7 +38,8 @@ internal sealed partial class SessionFeed
                 var accepted = false;
                 try
                 {
-                    accepted = view.CoversPublication(published(scope));
+                    accepted = (!attachment.HasValue || ReferenceEquals(inputs, nativeInputs)) &&
+                        view.CoversPublication(published(scope));
                     if (!accepted) return false;
                 }
                 finally
@@ -84,27 +87,69 @@ internal sealed partial class SessionFeed
         finally { lifecycle.Release(); }
     }
 
-    bool PrepareNativeHistory(NativeScope scope, IReadOnlyList<NativeSessionUpdate> rows,
+    static bool PrepareNativeHistory(NativeScope scope, IReadOnlyList<NativeSessionUpdate> rows,
+        PublishedInput[] inputs, IReadOnlyDictionary<string, string> receipts,
         out List<(string Target, JsonObject Patch)> history)
     {
         history = [];
-        var receipts = Journal.ReadSteerEvidence(scope, rows);
+        var root = scope.Root;
         // Keep the live service identity for a proven root steer. A collision
         // with another visible message must not collapse two independent rows.
         var identities = new Dictionary<string, string>(StringComparer.Ordinal);
         var initialized = new HashSet<(string Session, string Kind, string Id)>();
-        foreach (var row in rows)
+        var echoes = new Dictionary<PublishedInput, (string Native, int Count)>();
+        var inputIndex = 0;
+        var entityIndex = 0;
+        for (var i = 0; i <= rows.Count; i++)
         {
-            if (row.OwnerSessionId != (row.SessionId == SessionId ? null : SessionId)) return false;
+            while (inputIndex < inputs.Length && inputs[inputIndex].After == entityIndex)
+            {
+                var input = inputs[inputIndex++];
+                history.Add((root, new JsonObject
+                {
+                    ["sessionUpdate"] = "user_message", ["messageId"] = input.Id, ["content"] = new JsonArray(),
+                }));
+                foreach (var block in input.Blocks)
+                    history.Add((root, JsonNode.Parse(block)!.AsObject()));
+            }
+            if (i == rows.Count) break;
+            var row = rows[i];
+            var sourceKind = UpdateMetadata.Text(row.Update["sessionUpdate"]);
+            if (inputs.Length != 0 && row.SessionId == root && sourceKind is "user_message" or "user_message_chunk")
+            {
+                if (row.OwnerSessionId != null || UpdateMetadata.Text(row.Update["messageId"]) is not { Length: > 0 } native)
+                    return false;
+                var prompt = Array.Find(inputs, x => !x.Steer && x.NativeId == native);
+                var input = receipts.TryGetValue(native, out var proof)
+                    ? Array.Find(inputs, x => x.Steer && x.Id == proof) : prompt;
+                if (input is null || prompt != null && prompt != input ||
+                    inputs.Any(x => x != input && x.Id == native)) return false;
+                echoes.TryGetValue(input, out var seen);
+                if (seen.Native != null && seen.Native != native) return false;
+                var count = seen.Count;
+                bool Match(JsonNode? block) => count < input.Blocks.Length &&
+                    JsonNode.DeepEquals(block, JsonNode.Parse(input.Blocks[count++])!["content"]);
+                if (sourceKind == "user_message")
+                {
+                    if (count != 0 || row.Update["content"] is not JsonArray full ||
+                        full.Count != input.Blocks.Length || !full.All(Match)) return false;
+                }
+                else if (!Match(row.Update["content"])) return false;
+                echoes[input] = (native, count);
+                continue;
+            }
+            if (sourceKind != "state_update") entityIndex++;
+            if (row.OwnerSessionId != (row.SessionId == root ? null : root)) return false;
             if (V2ClientProjection.Update(row, history: true) is not { } patch) continue;
             var kind = UpdateMetadata.Text(patch["sessionUpdate"]);
             var (initial, key, field) = NativeIngress.ReplayFields(kind);
             if (initial is not null)
             {
                 if (UpdateMetadata.Text(patch[key!]) is not { Length: > 0 } id) return false;
-                if (row.SessionId == SessionId && key == "messageId")
+                if (row.SessionId == root && key == "messageId")
                 {
-                    var visible = receipts.TryGetValue(id, out var receipt) ? receipt.MessageId : id;
+                    var visible = receipts.TryGetValue(id, out var receipt) ? receipt : id;
+                    if (inputs.Any(input => input.Id == id || input.Id == visible || input.NativeId == id)) return false;
                     if (!identities.TryAdd(visible, id) && identities[visible] != id) return false;
                     patch[key] = visible;
                     id = visible;
@@ -125,6 +170,6 @@ internal sealed partial class SessionFeed
             }
             history.Add((row.SessionId, patch));
         }
-        return history.Count != 0;
+        return inputIndex == inputs.Length && history.Count != 0 && echoes.All(e => e.Value.Count == e.Key.Blocks.Length);
     }
 }

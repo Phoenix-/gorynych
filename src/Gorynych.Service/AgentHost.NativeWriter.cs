@@ -103,6 +103,9 @@ public sealed partial class AgentHost
         internal Task<bool> TryReplayAsync(SessionFeed feed, ClientConnection target, SessionOpenTiming timing,
             CancellationToken ct) => feed.TryReplayNativeAsync(target, scope, store, s => Published(feed, s), link.Rpc, timing, ct, token);
 
+        internal Task<bool> SaveDialogueAsync(SessionFeed feed, CancellationToken ct) =>
+            feed.SaveDialogueAsync(scope, store, token, () => Published(feed, scope), ct);
+
         NativeIngress.Cursor? Published(SessionFeed feed, NativeScope requested)
         {
             lock (host.linksGate)

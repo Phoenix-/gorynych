@@ -7,6 +7,7 @@ namespace Gorynych.Service;
 // the receiving conductor can associate these with a local route lifetime.
 internal sealed record NativePublication(object Route, NativeIngress.PublicationStep Step)
 {
+    internal const string PromptBinding = "gorynych/nativePromptBinding";
     internal const string Key = "gorynych/nativePublication";
 
     internal static JsonObject Encode(NativeIngress.PublicationStep step) => new()
@@ -36,13 +37,18 @@ public sealed partial class AgentHost
             fields["after"] is not JsonValue a || !a.TryGetValue<long>(out var after) || after < 0 ||
             fields["position"] is not JsonValue p || !p.TryGetValue<long>(out var position) || position <= after)
             return null;
-        return OnCurrentRoute<NativePublication?>(root, source, link =>
+        return PublicationRoute(root, source, id) is { } route ? new(route, new(after, new(id, root, position))) : null;
+    }
+
+    internal object? PublicationRoute(string root, JsonRpcConnection source, Guid id)
+    {
+        return OnCurrentRoute<object?>(root, source, link =>
         {
             if (link.NativeConnectionId != id) return null;
             publicationRoutes ??= new(StringComparer.Ordinal);
             if (!publicationRoutes.TryGetValue(root, out var routeId))
                 publicationRoutes.Add(root, routeId = new object());
-            return new(routeId, new(after, new(id, root, position)));
+            return routeId;
         }, null);
     }
 }
@@ -58,6 +64,7 @@ internal sealed partial class SessionFeed
     {
         nativeFrontier = null;
         nativeDiscontinuous = true;
+        nativeInputs = [];
     }
 
     void Published(NativePublication? publication)

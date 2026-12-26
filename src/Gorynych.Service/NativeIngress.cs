@@ -54,6 +54,7 @@ internal sealed partial class NativeIngress
     readonly object gate = new();
     readonly Guid connection = Guid.NewGuid();
     internal Guid ConnectionId => connection;
+    internal bool TracksPublication => publicationPositions is not null;
     readonly Queue<Entry> retained = new();
     readonly int maxEntries, maxBytes;
     long position, bytes;

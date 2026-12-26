@@ -570,6 +570,19 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
+            if (Ingress is { TracksPublication: true } tracked && legacyMessageId is { Length: > 0 })
+                await local.SendNotificationAsync(Update, new JsonObject
+                {
+                    ["sessionId"] = sessionId, ["update"] = new JsonObject { ["sessionUpdate"] = "session_info_update" },
+                    ["_meta"] = new JsonObject
+                    {
+                        [NativePublication.PromptBinding] = new JsonObject
+                        {
+                            ["connection"] = tracked.ConnectionId.ToString("D"),
+                            ["serviceId"] = legacyMessageId, ["nativeId"] = exchange.NativeMessageId,
+                        },
+                    },
+                });
             var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
             if (ObserveBinding is { } binding)
                 NotifyObserver(binding, new(sessionId, legacyMessageId, exchange.NativeMessageId, exchange.Interval));
@@ -739,6 +752,15 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 ? item with { Step = step } : item;
             if (steering is null) await SendProjectionAsync(id, projection);
             else steering.Enqueue(id, projection, candidate);
+        }
+        // A suppressed echo still occupies a position. Keep its barrier behind
+        // earlier buffered updates. Only replay preflight may match its payload.
+        if (step != null && owner is null && UpdateMetadata.Text(update["sessionUpdate"]) is "user_message" or "user_message_chunk")
+        {
+            var barrier = new UpstreamV2Session.ProjectedUpdate(new JsonObject { ["sessionUpdate"] = "session_info_update" },
+                null, Step: step);
+            if (steering is null) await SendProjectionAsync(id, barrier);
+            else steering.Enqueue(id, barrier, null);
         }
         if (steering is not null) await DrainSteeringAsync(steering);
         // Replay and completion promises must run after the v1 projections are queued on the wire.
