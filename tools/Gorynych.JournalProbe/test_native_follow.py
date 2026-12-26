@@ -72,6 +72,20 @@ class ExecutionEvidence(unittest.TestCase):
             return probe["hybrid_preview"](history, history, rows, wire, [idle] if tail is None else tail)
 
         self.assertEqual(preview(), history + [dict(sessionUpdate="replay_complete"), idle])
+        header = dict(sessionUpdate="terminal_update", terminalId="tty")
+        active = dict(idle, background=[dict(type="terminal", terminalId="tty")])
+        self.assertEqual(preview(live=history + [header, active]), preview())
+        for invalid in [[header, idle], [active], [dict(header, terminalId="other"), active],
+                        [header, dict(sessionUpdate="usage_update"), active]]:
+            with self.assertRaises(ValueError):
+                preview(live=history + invalid)
+        # A real ID-only patch survives even next to an identical synthetic header.
+        history.append(header)
+        for states in [[idle], [header, active]]:
+            self.assertEqual(preview(live=history + states)[:len(history)], history)
+        with self.assertRaises(ValueError):
+            preview(live=history[:-1] + [idle])
+        history.pop()
         for extra in [steer[0], self.resume[1], dict(sessionUpdate="unknown")]:
             with self.assertRaises(ValueError):
                 preview(tail=[extra, idle])

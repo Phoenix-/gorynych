@@ -205,13 +205,23 @@ def hybrid_preview(history, translated, resume, live, suffix):
             "unexpected replay work sequence")
     require(compare_execution(translated, translated, resume)[0] == "matched", "unverified execution")
     terminal = execution(history)[0][1]
-    # The client also receives ID-only background headers for the same terminal.
+    # A capabilities-only patch also projects to an ID-only update. Only the
+    # introduction immediately preceding a matching background state is synthetic.
+    synthetic = set()
+    for i, state in enumerate(live):
+        if state["sessionUpdate"] != "state_update":
+            continue
+        refs = [b["terminalId"] for b in state.get("background") or [] if b["type"] == "terminal"]
+        if refs:
+            require(refs == [terminal] and i > 0 and live[i - 1] ==
+                    {"sessionUpdate": "terminal_update", "terminalId": terminal},
+                    "missing or unexpected background terminal header")
+            synthetic.add(i - 1)
     patches = {"user_message_chunk", "agent_message_chunk", "tool_call_update", "terminal_update"}
     require(all(p["sessionUpdate"] in patches | {"state_update", "usage_update", "session_info_update"}
                 for p in live), "unsupported client event")
     same("published work", [p for p in history if p["sessionUpdate"] in patches],
-         [p for p in live if p["sessionUpdate"] in patches and
-          p != {"sessionUpdate": "terminal_update", "terminalId": terminal}])
+         [p for i, p in enumerate(live) if p["sessionUpdate"] in patches and i not in synthetic])
     require(suffix and suffix[-1] == {"sessionUpdate": "state_update", "state": "idle", "background": []}
             and all(p["sessionUpdate"] in ("session_info_update", "usage_update") for p in suffix[:-1]),
             "unverified successor work or state")

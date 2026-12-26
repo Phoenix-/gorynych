@@ -98,7 +98,9 @@ single completed shell case only. Strict audit remains the default.
 Keep the saved client chronology. In the clean trace the adapter reported
 a terminal command change before the native Steer echo. The client saw
 the accepted Steer before that change. Compare saved work patches with
-the actual client stream, skipping ID-only headers for the known terminal.
+the actual client stream. Skip only the ID-only header immediately before
+a state listing that terminal in background. A capabilities-only patch can
+also project to an ID-only update and must survive the comparison.
 Compare native text chunks separately using the recorded input bindings.
 Allow regrouping plain text within a message on resume. Require matching
 execution evidence and use no resume frames in the output.
