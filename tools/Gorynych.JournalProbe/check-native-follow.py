@@ -317,7 +317,7 @@ def verify_joined_turns(before, middle, after, history, resume, source, live, co
     require(first != second, "expected two distinct questions")
 
 
-def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False, race=False):
+def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False, race=False, *, initial_journal=None):
     history, resume, suffix, observer = [lines(directory / (name + ".jsonl"))
                                         for name in ("history", "resume", "suffix", "observer")]
     require(history and resume and suffix, "missing history, resume or suffix")
@@ -334,7 +334,7 @@ def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False,
     def chunks(rows):
         return [{k: row[k] for k in ("sessionUpdate", "messageId", "content")}
                 for row in rows if row["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk")]
-    entries = lines(directory / "journal-before.jsonl" if next_turn else journal[0])
+    entries = lines(initial_journal or (directory / "journal-before.jsonl" if next_turn else journal[0]))
     same("journal", chunks(history), chunks(entries))
     user_rows = [p for p in entries if p["sessionUpdate"] == "user_message_chunk"]
     require([bool((p.get("_meta") or {}).get("gorynych/steered")) for p in user_rows] ==

@@ -51,3 +51,48 @@ disposable backup with a fresh attachment. The parent detects the commit
 through a separate SQLite reader and kills only its own test writer before
 acknowledgement. Reopening and retrying must return Unchanged. This tests
 loss of the writer process, without simulating a machine power failure.
+
+## Incremental experiment
+
+The separate native_hybrid_turns and native_hybrid_heads tables support
+one completed text turn per transaction. They do not import a legacy
+pair or authorize ordinary native recovery. Each row includes the scope,
+original checkpoint and dialogue digest, attachment, prior row digest,
+source range, host binding and delivered frames. The first turn of each
+segment also carries the full replay sample. A segment after the first
+records the preceding end cursor. These bytes are hashed in storage
+order. A separate head records the expected length and final digest so
+a missing suffix cannot silently shorten the result.
+
+AppendHybrid requires the current attachment and the previous digest
+(null only at creation). AppendHybridSegment also requires a fresh
+attachment and connection, an exact prior end, and replay matching
+the original tool and Steer followed by every saved question and answer.
+The first new turn must start at the new sample boundary. Empty reopens
+do not by themselves change the stored prefix. Exact last-write retries
+with their original predecessor can return Unchanged under the active
+owner. Earlier retries conflict. Losing the response does not justify
+resubmitting the prompt.
+
+ReadHybridPrefix validates all rows in a single SQLite snapshot. Preview
+is the initial overlap, LatestPreview the most recent segment. A corrupted
+prefix is unavailable. Historical reads confer no live authority. A read
+or append currently rechecks the full chain, and each replacement stores
+a full sample. Limits still apply. Measure long sessions before considering
+the implementation for ordinary use.
+
+NativeHybridPrefixTests uses the same GORYNYCH_HYBRID_RESTART_COPY as the
+process tests. Its extra turns and later host identities are synthetic.
+The process tests also kill the writer after each of the first two
+incremental commits in separate runs.
+
+Run the following on a stopped incremental fixture with numbered
+turn-N-source, turn-N-live, journal-after-N and restart-N-history,
+restart-N-suffix and restart-N-client JSONL files.
+
+    python tools/Gorynych.JournalProbe/check-native-prefix.py DIRECTORY
+
+This checks frame identities against the original traces, ordered work
+and message text against replay, and the digest chain against SQLite.
+It does not prove that the host emitted all events or that an omitted
+turn was executed. Terminal links may be repeated by client projection.
