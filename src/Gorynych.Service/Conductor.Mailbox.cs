@@ -46,6 +46,11 @@ public sealed partial class Conductor
                 FailUnconfirmedSteerBatch(group.Key.Recipient, group.ToArray());
                 continue;
             }
+            if (check["replayPending"] != null)
+            {
+                mailbox.SettleSteerReadCheck(group.Key.Recipient, group.Key.Batch, null);
+                continue;
+            }
             var prompt = (string)check["promptId"]!;
             var feed = Feed(group.Key.Recipient);
             if (!feed.HasEndMark(prompt) && store.Get(group.Key.Recipient)?.HostPrompts?.Contains(prompt) == true) continue;
@@ -192,6 +197,27 @@ public sealed partial class Conductor
         if (notify is not null) QueueMailbox(notify);
     }
 
+    internal async Task FinishSteerReplayAsync(MailboxStore.SteerReplay replay, HashSet<string>? trimmed)
+    {
+        var released = mailbox.FinishSteerReplay(replay, trimmed);
+        foreach (var batch in released.DistinctBy(e => (e.Recipient, e.Batch)))
+        {
+            if (trimmed == null || trimmed.Contains(batch.Recipient))
+            {
+                mailbox.SettleSteerReadCheck(batch.Recipient, batch.Batch, null);
+                continue;
+            }
+            var prompt = batch.Prompt;
+            var feed = Feed(batch.Recipient);
+            await feed.EndMarkGate.WaitAsync();
+            try
+            {
+                if (feed.HasEndMark(prompt)) TrySettleSteeredReadChecks(feed, prompt);
+            }
+            finally { feed.EndMarkGate.Release(); }
+        }
+    }
+
     void SettleSteeredReadCheck(SessionFeed feed, JsonObject item, bool hasEnd)
     {
         var check = item["readCheck"]!;
@@ -215,6 +241,7 @@ public sealed partial class Conductor
         var deferred = false;
         foreach (var batch in batches)
         {
+            if (batch.First()["readCheck"]?["replayPending"] != null) continue;
             if ((bool?)batch.First()["readCheck"]?["awaitingResponse"] != true)
                 SettleSteeredReadCheck(feed, batch.First(), hasEnd: true);
             else if (!feed.HasSteeringInFlight) FailUnconfirmedSteerBatch(feed.SessionId, batch.ToArray());

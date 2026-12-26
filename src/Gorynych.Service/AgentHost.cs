@@ -594,7 +594,20 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             stage = "replay";
             var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal), inventory);
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
+            var pending = reattached ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
+            HashSet<string>? coverage = null;
+            try
+            {
+                replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
+                var trimmed = Strings(replayed?["trimmed"]);
+                foreach (var session in trimmed) conductor.HostTrimmed(this, session);
+                if (replayed?["trimmed"] is JsonArray list && list.Count == trimmed.Count && trimmed.All(s => s.Length > 0))
+                    coverage = trimmed.ToHashSet(StringComparer.Ordinal);
+            }
+            finally
+            {
+                if (pending != null) await conductor.FinishSteerReplayAsync(pending, coverage);
+            }
             replayElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
@@ -608,7 +621,6 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             conductor.OnAgentStopped(this, link, lost);
             throw;
         }
-        foreach (var trimmed in Strings(replayed?["trimmed"])) conductor.HostTrimmed(this, trimmed);
         // The turns a service before left to a host that no longer has them (it died, or exited
         // alone) never ended anywhere: they end here, cancelled.
         phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();

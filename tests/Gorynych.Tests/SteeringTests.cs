@@ -43,6 +43,116 @@ public sealed class SteeringTests
         return response.SessionId;
     }
 
+    [TestMethod]
+    [DataRow(true, false, false)]
+    [DataRow(false, false, false)]
+    [DataRow(true, true, false)]
+    [DataRow(false, false, true)]
+    [Timeout(60000, CooperativeCancellation = true)]
+    public async Task SteeredMailWaitsForReplayCoverage(bool step, bool evict, bool loseReply)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retry = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prompts = 0;
+        var adapter = new ScriptedAdapter("codex", async (agent, request, ct) =>
+        {
+            switch (request.Method)
+            {
+                case AcpMethods.Agent.Initialize: return Init();
+                case AcpMethods.Agent.SessionNew: return NewSession("window");
+                case AcpMethods.Agent.SessionPrompt:
+                    if (Interlocked.Increment(ref prompts) > 1)
+                    {
+                        retry.TrySetResult((string?)request.Params?["prompt"]?[0]?["text"]);
+                        return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                    }
+                    await agent.Update("window", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "before" } });
+                    started.TrySetResult();
+                    await release.Task.WaitAsync(ct);
+                    if (step) await agent.Update("window", new SessionUpdateAgentMessageChunk { Content = new TextContent { Text = "inside" } });
+                    return AcpJson.ToNode(new PromptResponse { StopReason = StopReason.EndTurn });
+                case GorynychProtocol.MethodSteering: return AcpSteering.Result(AcpSteering.Injected);
+                default: return new JsonObject();
+            }
+        });
+        var hosts = new InProcessHosts(_ => adapter);
+        if (evict) hosts.BufferBytes = 1; // Only the latest numbered frame survives.
+        var data = TestDirs.New();
+        var conductor = hosts.Conductor(data, adapter);
+        Conductor? next = null;
+        hosts.Service = conductor;
+        await using var client = await TestClient.ConnectAsync(conductor);
+        var session = await NewAsync(client, "codex");
+        var wait = TimeSpan.FromSeconds(10);
+        var prompt = client.Rpc.RequestAsync<PromptRequest, PromptResponse>(AcpMethods.Agent.SessionPrompt,
+            new PromptRequest { SessionId = session, Prompt = [new TextContent { Text = "work" }],
+                Meta = new JsonObject { [GorynychProtocol.MetaPromptId] = "outer" } });
+        try
+        {
+            await started.Task.WaitAsync(wait);
+            var running = hosts["codex"];
+            var original = hosts.WireOf(running);
+            await conductor.AcceptMailboxAsync("outside:sender", session, "correction", "letter", false,
+                CancellationToken.None, requestedDelivery: "steer");
+            var mailbox = conductor.ReplyMailbox;
+            await LinkHarness.Until(() => (bool?)mailbox.Find("letter")?["readCheck"]?["awaitingResponse"] == false,
+                "confirmed insertion").WaitAsync(wait);
+            var replay = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            hosts.HoldBack = line =>
+            {
+                if (string.IsNullOrWhiteSpace(line)) return false;
+                var frame = JsonNode.Parse(line);
+                if (frame?["method"] is JsonValue method) replay.Enqueue((string)method!);
+                return frame?["result"] is JsonObject result && result.ContainsKey("trimmed");
+            };
+            hosts.ConnectGate = reconnect;
+            await HostTests.RestartAsync(conductor);
+            await HostTests.GoneAsync(conductor, null, hosts);
+            release.TrySetResult();
+            await LinkHarness.Until(() => running.Host.Report()["turns"] is JsonArray { Count: 0 },
+                "terminal while disconnected").WaitAsync(wait);
+            next = HostTests.Next(data, hosts, null, adapter);
+            reconnect.SetResult();
+            try
+            {
+                await LinkHarness.Until(() => hosts.WireOf(running) != original &&
+                    replay.Contains(GorynychProtocol.MethodTurnEnded), "replayed terminal").WaitAsync(wait);
+            }
+            catch (TimeoutException) { Assert.Fail(hosts.Log() + string.Join(",", replay)); }
+            Assert.AreEqual(1, hosts.Launches);
+            Assert.AreEqual(step && !evict, replay.Contains(AcpMethods.Client.SessionUpdate));
+            await LinkHarness.Until(() => next.Feed(session).HasEndMark("outer"), "terminal before replay reply").WaitAsync(wait);
+            Assert.IsNotNull(next.ReplyMailbox.Find("letter")?["readCheck"]?["replayPending"]);
+            Assert.IsFalse(retry.Task.IsCompleted);
+            if (loseReply) hosts.WireOf(running).Break();
+            else await hosts.LetGoAsync();
+            await LinkHarness.Until(() => next.ReplyMailbox.Find("letter")?["steerReadResult"] != null,
+                "settlement").WaitAsync(wait);
+            Assert.AreEqual(evict || loseReply ? "unknown" : step ? "step" : "noStep",
+                (string?)next.ReplyMailbox.Find("letter")!["steerReadResult"], hosts.Log());
+            if (!step && !evict && !loseReply)
+            {
+                var body = await retry.Task.WaitAsync(wait);
+                StringAssert.Contains(body, "Unread message inserted in the previous turn");
+                StringAssert.Contains(body, "correction");
+            }
+            if (evict) await LinkHarness.Until(() => next.Feed(session).Journal.Trimmed, "trim reported").WaitAsync(wait);
+            Assert.AreEqual(step || evict || loseReply ? 1 : 2, prompts);
+        }
+        finally
+        {
+            reconnect.TrySetResult();
+            release.TrySetResult();
+            if (next != null) await next.DisposeAsync();
+            else if (!conductor.ShutdownRequested.IsCancellationRequested) await conductor.DisposeAsync();
+            await hosts.KillAsync("codex");
+            await client.Rpc.DisposeAsync();
+            try { await prompt.WaitAsync(wait); } catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException) { }
+        }
+    }
+
     static string? Outcome(JsonNode? result) => (string?)result?["outcome"];
 
     [TestMethod]

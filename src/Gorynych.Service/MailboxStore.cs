@@ -439,6 +439,64 @@ internal sealed partial class MailboxStore
         }
     }
 
+    // A replayed terminal can reach disk before the host reports eviction.
+    // Suspend the stamp durably so even a restart on an older reader cannot
+    // infer noStep. Keep the original stamp only for this handshake.
+    internal sealed record SteerReplayItem(string Id, string Recipient, string Batch, string Prompt, bool Legacy, string? Stamp);
+    internal sealed record SteerReplay(string Token, SteerReplayItem[] Items);
+
+    internal SteerReplay? BeginSteerReplay(string host)
+    {
+        lock (gate)
+        {
+            sqlite.EnsureCertain();
+            var rows = sqliteReadChecks.Values.Select(id => entries[sqlitePositions[id]]!.AsObject())
+                .Where(e => (string?)e["readCheck"]?["hostId"] == host &&
+                    (bool?)e["readCheck"]?["awaitingResponse"] != true).ToArray();
+            if (rows.Length == 0) return null;
+            if (rows.Any(e => e["readCheck"]?["replayPending"] != null))
+                throw new InvalidOperationException("Overlapping steer replay for host " + host);
+            var replay = new SteerReplay(Guid.NewGuid().ToString("N"),
+                rows.Select(e =>
+                {
+                    var check = e["readCheck"]!.AsObject();
+                    return new SteerReplayItem((string)e["id"]!, (string)e["recipient"]!, (string)e["steerBatch"]!,
+                        (string)check["promptId"]!, !check.ContainsKey("hostSeq"), (string?)check["hostSeq"]);
+                }).ToArray());
+            var copy = PrepareEntryChanges();
+            foreach (var row in rows)
+            {
+                var check = copy.Edit(row)["readCheck"]!;
+                check["replayPending"] = replay.Token;
+                check["hostSeq"] = null;
+            }
+            Save(copy, next);
+            return replay;
+        }
+    }
+
+    internal List<SteerReplayItem> FinishSteerReplay(SteerReplay replay, HashSet<string>? trimmed)
+    {
+        lock (gate)
+        {
+            var copy = PrepareEntryChanges();
+            var released = new List<SteerReplayItem>();
+            foreach (var item in replay.Items)
+            {
+                var row = copy.Find(item.Id);
+                if ((string?)row?["readCheck"]?["replayPending"] != replay.Token) continue;
+                released.Add(item);
+                var check = copy.Edit(row!)["readCheck"]!.AsObject();
+                check.Remove("replayPending");
+                if (trimmed == null || trimmed.Contains(item.Recipient)) continue;
+                if (item.Legacy) check.Remove("hostSeq");
+                else check["hostSeq"] = item.Stamp;
+            }
+            if (released.Count != 0) Save(copy, next);
+            return released;
+        }
+    }
+
     internal void ConfirmSteerReadCheck(string recipient, string batchId)
     {
         lock (gate)
@@ -469,6 +527,7 @@ internal sealed partial class MailboxStore
             rows = SqliteBatchRows(recipient, batchId).Where(e => (string?)e["recipient"] == recipient &&
                 (string?)e["steerBatch"] == batchId && e["readCheck"] is JsonObject).ToArray();
             if (rows.Length == 0 || rows.Any(r => (bool?)r["readCheck"]?["awaitingResponse"] == true)) return;
+            if (agentStepAfter != null && rows.Any(r => r["readCheck"]?["replayPending"] != null)) return;
             foreach (var original in rows)
             {
                 var row = copy.Edit(original);
