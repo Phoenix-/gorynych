@@ -26,11 +26,18 @@ internal sealed partial class SqliteNativeIngressStore
         return cmd.ExecuteScalar() != null;
     }
 
-    static string? ReadInputDigest(SqliteCommand cmd)
+    static bool MatchesInputs(SqliteCommand cmd, DialogueWrite write)
     {
-        if (!HasInputTable(cmd)) return null;
+        if (!HasInputTable(cmd)) return write.Expected == null;
         cmd.CommandText = "SELECT digest FROM native_dialogue_v1 WHERE adapter=$a AND root=$r";
-        return cmd.ExecuteScalar() as string;
+        // When the caller reuses a digest, check the exact serialized value
+        // inside SQLite before accepting a no-op. No input JSON is read back.
+        if (write.Data is { } data && data.Digest == write.Expected)
+        {
+            cmd.CommandText += " AND inputs=$json";
+            cmd.Parameters.AddWithValue("$json", data.Json);
+        }
+        return (cmd.ExecuteScalar() as string) == write.Expected;
     }
 
     static DialogueData? ReadInputs(SqliteCommand cmd)
@@ -55,7 +62,7 @@ internal sealed partial class SqliteNativeIngressStore
             INSERT INTO native_dialogue_v1(adapter,root,inputs,digest) VALUES($a,$r,$i,$d)
             ON CONFLICT(adapter,root) DO UPDATE SET inputs=$i,digest=$d
             """;
-        cmd.ExecuteNonQuery();
+        WriteSingleRow(cmd);
     }
 
     sealed record DialogueWrite(string? Expected, DialogueData? Data);
@@ -84,7 +91,8 @@ internal sealed partial class SqliteNativeIngressStore
             var before = BeforeGrowth(db, tx);
             using var cmd = ScopedCommand(db, tx, scope);
             var previous = ReadInputs(cmd);
-            if (previous?.Digest != expected && previous != data) return false;
+            if (previous == data) return true;
+            if (previous?.Digest != expected || previous?.Digest == data.Digest) return false;
             WriteInputs(cmd, data);
             FinishGrowth(db, tx, scope, before);
             tx.Commit();
