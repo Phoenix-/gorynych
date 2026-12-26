@@ -1713,12 +1713,18 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>Serves one client until it disconnects.</summary>
-    public async Task ServeClientAsync(Stream input, Stream output, string name)
+    public Task ServeClientAsync(Stream input, Stream output, string name) =>
+        ServeClientAsync(input, output, name, null);
+
+    internal async Task ServeClientAsync(Stream input, Stream output, string name, AgentHost.NativeWriter? diagnosticWriter,
+        Action<string, string>? trace = null)
     {
         var client = new ClientConnection(this, new JsonRpcConnection(input, output, name))
         {
+            DiagnosticWriter = diagnosticWriter,
             LocalPipe = input is System.IO.Pipes.NamedPipeServerStream && ReferenceEquals(input, output)
         };
+        if (trace != null) client.Rpc.Trace = trace;
         clients[client] = 0;
         ServiceLog.Info($"{name}: connected");
         try
@@ -3810,7 +3816,11 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var resumeServers = client.IsV2 ? request.McpServers : null;
-        if (after == 0 && await TryProgressiveOpenAsync(client, use, after, resumeServers, ct, timing) is { } early)
+        var diagnostic = client.DiagnosticWriter;
+        if (diagnostic != null && (!client.IsV2 || after != 0 || !diagnostic.ForFeed(host, use.Feed) ||
+            Interlocked.Exchange(ref client.DiagnosticResumeStarted, 1) != 0 || client.Held.Count != 0))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one fresh diagnostic resume.");
+        if (diagnostic == null && after == 0 && await TryProgressiveOpenAsync(client, use, after, resumeServers, ct, timing) is { } early)
             return early;
         var (rpc, opened) = await OpenForClientAsync(use.Record, ct, timing, resumeServers);
         // On reattach the watcher state and the native open authority are independent.
@@ -3835,7 +3845,9 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             finally { use.Feed.TurnGate.Release(); }
         }
-        var position = await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex", ct, timing);
+        var position = diagnostic != null
+            ? await use.Feed.AttachSettledAsync(client, diagnostic, rpc, ct)
+            : await use.Feed.ResumeAndAttachAsync(client, after, rpc, codex: host.Name == "codex", ct, timing);
         if (client.TakesSubagents && host.Name is "codex" or "claude")
             afterAnswer(() => RefreshSubagentStatesAsync(host, rpc, client, request.SessionId));
         await NoticeOnOpenAsync(use.Feed, client);

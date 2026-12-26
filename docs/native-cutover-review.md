@@ -229,7 +229,40 @@ NativeHybridPreviewRequiresSettledWorkAndFreshRoute exercises a scripted
 restart with distinct tool and terminal IDs, malformed evidence, a new
 receipt, owner revocation and new work during output.
 
-## Next turn after isolated preview
+## Same-connection handoff on a quiet root
+
+The current NativeHybridNextTurnLive keeps the regular opener to warm the
+replacement host. A fresh diagnostic ACP v2 client then sends session/resume
+from start and session/prompt on one RPC connection. Only an internal test
+overload supplies the writer. There is no client capability or service flag.
+The separate disposable observer remains read-only.
+
+Under the feed gate the diagnostic client reserves a bounded replay tail
+before reading the hybrid sample. During output it has no session hold.
+After output the writer rereads the host and SQLite evidence. The final gate
+checks the local route, activity, receipt and input latch, and rejects even
+one buffered update or a command change. Success attaches the client and
+removes its tail under that same gate. A failed opening must be discarded,
+including any partial output. Never retry by appending journal history.
+The tests pause after frame one and check early prompt refusal, receipt
+changes, route loss, ingress growth, service input and ordinary fanout.
+
+On codex-acp 2.17.0-gorynych.1 with low effort the original 31 updates
+split into 19 at the cut and 12 in the tail. Strict resume still refused.
+The new subscriber received 26 history frames, one marker and six successor
+frames matching the isolated observer byte for byte in the saved JSONL.
+The next question and correct random word appeared once each on the same
+connection (11 upstream updates and 12 client updates). The old checkpoint
+and input revision stayed intact. The offline --next-turn check compares
+joined.jsonl when present, preserving support for earlier captures.
+
+This proves a quiet transition on a preopened root only. No durable new
+input binding across a second restart was tested. External SQLite changes
+after the last read require local invalidation. Overlapping publication
+still needs a proven boundary for draining, and a feed-local input latch
+cannot cover previous feed lifetimes. Ordinary resume stays on the journal.
+
+## Earlier next turn after isolated preview
 
 [NativeHybridNextTurnLive](../tests/Gorynych.Tests/ClientV2FaceTests.NativeHybridNextTurn.cs)
 uses GORYNYCH_LIVE=1 and GORYNYCH_CODEX_DIALOGUE_ENTRY. It starts a fresh

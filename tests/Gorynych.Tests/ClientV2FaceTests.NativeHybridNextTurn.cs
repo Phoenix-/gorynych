@@ -47,14 +47,14 @@ public sealed partial class ClientV2FaceTests
                 Hosts = hosts, HostToken = InProcessHosts.Token,
             }, [adapter]);
             hosts.Service = service;
-            await using var client = await ConnectAsync(service, 2, ct, agent: name);
-            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject
+            await using var opener = await ConnectAsync(service, 2, ct, agent: name);
+            await opener.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject
             {
                 ["sessionId"] = root, ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
                 ["replayFrom"] = new JsonObject { ["type"] = "start" },
                 ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name }
             }, ct);
-            Assert.AreEqual(1, client.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
+            Assert.AreEqual(1, opener.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
             // A journal-first resume may answer before the adapter has opened.
             var feed = service.Feed(root);
             await feed.OpenGate.WaitAsync(ct);
@@ -82,6 +82,9 @@ public sealed partial class ClientV2FaceTests
             await CheckHybridWireAsync(writer, original, suffix.Updates, ct, dir);
             var journal = Directory.GetFiles(Path.Combine(dir, "journal"), "*.jsonl").Single();
             File.Copy(journal, Path.Combine(dir, "journal-before.jsonl"));
+            await using var client = await ConnectAsync(service, 2, ct, agent: name, diagnostic: writer);
+            await ResumeHybridAsync(client, root, cwd, original, suffix.Updates, ct);
+            Save("joined", client.Rows);
             var offset = client.RoutedRows.Count;
             var seen = observed.Count;
             Assert.AreEqual(suffix.Next, ingress.Read(root).Next);

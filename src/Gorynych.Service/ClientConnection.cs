@@ -11,6 +11,8 @@ namespace Gorynych.Service;
 /// <summary>One connected client (a GUI): the service is the ACP agent on this connection.</summary>
 internal sealed class ClientConnection
 {
+    internal AgentHost.NativeWriter? DiagnosticWriter { get; init; }
+    internal int DiagnosticResumeStarted;
     readonly Conductor conductor;
 
     public ClientConnection(Conductor conductor, JsonRpcConnection rpc)

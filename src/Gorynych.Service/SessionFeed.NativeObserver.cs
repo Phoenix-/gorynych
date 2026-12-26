@@ -19,6 +19,10 @@ public sealed partial class AgentHost
         internal SessionFeed.NativeObserver ObserveOn(DuplexLink pipe) =>
             host.CreateObserver(this, scope.Root, pipe);
 
+        internal bool ForFeed(AgentHost owner, SessionFeed feed) => host == owner &&
+            scope.Root == feed.SessionId;
+        internal bool OnRoute(JsonRpcConnection rpc) => link.Rpc == rpc && Current() && host.RouteOf(scope.Root) == link;
+
         internal bool Owns(Observation sample) => sample.Attachment == token && Owns(sample.Next);
         internal bool Owns(NativeIngress.Cursor end) => Current() && end.Root == scope.Root &&
             end.Connection == link.NativeConnectionId && host.RouteOf(scope.Root) == link;
@@ -83,6 +87,44 @@ public sealed partial class AgentHost
 
 internal sealed partial class SessionFeed
 {
+    // Test-only, on an already open root. Use the same gate as ordinary
+    // publication. Any queued row makes the sampled boundary ambiguous.
+    internal async Task<long> AttachSettledAsync(ClientConnection client, AgentHost.NativeWriter writer,
+        JsonRpcConnection rpc, CancellationToken ct)
+    {
+        static JsonRpcException Refused() => new(JsonRpcException.InternalError,
+            "Unproven diagnostic resume boundary. Discard this connection.");
+        bool Quiet() => !Retired && !AgentTurnRunning && TurnGate.CurrentCount == 1 &&
+            Asking == 0 && PendingRequests == 0 && writer.OnRoute(rpc) && !HasSuccessorInput;
+        var tail = new ReplayTail();
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!Quiet() || Clients().Contains(client)) throw Refused();
+            lock (clientsGate) replayTails.Add(client, tail);
+        }
+        finally { gate.Release(); }
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(SendTimeout);
+            var position = -1L;
+            bool Join()
+            {
+                // Invoked under gate after the second host and SQLite read.
+                if (!Quiet() || tail.Overflowed || !tail.IsEmpty || tail.CommandsChanged) return false;
+                position = Journal.LastPosition;
+                Attach(client);
+                lock (clientsGate) replayTails.Remove(client);
+                return true;
+            }
+            if (!await NativeObserver.JoinAsync(this, writer, client, Join, timeout.Token)) throw Refused();
+            return position;
+        }
+        finally { lock (clientsGate) replayTails.Remove(client); }
+    }
+
     // A witness for exactly one output, never a seed for the ordinary feed.
     internal sealed record ObserverPosition(Guid Attachment, NativeIngress.Cursor Marker,
         NativeIngress.Cursor End, NativeRangeProof Prefix, NativeIngress.Cursor Previous, string Digest);
@@ -118,7 +160,16 @@ internal sealed partial class SessionFeed
 
         // One disposable output. No registration, durable continuation or
         // reusable publication position, even when every write succeeds.
-        internal async Task<bool> PreviewSettledAsync(CancellationToken ct)
+        internal Task<bool> PreviewSettledAsync(CancellationToken ct) => PreviewAsync(null, ct);
+
+        NativeObserver(SessionFeed feed, AgentHost.NativeWriter writer, ClientConnection target) =>
+            (this.feed, this.writer, this.target) = (feed, writer, target);
+
+        internal static Task<bool> JoinAsync(SessionFeed feed, AgentHost.NativeWriter writer, ClientConnection client,
+            Func<bool> join, CancellationToken ct) =>
+            new NativeObserver(feed, writer, client).PreviewAsync(join, ct);
+
+        async Task<bool> PreviewAsync(Func<bool>? join, CancellationToken ct)
         {
             await serial.WaitAsync(ct);
             try
@@ -141,7 +192,8 @@ internal sealed partial class SessionFeed
                 try
                 {
                     ct.ThrowIfCancellationRequested();
-                    return !feed.Retired && !target.Rpc.IsClosed && Owns() && !feed.HasSuccessorInput;
+                    return !feed.Retired && !target.Rpc.IsClosed && Owns() && !feed.HasSuccessorInput &&
+                        (join == null || join());
                 }
                 finally { feed.gate.Release(); }
             }

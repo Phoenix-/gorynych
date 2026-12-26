@@ -1129,11 +1129,12 @@ public sealed partial class ClientV2FaceTests
     }
 
     static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default,
-        Func<JsonRpcRequest, JsonObject>? answer = null, string? agent = null, bool serviceGroups = false, bool pendingSteering = false)
+        Func<JsonRpcRequest, JsonObject>? answer = null, string? agent = null, bool serviceGroups = false, bool pendingSteering = false,
+        AgentHost.NativeWriter? diagnostic = null, Action<string, string>? trace = null)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
-        var serving = service.ServeClientAsync(input, output, "v2 face test");
+        var serving = service.ServeClientAsync(input, output, "v2 face test", diagnostic, trace);
         var (from, to) = link.ClientEnd;
         var rpc = new JsonRpcConnection(from, to, "v2 wire");
         var rows = new ConcurrentQueue<JsonObject>();

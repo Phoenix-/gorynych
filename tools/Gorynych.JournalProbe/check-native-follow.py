@@ -315,6 +315,9 @@ def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False)
             if wire:
                 verify_wire(db, frames, lines(directory / "hybrid.jsonl"))
             if next_turn:
+                joined = directory / "joined.jsonl"
+                if joined.exists():
+                    same("joined subscriber", frames, lines(joined))
                 verify_next(entries, lines(journal[0]), lines(directory / "next-source.jsonl"),
                             lines(directory / "next-live.jsonl"), history)
             verdict = "matched isolated hybrid wire" if wire else "offline preview only"

@@ -15,7 +15,36 @@ public sealed partial class ClientV2FaceTests
     const string HybridExit = """{"sessionUpdate":"terminal_update","terminalId":"shell","exitStatus":{"exitCode":0,"signal":null}}""";
     const string HybridIdle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
 
+    static JsonObject HybridRequest(string root, string cwd) => new()
+    {
+        ["sessionId"] = root, ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
+        ["replayFrom"] = new JsonObject { ["type"] = "start" },
+        ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = "codex-acp" }
+    };
+
+    static async Task ResumeHybridAsync(V2Wire wire, string root, string cwd, SessionFeed.HistoricalDialogue old,
+        IReadOnlyList<NativeSessionUpdate> tail, CancellationToken ct)
+    {
+        await wire.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, HybridRequest(root, cwd), ct);
+        var expected = old.History.Select(x => x.Patch)
+            .Append(new JsonObject { ["sessionUpdate"] = "replay_complete" })
+            .Concat(tail.Select(row => V2ClientProjection.Update(row, false))).ToArray();
+        var rows = wire.RoutedRows.ToArray();
+        Assert.AreEqual(expected.Length, rows.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.AreEqual(root, rows[i].SessionId);
+            Assert.IsTrue(JsonNode.DeepEquals(expected[i], rows[i].Update), $"Joined frame {i}");
+        }
+    }
+
     [TestMethod]
+    [DataRow("join")]
+    [DataRow("join-input")]
+    [DataRow("join-tail")]
+    [DataRow("join-receipt")]
+    [DataRow("join-route")]
+    [DataRow("join-new-work")]
     [DataRow("receipt")]
     [DataRow("route")]
     [DataRow("new-work")]
@@ -45,6 +74,14 @@ public sealed partial class ClientV2FaceTests
                     case "session/new": return new JsonObject { ["sessionId"] = Session };
                     case "session/prompt":
                         Interlocked.Increment(ref prompts);
+                        if (resume)
+                        {
+                            await Emit(rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
+                            await Emit(rpc, Chunk("user", "next-user", "next"));
+                            await Emit(rpc, Chunk("agent", "next-agent", "received"));
+                            await Emit(rpc, """{"sessionUpdate":"state_update","state":"idle","background":[],"stopReason":"end_turn"}""");
+                            return new JsonObject { ["messageId"] = "next-user" };
+                        }
                         await Emit(rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
                         await Emit(rpc, Chunk("user", "p", "work"));
                         await Emit(rpc, Chunk("agent", "a", "on"));
@@ -129,6 +166,69 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNotNull(preview);
                 CheckHybridRejections(old, preview.Sample);
                 await CheckHybridWireAsync(writer, old, preview.Sample.Tail, ct);
+                if (change.StartsWith("join", StringComparison.Ordinal))
+                {
+                    var feed = service.Feed(Session);
+                    var before = feed.Clients().Length;
+                    int count = 0;
+                    var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var release = new ManualResetEventSlim();
+                    void Trace(string direction, string frame)
+                    {
+                        if (direction != ">" || !frame.Contains(AcpMethods.Client.SessionUpdate) ||
+                            Interlocked.Increment(ref count) != 1) return;
+                        first.SetResult();
+                        release.Wait(ct);
+                    }
+                    await using var joined = await ConnectAsync(service, 2, ct, agent: scope.Adapter, diagnostic: writer, trace: Trace);
+                    var opening = ResumeHybridAsync(joined, Session, Path.GetTempPath(), old, preview.Sample.Tail, ct);
+                    try
+                    {
+                        await await Task.WhenAny(first.Task, opening).WaitAsync(ct);
+                        Assert.IsTrue(first.Task.IsCompleted);
+                        var early = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => joined.Rpc.SendRequestAsync(
+                            "session/prompt", Prompt("early", Session), ct));
+                        Assert.AreEqual(-32002, early.Code);
+                        Assert.AreEqual(1, prompts);
+                        switch (change)
+                        {
+                            case "join-input": await feed.PublishAsync(UserChunk("local", "new"), null, () => { }, serviceInput: true); break;
+                            case "join-tail": await feed.PublishAsync(JsonNode.Parse(Chunk("agent", "late", "late"))!.AsObject(), null, () => { }); break;
+                            case "join-receipt": feed.NativeReceiptChanged(); break;
+                            case "join-route": _ = writer.DisposeAsync(); break;
+                            case "join-new-work": ingress.Append(new(Session, null, JsonNode.Parse(HybridStart)!.AsObject())); break;
+                        }
+                    }
+                    finally { release.Set(); }
+                    if (change == "join")
+                    {
+                        await opening;
+                        Assert.AreEqual(before + 1, feed.Clients().Length);
+                        int offset = joined.Rows.Count;
+                        var accepted = await joined.Rpc.SendRequestAsync("session/prompt", Prompt("next", Session), ct);
+                        while (!joined.Rows.Skip(offset).Any(x => x["stopReason"] != null)) await Task.Delay(10, ct);
+                        var live = joined.Rows.Skip(offset).ToArray();
+                        Assert.AreEqual((string)accepted!["messageId"]!, (string)live.Single(x =>
+                            (string?)x["sessionUpdate"] == "user_message_chunk")["messageId"]!);
+                        Assert.AreEqual("received", (string?)live.Single(x =>
+                            (string?)x["sessionUpdate"] == "agent_message_chunk")["content"]!["text"]);
+                        Assert.AreEqual(1, joined.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
+                        Assert.AreEqual(2, prompts);
+                    }
+                    else
+                    {
+                        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
+                        Assert.IsTrue(count > 0);
+                        Assert.AreEqual(before, feed.Clients().Length);
+                        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => joined.Rpc.SendRequestAsync(
+                            "session/prompt", Prompt("next", Session), ct));
+                        Assert.AreEqual(1, prompts);
+                    }
+                    Assert.AreEqual(1, steers);
+                    Assert.IsNull(store.ReadContinuation(scope));
+                    Assert.AreEqual(old.Checkpoint, store.ReadCheckpoint(scope));
+                    continue;
+                }
                 await using var interrupted = new ObserverWire(writer);
                 await interrupted.InitializeAsync(ct);
                 interrupted.Output.Trace = (direction, frame) =>
