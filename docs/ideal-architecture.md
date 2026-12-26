@@ -150,20 +150,40 @@ The repository's [ACP pins](acp-types.md) and [AHP negotiation](ahp-face.md)
 are unchanged. A private insert-only extension does not inherit the
 retry contract of session/prompt by implication.
 
-Prefer one public ID. If the adapter owns insertion and can supply the ID
-before publication, pass it through. If the service accepts first, the
-adapter may honor the ID already exposed, or a proven binding must preserve
-it on replay. An internal adapter alias stays private. A service promise
-that the adapter does not cover remains a service obligation. Optional
-overlay coverage cannot weaken an existing public identity guarantee.
+### The recipient confirms insertion
 
-Today an unkeyed prompt can be journaled, acknowledged and cancelled
-before dispatch. In that case there is no upstream ID to retrieve and
-the service may be the only source of the accepted input. Do not silently
-move acceptance to the adapter response. First test one ID across live
-echo, response, a second client, cold replay and cancellation before
-dispatch. Include early echoes, lost responses and identical prompt and
-Steer text. Changing who accepts the input is a separate decision.
+For a forwarded ACP v2 prompt, the adapter is the insertion authority.
+The transport may receive and buffer a request. Keep the request pending
+until the adapter reports insertion in the conversation. Relay its public
+message ID. The adapter interprets the harness evidence, such as a
+correlated user echo or an insertion event. A queued command, an allocated
+ID, a successful write to the host and a running turn are insufficient.
+Local commands handled by the adapter can have a live-only insertion.
+
+* Before dispatch, cancellation prevents forwarding. Return cancellation
+  without adding a user message to history or to other clients' views.
+* Once dispatched, relay cancellation to the owner. Do not decide the
+  outcome from the local cancellation clock. If insertion won, preserve
+  success even when the work subsequently stops.
+* The adapter may emit the user message before or after its response.
+  Forward that entity once, preserving its position. Do not create a
+  second echo from the request or synthesize success from unrelated work.
+* If the response is lost, the outcome can be unknown. Reconcile using
+  the same authority and recognized retry key where supported. Never
+  start a fresh submission merely to reconstruct the view.
+
+The bus can independently confirm that it took responsibility for a
+letter. That receipt says nothing about insertion at the destination.
+Likewise an insert-only extension reporting injection into a queue must
+not be upgraded to an ACP prompt insertion acknowledgement.
+
+**Migration.** The current service can acknowledge an unkeyed prompt on
+journal append and then cancel before dispatch. Preserve those existing
+visible inputs and keyed receipts. Sharing a service-issued ID with the
+adapter helps existing records but does not fix premature acceptance.
+Test the new boundary first for forwarded unkeyed prompts with a second
+client, early echoes, cancellation on either side of insertion, a lost
+response and cold replay. Keep the old path isolated until verified.
 
 ### A stable address before a durable catalog
 
