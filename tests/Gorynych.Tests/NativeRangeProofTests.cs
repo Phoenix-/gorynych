@@ -32,6 +32,55 @@ public sealed class NativeRangeProofTests
         });
 
     [TestMethod]
+    public async Task NativeDialogueCommitsOnlyOneInputRevisionPerExpectedDigest()
+    {
+        var stream = Stream();
+        var cut = Cut(stream);
+        var path = Path.Combine(TestDirs.New(), "capture.db");
+        var store = new SqliteNativeIngressStore(path, 1024 * 1024, 128 * 1024, 128 * 1024);
+        var route = new NativeRouteChange(Scope, null, stream.ConnectionId);
+        Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(route));
+        var oversized = new SqliteNativeIngressStore.DialogueData(new string('x', 1024 * 1024), "large");
+        Assert.ThrowsExactly<SqliteNativeIngressStore.CapacityExceededException>(() =>
+            store.InstallDialogue(Scope, route.Token, null, cut, "host", null, oversized));
+        Assert.IsNull(store.ReadCheckpoint(Scope));
+        Assert.IsNull(store.ReadDialogueData(Scope));
+
+        var first = new SqliteNativeIngressStore.DialogueData("[]", "first");
+        Assert.AreEqual(NativeCommitResult.Committed,
+            store.InstallDialogue(Scope, route.Token, null, cut, "host", null, first));
+        var unchanged = NativeHostRead.Decode(Pull(stream, cut.End), Scope.Root, cut.End)!;
+        NativeCommitResult Save(Guid token, string expected, SqliteNativeIngressStore.DialogueData inputs) =>
+            store.CommitDialogue(Scope, token, cut.End, unchanged, "host", expected, inputs);
+
+        var results = await Task.WhenAll(new[] { "a", "b" }.Select(id =>
+            Task.Run(() => Save(route.Token, first.Digest, new(id, id)))));
+        CollectionAssert.AreEquivalent(new[] { NativeCommitResult.Committed, NativeCommitResult.Conflict }, results);
+        var winner = store.ReadDialogueData(Scope)!;
+        Assert.AreEqual(cut.End, store.ReadCheckpoint(Scope));
+        Assert.AreEqual(NativeCommitResult.Conflict, Save(route.Token, first.Digest, winner));
+        Assert.AreEqual(NativeCommitResult.Conflict, Save(Guid.NewGuid(), winner.Digest, winner));
+        Assert.AreEqual(NativeCommitResult.Unchanged, Save(route.Token, winner.Digest, winner));
+
+        stream.Append(new("other", null, new JsonObject { ["sessionUpdate"] = "other" }));
+        var empty = NativeHostRead.Decode(Pull(stream, cut.End), Scope.Root, cut.End)!;
+        Assert.IsEmpty(empty.Updates);
+        Assert.ThrowsExactly<SqliteNativeIngressStore.CapacityExceededException>(() =>
+            store.CommitDialogue(Scope, route.Token, cut.End, empty, "host", winner.Digest, oversized));
+        Assert.AreEqual(cut.End, store.ReadVerifiedView(Scope)!.Checkpoint);
+        Assert.AreEqual(winner, store.ReadDialogueData(Scope));
+        var next = new SqliteNativeIngressStore.DialogueData(winner.Json, "advanced");
+        Assert.AreEqual(NativeCommitResult.Committed,
+            store.CommitDialogue(Scope, route.Token, cut.End, empty, "host", winner.Digest, next));
+        Assert.AreEqual(NativeCommitResult.Conflict,
+            store.CommitDialogue(Scope, route.Token, cut.End, empty, "host", next.Digest, next));
+        var reopened = store.ReadDialogueView(Scope)!;
+        Assert.AreEqual(next, reopened.Inputs);
+        Assert.IsTrue(reopened.CoversPublication(cut.End));
+        Assert.AreEqual(empty.Next, reopened.Checkpoint);
+    }
+
+    [TestMethod]
     public void SourceProofBindsContentPredecessorAndRouteBeforeCommit()
     {
         var stream = Stream();

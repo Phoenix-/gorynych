@@ -12,6 +12,7 @@ internal sealed partial class SqliteNativeIngressStore
     {
         // The global checkpoint may include later advances solely for other
         // roots. Never infer the last root position inside a sparse batch.
+        internal DialogueData? Inputs { get; init; }
         internal string? DialogueChain { get; init; }
         internal NativeIngress.Cursor? BeforeEmptySuffix { get; init; }
 
@@ -31,7 +32,11 @@ internal sealed partial class SqliteNativeIngressStore
     // Only the explicit host cut path supplies an installer. A resume marker
     // or a gap high-water mark cannot establish the projection at that point.
     internal NativeCommitResult InstallBase(NativeScope scope, Guid attachment,
-        NativeIngress.Cursor? expected, NativeIngress.HostCut snapshot, string hostId)
+        NativeIngress.Cursor? expected, NativeIngress.HostCut snapshot, string hostId) =>
+        InstallCore(scope, attachment, expected, snapshot, hostId, null);
+
+    NativeCommitResult InstallCore(NativeScope scope, Guid attachment, NativeIngress.Cursor? expected,
+        NativeIngress.HostCut snapshot, string hostId, DialogueWrite? dialogue)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -53,6 +58,7 @@ internal sealed partial class SqliteNativeIngressStore
             CheckCapacity(db, tx);
             var actual = Read(db, tx, scope);
             using var cmd = ScopedCommand(db, tx, scope);
+            if (dialogue != null && (actual != null || ReadInputs(cmd) != null)) return NativeCommitResult.Conflict;
             cmd.Parameters.AddWithValue("$c", end.Connection.ToString("D"));
             cmd.Parameters.AddWithValue("$n", end.Position);
             cmd.Parameters.AddWithValue("$h", hostId);
@@ -72,6 +78,13 @@ internal sealed partial class SqliteNativeIngressStore
 
             cmd.Parameters.AddWithValue("$snapshot", json);
             ReplaceView(cmd, db, tx, actual != null);
+            if (dialogue?.Data is { } data)
+            {
+                var before = BeforeGrowth(db, tx);
+                using var input = ScopedCommand(db, tx, scope);
+                WriteInputs(input, data);
+                FinishGrowth(db, tx, scope, before);
+            }
             tx.Commit();
             return NativeCommitResult.Committed;
         }
@@ -136,6 +149,8 @@ internal sealed partial class SqliteNativeIngressStore
             if (attachment is { } token && !MayWrite(db, tx, scope, token, checkpoint.Connection))
                 return null;
             using var cmd = ScopedCommand(db, tx, scope);
+            var inputs = dialogue ? ReadInputs(cmd) : null;
+            if (dialogue && inputs == null) return null;
             var snapshot = ReadBase(cmd, checkpoint);
             if (verify && snapshot?.Proof == null) return null;
             List<(long After, long Next)>? bounds = verify ? [] : null;
@@ -144,7 +159,7 @@ internal sealed partial class SqliteNativeIngressStore
             if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!, ref chain)) return null;
             return new(snapshot, tail, checkpoint)
             {
-                DialogueChain = chain,
+                Inputs = inputs, DialogueChain = chain,
                 BeforeEmptySuffix = bounds == null ? null : bounds.Count == 0 ? snapshot!.End :
                     checkpoint with { Position = bounds[^1].Next }
             };

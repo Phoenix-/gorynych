@@ -128,7 +128,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
         NativeIngress.Batch batch, string hostId) => Commit(scope, expected, batch, hostId, null);
 
     NativeCommitResult Commit(NativeScope scope, NativeIngress.Cursor? expected,
-        NativeIngress.Batch batch, string hostId, Guid? token)
+        NativeIngress.Batch batch, string hostId, Guid? token, DialogueWrite? dialogue = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -164,7 +164,28 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             // that accidentally pairs it with an empty checkpoint cannot
             // promote this suffix into the ordinary patch stream.
             if (batch.Gap || batch.DiagnosticAfter != null) return NativeCommitResult.Gap;
-            if (next == expected) return NativeCommitResult.Unchanged;
+            var before = BeforeGrowth(db, tx);
+            DialogueData? changed = null;
+            if (dialogue != null)
+            {
+                using var input = ScopedCommand(db, tx, scope);
+                // An unchanged poll must still check both fences, but need
+                // not materialize up to a MiB of serialized input blocks.
+                var actual = ReadInputDigest(input);
+                if (actual != dialogue.Expected || actual != null && dialogue.Data == null ||
+                    actual != null && next != expected && actual == dialogue.Data?.Digest)
+                    return NativeCommitResult.Conflict;
+                if (actual != dialogue.Data?.Digest) changed = dialogue.Data;
+            }
+            if (next == expected)
+            {
+                if (changed == null) return NativeCommitResult.Unchanged;
+                using var input = ScopedCommand(db, tx, scope);
+                WriteInputs(input, changed);
+                FinishGrowth(db, tx, scope, before);
+                tx.Commit();
+                return NativeCommitResult.Committed;
+            }
 
             using var cmd = db.CreateCommand();
             cmd.Transaction = tx;
@@ -173,7 +194,6 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             cmd.Parameters.AddWithValue("$c", next.Connection.ToString("D"));
             cmd.Parameters.AddWithValue("$n", next.Position);
             cmd.Parameters.AddWithValue("$h", hostId);
-            var before = BeforeGrowth(db, tx);
             WriteCheckpoint(cmd);
             cmd.Parameters.AddWithValue("$b", start);
             if (batch.Proof is { } proof)
@@ -207,6 +227,11 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 interval.Value = (object?)row.ForegroundInterval?.ToString("D") ?? DBNull.Value;
                 patch.Value = patches[i];
                 cmd.ExecuteNonQuery();
+            }
+            if (changed != null)
+            {
+                using var input = ScopedCommand(db, tx, scope);
+                WriteInputs(input, changed);
             }
             FinishGrowth(db, tx, scope, before);
             tx.Commit();

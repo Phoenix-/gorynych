@@ -2,8 +2,8 @@ using Microsoft.Data.Sqlite;
 
 namespace Gorynych.Service;
 
-// Explicit experiment. At most one historical input snapshot per scope.
-// It never grants a route, reserves an input or advances the native cursor.
+// At most one historical input snapshot per scope. The snapshot grants
+// no dispatch authority. Only the combined writer moves the native cursor.
 internal sealed partial class SqliteNativeIngressStore
 {
     internal sealed record DialogueData(string Json, string Digest);
@@ -15,14 +15,62 @@ internal sealed partial class SqliteNativeIngressStore
             using var db = StorageDatabase.OpenReadOnly(path);
             using var tx = db.BeginTransaction(deferred: true);
             using var cmd = ScopedCommand(db, tx, scope);
-            cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_dialogue_v1'";
-            if (cmd.ExecuteScalar() is null) return null;
-            cmd.CommandText = "SELECT inputs,digest FROM native_dialogue_v1 WHERE adapter=$a AND root=$r";
-            using var row = cmd.ExecuteReader();
-            return row.Read() ? new(row.GetString(0), row.GetString(1)) : null;
+            return ReadInputs(cmd);
         }
         catch (SqliteException e) { throw new IOException("Cannot read dialogue inputs", e); }
     }
+
+    static bool HasInputTable(SqliteCommand cmd)
+    {
+        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_dialogue_v1'";
+        return cmd.ExecuteScalar() != null;
+    }
+
+    static string? ReadInputDigest(SqliteCommand cmd)
+    {
+        if (!HasInputTable(cmd)) return null;
+        cmd.CommandText = "SELECT digest FROM native_dialogue_v1 WHERE adapter=$a AND root=$r";
+        return cmd.ExecuteScalar() as string;
+    }
+
+    static DialogueData? ReadInputs(SqliteCommand cmd)
+    {
+        if (!HasInputTable(cmd)) return null;
+        cmd.CommandText = "SELECT inputs,digest FROM native_dialogue_v1 WHERE adapter=$a AND root=$r";
+        using var row = cmd.ExecuteReader();
+        return row.Read() ? new(row.GetString(0), row.GetString(1)) : null;
+    }
+
+    static void WriteInputs(SqliteCommand cmd, DialogueData data)
+    {
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS native_dialogue_v1(
+                adapter TEXT NOT NULL, root TEXT NOT NULL, inputs TEXT NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY(adapter,root))
+            """;
+        cmd.ExecuteNonQuery();
+        cmd.Parameters.AddWithValue("$i", data.Json);
+        cmd.Parameters.AddWithValue("$d", data.Digest);
+        cmd.CommandText = """
+            INSERT INTO native_dialogue_v1(adapter,root,inputs,digest) VALUES($a,$r,$i,$d)
+            ON CONFLICT(adapter,root) DO UPDATE SET inputs=$i,digest=$d
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    sealed record DialogueWrite(string? Expected, DialogueData? Data);
+
+    internal NativeCommitResult CommitDialogue(NativeScope scope, Guid token, NativeIngress.Cursor? expected,
+        NativeIngress.Batch batch, string hostId, string? expectedDigest, DialogueData? data) =>
+        expected == null || batch.Proof == null ? NativeCommitResult.Conflict :
+            Commit(scope, expected, batch, hostId, token, new(expectedDigest, data));
+
+    // The automatic reader starts with a fresh scope only. A replacement
+    // needs a separate proof for the transition to another incarnation.
+    internal NativeCommitResult InstallDialogue(NativeScope scope, Guid token, NativeIngress.Cursor? expected,
+        NativeIngress.HostCut cut, string hostId, string? expectedDigest, DialogueData? data) =>
+        expected != null || expectedDigest != null || cut.Proof == null ? NativeCommitResult.Conflict :
+            InstallCore(scope, token, null, cut, hostId, new(null, data));
 
     internal bool SaveDialogueData(NativeScope scope, Guid token, NativeIngress.Cursor checkpoint,
         string? expected, DialogueData data)
@@ -35,23 +83,9 @@ internal sealed partial class SqliteNativeIngressStore
                 return false;
             var before = BeforeGrowth(db, tx);
             using var cmd = ScopedCommand(db, tx, scope);
-            cmd.CommandText = """
-                CREATE TABLE IF NOT EXISTS native_dialogue_v1(
-                    adapter TEXT NOT NULL, root TEXT NOT NULL, inputs TEXT NOT NULL, digest TEXT NOT NULL,
-                    PRIMARY KEY(adapter,root))
-                """;
-            cmd.ExecuteNonQuery();
-            // The native checkpoint alone cannot order simultaneous service-only updates.
-            cmd.CommandText = "SELECT digest FROM native_dialogue_v1 WHERE adapter=$a AND root=$r";
-            var previous = cmd.ExecuteScalar() as string;
-            if (previous != expected && previous != data.Digest) return false;
-            cmd.Parameters.AddWithValue("$i", data.Json);
-            cmd.Parameters.AddWithValue("$d", data.Digest);
-            cmd.CommandText = """
-                INSERT INTO native_dialogue_v1(adapter,root,inputs,digest) VALUES($a,$r,$i,$d)
-                ON CONFLICT(adapter,root) DO UPDATE SET inputs=$i,digest=$d
-                """;
-            cmd.ExecuteNonQuery();
+            var previous = ReadInputs(cmd);
+            if (previous?.Digest != expected && previous != data) return false;
+            WriteInputs(cmd, data);
             FinishGrowth(db, tx, scope, before);
             tx.Commit();
             return true;
