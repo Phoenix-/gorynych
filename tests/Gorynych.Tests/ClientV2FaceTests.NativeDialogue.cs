@@ -31,7 +31,7 @@ public sealed partial class ClientV2FaceTests
 
     static string[] DialogueSequence(IEnumerable<JsonObject> rows) => rows
         .Where(r => (string?)r["sessionUpdate"] is "user_message_chunk" or "agent_message_chunk" or "tool_call_update")
-        .Select(r => $"{r["messageId"] ?? r["toolCallId"]}/{r["content"]?["text"] ?? r["status"]}").ToArray();
+        .Select(r => $"{r["messageId"] ?? r["toolCallId"]}/{(r["content"] as JsonObject)?["text"] ?? r["status"]}").ToArray();
 
     [TestMethod]
     [DataRow("claude-acp", "none")]

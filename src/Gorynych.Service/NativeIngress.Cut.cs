@@ -97,7 +97,7 @@ internal sealed partial class NativeIngress
                     States[id] = entry;
                     Bytes += entry.Bytes;
                     return true;
-                case "session_info_update" or "usage_update":
+                case "session_info_update" or "usage_update" or "available_commands_update":
                     break;
                 case "tool_call_update" or "tool_call_content_chunk":
                     if (!ApplyTool(id, patch, kind == "tool_call_content_chunk")) return false;

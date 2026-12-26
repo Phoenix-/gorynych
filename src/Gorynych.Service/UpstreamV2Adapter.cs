@@ -755,7 +755,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         // A suppressed echo still occupies a position. Keep its barrier behind
         // earlier buffered updates. Only replay preflight may match its payload.
-        if (step != null && owner is null && UpdateMetadata.Text(update["sessionUpdate"]) is "user_message" or "user_message_chunk")
+        if (step != null && owner is null && UpdateMetadata.Text(update["sessionUpdate"]) is
+            "user_message" or "user_message_chunk" or "session_info_update" or "usage_update" or "available_commands_update")
         {
             var barrier = new UpstreamV2Session.ProjectedUpdate(new JsonObject { ["sessionUpdate"] = "session_info_update" },
                 null, Step: step);

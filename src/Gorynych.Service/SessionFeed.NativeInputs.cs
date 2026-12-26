@@ -16,13 +16,13 @@ internal sealed partial class SessionFeed
         await gate.WaitAsync();
         try
         {
-            if (Retired || nativeFrontier is null) return;
+            if (Retired) return;
             if (binding is null)
             {
-                if (nativeInputs.Length == 0) BreakPublication();
-                else Published(barrier);
+                Published(barrier);
                 return;
             }
+            if (nativeFrontier is null) return;
             var index = Array.FindIndex(nativeInputs, x => !x.Steer && x.Id == UpdateMetadata.Text(binding["serviceId"]));
             if (!ReferenceEquals(route, nativeFrontier.Route) || index < 0 ||
                 UpdateMetadata.Text(binding["nativeId"]) is not { Length: > 0 and <= 256 } native ||

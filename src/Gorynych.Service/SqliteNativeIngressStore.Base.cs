@@ -12,6 +12,7 @@ internal sealed partial class SqliteNativeIngressStore
     {
         // The global checkpoint may include later advances solely for other
         // roots. Never infer the last root position inside a sparse batch.
+        internal string? DialogueChain { get; init; }
         internal NativeIngress.Cursor? BeforeEmptySuffix { get; init; }
 
         internal bool CoversPublication(NativeIngress.Cursor? published) =>
@@ -125,7 +126,13 @@ internal sealed partial class SqliteNativeIngressStore
 
     internal NativeView? ReadView(NativeScope scope) => ReadSnapshot(scope, verify: false, null);
 
-    NativeView? ReadSnapshot(NativeScope scope, bool verify, Guid? attachment)
+    internal NativeView? ReadDialogueView(NativeScope scope)
+    {
+        try { return ReadSnapshot(scope, true, null, dialogue: true); }
+        catch (InvalidDataException) { return null; }
+    }
+
+    NativeView? ReadSnapshot(NativeScope scope, bool verify, Guid? attachment, bool dialogue = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -141,9 +148,11 @@ internal sealed partial class SqliteNativeIngressStore
             if (verify && snapshot?.Proof == null) return null;
             List<(long After, long Next)>? bounds = verify ? [] : null;
             var tail = ReadPatches(cmd, checkpoint, snapshot?.End.Position ?? 0, bounds);
-            if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!)) return null;
+            string? chain = dialogue ? snapshot!.Proof!.Digest : null;
+            if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!, ref chain)) return null;
             return new(snapshot, tail, checkpoint)
             {
+                DialogueChain = chain,
                 BeforeEmptySuffix = bounds == null ? null : bounds.Count == 0 ? snapshot!.End :
                     checkpoint with { Position = bounds[^1].Next }
             };
@@ -166,7 +175,7 @@ internal sealed partial class SqliteNativeIngressStore
     }
 
     static bool Covered(SqliteCommand cmd, NativeIngress.Cursor cut, NativeIngress.Cursor checkpoint,
-        List<NativeSessionUpdate> tail, List<(long After, long Next)> bounds)
+        List<NativeSessionUpdate> tail, List<(long After, long Next)> bounds, ref string? chain)
     {
         cmd.CommandText = """
             SELECT connection,after_position,next_position,row_count,digest FROM native_ranges
@@ -186,6 +195,7 @@ internal sealed partial class SqliteNativeIngressStore
             var proof = NativeRangeProof.Create(after, checkpoint with { Position = next },
                 tail.GetRange(offset, (int)count));
             if (proof.Digest != rows.GetString(4)) return false;
+            if (chain != null) chain = proof.Extend(chain);
             offset += (int)count;
             position = next;
         }

@@ -22,6 +22,8 @@ internal sealed partial class SessionFeed
             var inputs = attachment.HasValue ? nativeInputs : [];
             var view = attachment is { } token ? store.ReadVerifiedView(scope, token) : store.ReadVerifiedView(scope);
             if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
+                attachment.HasValue && inputs.Length == 0 && rows.Any(row => row.SessionId == scope.Root &&
+                    UpdateMetadata.Text(row.Update["sessionUpdate"]) is "user_message" or "user_message_chunk") ||
                 !PrepareNativeHistory(scope, rows, inputs, Journal.ReadSteerEvidence(scope, rows)
                     .ToDictionary(p => p.Key, p => p.Value.MessageId), out var history)) return false;
 
@@ -138,7 +140,7 @@ internal sealed partial class SessionFeed
                 echoes[input] = (native, count);
                 continue;
             }
-            if (sourceKind != "state_update") entityIndex++;
+            if (sourceKind is not ("state_update" or "session_info_update" or "usage_update" or "available_commands_update")) entityIndex++;
             if (row.OwnerSessionId != (row.SessionId == root ? null : root)) return false;
             if (V2ClientProjection.Update(row, history: true) is not { } patch) continue;
             var kind = UpdateMetadata.Text(patch["sessionUpdate"]);

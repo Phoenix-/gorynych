@@ -9,9 +9,9 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    sealed class HaikuProcess(string entry, string cwd) : IAgentAdapter
+    sealed class DialogueProcess(string entry, string cwd, string name = "claude-acp", NativeIngress? ingress = null) : IAgentAdapter
     {
-        public string Name => "claude-acp";
+        public string Name => name;
         public string DisplayName => Name;
         public Task<AgentInstance> StartAsync(CancellationToken ct)
         {
@@ -21,7 +21,7 @@ public sealed partial class ClientV2FaceTests
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
                 RedirectStandardOutput = true, WorkingDirectory = cwd, ArgumentList = { entry }
             };
-            start.Environment["CLAUDE_AGENT_ACP_PROTOCOL"] = "v2";
+            if (Name == "claude-acp") start.Environment["CLAUDE_AGENT_ACP_PROTOCOL"] = "v2";
             var process = Process.Start(start)!;
             var exited = process.WaitForExitAsync();
             int stopping = 0;
@@ -33,7 +33,7 @@ public sealed partial class ClientV2FaceTests
                     await exited;
                     process.Dispose();
                 });
-            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true));
+            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true, ingress: ingress));
         }
     }
 
@@ -49,7 +49,7 @@ public sealed partial class ClientV2FaceTests
         var dir = TestDirs.New();
         var path = Path.Combine(dir, "gorynych.db");
         var queue = new SqliteInputQueue(path);
-        var adapter = new HaikuProcess(Path.GetFullPath(entry), cwd);
+        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd);
         var hosts = new InProcessHosts(_ => adapter);
         Conductor Start() => new Conductor(new ConductorOptions
         {

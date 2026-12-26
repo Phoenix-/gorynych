@@ -9,6 +9,10 @@ internal sealed record NativeRangeProof(long After, int Count, string Digest)
 {
     internal const long Base = -1;
 
+    // Fixed-size links over the already checked source digests, including empty advances.
+    internal string Extend(string previous) =>
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(previous + Digest)));
+
     internal static NativeRangeProof Create(long after, NativeIngress.Cursor next,
         IReadOnlyList<NativeSessionUpdate> rows)
     {

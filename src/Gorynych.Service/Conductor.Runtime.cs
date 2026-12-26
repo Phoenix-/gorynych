@@ -13,6 +13,8 @@ internal sealed record SteerConsumption(string Source, string EvidenceId);
 
 public sealed partial class Conductor
 {
+    internal Func<Task>? BeforeInsertReceiptForTests { get; set; }
+
     internal sealed record RuntimeInsertOrigin(Guid? Source = null, string? Attempt = null) : InsertOrigin;
 
     /// <summary>
@@ -69,7 +71,11 @@ public sealed partial class Conductor
             return new(InsertOutcome.RouteChanged, id);
         }
         if (result.Outcome == InsertOutcome.Injected)
+        {
+            if (BeforeInsertReceiptForTests is { } before) await before();
             feed.Journal.UpdatePromptReceipt(receiptKey, id, options.Time.GetUtcNow(), SessionJournal.PromptReceiptState.Handed, result.Dispatch, result.Native);
+            if (result.Native != null) feed.NativeReceiptChanged();
+        }
         else if (result.Outcome is InsertOutcome.RouteChanged or InsertOutcome.Refused or InsertOutcome.PromptRequired)
             feed.Journal.AbandonPromptReceipt(receiptKey, id);
         return result;
