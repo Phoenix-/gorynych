@@ -712,6 +712,42 @@ The position only witnesses writes on this connection. It cannot attest
 to client processing, advance the shared feed, authorize recovery or
 register a live subscriber.
 
+#### Following the successor
+
+`NativeObserver.FollowAsync` takes ownership of a diagnostic writer and
+polls the retained host window. Each changed sample must extend the
+previous observation under the same attachment and replay marker.
+The worker commits the continuation separately from the original
+dialogue, rechecks its prefix and sends the saved rows. A longer verified
+suffix during output is eligible on the next poll. The last confirmed
+position is local to this output and may lag the SQLite continuation.
+An unchanged poll emits nothing. Losing the overlap, changing owners,
+receiving a service input or failing publication stops the worker and
+releases the attachment. Cancellation and the per-attempt deadline can
+close a stalled observer pipe.
+
+Codex may replay initial user and agent message headers with null
+`_meta` where the original header omitted it. Only the comparison copy
+of these initial headers treats the two forms alike. Message IDs, block
+boundaries, nonempty metadata and update payloads remain significant.
+Live session info, usage and available command updates are ordered suffix
+rows. They never substitute for a root state.
+
+[Scripted tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollow.cs)
+pause the first write, inject an identical live chunk over adapter RPC,
+advance a different root and inject another chunk. They also check
+replay restart, local receipt changes, cancellation and writer replacement.
+The [optional live probe](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowLive.cs)
+uses the same environment switches as NativeDialogueLive. It issues one
+short prompt and replaces both host and conductor before reading the
+session. The temporary directory printed by the test contains the
+capture database, journal and separate JSONL observations. Keep those
+provider artifacts local.
+
+This is a bounded diagnostic. It repeatedly reads the retained window
+and the previous dialogue, including on idle polls. It does not subscribe
+to the steady-state publication path or recover beyond the retained window.
+
 ### Automatic checkpoints in the isolated writer
 
 [The experimental loop](../src/Gorynych.Service/AgentHost.NativeDialogue.cs)

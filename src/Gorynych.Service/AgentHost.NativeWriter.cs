@@ -182,7 +182,12 @@ public sealed partial class AgentHost
 
         // Transfer ownership of this attachment to one worker. Never schedule
         // a new pull while another is outstanding or retry a stale decision.
-        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct, TimeSpan? idleLimit = null, SessionFeed? dialogue = null)
+        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct, TimeSpan? idleLimit = null, SessionFeed? dialogue = null) =>
+            RunWorkerAsync(interval, timeout, ct, idleLimit, token => dialogue is null
+                ? PullAsync(token, true) : PullDialogueAsync(dialogue, token));
+
+        Task<Stop> RunWorkerAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct,
+            TimeSpan? idleLimit, Func<CancellationToken, Task<NativeCommitResult?>> pull)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(interval, TimeSpan.FromMilliseconds(1));
             ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.FromMilliseconds(1));
@@ -207,8 +212,7 @@ public sealed partial class AgentHost
                         NativeCommitResult? result;
                         try
                         {
-                            result = dialogue is null ? await PullAsync(attempt.Token, true)
-                                : await PullDialogueAsync(dialogue, attempt.Token);
+                            result = await pull(attempt.Token);
                         }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
                         {

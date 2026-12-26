@@ -26,6 +26,11 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", "cleared")]
     [DataRow("codex-acp", "bytes")]
     [DataRow("claude-acp", "tool-id")]
+    [DataRow("claude-acp", "follow-replay")]
+    [DataRow("codex-acp", "follow-receipt")]
+    [DataRow("claude-acp", "follow-cancel")]
+    [DataRow("codex-acp", "follow-route")]
+    [DataRow("codex-acp", "meta-changed")]
     [DataRow("codex-acp", "header-swap")]
     [DataRow("claude-acp", "writer-swap")]
     [DataRow("codex-acp", "sqlite-swap")]
@@ -90,6 +95,8 @@ public sealed partial class ClientV2FaceTests
                         if (scenario is not ("missing" or "order"))
                             await Emit(rpc, scenario switch
                             {
+                                "follow-route" => reply.Insert(1, "\"_meta\":null,"),
+                                "meta-changed" => reply.Insert(1, "\"_meta\":{\"extra\":1},"),
                                 "changed" => reply.Replace("done", "other"),
                                 "split" => reply.Replace("done", "do\"},{\"type\":\"text\",\"text\":\"ne"),
                                 _ => reply,
@@ -105,6 +112,11 @@ public sealed partial class ClientV2FaceTests
                             return new JsonObject();
                         }
                         await Emit(rpc, """{"sessionUpdate":"replay_complete"}""");
+                        if (scenario == "follow-route")
+                        {
+                            await Emit(rpc, """{"sessionUpdate":"session_info_update","title":"OK","_meta":null}""");
+                            await Emit(rpc, """{"sessionUpdate":"usage_update","used":17,"size":4096}""");
+                        }
                         await Emit(rpc, scenario == "reuse" ? late.Replace("\"messageId\":\"late\"", "\"messageId\":\"a\"") : late);
                         await Emit(rpc, scenario is "monitor" or "header-swap" ? watching : idle);
                         return new JsonObject();
@@ -203,6 +215,12 @@ public sealed partial class ClientV2FaceTests
                         Assert.AreEqual("running", (string?)child.Update["state"]);
                         Assert.IsFalse(retained.Rows.Any(r => r.History || (string?)r.Update["sessionUpdate"] == "replay_complete"));
                         Assert.AreEqual(1, retained.Rows.Count(r => (string?)r.Update["messageId"] == "fresh"));
+                    }
+                    else if (scenario.StartsWith("follow-", StringComparison.Ordinal))
+                    {
+                        Assert.IsNotNull(sample);
+                        await CheckFollowAsync(writer, service.Feed(Session), store, scope, ingress, sample,
+                            () => Emit(agent.Current!.Rpc, late), scenario, ct);
                     }
                     else if (scenario is "writer-swap" or "sqlite-swap" or "header-swap")
                     {

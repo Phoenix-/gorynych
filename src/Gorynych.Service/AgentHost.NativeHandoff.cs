@@ -101,6 +101,10 @@ public sealed partial class AgentHost
                         current = id;
                         role = kind;
                         var message = patch.DeepClone().AsObject();
+                        // Codex can add null envelope metadata on replay. Compare
+                        // only initial message headers this way, never update patches,
+                        // content blocks or stored/wire JSON.
+                        if (message["_meta"] == null) message.Remove("_meta");
                         message["messageId"] = id;
                         blocks = message["content"]!.AsArray();
                         result.Add((JsonNode)message);

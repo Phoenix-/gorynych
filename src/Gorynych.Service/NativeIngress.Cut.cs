@@ -168,6 +168,10 @@ internal sealed partial class NativeIngress
                 case "state_update" when !history:
                     if (row.SessionId == root) state = patch;
                     break;
+                // Live session metadata is part of the ordered suffix. It
+                // cannot establish a message, execution or root state.
+                case "session_info_update" or "usage_update" or "available_commands_update" when !history:
+                    break;
                 case "agent_message_chunk" when !history:
                     if (reservedMessages.Contains((row.SessionId, UpdateMetadata.Text(patch["messageId"])))) return false;
                     break;

@@ -21,11 +21,37 @@ public sealed partial class AgentHost
         internal bool Owns(Observation sample) => Current() && sample.Attachment == token &&
             sample.Next.Connection == link.NativeConnectionId && host.RouteOf(scope.Root) == link;
 
-        internal async Task<Continuation?> ReadForObserverAsync(Observation sample, CancellationToken ct)
+        internal async Task<Continuation?> ReadForObserverAsync(Observation sample, CancellationToken ct, bool allowGrowth)
         {
             if (!Owns(sample) || await ObserveReplacementAsync(sample, ct) is not { } latest ||
-                latest.Next != sample.Next || latest.Prefix != sample.Prefix) return null;
+                (!allowGrowth && (latest.Next != sample.Next || latest.Prefix != sample.Prefix))) return null;
             return store.ReadContinuation(scope, sample);
+        }
+
+        // Follow owns this writer for the duration of the diagnostic. Never
+        // advance the ordinary checkpoint or recover by skipping a lost prefix.
+        internal Task<Stop> FollowAsync(SessionFeed.NativeObserver output, TimeSpan interval,
+            TimeSpan timeout, CancellationToken ct, TimeSpan? idleLimit)
+        {
+            Observation? prior = null;
+            return RunWorkerAsync(interval, timeout, ct, idleLimit, async token =>
+            {
+                if (!await output.ReadyAsync(this, token)) return null;
+                var sample = await ObserveReplacementAsync(prior, token);
+                if (sample == null) return null;
+                if (prior?.Next == sample.Next && prior.Prefix == sample.Prefix)
+                    return NativeCommitResult.Unchanged;
+                if (!await output.ReadyAsync(this, token)) return null;
+                var result = store.CommitContinuation(scope, sample);
+                if (result is not (NativeCommitResult.Committed or NativeCommitResult.Unchanged)) return result;
+                // The host can advance while writing this prefix. Publish only
+                // the committed rows and verify the overlap again after output.
+                var position = await output.PublishCommittedAsync(sample, token);
+                token.ThrowIfCancellationRequested();
+                if (position == null) return null;
+                prior = sample;
+                return NativeCommitResult.Committed;
+            });
         }
 
         internal bool StillBound(Observation sample) => store.ReadRoute(scope) is { } route &&
@@ -45,7 +71,8 @@ internal sealed partial class SessionFeed
         readonly AgentHost.NativeWriter writer;
         readonly ClientConnection target;
         readonly SemaphoreSlim serial = new(1, 1);
-        ObserverPosition? sent;
+        volatile ObserverPosition? sent;
+        internal ObserverPosition? LastPublished => sent;
         bool failed;
 
         internal NativeObserver(Conductor service, SessionFeed feed, AgentHost.NativeWriter writer, DuplexLink pipe)
@@ -67,17 +94,40 @@ internal sealed partial class SessionFeed
 
         internal Action<string, string>? Trace { set => target.Rpc.Trace = value; }
 
+        internal Task<AgentHost.NativeWriter.Stop> FollowAsync(TimeSpan interval, TimeSpan timeout,
+            CancellationToken ct, TimeSpan? idleLimit = null) =>
+            writer.FollowAsync(this, interval, timeout, ct, idleLimit);
+
+        internal async Task<bool> ReadyAsync(AgentHost.NativeWriter owner, CancellationToken ct)
+        {
+            if (owner != writer || !target.IsV2 || target.Rpc.IsClosed) return false;
+            await feed.gate.WaitAsync(ct);
+            try { return !feed.Retired && !feed.HasSuccessorInput; }
+            finally { feed.gate.Release(); }
+        }
+
+        internal async Task<ObserverPosition?> PublishCommittedAsync(Observation sample, CancellationToken ct)
+        {
+            // A stalled pipe must not keep the attachment alive past its deadline.
+            using var interrupt = ct.Register(() => { _ = target.Rpc.DisposeAsync().AsTask(); });
+            return await PublishCoreAsync(sample, ct, committed: true);
+        }
+
         // Serialize output per observer. Neither slow writes nor SQLite reads
         // hold the shared publication gate. After partial output never retry
         // on this wire, even if the old position would otherwise still match.
-        internal async Task<ObserverPosition?> PublishAsync(Observation sample, CancellationToken ct)
+        internal Task<ObserverPosition?> PublishAsync(Observation sample, CancellationToken ct) =>
+            PublishCoreAsync(sample, ct, committed: false);
+
+        async Task<ObserverPosition?> PublishCoreAsync(Observation sample, CancellationToken ct, bool committed)
         {
             await serial.WaitAsync(ct);
             bool started = false;
             try
             {
-                if (failed || !target.IsV2 || target.Rpc.IsClosed ||
-                    await writer.ReadForObserverAsync(sample, ct) is not { } view) return null;
+                if (failed || !target.IsV2 || target.Rpc.IsClosed) return null;
+                var view = await writer.ReadForObserverAsync(sample, ct, allowGrowth: committed);
+                if (view == null) return null;
                 var skip = sent?.Prefix.Count ?? 0;
                 if (sent is { } prior && (prior.Attachment != sample.Attachment || prior.Marker != view.Marker ||
                     prior.Previous != view.Previous.Checkpoint || prior.Digest != view.Previous.Digest ||
