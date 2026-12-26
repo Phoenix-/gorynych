@@ -22,19 +22,25 @@ internal sealed partial class SessionFeed
                 Published(barrier);
                 return;
             }
-            // The one-turn handoff has no continuous publication chain.
-            // Retain its exact host binding only until this subscriber joins.
+            // A replacement has no continuous publication chain. The first
+            // binding belongs to the replay tail, the second to its subscriber.
+            (Guid Connection, string Service, string Native)? pair =
+                route != null && Guid.TryParseExact(UpdateMetadata.Text(binding["connection"]), "D", out var connection) &&
+                UpdateMetadata.Text(binding["serviceId"]) is { Length: > 0 and <= 256 } service &&
+                UpdateMetadata.Text(binding["nativeId"]) is { Length: > 0 and <= 256 } source
+                    ? (connection, service, source) : null;
             lock (clientsGate)
+            {
+                foreach (var client in clients)
+                    if (client.Hybrid is { } capture && capture.Feed == this)
+                        capture.Bind(pair);
                 foreach (var (client, tail) in replayTails)
                 {
                     if (client.DiagnosticWriter == null) continue;
-                    if (route == null || tail.Binding != null ||
-                        !Guid.TryParseExact(UpdateMetadata.Text(binding["connection"]), "D", out var connection) ||
-                        UpdateMetadata.Text(binding["serviceId"]) is not { Length: > 0 and <= 256 } service ||
-                        UpdateMetadata.Text(binding["nativeId"]) is not { Length: > 0 and <= 256 } source)
-                        tail.Overflowed = true;
-                    else tail.Binding = (connection, service, source);
+                    if (pair == null || tail.Binding != null) tail.Overflowed = true;
+                    else tail.Binding = pair;
                 }
+            }
             if (nativeFrontier is null) return;
             var index = Array.FindIndex(nativeInputs, x => !x.Steer && x.Id == UpdateMetadata.Text(binding["serviceId"]));
             if (!ReferenceEquals(route, nativeFrontier.Route) || index < 0 ||

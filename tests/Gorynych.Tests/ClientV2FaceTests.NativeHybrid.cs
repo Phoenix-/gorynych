@@ -85,6 +85,7 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("pair")]
     [DataRow("join")]
     [DataRow("join-last-token")]
     [DataRow("join-last-local")]
@@ -124,14 +125,14 @@ public sealed partial class ClientV2FaceTests
                         return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}},"_meta":{"steering":{"supported":true},"gorynych/steeringMessageId":true}}""");
                     case "session/new": return new JsonObject { ["sessionId"] = Session };
                     case "session/prompt":
-                        Interlocked.Increment(ref prompts);
+                        int ordinal = Interlocked.Increment(ref prompts);
                         if (resume)
                         {
                             await Emit(rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
-                            await Emit(rpc, Chunk("user", "next-user", "next"));
-                            await Emit(rpc, Chunk("agent", "next-agent", "received"));
+                            await Emit(rpc, Chunk("user", $"next-user-{ordinal}", "next"));
+                            await Emit(rpc, Chunk("agent", $"next-agent-{ordinal}", "received"));
                             await Emit(rpc, """{"sessionUpdate":"state_update","state":"idle","background":[],"stopReason":"end_turn"}""");
-                            return new JsonObject { ["messageId"] = "next-user" };
+                            return new JsonObject { ["messageId"] = $"next-user-{ordinal}" };
                         }
                         await Emit(rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
                         await Emit(rpc, Chunk("user", "p", "work"));
@@ -217,6 +218,75 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNotNull(preview);
                 CheckHybridRejections(old, preview.Sample);
                 await CheckHybridWireAsync(writer, old, preview.Sample.Tail, ct);
+                if (change == "pair")
+                {
+                    writer.CaptureHybrid = true;
+                    await using var other = await ConnectAsync(service, 2, ct, agent: scope.Adapter);
+                    await other.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, HybridRequest(Session, Path.GetTempPath()), ct);
+                    using var release = new ManualResetEventSlim();
+                    var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void Pause(string direction, string frame)
+                    {
+                        if (direction == ">" && frame.Contains(AcpMethods.Client.SessionUpdate) && paused.TrySetResult())
+                            release.Wait(ct);
+                    }
+                    await using var joined = await ConnectAsync(service, 2, ct, agent: scope.Adapter, diagnostic: writer, trace: Pause);
+                    var opening = ResumeHybridAsync(joined, Session, Path.GetTempPath(), old, preview.Sample.Tail, ct, true);
+                    async Task<string> Ask(V2Wire wire)
+                    {
+                        int start = wire.Rows.Count;
+                        var result = await wire.Rpc.SendRequestAsync("session/prompt", Prompt("next", Session), ct);
+                        while (!wire.Rows.Skip(start).Any(x => x["stopReason"] != null)) await Task.Delay(10, ct);
+                        return (string)result!["messageId"]!;
+                    }
+                    string firstId;
+                    try
+                    {
+                        await await Task.WhenAny(paused.Task, opening).WaitAsync(ct);
+                        firstId = await Ask(other);
+                    }
+                    finally { release.Set(); }
+                    await opening;
+                    var feed = service.Feed(Session);
+                    Assert.AreEqual(NativeCommitResult.Conflict, await writer.CommitHybridAsync(feed, ct));
+                    Assert.IsNull(store.ReadHybrid(scope));
+                    var secondId = await Ask(joined);
+                    Assert.AreNotEqual(firstId, secondId);
+                    Assert.AreEqual(NativeCommitResult.Committed, await writer.CommitHybridAsync(feed, ct));
+                    Assert.AreEqual(NativeCommitResult.Unchanged, await writer.CommitHybridAsync(feed, ct));
+                    await writer.DisposeAsync();
+                    Assert.AreEqual(NativeCommitResult.Conflict, await writer.CommitHybridAsync(feed, ct));
+                    var saved = new SqliteNativeIngressStore(path).ReadHybrid(scope)!;
+                    Assert.IsNotNull(saved);
+                    Assert.AreEqual((preview.Sample.Next.Connection, firstId, "next-user-2"), saved.First.Binding);
+                    Assert.AreEqual((preview.Sample.Next.Connection, secondId, "next-user-3"), saved.Second.Binding);
+                    Assert.AreEqual(3, prompts);
+                    Assert.AreEqual(1, steers);
+
+                    var history = preview.Sample.Replay.History.ToList();
+                    foreach (var ordinal in new[] { 2, 3 })
+                        foreach (var role in new[] { "user", "agent" })
+                        {
+                            var id = $"next-{role}-{ordinal}";
+                            history.Add(new(Session, null, new JsonObject
+                            {
+                                ["sessionUpdate"] = role + "_message", ["messageId"] = id, ["content"] = new JsonArray()
+                            }) { History = true });
+                            history.Add(new(Session, null, JsonNode.Parse(Chunk(role, id, role == "user" ? "next" : "received"))!.AsObject())
+                                { History = true });
+                        }
+                    var marker = new NativeIngress.Cursor(Guid.NewGuid(), Session, history.Count + 1);
+                    var sample = new NativeHostRead.ResumeSample(new(marker, history),
+                        marker with { Position = marker.Position + preview.Sample.Tail.Count }, preview.Sample.Tail);
+                    Assert.IsTrue(NativeHybridPreview.MatchesRestart(saved, sample));
+                    var swapped = history.Take(history.Count - 8).Concat(history.TakeLast(4))
+                        .Concat(history.Skip(history.Count - 8).Take(4)).ToArray();
+                    Assert.IsFalse(NativeHybridPreview.MatchesRestart(saved,
+                        sample with { Replay = new(marker, swapped) }));
+                    history.RemoveAll(x => (string?)x.Update["messageId"] == "s");
+                    Assert.IsFalse(NativeHybridPreview.MatchesRestart(saved, sample));
+                    continue;
+                }
                 if (change.StartsWith("join", StringComparison.Ordinal))
                 {
                     var feed = service.Feed(Session);

@@ -1966,8 +1966,13 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     Task<bool> SendPreparedAsync(ClientConnection client, string method, JsonNode? parameters,
-        JsonRpcConnection.NotificationBatch? batch = null) =>
-        WriteClientAsync(client, batch is null ? client.Rpc.SendNotificationAsync(method, parameters) : batch.AddAsync(method, parameters));
+        JsonRpcConnection.NotificationBatch? batch = null)
+    {
+        var write = WriteClientAsync(client, batch is null ? client.Rpc.SendNotificationAsync(method, parameters) : batch.AddAsync(method, parameters));
+        if (client.Hybrid is { } capture && capture.Feed == this && method == AcpMethods.Client.SessionUpdate)
+            return capture.RecordAsync(write, parameters, batch != null);
+        return write;
+    }
 
     async Task<bool> WriteClientAsync(ClientConnection client, Task write)
     {

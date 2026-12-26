@@ -16,7 +16,10 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, TestCategory("Live"), DoNotParallelize]
     public Task NativeHybridConcurrentLive() => NextTurnAsync(true);
 
-    static async Task NextTurnAsync(bool concurrent)
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    public Task NativeHybridSecondRestartLive() => NextTurnAsync(true, restart: true);
+
+    static async Task NextTurnAsync(bool concurrent, bool restart = false)
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
             Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is not { Length: > 0 } entry)
@@ -84,6 +87,7 @@ public sealed partial class ClientV2FaceTests
             var renewed = store.ReadRoute(scope)!.Value.Token;
             await using var writer = await Writer.OpenAsync(service.Agent(name), root, store, renewed, ct);
             Assert.IsNotNull(writer);
+            writer.CaptureHybrid = restart;
             await CheckHybridWireAsync(writer, original, suffix.Updates, ct, dir);
             var journal = Directory.GetFiles(Path.Combine(dir, "journal"), "*.jsonl").Single();
             File.Copy(journal, Path.Combine(dir, "journal-before.jsonl"));
@@ -149,6 +153,11 @@ public sealed partial class ClientV2FaceTests
             }
             if (concurrent)
             {
+                if (restart)
+                {
+                    Assert.AreEqual(NativeCommitResult.Conflict, await writer.CommitHybridAsync(feed, ct));
+                    Assert.IsNull(store.ReadHybrid(scope));
+                }
                 File.Copy(journal, Path.Combine(dir, "journal-after.jsonl"));
                 var regular = opener.Rows.Skip(otherStart).ToArray();
                 Assert.AreEqual(regular.Length, wire.Length);
@@ -174,6 +183,34 @@ public sealed partial class ClientV2FaceTests
                 }
                 Assert.AreEqual(1, client.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
                 Console.WriteLine($"Final turn matched, source={raw.Length}, client={final.Length}");
+                if (restart)
+                {
+                    var second = ingress.Read(root, advance.Next);
+                    Assert.IsFalse(second.Gap);
+                    Assert.AreEqual(NativeCommitResult.Committed, await writer.CommitHybridAsync(feed, ct));
+                    Assert.AreEqual(NativeCommitResult.Unchanged, await writer.CommitHybridAsync(feed, ct));
+                    var snapshot = new SqliteNativeIngressStore(path).ReadHybrid(scope)!;
+                    Assert.IsNotNull(snapshot);
+                    Assert.AreEqual(suffix.Next, snapshot.First.After);
+                    Assert.AreEqual(advance.Next, snapshot.First.End);
+                    Assert.AreEqual(advance.Next, snapshot.Second.After);
+                    Assert.AreEqual(second.Next, snapshot.Second.End);
+                    void Verify(SqliteNativeIngressStore.HybridTurn turn, JsonObject[] upstream, JsonObject[] delivered, JsonNode response)
+                    {
+                        Assert.AreEqual((string?)response["messageId"], turn.Binding.Service);
+                        Assert.AreEqual((string?)upstream.Single(x => (string?)x["sessionUpdate"] == "user_message_chunk")["messageId"], turn.Binding.Native);
+                        Assert.AreEqual(upstream.Length, turn.Source.Length);
+                        Assert.AreEqual(delivered.Length, turn.Wire.Length);
+                        for (int i = 0; i < upstream.Length; i++)
+                            Assert.IsTrue(JsonNode.DeepEquals(upstream[i], turn.Source[i].Update));
+                        for (int i = 0; i < delivered.Length; i++)
+                            Assert.IsTrue(JsonNode.DeepEquals(delivered[i], turn.Wire[i]));
+                    }
+                    Verify(snapshot.First, source.Select(x => x.Update).ToArray(), regular, accepted);
+                    Verify(snapshot.Second, raw, final, receipt);
+                    File.Copy(journal, Path.Combine(dir, "journal-before-restart.jsonl"));
+                    Console.WriteLine($"Verified pair {suffix.Next.Position} -> {advance.Next.Position} -> {second.Next.Position}");
+                }
             }
             await using var stale = new ObserverWire(writer);
             await stale.InitializeAsync(ct);
@@ -185,6 +222,67 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(inputs, store.ReadDialogueData(scope));
             Assert.AreEqual(original.Digest, SessionFeed.ReadDialogue(scope, store)?.Digest);
             Console.WriteLine($"Next turn matched, source={source.Length}, client={wire.Length}");
+        }
+        finally { hosts.BreakAll(); }
+        if (restart) await VerifySecondRestartAsync(entry, cwd, dir, scope, original, nonce, ct);
+    }
+
+    static async Task VerifySecondRestartAsync(string entry, string cwd, string dir, NativeScope scope,
+        SessionFeed.HistoricalDialogue original, string nonce, CancellationToken ct)
+    {
+        var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
+        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, scope.Adapter, ingress);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        var store = new SqliteNativeIngressStore(Path.Combine(dir, "capture.db"));
+        var root = scope.Root;
+        void Save(string file, IEnumerable<JsonObject> rows) =>
+            File.WriteAllLines(Path.Combine(dir, file + ".jsonl"), rows.Select(x => x.ToJsonString()));
+        try
+        {
+            await using var service = new Conductor(new ConductorOptions
+            {
+                DataDirectory = dir, ServiceId = "live-dialogue", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token
+            }, [adapter]);
+            hosts.Service = service;
+            await using var client = await ConnectAsync(service, 2, ct, agent: scope.Adapter);
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, HybridRequest(root, cwd), ct);
+            var feed = service.Feed(root);
+            await feed.OpenGate.WaitAsync(ct);
+            feed.OpenGate.Release();
+            await using var owner = await Writer.OpenAsync(service.Agent(scope.Adapter), root, store, store.ReadRoute(scope)!.Value.Token, ct);
+            Assert.IsNotNull(owner);
+            var saved = store.ReadHybrid(scope);
+            Assert.IsNotNull(saved);
+            Assert.AreEqual(original.Checkpoint, store.ReadCheckpoint(scope));
+            Assert.AreEqual(original.Digest, saved.Preview.Previous.Digest);
+            Assert.IsNull(store.ReadContinuation(scope));
+            var replay = ingress.ReadReplay(root)!;
+            var suffix = ingress.Read(root, replay.End);
+            Assert.IsFalse(suffix.Gap);
+            Save("restart-history", replay.History.Select(x => x.Update));
+            Save("restart-suffix", suffix.Updates.Select(x => x.Update));
+            Save("restart-client", client.Rows);
+            Assert.AreEqual(1, client.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
+            var steer = original.Inputs.Single(x => x.Steer);
+            var messages = client.Rows.Where(x => (string?)x["sessionUpdate"] == "user_message_chunk").ToArray();
+            CollectionAssert.AreEqual(new[] { original.Inputs[0].Id, steer.Id, saved.First.Binding.Service, saved.Second.Binding.Service },
+                messages.Select(x => (string)x["messageId"]!).ToArray());
+            Assert.IsTrue(((string)messages[1]["content"]!["text"]!).Contains(nonce, StringComparison.Ordinal));
+            var expectedChunks = original.History.Select(x => x.Patch).Concat(saved.First.Wire).Concat(saved.Second.Wire)
+                .Where(x => (string?)x["sessionUpdate"] is "user_message_chunk" or "agent_message_chunk").ToArray();
+            var replayedChunks = client.Rows.Where(x =>
+                (string?)x["sessionUpdate"] is "user_message_chunk" or "agent_message_chunk").ToArray();
+            Assert.AreEqual(expectedChunks.Length, replayedChunks.Length);
+            for (int i = 0; i < expectedChunks.Length; i++)
+            {
+                foreach (var key in new[] { "sessionUpdate", "messageId", "content" })
+                    Assert.IsTrue(JsonNode.DeepEquals(expectedChunks[i][key], replayedChunks[i][key]), $"Restart chunk {i} {key}");
+            }
+            var sample = new Gorynych.Service.Hosts.NativeHostRead.ResumeSample(replay, suffix.Next, suffix.Updates);
+            Assert.IsTrue(NativeHybridPreview.MatchesRestart(saved, sample), "Second host history mismatch");
+            Assert.IsFalse(NativeHybridPreview.MatchesRestart(saved, sample with
+                { Replay = replay with { History = replay.History.SkipLast(1).ToArray() } }));
+            Console.WriteLine($"Second replacement verified, history={replay.History.Count}, inputs={messages.Length}");
         }
         finally { hosts.BreakAll(); }
     }

@@ -14,6 +14,7 @@ internal sealed class ClientConnection
     internal AgentHost.NativeWriter? DiagnosticWriter { get; init; }
     internal int DiagnosticResumeStarted;
     internal Action<JsonObject>? DiagnosticFrame;
+    internal SessionFeed.HybridCapture? Hybrid;
     readonly Conductor conductor;
 
     public ClientConnection(Conductor conductor, JsonRpcConnection rpc)
@@ -56,7 +57,11 @@ internal sealed class ClientConnection
     public void Hold(string sessionId) => held[sessionId] = 0;
 
     /// <summary>The client closed the session with <c>session/close</c>.</summary>
-    public void Release(string sessionId) => held.TryRemove(sessionId, out _);
+    public void Release(string sessionId)
+    {
+        if (Hybrid?.Feed.SessionId == sessionId) Hybrid = null;
+        held.TryRemove(sessionId, out _);
+    }
 
     /// <summary>Captures the prompt's cancellation order, which can outlive its RPC after v2 insertion.</summary>
     internal Func<bool> PromptCancellation(string sessionId, long sequence)

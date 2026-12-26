@@ -229,6 +229,49 @@ NativeHybridPreviewRequiresSettledWorkAndFreshRoute exercises a scripted
 restart with distinct tool and terminal IDs, malformed evidence, a new
 receipt, owner revocation and new work during output.
 
+## Two new turns and a second replacement
+
+NativeHybridSecondRestartLive extends NativeHybridConcurrentLive on a
+disposable Codex root. Use GORYNYCH_LIVE=1 and GORYNYCH_CODEX_DIALOGUE_ENTRY.
+The first host runs the command and accepts Steer. On the second host,
+one complete text turn overlaps the diagnostic history delivery. The
+newly attached client sends the next prompt. The third host opens the
+same root through ordinary ACP v2 resume from start, with no new prompt.
+
+Only the test writer opts into CaptureHybrid. The joining subscriber
+retains its first verified turn with the actual sampled end cursor. After
+admission it records a bounded second set of successful live writes and
+the host's explicit service/native ID binding on that connection. A
+missing or second binding, changed receipt, detached client, unsupported
+batch or changed prefix prevents capture. Both turns must pass Covers.
+Cursor ends come from the host, including any advances for other roots.
+The capture never infers an ID from identical input text.
+
+See [two-turn storage and offline verification](native-hybrid-pair.md).
+Both turns commit together. Until the second turn is verified there is
+no new durable hybrid prefix. The ordinary checkpoint, input digest and
+continuation remain untouched.
+
+The independent comparisons use two different representations. The
+ordinary client must retain the original service IDs, ordered message
+chunks and text. MatchesRestart compares the new native history with
+the old tool result, both original messages and bindings, then checks
+the next four messages in order by native ID and concatenated text.
+Codex can combine chunks and move the tool start on native replay.
+The stricter chronological reader remains disabled. No recovery from
+a missing predecessor or switch away from the service journal is implied.
+
+An isolated codex-acp 2.17.0-gorynych.1 run with low effort yielded
+20 history frames, one marker and six suffix frames. Actual successor
+positions advanced from 20 to 31 to 42. A fresh third host returned 19
+native history updates. The ordinary client saw four user messages,
+including the original Steer. The stopped fixture includes
+journal-before-restart.jsonl, restart-history.jsonl, restart-suffix.jsonl
+and restart-client.jsonl in addition to the concurrent delivery files.
+A second run advanced from 20 to 33 to 46. The offline probe verified
+all eight ordered messages on both copies. The original checkpoint
+remained at 25 on its original connection in both cases.
+
 ## Concurrent delivery on the active diagnostic subscriber
 
 NativeHybridConcurrentLive uses the same opt-in environment as

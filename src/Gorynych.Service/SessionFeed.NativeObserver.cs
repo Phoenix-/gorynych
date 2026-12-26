@@ -23,7 +23,9 @@ public sealed partial class AgentHost
             scope.Root == feed.SessionId;
         internal bool OnRoute(JsonRpcConnection rpc) => link.Rpc == rpc && Current() && host.RouteOf(scope.Root) == link;
 
-        internal async Task<IReadOnlyList<NativeSessionUpdate>?> ExtensionAsync(Preview preview, CancellationToken ct)
+        internal sealed record Extension(NativeIngress.Cursor End, NativeSessionUpdate[] Rows);
+
+        internal async Task<Extension?> ExtensionAsync(Preview preview, CancellationToken ct)
         {
             if (await NativeHostRead.SampleAsync(host, link, scope.Root, ct) is not { } latest ||
                 latest.Next.Connection != preview.Sample.Next.Connection ||
@@ -31,7 +33,7 @@ public sealed partial class AgentHost
             int skip = preview.Sample.Tail.Count;
             var prefix = latest with { Next = preview.Sample.Next, Tail = latest.Tail.Take(skip).ToArray() };
             if (!preview.SameAs(new(preview.Previous, prefix))) return null;
-            return latest.Tail.Skip(skip).ToArray();
+            return new(latest.Next, latest.Tail.Skip(skip).ToArray());
         }
 
         internal Action? BeforeAdmissionForTests { get; set; }
@@ -222,7 +224,11 @@ internal sealed partial class SessionFeed
                     }
                     var extension = await writer.ExtensionAsync(preview, ct);
                     if (extension == null) return null;
-                    bool covered = NativeHybridPreview.Covers(preview.Sample.Next, extension, delivered, binding);
+                    bool covered = NativeHybridPreview.Covers(preview.Sample.Next, extension.Rows, delivered, binding);
+                    var capture = covered && binding is { } ids && writer.CaptureHybrid
+                        ? new HybridCapture(feed, preview, new(preview.Sample.Next, extension.End, extension.Rows,
+                            delivered.ToArray(), ids))
+                        : null;
 
                     // Pin the SQLite route, then the local writer. Never wait
                     // for the feed gate with either held. Retry on new rows.
@@ -238,6 +244,7 @@ internal sealed partial class SessionFeed
                             lock (feed.clientsGate)
                             {
                                 if (!Owns() || !feed.TryAttach(target)) return false;
+                                target.Hybrid = capture;
                                 feed.replayTails.Remove(target);
                             }
                             return true;

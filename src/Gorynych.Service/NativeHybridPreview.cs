@@ -65,6 +65,36 @@ internal static class NativeHybridPreview
         return answered && next == sent.Count - 1;
     }
 
+    // Historical comparison only. Revalidate the old tool and Steer with
+    // the same rules, then require exactly the four subsequent messages.
+    internal static bool MatchesRestart(SqliteNativeIngressStore.HybridSnapshot saved, NativeHostRead.ResumeSample sample)
+    {
+        if (sample.Next.Connection == saved.Second.End.Connection ||
+            sample.Replay.History.Any(x => !x.History || x.SessionId != sample.Next.Root || x.OwnerSessionId != null))
+            return false;
+        int users = 0, split = 0;
+        foreach (var row in sample.Replay.History)
+        {
+            if (Kind(row.Update) == "user_message" && ++users == 3) break;
+            split++;
+        }
+        if (users != 3 || !Matches(saved.Preview.Previous, sample with
+            { Replay = sample.Replay with { History = sample.Replay.History.Take(split).ToArray() } })) return false;
+
+        var rest = new Transcript(sample.Replay.History.Skip(split).Select(x => x.Update).ToArray());
+        foreach (var turn in new[] { saved.First, saved.Second })
+        {
+            if (!Covers(turn.After, turn.Source, turn.Wire, turn.Binding) ||
+                !rest.Message("user_message", out var user, out var question) || user != turn.Binding.Native ||
+                question != Text(turn.Wire[1]["content"]?["text"]) ||
+                !rest.Message("agent_message", out var agent, out var answer)) return false;
+            var chunks = turn.Source.Where(x => Kind(x.Update) == "agent_message_chunk").ToArray();
+            if (agent != Text(chunks[0].Update["messageId"]) ||
+                answer != string.Concat(chunks.Select(x => Text(x.Update["content"]?["text"])))) return false;
+        }
+        return rest.Done;
+    }
+
     internal static bool Matches(SessionFeed.HistoricalDialogue old, NativeHostRead.ResumeSample sample)
     {
         var root = old.Checkpoint.Root;
